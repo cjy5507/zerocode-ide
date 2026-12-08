@@ -547,6 +547,276 @@ export async function testBrowserWorkspace(browser, origin, ok) {
   {
     const { page, faults } = await standWorkspace(browser, origin);
     try {
+      const left = await openManaged(page);
+      const right = await openManaged(page, "browser-802");
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.evaluate(({ left, right }) => {
+        const split = splitStageBesideFocused("horizontal");
+        tabs.find((tab) => tab.label === right).pane = split;
+        window.__ANSWER__.computer_confirm_answer = (args) => {
+          window.__WORKSPACE__.handoffAnswer = args;
+          return true;
+        };
+        const state = { revision: 1, inFlight: 0, needsObservation: false };
+        window.__workspaceEmit({ ...state, label: left, mode: "agent", liveSupported: true });
+        window.__workspaceEmit({ ...state, label: right, mode: "human" });
+        for (const label of [left, right]) {
+          setActiveTab(`browser:${label}`);
+          window.__workspaceClick(label, "watch");
+        }
+      }, { left, right });
+      const read = () => page.evaluate(async ({ left, right }) => {
+        await new Promise(requestAnimationFrame);
+        await browserPlacing;
+        const scrim = el("ask-scrim");
+        const card = scrim.querySelector(":scope > .permission");
+        const button = el("ask-choices").querySelector("button");
+        const box = button?.getBoundingClientRect();
+        const placements = window.__WORKSPACE__.placed;
+        return {
+          active: activeTabId,
+          pane: focusedPane,
+          owners: [left, right].map((label) => tabs.find((tab) => tab.label === label).workspace?.ownerTerm),
+          shown: [left, right].map((label) => placements.findLast((place) => place.label === label)?.shown),
+          hidLeft: placements.some((place) => place.label === left && !place.shown),
+          docked: scrim.hasAttribute("data-docked"),
+          hidden: scrim.hidden,
+          hiddenChanges: window.__WORKSPACE__.askHiddenChanges,
+          answer: window.__WORKSPACE__.handoffAnswer,
+          clickable: !!box && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === button,
+          card: card.getBoundingClientRect().toJSON(),
+        };
+      }, { left, right });
+      const before = await read();
+      ok("both split browsers begin visible", before.shown.every((shown) => shown === true), JSON.stringify(before));
+      const fire = (name, payload) => page.evaluate(({ name, payload }) => {
+        for (const hear of window.__LISTENERS__[name] ?? []) hear({ payload });
+      }, { name, payload });
+      const handoff = { id: "docked", reason: "Take over for a moment", timeoutMs: 600000 };
+      await page.evaluate(async () => {
+        await browserPlacing;
+        const mock = window.__WORKSPACE__;
+        mock.placed = mock.placed.filter((place) => place.shown);
+        mock.askHiddenChanges = 0;
+        const watch = new MutationObserver((changes) => { mock.askHiddenChanges += changes.length; });
+        watch.observe(el("ask-scrim"), { attributes: true, attributeFilter: ["hidden"] });
+      });
+      await fire("computer:handoff", handoff);
+      const docked = await read();
+      ok("a docked handoff leaves the non-overlapping AI browser visible without changing tabs or owners",
+        docked.docked && !docked.hidden && docked.shown[0] === true && !docked.hidLeft
+          && docked.active === before.active && docked.pane === before.pane
+          && JSON.stringify(docked.owners) === JSON.stringify(before.owners), JSON.stringify(docked));
+      ok("the docked handoff hides only the overlapping browser and leaves its button reachable",
+        docked.shown[0] === true && docked.shown[1] === false && docked.clickable, JSON.stringify(docked));
+
+      const shortcuts = await page.evaluate(async ({ left, right }) => {
+        // Give both pages to the person so ownership cannot mask a shortcut regression.
+        window.__workspaceEmit({ label: left, mode: "human", revision: 2, inFlight: 0, needsObservation: false });
+        const calls = [];
+        for (const command of ["browser_reload", "browser_zoom"]) {
+          window.__ANSWER__[command] = ({ label }) => { calls.push([command, label]); return null; };
+        }
+        const press = async (label) => {
+          setActiveTab(`browser:${label}`);
+          const tab = currentTab();
+          const scope = browserChordScope();
+          const onScreen = browserWorkspaceOnScreen(tab);
+          const start = calls.length;
+          const zoom = uiZoomLevel;
+          for (const [key, code] of [["r", "KeyR"], ["=", "Equal"], ["f", "KeyF"]]) {
+            document.dispatchEvent(new KeyboardEvent("keydown", {
+              key, code, ...window.__TEST_PRIMARY_EVENT__, bubbles: true, cancelable: true,
+            }));
+          }
+          const result = { scope, onScreen, finding: tab.finding === true,
+            calls: calls.slice(start), uiZoomed: uiZoomLevel > zoom };
+          if (uiZoomLevel !== zoom) await setUiZoomLevel(zoom);
+          if (tab.finding) toggleBrowserFind(groupOf(tab.pane).browserView, tab);
+          return result;
+        };
+        const hidden = await press(right);
+        const visible = await press(left);
+        setActiveTab(`browser:${right}`);
+        window.__workspaceEmit({ label: left, mode: "agent", revision: 3, inFlight: 0,
+          needsObservation: false, liveSupported: true });
+        return { hidden, visible };
+      }, { left, right });
+      const { hidden, visible } = shortcuts;
+      ok("the hidden browser ignores reload, page zoom and find; zoom goes to the window",
+        !hidden.scope && !hidden.onScreen && !hidden.finding && hidden.calls.length === 0 && hidden.uiZoomed,
+        JSON.stringify(hidden));
+      ok("the visible browser receives reload, page zoom and find beside the docked card",
+        visible.scope && visible.onScreen && visible.finding && !visible.uiZoomed
+          && JSON.stringify(visible.calls) === JSON.stringify([["browser_reload", left], ["browser_zoom", left]]),
+        JSON.stringify(visible));
+
+      await fire("computer:handoff", { ...handoff, id: "modal", codeAsk: { min: 4, max: 8, typedMax: 8 } });
+      const modal = await read();
+      ok("switching from docked to modal without hiding the scrim hides both browsers",
+        !modal.docked && !modal.hidden && modal.hiddenChanges === docked.hiddenChanges
+          && modal.shown.every((shown) => shown === false), JSON.stringify(modal));
+
+      await fire("computer:handoff-closed", { id: "modal", decision: "refused" });
+      const resumed = await read();
+      ok("dismissing the modal restores the non-overlapping browser beside the docked handoff",
+        resumed.docked && !resumed.hidden && resumed.shown[0] === true && resumed.shown[1] === false,
+        JSON.stringify(resumed));
+      await page.locator("#ask-choices button").last().click();
+      await page.waitForFunction(() => el("ask-scrim").hidden);
+      const dismissed = await read();
+      ok("answering the docked handoff restores both browsers without switching tabs or owners",
+        dismissed.answer?.id === handoff.id && dismissed.answer.allow === true
+          && dismissed.hidden && dismissed.shown.every((shown) => shown === true)
+          && dismissed.active === before.active && dismissed.pane === before.pane
+          && JSON.stringify(dismissed.owners) === JSON.stringify(before.owners), JSON.stringify(dismissed));
+
+      await fire("computer:handoff", handoff);
+      await page.evaluate(async (right) => {
+        await browserPlacing;
+        const pane = window.__WORKSPACE__.placed.findLast((place) => place.label === right && place.shown);
+        const top = el("ask-scrim").querySelector(":scope > .permission").getBoundingClientRect().top;
+        tabs.find((tab) => tab.label === right).viewport = `400x${Math.floor(top - pane.y - 2)}`;
+        syncBrowserPanes();
+      }, right);
+      const low = await read();
+      const queuedAsk = { ...handoff, id: "queued" };
+      const expanded = await page.evaluate(async ({ right, queuedAsk }) => {
+        // Drain the first card's layout and any placement it already scheduled.
+        await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 0))));
+        await browserPlacing;
+        const card = el("ask-scrim").querySelector(":scope > .permission");
+        const tab = tabs.find((tab) => tab.label === right);
+        const body = groupOf(tab.pane).browserView.querySelector(".browser-body");
+        const placed = window.__WORKSPACE__.placed;
+        const pane = placed.findLast((place) => place.label === right && place.shown);
+        const start = placed.length;
+        const before = card.getBoundingClientRect().top;
+        const bodyBefore = body.getBoundingClientRect();
+        return new Promise((resolve) => {
+          const watch = new ResizeObserver(async () => {
+            watch.disconnect();
+            // Check after placement microtasks from this delivery, not the next frame.
+            await browserPlacing;
+            const bodyAfter = body.getBoundingClientRect();
+            resolve({ before, after: card.getBoundingClientRect().top, paneBottom: pane.y + pane.height,
+              bodyUnchanged: ["x", "y", "width", "height"].every((key) => bodyBefore[key] === bodyAfter[key]),
+              more: !el("ask-more").hidden, hides: placed.slice(start).some((place) => place.label === right && !place.shown) });
+          });
+          watch.observe(card);
+          for (const hear of window.__LISTENERS__["computer:handoff"]) hear({ payload: queuedAsk });
+        });
+      }, { right, queuedAsk });
+      ok("a second handoff expands the card and hides the overlapping browser in the same resize delivery",
+        low.shown[1] === true && expanded.bodyUnchanged && expanded.more && expanded.paneBottom < expanded.before
+          && expanded.paneBottom > expanded.after && expanded.hides, JSON.stringify(expanded));
+      await fire("computer:handoff-closed", { id: queuedAsk.id, decision: "refused" });
+      await page.waitForFunction((right) => window.__WORKSPACE__.placed
+        .findLast((place) => place.label === right)?.shown === true, right);
+
+      const queued = await page.evaluate(async ({ right, queuedAsk }) => {
+        await browserPlacing;
+        const mock = window.__WORKSPACE__;
+        const start = mock.placed.length;
+        browserSaid.delete(right);
+        syncBrowserPanes();
+        for (const hear of window.__LISTENERS__["computer:handoff"]) hear({ payload: queuedAsk });
+        await browserPlacing;
+        return mock.placed.slice(start).filter((place) => place.label === right);
+      }, { right, queuedAsk });
+      ok("a queued show rechecks the docked card before placing the native browser",
+        queued.length > 0 && queued.every((place) => place.shown === false), JSON.stringify(queued));
+      ok("the handoff and browser placement raise no page errors", faults.length === 0, faults.join("\n"));
+    } finally { await page.close(); }
+  }
+
+  {
+    const { page, faults } = await standWorkspace(browser, origin);
+    try {
+      const label = await openManaged(page);
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.evaluate(async (label) => {
+        window.__workspaceEmit({ label, mode: "human", revision: 1, inFlight: 0, needsObservation: false });
+        setActiveTab(`browser:${label}`);
+        window.__workspaceClick(label, "watch");
+        await browserPlacing;
+        const tab = currentTab();
+        const body = groupOf(tab.pane).browserView.querySelector(".browser-body");
+        const scrim = el("ask-scrim");
+        const card = scrim.querySelector(":scope > .permission");
+        const latest = () => window.__WORKSPACE__.placed.findLast((place) => place.label === label);
+        const fire = (event, payload) => {
+          for (const hear of window.__LISTENERS__[event]) hear({ payload });
+        };
+        const ask = (id) => fire("computer:handoff", { id, reason: "Take over for a moment", timeoutMs: 600000 });
+        const close = (id) => fire("computer:handoff-closed", { id, decision: "refused" });
+        ask("measure");
+        const final = card.getBoundingClientRect().toJSON();
+        close("measure");
+        const setRight = (right) => {
+          body.style.width = `${right - body.getBoundingClientRect().left}px`;
+          syncBrowserPanes();
+          return browserPlacing;
+        };
+        window.__HANDOFF_EDGE__ = { ask, close, latest, card, final, setRight };
+      }, label);
+      await page.waitForFunction(() => el("ask-scrim").hidden);
+      const setup = await page.evaluate(async () => {
+        const { final, latest, setRight } = window.__HANDOFF_EDGE__;
+        await setRight(final.left + 5);
+        return latest();
+      });
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      const entering = await page.evaluate(async () => {
+        const { ask, latest, card } = window.__HANDOFF_EDGE__;
+        let ended = false;
+        card.addEventListener("animationend", () => { ended = true; }, { once: true });
+        ask("entering");
+        // Let the scrim mutation enqueue its placement without waiting for a frame.
+        await Promise.resolve();
+        await browserPlacing;
+        const animation = card.getAnimations().find((one) => one.animationName === "surface-enter");
+        const { left, right } = card.getBoundingClientRect();
+        return { shown: latest()?.shown, ended, duration: animation?.effect.getTiming().duration,
+          left, finalLeft: (left + right - card.offsetWidth) / 2, transform: getComputedStyle(card).transform };
+      });
+      const paneRight = setup.x + setup.width;
+      ok("a browser 5 px inside the final card edge hides before the 200 ms entrance ends",
+        setup.shown === true && Math.abs(paneRight - entering.finalLeft - 5) < 0.1
+          && paneRight < entering.left && entering.duration === 200 && !entering.ended
+          && entering.transform !== "none" && entering.shown === false, JSON.stringify({ setup, entering }));
+
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.evaluate(() => window.__HANDOFF_EDGE__.close("entering"));
+      await page.waitForFunction(() => el("ask-scrim").hidden);
+      const zoomed = await page.evaluate(async () => {
+        const { ask, latest, card, final, setRight } = window.__HANDOFF_EDGE__;
+        // The test backend does not scale the webview, but the window still computes its zoom factor.
+        uiZoomSpec = { ...uiZoomSpec, scale_base: 1.25 };
+        await setUiZoomLevel(-1);
+        const zoom = uiZoomFactor();
+        await setRight(final.left * (1 + zoom) / 2);
+        const pane = latest();
+        ask("zoomed");
+        await Promise.resolve();
+        await browserPlacing;
+        const css = card.getBoundingClientRect().toJSON();
+        const native = { left: css.left * zoom, right: css.right * zoom, top: css.top * zoom, bottom: css.bottom * zoom };
+        return { pane, css, native, zoom, shown: latest()?.shown };
+      });
+      ok("at 80% UI zoom a CSS gap still hides a browser that overlaps the card in native points",
+        zoomed.zoom === 0.8 && zoomed.pane.shown === true
+          && zoomed.pane.x + zoomed.pane.width < zoomed.css.left
+          && zoomed.pane.x + zoomed.pane.width > zoomed.native.left && zoomed.pane.x < zoomed.native.right
+          && zoomed.pane.y + zoomed.pane.height > zoomed.native.top && zoomed.pane.y < zoomed.native.bottom
+          && zoomed.shown === false, JSON.stringify(zoomed));
+      ok("the handoff entrance and UI zoom raise no page errors", faults.length === 0, faults.join("\n"));
+    } finally { await page.close(); }
+  }
+
+  {
+    const { page, faults } = await standWorkspace(browser, origin);
+    try {
       const label = await openManaged(page);
       await page.evaluate((label) => {
         window.__workspaceEmit({ label, mode: "agent", revision: 60, inFlight: 0, needsObservation: false });

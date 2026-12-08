@@ -353,7 +353,8 @@ function browserZoomPercent(level) {
  * ⌘R did nothing, and the zoom router gave ⌘= to the whole window's scale,
  * which is written to the settings (Codex review t-130464, 2026-11-25). */
 function browserChordScope() {
-  return currentTab()?.kind === "browser" && !browserCovered({ leavingMenu: false });
+  const tab = currentTab();
+  return tab?.kind === "browser" && !browserTabCovered(tab, { leavingMenu: false });
 }
 
 /* One rung up, one rung down, or back to the configured default — from
@@ -595,7 +596,7 @@ function paintBrowserCloseNote(host, tab) {
 
 function browserWorkspaceOnScreen(tab) {
   const host = groups.get(tab.pane)?.browserView;
-  return browserWorkspaceLive(tab) && !document.hidden && !browserCovered()
+  return browserWorkspaceLive(tab) && !document.hidden && !browserTabCovered(tab)
     && tab.worktree === activeWorktreePath && host && !host.hidden
     && host._browserTab === tab && activeTabIn(tab.pane)?.id === tab.id;
 }
@@ -2597,7 +2598,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   const tab = currentTab();
-  if (tab?.kind !== "browser" || browserCovered()) return;
+  if (tab?.kind !== "browser" || browserTabCovered(tab)) return;
   const host = groupOf(tab.pane)?.browserView;
   if (!host || host.hidden) return;
   event.preventDefault();
@@ -2841,7 +2842,7 @@ function watchBrowserMenu() {
 
 function openBrowserContextMenu(tab, said) {
   if (!said || !browserWorkspaceLive(tab) || !browserWorkspaceCanControl(tab)) return;
-  if (browserCovered() || !sidebarMenu.hidden) return;
+  if (browserTabCovered(tab) || !sidebarMenu.hidden) return;
   // The page's coordinates are the BODY's; the menu lives in the
   // window, so the pane's own corner is the offset.
   const view = [...document.querySelectorAll(".browser-view")].find(
@@ -2858,7 +2859,7 @@ function openBrowserContextMenu(tab, said) {
 
 function takeBrowserMenu() {
   const tab = currentTab();
-  if (tab?.kind !== "browser" || !browserWorkspaceCanControl(tab) || browserCovered() || !sidebarMenu.hidden) return;
+  if (tab?.kind !== "browser" || !browserWorkspaceCanControl(tab) || browserTabCovered(tab) || !sidebarMenu.hidden) return;
   invoke("browser_menu_take", { label: tab.label })
     .then((said) => {
       if (said?.nativePush === true) {
@@ -3133,10 +3134,55 @@ async function deliverGrab(button, picked) {
  * views cover the stage without a scrim, so they are named alongside. */
 const browserShades = [...document.querySelectorAll('[id$="-scrim"]')];
 
+function isDockedAskShade(shade) {
+  return shade.id === "ask-scrim" && shade.hasAttribute("data-docked");
+}
+
+function dockedAskCardRect() {
+  const scrim = el("ask-scrim");
+  if (!scrim || scrim.hidden || !isDockedAskShade(scrim)) return null;
+  const card = scrim.querySelector(":scope > .permission");
+  if (!card || card.hidden) return null;
+  const rect = card.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  // surface-enter scales around the center; reserve the final box before the animation ends.
+  const finalW = card.offsetWidth;
+  const finalH = card.offsetHeight;
+  const cx = (rect.left + rect.right) / 2;
+  const cy = (rect.top + rect.bottom) / 2;
+  return {
+    left: Math.min(rect.left, finalW > 0 ? cx - finalW / 2 : rect.left),
+    top: Math.min(rect.top, finalH > 0 ? cy - finalH / 2 : rect.top),
+    right: Math.max(rect.right, finalW > 0 ? cx + finalW / 2 : rect.right),
+    bottom: Math.max(rect.bottom, finalH > 0 ? cy + finalH / 2 : rect.bottom),
+  };
+}
+
+function rectsIntersect(paneRect, cardRect) {
+  return paneRect.x < cardRect.right && paneRect.x + paneRect.width > cardRect.left
+    && paneRect.y < cardRect.bottom && paneRect.y + paneRect.height > cardRect.top;
+}
+
+function dockedAskCovers(rect, cardRect) {
+  if (rect === null || cardRect === null) return false;
+  if (rectsIntersect(rect, cardRect)) return true;
+  // The webview zooms the card, but browser_place takes unscaled native points.
+  const z = typeof uiZoomFactor === "function" ? uiZoomFactor() : 1;
+  if (Number.isFinite(z) && z > 0 && z !== 1) {
+    return rectsIntersect(rect, {
+      left: cardRect.left * z,
+      top: cardRect.top * z,
+      right: cardRect.right * z,
+      bottom: cardRect.bottom * z,
+    });
+  }
+  return false;
+}
+
 function browserCovered({ leavingMenu = true } = {}) {
   if (!termFloat.hidden) return true;
   // 워크스페이스 보드도 탭이 되어(2026-11-08) 제 판만 차지한다 — 옆 판의 브라우저를 가리지 않는다.
-  if (browserShades.some((shade) => !shade.hidden)) return true;
+  if (browserShades.some((shade) => !shade.hidden && !isDockedAskShade(shade))) return true;
   // Floating menus live in the DOM; the native pane floats ABOVE the DOM, so a
   // menu that overlaps the browser body would be swallowed by the page — live
   // report 2026-08-14: the `+` palette and the grab send-picker both vanished
@@ -3155,6 +3201,13 @@ function browserCovered({ leavingMenu = true } = {}) {
   // A rail's sheet stands over the stage the same way, and under 480 px it is the only road to a panel (t-84803 r2).
   if (railSideOpen() !== null) return true;
   return stagePagesCover();
+}
+
+function browserTabCovered(tab, { leavingMenu = true } = {}) {
+  if (browserCovered({ leavingMenu })) return true;
+  const dockedCard = dockedAskCardRect();
+  if (!dockedCard || tab?.kind !== "browser") return false;
+  return dockedAskCovers(browserTabPlacementRect(tab), dockedCard);
 }
 
 /* The four full-page views that stand over the whole stage while open. A pane
@@ -3973,6 +4026,24 @@ function paintBrowserBookmarks(strip, tab) {
   strip.replaceChildren(row, all);
 }
 
+function browserTabPlacementRect(tab, yard = null) {
+  if (tab.worktree !== activeWorktreePath) return null;
+  const host = groupOf(tab.pane)?.browserView;
+  if (!host || host.hidden || host._browserTab !== tab || activeTabIn(tab.pane)?.id !== tab.id) return null;
+  const raw = host.querySelector(".browser-body")?.getBoundingClientRect();
+  if (!raw) return null;
+  yard ??= stage.getBoundingClientRect();
+  // 무대 밖은 없다: 어떤 낡은 좌표도 무대 사각형을 넘어 칠하지 못한다 —
+  // 넘친 판은 파일 레일을 덮는 흰 면이 됐다(라이브 보고 2026-08-14 #64).
+  const fenced = {
+    x: Math.max(raw.x, yard.x),
+    y: Math.max(raw.y, yard.y),
+    width: Math.max(0, Math.min(raw.right, yard.right) - Math.max(raw.x, yard.x)),
+    height: Math.max(0, Math.min(raw.bottom, yard.bottom) - Math.max(raw.y, yard.y)),
+  };
+  return fenced.width > 0 && fenced.height > 0 ? viewportBox(fenced, tab.viewport ?? null) : null;
+}
+
 /* Tell the backend where every browser pane is and whether it may be seen —
  * the ONE place that answer is computed. The native view floats above the
  * window's surface, so every overlay must push it out of the way; the
@@ -3980,50 +4051,35 @@ function paintBrowserBookmarks(strip, tab) {
  * them. */
 function syncBrowserPanes() {
   const covered = browserCovered();
+  const dockedCard = covered ? null : dockedAskCardRect();
   // 무대 사각형은 처음 보이는 판에서 한 번만 잰다 — 브라우저 판이 없는 탭 전환은 레이아웃을 강제하지 않는다.
   let yard = null;
   for (const tab of tabs) {
     if (tab.kind !== "browser") continue;
     const host = groupOf(tab.pane)?.browserView;
-    const visible = !covered && host && !host.hidden && !tab.marking &&
+    const visible = !covered && host && !host.hidden && host._browserTab === tab && !tab.marking &&
       tab.worktree === activeWorktreePath && activeTabIn(tab.pane)?.id === tab.id;
     const control = browserWorkspaceCanControl(tab);
     // 사람이 에이전트의 작업 탭을 지켜보면 판 자체가 방패 밑에 선다(t-66513).
     const watching = !control && browserWorkspaceWatchesLive(tab);
     if (visible && !document.hidden && control) scheduleBrowserRetry(tab);
     else cancelBrowserRetry(tab);
-    const body =
-      !covered &&
-      host &&
-      !host.hidden &&
+    let paneRect = null;
+    if (
+      visible &&
       !document.hidden &&
       (control || watching) &&
-      // 마크업 중엔 편집기가 그 사각형의 주인이다 — 판은 눕는다.
-      !tab.marking &&
       // 다시 발행된 새 판을 덮개 뒤에서 준비하는 동안도 눕는다(t-59665 ⑦).
       !tab.artifactSwap &&
       // 지켜보는 판은 불러오기 실패도 페이지 제 화면으로 보인다 — 실패 칸은 조작하는 사람의 것이다.
-      (watching || !tab.navFailure) &&
-      tab.worktree === activeWorktreePath &&
-      activeTabIn(tab.pane)?.id === tab.id
-        ? host.querySelector(".browser-body")
-        : null;
-    const raw = body?.getBoundingClientRect();
-    if (raw) yard ??= stage.getBoundingClientRect();
-    // 무대 밖은 없다: 어떤 낡은 좌표도 무대 사각형을 넘어 칠하지 못한다 —
-    // 넘친 판은 파일 레일을 덮는 흰 면이 됐다(라이브 보고 2026-08-14 #64).
-    const fenced = raw
-      ? {
-          x: Math.max(raw.x, yard.x),
-          y: Math.max(raw.y, yard.y),
-          width: Math.max(0, Math.min(raw.right, yard.right) - Math.max(raw.x, yard.x)),
-          height: Math.max(0, Math.min(raw.bottom, yard.bottom) - Math.max(raw.y, yard.y)),
-        }
-      : null;
-    const rect =
-      fenced && fenced.width > 0 && fenced.height > 0
-        ? viewportBox(fenced, tab.viewport ?? null)
-        : null;
+      (watching || !tab.navFailure)
+    ) {
+      yard ??= stage.getBoundingClientRect();
+      paneRect = browserTabPlacementRect(tab, yard);
+    }
+    const hitDocked = dockedAskCovers(paneRect, dockedCard);
+    const rect = hitDocked ? null : paneRect;
+    const paneCovered = covered || hitDocked;
     // 아티팩트 페이지의 여는 시계는 판이 보이는 시간만 센다(t-59665 ⑤·⑧).
     if (tab.artifact) artifactOpenTick(tab, rect !== null && !document.hidden);
     // 프리셋도 열쇠의 일부 — 같은 몸에서 프리셋만 바뀐 판은 다시 놓여야 한다.
@@ -4039,14 +4095,18 @@ function syncBrowserPanes() {
     const place = rect
       ? { label, x: rect.x, y: rect.y, width: rect.width, height: rect.height, shown: true, ...(dress ? { watch: dress } : {}) }
       : { label, x: 0, y: 0, width: 1, height: 1, shown: false };
-    const shading = rect === null && artifactShadeWanted(tab, host, covered);
+    const shading = rect === null && artifactShadeWanted(tab, host, paneCovered);
     browserPlacing = browserPlacing.then(async () => {
-      if (shading && host._browserTab === tab && artifactShadeWanted(tab, host, browserCovered())) {
+      const liveCovered = browserCovered();
+      const liveDocked = liveCovered ? null : dockedAskCardRect();
+      const livePaneCovered = liveCovered || (hitDocked && dockedAskCovers(paneRect, liveDocked));
+      if (shading && host._browserTab === tab && artifactShadeWanted(tab, host, livePaneCovered)) {
         await layArtifactShade(tab, host);
       }
       const currentHost = groups.get(tab.pane)?.browserView;
       const stillControl = browserWorkspaceCanControl(tab);
-      const canShow = browserWorkspaceLive(tab, label) && !document.hidden && !browserCovered()
+      const blockedByDocked = place.shown && dockedAskCovers(place, liveDocked);
+      const canShow = browserWorkspaceLive(tab, label) && !document.hidden && !liveCovered && !blockedByDocked
         && browserSaid.get(label) === said
         && (place.watch ? !stillControl && browserWorkspaceWatchesLive(tab) : stillControl)
         && currentHost && !currentHost.hidden
@@ -4832,9 +4892,23 @@ listen("browser:agent-viewport", (event) => {
 /* The overlays' own doors stay untouched: watching the `hidden` attribute on
  * every scrim, the full-page views and the float is what keeps this feature
  * from owning a hook in every dialog. */
-const browserOverlayWatch = new MutationObserver(() => syncBrowserPanes());
+const browserAskScrim = el("ask-scrim");
+const browserOverlayWatch = new MutationObserver(syncBrowserPanes);
 for (const shade of browserShades) {
-  browserOverlayWatch.observe(shade, { attributes: true, attributeFilter: ["hidden"] });
+  browserOverlayWatch.observe(shade, { attributes: true, attributeFilter: ["hidden", "data-docked"] });
+}
+const browserAskCard = browserAskScrim?.querySelector(":scope > .permission");
+if (browserAskCard) {
+  const syncDockedAskPlacement = () => {
+    if (!browserAskScrim.hidden && isDockedAskShade(browserAskScrim)) syncBrowserPanes();
+  };
+  if (typeof ResizeObserver === "function") {
+    const watch = new ResizeObserver(syncDockedAskPlacement);
+    watch.observe(browserAskCard);
+    // The Computer Use band can move the card by changing only the scrim's padding.
+    watch.observe(browserAskScrim);
+  }
+  browserAskCard.addEventListener("animationend", syncDockedAskPlacement);
 }
 for (const page of ["space-view", "settings-view", "auto-view"]) {
   const held = el(page);
