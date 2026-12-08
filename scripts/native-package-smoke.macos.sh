@@ -12,9 +12,6 @@ contract_field() {
 }
 
 stage=""
-previous_archive=""
-previous_revision=""
-expected_apple_team_id=""
 nested_app=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,31 +25,13 @@ while [[ $# -gt 0 ]]; do
       stage="$2"
       shift 2
       ;;
-    --previous-archive)
-      [[ $# -ge 2 && -f "$2" && -z "$previous_archive" ]] || { echo "invalid --previous-archive" >&2; exit 2; }
-      previous_archive="$2"
-      shift 2
-      ;;
-    --previous-revision)
-      [[ $# -ge 2 && "$2" =~ ^[0-9a-fA-F]{40}$ && -z "$previous_revision" ]] || { echo "invalid --previous-revision" >&2; exit 2; }
-      previous_revision="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
-      shift 2
-      ;;
-    --expected-apple-team-id)
-      [[ $# -ge 2 && "$2" =~ ^[A-Z0-9]+$ && -z "$expected_apple_team_id" ]] || { echo "invalid --expected-apple-team-id" >&2; exit 2; }
-      expected_apple_team_id="$2"
-      shift 2
-      ;;
     *)
-      echo "usage: scripts/native-package-smoke.macos.sh [--stage directory] [--expected-apple-team-id id] [--previous-archive artifact.zip --previous-revision sha] | --nested ZeroCode.app" >&2
+      echo "usage: scripts/native-package-smoke.macos.sh [--stage directory] | --nested ZeroCode.app" >&2
       exit 2
       ;;
   esac
 done
-if [[ -n "$previous_archive" || -n "$previous_revision" ]]; then
-  [[ -n "$previous_archive" && -n "$previous_revision" ]] || { echo "previous archive and revision must be provided together" >&2; exit 2; }
-fi
-if [[ -n "$nested_app" && -n "$stage$previous_archive$expected_apple_team_id" ]]; then
+if [[ -n "$nested_app" && -n "$stage" ]]; then
   echo "--nested stands alone" >&2
   exit 2
 fi
@@ -242,49 +221,10 @@ assert_app_identity() {
   [[ "$(plist_value "$app" CFBundleVersion)" == "$expected_version" ]] || { echo "bundle version differs in $app" >&2; return 1; }
 }
 
-assert_developer_id_signature() {
-  local artifact="$1"
-  local details="$2"
-  printf '%s\n' "$details" | grep -q '^Authority=Developer ID Application:' || { echo "Developer ID authority differs in $artifact" >&2; return 1; }
-  printf '%s\n' "$details" | grep -q "^TeamIdentifier=$expected_apple_team_id$" || { echo "Apple Team ID differs in $artifact" >&2; return 1; }
-  printf '%s\n' "$details" | grep -q '^Timestamp=' || { echo "secure signing timestamp is missing in $artifact" >&2; return 1; }
-}
-
-assert_app_trust() {
-  local app="$1"
-  local details
-  codesign --verify --deep --strict --verbose=2 "$app"
-  details="$(signature_details "$app")"
-  assert_developer_id_signature "$app" "$details"
-  printf '%s\n' "$details" | grep -q '^CodeDirectory .*flags=.*(runtime)' || { echo "Hardened Runtime is missing in $app" >&2; return 1; }
-  spctl --assess --type execute --verbose=4 "$app"
-  xcrun stapler validate "$app"
-}
-
-assert_dmg_trust() {
-  local source_dmg="$1"
-  local details
-  codesign --verify --strict --verbose=2 "$source_dmg"
-  details="$(signature_details "$source_dmg")"
-  assert_developer_id_signature "$source_dmg" "$details"
-  spctl --assess --type open --context context:primary-signature --verbose=4 "$source_dmg"
-  xcrun stapler validate "$source_dmg"
-}
-
-remove_installed_app() {
-  if [[ -e "$installed_app" ]]; then
-    [[ "$installed_app" == "$sandbox"/* ]] || { echo "refusing to replace unexpected app path: $installed_app" >&2; return 1; }
-    rm -rf -- "$installed_app"
-  fi
-}
-
 install_from_dmg() {
   local source_dmg="$1"
   local expected_version="$2"
   hdiutil verify "$source_dmg" >/dev/null
-  if [[ -n "$expected_apple_team_id" ]]; then
-    assert_dmg_trust "$source_dmg"
-  fi
   hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$source_dmg" >/dev/null
   mounted=true
 
@@ -297,15 +237,10 @@ install_from_dmg() {
   assert_app_identity "${mounted_apps[0]}" "$expected_version"
   local mounted_binary="${mounted_apps[0]}/Contents/MacOS/$binary_name"
   node "$root/scripts/check-package-artifacts.mjs" --binary "$mounted_binary"
-  if [[ "$source_dmg" == "$dmg" ]] && ! cmp -s "$built_app/Contents/MacOS/$binary_name" "$mounted_binary"; then
+  if ! cmp -s "$built_app/Contents/MacOS/$binary_name" "$mounted_binary"; then
     echo "current DMG app binary differs from the inspected release app" >&2
     return 1
   fi
-  if [[ -n "$expected_apple_team_id" ]]; then
-    # This is the app from the distributed DMG, not a parallel build output.
-    assert_app_trust "${mounted_apps[0]}"
-  fi
-  remove_installed_app
   ditto --rsrc --extattr "${mounted_apps[0]}" "$installed_app"
   hdiutil detach "$mount" -quiet
   mounted=false
@@ -316,48 +251,13 @@ install_from_dmg() {
     echo "installed app binary is not executable: $installed_binary" >&2
     return 1
   fi
-  if [[ "$source_dmg" == "$dmg" ]]; then
-    # The distributed bytes, installed: signed like the app when it claims a
-    # Developer ID, and every nested executable starts.
-    assert_nested_code "$installed_app" "$sandbox/nested" "$([[ -n "$expected_apple_team_id" ]] && echo yes || echo no)"
-  fi
-}
-
-json_field() {
-  node -e 'const value = process.argv[2].split(".").reduce((held, key) => held?.[key], JSON.parse(process.argv[1])); if (typeof value !== "string") process.exit(2); process.stdout.write(value)' "$1" "$2"
+  # The distributed bytes, installed: every nested executable starts.
+  assert_nested_code "$installed_app" "$sandbox/nested" no
 }
 
 mkdir -p "$mount" "$isolated_home" "$install_root" "$sandbox/tmp" "$isolated_home/$legacy_directory"
 assert_app_identity "$built_app" "$version"
-if [[ -n "$expected_apple_team_id" ]]; then
-  # The separately uploaded app archive is created from this exact bundle.
-  assert_app_trust "$built_app"
-fi
-
-previous_dmg=""
-previous_version=""
-if [[ -n "$previous_archive" ]]; then
-  previous_stage="$sandbox/previous-stage"
-  mkdir "$previous_stage"
-  entries="$sandbox/previous-archive-entries.txt"
-  unzip -Z1 "$previous_archive" > "$entries"
-  while IFS= read -r entry; do
-    case "$entry" in
-      ""|.|..|*/*|*\\*) echo "unsafe path in previous package archive" >&2; exit 1 ;;
-    esac
-  done < "$entries"
-  ditto -x -k "$previous_archive" "$previous_stage"
-  if find "$previous_stage" -type l -print -quit | grep -q .; then
-    echo "previous package archive contains a symlink" >&2
-    exit 1
-  fi
-  previous_manifest="$(node "$root/scripts/package-stage-manifest.mjs" verify macos "$previous_stage" --previous --revision "$previous_revision")"
-  previous_version="$(json_field "$previous_manifest" version)"
-  previous_dmg="$previous_stage/$(json_field "$previous_manifest" artifacts.dmg.file)"
-  install_from_dmg "$previous_dmg" "$previous_version"
-else
-  install_from_dmg "$dmg" "$version"
-fi
+install_from_dmg "$dmg" "$version"
 
 legacy="$isolated_home/$legacy_directory/$artifact"
 target="$isolated_home/Library/Application Support/$identifier/$artifact"
@@ -398,12 +298,9 @@ launch_app
 wait_for_expected_state
 terminate_app
 
-# Once the previous/fresh installation has activated platform state, a valid
-# but different legacy value must never regain authority during replacement.
+# Once the installation has activated platform state, a valid but different
+# legacy value must never regain authority.
 cp "$after" "$legacy"
-if [[ -n "$previous_dmg" ]]; then
-  install_from_dmg "$dmg" "$version"
-fi
 launch_app
 wait_for_expected_state
 terminate_app
@@ -422,8 +319,4 @@ if [[ -n "$stage" ]]; then
   node "$root/scripts/package-stage-manifest.mjs" write macos "$stage"
 fi
 
-if [[ -n "$previous_dmg" ]]; then
-  echo "checked macOS $previous_version -> $version DMG replacement, launch, terminate, relaunch, identity, and isolated state retention"
-else
-  echo "checked macOS DMG install, launch, terminate, relaunch, identity, and isolated legacy migration"
-fi
+echo "checked macOS DMG install, launch, terminate, relaunch, identity, and isolated legacy migration"

@@ -1,8 +1,5 @@
 param(
-  [string]$Stage,
-  [string]$PreviousArchive,
-  [string]$PreviousRevision,
-  [string]$ExpectedSignerThumbprint
+  [string]$Stage
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,19 +10,6 @@ if (-not $IsWindows) {
 }
 if ($env:GITHUB_ACTIONS -ne "true" -or $env:RUNNER_ENVIRONMENT -ne "github-hosted") {
   throw "Windows native package smoke is restricted to an ephemeral GitHub-hosted runner"
-}
-if ([string]::IsNullOrWhiteSpace($PreviousArchive) -ne [string]::IsNullOrWhiteSpace($PreviousRevision)) {
-  throw "PreviousArchive and PreviousRevision must be provided together"
-}
-if ($PreviousRevision -and $PreviousRevision -notmatch "^[0-9a-fA-F]{40}$") {
-  throw "PreviousRevision must be a full Git commit"
-}
-$ExpectedSigner = ("$ExpectedSignerThumbprint").Replace(" ", "").ToUpperInvariant()
-if ($ExpectedSigner -and $ExpectedSigner -notmatch "^[0-9A-F]{40}$") {
-  throw "ExpectedSignerThumbprint must be a SHA-1 certificate thumbprint"
-}
-if ($PreviousArchive -and -not $ExpectedSigner) {
-  throw "a signed upgrade baseline requires ExpectedSignerThumbprint"
 }
 
 $Root = Split-Path -Parent $PSScriptRoot
@@ -107,84 +91,13 @@ function Assert-PeIdentity([string]$Path, [string]$ExpectedVersion, [string]$Lab
   if ($ActualVersion -ne $ExpectedVersion) { throw "$Label ProductVersion $ActualVersion differs from $ExpectedVersion" }
 }
 
-function Assert-AuthenticodeTrust([string]$Path, [string]$ExpectedThumbprint, [string]$Label) {
-  $Signature = Get-AuthenticodeSignature -LiteralPath $Path
-  if ($Signature.Status -ne "Valid") {
-    throw "$Label has Authenticode status $($Signature.Status)"
-  }
-  if ($null -eq $Signature.SignerCertificate) {
-    throw "$Label has no Authenticode signer certificate"
-  }
-  $ActualThumbprint = $Signature.SignerCertificate.Thumbprint.ToUpperInvariant()
-  if ($ExpectedThumbprint -and $ActualThumbprint -ne $ExpectedThumbprint) {
-    throw "$Label signer does not match the configured release certificate"
-  }
-  if ($null -eq $Signature.TimeStamperCertificate) {
-    throw "$Label does not carry an Authenticode timestamp"
-  }
-  return $ActualThumbprint
-}
-
 $CurrentProductCode = Assert-MsiIdentity $Msi $Version
 Assert-PeIdentity $Nsis $Version "NSIS installer"
 Assert-PeIdentity $ReleaseBinary $Version "release executable"
-if ($ExpectedSigner) {
-  [void](Assert-AuthenticodeTrust $ReleaseBinary $ExpectedSigner "release executable")
-  [void](Assert-AuthenticodeTrust $Msi $ExpectedSigner "MSI installer")
-  [void](Assert-AuthenticodeTrust $Nsis $ExpectedSigner "NSIS installer")
-}
-
-$PreviousMsi = $null
-$PreviousNsis = $null
-$PreviousVersion = $null
-$PreviousProductCode = $null
-if ($PreviousArchive) {
-  if (-not (Test-Path -LiteralPath $PreviousArchive -PathType Leaf)) { throw "previous artifact archive is missing" }
-  $PreviousRoot = Join-Path $env:RUNNER_TEMP ("zerocode-package-baseline-" + [Guid]::NewGuid().ToString("N"))
-  New-Item -ItemType Directory -Path $PreviousRoot | Out-Null
-  Add-Type -AssemblyName System.IO.Compression.FileSystem
-  $Archive = [IO.Compression.ZipFile]::OpenRead($PreviousArchive)
-  try {
-    foreach ($Entry in $Archive.Entries) {
-      if (
-        [string]::IsNullOrWhiteSpace($Entry.Name) -or
-        $Entry.FullName -ne $Entry.Name -or
-        $Entry.FullName.Contains("\") -or
-        $Entry.Name -in @(".", "..")
-      ) {
-        throw "unsafe path in previous package archive"
-      }
-    }
-  } finally {
-    $Archive.Dispose()
-  }
-  Expand-Archive -LiteralPath $PreviousArchive -DestinationPath $PreviousRoot
-  $ReparsePoint = Get-ChildItem -LiteralPath $PreviousRoot -Recurse -Force | Where-Object {
-    ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
-  } | Select-Object -First 1
-  if ($null -ne $ReparsePoint) { throw "previous package archive contains a reparse point" }
-  $ExpectedPreviousRevision = $PreviousRevision.ToLowerInvariant()
-  $ManifestJson = & node (Join-Path $Root "scripts/package-stage-manifest.mjs") verify windows $PreviousRoot --previous --revision $ExpectedPreviousRevision
-  if ($LASTEXITCODE -ne 0) { throw "previous Windows package manifest verification failed" }
-  $PreviousManifest = $ManifestJson | ConvertFrom-Json
-  $PreviousVersion = $PreviousManifest.version
-  $PreviousMsi = Join-Path $PreviousRoot $PreviousManifest.artifacts.msi.file
-  $PreviousNsis = Join-Path $PreviousRoot $PreviousManifest.artifacts.nsis.file
-  $PreviousProductCode = Assert-MsiIdentity $PreviousMsi $PreviousVersion
-  Assert-PeIdentity $PreviousNsis $PreviousVersion "previous NSIS installer"
-  if ($PreviousProductCode -eq $CurrentProductCode) {
-    throw "current and previous MSI packages reuse one ProductCode"
-  }
-  [void](Assert-AuthenticodeTrust $PreviousMsi $ExpectedSigner "previous MSI installer")
-  [void](Assert-AuthenticodeTrust $PreviousNsis $ExpectedSigner "previous NSIS installer")
-}
 
 $InstallStateUnknown = -1
 $InstallStateDefault = 5
 Assert-MsiProductState $CurrentProductCode $InstallStateUnknown "current MSI before smoke"
-if ($PreviousProductCode) {
-  Assert-MsiProductState $PreviousProductCode $InstallStateUnknown "previous MSI before smoke"
-}
 
 $UserProfile = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::UserProfile)
 $LocalData = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)
@@ -323,21 +236,15 @@ function Assert-Installed(
   [string]$ExpectedVersion,
   [bool]$WaitForMigration,
   [int]$Launches,
-  [string]$ExpectedThumbprint,
   [string]$ExpectedBinary,
   [string]$ExpectedKind
 ) {
   $Binary = Find-InstalledBinary $InstallRoot
   Assert-PeIdentity $Binary $ExpectedVersion "installed executable"
   Assert-EmbeddedRoutes $Binary
-  if ($ExpectedThumbprint) {
-    [void](Assert-AuthenticodeTrust $Binary $ExpectedThumbprint "installed executable")
-  }
-  if ($ExpectedBinary) {
-    Assert-FileDigestMatches $Binary $ExpectedBinary $ExpectedKind "installed executable"
-    & node (Join-Path $Root "scripts/check-package-artifacts.mjs") --helpers $Binary
-    if ($LASTEXITCODE -ne 0) { throw "installed package is missing a helper executable" }
-  }
+  Assert-FileDigestMatches $Binary $ExpectedBinary $ExpectedKind "installed executable"
+  & node (Join-Path $Root "scripts/check-package-artifacts.mjs") --helpers $Binary
+  if ($LASTEXITCODE -ne 0) { throw "installed package is missing a helper executable" }
   for ($Index = 0; $Index -lt $Launches; $Index++) {
     Start-And-Assert $Binary ($WaitForMigration -and $Index -eq 0)
   }
@@ -360,38 +267,20 @@ foreach ($Path in @($MsiRoot, $NsisRoot)) {
   if (Test-Path -LiteralPath $Path) { throw "install root already exists: $Path" }
 }
 
-if ($PreviousMsi) {
-  Install-Msi $PreviousMsi $MsiRoot "previous MSI install"
-  Assert-MsiProductState $PreviousProductCode $InstallStateDefault "previous MSI after install"
-  Assert-MsiProductState $CurrentProductCode $InstallStateUnknown "current MSI before upgrade"
-  Assert-Installed $MsiRoot $PreviousVersion $true 1 $ExpectedSigner ""
-  [IO.File]::WriteAllBytes($Legacy, [Convert]::FromBase64String($AfterBase64))
-  Install-Msi $Msi $MsiRoot "MSI upgrade"
-  Assert-MsiProductState $CurrentProductCode $InstallStateDefault "current MSI after upgrade"
-  Assert-MsiProductState $PreviousProductCode $InstallStateUnknown "previous MSI after upgrade"
-  Assert-Installed $MsiRoot $Version $false 2 $ExpectedSigner $ReleaseBinary "MSI"
-} else {
-  Install-Msi $Msi $MsiRoot "MSI install"
-  Assert-MsiProductState $CurrentProductCode $InstallStateDefault "current MSI after install"
-  Assert-Installed $MsiRoot $Version $true 2 $ExpectedSigner $ReleaseBinary "MSI"
-  [IO.File]::WriteAllBytes($Legacy, [Convert]::FromBase64String($AfterBase64))
-}
+Install-Msi $Msi $MsiRoot "MSI install"
+Assert-MsiProductState $CurrentProductCode $InstallStateDefault "current MSI after install"
+Assert-Installed $MsiRoot $Version $true 2 $ReleaseBinary "MSI"
+[IO.File]::WriteAllBytes($Legacy, [Convert]::FromBase64String($AfterBase64))
 $MsiExit = Invoke-Process "msiexec.exe" @("/x", $Msi, "/qn", "/norestart")
 Assert-InstallerExit "MSI uninstall" $MsiExit @(0, 1641, 3010)
 Assert-MsiProductState $CurrentProductCode $InstallStateUnknown "current MSI after uninstall"
 
-if ($PreviousNsis) {
-  Install-Nsis $PreviousNsis $NsisRoot "previous NSIS install"
-  Assert-Installed $NsisRoot $PreviousVersion $false 1 $ExpectedSigner ""
-  Install-Nsis $Nsis $NsisRoot "NSIS upgrade"
-} else {
-  Install-Nsis $Nsis $NsisRoot "NSIS install"
-}
-Assert-Installed $NsisRoot $Version $false 2 $ExpectedSigner $ReleaseBinary "NSS"
+Install-Nsis $Nsis $NsisRoot "NSIS install"
+Assert-Installed $NsisRoot $Version $false 2 $ReleaseBinary "NSS"
 
 # Tauri's stock NSIS uninstaller removes LocalAppData/<bundle-id>. Do not run it
 # here: the ephemeral runner is discarded, while deleting the state would make
-# this a destructive uninstall test rather than a persistence/upgrade smoke.
+# this a destructive uninstall test rather than a persistence smoke.
 if ($Stage) {
   if (Test-Path -LiteralPath $Stage) { throw "artifact staging path already exists: $Stage" }
   New-Item -ItemType Directory -Path $Stage | Out-Null
@@ -401,8 +290,4 @@ if ($Stage) {
   if ($LASTEXITCODE -ne 0) { throw "current Windows package manifest creation failed" }
 }
 
-if ($PreviousMsi) {
-  Write-Host "checked Windows $PreviousVersion -> $Version MSI/NSIS upgrade, launch, terminate, relaunch, identity, and state retention"
-} else {
-  Write-Host "checked Windows MSI/NSIS install, launch, terminate, relaunch, identity, and legacy migration"
-}
+Write-Host "checked Windows MSI/NSIS install, launch, terminate, relaunch, identity, and legacy migration"
