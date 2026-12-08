@@ -2,6 +2,7 @@
 //! - `<config_root>/bots/registry.json` via `atomic_file::write_atomically`
 //! - `<config_root>/bots/bots/<bot_id>/ROLE.md` sealed `0600` (`write_atomically_sealed`)
 //! - `<config_root>/bots/bots/<bot_id>/MEMORY.md` & `cursor.json`
+//! - `<config_root>/bots/pending_queue.json` sealed `0600`
 //! - `<config_root>/bots/channels/<channel_id>.jsonl` append-only log with 8 KiB
 //!   byte-boundary reverse chunk pagination (no `.idx` sidecar required)
 
@@ -13,13 +14,14 @@ use serde::Serialize;
 use zerocode_core::atomic_file::{write_atomically, write_atomically_sealed};
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
-    BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MemoryDocument, RoleDocument,
-    RoutineScheduler, TurnContextCursor,
+    BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MemoryDocument, QueuedHumanMessage,
+    QueuedMessageStatus, RoleDocument, RoutineScheduler, TurnContextCursor,
 };
 
 const BOTS_DIR: &str = "bots";
 const REGISTRY_FILE: &str = "registry.json";
 const ROUTINES_FILE: &str = "routines.json";
+const PENDING_QUEUE_FILE: &str = "pending_queue.json";
 const BOTS_SUBDIR: &str = "bots";
 const CHANNELS_SUBDIR: &str = "channels";
 const ROLE_FILE: &str = "ROLE.md";
@@ -100,7 +102,7 @@ fn ensure_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|err| format!("failed creating {}: {err}", dir.display()))
 }
 
-fn write_sealed_role(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -165,6 +167,81 @@ pub(crate) fn save_routines(
         .map_err(|err| format!("failed writing routines: {err}"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum QueueLoadWarning {
+    PreservedAside,
+    LeftUntouched,
+    RestartNotSaved,
+}
+
+/// Loads the queue and stops pending entries before it can be used.
+pub(crate) fn load_pending_human_queue(
+    config_root: &Path,
+) -> Result<(Vec<QueuedHumanMessage>, Option<QueueLoadWarning>), QueueLoadWarning> {
+    let path = bots_root(config_root).join(PENDING_QUEUE_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(QueueLoadWarning::LeftUntouched),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(_) => return Err(QueueLoadWarning::LeftUntouched),
+    }
+    let raw = fs::read(&path).map_err(|_| QueueLoadWarning::LeftUntouched)?;
+    let Ok(mut entries) = serde_json::from_slice::<Vec<QueuedHumanMessage>>(&raw) else {
+        return if preserve_corrupt_queue(&path).is_ok() {
+            Ok((Vec::new(), Some(QueueLoadWarning::PreservedAside)))
+        } else {
+            Err(QueueLoadWarning::LeftUntouched)
+        };
+    };
+    let mut changed = false;
+    for entry in &mut entries {
+        if entry.status == QueuedMessageStatus::Pending {
+            entry.status = QueuedMessageStatus::StoppedOnRestart;
+            changed = true;
+        }
+    }
+    let warning = (changed && save_pending_human_queue(config_root, &entries).is_err())
+        .then_some(QueueLoadWarning::RestartNotSaved);
+    Ok((entries, warning))
+}
+
+fn preserve_corrupt_queue(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let backup = path.with_file_name(format!("pending_queue.corrupt.{timestamp}.json"));
+    // Reserve the name before renaming so an earlier backup is never replaced.
+    drop(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)?,
+    );
+    if let Err(err) = fs::rename(path, &backup) {
+        let _ = fs::remove_file(backup);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn save_pending_human_queue(
+    config_root: &Path,
+    entries: &[QueuedHumanMessage],
+) -> Result<(), String> {
+    let dir = bots_root(config_root);
+    ensure_dir(&dir)?;
+    let bytes = serde_json::to_vec(entries)
+        .map_err(|err| format!("failed encoding pending bot messages: {err}"))?;
+    write_private_file(&dir.join(PENDING_QUEUE_FILE), &bytes)
+}
+
 /// Ensures default `ROLE.md` and `MEMORY.md` exist when creating a Bot.
 pub(crate) fn ensure_bot_docs(
     config_root: &Path,
@@ -181,7 +258,7 @@ pub(crate) fn ensure_bot_docs(
             _ => format!("# {}\n{}\n", bot.name, bot.summary),
         };
         let validated = RoleDocument::parse(&default_role).map_err(|err| err.to_string())?;
-        write_sealed_role(&role_path, validated.as_str().as_bytes())?;
+        write_private_file(&role_path, validated.as_str().as_bytes())?;
     }
 
     let mem_path = dir.join(MEMORY_FILE);
@@ -256,7 +333,7 @@ pub(crate) fn save_bot_docs(
     mem_doc.compact_to_budget(MAX_MEMORY_BYTES);
     let rendered_mem = mem_doc.render();
 
-    write_sealed_role(&dir.join(ROLE_FILE), validated_role.as_str().as_bytes())?;
+    write_private_file(&dir.join(ROLE_FILE), validated_role.as_str().as_bytes())?;
     write_atomically(&dir.join(MEMORY_FILE), rendered_mem.as_bytes())
         .map_err(|err| format!("failed writing MEMORY.md: {err}"))?;
 

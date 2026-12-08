@@ -15,11 +15,12 @@ pub mod zo_isolation;
 pub use memory::{
     CompiledTurnContext, MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, RoleDocument,
     SECTION_DECISIONS, SECTION_FACTS, SECTION_OPEN_THREADS, TurnContextCursor,
-    compile_turn_context,
+    compile_turn_context, compile_turn_context_for_session,
 };
 pub use model::{
     BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotWireKind,
-    ChannelMessage, ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN, MAX_BOTS, TurnFailure,
+    ChannelMessage, ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN, MAX_BOTS,
+    MAX_QUEUED_HUMAN_MESSAGES_PER_BOT, QueuedHumanMessage, QueuedMessageStatus, TurnFailure,
 };
 pub use relay::{
     DEFAULT_RESOURCE_LEASE_MS, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_RESOURCE_LOCKS,

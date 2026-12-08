@@ -26,11 +26,18 @@ const SHELL_I18N_CATALOGS: &str = super::support::I18N_CATALOGS;
 /// What the Bots window runs only by the person's own hand: a turn that
 /// starts a CLI on the person's accounts, a job stood up or switched on to
 /// run with nobody watching, an answer, a takeover and a removal.
-const PERSON_ONLY_BOTS_COMMANDS: [&str; 10] = [
+const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_auto_generate_draft",
     "bots_delete",
+    "bots_save_docs",
     "bots_send_message",
     "bots_peer_reply",
+    "bots_continue_relay",
+    "bots_stop_relay",
+    "bots_queue_enqueue",
+    "bots_queue_cancel",
+    "bots_queue_resume",
+    "bots_queue_clear",
     "bots_resolve_approval",
     "bots_take_control",
     "bots_routine_save",
@@ -76,7 +83,7 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
         "pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[",
     );
     let pressed: String = strip_comments(BOTS_JS).split_whitespace().collect();
-    for command in PERSON_ONLY_BOTS_COMMANDS {
+    for &command in PERSON_ONLY_BOTS_COMMANDS {
         let body = block_after(&code, &format!("fn {command}("));
         assert!(
             body.contains("hand: Hand<'_>,"),
@@ -91,9 +98,89 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
             "`{command}` is missing from PERSON_ONLY_COMMANDS (computer_use/self_surface.rs)"
         );
         assert!(
-            pressed.contains(&format!("invokePerson(\"{command}\""))
-                && !pressed.contains(&format!("invokeCmd(\"{command}\"")),
+            !pressed.contains(&format!("invokeCmd(\"{command}\""))
+                && pressed.contains(&format!("invokePerson(\"{command}\"")),
             "ui/bots/bots.js must press `{command}` through `invokePerson`, with the person's hand"
+        );
+    }
+}
+
+#[test]
+fn bots_relay_exposes_waiting_peers_and_person_only_controls() {
+    let code = shipped_bots_cmd();
+    for expected in [
+        "pub(crate) async fn bots_continue_relay(",
+        "pub(crate) async fn bots_stop_relay(",
+        "pending_relays:",
+        "discarded_relay_peers:",
+        "\"relay_paused\"",
+        "\"relay_discarded\"",
+        "\"relay_stopped\"",
+    ] {
+        assert!(
+            code.contains(expected),
+            "missing relay interface: {expected}"
+        );
+    }
+}
+
+#[test]
+fn bots_human_queue_exposes_controls_and_snapshots() {
+    let code = shipped_bots_cmd();
+    for expected in [
+        "pub(crate) async fn bots_queue_enqueue(",
+        "pub(crate) async fn bots_queue_cancel(",
+        "pub(crate) async fn bots_queue_resume(",
+        "pub(crate) async fn bots_queue_clear(",
+        "queued_messages:",
+        "\"queue_updated\"",
+    ] {
+        assert!(
+            code.contains(expected),
+            "missing queue interface: {expected}"
+        );
+    }
+}
+
+#[test]
+fn bots_bootstrap_can_warn_about_the_queue_without_stopping_delete_or_routines() {
+    let code = shipped_bots_cmd();
+    let bootstrap = block_after(&code, "fn bots_bootstrap(");
+    let delete = block_after(&code, "fn bots_delete(");
+    let routines = block_after(&code, "fn spawn_bots_routine_loop(");
+    assert!(
+        bootstrap.contains("queue_load_warning:"),
+        "bootstrap must return the queue warning"
+    );
+    for path in [bootstrap, delete, routines] {
+        let compact: String = path.split_whitespace().collect();
+        assert!(
+            compact.contains(".hydrate_human_queue(state.config_root());"),
+            "queue hydration must not abort this command or routine sweep"
+        );
+    }
+}
+
+#[test]
+fn bots_turn_finish_guard_always_emits_a_nonworking_mood() {
+    let code = shipped_bots_cmd();
+    let guard = block_after(&code, "impl Drop for TurnFinishGuard<'_>");
+    assert!(
+        guard.contains("kind: \"bot_mood\""),
+        "turn completion must emit mood even when there is no reply or queue change"
+    );
+    assert!(guard.contains("mood: Some(self.final_mood)"));
+}
+
+#[test]
+fn bots_human_queue_precedes_due_and_deferred_routines() {
+    for scheduler in [
+        "fn try_begin_routine_turn(",
+        "fn take_ready_deferred_routines(",
+    ] {
+        assert!(
+            block_after(BOTS_RUNTIME, scheduler).contains("has_queued_human_messages("),
+            "{scheduler} can dispatch a routine ahead of a human message"
         );
     }
 }
@@ -106,6 +193,12 @@ fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
     for command in [
         "bots_send_message",
         "bots_peer_reply",
+        "bots_continue_relay",
+        "bots_stop_relay",
+        "bots_queue_enqueue",
+        "bots_queue_cancel",
+        "bots_queue_resume",
+        "bots_queue_clear",
         "bots_auto_generate_draft",
     ] {
         let opens = format!("pub(crate) async fn {command}(");
@@ -323,8 +416,8 @@ fn an_antigravity_turn_checks_the_login_it_runs_as_after_the_wait() {
 #[test]
 fn collaboration_turns_read_the_saved_bot_and_say_why_one_did_not_run() {
     let code = shipped_bots_cmd();
-    let send = block_after(&code, "fn send_message_turn(");
-    let collaboration = block_after(send, "for peer_id in ");
+    let collaboration = block_after(&code, "fn run_relay_hops(");
+    assert!(collaboration.contains(".run_relay_window("));
     let read = collaboration
         .find("load_registry(")
         .expect("a collaboration turn runs on the bot list read before the first answer");

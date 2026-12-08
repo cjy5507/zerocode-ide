@@ -36864,27 +36864,23 @@ mod bot_turns {
                 compile_prompt_for_bot(root.path(), channel, bots, &bots[0].id, input, false, None)
                     .expect("compile turn prompt")
             };
-            let (cold, reanchored, memory_sent) = compile();
+            let (first, reanchored, memory_sent) = compile();
             assert!(reanchored && memory_sent);
-            let (warm, reanchored, memory_sent) = compile();
-            assert!(!reanchored && !memory_sent);
+            let (next, reanchored, memory_sent) = compile();
+            assert!(!reanchored && memory_sent);
+            assert_eq!(first.as_bytes(), next.as_bytes());
 
-            let cold_prefix = format!("{}\n\n[MEMORY]\n{}", docs.role_md, docs.memory_md);
+            let prefix = format!("{}\n\n[MEMORY]\n{}", docs.role_md, docs.memory_md);
             let history = format_channel_history(channel, &[], bots, 12_288);
             let suffix = format!("\n\n{history}\n\n[USER]\n{input}");
-            let cold_roster = cold
-                .strip_prefix(&cold_prefix)
+            let roster = first
+                .strip_prefix(&prefix)
                 .and_then(|rest| rest.strip_suffix(&suffix))
                 .expect("the role, memory, history, and input must keep the same bytes");
-            let warm_roster = warm
-                .strip_prefix(&docs.role_md)
-                .and_then(|rest| rest.strip_suffix(&suffix))
-                .expect("the warm turn starts with the same role bytes");
-            assert_eq!(warm_roster, cold_roster);
             if peer_count == 0 {
-                assert!(cold_roster.is_empty(), "no peers must add no bytes");
+                assert!(roster.is_empty(), "no peers must add no bytes");
             } else {
-                let roster = cold_roster
+                let roster = roster
                     .strip_prefix("\n\n")
                     .filter(|roster| roster.starts_with("[ROOM PEERS]\n"))
                     .expect("the peer roster goes after memory and before history");
@@ -36896,11 +36892,11 @@ mod bot_turns {
                 }
             }
             println!(
-                "ROOM_PEERS_BYTES peers={peer_count} baseline_cold={} cold={} warm={} added={} role={}",
-                cold_prefix.len() + suffix.len(),
-                cold.len(),
-                warm.len(),
-                cold_roster.len(),
+                "ROOM_PEERS_BYTES peers={peer_count} baseline={} first={} next={} added={} role={}",
+                prefix.len() + suffix.len(),
+                first.len(),
+                next.len(),
+                roster.len(),
                 docs.role_md.len(),
             );
         }

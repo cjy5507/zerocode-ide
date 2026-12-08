@@ -5,6 +5,7 @@
  * 4. Peer relay (`MAX_PEER_REPLIES = 2`), Take Control (`zerocode-hand: person`), docs save
  * 5. Dark, light, and 390px responsive overflow + 0 console/page errors + screenshots
  * 6. The main window (`ui/index.html`) on the window suites' own backend: its Bots button, 0 page errors
+ * 7. Room mentions, relay continuation, the human queue, and subscription routines in all five locales
  *
  *   node ui/tests/bots.mjs
  */
@@ -16,6 +17,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { createWindowServer, openWindowTestPage } from "./window-boot.mjs";
 
 const UI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -59,7 +61,461 @@ function expect(cond, msg) {
   if (!cond) failed.push(msg);
 }
 
+async function checkBotsCatalogs() {
+  const files = ["bots/bots.js", "bots/index.html", "index.html", "shell-workspace.js"];
+  const callers = (await Promise.all(files.map((file) => readFile(join(UI_ROOT, file), "utf8")))).join("\n");
+  const pattern = /(?:\bt\("|\bdata-i18n(?:-[a-z]+)?=")(bots\.[\w.]+)"/g;
+  const requested = new Set([...callers.matchAll(pattern)].map((match) => match[1]));
+  assert(requested.size > 0, "Bots locale check found no callers");
+  for (const locale of ["en", "es", "ja", "zh"]) {
+    const source = await readFile(join(UI_ROOT, `shell-i18n-${locale}.js`), "utf8");
+    const definitions = [...source.matchAll(/^\s*"(bots\.[\w.]+)":/gm)].map((match) => match[1]);
+    runInNewContext(source, {
+      registerI18nCatalog(code, words) {
+        assert(code === locale, `wrong catalog code in the ${locale} file`);
+        const keys = new Set(Object.keys(words).filter((key) => key.startsWith("bots.")));
+        const missing = [...requested].filter((key) => !words[key]?.trim());
+        const unused = [...keys].filter((key) => !requested.has(key));
+        assert(!missing.length && !unused.length, `${locale} Bots keys; missing: ${missing.join(", ")}; unused: ${unused.join(", ")}`);
+        assert(definitions.length === keys.size, `${locale} has duplicate Bots keys`);
+      },
+    });
+  }
+  console.log(`BOTS_I18N_OK keys=${requested.size} catalogs=4 missing=0 unused=0 duplicates=0`);
+}
+
+async function stageB2Case(page, baseUrl, name, run, extraQuery = "") {
+  try {
+    await page.goto(`${baseUrl}?stage-b2${extraQuery}`);
+    await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: 3000 });
+    await run();
+  } catch (err) {
+    expect(false, `Stage B-2 ${name}: ${err.message}`);
+  }
+}
+
+async function checkStageBDelta(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const info = page.locator("#last-compile-info");
+
+  await stageB2Case(page, baseUrl, "failed stream returns to Send", async () => {
+    await page.evaluate(() => {
+      Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "working" });
+    });
+    await composer.fill("흐르다가 실패하는 응답");
+    await send.click();
+    const stream = page.locator("#live-stream-banner");
+    await stream.waitFor();
+    assert(await send.isDisabled(), "Send must wait while the bot streams");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject(new Error("fixture stream failed")));
+    await info.filter({ hasText: "fixture stream failed" }).waitFor();
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    const ready = await send.isEnabled() && (await send.textContent()).trim() === "전송";
+    expect(ready, "Stage B delta: failed streaming Send must be enabled and say 전송");
+    expect(await stream.isHidden(), "Stage B delta: a failed stream must disappear");
+    expect(await page.locator('.bots-item[aria-selected="true"] [data-mood="idle"]').count() === 1, "Stage B delta: the failed bot must return to idle in the sidebar");
+    await composer.fill("@");
+    const mention = page.locator("#mention-popup").getByRole("option", { name: /^기획봇/ });
+    await mention.waitFor();
+    expect(await mention.getByText("대기 중", { exact: true }).count() === 1, "Stage B delta: the failed bot must return to idle in mentions");
+    if (ready) {
+      // Enter selects a mention while the menu is open. Dismiss it before testing Send.
+      await composer.press("Escape");
+      await page.locator("#mention-popup").waitFor({ state: "hidden" });
+      const retry = "Enter로 다시 보내기";
+      await composer.fill(retry);
+      await composer.press("Enter");
+      await page.waitForFunction((text) => {
+        const { counts, lastSendArgs } = window.__TEST_STATE__;
+        return counts.bots_send_message === 2 && lastSendArgs?.text === text;
+      }, retry);
+    }
+  });
+
+  await stageB2Case(page, baseUrl, "failed Send leaves a newer turn busy", async () => {
+    await page.evaluate(() => {
+      Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "thinking" });
+    });
+    await composer.fill("다른 차례가 뒤따르는 응답");
+    await send.click();
+    await page.locator("#live-stream-banner").waitFor();
+    await page.evaluate(() => {
+      const { deltaListener, pendingSend } = window.__TEST_STATE__;
+      const bot_id = "bot-research";
+      deltaListener({ kind: "bot_mood", bot_id, channel_id: "ch-main", mood: "failed" });
+      // This queued turn's event reaches the pane before the earlier send rejects.
+      deltaListener({ kind: "queued_turn_started", bot_id, channel_id: "ch-main", mood: "working" });
+      deltaListener({ kind: "turn_streaming", bot_id, channel_id: "ch-main", mood: "working" });
+      pendingSend.reject(new Error("earlier send failed"));
+    });
+    await info.filter({ hasText: "earlier send failed" }).waitFor();
+    await page.locator('.bots-item[aria-selected="true"] [data-mood="working"]').waitFor();
+    assert(await send.isDisabled(), "an earlier failure must not reset a newer turn's working mood");
+  });
+
+  await stageB2Case(page, baseUrl, "turn end delta clears a background stream", async () => {
+    const stream = page.locator("#live-stream-banner");
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-research", mood: "working", live_text: "실패할 응답",
+    }));
+    await stream.waitFor();
+    await page.evaluate(async () => {
+      window.__TEST_STATE__.deltaListener({ kind: "bot_mood", channel_id: "ch-main", bot_id: "bot-research", mood: "failed" });
+      await new Promise(requestAnimationFrame);
+    });
+    assert(await stream.isHidden() && await send.isEnabled(), "turn end mood must clear the stream and enable Send without a Send response");
+  });
+
+  await stageB2Case(page, baseUrl, "deadline notice names the skipped peer", async () => {
+    const note = page.locator("#relay-discarded-note");
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "relay_discarded", channel_id: "ch-main", reason: "deadline_expired", discarded_relay_peers: ["bot-reviewer"],
+    }));
+    await note.waitFor();
+    assert((await note.textContent()).includes("릴레이 시간이 지나") && (await note.textContent()).includes("@디자이너"), "a deadline notice must explain the timeout and name the skipped peer");
+  });
+
+  await stageB2Case(page, baseUrl, "preserved queue notice", async () => {
+    const warning = page.getByText("읽을 수 없는 대기 줄 파일은 따로 보관했습니다. 대기 줄을 비운 채 시작했습니다.", { exact: true });
+    assert(await warning.count() === 1 && await warning.isVisible(), "bootstrap must show one quiet notice for a preserved queue file");
+    assert(await page.locator("#queue-tray").isHidden(), "the queue starts empty after recovery");
+  }, "&queue-warning");
+
+  await stageB2Case(page, baseUrl, "document save requires a trusted event", async () => {
+    const save = page.locator("#btn-save-docs");
+    await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
+    await save.dispatchEvent("click");
+    const count = () => page.evaluate(() => window.__TEST_STATE__.counts.bots_save_docs ?? 0);
+    expect(await count() === 0, "Stage B delta: a synthetic click must not invoke bots_save_docs");
+    await save.click();
+    const hands = await page.evaluate(() => window.__TEST_STATE__.personHeadersSeen.filter(({ cmd }) => cmd === "bots_save_docs"));
+    expect(hands.length === 1 && hands[0].hand === "person", "Stage B delta: a real save click must pass the person hand header");
+  });
+}
+
+async function checkStageB2MentionsAndRelay(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const popup = page.locator("#mention-popup");
+  const options = popup.getByRole("option");
+  const card = page.locator("#relay-card");
+  const note = page.locator("#relay-discarded-note");
+  const research = page.getByRole("option", { name: /^기획봇/ });
+  const designer = page.getByRole("option", { name: /^디자이너/ });
+  const room = (name) => page.getByRole("option", { name: `#${name}`, exact: true });
+  const sendCount = () => page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message || 0);
+  const sendText = async (text) => {
+    await composer.fill(text);
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+  };
+
+  await stageB2Case(page, baseUrl, "mention autocomplete and routing", async () => {
+    const originalSends = await sendCount();
+    await composer.press("@");
+    assert(await popup.isVisible(), "typing @ must open the popup");
+    assert(await options.count() === 3, "@ must list all three workspace bots");
+    assert(await popup.getByText("대기 중", { exact: true }).count() === 3, "mention rows must show bot mood as text");
+    const [inputBox, popupBox] = await Promise.all([composer.boundingBox(), popup.boundingBox()]);
+    assert(popupBox.y + popupBox.height <= inputBox.y && popupBox.x === inputBox.x, "the popup must anchor above the textarea");
+    assert(await page.locator('html[lang="ko"][data-theme="dark"]').count() === 1, "the mention screenshot must be dark Korean");
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-b-mention-popup.png"), animations: "disabled" });
+
+    await composer.fill("@자이");
+    assert(await options.count() === 1 && (await options.textContent()).includes("디자이너"), "Korean substrings must filter the list");
+    await composer.press("Enter");
+    assert(await composer.inputValue() === "@디자이너 " && await popup.isHidden(), "Enter must select a Korean display name");
+    assert(await sendCount() === originalSends, "Enter in the popup must not send a message");
+    await composer.press("End");
+    await composer.press("Backspace");
+    await page.keyboard.insertText("가 ");
+    await composer.press("Enter");
+    await page.getByText("[bot-reviewer] live wire reply to: @디자이너가", { exact: true }).waitFor();
+    assert(await page.locator("#active-bot-name").textContent() === "디자이너", "send must select the first tagged bot");
+
+    await composer.fill("먼저 @STUD");
+    assert(await options.count() === 1 && (await options.textContent()).includes("Studio Bot"), "ASCII filtering must ignore case");
+    await composer.press("Tab");
+    assert(await composer.inputValue() === "먼저 @studio ", "Tab must use the ID for a display name with spaces");
+    await composer.fill("@REVIEWER");
+    assert(await options.count() === 1, "filtering must also match bot IDs");
+    await composer.press("Escape");
+    assert(await popup.isHidden() && await composer.inputValue() === "@REVIEWER", "Escape must dismiss without changing the draft");
+
+    await composer.fill("@");
+    await composer.press("ArrowDown");
+    assert(await options.nth(1).getAttribute("aria-selected") === "true", "ArrowDown must highlight the next option");
+    await composer.press("ArrowUp");
+    assert(await options.first().getAttribute("aria-selected") === "true", "ArrowUp must highlight the previous option");
+    await options.nth(2).click();
+    assert(await composer.inputValue() === "@studio ", "clicking an option must insert the mention without sending");
+
+    await sendText("먼저 @STUDIO 확인, 뒤에 @디자이너");
+    assert(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "studio", "the first valid explicit tag must win even mid-message");
+    await sendText("example@bot-research @bot-reviewer-extra @unknown");
+    assert(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "studio", "invalid tags must leave the selected bot unchanged");
+  });
+
+  await stageB2Case(page, baseUrl, "relay cards and notices", async () => {
+    assert(await card.count() === 1 && await card.isHidden(), "waiting relays must stay in their own rooms");
+    await room("ch-design").click();
+    assert((await card.textContent()).includes("@디자이너"), "a waiting relay must hydrate from bootstrap");
+    const stop = card.getByRole("button", { name: "멈추기" });
+    await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
+    await stop.dispatchEvent("click");
+    assert(!await page.evaluate(() => window.__TEST_STATE__.lastStopArgs), "a synthetic click must not stop the relay");
+    await stop.click();
+    await card.waitFor({ state: "hidden" });
+    assert(await page.evaluate(() => window.__TEST_STATE__.lastStopArgs.channel_id) === "ch-design", "stop must use channel_id");
+
+    await room("ch-main").click();
+    const pending = { channel_id: "ch-main", waiting_peer_ids: ["bot-reviewer", "studio"], total_replies_used: 2, max_replies: 2 };
+    await page.evaluate((pending_relay) => { window.__TEST_STATE__.nextSendOutcome = { pending_relay }; }, pending);
+    await sendText("두 봇의 의견을 알려 주세요.");
+    assert((await card.textContent()).includes("@디자이너, @Studio Bot"), "a send response alone must populate the relay card");
+    assert((await card.textContent()).includes("눌러서 이어가면 최대 2턴의 모델 사용량이 추가됩니다"), "the card must disclose the extra model usage");
+    const extend = card.getByRole("button", { name: "+2턴 이어가기", exact: true });
+    await extend.dispatchEvent("click");
+    assert(!await page.evaluate(() => window.__TEST_STATE__.lastContinueArgs), "a synthetic click must not continue the relay");
+    await extend.click();
+    assert(await card.getByRole("button", { name: "이어가는 중…" }).isDisabled() && await stop.isDisabled(), "relay controls must lock while continuing");
+    await page.getByText("디자이너의 릴레이 답변", { exact: true }).waitFor();
+    await page.evaluate(() => window.__TEST_STATE__.finishRelay());
+    await page.getByText("스튜디오의 릴레이 답변", { exact: true }).waitFor();
+    assert(await page.getByText("디자이너의 릴레이 답변", { exact: true }).count() === 1, "a reply delivered by both IPC and delta must appear once");
+    await extend.waitFor();
+    assert(await extend.isEnabled() && (await card.textContent()).includes("@기획봇"), "a continuation response must update the waiting peers");
+    assert(await page.evaluate(() => window.__TEST_STATE__.lastContinueArgs.channel_id) === "ch-main", "continue must use channel_id");
+
+    await page.evaluate((pending_relay) => window.__TEST_STATE__.deltaListener({ kind: "relay_paused", channel_id: "ch-main", pending_relay }), pending);
+    await card.getByText(/@디자이너, @Studio Bot/).waitFor();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.nextSendOutcome = { pending_relay: null, discarded_relay_peers: ["bot-reviewer", "studio"] };
+    });
+    await sendText("이전 응답은 기다리지 않아도 됩니다.");
+    assert(await card.isHidden() && (await note.textContent()).includes("이전 대기(@디자이너, @Studio Bot)를 비웠습니다"), "a new send must explain a discarded relay from its response");
+    await page.evaluate(async (pending_relay) => {
+      const { deltaListener } = window.__TEST_STATE__;
+      deltaListener({ kind: "relay_paused", channel_id: "ch-main", pending_relay });
+      deltaListener({ kind: "relay_discarded", channel_id: "ch-design", discarded_relay_peers: ["studio"] });
+      await new Promise(requestAnimationFrame);
+    }, pending);
+    assert(await card.isVisible() && !(await note.textContent()).includes("대기(@Studio Bot)"), "another room's discard must not change the visible room");
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "relay_discarded", channel_id: "ch-main", discarded_relay_peers: ["bot-reviewer"] }));
+    await note.filter({ hasText: /이전 대기\(@디자이너\)를 비웠습니다/ }).waitFor();
+    assert(await card.isHidden(), "an active room's discard delta must also hide its card");
+    const relayHands = await page.evaluate(() => window.__TEST_STATE__.personHeadersSeen.filter(({ cmd }) => ["bots_continue_relay", "bots_stop_relay"].includes(cmd)));
+    assert(relayHands.length === 2 && relayHands.every(({ hand }) => hand === "person"), "relay actions must use the person header");
+
+    // A queued turn can discard a paused relay while a continuation result is still in transit.
+    await page.evaluate((pending_relay) => window.__TEST_STATE__.deltaListener({ kind: "relay_paused", channel_id: "ch-main", pending_relay }), pending);
+    await extend.waitFor();
+    await extend.click();
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "relay_discarded", channel_id: "ch-main", discarded_relay_peers: ["studio"] }));
+    await card.waitFor({ state: "hidden" });
+    await page.evaluate(() => window.__TEST_STATE__.finishRelay());
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    assert(await card.isHidden(), "a late continuation result must not revive a relay that the queue discarded");
+  });
+
+  await stageB2Case(page, baseUrl, "send lock and stream cleanup", async () => {
+    await page.evaluate(() => { window.__TEST_STATE__.sendStreamOnly = true; });
+    await composer.fill("완료 이벤트가 없는 차례");
+    await send.click();
+    const stream = page.locator("#live-stream-banner");
+    await stream.getByText("응답을 쓰는 중", { exact: true }).waitFor();
+    const peerButton = page.locator("#btn-peer-relay");
+    const peerDisabled = await peerButton.isDisabled();
+    await peerButton.dispatchEvent("click");
+    expect(peerDisabled && await page.evaluate(() => !window.__TEST_STATE__.counts.bots_peer_reply), "Stage B-2: the relay button must be disabled and guarded under the room send lock");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    assert(await stream.isHidden() && await stream.locator("#live-stream-text").textContent() === "" &&
+      await stream.locator("#live-stream-sender").textContent() === "", "send finally must hide and clear the stream without a turn_completed or peer_reply delta");
+    await page.evaluate(async () => {
+      window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-design", bot_id: "bot-reviewer", mood: "working" });
+      await new Promise(requestAnimationFrame);
+    });
+    await sendText("@기획봇 @디자이너 의견을 모아 주세요.");
+    assert((await page.locator("#last-compile-info").textContent()).includes("@디자이너는 다른 차례에 응답 중입니다"), "a busy mentioned peer must get a quiet note");
+    await page.evaluate(() => { window.__TEST_STATE__.nextBotReply = "@디자이너에게 확인해 주세요."; });
+    await sendText("답안을 검토해 주세요.");
+    assert((await page.locator("#last-compile-info").textContent()).includes("@디자이너는 다른 차례에 응답 중입니다"), "a busy peer mentioned in the bot's reply must also get a note");
+  });
+
+  await stageB2Case(page, baseUrl, "stale failed draft", async () => {
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+    await composer.fill("이전 실패 초안");
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
+    await composer.fill("직접 다시 쓴 메시지");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject(new Error("Fixture send failure")));
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    assert(await composer.inputValue() === "직접 다시 쓴 메시지", "failure must not overwrite a new draft");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await designer.click();
+    await research.click();
+    assert(await composer.inputValue() === "", "a manual resend must clear the previous failed draft");
+  });
+}
+
+async function checkStageB2QueueAndRoutines(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const enqueue = page.getByRole("button", { name: "대기 줄에 올리기", exact: true });
+  const tray = page.locator("#queue-tray");
+  const notice = page.locator("#routine-subscription-note");
+  const research = page.getByRole("option", { name: /^기획봇/ });
+  const designer = page.getByRole("option", { name: /^디자이너/ });
+  const queueCommands = () => page.evaluate(() => window.__TEST_STATE__.queueCalls);
+  const waitForCount = (n) => tray.getByText(`대기 줄 ${n}/5`, { exact: true }).waitFor();
+  const pauseQueue = (status) => page.evaluate((status) => {
+    const { bootstrap, emitQueueUpdate } = window.__TEST_STATE__;
+    for (const item of bootstrap.queued_messages) {
+      if (item.bot_id === "bot-research") item.status = status;
+    }
+    emitQueueUpdate("bot-research");
+  }, status);
+
+  await stageB2Case(page, baseUrl, "manual queue controls and busy enqueue", async () => {
+    assert(await tray.isVisible(), "bootstrap must show the selected bot's stopped queue");
+    const usage = "대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.";
+    expect(await tray.getByText(usage, { exact: true }).isVisible(), "Stage B delta: the queue tray must disclose account usage");
+    await waitForCount(2);
+    const restarted = tray.getByText("재시작으로 멈춤 — 자동 실행 안 함", { exact: true });
+    await restarted.waitFor();
+    assert(await tray.getByText("#ch-design", { exact: true }).isVisible(), "a bot's queue must include items from its other rooms");
+    assert(await enqueue.isHidden(), "a stopped queue alone must not switch the composer to enqueue mode");
+    assert((await queueCommands()).length === 0, "bootstrap must not resume stopped items");
+    const resume = tray.getByRole("button", { name: "다시 보내기", exact: true });
+    const clear = tray.getByRole("button", { name: "모두 지우기", exact: true });
+    await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
+    await resume.dispatchEvent("click");
+    assert((await queueCommands()).length === 0 && await restarted.isVisible(), "a synthetic click must not resume the queue");
+    await page.evaluate(() => {
+      window.__TEST_STATE__.deltaListener({
+        kind: "relay_paused", channel_id: "ch-main",
+        pending_relay: { channel_id: "ch-main", waiting_peer_ids: ["bot-reviewer"], total_replies_used: 2, max_replies: 2 },
+      });
+    });
+    await page.locator("#relay-card").waitFor();
+    assert(await page.locator('html[lang="ko"][data-theme="dark"]').count() === 1, "the relay and queue screenshot must be dark Korean");
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-b-relay-and-queue.png"), animations: "disabled" });
+
+    await resume.press("Enter");
+    await restarted.waitFor({ state: "hidden" });
+    await waitForCount(2);
+    assert((await queueCommands()).some(({ cmd, args }) => cmd === "bots_queue_resume" && args.bot_id === "bot-research"), "resume must send bot_id for the selected bot");
+    await pauseQueue("paused_turn_failed");
+    await tray.getByText("앞 턴 실패로 일시정지", { exact: true }).waitFor();
+    await clear.click();
+    await tray.waitFor({ state: "hidden" });
+    assert((await queueCommands()).some(({ cmd, args }) => cmd === "bots_queue_clear" && args.bot_id === "bot-research"), "clear must send the selected bot_id");
+    await designer.click();
+    await waitForCount(1);
+    assert(await tray.getByText("디자이너의 다음 요청", { exact: true }).isVisible(), "clear must not affect another bot's queue");
+    await research.click();
+
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+    await composer.fill("첫 요청을 처리해 주세요.");
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
+    assert(await send.isDisabled() && await enqueue.isVisible(), "a channel send lock must offer queueing instead of plain Send");
+    expect(await page.locator("#composer-form").getByText(usage, { exact: true }).isVisible(), "Stage B delta: the enqueue action must disclose account usage even with an empty queue");
+    for (let n = 1; n <= 5; n += 1) {
+      await composer.fill(`후속 요청 ${n}`);
+      if (n === 1) await page.locator("#chk-force-reanchor").check();
+      await enqueue.click();
+      await waitForCount(n);
+      assert(await composer.inputValue() === "", `accepted queue item ${n} must clear the draft`);
+    }
+    const calls = await queueCommands();
+    const queued = calls.filter(({ cmd }) => cmd === "bots_queue_enqueue");
+    assert(queued.length === 5 && JSON.stringify(queued[0].args) === JSON.stringify({ channel_id: "ch-main", bot_id: "bot-research", text: "후속 요청 1", force_reanchor: true }) && !queued[1].args.force_reanchor, "enqueue must send the exact snake_case payload and reset the one-shot checkbox");
+    await composer.fill("후속 요청 6");
+    await composer.press("Enter");
+    assert(await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message) === 1, "Enter must not double-send a busy bot's message");
+    assert((await queueCommands()).length === calls.length, "Enter must not silently enqueue");
+    await enqueue.click();
+    await page.getByText("봇당 대기 줄은 최대 5개까지입니다", { exact: true }).waitFor();
+    assert(await composer.inputValue() === "후속 요청 6", "queue_full must leave the draft intact");
+    await waitForCount(5);
+    await tray.getByRole("button", { name: "취소", exact: true }).first().click();
+    await waitForCount(4);
+    assert((await queueCommands()).some(({ cmd, args }) => cmd === "bots_queue_cancel" && args.queue_id === "test-queue-1"), "cancel must send the chosen queue_id");
+    await pauseQueue("paused_takeover");
+    await tray.getByText("직접 제어로 일시정지", { exact: true }).waitFor();
+    assert(await resume.isVisible() && await clear.isVisible(), "takeover must show both manual controls");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    await enqueue.waitFor({ state: "hidden" });
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-design", bot_id: "bot-research", mood: "thinking" }));
+    await enqueue.waitFor();
+    assert(await send.isDisabled(), "a busy bot in another room must offer queueing without a local send lock");
+    assert((await queueCommands()).every(({ hand }) => hand === "person"), "every queue command must carry the person header");
+  });
+
+  await stageB2Case(page, baseUrl, "the routine subscription notice and locale changes", async () => {
+    const routineWords = "구독 계정으로 실행되는 루틴은 정해진 시각마다 구독 한도를 사용합니다";
+    assert(await notice.isVisible() && await notice.textContent() === routineWords, "a bot bound to the active subscription must disclose routine usage");
+    await designer.click();
+    assert(await notice.isHidden(), "a bot following an API key must not show the subscription notice");
+    await page.getByRole("option", { name: /^Studio Bot/ }).click();
+    assert(await notice.isHidden(), "a bot pinned to an inactive OAuth account cannot run on that subscription");
+
+    await designer.click();
+    await page.evaluate(() => {
+      const { bootstrap, accountsListener } = window.__TEST_STATE__;
+      bootstrap.accounts.find(({ is_system }) => is_system).active = false;
+      bootstrap.accounts.find(({ id }) => id === "fixture-subscription").active = true;
+      accountsListener({});
+    });
+    await notice.waitFor();
+    assert(await notice.textContent() === routineWords, "following a new IDE OAuth account must update the routine notice");
+    await research.click();
+    await composer.fill("@");
+    for (const [locale, idle] of [["en", "Idle"], ["es", "En espera"], ["ja", "待機中"], ["zh", "空闲"], ["ko", "대기 중"]]) {
+      await page.evaluate((locale) => {
+        const state = window.__TEST_STATE__;
+        state.settings.locale = locale;
+        state.settingsListener({ payload: { keys: ["locale"] } });
+      }, locale);
+      await page.locator(`html[lang="${locale}"]`).waitFor();
+      await page.locator("#mention-popup").getByText(idle, { exact: true }).first().waitFor();
+      assert(((await notice.textContent()) === routineWords) === (locale === "ko"), `the routine notice must show ${locale} words`);
+      assert(((await tray.textContent()).includes("대기 줄 2/5")) === (locale === "ko"), `the queue tray must show ${locale} words`);
+    }
+    await composer.press("Escape");
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.settings.theme = "light";
+      state.settingsListener({ payload: { keys: ["theme"] } });
+      state.deltaListener({ kind: "relay_paused", channel_id: "ch-main", pending_relay: {
+        channel_id: "ch-main", waiting_peer_ids: ["bot-reviewer"], total_replies_used: 2, max_replies: 2,
+      } });
+    });
+    await page.locator('html[data-theme="light"]').waitFor();
+    await page.locator("#relay-card").waitFor();
+    try {
+      await page.setViewportSize({ width: 320, height: 320 });
+      const queueStop = tray.getByRole("button", { name: "모두 지우기" });
+      await queueStop.scrollIntoViewIfNeeded();
+      const stage = await page.locator(".bots-stage").evaluate((el) => ({ width: el.clientWidth, scrollWidth: el.scrollWidth }));
+      assert(stage.width === stage.scrollWidth, "relay and queue must not cause horizontal overflow at 320 px");
+      await composer.scrollIntoViewIfNeeded();
+      await composer.fill("@디자");
+      const suggestion = page.locator("#mention-popup").getByRole("option").first();
+      await suggestion.click();
+      assert(await composer.inputValue() === "@디자이너 ", "light-theme mention controls must stay reachable in a short, narrow pane");
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
+  });
+}
+
 async function main() {
+  await checkBotsCatalogs();
   await mkdir(SCREENSHOT_DIR, { recursive: true });
   const chromium = await loadChromium();
 
@@ -221,7 +677,34 @@ async function main() {
       settings: { theme: "dark", locale: "ko", system_locale: "ko" },
     };
 
-    if (new URLSearchParams(window.location.search).has("empty")) {
+    const query = new URLSearchParams(window.location.search);
+    const stageB2 = query.has("stage-b2");
+    if (stageB2) {
+      const [research, designer] = state.bootstrap.registry.bots;
+      Object.assign(research, { name: "기획봇", summary: "요구 사항을 검토합니다." });
+      Object.assign(designer, { name: "디자이너", summary: "화면 구성을 제안합니다." });
+      state.bootstrap.registry.bots.push({ ...designer, id: "studio", name: "Studio Bot", summary: "시안을 비교합니다.", binding: { ...designer.binding, account_id: "fixture-subscription" } });
+      Object.assign(state.bootstrap.accounts[0], { id: "", is_system: true, short_id: "api-key", label: "예제 API 계정", auth_kind: "api-key" });
+      Object.assign(state.bootstrap.accounts[1], { label: "예제 구독 계정", short_id: "", auth_kind: "oauth" });
+      state.bootstrap.accounts.push({ provider: "codex", id: "fixture-subscription", label: "예제 구독 프로필", signed_in: true, active: false, auth_kind: "oauth" });
+      state.bootstrap.approvals = [];
+      state.bootstrap.recent_page.messages[0].text = "초안을 읽었습니다. 화면 구성부터 함께 검토해 볼까요?";
+      state.bootstrap.routines[0].spec.prompt = "새 시안 확인";
+      state.bootstrap.pending_relays = [{ channel_id: "ch-design", waiting_peer_ids: ["bot-reviewer"], total_replies_used: 2, max_replies: 2 }];
+      state.bootstrap.queued_messages = [
+        { id: "saved-1", bot_id: research.id, channel_id: "ch-main", text: "시안 두 가지를 비교해 주세요.", status: "stopped_on_restart" },
+        { id: "saved-2", bot_id: research.id, channel_id: "ch-design", text: "작은 화면에서 버튼 위치를 다시 확인해 주세요.", status: "stopped_on_restart" },
+        { id: "saved-3", bot_id: designer.id, channel_id: "ch-main", text: "디자이너의 다음 요청", status: "pending" },
+      ].map((item, index) => ({ ...item, force_reanchor: false, created_ms: 1700000100000 + index }));
+      state.queueCalls = [];
+      state.nextQueueId = 0;
+      state.emitQueueUpdate = (bot_id) => state.deltaListener({ kind: "queue_updated", bot_id, queued_messages: structuredClone(state.bootstrap.queued_messages) });
+    }
+    if (query.has("queue-warning")) {
+      state.bootstrap.queue_load_warning = "preserved_aside";
+      state.bootstrap.queued_messages = [];
+    }
+    if (query.has("empty")) {
       state.bootstrap.registry.bots = [];
       state.bootstrap.recent_page.messages = [];
       state.bootstrap.approvals = [];
@@ -244,8 +727,12 @@ async function main() {
       },
       async invoke(cmd, args = {}, opts = {}) {
         state.counts[cmd] = (state.counts[cmd] || 0) + 1;
-        if (opts?.headers?.["zerocode-hand"]) {
-          state.personHeadersSeen.push({ cmd, hand: opts.headers["zerocode-hand"] });
+        const hand = opts?.headers?.["zerocode-hand"];
+        if (hand) state.personHeadersSeen.push({ cmd, hand });
+        const queueAction = cmd.startsWith("bots_queue_");
+        if (queueAction) state.queueCalls.push({ cmd, args, hand });
+        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay" || cmd === "bots_save_docs") {
+          if (hand !== "person") throw { code: "human_hand_required" };
         }
         switch (cmd) {
           case "bots_bootstrap":
@@ -321,8 +808,11 @@ async function main() {
             return { ...registered, ...args.draft, updated_at_ms: Date.now() };
           }
           case "bots_send_message": {
-            const relayToReviewer = args.text.includes("@bot-reviewer");
+            state.lastSendArgs = args;
+            const relayToReviewer = !stageB2 && args.text.includes("@bot-reviewer");
             const holdSend = state.holdSendForBot === args.bot_id;
+            const streamOnly = state.sendStreamOnly;
+            state.sendStreamOnly = false;
             if (holdSend) state.holdSendForBot = null;
             const waitForRelease = async () => {
               try {
@@ -339,12 +829,17 @@ async function main() {
               channel_id: args.channel_id,
               sender_id: args.bot_id,
               kind: "bot",
-              text: `[${args.bot_id}] live wire reply to: ${args.text}`,
+              text: state.nextBotReply ?? `[${args.bot_id}] live wire reply to: ${args.text}`,
               reply_to_seq: now,
               created_at_ms: now + 1,
             };
+            state.nextBotReply = null;
             // Simulate real Tauri event race: live_text streaming then turn_completed BEFORE IPC resolves
-            if (state.deltaListener) {
+            if (streamOnly) {
+              state.deltaListener({ kind: "turn_streaming", channel_id: args.channel_id, bot_id: args.bot_id, mood: state.sendStreamMood, live_text: "응답을 쓰는 중" });
+              state.sendStreamMood = undefined;
+              await waitForRelease();
+            } else if (state.deltaListener) {
               state.deltaListener({
                 kind: "turn_streaming",
                 bot_id: args.bot_id,
@@ -384,6 +879,8 @@ async function main() {
             }
             // Keep the relay result pending so the test can check the event before IPC resolves.
             if (holdSend && relayToReviewer) await waitForRelease();
+            const relayOutcome = state.nextSendOutcome;
+            state.nextSendOutcome = null;
             return {
               human_message: {
                 seq: now,
@@ -398,8 +895,52 @@ async function main() {
               binding_mode: "multiplexed",
               reanchored: Boolean(args.force_reanchor),
               dynamic_memory_sent: Boolean(args.force_reanchor),
+              pending_relay: null,
+              discarded_relay_peers: [],
+              ...relayOutcome,
             };
           }
+          case "bots_continue_relay": {
+            state.lastContinueArgs = args;
+            const now = Date.now();
+            const peer_replies = [
+              ["bot-reviewer", "디자이너의 릴레이 답변"], ["studio", "스튜디오의 릴레이 답변"],
+            ].map(([sender_id, text], index) => ({
+              seq: now + index, channel_id: args.channel_id, kind: "peer_relay", sender_id, text, created_at_ms: now,
+            }));
+            state.deltaListener({ kind: "peer_reply", message: peer_replies[0] });
+            await new Promise((resolve) => { state.finishRelay = resolve; });
+            return {
+              peer_replies,
+              pending_relay: { channel_id: args.channel_id, waiting_peer_ids: ["bot-research"], total_replies_used: 4, max_replies: 4 },
+            };
+          }
+          case "bots_stop_relay":
+            state.lastStopArgs = args;
+            state.deltaListener({ kind: "relay_stopped", channel_id: args.channel_id });
+            return null;
+          case "bots_queue_enqueue": {
+            const items = state.bootstrap.queued_messages.filter((item) => item.bot_id === args.bot_id);
+            if (items.length === 5) throw { code: "queue_full", max: 5 };
+            const item = { ...args, id: `test-queue-${++state.nextQueueId}`, status: items[0]?.status ?? "pending", created_ms: Date.now() };
+            state.bootstrap.queued_messages.push(item);
+            state.emitQueueUpdate(args.bot_id);
+            return item;
+          }
+          case "bots_queue_cancel":
+            state.bootstrap.queued_messages = state.bootstrap.queued_messages.filter((item) => item.id !== args.queue_id);
+            state.emitQueueUpdate(null);
+            return true;
+          case "bots_queue_resume":
+            for (const item of state.bootstrap.queued_messages) {
+              if (item.bot_id === args.bot_id) item.status = "pending";
+            }
+            state.emitQueueUpdate(args.bot_id);
+            return true;
+          case "bots_queue_clear":
+            state.bootstrap.queued_messages = state.bootstrap.queued_messages.filter((item) => item.bot_id !== args.bot_id);
+            state.emitQueueUpdate(args.bot_id);
+            return true;
           case "bots_delete":
             state.bootstrap.registry.bots = state.bootstrap.registry.bots.filter((bot) => bot.id !== args.bot_id);
             return null;
@@ -1026,7 +1567,7 @@ async function main() {
   const waitForSendEnabled = () => page.locator("#btn-send:not([disabled])").waitFor();
   await research.click();
   await holdResearch();
-  await composer.fill("@bot-reviewer check the response");
+  await composer.fill("@bot-research ask @bot-reviewer to check the response");
   await send.click();
   await page.getByText("Reviewer follow-up", { exact: true }).waitFor();
   await waitForPendingSend();
@@ -1528,6 +2069,11 @@ async function main() {
   await page.fill("#form-bot-name", "테스트 리뷰어");
   assert(await page.inputValue("#form-bot-id") === "bot-2", "fallback IDs must skip bot-1 while a routine still references it");
   await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  page.setDefaultTimeout(3500);
+  await checkStageB2MentionsAndRelay(page, baseUrl);
+  await checkStageB2QueueAndRoutines(page, baseUrl);
+  await checkStageBDelta(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();
