@@ -12,9 +12,7 @@ if [[ ${1:-} == --observe ]]; then
     /usr/bin/log stream --timeout 1m --level debug --style compact --predicate "$predicate" \
         > "$out/sandbox.log" 2> "$out/sandbox.stderr" &
     observer=$!
-    # Allow time for the live subscription to start. The test calibrates both
-    # operations in every trial, so a late subscription cannot produce a pass.
-    sleep 2
+    # Each sandboxed parent waits for both of its control events before spawning Zo.
     proof_rc=0
     "$@" > "$out/proof.log" 2>&1 || proof_rc=$?
     early_exit=0
@@ -39,6 +37,7 @@ script=$(cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")
 cd -- "$1"
 out=$(mktemp -d /tmp/measure-bots-zo.XXXXXXXX)
 trap 'rm -rf -- "$out"' EXIT
+out=$(cd -- "$out" && pwd -P)
 # Cargo splits the runner into words. Use a path without spaces even when the
 # checkout path has them. Observe only the test run, after compilation.
 ln -s "$script" "$out/observe"
@@ -106,6 +105,8 @@ for case, zo, parent, port, person in records:
           f" Parent controls: network-outbound {int(network_control)}/1; file-read {int(file_control)}/1.")
     for operation, target in network + files:
         print(f"  {operation}: {target}")
+    if not (network_control and file_control):
+        print(f"  Captured sandbox events for parent PID {parent}: {events[parent]!r}")
     network_denials += len(network)
     file_denials += len(files)
 

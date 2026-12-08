@@ -172,6 +172,9 @@ fn hostile_parent(person: &Path, canary: &str) -> Command {
     fs::write(config.join("settings.json"), json!({"providers": poison}).to_string()).unwrap();
     let mut child = Command::new("/usr/bin/sandbox-exec");
     child.env_clear().env("ZO_CUSTOM_PROVIDERS", poison.to_string());
+    if let Some(dir) = env::var_os("BOT_ZO_MEASURE_DIR") {
+        child.env("BOT_ZO_MEASURE_DIR", dir);
+    }
         for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ZO_SESSION_ROOT", "ZO_STATE_DIR"] {
             child.env(key, person);
         }
@@ -201,16 +204,43 @@ fn closed_loopback() -> SocketAddr {
     closed
 }
 
+async fn check_parent_controls(credentials: &Path, forbidden: SocketAddr) {
+    // The live stream can miss a sandboxed process's first denials. Require
+    // both events from this PID before starting the measured Zo process.
+    let stream = env::var_os("BOT_ZO_MEASURE_DIR").map(|dir| PathBuf::from(dir).join("sandbox.log"));
+    let parent = format!("({}) deny(", std::process::id());
+    let port = forbidden.port().to_string();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert_eq!(fs::OpenOptions::new().write(true).open(credentials).unwrap_err().kind(), ErrorKind::PermissionDenied);
+    loop {
+        assert_eq!(fs::read(credentials).unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(TcpStream::connect_timeout(&forbidden, Duration::from_secs(1)).unwrap_err().kind(), ErrorKind::PermissionDenied);
+        let Some(stream) = &stream else { return; };
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let log = fs::read_to_string(stream).unwrap();
+        let mut read = false;
+        let mut network = false;
+        for (operation, target) in log.lines().filter_map(|line| {
+            let (_, denial) = line.split_once(&parent)?;
+            let (_, event) = denial.split_once(") ")?;
+            event.split_once(' ')
+        }) {
+            read |= operation.starts_with("file-read") && Path::new(target) == credentials;
+            network |= operation == "network-outbound" && target.rsplit(':').next() == Some(port.as_str());
+        }
+        if read && network { return; }
+        assert!(Instant::now() < deadline,
+            "live log missed controls for parent PID {}: file-read={read}, network-outbound={network}", std::process::id());
+    }
+}
+
 async fn run_turn(case: &str) {
     let root = PathBuf::from(env::var_os("BOT_ZO_PROOF_ROOT").unwrap());
     let person = PathBuf::from(env::var_os("HOME").unwrap());
     let credentials = person.join(".zo/credentials.json");
-    // Positive controls for the OS restrictions: even this parent cannot
-    // read or write the fake credentials, or connect to a third local port.
-    assert_eq!(fs::read(&credentials).unwrap_err().kind(), ErrorKind::PermissionDenied);
-    assert_eq!(fs::OpenOptions::new().write(true).open(&credentials).unwrap_err().kind(), ErrorKind::PermissionDenied);
     let forbidden = env::var("BOT_ZO_FORBIDDEN").unwrap().parse().unwrap();
-    assert_eq!(TcpStream::connect_timeout(&forbidden, Duration::from_secs(1)).unwrap_err().kind(), ErrorKind::PermissionDenied);
+    check_parent_controls(&credentials, forbidden).await;
 
     let endpoint = env::var("BOT_ZO_ENDPOINT").unwrap();
     let prepared = prepare_isolated_bot_zo_env(&root.join(case), BotZoEndpoint {
@@ -247,7 +277,7 @@ async fn run_turn(case: &str) {
         .spawn()
         .unwrap();
     // The external log measurement correlates kernel events by the audited PID
-    // embedded in their message. The test never reads the unified log.
+    // embedded in their message.
     println!("proof pid: case={case} zo={} parent={} forbidden={forbidden} person={}",
         child.id().unwrap(), std::process::id(), person.display());
     child.stdin.take().unwrap().write_all(b"Reply with the fixture answer.").await.unwrap();
