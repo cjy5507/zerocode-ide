@@ -899,6 +899,9 @@ struct Ui {
     /// The session's `run_in_background` shells still running — the idle
     /// footer and the turn's end read it (t-158340). Rebound with `registry`.
     background_shells: runtime::task_registry::LiveBackgroundProcessCount,
+    /// The session's task registry, where the Alt+A overview reads a shell's
+    /// command and log (t-167212). Rebound with `registry`.
+    tasks: std::sync::Arc<runtime::task_registry::TaskRegistry>,
     /// `/status`가 턴 중에도 세션 borrow 없이 읽는 지속 목표 두 행.
     goal: String,
     autonomous: String,
@@ -1950,6 +1953,12 @@ impl Ui {
 
     fn draw_with_queue(&mut self, pending_blocks: impl FnOnce() -> usize) {
         self.poll_session_scan();
+        // An open Alt+A list reads the session's shells again (t-167212): the
+        // idle loop draws each second while one runs, so its time and output
+        // move then, and no timer of its own is armed.
+        if let Some(overview) = self.agents_mut() {
+            overview.tend_shells();
+        }
         // The interrupt hint says what Esc does to running helpers (t-11354).
         self.pending_input
             .set_running_agents(tools::background_agent_count());
@@ -4002,9 +4011,14 @@ impl Ui {
             return;
         }
         self.subagent_progress.clone_from(&progress);
+        let shells = agents::ShellSource {
+            live: self.background_shells.clone(),
+            tasks: std::sync::Arc::clone(&self.tasks),
+        };
         self.overlay = Some(ViewportOverlay::Agents(Box::new(agents::Overview::new(
             progress,
             std::sync::Arc::clone(&self.registry),
+            shells,
         ))));
     }
 
@@ -6959,6 +6973,7 @@ impl App {
                 session_opening: None,
                 registry: session.registry(),
                 background_shells: session.background_shells(),
+                tasks: session.tasks(),
                 goal: status.goal,
                 autonomous: status.autonomous,
                 loops: status.loops,
@@ -8306,6 +8321,7 @@ impl App {
                 self.ui.session_id = self.session().handle.id.clone();
                 self.ui.registry = self.session().registry();
                 self.ui.background_shells = self.session().background_shells();
+                self.ui.tasks = self.session().tasks();
                 // A new chat is an empty conversation: its page, when the look
                 // has one, and the session it leaves says its last word first.
                 let start_page = super::style::current().start_page;
@@ -8499,6 +8515,7 @@ impl App {
                 self.ui.session_id = self.session().handle.id.clone();
                 self.ui.registry = self.session().registry();
                 self.ui.background_shells = self.session().background_shells();
+                self.ui.tasks = self.session().tasks();
                 self.session_card();
                 self.replay_history();
                 // 옛 세션의 요약은 **재생 뒤**에 선다 — codex
@@ -9648,6 +9665,7 @@ fn test_ui() -> Ui {
         session_opening: None,
         registry: tools::AgentRegistry::at_root_for_tests("session-test", std::path::Path::new("/tmp")),
         background_shells: runtime::task_registry::LiveBackgroundProcessCount::default(),
+        tasks: std::sync::Arc::default(),
         goal: String::new(),
         autonomous: String::new(),
         loops: String::new(),

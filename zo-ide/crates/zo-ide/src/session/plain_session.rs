@@ -1287,6 +1287,13 @@ impl PlainSession {
         self.tasks.live_background_process_count(Some(&self.handle.id))
     }
 
+    /// This session's task registry — where the Alt+A overview reads a
+    /// background shell's command and log (t-167212).
+    #[must_use]
+    pub(crate) fn tasks(&self) -> Arc<runtime::task_registry::TaskRegistry> {
+        Arc::clone(&self.tasks)
+    }
+
     #[must_use]
     pub fn effort(&self) -> Option<Effort> {
         self.effort

@@ -6508,6 +6508,167 @@ async fn e2e_a_background_bash_completes_as_the_foreground_ran_cell() {
     );
 }
 
+/// The visible rows of a `rows`-row pane once `ready` holds for them — what a
+/// person sees, asked again until it does.
+fn wait_for_rows(run: &mut PtyRun, rows: u16, mut ready: impl FnMut(&[String]) -> bool) -> Vec<String> {
+    let mut seen = Vec::new();
+    run.wait_until(0, TEST_TIMEOUT, |bytes| {
+        let mut screen = Screen::new(usize::from(rows));
+        screen.feed(bytes);
+        let visible = screen.visible();
+        let held = ready(&visible);
+        if held {
+            seen = visible;
+        }
+        held
+    });
+    seen
+}
+
+fn shows(rows: &[String], words: &str) -> bool {
+    rows.iter().any(|row| row.contains(words))
+}
+
+/// Every file under `dir`, read as text.
+fn texts_under(dir: &std::path::Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(texts_under(&path));
+        } else if let Ok(bytes) = fs::read(&path) {
+            found.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    found
+}
+
+/// A shell the model left running opens from the helpers' list (t-167212).
+/// The run list under the prompt said `$ shell background bash` and nothing
+/// more, and nothing opened it. The bottom row names the key; `←` on the
+/// empty prompt lists the shell by its command; Enter shows how long it has
+/// run and the end of its output; Esc goes back to the list and Esc again
+/// closes it. The output is drawn on the screen only: the session's record
+/// never holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_background_shell_opens_from_the_helpers_list_on_the_end_of_its_output() {
+    const ROWS: u16 = 40;
+    // Prints words its own text does not hold, so only the page can show
+    // them; outlasts every wait below, and ends by itself should zo die unasked.
+    const COMMAND: &str = "printf 'shell-out-%s\\n' 1 2; sleep 40";
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::background_bash(COMMAND, "### Done\n\n- printer started\n")
+        .await
+        .expect("start background bash script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Start the printer\r").expect("send prompt");
+    run.wait_for_history_row("printer started", TEST_TIMEOUT);
+    run.wait_for_screen("1 shell running", usize::from(ROWS), TEST_TIMEOUT);
+
+    run.send(b"\x1b[D").expect("press left on the empty prompt");
+    let list = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Running shells"));
+    assert!(
+        list.iter().any(|row| row.contains(&format!("1. $ {COMMAND}")) && row.trim_end().ends_with("running")),
+        "the list holds the shell by its command: {list:#?}"
+    );
+
+    run.send(b"\r").expect("open the shell");
+    let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "shell-out-2"));
+    assert!(page.iter().any(|row| row.trim() == COMMAND), "the page is titled by the command: {page:#?}");
+    assert!(
+        page.iter().any(|row| row.trim_start().starts_with("shell · ") && row.trim_end().ends_with(" · running")),
+        "the page says how long the shell has run, and that it runs: {page:#?}"
+    );
+    assert!(shows(&page, "shell-out-1"), "the output's earlier line stands above: {page:#?}");
+    assert!(shows(&page, "esc back"), "the page says how to leave it: {page:#?}");
+
+    run.send(b"\x1b").expect("back to the list");
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Running shells") && !shows(rows, "shell-out-2"));
+    run.send(b"\x1b").expect("close the list");
+    let closed = wait_for_rows(&mut run, ROWS, |rows| !shows(rows, "Running shells") && shows(rows, "1 shell running"));
+    assert!(
+        closed.iter().any(|row| row.trim_end().ends_with("$ 1 shell running · alt+a to view")),
+        "the bottom row names the key that opens the shell: {closed:#?}"
+    );
+    // Read while zo still runs: what opening the page left behind, not
+    // what its exit does with a shell still running.
+    for (path, text) in texts_under(&layout.sessions) {
+        assert!(!text.contains("shell-out-2"), "the shell's output reached the session's record: {}", path.display());
+    }
+    let capture = run.snapshot_output();
+    dump_capture(&capture, "background-shell-opens");
+    let _ = run.finish();
+}
+
+/// A shell that ends while its page is open says how it ended, and the page
+/// stays on what it said until the person closes it (t-167212); the list it
+/// goes back to no longer holds it, as the run list under the prompt does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_background_shell_that_ends_while_its_page_is_open_says_its_exit_and_the_page_stays() {
+    const ROWS: u16 = 40;
+    // Prints a word its own text does not hold; ends with 3 once the test
+    // makes `release`, by itself after 40 s.
+    const COMMAND: &str = "printf 'last-%s\\n' words; for i in $(seq 1 400); do [ -e release ] && exit 3; sleep 0.1; done";
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::background_bash(COMMAND, "### Done\n\n- waiter started\n")
+        .await
+        .expect("start background bash script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Start the waiter\r").expect("send prompt");
+    run.wait_for_history_row("waiter started", TEST_TIMEOUT);
+    run.wait_for_screen("1 shell running", usize::from(ROWS), TEST_TIMEOUT);
+    run.send(b"\x1b[D").expect("press left on the empty prompt");
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Running shells"));
+    run.send(b"\r").expect("open the shell");
+    // The page's own row: the shell's end also says its last line in the
+    // conversation (`— last: last-words`).
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "output  last-words"));
+
+    fs::write(layout.cwd.join("release"), "").expect("let the shell end");
+    let ended = wait_for_rows(&mut run, ROWS, |rows| shows(rows, " · ended · exit 3"));
+    assert!(shows(&ended, "output  last-words"), "the page stays on what the shell said: {ended:#?}");
+    // The shell's end opens a turn of its own; the page outlives it.
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let settled = settled_screen(&run.snapshot_output(), ROWS).visible();
+    assert!(
+        shows(&settled, " · ended · exit 3") && shows(&settled, "output  last-words"),
+        "the page is still up once the shell's turn has ended: {settled:#?}"
+    );
+
+    run.send(b"\x1b").expect("back to the list");
+    let list = wait_for_rows(&mut run, ROWS, |rows| !shows(rows, "esc back") && shows(rows, "No running agents in this session."));
+    assert!(!shows(&list, "Running shells"), "the ended shell left the list: {list:#?}");
+    let capture = run.snapshot_output();
+    dump_capture(&capture, "background-shell-ends-while-open");
+    let _ = run.finish();
+}
+
 /// The rows of one command cell: the first row at or after the start of
 /// `rows` that begins with `head`, then every row until the next blank one.
 /// A tool row whose verb and target start with `head`, after its status glyph,
