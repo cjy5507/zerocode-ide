@@ -13,7 +13,7 @@ use zerocode_core::bots::{
     BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, ChannelMessage,
     ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN, MAX_MEMORY_BYTES, MAX_PEER_REPLIES,
     MAX_ROLE_BYTES, MemoryDocument, RelayDecision, RoleDocument, RoutineRecord, RoutineSpec,
-    TurnFailure, TurnHand, compile_turn_context,
+    TurnFailure, TurnHand, compile_turn_context_for_session,
 };
 use zerocode_core::capabilities::OneShotRoad;
 use zerocode_core::explain::{self, OneShotPrompt};
@@ -1703,7 +1703,9 @@ pub(crate) fn compile_prompt_for_bot(
     let mut mem_doc = MemoryDocument::parse(&docs.memory_md);
     mem_doc.compact_to_budget(MAX_MEMORY_BYTES);
     let mut cursor = docs.cursor;
-    let compiled = compile_turn_context(&role_doc, &mem_doc, &mut cursor, force_reanchor);
+    // Every bot CLI starts without a resumed session, regardless of the docs cursor.
+    let compiled =
+        compile_turn_context_for_session(&role_doc, &mem_doc, &mut cursor, force_reanchor, true);
     save_cursor(config_root, bot_id, &cursor)?;
 
     let recent = read_channel_page(config_root, channel_id, None, 24)?;
