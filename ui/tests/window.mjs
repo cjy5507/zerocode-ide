@@ -1293,6 +1293,12 @@ const idleTick = await page.evaluate(async (waitMs) => {
     await refreshWorktrees();
     await window.__PAINTED__();
     await new Promise((done) => setTimeout(done, 100));
+    // The boot's last dot paints settled a usage ask 3 s on (`noteAgentsStirred`), armed a beat before
+    // this window: a one-shot follow-up, not a tick. A busy runner opened the window later and the ask
+    // landed inside it (run 47953471440, both legs: claude_usage, codex_usage, claude_account_usage).
+    // What is pending is let go here; the restore below stirs it again.
+    for (const timer of settleTimers.values()) clearTimeout(timer);
+    settleTimers.clear();
     const before = { ...window.__COUNTS__ };
     const started = performance.now();
     await new Promise((done) => setTimeout(done, waitMs));
