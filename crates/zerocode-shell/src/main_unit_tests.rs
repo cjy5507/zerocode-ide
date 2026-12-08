@@ -36856,6 +36856,27 @@ mod bot_turns {
         );
     }
 
+    #[test]
+    fn bots_shared_context_keeps_registered_ids_when_routines_are_corrupt() {
+        use crate::bots_store::load_routines;
+        use crate::cmd::bots::reserved_bot_ids_from_store_or_empty;
+
+        let config = tempfile::tempdir().expect("temp config");
+        let bots = config.path().join("bots");
+        std::fs::create_dir(&bots).unwrap();
+        std::fs::write(bots.join("routines.json"), "{not valid json").unwrap();
+        assert!(load_routines(config.path()).is_err());
+
+        let mut registry = BotRegistry::default();
+        registry
+            .add_bot(bot("bot-registered", BotProvider::Codex, None, None))
+            .unwrap();
+        assert_eq!(
+            reserved_bot_ids_from_store_or_empty(config.path(), &registry, Vec::new()),
+            ["bot-registered"]
+        );
+    }
+
     /// A bot whose folder was left empty, or cleared, never runs in the
     /// window's config folder (where the account logins and the shared Claude
     /// home live): each runs in an empty folder of its own — a bot saved

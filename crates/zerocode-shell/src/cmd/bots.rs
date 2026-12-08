@@ -494,18 +494,29 @@ pub(crate) fn open_ide_accounts_settings(app: AppHandle) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn collect_shared_context(
-    state: &AppState,
+pub(crate) fn reserved_bot_ids_from_store_or_empty(
+    config_root: &Path,
     registry: &BotRegistry,
-) -> Result<BotsSharedContext, String> {
-    let routines = state.bots().routines_snapshot();
-    let routines = if routines.is_empty() {
+    snapshot: Vec<RoutineRecord>,
+) -> Vec<String> {
+    let records = if snapshot.is_empty() {
         // A context read can arrive before the scheduler loads the saved routines.
-        load_routines(state.config_root())?.list().to_vec()
+        load_routines(config_root)
+            .map(|store| store.list().to_vec())
+            .unwrap_or_default()
     } else {
-        routines
+        snapshot
     };
-    let routines: Vec<_> = routines.into_iter().map(|record| record.spec).collect();
+    let routines: Vec<_> = records.into_iter().map(|record| record.spec).collect();
+    reserved_bot_ids(registry, &routines)
+}
+
+fn collect_shared_context(state: &AppState, registry: &BotRegistry) -> BotsSharedContext {
+    let reserved_bot_ids = reserved_bot_ids_from_store_or_empty(
+        state.config_root(),
+        registry,
+        state.bots().routines_snapshot(),
+    );
     let settings = load_settings_resilient(state.settings()).document;
     let accounts = collect_accounts(state.config_root(), state.local_data_root(), &settings);
     let lineup = collect_lineup();
@@ -521,13 +532,13 @@ fn collect_shared_context(
                 .and_then(|row| row.found_as.clone())
         },
     );
-    Ok(BotsSharedContext {
-        reserved_bot_ids: reserved_bot_ids(registry, &routines),
+    BotsSharedContext {
+        reserved_bot_ids,
         accounts,
         providers,
         oauth_connections: collect_oauth_connections(settings.google_account_email),
         lineup,
-    })
+    }
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -535,7 +546,7 @@ pub(crate) async fn bots_refresh_context(app: AppHandle) -> Result<BotsSharedCon
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let registry = load_registry(state.config_root())?;
-        collect_shared_context(&state, &registry)
+        Ok(collect_shared_context(&state, &registry))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -559,7 +570,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             providers,
             oauth_connections,
             lineup,
-        } = collect_shared_context(&state, &registry)?;
+        } = collect_shared_context(&state, &registry);
         Ok(BotsBootstrapPayload {
             registry,
             reserved_bot_ids,
