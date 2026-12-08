@@ -904,7 +904,6 @@ fn save_router_with_writer(
             .ok_or_else(|| "provider_settings".to_string())?,
     );
     prospective["connection"] = serde_json::json!(metadata);
-    let previous_protocol = metadata.judgment_protocol;
     if let Some(protocol) = save.judgment_protocol {
         metadata.judgment_protocol = Some(protocol);
     }
@@ -915,9 +914,10 @@ fn save_router_with_writer(
         judgment_provider::connections::route_stamp(source).ok()
             != judgment_provider::connections::route_stamp(&prospective).ok()
     }) || source.is_some()
-        && (secret.is_some()
-            || previous_auth != metadata.auth
-            || previous_protocol != metadata.judgment_protocol);
+        && (secret.is_some() || previous_auth != metadata.auth);
+    if semantic_change && crate::model_connection_store::uses_connection(&root, &metadata.id) {
+        return Err("connection_in_use".to_string().into());
+    }
     if semantic_change {
         metadata.generation = metadata
             .generation
@@ -953,8 +953,6 @@ fn save_router_with_writer(
     {
         updated["model"] = serde_json::json!(format!("{name}/{model}"));
     }
-    crate::model_connection_store::sync_edited_connection(&mut updated, &metadata)
-        .map_err(RouterRefusal::from)?;
     let updated = render_settings_root(
         updated
             .as_object()
@@ -3175,23 +3173,19 @@ mod tests {
     }
 
     #[test]
-    fn editing_an_in_use_judgment_connection_updates_settings_atomically_while_remove_still_refuses()
+    fn in_use_judgment_connection_refuses_semantic_edits_and_keeps_active_provider_on_protocol_preference_edit()
     {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");
-        let mut save = router_save("Google Gemini Decisions", Some("gemini-decisions"), Some("gem-key-1"));
-        save.base_url = "https://generativelanguage.googleapis.com/v1beta".to_string();
+        let mut save = router_save("Judge", None, Some("judge-key-1"));
+        save.base_url = "https://judge.example.test/v1".to_string();
         save.auth = Some(judgment_provider::connections::Authentication {
-            header: "x-goog-api-key".to_string(),
-            scheme: None,
+            header: "Authorization".to_string(),
+            scheme: Some("Bearer".to_string()),
         });
-        save.judgment_protocol = Some(judgment_provider::Protocol::GeminiDecisions);
+        save.judgment_protocol = Some(judgment_provider::Protocol::OpenaiLogprobs);
         save.roles = Some(vec!["judgment".to_string()]);
-        save.models = vec![ProviderModel::Stated {
-            id: "gemini-decision-1".to_string(),
-            context_window: Some(262_144),
-            max_output_tokens: None,
-        }];
+        save.models = vec![ProviderModel::Id("judge-model".to_string())];
         let keys = HeldKeys::default();
         save_router(&path, save, &keys).expect("initial save");
 
@@ -3200,14 +3194,14 @@ mod tests {
         let id = conn.id.clone();
         let gen1 = conn.generation;
 
-        // Wire the saved connection as active judgment connection.
+        // Wire the saved connection as active judgment connection (OpenAI Logprobs).
         let mut doc: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
         let reference = judgment_provider::connections::Reference {
             id: id.clone(),
             generation: gen1,
-            model: "gemini-decision-1".to_string(),
-            protocol: judgment_provider::Protocol::GeminiDecisions,
+            model: "judge-model".to_string(),
+            protocol: judgment_provider::Protocol::OpenaiLogprobs,
         };
         let root_obj = doc.as_object_mut().expect("root object");
         let smart = root_obj
@@ -3223,49 +3217,73 @@ mod tests {
             "judgmentProvider".to_string(),
             serde_json::json!({
                 "kind": "remote",
-                "protocol": "gemini_decisions",
-                "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
-                "model": "gemini-decision-1",
+                "protocol": "openai_logprobs",
+                "baseUrl": "https://judge.example.test/v1",
+                "model": "judge-model",
                 "requiresAuth": true,
-                "connection": reference,
             }),
         );
         std::fs::write(&path, serde_json::to_string_pretty(&doc).expect("json")).expect("write");
 
-        // Editing an in-use connection succeeds, bumps generation, and syncs active judgment settings.
-        let mut edited = router_save("Gemini Decisions Renamed", Some("gemini-decisions"), None);
-        edited.source_id = Some(id.clone());
-        edited.expected_generation = Some(gen1);
-        edited.base_url = "https://decisions-proxy.example.com/v1beta".to_string();
-        edited.auth = Some(judgment_provider::connections::Authentication {
-            header: "x-goog-api-key".to_string(),
-            scheme: None,
+        // 1. Semantic edit (route/base_url change) on an in-use connection MUST refuse with `connection_in_use`.
+        let mut semantic = router_save("Judge", None, None);
+        semantic.source_id = Some(id.clone());
+        semantic.expected_generation = Some(gen1);
+        semantic.base_url = "https://other-judge.example.test/v1".to_string();
+        semantic.auth = Some(judgment_provider::connections::Authentication {
+            header: "Authorization".to_string(),
+            scheme: Some("Bearer".to_string()),
         });
-        edited.judgment_protocol = Some(judgment_provider::Protocol::GeminiDecisions);
-        edited.roles = Some(vec!["judgment".to_string()]);
-        edited.models = vec![ProviderModel::Stated {
-            id: "gemini-decision-1".to_string(),
-            context_window: Some(262_144),
-            max_output_tokens: None,
-        }];
-        save_router(&path, edited, &keys).expect("editing in-use connection must succeed");
+        semantic.judgment_protocol = Some(judgment_provider::Protocol::OpenaiLogprobs);
+        semantic.roles = Some(vec!["judgment".to_string()]);
+        semantic.models = vec![ProviderModel::Id("judge-model".to_string())];
+        let semantic_err = save_router(&path, semantic, &keys)
+            .expect_err("semantic edit on in-use connection must refuse with connection_in_use");
+        assert_eq!(semantic_err.message, "connection_in_use");
 
-        let updated = crate::model_connection_store::catalog(&path, &keys).expect("updated catalog");
+        // 2. Protocol preference edit succeeds without bumping generation and WITHOUT mutating
+        //    active `smart.judgmentProvider` / `smart.judgmentConnection` (preflight must still run first).
+        let mut pref_edit = router_save("Judge", None, None);
+        pref_edit.source_id = Some(id.clone());
+        pref_edit.expected_generation = Some(gen1);
+        pref_edit.base_url = "https://judge.example.test/v1".to_string();
+        pref_edit.auth = Some(judgment_provider::connections::Authentication {
+            header: "Authorization".to_string(),
+            scheme: Some("Bearer".to_string()),
+        });
+        pref_edit.judgment_protocol = Some(judgment_provider::Protocol::SystemOne);
+        pref_edit.roles = Some(vec!["judgment".to_string()]);
+        pref_edit.models = vec![ProviderModel::Id("judge-model".to_string())];
+        save_router(&path, pref_edit, &keys).expect("protocol preference edit must succeed");
+
+        let updated =
+            crate::model_connection_store::catalog(&path, &keys).expect("updated catalog");
         let updated_conn = &updated.connections[0];
-        assert!(updated_conn.generation > gen1, "generation must bump on edit");
-        assert_eq!(updated_conn.provider.name, "Gemini Decisions Renamed");
-        let active_ref = updated.judgment.expect("active judgment ref");
-        assert_eq!(active_ref.generation, updated_conn.generation);
-        let active_provider = judgment_provider::Provider::read(&path).expect("active provider");
-        assert_eq!(active_provider.base_url, "https://decisions-proxy.example.com/v1beta");
         assert_eq!(
-            active_provider.connection.as_ref().map(|c| c.reference.generation),
-            Some(updated_conn.generation)
+            updated_conn.generation, gen1,
+            "protocol preference edit must not bump generation"
+        );
+        assert_eq!(
+            updated_conn.judgment_format,
+            Some(judgment_provider::Protocol::SystemOne),
+            "catalog must reflect updated judgment_format preference"
+        );
+        let active_ref = updated.judgment.expect("active judgment ref");
+        assert_eq!(
+            active_ref.protocol,
+            judgment_provider::Protocol::OpenaiLogprobs,
+            "active judgmentConnection protocol must stay unchanged until preflight + apply"
+        );
+        let active_provider = judgment_provider::Provider::read(&path).expect("active provider");
+        assert_eq!(
+            active_provider.protocol,
+            judgment_provider::Protocol::OpenaiLogprobs,
+            "active judgmentProvider must not mutate without preflight"
         );
 
-        // Removing an in-use connection still refuses with `connection_in_use`.
+        // 3. Removing an in-use connection still refuses with `connection_in_use`.
         let remove_err =
-            remove_router_if_current(&path, "Gemini Decisions Renamed", Some((&id, updated_conn.generation)), &keys)
+            remove_router_if_current(&path, "Judge", Some((&id, updated_conn.generation)), &keys)
                 .expect_err("removing in-use connection must still refuse");
         assert_eq!(remove_err, "connection_in_use");
     }

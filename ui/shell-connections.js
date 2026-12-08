@@ -810,7 +810,12 @@ const modelConnectionsController = {
     const provider = typesafeState?.provider;
     if (!provider) return null;
     const judgment = this.state?.judgment;
-    if (judgment) return JSON.stringify([judgment.id, judgment.model]);
+    if (judgment) {
+      const connection = this.state.connections.find((row) => row.id === judgment.id);
+      return connection && this.judgmentFormat(connection) !== judgment.protocol
+        ? null
+        : JSON.stringify([judgment.id, judgment.model]);
+    }
     if (provider.kind === "jev") return "jev";
     if (provider.kind === "local" && managedJudgmentController.snapshot?.models?.some((model) => model.id === provider.model)) return `managed:${provider.model}`;
     return null;

@@ -3364,13 +3364,31 @@ class StatefulBackend {
         }
         const prevMeta = existing?.connection ?? {};
         const id = prevMeta.id ?? `fixture-${args.name}`;
-        const generation = editingIdx >= 0 ? (prevMeta.generation ?? 0) + 1 : 0;
+        const prevAuth = prevMeta.auth ?? { header: "Authorization", scheme: "Bearer" };
+        const nextAuth = args.auth ?? prevAuth;
         const judgmentProtocol = args.judgmentProtocol !== undefined ? args.judgmentProtocol : (prevMeta.judgment_protocol ?? null);
         const roles = args.roles !== undefined ? args.roles : (prevMeta.roles ?? null);
+        const smart = this.zoSettings.smart;
+        const requiresAuth = Boolean(existing?.requires_auth)
+          || this.keychain.has(service)
+          || !["localhost", "127.0.0.1", "[::1]"].includes(new URL(args.baseUrl).hostname);
+        const semanticChange = Boolean(existing) && (
+          args.baseUrl !== existing.base_url
+          || Boolean(args.key)
+          || requiresAuth !== Boolean(existing.requires_auth)
+          || (args.clientFingerprint ?? null) !== (existing.client_fingerprint ?? null)
+          || JSON.stringify(args.headers ?? null) !== JSON.stringify(existing.headers ?? null)
+          || JSON.stringify(nextAuth) !== JSON.stringify(prevAuth)
+        );
+        const inUse = smart?.judgmentConnection?.id === id || smart?.codingConnection?.id === id;
+        if (semanticChange && inUse) throw "connection_in_use";
+        const generation = editingIdx >= 0
+          ? (semanticChange ? (prevMeta.generation ?? 0) + 1 : (prevMeta.generation ?? 0))
+          : 0;
         const connMeta = {
           id,
           generation,
-          auth: args.auth ?? prevMeta.auth ?? { header: "Authorization", scheme: "Bearer" },
+          auth: nextAuth,
           ...(judgmentProtocol ? { judgment_protocol: judgmentProtocol } : {}),
           ...(roles?.length ? { roles } : {}),
         };
@@ -3380,7 +3398,7 @@ class StatefulBackend {
           models: args.models.map((model) => (typeof model === "object" && model?.context_window > 0
             ? { id: model.id, context_window: model.context_window }
             : (typeof model === "object" ? model.id : model))),
-          requires_auth: this.keychain.has(service) || !["localhost", "127.0.0.1", "[::1]"].includes(new URL(args.baseUrl).hostname),
+          requires_auth: requiresAuth,
           auth_env: authEnv,
           connection: connMeta,
         };
@@ -3393,26 +3411,8 @@ class StatefulBackend {
         } else {
           rows.push(entry);
         }
-        const smart = this.zoSettings.smart;
-        if (smart?.codingConnection?.id === id) {
-          smart.codingConnection = { ...smart.codingConnection, generation };
-          const currentModel = smart.codingConnection.model;
-          if (currentModel) this.zoSettings.model = `${args.name}/${currentModel}`;
-        }
-        if (judgmentProtocol && smart) {
-          smart.judgmentFormats = { ...(smart.judgmentFormats ?? {}), [id]: judgmentProtocol };
-        }
-        if (smart?.judgmentConnection?.id === id) {
-          const nextProto = judgmentProtocol ?? smart.judgmentConnection.protocol;
-          smart.judgmentConnection = { ...smart.judgmentConnection, generation, protocol: nextProto };
-          smart.judgmentProvider = {
-            kind: "remote",
-            protocol: nextProto,
-            baseUrl: args.baseUrl,
-            model: smart.judgmentConnection.model,
-            requiresAuth: entry.requires_auth,
-            connection: clone(smart.judgmentConnection),
-          };
+        if (existing && existing.name !== args.name && smart?.codingConnection?.id === id && smart.codingConnection.model) {
+          this.zoSettings.model = `${args.name}/${smart.codingConnection.model}`;
         }
         return clone(this.zoSettings.providers);
       }
@@ -3948,7 +3948,7 @@ class StatefulBackend {
           keyAvailable: !provider.requires_auth || this.keychain.has(`dev.zerocode.router.${provider.auth_env}`),
           legacyKey: provider.requires_auth && !this.keychain.has(`dev.zerocode.router.${provider.auth_env}`) && this.legacyKeys.has(id),
           uses: [["coding",coding],["judgment",judgment]].filter(([, ref]) => ref?.id === id).map(([role]) => role),
-          judgmentFormat: smart.judgmentFormats?.[id] ?? provider.connection?.judgment_protocol ?? (judgment?.id === id ? judgment.protocol : null),
+          judgmentFormat: provider.connection?.judgment_protocol ?? smart.judgmentFormats?.[id] ?? (judgment?.id === id ? judgment.protocol : null),
           roles: provider.connection?.roles ?? [],
         };
       }), coding, judgment, codingModel: this.zoSettings.model ?? null,
@@ -9403,15 +9403,40 @@ await test("통합 연결 편집기와 Google Gemini Decisions 프리셋은 키�
     await pageA.click('[data-model-apply="judgment"]');
     await pageA.waitForSelector('[data-model-apply="judgment"]', { state: "detached" });
 
-    // Editing an active in-use connection succeeds and bumps generation, updating active settings.
+    // Editing an active in-use connection: non-semantic model-list update keeps generation and active provider,
+    // while semantic route edits (baseUrl) refuse with `connection_in_use`.
     await pageA.locator(`[data-connection-id="${gemId}"] button`, { hasText: "설정" }).click();
     await pageA.locator("#router-card details.settings-fold > summary").click();
     await pageA.fill("#router-manual-models", "gemini-decision-1\ngemini-decision-preview");
     await pageA.waitForFunction(() => document.querySelectorAll(".router-model-check").length === 2);
     assert(await pageA.locator("#router-save-btn").isEnabled(), "typing manual models must enable Save immediately on input");
     await pageA.click("#router-save-btn");
-    await pageA.waitForFunction((id) => modelConnectionsController.state?.connections.find((c) => c.id === id)?.generation === 1, gemId);
+    await pageA.waitForFunction(() => !routerSaving);
+    await pageA.waitForFunction((id) => {
+      const conn = modelConnectionsController.state?.connections.find((c) => c.id === id);
+      return conn?.provider.models?.some((m) => (typeof m === "string" ? m : m.id) === "gemini-decision-preview");
+    }, gemId);
+    assertEqual(
+      await pageA.evaluate((id) => modelConnectionsController.state?.connections.find((c) => c.id === id)?.generation, gemId),
+      0,
+      "non-semantic model list edit must not bump generation",
+    );
     assertEqual(backend.typesafeSettings().provider.protocol, "gemini_decisions");
+
+    await pageA.click('#router-card [data-connection-nav="catalog"]');
+    await renderSettled(pageA);
+    await pageA.locator(`[data-connection-id="${gemId}"] button`, { hasText: "설정" }).click();
+    await pageA.fill("#router-base-url-input", "https://other-gemini.example.test/v1beta");
+    await pageA.evaluate(() => {
+      const d = document.querySelector("#router-card details.settings-fold");
+      if (d && !d.open) d.open = true;
+    });
+    await pageA.fill("#router-manual-models", "gemini-decision-1\ngemini-decision-preview");
+    const badEditAt = backend.calls.length;
+    await pageA.click("#router-save-btn");
+    await backend.waitForCall("A", "save_api_router", badEditAt);
+    await pageA.waitForFunction(() => !routerSaving);
+    assertEqual(backend.typesafeSettings().provider.baseUrl, "https://generativelanguage.googleapis.com/v1beta", "semantic edit on in-use connection must refuse with connection_in_use");
 
     // Check minimal Jev key panel WCAG accessibility in light/dark themes.
     await pageA.click('#router-card [data-connection-nav="catalog"]');
@@ -18255,17 +18280,15 @@ await test("검수 F3: 판단 형식은 연결이 쓰던 그대로 — System On
   await pageA.click("#router-save-btn");
   await backend.waitForCall("A", "save_api_router", saveAt);
   await pageA.waitForFunction(() => !routerSaving);
-  assertEqual(backend.typesafeSettings().provider.protocol, "system_one", "editing active connection must sync active provider protocol");
-  assertEqual(backend.zoSettings.smart.judgmentConnection.protocol, "system_one", "editing active connection must sync judgmentConnection protocol");
+  assertEqual(backend.typesafeSettings().provider.protocol, "openai_logprobs", "protocol preference edit must not mutate active provider without preflight");
+  assertEqual(backend.zoSettings.smart.judgmentConnection.protocol, "openai_logprobs", "protocol preference edit must not mutate judgmentConnection without preflight");
   await pageA.click('#router-card [data-connection-nav="catalog"]');
   await renderSettled(pageA);
   await modelScenePictures("judgment-format");
-  await pickAndApply("bench", "bench-b");
   const [againCheck, againApply] = await pickAndApply("judge", "judge-model");
-  assertEqual(againCheck.id, "judge");
-  assertEqual(againCheck.model, "judge-model");
-  assertEqual(againCheck.protocol, "system_one", "the protocol picked in the connection editor was not asked");
+  assertEqual(againCheck, { id: "judge", generation: 2, model: "judge-model", protocol: "system_one" }, "the protocol picked in the connection editor was not asked");
   assertEqual(againApply, againCheck, "the apply wrote another reference than the one checked");
+  assertEqual(backend.typesafeSettings().provider.protocol, "system_one", "apply after preflight must switch active provider protocol");
   return "System One kept for check+apply · OpenAI token probabilities kept for check+apply · connection editor switches judge to System One and re-applies";
 }));
 

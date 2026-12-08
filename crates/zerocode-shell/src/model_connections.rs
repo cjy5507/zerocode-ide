@@ -660,62 +660,6 @@ pub fn apply_coding_model(
     })
 }
 
-/// Sync `smart.codingConnection`, `smart.judgmentConnection`, and `smart.judgmentProvider`
-/// atomically when an active connection is edited in `providers[]`.
-pub(crate) fn sync_edited_connection(
-    updated: &mut Value,
-    metadata: &connections::Metadata,
-) -> Result<(), String> {
-    let snapshot = updated.clone();
-    let Some(root_obj) = updated.as_object_mut() else {
-        return Err("provider_settings".to_string());
-    };
-    let Some(smart_obj) = root_obj.get_mut("smart").and_then(Value::as_object_mut) else {
-        return Ok(());
-    };
-    if let Some(mut coding) = smart_obj
-        .get(connections::CODING_CONNECTION_KEY)
-        .and_then(|v| serde_json::from_value::<Reference>(v.clone()).ok())
-        && coding.id == metadata.id
-    {
-        coding.generation = metadata.generation;
-        smart_obj.insert(
-            connections::CODING_CONNECTION_KEY.to_string(),
-            serde_json::to_value(coding).map_err(|e| e.to_string())?,
-        );
-    }
-    if let Some(mut judgment) = smart_obj
-        .get(connections::JUDGMENT_CONNECTION_KEY)
-        .and_then(|v| serde_json::from_value::<Reference>(v.clone()).ok())
-        && judgment.id == metadata.id
-    {
-        judgment.generation = metadata.generation;
-        if let Some(protocol) = metadata.judgment_protocol {
-            judgment.protocol = protocol;
-        }
-        let candidate = connections::candidate(&snapshot, &judgment)
-            .map_err(|error| error.to_string())?;
-        smart_obj.insert(
-            judgment_provider::SETTINGS_KEY.to_string(),
-            serde_json::to_value(candidate).map_err(|e| e.to_string())?,
-        );
-        smart_obj.insert(
-            connections::JUDGMENT_CONNECTION_KEY.to_string(),
-            serde_json::to_value(&judgment).map_err(|e| e.to_string())?,
-        );
-        if let Some(formats) = smart_obj
-            .get_mut(JUDGMENT_FORMATS_KEY)
-            .and_then(Value::as_object_mut)
-        {
-            formats.insert(
-                metadata.id.clone(),
-                serde_json::to_value(judgment.protocol).map_err(|e| e.to_string())?,
-            );
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[path = "model_connections_tests.rs"]
 mod tests;
