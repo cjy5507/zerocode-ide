@@ -40364,8 +40364,9 @@ const resourceManagerRoadPromise = page.evaluate(async ({ snapshot, capture }) =
   await refreshWorktrees();
   document.getElementById("sb-resource").click();
   // The popover arrives through the shared 150ms surface entrance; geometry
-  // is measured only after that scale has reached its resting box.
-  await new Promise((done) => setTimeout(done, 220));
+  // is measured only after that scale has reached its resting box — its end,
+  // not a fixed 220 ms that read 415 on a busy runner (macOS, run 47953471440).
+  await Promise.all(document.getElementById("resource-pop").getAnimations().map((one) => one.finished.catch(() => {})));
 
   const pop = document.getElementById("resource-pop");
   const body = document.getElementById("resource-body");
