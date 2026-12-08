@@ -113,13 +113,23 @@ export async function testAgentConversation(browser, origin, ok) {
     const draftBefore = await page.evaluate(() => window.__COUNTS__.term_paste ?? 0);
     // The window's own /artifact, reached through the `/` button's palette,
     // puts its draft under the words already written.
+    // A pressed button takes the focus in Chromium, and the box's blur shut the palette 120 ms after the
+    // click had opened it (both legs of run 47953471440). Read without waiting the 120 ms out: the press
+    // leaves the keyboard in the box, so that blur never comes.
+    await page.evaluate(() => {
+      const box = document.querySelector(".pane-chat .worker-composer-box");
+      box.focus();
+      window.__SLASH_BLURRED__ = false;
+      box.addEventListener("blur", () => { window.__SLASH_BLURRED__ = true; }, { once: true });
+    });
     await page.click(".worker-composer-slash");
-    // Still open once the box's blur would have shut it (120 ms): a pressed button takes the focus in
-    // Chromium, and the palette closed under a click that came later (both legs of run 47953471440).
     await page.waitForSelector(".pane-chat .composer-slash:not([hidden])");
-    ok("the palette the / button opens stays open past the box's blur delay",
-      await page.evaluate(() => new Promise((done) =>
-        setTimeout(() => done(!document.querySelector(".pane-chat .composer-slash").hidden), 150))));
+    const pressed = await page.evaluate(() => ({
+      focused: document.activeElement === document.querySelector(".pane-chat .worker-composer-box"),
+      blurred: window.__SLASH_BLURRED__,
+    }));
+    ok("the / button opens its palette without taking the keyboard from the box, whose blur would shut it",
+      pressed.focused && !pressed.blurred, JSON.stringify(pressed));
     await page.click('.composer-slash-row[data-kind="window"]');
     const draft = await page.locator(".worker-composer-box").inputValue();
     ok("new artifact creates a reviewable draft in this conversation without sending or erasing text",
