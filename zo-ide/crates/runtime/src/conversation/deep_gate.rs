@@ -8532,6 +8532,15 @@ mod tests {
             /// verifier says after is no verdict, and the main model verifies
             /// in the leg's place (t-167155).
             Cleaned,
+            /// [`Leg::Cleaned`], but after its cleaned retry the verifier reads
+            /// three files one at a time before it answers: the third read's
+            /// result draws the batching nudge, a fold in a leg whose task the
+            /// cleaned retry took (t-167947).
+            CleanedReads,
+            /// The verifier reads three files one at a time before its verdict:
+            /// the third read's result draws the batching nudge, a fold in a
+            /// leg that joins (t-167947).
+            Reads,
             /// No candidate: the main model verifies, as in a failed leg's
             /// place, and no leg runs.
             Native,
@@ -8619,20 +8628,26 @@ mod tests {
                         plan.into_iter().chain([tool("write".to_string(), "write_file", write), AssistantEvent::MessageStop]).collect()
                     }
                     1 => say("implemented"),
-                    2 if matches!(leg, Leg::Fails | Leg::Native | Leg::Cleaned) => say(REJECT),
+                    2 if matches!(leg, Leg::Fails | Leg::Native | Leg::Cleaned | Leg::CleanedReads) => say(REJECT),
                     // The repair attempt makes no edit, which ends the turn.
                     _ => say("repaired"),
                 }),
-                Model::Verifier if leg == Leg::Cleaned && n == 0 => Ok(vec![
+                Model::Verifier if matches!(leg, Leg::Cleaned | Leg::CleanedReads) && n == 0 => Ok(vec![
                     AssistantEvent::TextDelta(crate::conversation::fallback::REFUSAL_SURFACED_NOTICE.to_string()),
                     tool("probe-0".to_string(), "probe", r#"{"n":0}"#.to_string()),
                     AssistantEvent::MessageStop,
                 ]),
                 // A category the catalog routes somewhere, so the ladder walks
                 // on to the cleaned retry, which is answered.
-                Model::Verifier if leg == Leg::Cleaned && n < 3 => Ok(vec![
+                Model::Verifier if matches!(leg, Leg::Cleaned | Leg::CleanedReads) && n < 3 => Ok(vec![
                     AssistantEvent::StopReason("refusal".to_string()),
                     AssistantEvent::RefusalCategory("cyber".to_string()),
+                    AssistantEvent::MessageStop,
+                ]),
+                // One file a request: the third read in a row draws the
+                // batching nudge (t-167947).
+                Model::Verifier if (leg == Leg::Reads && n < 3) || (leg == Leg::CleanedReads && n < 6) => Ok(vec![
+                    tool(format!("read-{n}"), "read_file", format!(r#"{{"path":"src/notice_{n}.rs"}}"#)),
                     AssistantEvent::MessageStop,
                 ]),
                 Model::Verifier if n < inspections => {
@@ -8751,18 +8766,20 @@ mod tests {
         /// earlier exchange: `main` is the main model, `verifier` the one
         /// candidate, and the turn tells an opening notice and a plain one
         /// ([`notices`]).
-        fn runtime_for(leg: Leg, main: Scripted, verifier: Option<Scripted>) -> ConversationRuntime<NoopApiClient, StaticToolExecutor> {
+        fn runtime_for(leg: Leg, main: Scripted, verifier: Option<impl AsyncApiClient + 'static>) -> ConversationRuntime<NoopApiClient, StaticToolExecutor> {
             let mut runtime = ConversationRuntime::new(
                 Session::new(),
                 NoopApiClient,
                 StaticToolExecutor::new()
                     .register("write_file", |_| Ok(r#"{"filePath":"src/notice.rs"}"#.to_string()))
                     .register("TodoWrite", |_| Ok("{}".to_string()))
-                    .register("probe", |_| Ok("probed".to_string())),
+                    .register("probe", |_| Ok("probed".to_string()))
+                    .register("read_file", |_| Ok("probed".to_string())),
                 crate::PermissionPolicy::new(PermissionMode::WorkspaceWrite)
                     .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite)
                     .with_tool_requirement("TodoWrite", PermissionMode::ReadOnly)
-                    .with_tool_requirement("probe", PermissionMode::ReadOnly),
+                    .with_tool_requirement("probe", PermissionMode::ReadOnly)
+                    .with_tool_requirement("read_file", PermissionMode::ReadOnly),
                 vec!["system".to_string()],
             )
             .with_async_api_client(Arc::new(main));
@@ -8771,7 +8788,7 @@ mod tests {
             }
             runtime.set_deep_gate(Some(DeepGateConfig { mode: DeepMode::Reactive, check_command: None, max_attempts: 2 }));
             runtime.set_verify_intent(RouteTaskIntent::Design);
-            if leg == Leg::Cleaned {
+            if matches!(leg, Leg::Cleaned | Leg::CleanedReads) {
                 // The leg's declines are judged on the model the turn runs,
                 // and no rung leaves it, so the cleaned retry is the next.
                 runtime.set_context_model("claude-opus-5-5");
@@ -8844,6 +8861,7 @@ mod tests {
                     "the cleaned retry takes two messages from the leg"
                 ),
                 Leg::Native => assert!(to_verifier.is_empty(), "no candidate: the main model verifies"),
+                Leg::CleanedReads | Leg::Reads => unreachable!("a leg that folds runs on a session file (`on_file`)"),
             }
             let main_requests = if matches!(leg, Leg::Fails | Leg::Native | Leg::Cleaned) { 4 } else { 3 };
             assert_eq!(
@@ -9188,6 +9206,125 @@ mod tests {
             }
             assert_eq!(left_out, [0, 1], "the hook's own message alone takes the request past the trigger");
             assert_eq!(noted, carried, "the pictures noted for each request are the ones it carries");
+        }
+
+        /// [`Scripted`], keeping what the session file held when each request
+        /// came: what a resume would have opened at that moment (t-167947).
+        struct ReadsTheFile {
+            model: Scripted,
+            path: std::path::PathBuf,
+            files: Arc<Mutex<Vec<Session>>>,
+        }
+        impl AsyncApiClient for ReadsTheFile {
+            fn stream_async<'a>(
+                &'a self,
+                request: ApiRequest,
+                render_tx: mpsc::Sender<RenderBlock>,
+                text_block_id: BlockId,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>> {
+                let file = Session::load_from_path(&self.path).expect("a resume opens the session file");
+                self.files.lock().expect("files").push(file);
+                self.model.stream_async(request, render_tx, text_block_id)
+            }
+        }
+
+        /// What one turn on a session file left ([`on_file`]).
+        struct OnFile {
+            /// The transcript before the turn.
+            before: Vec<ConversationMessage>,
+            /// What the session file held at each request of the leg.
+            at_the_leg: Vec<Session>,
+            /// The requests the verifier was sent.
+            to_verifier: Vec<ApiRequest>,
+            /// The transcript after the turn.
+            transcript: Vec<ConversationMessage>,
+            /// The session file opened again after the turn-end persist.
+            reopened: Vec<ConversationMessage>,
+        }
+
+        /// One auto turn whose leg goes `leg`'s way, after the earlier exchange
+        /// ([`runtime_for`]), on a session bound to a file as the host binds
+        /// one — `with_persistence_path`, then the snapshot an opened session
+        /// publishes. The main model refuses a request that holds a tool's
+        /// result without its call; the verifier answers every request and
+        /// keeps what the file held at each ([`ReadsTheFile`]). The turn ends
+        /// well, and the host's turn-end persist (`PlainSession::persist`)
+        /// runs after it (t-167947).
+        #[allow(clippy::await_holding_lock)] // the guards keep sibling tests off the quota and env state for the whole turn
+        async fn on_file(leg: Leg) -> OnFile {
+            let _quota_serial = api::quota::rate_limit_test_guard();
+            api::quota::isolate_rate_limit_state_for_tests();
+            ConversationRuntime::<NoopApiClient, StaticToolExecutor>::set_quota_preflight_clean_for_this_thread();
+            let _store = crate::conversation::tests::HermeticTodoStore::pin();
+            let folder = tempfile::tempdir().expect("a folder for the session file");
+            let path = folder.path().join("session.jsonl");
+            let to_verifier = Arc::new(Mutex::new(Vec::new()));
+            let files = Arc::new(Mutex::new(Vec::new()));
+            let main = Scripted { sent: Arc::new(Mutex::new(Vec::new())), model: Model::Main, leg, pairs: true };
+            let verifier = Scripted { sent: Arc::clone(&to_verifier), model: Model::Verifier, leg, pairs: false };
+            let verifier = ReadsTheFile { model: verifier, path: path.clone(), files: Arc::clone(&files) };
+            let mut runtime = runtime_for(leg, main, Some(verifier));
+            runtime.session = std::mem::take(&mut runtime.session).with_persistence_path(path.clone());
+            runtime.session.persist_appended_state_to_path(&path).expect("the session file");
+            let before = runtime.session.messages.to_vec();
+            let (render_tx, mut render_rx) = mpsc::channel(64);
+            let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
+            runtime
+                .run_auto_turn_streaming("handle the empty input", Vec::new(), render_tx, Arc::new(DenyAsyncPrompter))
+                .await
+                .expect("the auto turn");
+            runtime.session.persist_appended_state_to_path(&path).expect("the turn-end persist");
+            let reopened = Session::load_from_path(&path).expect("the session file opens again").messages.to_vec();
+            let at_the_leg = std::mem::take(&mut *files.lock().expect("files"));
+            let to_verifier = to_verifier.lock().expect("requests").clone();
+            OnFile { before, at_the_leg, to_verifier, transcript: runtime.session.messages.to_vec(), reopened }
+        }
+
+        /// The verifier reads three files one at a time, and the third read's
+        /// result draws the batching nudge: a fold in the isolated leg. The
+        /// fold writes no file of the leg's transcript alone — at each request
+        /// of the leg the session file opens with the main conversation as it
+        /// stood when the leg began — and after the turn-end persist the file
+        /// holds what memory holds: the leg that joined, the fold in it
+        /// (t-167947).
+        #[tokio::test]
+        async fn a_fold_in_an_isolated_verify_leg_leaves_the_main_conversation_in_the_session_file() {
+            let run = Box::pin(on_file(Leg::Reads)).await;
+            let nudge = crate::conversation::repetition::SERIAL_READS_NUDGE;
+            let last = run.to_verifier.last().expect("the leg's last request");
+            assert_eq!((run.to_verifier.len(), sent(last, nudge)), (4, 1), "the leg's request after its three reads carries the fold");
+            let task = &run.to_verifier[0].messages[0];
+            let began = run.transcript.iter().position(|message| message == task).expect("the leg joins");
+            let main: Vec<bool> = run.at_the_leg.iter().map(|file| file.messages.starts_with(&run.transcript[..began])).collect();
+            assert_eq!(main, [true; 4], "at each request of the leg the session file opens with the main conversation");
+            assert_eq!(said(&run.transcript, nudge), 1, "the fold joins with the leg");
+            assert_eq!(run.reopened, run.transcript, "after the turn-end persist the session file holds what memory holds");
+        }
+
+        /// [`Leg::CleanedReads`]: the cleaned retry takes the leg's task and the
+        /// answer that made its first call, then the verifier reads three files
+        /// one at a time, and the third read's result draws the batching nudge
+        /// — a fold in a leg that opens with a tool's result without its call.
+        /// The leg gives no verdict and none of it joins. After the turn-end
+        /// persist the session file opens again with the conversation before
+        /// the turn, holds no tool's result without its call and none of the
+        /// leg's outputs, and holds what memory holds (t-167947).
+        #[tokio::test]
+        async fn a_fold_after_the_cleaned_retry_of_a_verify_leg_leaves_nothing_of_the_leg_in_the_session_file() {
+            let run = Box::pin(on_file(Leg::CleanedReads)).await;
+            let nudge = crate::conversation::repetition::SERIAL_READS_NUDGE;
+            let last = run.to_verifier.last().expect("the leg's last request");
+            assert_eq!(
+                (run.to_verifier.len(), unpaired(&last.messages), sent(last, nudge)),
+                (7, Some("probe-0".to_string()), 1),
+                "the leg's last request: the result whose call the cleaned retry took, and the fold after it"
+            );
+            assert_eq!(
+                (run.reopened.starts_with(&run.before), unpaired(&run.reopened), said(&run.reopened, "probed")),
+                (true, None, 0),
+                "the session file opened again: the conversation before the turn, a tool's result without its call, the leg's outputs"
+            );
+            assert_eq!(run.reopened, run.transcript, "the session file holds what memory holds");
         }
     }
 }

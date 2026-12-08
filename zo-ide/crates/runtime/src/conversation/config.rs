@@ -178,7 +178,17 @@ where
     /// A failed write does not stop the turn — the model already has the words
     /// in memory — and it leaves the transcript marked dirty, so the host's
     /// turn-end persist tries again and reports it.
+    ///
+    /// An isolated VERIFY leg's transcript is not the session's: written
+    /// whole, it was the file, with the main conversation gone from it, and
+    /// after a cleaned retry a tool's result without its call at its head. A
+    /// fold there is only marked; the next persist writes the transcript the
+    /// leg is put back into (t-167947).
     pub(super) fn publish_folded_tail(&self) {
+        if self.turn_notices_withheld {
+            self.session.mark_transcript_dirty();
+            return;
+        }
         let _ = self.session.publish_transcript_rewrite();
     }
 

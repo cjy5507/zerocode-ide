@@ -752,8 +752,9 @@ pub struct ConversationRuntime<C, T> {
     /// again until it is set anew, however long the turn runs.
     turn_notices: Vec<reminders::TurnNotice>,
     /// Set while an isolated VERIFY leg runs: its requests carry none of the
-    /// turn notices and mark none of them told (t-166893), and a message taken
-    /// from its transcript moves none of their told places (t-167155).
+    /// turn notices and mark none of them told (t-166893), a message taken
+    /// from its transcript moves none of their told places (t-167155), and a
+    /// fold in it does not write its transcript as the session file (t-167947).
     turn_notices_withheld: bool,
     /// Slugs of memory entries whose full body is already persisted in this
     /// session's transcript. A re-appearing entry collapses to a pointer line
