@@ -3184,11 +3184,14 @@ impl Ui {
     fn note(&mut self, level: SystemLevel, text: &str) {
         if self.text_closing {
             self.close_segment();
-        } else if self.reveal.holds() {
-            let held = self.reveal.flush();
-            if let Segment::Text(_, stream) = &mut self.segment {
-                stream.push(&held);
-            }
+        } else if let Segment::Text(_, stream) = &mut self.segment {
+            // What the answer said before the note stands above it — the
+            // words held for their frames and the lines its stream has
+            // settled — and the line still being written, or a table still
+            // finding its shape, goes on under it (t-166830).
+            stream.push(&self.reveal.flush());
+            let settled = stream.tick();
+            self.say_stream(&settled);
         }
         self.words_newest = None;
         self.warnings.record(level, text);
@@ -11520,6 +11523,64 @@ mod tests {
         let shown = painted(&mut ui, &mut screen);
         let (last_word, note) = (drawn(&shown, "w060"), drawn(&shown, "said after the answer"));
         assert!(last_word.is_some() && last_word < note, "every word stands above the line said after them: {shown:#?}");
+    }
+
+    /// The rows an answer said in `pieces` leaves in the transcript, blank
+    /// rows aside, with `note` said after the piece numbered `at` while the
+    /// answer is still coming.
+    fn answer_rows(ui: &mut super::Ui, pieces: &[&str], note: Option<(usize, &str)>) -> Vec<String> {
+        let id = BlockIdGen::default().next();
+        for (index, piece) in pieces.iter().enumerate() {
+            let done = index + 1 == pieces.len();
+            ui.block(RenderBlock::TextDelta { id, text: (*piece).to_string(), done });
+            if let Some((_, words)) = note.filter(|(at, _)| *at == index) {
+                ui.note(super::SystemLevel::Info, words);
+            }
+        }
+        ui.close_segment();
+        history(ui).into_iter().filter(|row| !row.trim().is_empty()).collect()
+    }
+
+    /// A note said while the answer is still coming — Esc's `interrupted`,
+    /// the view's line, an account switch — leaves the answer as it found it:
+    /// the lines that came before it stand above it, the line still being
+    /// written goes on under it, and the answer reads as it does with no note,
+    /// no line twice and no fence or list cut in two (t-166830).
+    fn assert_a_note_mid_answer_moves_nothing(fresh: impl Fn() -> super::Ui) {
+        const NOTE: &str = "said while the answer streams";
+        let answers: [&[&str]; 2] = [
+            &["first line of the answer\nsecond line of the answer\nthe third is still being wr", "itten\n"],
+            &["Before the code:\n\n```rust\nlet a = 1;\n", "let b = 2;\n```\n\n- one\n- two\n"],
+        ];
+        for pieces in answers {
+            let alone = answer_rows(&mut fresh(), pieces, None);
+            let mut said = answer_rows(&mut fresh(), pieces, Some((0, NOTE)));
+            let at = said.iter().position(|row| row.contains(NOTE)).unwrap_or_else(|| panic!("the note is said: {said:#?}"));
+            if pieces[0].starts_with("first line") {
+                for line in ["first line of the answer", "second line of the answer"] {
+                    assert!(said[..at].iter().any(|row| row.contains(line)), "`{line}` came before the note and stands above it: {said:#?}");
+                }
+                assert!(said[at..].iter().any(|row| row.contains("the third is still being written")), "{said:#?}");
+            }
+            said.remove(at);
+            assert_eq!(said, alone, "the answer reads as it does with no note");
+        }
+    }
+
+    #[test]
+    fn a_note_said_while_the_answer_streams_stands_under_the_lines_that_came_before_it() {
+        assert_a_note_mid_answer_moves_nothing(test_ui);
+    }
+
+    /// The same with the answer's words held for their frames
+    /// ([`super::super::reveal`]): the note lets them out first.
+    #[test]
+    fn the_words_held_for_their_frames_come_before_a_note_said_while_the_answer_streams() {
+        assert_a_note_mid_answer_moves_nothing(|| {
+            let mut ui = test_ui();
+            ui.reveal = super::super::reveal::Reveal::after_gap(Duration::from_millis(900), std::time::Instant::now());
+            ui
+        });
     }
 
     /// A background shell's row says how long it has run, and goes once it
