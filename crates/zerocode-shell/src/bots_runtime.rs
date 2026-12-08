@@ -12,15 +12,69 @@ use std::sync::{Mutex, mpsc};
 use serde::Serialize;
 use zerocode_core::bots::relay::DEFAULT_RESOURCE_LEASE_MS;
 use zerocode_core::bots::{
-    BotMood, BotProvider, BotRuntimeBinding, BotSpec, BotsError, ChannelMessage,
-    ChannelMessageKind, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
-    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction,
-    TurnFailure, TurnHand,
+    BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotsError, ChannelMessage,
+    ChannelMessageKind, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, RelayDecision, RelayDenyReason,
+    RelayGuardState, ResourceKey, ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec,
+    RoutineTickAction, TurnFailure, TurnHand,
 };
 
 pub(crate) const MAX_PENDING_APPROVALS: usize = 64;
 pub(crate) const LIVE_NOTIFY_GAP_MS: i64 = 33;
 pub(crate) const DEFAULT_CHAIN_BUDGET_MS: i64 = 120_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HumanRelayAdmission {
+    pub(crate) generation: u64,
+    pub(crate) discarded_relay_peers: Vec<String>,
+}
+
+pub(crate) struct PendingRelayHop {
+    pub(crate) bot_id: String,
+    pub(crate) triggered_by_bot_id: String,
+    pub(crate) source_text: String,
+    pub(crate) reply_to_seq: u64,
+}
+
+struct PendingRelayState {
+    channel_id: String,
+    hops: VecDeque<PendingRelayHop>,
+    total_replies_used: u64,
+    max_replies: u64,
+}
+
+impl PendingRelayState {
+    fn peer_ids(&self) -> Vec<String> {
+        self.hops.iter().map(|hop| hop.bot_id.clone()).collect()
+    }
+
+    fn summary(&self) -> PendingRelaySummary {
+        PendingRelaySummary {
+            channel_id: self.channel_id.clone(),
+            waiting_peer_ids: self.peer_ids(),
+            total_replies_used: self.total_replies_used,
+            max_replies: self.max_replies,
+        }
+    }
+}
+
+pub(crate) struct RelayWindow {
+    generation: u64,
+    pending: PendingRelayState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct PendingRelaySummary {
+    pub(crate) channel_id: String,
+    pub(crate) waiting_peer_ids: Vec<String>,
+    pub(crate) total_replies_used: u64,
+    pub(crate) max_replies: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct BotsRelayContinueResponse {
+    pub(crate) peer_replies: Vec<ChannelMessage>,
+    pub(crate) pending_relay: Option<PendingRelaySummary>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ActiveBotTurn {
@@ -55,6 +109,7 @@ struct BotsRuntimeState {
     moods: HashMap<String, BotMood>,
     active_turns: HashMap<String, ActiveBotTurn>,
     relays: HashMap<String, RelayGuardState>,
+    pending_relays: HashMap<String, PendingRelayState>,
     locks: ResourceLockTable,
     routines: RoutineScheduler,
     deferred_routines: VecDeque<RoutineTickAction>,
@@ -144,35 +199,186 @@ impl BotsRuntime {
         false
     }
 
-    /// Starts a human-driven turn after verifying human hand & process budget ceiling.
+    /// Reserves a new generation without starting its clock until the primary turn ends.
     pub(crate) fn begin_human_turn(
         &self,
         hand: TurnHand,
         channel_id: &str,
         bot: &BotSpec,
         now_ms: i64,
-    ) -> Result<u64, String> {
+    ) -> Result<HumanRelayAdmission, String> {
+        if hand != TurnHand::Person {
+            return Err(BotsError::HumanHandRequired.to_string());
+        }
         let mut state = self.lock_state();
-        let (mux_key, acquired_workspace_lock) =
-            acquire_turn_slot_locked(&mut state, bot, now_ms).map_err(|busy| busy.0)?;
-
+        begin_system_turn_locked(&mut state, channel_id, bot, now_ms).map_err(|busy| busy.0)?;
+        let discarded_relay_peers = state
+            .pending_relays
+            .remove(channel_id)
+            .map_or_else(Vec::new, |pending| pending.peer_ids());
         let relay = state.relays.entry(channel_id.to_string()).or_default();
-        let generation = match relay.renew_by_person(hand, now_ms, DEFAULT_CHAIN_BUDGET_MS) {
-            Ok(generation) => generation,
-            Err(err) => {
-                if acquired_workspace_lock {
-                    state.locks.release_all_for_bot(&bot.id);
-                }
-                return Err(err.to_string());
-            }
+        *relay = RelayGuardState {
+            generation: relay.generation.saturating_add(1),
+            last_speaker_bot_id: Some(bot.id.clone()),
+            ..RelayGuardState::default()
         };
+        Ok(HumanRelayAdmission {
+            generation: relay.generation,
+            discarded_relay_peers,
+        })
+    }
 
-        record_active_turn_locked(&mut state, channel_id, bot, mux_key, now_ms);
-        Ok(generation)
+    pub(crate) fn start_relay_after_turn(
+        &self,
+        channel_id: &str,
+        generation: u64,
+        now_ms: i64,
+        hops: VecDeque<PendingRelayHop>,
+    ) -> Option<RelayWindow> {
+        let mut state = self.lock_state();
+        let relay = state.relays.get_mut(channel_id)?;
+        if relay.generation != generation || relay.deadline_ms.is_some() {
+            return None;
+        }
+        relay.deadline_ms = Some(now_ms.saturating_add(DEFAULT_CHAIN_BUDGET_MS));
+        Some(RelayWindow {
+            generation,
+            pending: PendingRelayState {
+                channel_id: channel_id.to_string(),
+                hops,
+                total_replies_used: 0,
+                max_replies: u64::from(MAX_PEER_REPLIES),
+            },
+        })
+    }
+
+    pub(crate) fn continue_relay(
+        &self,
+        hand: TurnHand,
+        channel_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<RelayWindow>, BotsError> {
+        if hand != TurnHand::Person {
+            return Err(BotsError::HumanHandRequired);
+        }
+        let mut state = self.lock_state();
+        let Some(mut pending) = state.pending_relays.remove(channel_id) else {
+            return Ok(None);
+        };
+        let relay = state.relays.entry(channel_id.to_string()).or_default();
+        let last_speaker = relay.last_speaker_bot_id.take();
+        let generation = relay.renew_by_person(hand, now_ms, DEFAULT_CHAIN_BUDGET_MS)?;
+        relay.last_speaker_bot_id = last_speaker;
+        pending.max_replies = pending
+            .max_replies
+            .saturating_add(u64::from(MAX_PEER_REPLIES));
+        Ok(Some(RelayWindow {
+            generation,
+            pending,
+        }))
+    }
+
+    pub(crate) fn stop_relay(&self, hand: TurnHand, channel_id: &str) -> Result<(), BotsError> {
+        if hand != TurnHand::Person {
+            return Err(BotsError::HumanHandRequired);
+        }
+        let mut state = self.lock_state();
+        state.pending_relays.remove(channel_id);
+        if let Some(relay) = state.relays.get_mut(channel_id) {
+            *relay = RelayGuardState {
+                generation: relay.generation.saturating_add(1),
+                ..RelayGuardState::default()
+            };
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pending_relays_snapshot(&self) -> Vec<PendingRelaySummary> {
+        let mut pending: Vec<_> = self
+            .lock_state()
+            .pending_relays
+            .values()
+            .map(PendingRelayState::summary)
+            .collect();
+        pending.sort_unstable_by(|left, right| left.channel_id.cmp(&right.channel_id));
+        pending
+    }
+
+    pub(crate) fn run_relay_window(
+        &self,
+        mut window: RelayWindow,
+        now_ms: impl Fn() -> i64,
+        load_bots: impl Fn() -> Result<BotRegistry, String>,
+        mut run_hop: impl FnMut(
+            &BotRegistry,
+            &BotSpec,
+            &PendingRelayHop,
+            Option<&str>,
+        ) -> Option<ChannelMessage>,
+    ) -> BotsRelayContinueResponse {
+        let mut response = BotsRelayContinueResponse::default();
+        let channel_id = &window.pending.channel_id;
+        while let Some(hop) = window.pending.hops.pop_front() {
+            let Ok(saved) = load_bots() else {
+                break;
+            };
+            let Some(bot) = saved.get(&hop.bot_id) else {
+                continue;
+            };
+            if hop.bot_id == hop.triggered_by_bot_id {
+                continue;
+            }
+            let decision = self.try_relay_reply(
+                channel_id,
+                &hop.bot_id,
+                &hop.source_text,
+                now_ms(),
+                Some(bot),
+                Some(window.generation),
+            );
+            match decision {
+                Ok(RelayDecision::Allow { system_hint, .. }) => {
+                    window.pending.total_replies_used =
+                        window.pending.total_replies_used.saturating_add(1);
+                    if let Some(message) = run_hop(&saved, bot, &hop, system_hint) {
+                        if message.kind != ChannelMessageKind::TurnFailed {
+                            window.pending.hops.extend(relay_hops_from_mentions(
+                                &message.text,
+                                &saved.bots,
+                                &bot.id,
+                                message.seq,
+                            ));
+                        }
+                        response.peer_replies.push(message);
+                    }
+                }
+                Ok(RelayDecision::Deny(RelayDenyReason::BudgetExhausted)) => {
+                    window.pending.hops.push_front(hop);
+                    let mut state = self.lock_state();
+                    if state
+                        .relays
+                        .get(channel_id)
+                        .is_some_and(|relay| relay.generation == window.generation)
+                    {
+                        response.pending_relay = Some(window.pending.summary());
+                        state
+                            .pending_relays
+                            .insert(channel_id.clone(), window.pending);
+                    }
+                    break;
+                }
+                Ok(RelayDecision::Deny(
+                    RelayDenyReason::DeadlineExpired | RelayDenyReason::ChainNotStarted,
+                )) => break,
+                Ok(RelayDecision::Deny(_)) | Err(_) => continue,
+            }
+        }
+        response
     }
 
     /// Starts a system-driven turn (peer relay or scheduled routine) under worker budget
     /// and exclusive `workspace_path` lease protection without resetting the human relay chain.
+    #[cfg(test)]
     pub(crate) fn begin_system_turn(
         &self,
         channel_id: &str,
@@ -192,6 +398,7 @@ impl BotsRuntime {
     }
 
     /// Checks whether a peer-to-peer reply turn is allowed without consuming relay budget.
+    #[cfg(test)]
     pub(crate) fn peek_peer_reply(
         &self,
         channel_id: &str,
@@ -213,10 +420,42 @@ impl BotsRuntime {
         speaker_bot_id: &str,
         text: &str,
         now_ms: i64,
-    ) -> RelayDecision {
+        bot: Option<&BotSpec>,
+    ) -> Result<RelayDecision, String> {
+        self.try_relay_reply(channel_id, speaker_bot_id, text, now_ms, bot, None)
+            .map_err(|busy| busy.0)
+    }
+
+    fn try_relay_reply(
+        &self,
+        channel_id: &str,
+        speaker_bot_id: &str,
+        text: &str,
+        now_ms: i64,
+        bot: Option<&BotSpec>,
+        generation: Option<u64>,
+    ) -> Result<RelayDecision, TurnSlotBusy> {
         let mut state = self.lock_state();
-        let relay = state.relays.entry(channel_id.to_string()).or_default();
-        relay.request_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms)
+        let Some(mut relay) = state.relays.get(channel_id).cloned() else {
+            return Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted));
+        };
+        if let Some(generation) = generation {
+            if relay.generation != generation {
+                return Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted));
+            }
+            // The last allowed turn can finish after the deadline and leave peers waiting.
+            if relay.replies_used >= MAX_PEER_REPLIES {
+                return Ok(RelayDecision::Deny(RelayDenyReason::BudgetExhausted));
+            }
+        }
+        let decision = relay.request_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms);
+        if matches!(decision, RelayDecision::Allow { .. }) {
+            if let Some(bot) = bot {
+                begin_system_turn_locked(&mut state, channel_id, bot, now_ms)?;
+            }
+            state.relays.insert(channel_id.to_string(), relay);
+        }
+        Ok(decision)
     }
 
     /// Toggles direct human control ("Take Control") for `bot_id`. Requires `TurnHand::Person`.
@@ -439,7 +678,7 @@ fn begin_system_turn_locked(
     bot: &BotSpec,
     now_ms: i64,
 ) -> Result<(), TurnSlotBusy> {
-    let (mux_key, _) = acquire_turn_slot_locked(state, bot, now_ms)?;
+    let mux_key = acquire_turn_slot_locked(state, bot, now_ms)?;
     record_active_turn_locked(state, channel_id, bot, mux_key, now_ms);
     Ok(())
 }
@@ -448,7 +687,7 @@ fn acquire_turn_slot_locked(
     state: &mut BotsRuntimeState,
     bot: &BotSpec,
     now_ms: i64,
-) -> Result<(Option<String>, bool), TurnSlotBusy> {
+) -> Result<Option<String>, TurnSlotBusy> {
     if state.active_turns.contains_key(&bot.id) {
         return Err(TurnSlotBusy(format!(
             "bot `{}` already has a turn in progress",
@@ -470,7 +709,7 @@ fn acquire_turn_slot_locked(
         )));
     }
 
-    let acquired_workspace_lock = if let Some(ws) = bot
+    if let Some(ws) = bot
         .workspace_path
         .as_deref()
         .map(str::trim)
@@ -485,12 +724,9 @@ fn acquire_turn_slot_locked(
                 DEFAULT_RESOURCE_LEASE_MS,
             )
             .map_err(|err| TurnSlotBusy(err.to_string()))?;
-        true
-    } else {
-        false
-    };
+    }
 
-    Ok((mux_key, acquired_workspace_lock))
+    Ok(mux_key)
 }
 
 fn record_active_turn_locked(
@@ -629,6 +865,30 @@ pub(crate) fn format_channel_history(
         out.push_str(&line);
     }
     out
+}
+
+pub(crate) fn bounded_relay_text(text: &str) -> &str {
+    text.char_indices()
+        .nth(MAX_PEER_REPLY_CHARS)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
+pub(crate) fn relay_hops_from_mentions(
+    text: &str,
+    bots: &[BotSpec],
+    speaker_id: &str,
+    reply_to_seq: u64,
+) -> VecDeque<PendingRelayHop> {
+    let source = bounded_relay_text(text);
+    parse_mentioned_bot_ids(text, bots, speaker_id)
+        .into_iter()
+        .map(|bot_id| PendingRelayHop {
+            bot_id,
+            triggered_by_bot_id: speaker_id.to_string(),
+            source_text: source.to_string(),
+            reply_to_seq,
+        })
+        .collect()
 }
 
 /// Resolves `@id` and `@display name` in first-mention order, omitting the speaker.
@@ -1018,6 +1278,40 @@ mod tests {
     }
 
     #[test]
+    fn bots_relay_deadline_starts_after_a_150_second_primary_turn() {
+        let rt = BotsRuntime::default();
+        let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
+        let pressed_ms = 1_000;
+        let completed_ms = pressed_ms + 150_000;
+        let relay = rt
+            .begin_human_turn(TurnHand::Person, "ch-review", &bot, pressed_ms)
+            .unwrap();
+        assert_eq!(
+            rt.peek_peer_reply("ch-review", "bot-b", "Review", pressed_ms + 1),
+            RelayDecision::Deny(RelayDenyReason::ChainNotStarted)
+        );
+        rt.finish_turn(&bot.id, BotMood::Responded);
+        assert!(
+            rt.start_relay_after_turn("ch-review", relay.generation, completed_ms, VecDeque::new())
+                .is_some()
+        );
+
+        assert_eq!(
+            rt.peek_peer_reply("ch-review", "bot-b", "Review", completed_ms + 119_999),
+            RelayDecision::Allow {
+                reply_index: 1,
+                is_winding_down: false,
+                deadline_ms: completed_ms + 120_000,
+                system_hint: None,
+            }
+        );
+        assert_eq!(
+            rt.peek_peer_reply("ch-review", "bot-b", "Review", completed_ms + 120_000),
+            RelayDecision::Deny(RelayDenyReason::DeadlineExpired)
+        );
+    }
+
+    #[test]
     fn system_turn_enforces_workspace_lock_and_peek_preserves_relay_budget() {
         let rt = BotsRuntime::default();
         let mut bot_a = make_bot("bot-a", BotProvider::Claude, "p1");
@@ -1025,11 +1319,14 @@ mod tests {
         let mut bot_b = make_bot("bot-b", BotProvider::Codex, "p2");
         bot_b.workspace_path = Some("/Users/dev/shared-repo".to_string());
 
-        rt.begin_human_turn(TurnHand::Person, "ch-main", &bot_a, 1_000)
+        let relay = rt
+            .begin_human_turn(TurnHand::Person, "ch-main", &bot_a, 1_000)
             .expect("human turn starts");
         // Concurrent system turn in same workspace is serialized/rejected.
         assert!(rt.begin_system_turn("ch-main", &bot_b, 1_100).is_err());
         rt.finish_turn("bot-a", BotMood::Responded);
+        rt.start_relay_after_turn("ch-main", relay.generation, 1_101, VecDeque::new())
+            .unwrap();
 
         // Peeking peer relay never consumes the 2-reply allowance.
         assert!(matches!(
@@ -1037,13 +1334,193 @@ mod tests {
             RelayDecision::Allow { reply_index: 1, .. }
         ));
         assert!(matches!(
-            rt.request_peer_reply("ch-main", "bot-b", "Checking diff", 1_300),
-            RelayDecision::Allow { reply_index: 1, .. }
+            rt.request_peer_reply("ch-main", "bot-b", "Checking diff", 1_300, None),
+            Ok(RelayDecision::Allow { reply_index: 1, .. })
         ));
 
         rt.begin_system_turn("ch-main", &bot_b, 1_400)
             .expect("system turn acquires workspace lock once free");
         rt.finish_turn("bot-b", BotMood::Responded);
+    }
+
+    const RELAY_CHANNEL: &str = "ch-review";
+
+    fn relay_registry() -> BotRegistry {
+        let mut registry = BotRegistry::default();
+        for id in ["bot-a", "bot-b", "bot-c", "bot-d"] {
+            let mut bot = make_bot(id, BotProvider::Codex, "profile-a");
+            bot.workspace_path = None;
+            registry.add_bot(bot).unwrap();
+        }
+        registry
+    }
+
+    fn first_relay_window(rt: &BotsRuntime, registry: &BotRegistry, seed: &str) -> RelayWindow {
+        let bot = registry.get("bot-a").unwrap();
+        let relay = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, bot, 1_000)
+            .unwrap();
+        rt.finish_turn(&bot.id, BotMood::Responded);
+        let hops = relay_hops_from_mentions(seed, &registry.bots, &bot.id, 1);
+        rt.start_relay_after_turn(RELAY_CHANNEL, relay.generation, 151_000, hops)
+            .unwrap()
+    }
+
+    fn run_fake_relay(
+        rt: &BotsRuntime,
+        registry: &BotRegistry,
+        window: RelayWindow,
+        now_ms: i64,
+        answers: &[(&str, &str, &str)],
+    ) -> BotsRelayContinueResponse {
+        let mut answers = answers.iter();
+        let mut seq = 1;
+        let result = rt.run_relay_window(
+            window,
+            || now_ms,
+            || Ok(registry.clone()),
+            |_, bot, hop, hint| {
+                let (speaker, trigger, reply) = answers.next().expect("unexpected peer turn");
+                assert_eq!((&*bot.id, &*hop.triggered_by_bot_id), (*speaker, *trigger));
+                seq += 1;
+                assert_eq!(
+                    hint,
+                    (seq == 3).then_some(zerocode_core::bots::WINDING_DOWN_DIRECTIVE)
+                );
+                rt.finish_turn(&bot.id, BotMood::Responded);
+                Some(ChannelMessage {
+                    seq,
+                    channel_id: RELAY_CHANNEL.to_string(),
+                    sender_id: bot.id.clone(),
+                    kind: ChannelMessageKind::PeerRelay,
+                    text: reply.to_string(),
+                    reply_to_seq: Some(hop.reply_to_seq),
+                    created_at_ms: now_ms,
+                })
+            },
+        );
+        assert!(answers.next().is_none(), "a peer turn was missing");
+        result
+    }
+
+    #[test]
+    fn bots_relay_follows_replies_and_continues_for_two_more_with_a_fresh_deadline() {
+        let rt = BotsRuntime::default();
+        let registry = relay_registry();
+        let window = first_relay_window(&rt, &registry, "@bot-b inspect");
+        let response = run_fake_relay(
+            &rt,
+            &registry,
+            window,
+            152_000,
+            &[
+                ("bot-b", "bot-a", "@bot-c confirm"),
+                ("bot-c", "bot-b", "@bot-a decide"),
+            ],
+        );
+        assert_eq!(
+            response.peer_replies[1].reply_to_seq,
+            Some(response.peer_replies[0].seq)
+        );
+        let pending = response.pending_relay.unwrap();
+        assert_eq!(pending.waiting_peer_ids, ["bot-a"]);
+        assert_eq!((pending.total_replies_used, pending.max_replies), (2, 2));
+        assert_eq!(rt.pending_relays_snapshot(), [pending]);
+
+        let clicked_ms = 300_000;
+        for hand in [TurnHand::Bot, TurnHand::Routine] {
+            assert!(matches!(
+                rt.continue_relay(hand, RELAY_CHANNEL, clicked_ms),
+                Err(BotsError::HumanHandRequired)
+            ));
+            assert_eq!(
+                rt.stop_relay(hand, RELAY_CHANNEL),
+                Err(BotsError::HumanHandRequired)
+            );
+        }
+        let window = rt
+            .continue_relay(TurnHand::Person, RELAY_CHANNEL, clicked_ms)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rt.peek_peer_reply(RELAY_CHANNEL, "bot-a", "Decide", clicked_ms + 120_000),
+            RelayDecision::Deny(RelayDenyReason::DeadlineExpired)
+        );
+        let response = run_fake_relay(
+            &rt,
+            &registry,
+            window,
+            clicked_ms + 119_999,
+            &[
+                ("bot-a", "bot-c", "@bot-b confirm"),
+                ("bot-b", "bot-a", "@bot-c finish"),
+            ],
+        );
+        let pending = response.pending_relay.unwrap();
+        assert_eq!(pending.waiting_peer_ids, ["bot-c"]);
+        assert_eq!((pending.total_replies_used, pending.max_replies), (4, 4));
+        rt.stop_relay(TurnHand::Person, RELAY_CHANNEL).unwrap();
+        assert!(rt.pending_relays_snapshot().is_empty());
+        assert!(
+            rt.continue_relay(TurnHand::Person, RELAY_CHANNEL, clicked_ms)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bots_relay_appends_new_mentions_after_waiting_peers_and_discards_them_on_new_send() {
+        let rt = BotsRuntime::default();
+        let registry = relay_registry();
+        let window = first_relay_window(&rt, &registry, "@bot-a @bot-b @bot-d");
+        let response = run_fake_relay(
+            &rt,
+            &registry,
+            window,
+            152_000,
+            &[
+                ("bot-b", "bot-a", "@bot-b @bot-c look next"),
+                ("bot-d", "bot-a", "@bot-a your turn"),
+            ],
+        );
+        assert_eq!(
+            response.pending_relay.unwrap().waiting_peer_ids,
+            ["bot-c", "bot-a"]
+        );
+        let bot = registry.get("bot-a").unwrap();
+        let other_channel = rt
+            .begin_human_turn(TurnHand::Person, "ch-other", bot, 153_000)
+            .unwrap();
+        assert!(other_channel.discarded_relay_peers.is_empty());
+        rt.finish_turn(&bot.id, BotMood::Responded);
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, bot, 154_000)
+            .unwrap();
+        assert_eq!(admission.discarded_relay_peers, ["bot-c", "bot-a"]);
+        assert!(rt.pending_relays_snapshot().is_empty());
+        assert!(
+            rt.continue_relay(TurnHand::Person, RELAY_CHANNEL, 155_000)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bots_new_message_prevents_an_older_primary_turn_from_starting_a_relay() {
+        let rt = BotsRuntime::default();
+        let registry = relay_registry();
+        let first = registry.get("bot-a").unwrap();
+        let second = registry.get("bot-b").unwrap();
+        let old = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, first, 1_000)
+            .unwrap();
+        rt.begin_human_turn(TurnHand::Person, RELAY_CHANNEL, second, 2_000)
+            .unwrap();
+        rt.finish_turn(&first.id, BotMood::Responded);
+        assert!(
+            rt.start_relay_after_turn(RELAY_CHANNEL, old.generation, 3_000, VecDeque::new())
+                .is_none()
+        );
     }
 
     fn register_scheduled_check(rt: &BotsRuntime, bot: &BotSpec) {

@@ -26,11 +26,13 @@ const SHELL_I18N_CATALOGS: &str = super::support::I18N_CATALOGS;
 /// What the Bots window runs only by the person's own hand: a turn that
 /// starts a CLI on the person's accounts, a job stood up or switched on to
 /// run with nobody watching, an answer, a takeover and a removal.
-const PERSON_ONLY_BOTS_COMMANDS: [&str; 10] = [
+const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_auto_generate_draft",
     "bots_delete",
     "bots_send_message",
     "bots_peer_reply",
+    "bots_continue_relay",
+    "bots_stop_relay",
     "bots_resolve_approval",
     "bots_take_control",
     "bots_routine_save",
@@ -76,7 +78,7 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
         "pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[",
     );
     let pressed: String = strip_comments(BOTS_JS).split_whitespace().collect();
-    for command in PERSON_ONLY_BOTS_COMMANDS {
+    for &command in PERSON_ONLY_BOTS_COMMANDS {
         let body = block_after(&code, &format!("fn {command}("));
         assert!(
             body.contains("hand: Hand<'_>,"),
@@ -90,10 +92,32 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
             person_only.contains(&format!("\"{command}\",")),
             "`{command}` is missing from PERSON_ONLY_COMMANDS (computer_use/self_surface.rs)"
         );
+        // These commands are backend-only until the next stage adds their controls.
+        let awaits_window = ["bots_continue_relay", "bots_stop_relay"].contains(&command);
         assert!(
-            pressed.contains(&format!("invokePerson(\"{command}\""))
-                && !pressed.contains(&format!("invokeCmd(\"{command}\"")),
+            !pressed.contains(&format!("invokeCmd(\"{command}\""))
+                && (pressed.contains(&format!("invokePerson(\"{command}\""))
+                    || (awaits_window && !pressed.contains(&format!("\"{command}\"")))),
             "ui/bots/bots.js must press `{command}` through `invokePerson`, with the person's hand"
+        );
+    }
+}
+
+#[test]
+fn bots_relay_exposes_waiting_peers_and_person_only_controls() {
+    let code = shipped_bots_cmd();
+    for expected in [
+        "pub(crate) async fn bots_continue_relay(",
+        "pub(crate) async fn bots_stop_relay(",
+        "pending_relays:",
+        "discarded_relay_peers:",
+        "\"relay_paused\"",
+        "\"relay_discarded\"",
+        "\"relay_stopped\"",
+    ] {
+        assert!(
+            code.contains(expected),
+            "missing relay interface: {expected}"
         );
     }
 }
@@ -106,6 +130,8 @@ fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
     for command in [
         "bots_send_message",
         "bots_peer_reply",
+        "bots_continue_relay",
+        "bots_stop_relay",
         "bots_auto_generate_draft",
     ] {
         let opens = format!("pub(crate) async fn {command}(");
@@ -323,8 +349,8 @@ fn an_antigravity_turn_checks_the_login_it_runs_as_after_the_wait() {
 #[test]
 fn collaboration_turns_read_the_saved_bot_and_say_why_one_did_not_run() {
     let code = shipped_bots_cmd();
-    let send = block_after(&code, "fn send_message_turn(");
-    let collaboration = block_after(send, "for peer_id in ");
+    let collaboration = block_after(&code, "fn run_relay_hops(");
+    assert!(collaboration.contains(".run_relay_window("));
     let read = collaboration
         .find("load_registry(")
         .expect("a collaboration turn runs on the bot list read before the first answer");

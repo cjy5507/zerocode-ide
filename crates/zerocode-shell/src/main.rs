@@ -287,7 +287,6 @@ use browser_guest_runtime::*;
 use browser_nav_state::*;
 use browser_runtime::*;
 use cmd::approve_automation_flow;
-use cmd::bots_auto_generate_draft;
 use cmd::judgment_latest_request;
 use cmd::note_term_detached;
 use cmd::{
@@ -472,6 +471,7 @@ use cmd::{
     set_vault_session_limit,
 };
 use cmd::{artifact_export_formats, artifact_export_reveal};
+use cmd::{bots_auto_generate_draft, bots_continue_relay, bots_stop_relay};
 use cmd::{
     check_custom_decision, delete_custom_decision, list_custom_decisions, save_custom_decision,
     set_custom_decision_mode, set_custom_hourly_all,
@@ -3383,6 +3383,8 @@ fn main() -> ExitCode {
             bots_channel_page,
             bots_send_message,
             bots_peer_reply,
+            bots_continue_relay,
+            bots_stop_relay,
             bots_resolve_approval,
             bots_take_control,
             bots_routine_save,
