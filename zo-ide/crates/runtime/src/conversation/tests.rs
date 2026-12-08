@@ -10256,6 +10256,60 @@ fn the_goal_question_is_not_asked_again_after_a_compaction() {
     assert_eq!(copies, [1, 0, 0]);
 }
 
+/// The cleaned retry of a declined exchange takes that exchange's two
+/// messages from before the turn: the turn's notices move up with their
+/// copies, and the request asked again writes neither of them again — not
+/// once the plan has joined the set, not when the copies now stand past the
+/// dedupe window (t-166893).
+#[test]
+fn a_declined_exchange_taken_from_before_the_turn_moves_its_notices_with_their_copies() {
+    const OPENING: &str = "[zo:test-opening-notice]";
+    const PLAIN: &str = "[zo:test-turn-notice]";
+    let stop = format!("{OPENING} <system-reminder>the person stopped the work</system-reminder>");
+    let mail = format!("{PLAIN} <system-reminder>a mail line</system-reminder>");
+    // One tool round and then the plan, or six: twelve messages, the window.
+    for (rounds, plan_joins) in [(1, true), (6, false)] {
+        let _store = HermeticTodoStore::pin();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            StopApiClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::ReadOnly),
+            vec!["base prompt".to_string()],
+        );
+        runtime.session.push_user_text("asked before").expect("the words declined");
+        runtime.session.push_message(super::fallback::refusal_surfaced_message(false)).expect("the decline");
+        runtime.set_turn_opening_notice(OPENING, Some(&stop));
+        runtime.set_turn_notice(PLAIN, Some(&mail));
+        runtime.session.push_user_text("go").expect("the turn's message");
+        runtime.build_request(None).expect("the turn's first request");
+        for round in 0..rounds {
+            let id = format!("probe-{round}");
+            let call = ContentBlock::ToolUse { id: id.clone(), name: "probe".to_string(), input: "{}".to_string() };
+            runtime.session.push_message(ConversationMessage::assistant(vec![call])).expect("a tool call");
+            runtime.session.push_message(ConversationMessage::tool_result(id, "probe", "probed", false)).expect("its result");
+        }
+        if plan_joins {
+            let plan = format!("{TODO_PROGRESS_REMINDER_PREFIX}\n- [~] the plan");
+            runtime.replace_transient_system_reminder_by_prefix(TODO_PROGRESS_REMINDER_PREFIX, Some(&plan));
+        }
+        assert!(runtime.drop_last_declined_exchange(), "the declined exchange goes");
+
+        let request = runtime.build_request(None).expect("the request asked again");
+        for notice in [&stop, &mail] {
+            let copy = crate::convert_messages::wrap_reminder(notice);
+            let copies = request
+                .messages
+                .iter()
+                .filter(|message| message.role == MessageRole::System)
+                .flat_map(|message| message.blocks.iter())
+                .filter(|block| matches!(block, ContentBlock::Text { text } if *text == copy))
+                .count();
+            assert_eq!(copies, 1, "{rounds} rounds, the plan joins: {plan_joins}: {notice}");
+        }
+    }
+}
+
 /// The same hook text over ten short turns is written no more often, and in
 /// no more bytes, than 1.1.200 wrote it: once a stretch of the dedupe window,
 /// the first turn and the seventh. The same test passes on 825d88236

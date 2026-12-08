@@ -401,13 +401,30 @@ where
         }
     }
 
+    /// `count` messages from `from` on left the transcript and the ones after
+    /// them moved up: a turn notice one of those holds moves with its copy
+    /// (t-166893).
+    pub(super) fn note_messages_removed(&mut self, from: usize, count: usize) {
+        for told in self.turn_notices.iter_mut().filter_map(|notice| notice.told.as_mut()) {
+            if told.at >= from + count {
+                told.at -= count;
+            }
+        }
+    }
+
     /// Whether the transcript still tells `notice`: the message that told it
-    /// holds its copy where it stood. The one rule for every road a copy
+    /// holds its copy at its told place. The one rule for every road a copy
     /// leaves by — a compaction summarizing it away, a request withdrawn or
     /// rolled back, the session swapped — so none of them keeps a mark of its
-    /// own (t-166598). The two kinds differ in one thing: an opening notice
-    /// ([`Self::set_turn_opening_notice`]) stays told once its session has
-    /// compacted since.
+    /// own (t-166598). A copy that moves is still told where its told place
+    /// moves with it: the cleaned retry of a declined exchange takes two
+    /// messages from before it ([`Self::note_messages_removed`], t-166893).
+    /// A full compaction that keeps the copy in its tail renumbers it without
+    /// that: a plain notice is told once more there, unless the newest
+    /// reminder message in the dedupe window says the same set — as 1.1.200
+    /// wrote its whole set again after a compaction. The two kinds differ in
+    /// one thing: an opening notice ([`Self::set_turn_opening_notice`]) stays
+    /// told once its session has compacted since.
     fn transcript_tells(&self, notice: &TurnNotice) -> bool {
         let Some(told) = &notice.told else {
             return false;
@@ -471,12 +488,15 @@ where
     /// Set (or, with `None`, take off) a reminder for this turn only: the
     /// first request that carries it writes it at the head of the turn — or
     /// finds it in the newest reminder message — and no later request of the
-    /// turn writes it again while the transcript holds that copy: not when the
-    /// copy scrolls past the dedupe window, not when another reminder joins
-    /// the set (t-165465). A copy the transcript lost — summarized away by a
-    /// full compaction, withdrawn or rolled back with its request, gone with a
-    /// swapped session — is told by the next request, once (t-166598). Set
-    /// again, it is told again.
+    /// turn writes it again while the transcript holds that copy at its told
+    /// place: not when the copy scrolls past the dedupe window, not when
+    /// another reminder joins the set (t-165465), not when the cleaned retry
+    /// of a declined exchange moves it up (t-166893). A copy the transcript
+    /// lost — summarized away by a full compaction, withdrawn or rolled back
+    /// with its request, gone with a swapped session — is told by the next
+    /// request, once (t-166598); so is a copy a full compaction keeps in its
+    /// tail under a new number, unless the newest reminder message says it.
+    /// Set again, it is told again.
     pub fn set_turn_notice(&mut self, prefix: &str, notice: Option<&str>) {
         self.hold_turn_notice(prefix, notice, false);
     }
