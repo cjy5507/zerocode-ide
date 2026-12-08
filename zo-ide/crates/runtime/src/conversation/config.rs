@@ -214,8 +214,9 @@ where
     /// An isolated VERIFY leg takes them like any turn and folds them into its
     /// tool result, and it keeps what it folded ([`Self::leg_notifications`]):
     /// a leg that joins carries them into the transcript, and one that joins
-    /// nothing puts them back at the head of the inbox, for the main turn's
-    /// next boundary or the host as above (t-167947).
+    /// nothing — its cleaned retry discarded it, or its transcript was put
+    /// back to empty whole — puts them back at the head of the inbox, for the
+    /// main turn's next boundary or the host as above (t-167947).
     pub(super) fn drain_agent_notifications(&self) -> Vec<AgentNotification> {
         self.agent_notifications
             .lock()

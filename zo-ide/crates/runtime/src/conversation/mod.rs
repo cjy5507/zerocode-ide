@@ -762,7 +762,8 @@ pub struct ConversationRuntime<C, T> {
     /// results, in the order it took them from the inbox. They are the main
     /// turn's: a leg that joins carries them into the transcript, and the
     /// guard puts them back at the head of the inbox when the leg joins
-    /// nothing (t-167947).
+    /// nothing — its cleaned retry discarded it, or its transcript was put
+    /// back to empty whole (t-167947).
     leg_notifications: Vec<AgentNotification>,
     /// Slugs of memory entries whose full body is already persisted in this
     /// session's transcript. A re-appearing entry collapses to a pointer line

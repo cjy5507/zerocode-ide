@@ -1905,11 +1905,14 @@ impl<C, T> Drop for DeepSubturnPermissionGuard<'_, C, T> {
             self.runtime.session.messages = prior;
             // The agent notifications the leg folded are the main turn's, and
             // they went with its messages. A leg that joins carries them into
-            // the transcript; for one that joins nothing they go back to the
+            // the transcript. For one that joins nothing — its cleaned retry
+            // discarded it, or its transcript was put back to empty whole, as
+            // a prompt whose responder went away does — they go back to the
             // head of the inbox, before any that came after, for the main
             // turn's next boundary or the host (t-167947).
             let mut folded = std::mem::take(&mut self.runtime.leg_notifications);
-            if self.runtime.refusal_context_clean_used && !folded.is_empty() {
+            let joined_nothing = self.runtime.refusal_context_clean_used || leg_messages.is_empty();
+            if joined_nothing && !folded.is_empty() {
                 let mut inbox = self
                     .runtime
                     .agent_notifications
@@ -8559,6 +8562,12 @@ mod tests {
             /// No candidate: the main model verifies, as in a failed leg's
             /// place, and no leg runs.
             Native,
+            /// The verifier's second call is a read the person is asked about,
+            /// and the prompt's responder goes away unanswered with no abort
+            /// signal ([`ask_unanswered`]): the leg's turn ends with its
+            /// transcript put back to the empty one it began with, and the
+            /// main model verifies in its place (t-167947).
+            Abandoned,
         }
 
         #[derive(Clone, Copy)]
@@ -8643,7 +8652,7 @@ mod tests {
                         plan.into_iter().chain([tool("write".to_string(), "write_file", write), AssistantEvent::MessageStop]).collect()
                     }
                     1 => say("implemented"),
-                    2 if matches!(leg, Leg::Fails | Leg::Native | Leg::Cleaned | Leg::CleanedReads) => say(REJECT),
+                    2 if matches!(leg, Leg::Fails | Leg::Native | Leg::Cleaned | Leg::CleanedReads | Leg::Abandoned) => say(REJECT),
                     // The repair attempt makes no edit, which ends the turn.
                     _ => say("repaired"),
                 }),
@@ -8668,6 +8677,11 @@ mod tests {
                 Model::Verifier if n < inspections => {
                     Ok(vec![tool(format!("probe-{n}"), "probe", format!(r#"{{"n":{n}}}"#)), AssistantEvent::MessageStop])
                 }
+                // A read the person is asked about (t-167947).
+                Model::Verifier if leg == Leg::Abandoned => Ok(vec![
+                    tool(format!("ask-{n}"), "ask_read", r#"{"path":"src/notice.rs"}"#.to_string()),
+                    AssistantEvent::MessageStop,
+                ]),
                 Model::Verifier if leg == Leg::Fails => Err(RuntimeError::new("api failed after 6 attempts: no verdict")),
                 Model::Verifier => Ok(say(REJECT)),
             }
@@ -8877,6 +8891,7 @@ mod tests {
                 ),
                 Leg::Native => assert!(to_verifier.is_empty(), "no candidate: the main model verifies"),
                 Leg::CleanedReads | Leg::Reads => unreachable!("a leg that folds runs on a session file (`on_file`)"),
+                Leg::Abandoned => unreachable!("a leg whose prompt goes unanswered runs in `told_in_a_leg`"),
             }
             let main_requests = if matches!(leg, Leg::Fails | Leg::Native | Leg::Cleaned) { 4 } else { 3 };
             assert_eq!(
@@ -9383,6 +9398,21 @@ mod tests {
             });
         }
 
+        /// Make `runtime` ask the person before a call to `ask_read`, a read
+        /// (an ask rule), and give its turn the real prompt channel with a
+        /// person who leaves every prompt: each responder goes away
+        /// unanswered, and no abort signal is set, so the channel returns
+        /// `ResponderDropped` ([`Leg::Abandoned`], t-167947).
+        fn ask_unanswered(runtime: &mut ConversationRuntime<NoopApiClient, StaticToolExecutor>) -> Arc<dyn AsyncPermissionPrompter> {
+            let rules = crate::config::RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), vec!["ask_read".to_string()]);
+            let policy = std::mem::replace(&mut runtime.permission_policy, crate::PermissionPolicy::new(PermissionMode::ReadOnly));
+            runtime.permission_policy = policy.with_tool_requirement("ask_read", PermissionMode::ReadOnly).with_permission_rules(&rules);
+            runtime.tool_executor = std::mem::take(&mut runtime.tool_executor).register("ask_read", |_| Ok("read".to_string()));
+            let (prompter, mut asks) = crate::permission::ChannelPrompter::new(1);
+            tokio::spawn(async move { while asks.recv().await.is_some() {} });
+            Arc::new(prompter)
+        }
+
         /// [`Scripted`], putting [`LATER`] in the inbox when its `at`th request
         /// comes: an agent that finishes while that request is out (t-167947).
         struct FinishesAt {
@@ -9412,6 +9442,9 @@ mod tests {
             in_leg: Vec<usize>,
             /// [`FINISHED`] in the transcript after the turn.
             kept: usize,
+            /// [`ALSO`] in each of the leg's requests, and in the transcript
+            /// after the turn.
+            also: (Vec<usize>, usize),
             /// The inbox after the turn, in order.
             waiting: Vec<String>,
         }
@@ -9422,7 +9455,9 @@ mod tests {
         /// when `refused`. [`FINISHED`] and [`ALSO`] come while the leg's
         /// first tool runs, and [`LATER`] while the verifier's `later_at`th
         /// request is out. No request on the main model carries [`FINISHED`]
-        /// twice. The counts are printed first (t-167947).
+        /// twice. The plan is in the store as [`checked`] puts it there, and
+        /// in a [`Leg::Abandoned`] turn nobody answers a prompt
+        /// ([`ask_unanswered`]). The counts are printed first (t-167947).
         #[allow(clippy::await_holding_lock)] // the guards keep sibling tests off the quota and env state for the whole turn
         async fn told_in_a_leg(leg: Leg, refused: bool, later_at: Option<usize>) -> Told {
             let _quota_serial = api::quota::rate_limit_test_guard();
@@ -9430,12 +9465,16 @@ mod tests {
             ConversationRuntime::<NoopApiClient, StaticToolExecutor>::set_quota_preflight_clean_for_this_thread();
             let _store = crate::conversation::tests::HermeticTodoStore::pin();
             let store = std::env::var_os("ZO_TODO_STORE").map(std::path::PathBuf::from).expect("a pinned store");
-            std::fs::write(&store, PLAN).expect("the plan");
+            if matches!(leg, Leg::PlanJoins | Leg::Cleaned) {
+                std::fs::write(&store, PLAN).expect("the plan");
+            }
             let to_main = Arc::new(Mutex::new(Vec::new()));
             let to_verifier = Arc::new(Mutex::new(Vec::new()));
             let main = Scripted { sent: Arc::clone(&to_main), model: Model::Main, leg, pairs: true };
             let mut runtime = runtime_for(leg, main, None::<Scripted>);
             finish_in_the_first_probe(&mut runtime);
+            let prompter: Arc<dyn AsyncPermissionPrompter> =
+                if leg == Leg::Abandoned { ask_unanswered(&mut runtime) } else { Arc::new(DenyAsyncPrompter) };
             let inbox = runtime.agent_notification_inbox();
             // The verifier is handed the runtime's inbox, so it comes after.
             let verifier = Scripted { sent: Arc::clone(&to_verifier), model: Model::Verifier, leg, pairs: refused };
@@ -9444,7 +9483,7 @@ mod tests {
             let (render_tx, mut render_rx) = mpsc::channel(64);
             let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
             runtime
-                .run_auto_turn_streaming("handle the empty input", Vec::new(), render_tx, Arc::new(DenyAsyncPrompter))
+                .run_auto_turn_streaming("handle the empty input", Vec::new(), render_tx, prompter)
                 .await
                 .expect("the auto turn");
             let _ = std::fs::remove_file(&store);
@@ -9452,10 +9491,12 @@ mod tests {
             let in_leg = count(&to_verifier.lock().expect("requests"));
             let on_main = count(&to_main.lock().expect("requests"));
             let kept = said(&runtime.session.messages, FINISHED);
+            let also_in_leg: Vec<usize> = to_verifier.lock().expect("requests").iter().map(|request| sent(request, ALSO)).collect();
+            let also = (also_in_leg, said(&runtime.session.messages, ALSO));
             let waiting: Vec<String> = inbox.lock().expect("the inbox").iter().map(|notification| notification.text.clone()).collect();
-            eprintln!("t-167947 {leg:?} refused={refused}: the leg's requests {in_leg:?}, the main model's {on_main:?}, the transcript {kept}, the inbox {waiting:?}");
+            eprintln!("t-167947 {leg:?} refused={refused}: the leg's requests {in_leg:?}, the main model's {on_main:?}, the transcript {kept}, ALSO {also:?}, the inbox {waiting:?}");
             assert!(on_main.iter().all(|n| *n <= 1), "{leg:?}: a request on the main model carries the notice twice");
-            Told { in_leg, kept, waiting }
+            Told { in_leg, kept, also, waiting }
         }
 
         /// The leg gives its verdict and joins, as in 1.1.200: it takes the
@@ -9498,6 +9539,38 @@ mod tests {
                 (told.kept, told.waiting),
                 (0, vec![FINISHED.to_string(), ALSO.to_string(), LATER.to_string()]),
                 "the transcript, the inbox"
+            );
+        }
+
+        /// [`Leg::Abandoned`]: the leg takes the two notices at its first
+        /// tool's end and its next request carries them, and nobody answers
+        /// the prompt for the call that request draws. Its turn ends with its
+        /// transcript put back to empty, and none of it joins. The two go back
+        /// to the head of the inbox in the order it took them, before the one
+        /// that came while that request was out, and the transcript holds
+        /// neither (t-167947).
+        #[tokio::test]
+        async fn a_notice_a_verify_leg_took_is_put_back_when_its_prompt_goes_unanswered() {
+            let told = Box::pin(told_in_a_leg(Leg::Abandoned, false, Some(1))).await;
+            assert_eq!(
+                (told.in_leg, told.kept, told.also, told.waiting),
+                (vec![0, 1], 0, (vec![0, 1], 0), vec![FINISHED.to_string(), ALSO.to_string(), LATER.to_string()]),
+                "the leg's requests, the transcript, ALSO in both, the inbox"
+            );
+        }
+
+        /// [`Leg::Fails`]: the leg takes the two notices at its first tool's
+        /// end and its next request carries them, and that request fails. Its
+        /// turn ends in an error with its transcript kept, and the leg joins:
+        /// each notice once in the transcript and none put back, so the inbox
+        /// holds only the one that came while that request was out (t-167947).
+        #[tokio::test]
+        async fn a_notice_a_verify_leg_took_joins_with_it_when_it_fails_keeping_its_transcript() {
+            let told = Box::pin(told_in_a_leg(Leg::Fails, false, Some(1))).await;
+            assert_eq!(
+                (told.in_leg, told.kept, told.also, told.waiting),
+                (vec![0, 1], 1, (vec![0, 1], 1), vec![LATER.to_string()]),
+                "the leg's requests, the transcript, ALSO in both, the inbox"
             );
         }
 
