@@ -355,6 +355,10 @@
               <h2 id="shared-settings-title" data-i18n="bots.sharedProvidersTitle">봇 제공자와 모델</h2>
               <ul id="shared-settings-list"></ul>
             </section>
+            <section class="bots-shared-card" id="shared-endpoint-card" aria-labelledby="shared-endpoint-title" hidden>
+              <h2 id="shared-endpoint-title"></h2>
+              <ul id="shared-endpoint-list"></ul>
+            </section>
             <button type="button" class="bots-btn bots-btn-secondary" id="btn-open-ide-accounts" data-i18n="bots.openIdeAccounts">
               IDE 계정·OAuth 설정 열기
             </button>
@@ -423,12 +427,12 @@
             <input id="form-bot-summary" class="bots-input" required placeholder="코드 구조와 성능 병목을 점검합니다." />
           </div>
 
-          <div class="bots-grid-2">
+          <div class="bots-grid-2" id="provider-account-row">
             <div class="bots-field">
               <label class="bots-label" for="form-provider" data-i18n="bots.providerLabel">프로바이더 / Wire</label>
               <select id="form-provider" class="bots-select"></select>
             </div>
-            <div class="bots-field">
+            <div class="bots-field" id="form-account-field">
               <div class="bots-label-row">
                 <label class="bots-label" for="form-account" data-i18n="bots.accountLabel">연결 계정</label>
                 <button type="button" class="bots-btn bots-btn-ghost" id="btn-refresh-context" data-i18n="bots.refreshContext">
@@ -440,7 +444,61 @@
           </div>
           <p class="bots-account-status" id="modal-account-status" role="status"></p>
 
-          <div class="bots-grid-2">
+          <div class="bots-endpoint-fields" id="endpoint-fields" hidden>
+            <p class="bots-field-hint" id="endpoint-notice" data-i18n="bots.endpointNotice">
+              구독 로그인을 쓰지 않고 지정한 끝점 하나에만 연결합니다 · 실패해도 다른 모델로 넘기지 않습니다
+            </p>
+            <div class="bots-field">
+              <label class="bots-label" for="form-endpoint-url" data-i18n="bots.endpointUrlLabel">끝점 주소</label>
+              <input
+                id="form-endpoint-url"
+                class="bots-input"
+                type="text"
+                inputmode="url"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                placeholder="http://127.0.0.1:11434/v1"
+              />
+            </div>
+            <div class="bots-field">
+              <label class="bots-label" for="form-endpoint-model" data-i18n="bots.endpointModelLabel">모델 이름</label>
+              <input
+                id="form-endpoint-model"
+                class="bots-input"
+                type="text"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                placeholder="qwen2.5-coder:14b"
+              />
+            </div>
+            <div class="bots-field">
+              <div class="bots-label-row">
+                <label class="bots-label" for="form-endpoint-key" data-i18n="bots.endpointKeyLabel">API 키 (선택)</label>
+                <span class="bots-pill bots-pill-ready" id="endpoint-key-saved" role="status" hidden data-i18n="bots.endpointKeySaved">저장됨</span>
+              </div>
+              <div class="bots-endpoint-key-row">
+                <input
+                  id="form-endpoint-key"
+                  class="bots-input"
+                  type="password"
+                  autocomplete="new-password"
+                  autocapitalize="off"
+                  spellcheck="false"
+                  aria-describedby="endpoint-key-hint"
+                />
+                <button type="button" class="bots-btn bots-btn-ghost" id="btn-clear-endpoint-key" hidden data-i18n="bots.endpointKeyClear">
+                  지우기
+                </button>
+              </div>
+              <p class="bots-field-hint" id="endpoint-key-hint" data-i18n="bots.endpointKeyHint">
+                로컬 서버는 비워도 됩니다 · 키는 이 컴퓨터의 키체인에만 저장되고, 주소의 호스트를 바꾸면 지워집니다
+              </p>
+            </div>
+          </div>
+
+          <div class="bots-grid-2" id="model-effort-row">
             <div class="bots-field">
               <label class="bots-label" for="form-model" data-i18n="bots.modelLabel">실행 모델</label>
               <select id="form-model" class="bots-select"></select>
@@ -451,7 +509,7 @@
             </div>
           </div>
 
-          <div class="bots-field">
+          <div class="bots-field" id="form-workspace-field">
             <label class="bots-label" for="btn-pick-workspace" data-i18n="bots.workspacePathLabel">
               작업 폴더 / Git 워크트리 (선택)
             </label>

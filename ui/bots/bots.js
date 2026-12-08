@@ -44,6 +44,7 @@
     providers: null,
     oauthConnections: [],
     lineup: {},
+    endpointKeyPresent: {},
     inspectorTab: "memory",
     activeChannelId: "ch-main",
     channels: ["ch-main"],
@@ -209,6 +210,19 @@
     formModel: document.getElementById("form-model"),
     formEffort: document.getElementById("form-effort"),
     formEffortField: document.getElementById("form-effort-field"),
+    providerAccountRow: document.getElementById("provider-account-row"),
+    formAccountField: document.getElementById("form-account-field"),
+    modelEffortRow: document.getElementById("model-effort-row"),
+    formWorkspaceField: document.getElementById("form-workspace-field"),
+    endpointFields: document.getElementById("endpoint-fields"),
+    formEndpointUrl: document.getElementById("form-endpoint-url"),
+    formEndpointModel: document.getElementById("form-endpoint-model"),
+    formEndpointKey: document.getElementById("form-endpoint-key"),
+    endpointKeySaved: document.getElementById("endpoint-key-saved"),
+    btnClearEndpointKey: document.getElementById("btn-clear-endpoint-key"),
+    sharedEndpointCard: document.getElementById("shared-endpoint-card"),
+    sharedEndpointTitle: document.getElementById("shared-endpoint-title"),
+    sharedEndpointList: document.getElementById("shared-endpoint-list"),
     formRoleField: document.getElementById("form-role-field"),
     formRoleMd: document.getElementById("form-role-md"),
     formRoleBytes: document.getElementById("form-role-bytes"),
@@ -414,10 +428,40 @@
     },
   });
 
+  /* A bot that names its own endpoint (`zo_endpoint`) uses no account: no login, no effort and no folder. */
+  function isEndpointProvider(provider) {
+    return provider === "zo_endpoint";
+  }
+
+  /* Where an endpoint bot talks to: the host and port of the address the person typed. */
+  function endpointHost(bot) {
+    const address = bot?.custom_endpoint?.base_url ?? "";
+    try {
+      return new URL(address).host || address;
+    } catch {
+      return address;
+    }
+  }
+
+  /* An endpoint that gave no answer is kept as one of two fixed word-lists, `endpoint_unreachable <host>` and
+   * `endpoint_timed_out <seconds> <host>`: a host the person typed and a number, nothing the endpoint said. */
+  function endpointFailureNote(words) {
+    const [kind, first, second, ...rest] = (typeof words === "string" ? words : (words?.message ?? "")).trim().split(" ");
+    if (kind === "endpoint_unreachable" && first && second === undefined) {
+      return t("bots.endpointUnreachable", "{{host}}에 닿지 못해 답을 멈췄어요 (다른 모델로 넘기지 않음)", { host: first });
+    }
+    if (kind === "endpoint_timed_out" && /^\d+$/.test(first ?? "") && second && !rest.length) {
+      return t("bots.endpointTimedOut", "{{host}} 응답이 늦어 답을 멈췄어요 ({{seconds}}초 · 다른 모델로 넘기지 않음)", { host: second, seconds: first });
+    }
+    return null;
+  }
+
   /* A turn that did not run keeps its fixed reason alone (`account`, `run`), and the window says it in the person's
    * language — never the text its row holds, which an older build filled with the CLI's diagnostic (review 1.1.200,
-   * round 3, item 5). */
+   * round 3, item 5). An endpoint that did not answer also names its host. */
   function turnFailedNote(reason) {
+    const endpoint = endpointFailureNote(reason);
+    if (endpoint) return endpoint;
     return reason === "account"
       ? t("bots.turnFailedAccount", "이 차례는 돌지 않았습니다. 봇에 묶인 계정이 지금 쓰는 계정으로 확인되지 않았습니다.")
       : t("bots.turnFailedRun", "이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다.");
@@ -428,10 +472,12 @@
   }
 
   function providerLabel(provider) {
+    if (isEndpointProvider(provider)) return t("bots.endpointProvider", "로컬 · 호환 API (전용 격리)");
     return provider.charAt(0).toUpperCase() + provider.slice(1);
   }
 
   function wireLabel(meta) {
+    if (isEndpointProvider(meta?.provider)) return t("bots.endpointIsolated", "전용 격리");
     if (meta?.requires_slot_serialization) return t("bots.singleSlot", "단일 로그인 슬롯");
     return meta?.wire_kind?.replaceAll("_", "-") || "";
   }
@@ -452,6 +498,15 @@
   }
 
   function followIdeAccountState(provider, matchingAccounts) {
+    if (isEndpointProvider(provider?.provider)) {
+      return {
+        tone: "neutral",
+        optionText: "",
+        modalText: "",
+        badgeText: t("bots.endpointIsolated", "전용 격리"),
+        pillClass: "bots-pill-ready",
+      };
+    }
     const active = activeIdeAccount(matchingAccounts);
     if (active) {
       const account = accountLabel(active);
@@ -552,10 +607,12 @@
     dom.sharedOAuthList.replaceChildren(...(oauthRows.length ? oauthRows : [sharedRow(summary)]));
 
     const providerRows = providers.map(({ provider, status, modelCount }) => {
-      const details = [
-        status.accountHint,
-        t("bots.sharedModelCount", "IDE 모델 {{count}}개", { count: modelCount }),
-      ].filter(Boolean).join(" · ");
+      const details = isEndpointProvider(provider)
+        ? t("bots.endpointSharedDetail", "봇마다 지정한 끝점 하나에만 연결합니다")
+        : [
+          status.accountHint,
+          t("bots.sharedModelCount", "IDE 모델 {{count}}개", { count: modelCount }),
+        ].filter(Boolean).join(" · ");
       return sharedRow(providerLabel(provider), details, status.badgeText, status.pillClass);
     });
     dom.sharedSettingsList.replaceChildren(...(providerRows.length
@@ -563,8 +620,82 @@
       : [sharedRow(t("bots.sharedNoProviders", "봇에서 사용할 수 있는 제공자가 없습니다."))]));
   }
 
+  let lastEndpointCardSig = "";
+
+  /* The selected endpoint bot's own facts in the shared settings: where it talks to and whether a key is kept. */
+  function renderEndpointCard() {
+    const bot = activeBot();
+    const endpoint = bot && isEndpointProvider(bot.binding.provider) ? bot.custom_endpoint : null;
+    const saved = Boolean(bot && state.endpointKeyPresent[bot.id]);
+    const sig = JSON.stringify([activeLocaleCode(), bot?.id, bot?.name, endpoint, saved]);
+    if (sig === lastEndpointCardSig) return;
+    lastEndpointCardSig = sig;
+    dom.sharedEndpointCard.hidden = !endpoint;
+    if (!endpoint) {
+      dom.sharedEndpointList.replaceChildren();
+      return;
+    }
+    dom.sharedEndpointTitle.textContent = t("bots.sharedEndpointTitle", "{{name}}의 끝점", { name: bot.name });
+    const keyRow = sharedRow(
+      t("bots.endpointKeyLabel", "API 키 (선택)"),
+      "",
+      saved ? t("bots.endpointKeySaved", "저장됨") : t("bots.endpointKeyNone", "없음"),
+      saved ? "bots-pill-ready" : "",
+    );
+    if (saved) {
+      const clear = document.createElement("button");
+      clear.type = "button";
+      clear.className = "bots-btn bots-btn-ghost";
+      clear.textContent = t("bots.endpointKeyClear", "지우기");
+      clear.addEventListener("click", (ev) => void clearEndpointKey(bot.id, ev));
+      keyRow.appendChild(clear);
+    }
+    dom.sharedEndpointList.replaceChildren(sharedRow(endpoint.base_url, endpoint.model_id), keyRow);
+  }
+
+  /* What the person is told when a key could not be kept or removed: the two fixed refusals in their own words. */
+  function endpointKeyErrorNote(err) {
+    const words = typeof err === "string" ? err : (err?.message ?? String(err));
+    if (words.includes("endpoint_key_needs_https")) {
+      return t("bots.endpointKeyNeedsHttps", "공개 주소(HTTP)로는 키를 보낼 수 없어요. HTTPS 주소를 쓰거나 키를 비워 두세요");
+    }
+    if (words.includes("endpoint_key_invalid")) {
+      return t("bots.endpointKeyInvalid", "키에 공백이나 읽을 수 없는 글자가 들어 있어요");
+    }
+    return words;
+  }
+
+  /* The form's saved-key badge and clear button: shown for the bot being edited when its key is kept. */
+  function paintEndpointKey() {
+    const saved = Boolean(state.editingBotId && state.endpointKeyPresent[state.editingBotId]);
+    dom.endpointKeySaved.hidden = !saved;
+    dom.btnClearEndpointKey.hidden = !saved;
+  }
+
+  /* Removes the key kept for an endpoint bot. Only the person's own press does: a script's click is refused. */
+  async function clearEndpointKey(botId, ev) {
+    try {
+      await invokePerson("bots_clear_endpoint_api_key", { bot_id: botId }, ev);
+    } catch (err) {
+      const note = endpointKeyErrorNote(err);
+      if (dom.modal.hidden) {
+        dom.sharedSettingsFeedback.textContent = note;
+        dom.sharedSettingsFeedback.hidden = false;
+      } else {
+        setModalError(note);
+      }
+      return;
+    }
+    dom.sharedSettingsFeedback.hidden = true;
+    state.endpointKeyPresent = { ...state.endpointKeyPresent, [botId]: false };
+    paintEndpointKey();
+    renderEndpointCard();
+    void refreshSharedContext();
+  }
+
   function renderSharedContext({ paintBanner = true } = {}) {
     renderSharedLists();
+    renderEndpointCard();
     if (paintBanner) renderStageBanner();
     if (!dom.modal.hidden) {
       const provider = dom.formProvider.value;
@@ -582,6 +713,7 @@
     state.accounts = snap.accounts ?? [];
     state.lineup = snap.lineup ?? {};
     state.oauthConnections = snap.oauth_connections ?? [];
+    state.endpointKeyPresent = snap.endpoint_key_present ?? state.endpointKeyPresent;
     state.providers = Array.isArray(snap.providers)
       ? snap.providers
       : [...new Set([...state.accounts.map((account) => account.provider), ...Object.keys(state.lineup)])]
@@ -622,7 +754,7 @@
       state.registry.bots
         .map((b) => {
           const mood = state.moods[b.id] || b.appearance?.mood || "idle";
-          return `${b.id}:${b.name}:${b.binding.provider}:${b.binding.model}:${b.appearance?.shape || ""}:${b.appearance?.palette || ""}:${mood}`;
+          return `${b.id}:${b.name}:${b.binding.provider}:${b.binding.model}:${endpointHost(b)}:${b.appearance?.shape || ""}:${b.appearance?.palette || ""}:${mood}`;
         })
         .join(";");
     if (sig === lastRailSig) return;
@@ -651,7 +783,7 @@
       name.textContent = bot.name;
       const sub = document.createElement("div");
       sub.className = "bots-item-sub";
-      sub.textContent = `${bot.binding.provider} · ${bot.binding.model}`;
+      sub.textContent = `${isEndpointProvider(bot.binding.provider) ? endpointHost(bot) : bot.binding.provider} · ${bot.binding.model}`;
       meta.append(name, sub);
 
       btn.append(av, meta);
@@ -880,6 +1012,7 @@
     dom.btnPeerRelay.hidden = !bot;
     dom.btnTakeControl.hidden = !bot;
     if (!bot) {
+      renderEndpointCard();
       dom.routineSubscriptionNote.hidden = true;
       dom.activeName.textContent = `#${state.activeChannelId}`;
       dom.activeWire.hidden = true;
@@ -895,13 +1028,17 @@
     dom.activeWire.textContent = wireLabel(providerMeta(bot.binding.provider));
     dom.activeWire.hidden = !dom.activeWire.textContent;
     const accounts = state.accounts.filter((account) => account.provider === bot.binding.provider);
-    const acc = bot.binding.account_id
-      ? accounts.find((account) => account.id === bot.binding.account_id)
-      : activeIdeAccount(accounts);
+    const acc = isEndpointProvider(bot.binding.provider)
+      ? undefined
+      : bot.binding.account_id
+        ? accounts.find((account) => account.id === bot.binding.account_id)
+        : activeIdeAccount(accounts);
     dom.activeAccount.hidden = false;
-    dom.activeAccount.textContent = acc
-      ? accountLabel(acc)
-      : bot.binding.account_id || t("bots.followIdeAccount", "IDE 선택을 따름");
+    dom.activeAccount.textContent = isEndpointProvider(bot.binding.provider)
+      ? endpointHost(bot)
+      : acc
+        ? accountLabel(acc)
+        : bot.binding.account_id || t("bots.followIdeAccount", "IDE 선택을 따름");
     // The same resolved account drives both displays. Only the backend's
     // subscription OAuth kind counts, not an API key or generic Google OAuth.
     const usesSubscription = acc?.active && acc.signed_in && acc.auth_kind === "oauth";
@@ -915,6 +1052,7 @@
 
     const isTaken = state.takeoverByBot.has(bot.id);
     dom.btnTakeControl.setAttribute("aria-pressed", String(isTaken));
+    renderEndpointCard();
   }
 
   function renderApprovals() {
@@ -1328,7 +1466,7 @@
 
   function populateModalProviders(preferred) {
     function option(provider, meta) {
-      const wire = wireLabel(meta);
+      const wire = isEndpointProvider(provider) ? "" : wireLabel(meta);
       const label = providerLabel(provider);
       return new Option(wire ? `${label} (${wire})` : label, provider);
     }
@@ -1400,9 +1538,29 @@
     dom.modalAccountStatus.textContent = modalText;
   }
 
+  /* An endpoint bot takes an address, a model name and an optional key, and takes no account, effort or folder. */
+  function paintEndpointFields(endpoint) {
+    dom.endpointFields.hidden = !endpoint;
+    dom.formAccountField.hidden = endpoint;
+    dom.modalAccountStatus.hidden = endpoint;
+    dom.providerAccountRow.classList.toggle("is-single", endpoint);
+    dom.modelEffortRow.hidden = endpoint;
+    dom.formWorkspaceField.hidden = endpoint;
+    dom.formEndpointUrl.required = endpoint;
+    dom.formEndpointModel.required = endpoint;
+    paintEndpointKey();
+  }
+
   function refreshModalCascade({ model = dom.formModel.value, effort = dom.formEffort.value } = {}) {
     const provider = dom.formProvider.value;
     const meta = providerMeta(provider);
+    const endpoint = isEndpointProvider(provider);
+    paintEndpointFields(endpoint);
+    if (endpoint) {
+      dom.modalWireHint.textContent = "";
+      renderAutogenHint();
+      return;
+    }
     dom.formEffortField.hidden = meta ? !meta.supports_effort : false;
     dom.modalWireHint.textContent = meta?.requires_slot_serialization
       ? t("bots.wireHintAgy", "Antigravity: 단일 슬롯 보호 락 (NativeSlotSwap 직렬화)")
@@ -1634,6 +1792,9 @@
     dom.formShape.value = bot?.appearance?.shape || "bloub";
     dom.formPalette.value = bot?.appearance?.palette || "emerald";
     refreshModalCascade({ model: bot?.binding.model ?? "", effort: bot?.binding.effort ?? "" });
+    dom.formEndpointUrl.value = bot?.custom_endpoint?.base_url ?? "";
+    dom.formEndpointModel.value = bot?.custom_endpoint?.model_id ?? "";
+    dom.formEndpointKey.value = "";
     setModalWorkspacePath(bot?.workspace_path || "");
     updateModalAvatar();
     dom.modal.hidden = false;
@@ -1648,6 +1809,7 @@
       void invokeCmd("cancel_folder_panel").catch(() => {});
     }
     dom.modal.hidden = true;
+    dom.formEndpointKey.value = "";
     state.editingBotId = null;
     setModalError("");
   }
@@ -1917,7 +2079,7 @@
         if (state.composerMoodOwners.get(bot.id) === turn) {
           handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: bot.id, mood: "idle" });
         }
-        dom.compileInfo.textContent = `${bot.name} — ${String(err)}`;
+        dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? String(err)}`;
         state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
         if (isActiveTarget()) restoreFailedDraft();
       } finally {
@@ -2003,6 +2165,8 @@
         setModalError(t("bots.formRoleTooLarge", "소울이 너무 깁니다. 바이트 한도에 맞게 줄이세요."));
         return;
       }
+      const endpoint = isEndpointProvider(dom.formProvider.value);
+      const endpointModel = dom.formEndpointModel.value.trim();
       const draft = {
         id: dom.formId.value.trim(),
         name,
@@ -2012,28 +2176,51 @@
           palette: dom.formPalette.value,
           mood: "idle",
         },
-        binding: {
-          provider: dom.formProvider.value,
-          account_id: dom.formAccount.value || null,
-          model: dom.formModel.value,
-          effort: dom.formEffortField.hidden ? null : dom.formEffort.value || null,
-        },
-        workspace_path: dom.formWorkspacePath?.value.trim() || null,
+        binding: endpoint
+          ? { provider: dom.formProvider.value, account_id: null, model: endpointModel, effort: null }
+          : {
+            provider: dom.formProvider.value,
+            account_id: dom.formAccount.value || null,
+            model: dom.formModel.value,
+            effort: dom.formEffortField.hidden ? null : dom.formEffort.value || null,
+          },
+        workspace_path: endpoint ? null : dom.formWorkspacePath?.value.trim() || null,
+        ...(endpoint ? { custom_endpoint: { base_url: dom.formEndpointUrl.value.trim(), model_id: endpointModel } } : {}),
         role_md: roleMd,
       };
-      const cmd = state.editingBotId ? "bots_update" : "bots_create";
+      const apiKey = endpoint ? dom.formEndpointKey.value.trim() : "";
+      const creating = !state.editingBotId;
       try {
-        const saved = await invokeCmd(cmd, { draft });
+        // An endpoint is where a key goes, so the save is the person's own press, as the key's is.
+        const saved = creating
+          ? await invokePerson("bots_create", { draft }, ev)
+          : await invokePerson("bots_update", { draft }, ev);
         const idx = state.registry.bots.findIndex((b) => b.id === saved.id);
         if (idx >= 0) state.registry.bots[idx] = saved;
         else state.registry.bots.push(saved);
+        if (apiKey) {
+          try {
+            await invokePerson("bots_set_endpoint_api_key", { bot_id: saved.id, api_key: apiKey }, ev);
+            state.endpointKeyPresent = { ...state.endpointKeyPresent, [saved.id]: true };
+          } catch (err) {
+            // The bot is kept and only its key is not: the form stays, now editing that bot, without the key typed.
+            await selectBot(saved.id);
+            openBotModal(saved);
+            setModalError(t("bots.endpointKeyNotSaved", "봇은 저장했지만 키는 저장하지 못했어요 — {{reason}}", { reason: endpointKeyErrorNote(err) }));
+            return;
+          }
+        }
         closeModal();
         await selectBot(saved.id);
       } catch (err) {
         setModalError(String(err));
       } finally {
-        if (cmd === "bots_create") void refreshSharedContext();
+        if (creating || endpoint) void refreshSharedContext();
       }
+    });
+
+    dom.btnClearEndpointKey.addEventListener("click", (ev) => {
+      if (state.editingBotId) void clearEndpointKey(state.editingBotId, ev);
     });
 
     dom.composerForm.addEventListener("submit", async (ev) => {
@@ -2080,7 +2267,7 @@
       } catch (err) {
         if (state.activeChannelId === targetChannelId) {
           if (String(err).includes("already has a turn in progress")) showBusyPeers([peer.id]);
-          else dom.relayPill.textContent = String(err);
+          else dom.relayPill.textContent = endpointFailureNote(err) ?? String(err);
         }
         return;
       }

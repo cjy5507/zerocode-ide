@@ -48,6 +48,8 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_routine_toggle",
     "bots_routine_resume",
     "bots_routine_delete",
+    "bots_set_endpoint_api_key",
+    "bots_clear_endpoint_api_key",
 ];
 
 /// `cmd/bots.rs` as it ships: its tests and its prose cut away, its strings kept.
@@ -1091,6 +1093,7 @@ fn the_endpoint_key_commands_and_the_endpoint_saves_are_the_persons_alone() {
             "`{command}` is not registered in generate_handler!"
         );
     }
+    let pressed: String = strip_comments(BOTS_JS).split_whitespace().collect();
     for command in ["bots_create", "bots_update"] {
         let body: String = block_after(&code, &format!("fn {command}("))
             .split_whitespace()
@@ -1099,6 +1102,11 @@ fn the_endpoint_key_commands_and_the_endpoint_saves_are_the_persons_alone() {
             body.contains("hand:Hand<'_>,")
                 && body.contains("refuse_endpoint_change_by_other_hands(turn_hand_of(hand),"),
             "`{command}` saves an endpoint bot for a hand that is not the person's"
+        );
+        assert!(
+            pressed.contains(&format!("invokePerson(\"{command}\""))
+                && !pressed.contains(&format!("invokeCmd(\"{command}\"")),
+            "ui/bots/bots.js must save a bot through `invokePerson`: an endpoint bot's save is the person's"
         );
     }
     assert!(
@@ -1214,6 +1222,49 @@ fn no_connection_test_command_exists_for_an_endpoint_bot() {
         assert!(
             !source.contains("bots_test_endpoint_connection"),
             "{name} has a command that tests an endpoint with a bot's key"
+        );
+    }
+}
+
+/// What an endpoint that did not answer leaves in the room is two fixed
+/// word-lists, and the window says them in the person's language. The two
+/// ends must be the same words, or the room would show the bare reason and the
+/// host would never be named.
+#[test]
+fn the_windows_failure_words_are_the_backends_tokens() {
+    let runner = shipped_source(BOTS_ZO_ENDPOINT);
+    for (backend, window) in [
+        (
+            "\"endpoint_unreachable {host}\"",
+            "kind === \"endpoint_unreachable\"",
+        ),
+        (
+            "\"endpoint_timed_out {timeout_secs} {host}\"",
+            "kind === \"endpoint_timed_out\"",
+        ),
+    ] {
+        assert!(
+            runner.contains(&format!("format!({backend})")),
+            "the runner no longer keeps {backend}"
+        );
+        assert!(
+            strip_comments(BOTS_JS).contains(window),
+            "ui/bots/bots.js does not read {backend}"
+        );
+    }
+    let js = strip_comments(BOTS_JS);
+    let note = block_after(&js, "function turnFailedNote(reason) {");
+    assert!(
+        note.contains("endpointFailureNote(reason)"),
+        "a failed turn in the room does not say its endpoint's host"
+    );
+    for site in [
+        "dom.compileInfo.textContent = `${bot.name} \u{2014} ${endpointFailureNote(err)",
+        "dom.relayPill.textContent = endpointFailureNote(err)",
+    ] {
+        assert!(
+            js.contains(site),
+            "a failed send does not say its endpoint's host: {site}"
         );
     }
 }

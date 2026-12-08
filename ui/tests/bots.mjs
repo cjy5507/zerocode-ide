@@ -6,6 +6,7 @@
  * 5. Dark, light, and 390px responsive overflow + 0 console/page errors + screenshots
  * 6. The main window (`ui/index.html`) on the window suites' own backend: its Bots button, 0 page errors
  * 7. Room mentions, relay continuation, the human queue, and subscription routines in all five locales
+ * 8. The isolated `zo_endpoint` provider: its form, its key (the person's own press), its failures told by host
  *
  *   node ui/tests/bots.mjs
  */
@@ -514,6 +515,256 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
   });
 }
 
+/* The isolated `zo_endpoint` provider (Stage C-2): a bot that names its own endpoint takes an address, a model name
+ * and an optional key, and no account; its key is kept and removed only by the person's own press; and an endpoint
+ * that did not answer is told by its host in the person's language. The fixture bot is `bot-local`, with a key kept. */
+async function checkStageC2Endpoint(page, baseUrl) {
+  const modal = page.locator("#bot-modal");
+  const local = page.getByRole("option", { name: /^로컬 봇/ });
+  const card = page.locator("#shared-endpoint-card");
+  const keyCalls = () => page.evaluate(() => window.__TEST_STATE__.keyCalls);
+  const handOf = (cmd) => page.evaluate((cmd) => window.__TEST_STATE__.personHeadersSeen.filter((seen) => seen.cmd === cmd).map((seen) => seen.hand), cmd);
+  const count = (cmd) => page.evaluate((cmd) => window.__TEST_STATE__.counts[cmd] || 0, cmd);
+  const darkKorean = async (what) => assert(await page.locator('html[lang="ko"][data-theme="dark"]').count() === 1, `${what} must be dark Korean`);
+  const c2Case = (name, run) => stageB2Case(page, baseUrl, `C-2 ${name}`, run, "&stage-c2");
+
+  await c2Case("the form of a new endpoint bot", async () => {
+    await page.click("#btn-new-bot");
+    assert(await page.locator("#form-provider option").count() === 4, "the form offers the three account providers and the endpoint");
+    assert(await page.locator('#form-provider option[value="zo_endpoint"]').textContent() === "로컬 · 호환 API (전용 격리)", "the endpoint is offered by its own name, with no wire name after it");
+    assert(await page.locator("#endpoint-fields").isHidden(), "an account provider shows no endpoint fields");
+    await page.selectOption("#form-provider", "zo_endpoint");
+    assert(await page.locator("#endpoint-fields").isVisible(), "the endpoint provider shows its fields");
+    for (const hidden of ["#form-account-field", "#modal-account-status", "#model-effort-row", "#form-workspace-field", "#endpoint-key-saved", "#btn-clear-endpoint-key"]) {
+      assert(await page.locator(hidden).isHidden(), `${hidden} must not be drawn for a new endpoint bot`);
+    }
+    assert(await page.locator("#form-endpoint-url").getAttribute("placeholder") === "http://127.0.0.1:11434/v1", "the address field shows the local example");
+    assert(await page.locator("#form-endpoint-model").getAttribute("placeholder") === "qwen2.5-coder:14b", "the model field shows an example name");
+    assert(await page.locator("#form-endpoint-key").getAttribute("type") === "password", "the key is typed into a password field");
+    assert(await page.locator("#endpoint-notice").textContent() === "구독 로그인을 쓰지 않고 지정한 끝점 하나에만 연결합니다 · 실패해도 다른 모델로 넘기지 않습니다", "the one quiet notice says what the endpoint is");
+    assert((await page.locator("#endpoint-key-hint").textContent()).includes("로컬 서버는 비워도 됩니다"), "the key hint says a local server needs none");
+    const buttons = await modal.getByRole("button").allTextContents();
+    assert(!buttons.some((text) => /테스트|test/i.test(text)), `the form must not offer a connection test: ${buttons.join(" | ")}`);
+    assert(await count("bots_test_endpoint_connection") === 0, "no connection test is ever asked of the backend");
+
+    await page.fill("#form-bot-name", "Local Two");
+    await page.fill("#form-bot-summary", "내 컴퓨터의 모델로 답합니다.");
+    await page.fill("#form-endpoint-url", "http://127.0.0.1:11434/v1");
+    await page.fill("#form-endpoint-model", "qwen2.5-coder:14b");
+    await page.fill("#form-endpoint-key", "sk-local-fixture-key");
+    await darkKorean("the endpoint form screenshot");
+    await page.waitForTimeout(100);
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-c2-modal-zo-endpoint.png"), animations: "disabled" });
+
+    await page.click("#btn-submit-bot");
+    await modal.waitFor({ state: "hidden" });
+    const draft = await page.evaluate(() => window.__TEST_STATE__.createdPayloads.at(-1));
+    assert(JSON.stringify(draft.binding) === JSON.stringify({ provider: "zo_endpoint", account_id: null, model: "qwen2.5-coder:14b", effort: null }), `an endpoint bot binds no account and no effort: ${JSON.stringify(draft.binding)}`);
+    assert(JSON.stringify(draft.custom_endpoint) === JSON.stringify({ base_url: "http://127.0.0.1:11434/v1", model_id: "qwen2.5-coder:14b" }), `the draft carries the endpoint: ${JSON.stringify(draft.custom_endpoint)}`);
+    assert(draft.workspace_path === null && !JSON.stringify(draft).includes("sk-local-fixture-key"), "the folder is not asked and the key is no part of the bot");
+    assert((await handOf("bots_create")).join() === "person", "saving an endpoint bot is the person's own press");
+    const [keyCall, ...others] = await keyCalls();
+    assert(!others.length && keyCall.cmd === "bots_set_endpoint_api_key" && keyCall.bot_id === draft.id && keyCall.api_key === "sk-local-fixture-key" && keyCall.hand === "person", `the typed key is kept once, for the new bot, by the person: ${JSON.stringify(await keyCalls())}`);
+    assert(await page.inputValue("#form-endpoint-key") === "", "the key typed is not left in the form");
+    assert(await page.locator("#active-bot-wire").textContent() === "전용 격리" && await page.locator("#active-bot-account").textContent() === "127.0.0.1:11434", "the stage says where the endpoint bot talks to, not an account");
+    assert(await page.locator('.bots-item[aria-selected="true"] .bots-item-sub').textContent() === "127.0.0.1:11434 · qwen2.5-coder:14b", "the rail names the host and the model");
+    assert(await page.locator("#routine-subscription-note").isHidden(), "an endpoint bot's routines use no subscription, so the notice stays away");
+  });
+
+  await c2Case("the shared settings and the edit form of a saved endpoint bot", async () => {
+    await page.getByRole("option", { name: /^기획봇/ }).click();
+    assert(await page.locator("#routine-subscription-note").isVisible(), "an account bot on a subscription still says so");
+    await local.click();
+    assert(await page.locator("#routine-subscription-note").isHidden(), "the endpoint bot's routines say nothing of a subscription");
+    await page.click("#inspector-tab-shared");
+    const row = page.locator("#shared-settings-list li").filter({ hasText: "로컬 · 호환 API (전용 격리)" });
+    assert(await row.count() === 1, "the shared providers list the endpoint provider");
+    const rowText = await row.textContent();
+    assert(rowText.includes("전용 격리") && rowText.includes("봇마다 지정한 끝점 하나에만 연결합니다") && !rowText.includes("IDE 모델"), `the endpoint row names no IDE model and no account: ${rowText}`);
+    assert(await card.isVisible() && await card.locator("h2").textContent() === "로컬 봇의 끝점", "the selected endpoint bot shows its own endpoint");
+    const rows = card.locator("li");
+    const first = await rows.nth(0).textContent();
+    assert(first.includes("http://127.0.0.1:11434/v1") && first.includes("qwen2.5-coder:14b"), `the card names the address and the model: ${first}`);
+    assert((await rows.nth(1).textContent()).includes("저장됨") && await rows.nth(1).getByRole("button", { name: "지우기", exact: true }).isVisible(), "the kept key shows as saved, with its clear button");
+    assert(!(await card.textContent()).includes("sk-"), "the key itself is never on screen");
+    await darkKorean("the endpoint inspector screenshot");
+    await page.waitForTimeout(100);
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-c2-inspector-zo-endpoint.png"), animations: "disabled" });
+    await page.getByRole("option", { name: /^기획봇/ }).click();
+    assert(await card.isHidden(), "an account bot has no endpoint card");
+    await local.click();
+
+    await page.click("#inspector-tab-memory");
+    await page.click("#btn-edit-bot");
+    assert(await page.inputValue("#form-provider") === "zo_endpoint" && await page.inputValue("#form-endpoint-url") === "http://127.0.0.1:11434/v1" && await page.inputValue("#form-endpoint-model") === "qwen2.5-coder:14b", "the form opens on the bot's own endpoint");
+    assert(await page.inputValue("#form-endpoint-key") === "" && await page.locator("#endpoint-key-saved").isVisible() && await page.locator("#btn-clear-endpoint-key").isVisible(), "a kept key shows as saved and never in the field");
+    assert(await page.locator("#form-account-field").isHidden() && await page.locator("#form-workspace-field").isHidden(), "an endpoint bot's form has no account and no folder");
+    await page.fill("#form-endpoint-model", "qwen2.5-coder:7b");
+    await page.click("#btn-submit-bot");
+    await modal.waitFor({ state: "hidden" });
+    const updated = await page.evaluate(() => window.__TEST_STATE__.updatedDraft);
+    assert(updated.binding.model === "qwen2.5-coder:7b" && updated.custom_endpoint.model_id === "qwen2.5-coder:7b" && updated.custom_endpoint.base_url === "http://127.0.0.1:11434/v1", `the edit changes the model alone: ${JSON.stringify(updated)}`);
+    assert((await handOf("bots_update")).join() === "person" && (await keyCalls()).length === 0, "the edit is the person's, and an empty key field keeps the kept key without sending one");
+    await page.click("#inspector-tab-shared");
+    assert((await rows.nth(1).textContent()).includes("저장됨"), "the key is still kept after the model changed");
+
+    await page.click("#inspector-tab-memory");
+    await page.click("#btn-edit-bot");
+    await page.fill("#form-endpoint-url", "http://127.0.0.1:11435/v1");
+    await page.click("#btn-submit-bot");
+    await modal.waitFor({ state: "hidden" });
+    await page.click("#inspector-tab-shared");
+    await rows.nth(1).getByText("없음", { exact: true }).waitFor();
+    assert(await rows.nth(1).getByRole("button", { name: "지우기" }).count() === 0, "a key does not follow its bot to another host, and the window shows the truth");
+  });
+
+  await c2Case("only the person's own press keeps or removes a key", async () => {
+    await local.click();
+    await page.click("#inspector-tab-shared");
+    const clear = card.getByRole("button", { name: "지우기", exact: true });
+    await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
+    await clear.dispatchEvent("click");
+    assert((await keyCalls()).length === 0 && await clear.isVisible(), "a script's click on the card must not remove the key");
+
+    await page.click("#inspector-tab-memory");
+    await page.click("#btn-edit-bot");
+    await page.fill("#form-endpoint-key", "sk-typed-by-a-script");
+    await page.locator("#bot-form").dispatchEvent("submit");
+    await modal.locator("#modal-error").filter({ hasText: "Synthetic event cannot perform person-only action" }).waitFor();
+    assert(await count("bots_update") === 0 && (await keyCalls()).length === 0, "a script's save sends neither the bot nor its key");
+    await page.locator("#btn-clear-endpoint-key").dispatchEvent("click");
+    assert((await keyCalls()).length === 0 && await page.locator("#endpoint-key-saved").isVisible(), "a script's click on the form must not remove the key");
+
+    await page.locator("#btn-clear-endpoint-key").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.keyCalls.length === 1);
+    const [call] = await keyCalls();
+    assert(call.cmd === "bots_clear_endpoint_api_key" && call.bot_id === "bot-local" && call.hand === "person", `the person's press removes the key: ${JSON.stringify(call)}`);
+    assert(await page.locator("#endpoint-key-saved").isHidden() && await page.locator("#btn-clear-endpoint-key").isHidden(), "a removed key shows no badge and no button");
+    await page.keyboard.press("Escape");
+    await page.click("#inspector-tab-shared");
+    await card.locator("li").nth(1).getByText("없음", { exact: true }).waitFor();
+  });
+
+  await c2Case("a key that may not go to a public HTTP address is refused, and the bot is kept", async () => {
+    await page.click("#btn-new-bot");
+    await page.selectOption("#form-provider", "zo_endpoint");
+    await page.fill("#form-bot-name", "Remote Bot");
+    await page.fill("#form-bot-summary", "A remote endpoint.");
+    await page.fill("#form-endpoint-url", "http://models.example.com/v1");
+    await page.fill("#form-endpoint-model", "remote-model");
+    await page.fill("#form-endpoint-key", "sk-remote-fixture-key");
+    await page.click("#btn-submit-bot");
+    const error = page.locator("#modal-error");
+    await error.waitFor();
+    const words = await error.textContent();
+    assert(words.includes("봇은 저장했지만 키는 저장하지 못했어요") && words.includes("공개 주소(HTTP)로는 키를 보낼 수 없어요"), `the refusal is said in the person's words: ${words}`);
+    assert(!words.includes("sk-remote-fixture-key") && !words.includes("endpoint_key_needs_https"), "neither the key nor the code is shown");
+    assert(await modal.isVisible() && await page.locator("#modal-title").textContent() === "봇 설정 수정", "the form goes on, now editing the kept bot");
+    assert(await page.inputValue("#form-endpoint-key") === "" && await page.locator("#form-bot-id").isDisabled(), "the refused key is not kept in the form, and the bot's ID cannot change");
+    await page.fill("#form-endpoint-url", "https://models.example.com/v1");
+    await page.fill("#form-endpoint-key", "sk-remote-fixture-key");
+    await page.click("#btn-submit-bot");
+    await modal.waitFor({ state: "hidden" });
+    assert(await count("bots_create") === 1 && await count("bots_update") === 1, "the retry updates the kept bot instead of creating it again");
+    assert((await keyCalls()).filter(({ cmd }) => cmd === "bots_set_endpoint_api_key").length === 2, "the key was offered twice and kept the second time");
+  });
+
+  await c2Case("an endpoint that did not answer is told by its host, in every language", async () => {
+    await local.click();
+    const host = "127.0.0.1:11434";
+    await page.evaluate((words) => { window.__TEST_STATE__.nextSendError = words; }, `endpoint_timed_out 45 ${host}`);
+    await page.locator("#composer-input").fill("답해 주세요");
+    await page.click("#btn-send");
+    await page.locator("#last-compile-info").filter({ hasText: `로컬 봇 — ${host} 응답이 늦어 답을 멈췄어요 (45초 · 다른 모델로 넘기지 않음)` }).waitFor();
+    await page.evaluate((words) => { window.__TEST_STATE__.nextSendError = words; }, `endpoint_unreachable ${host}`);
+    await page.locator("#composer-input").fill("답해 주세요");
+    await page.click("#btn-send");
+    await page.locator("#last-compile-info").filter({ hasText: `로컬 봇 — ${host}에 닿지 못해 답을 멈췄어요 (다른 모델로 넘기지 않음)` }).waitFor();
+
+    await page.evaluate((host) => {
+      const failed = (seq, text) => ({ seq, channel_id: "ch-main", sender_id: "bot-local", kind: "turn_failed", text, reply_to_seq: null, created_at_ms: Date.now() });
+      const { deltaListener } = window.__TEST_STATE__;
+      deltaListener({ kind: "turn_completed", bot_id: "bot-local", channel_id: "ch-main", mood: "failed", message: failed(9001, `endpoint_unreachable ${host}`) });
+      deltaListener({ kind: "turn_completed", bot_id: "bot-local", channel_id: "ch-main", mood: "failed", message: failed(9002, `endpoint_timed_out 45 ${host}`) });
+    }, host);
+    const korean = { "bots.endpointUnreachable": "{{host}}에 닿지 못해 답을 멈췄어요 (다른 모델로 넘기지 않음)", "bots.endpointTimedOut": "{{host}} 응답이 늦어 답을 멈췄어요 ({{seconds}}초 · 다른 모델로 넘기지 않음)" };
+    const said = async (language, key, vars) => {
+      const words = language === "ko" ? korean[key] : await page.evaluate(([language, key]) => CATALOG[language]?.[key] ?? null, [language, key]);
+      assert(words, `the ${language} catalog must say ${key}`);
+      return words.replace(/\{\{(\w+)\}\}/g, (whole, name) => vars[name] ?? whole);
+    };
+    for (const language of ["en", "es", "ja", "zh", "ko"]) {
+      await page.evaluate((language) => {
+        const state = window.__TEST_STATE__;
+        state.settings.locale = language;
+        state.settingsListener({ payload: { keys: ["locale"] } });
+      }, language);
+      await page.locator(`html[lang="${language}"]`).waitFor();
+      const unreachable = await said(language, "bots.endpointUnreachable", { host });
+      const late = await said(language, "bots.endpointTimedOut", { host, seconds: 45 });
+      assert(unreachable.includes(host) && late.includes(host) && late.includes("45"), `${language}: the words name the host and the seconds: ${unreachable} | ${late}`);
+      await page.locator("#transcript-items .bots-msg-text").getByText(unreachable, { exact: true }).waitFor();
+      await page.locator("#transcript-items .bots-msg-text").getByText(late, { exact: true }).waitFor();
+    }
+  });
+
+  await c2Case("the form speaks every language", async () => {
+    await page.click("#btn-new-bot");
+    await page.selectOption("#form-provider", "zo_endpoint");
+    const keys = { "#endpoint-notice": "bots.endpointNotice", 'label[for="form-endpoint-url"]': "bots.endpointUrlLabel", 'label[for="form-endpoint-model"]': "bots.endpointModelLabel", 'label[for="form-endpoint-key"]': "bots.endpointKeyLabel", "#endpoint-key-hint": "bots.endpointKeyHint" };
+    for (const language of ["en", "es", "ja", "zh"]) {
+      await page.evaluate((language) => {
+        const state = window.__TEST_STATE__;
+        state.settings.locale = language;
+        state.settingsListener({ payload: { keys: ["locale"] } });
+      }, language);
+      await page.locator(`html[lang="${language}"]`).waitFor();
+      for (const [selector, key] of Object.entries(keys)) {
+        const expected = await page.evaluate(([language, key]) => CATALOG[language]?.[key], [language, key]);
+        assert(expected && await page.locator(selector).textContent() === expected, `${language}: ${selector} must say ${key}`);
+      }
+      const provider = await page.evaluate((language) => CATALOG[language]["bots.endpointProvider"], language);
+      assert(await page.locator('#form-provider option[value="zo_endpoint"]').textContent() === provider, `${language}: the provider list names the endpoint provider`);
+      assert(await page.locator("#endpoint-fields").isVisible(), `${language}: a language change keeps the endpoint fields`);
+    }
+  });
+}
+
+/* The queue tray and its usage notice at 390 px, dark and Korean, for a bot whose queue stopped on a restart. */
+async function checkMobileQueue(page, baseUrl) {
+  await stageB2Case(page, baseUrl, "the queue tray and its usage notice at 390 px", async () => {
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      const tray = page.locator("#queue-tray");
+      await tray.waitFor();
+      await tray.scrollIntoViewIfNeeded();
+      const usage = tray.getByText("대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.", { exact: true });
+      await tray.getByText("대기 줄 2/5", { exact: true }).waitFor();
+      await tray.getByText("재시작으로 멈춤 — 자동 실행 안 함", { exact: true }).first().waitFor();
+      assert(await usage.isVisible(), "the usage notice is drawn with the tray");
+      const seen = await page.evaluate(() => {
+        const inView = (el) => {
+          const box = el.getBoundingClientRect();
+          return box.top >= 0 && box.bottom <= window.innerHeight && box.left >= 0 && box.right <= window.innerWidth;
+        };
+        return {
+          tray: inView(document.getElementById("queue-tray").querySelector(".bots-queue-head")),
+          usage: inView(document.querySelector("#queue-tray .bots-queue-usage")),
+          overflow: document.documentElement.scrollWidth - window.innerWidth,
+          stage: document.querySelector(".bots-stage").scrollWidth - document.querySelector(".bots-stage").clientWidth,
+        };
+      });
+      assert(seen.tray && seen.usage, `the tray's head and its usage notice must both be on screen: ${JSON.stringify(seen)}`);
+      assert(seen.overflow <= 0 && seen.stage <= 0, `the tray must not widen the page at 390 px: ${JSON.stringify(seen)}`);
+      assert(await page.locator('html[lang="ko"][data-theme="dark"]').count() === 1, "the 390 px queue screenshot must be dark Korean");
+      await page.waitForTimeout(100);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-b-mobile-390-queue.png"), animations: "disabled" });
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
+  });
+}
+
 async function main() {
   await checkBotsCatalogs();
   await mkdir(SCREENSHOT_DIR, { recursive: true });
@@ -700,6 +951,24 @@ async function main() {
       state.nextQueueId = 0;
       state.emitQueueUpdate = (bot_id) => state.deltaListener({ kind: "queue_updated", bot_id, queued_messages: structuredClone(state.bootstrap.queued_messages) });
     }
+    state.endpointKeys = new Set();
+    state.keyCalls = [];
+    if (query.has("stage-c2")) {
+      state.bootstrap.providers.push({ provider: "zo_endpoint", wire_kind: "zo_endpoint", supports_effort: false, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, reports_system_login: false, autogen_provider: "claude" });
+      state.bootstrap.registry.bots.push({
+        id: "bot-local",
+        name: "로컬 봇",
+        summary: "내 컴퓨터의 모델로 답합니다.",
+        appearance: { shape: "pebble", palette: "emerald", mood: "idle" },
+        binding: { provider: "zo_endpoint", account_id: null, model: "qwen2.5-coder:14b", effort: null },
+        workspace_path: null,
+        custom_endpoint: { base_url: "http://127.0.0.1:11434/v1", model_id: "qwen2.5-coder:14b" },
+        created_at_ms: 1700000004000,
+        updated_at_ms: 1700000004000,
+      });
+      state.bootstrap.moods["bot-local"] = "idle";
+      state.endpointKeys.add("bot-local");
+    }
     if (query.has("queue-warning")) {
       state.bootstrap.queue_load_warning = "preserved_aside";
       state.bootstrap.queued_messages = [];
@@ -717,6 +986,12 @@ async function main() {
       ...state.bootstrap.routines.map((routine) => routine.spec.bot_id),
       ...(state.extraReservedBotIds ?? []),
     ])].sort();
+    // What the backend says about keys: whether one is kept for each endpoint bot, never the key.
+    const endpointKeyPresent = () => Object.fromEntries(
+      state.bootstrap.registry.bots
+        .filter((bot) => bot.binding.provider === "zo_endpoint")
+        .map((bot) => [bot.id, state.endpointKeys.has(bot.id)]),
+    );
     window.__BOTS_BRIDGE__ = {
       async listen(eventName, cb) {
         if (eventName === "bots:delta") state.deltaListener = cb;
@@ -736,11 +1011,11 @@ async function main() {
         }
         switch (cmd) {
           case "bots_bootstrap":
-            return structuredClone({ ...state.bootstrap, reserved_bot_ids: reservedBotIds() });
+            return structuredClone({ ...state.bootstrap, reserved_bot_ids: reservedBotIds(), endpoint_key_present: endpointKeyPresent() });
           case "bots_refresh_context": {
             if (state.contextRefreshGate) await state.contextRefreshGate;
             const { accounts, providers, oauth_connections, lineup } = state.context ?? state.bootstrap;
-            return structuredClone({ accounts, providers, oauth_connections, lineup, reserved_bot_ids: reservedBotIds() });
+            return structuredClone({ accounts, providers, oauth_connections, lineup, reserved_bot_ids: reservedBotIds(), endpoint_key_present: endpointKeyPresent() });
           }
           case "settings_snapshot":
             return structuredClone(state.settings);
@@ -786,6 +1061,7 @@ async function main() {
             };
           }
           case "bots_create": {
+            if (args.draft.binding.provider === "zo_endpoint" && hand !== "person") throw "human_hand_required";
             if (args.draft.id === "dup-bot") {
               throw new Error("duplicate bot id `dup-bot`");
             }
@@ -803,12 +1079,38 @@ async function main() {
             return created;
           }
           case "bots_update": {
-            state.updatedDraft = args.draft;
             const registered = state.bootstrap.registry.bots.find((bot) => bot.id === args.draft.id);
+            if ((args.draft.binding.provider === "zo_endpoint" || registered?.binding.provider === "zo_endpoint") && hand !== "person") throw "human_hand_required";
+            state.updatedDraft = args.draft;
+            if (registered?.binding.provider === "zo_endpoint") {
+              // The key follows its endpoint's host: another host starts without one.
+              const host = (bot) => new URL(bot.custom_endpoint.base_url).host;
+              if (args.draft.custom_endpoint && host(args.draft) !== host(registered)) state.endpointKeys.delete(registered.id);
+              Object.assign(registered, args.draft);
+            }
             return { ...registered, ...args.draft, updated_at_ms: Date.now() };
           }
+          case "bots_set_endpoint_api_key": {
+            if (hand !== "person") throw "human_hand_required";
+            state.keyCalls.push({ cmd, bot_id: args.bot_id, api_key: args.api_key, hand });
+            const url = state.bootstrap.registry.bots.find((bot) => bot.id === args.bot_id)?.custom_endpoint?.base_url ?? "";
+            if (!args.api_key.trim() || /\s/.test(args.api_key.trim())) throw "endpoint_key_invalid";
+            if (/^http:\/\/(?!127\.0\.0\.1|localhost|192\.168\.)/.test(url)) throw "endpoint_key_needs_https";
+            state.endpointKeys.add(args.bot_id);
+            return null;
+          }
+          case "bots_clear_endpoint_api_key":
+            if (hand !== "person") throw "human_hand_required";
+            state.keyCalls.push({ cmd, bot_id: args.bot_id, hand });
+            state.endpointKeys.delete(args.bot_id);
+            return null;
           case "bots_send_message": {
             state.lastSendArgs = args;
+            if (state.nextSendError) {
+              const failure = state.nextSendError;
+              state.nextSendError = null;
+              throw failure;
+            }
             const relayToReviewer = !stageB2 && args.text.includes("@bot-reviewer");
             const holdSend = state.holdSendForBot === args.bot_id;
             const streamOnly = state.sendStreamOnly;
@@ -2074,6 +2376,8 @@ async function main() {
   await checkStageB2MentionsAndRelay(page, baseUrl);
   await checkStageB2QueueAndRoutines(page, baseUrl);
   await checkStageBDelta(page, baseUrl);
+  await checkStageC2Endpoint(page, baseUrl);
+  await checkMobileQueue(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();
