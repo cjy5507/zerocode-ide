@@ -610,6 +610,7 @@ impl Span {
 /// blockquotes with green fg)". 표 헤더 행이 그 두 규칙의 실측이다
 /// (`docs/captures/codex-tui-v0.149.1-table.bin`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools, reason = "each flag says one thing about how the row is laid out, not a state")]
 pub struct Line {
     pub spans: Vec<Span>,
     /// 줄 전체에 깔리는 스타일 — 스팬 스타일이 이것을 `patch` 한다.
@@ -639,6 +640,10 @@ pub struct Line {
     /// the columns from its filler, never a second row (the painter's
     /// rebuild, `fit_to`).
     pub fill: bool,
+    /// A filled row whose words at its start matter more than the ones at
+    /// its end — a turn's verdict before its actions: a narrower screen takes
+    /// the columns from its end first, however long its start is (`fit_to`).
+    pub keeps_lead: bool,
 }
 
 impl Line {
@@ -653,6 +658,7 @@ impl Line {
             wide: false,
             measure: None,
             fill: false,
+            keeps_lead: false,
         }
     }
 
@@ -766,6 +772,7 @@ impl Line {
             wide: self.wide,
             measure: self.measure,
             fill: self.fill,
+            keeps_lead: self.keeps_lead,
         }
     }
 }

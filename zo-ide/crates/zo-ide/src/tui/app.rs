@@ -647,6 +647,10 @@ struct Ui {
     segment: Segment,
     /// `MarkdownStream::drawn()` count observed at the last `commit_stream()`.
     segment_drawn: usize,
+    /// Answer text that came and is not drawn yet ([`super::reveal`]).
+    reveal: super::reveal::Reveal,
+    /// The open answer has ended, and closes once what it held is out.
+    text_closing: bool,
     /// announce 된 채 결과를 기다리는 호출들.
     tools: HashMap<String, PendingTool>,
     /// Calls already represented by an append-only history cell this turn.
@@ -735,7 +739,6 @@ struct Ui {
     /// Compact tool rows or full detail. The look's choice
     /// when the session opens; `ctrl+o` turns it.
     view: super::style::ConversationView,
-    live_details: bool,
     /// A finished thinking block stands as one row
     /// ([`thinking::one_line`]) — the marks look's first step of `/thinking`.
     thinking_line: bool,
@@ -770,6 +773,12 @@ struct Ui {
     /// keep their colours, so [`App`] draws the conversation again in the new
     /// theme and sets this line under it ([`App::redraw_in_chosen_theme`]).
     theme_redraw: Option<(SystemLevel, String)>,
+    /// What was said while [`Ui::theme_redraw`] waited — why the turn ended,
+    /// that it was interrupted, what `/compact` did — said again under the
+    /// conversation drawn again: the redraw clears the screen and draws only
+    /// the saved turns, so a line said just before it was gone the moment it
+    /// was said (t-167039).
+    said_while_redraw_waits: Vec<(SystemLevel, String)>,
     /// Every distinct warning and error this conversation has shown — the
     /// footer's badge counts it and F2 pages through it.
     warnings: warnings::Retained,
@@ -790,6 +799,11 @@ struct Ui {
     /// 목록 전체를 다시 재면 O(n²) 이기 때문이다.
     transcript_bytes: usize,
     transcript_evict_cursor: usize,
+    /// `/rewind turn` took turns out of the conversation, and the record
+    /// still holds them (t-167273): the next redraw keeps the record its
+    /// replay writes from the saved turns, as every redraw did before
+    /// t-167039, instead of putting this one back.
+    redraw_takes_the_record: bool,
     /// 자동완성 팝업에서 고른 줄. 팝업 자체는 컴포저 원문에서 매번 다시
     /// 만든다 — 상태로 남길 것은 커서뿐이다.
     popup_selected: usize,
@@ -1167,6 +1181,17 @@ enum TurnEndKind {
     Error,
 }
 
+/// When and how a turn ended, as the line it ends on says it (t-165470).
+#[derive(Debug, Clone, Copy)]
+struct TurnEnded {
+    kind: TurnEndKind,
+    elapsed_seconds: u64,
+    /// The wall clock it ended at, in seconds since the epoch.
+    done_at: u64,
+    /// What it left running, as the running list counts it: shells, helpers.
+    running: (usize, usize),
+}
+
 /// The row a finished turn ended on, kept so a redraw of the conversation
 /// (`ctrl+o`) says it again where it stood. The replay rebuilds a turn's cells
 /// from the saved messages, and those do not say how long the turn took or
@@ -1174,9 +1199,8 @@ enum TurnEndKind {
 struct EndRow {
     /// Where in the saved conversation the turn ended.
     cut: ReplayCut,
-    elapsed_seconds: u64,
+    ended: TurnEnded,
     agent_count: usize,
-    end_kind: TurnEndKind,
     tally: TurnTally,
     checks: Vec<String>,
     /// Whether the conversation actions rode in the row.
@@ -1371,17 +1395,23 @@ impl TurnTally {
     }
 }
 
-/// The turn's elapsed time, step and change counts, outcome and available actions.
+/// The line a turn ends on: Claude Code's shape first (t-165470) — how long
+/// the turn worked, when it was done, and what it leaves running as the
+/// running list under the composer counts it — then its step and change
+/// counts, its outcome and the available actions.
 fn turn_separator(
     width: usize,
-    elapsed_seconds: u64,
+    ended: TurnEnded,
     agent_count: usize,
-    end_kind: TurnEndKind,
     tally: &TurnTally,
     actions: &[&str],
     full_view_checks: Option<&[String]>,
 ) -> Line {
-    let mut parts = vec![super::shimmer::fmt_elapsed_compact(elapsed_seconds)];
+    let mut parts = vec![
+        super::shimmer::fmt_elapsed_compact(ended.elapsed_seconds),
+        format!("{} {}", super::strings::TURN_DONE_AT, local_clock(ended.done_at)),
+    ];
+    parts.extend(still_running(ended.running));
     if tally.calls > 0 {
         parts.push(super::turns::steps_word(tally.calls));
     }
@@ -1390,7 +1420,38 @@ fn turn_separator(
         parts.push(format!("agents {agent_count}"));
     }
     let width = super::style::current().reading_width(width);
-    turn_outcome_line(width, end_kind, tally, parts, actions, full_view_checks)
+    turn_outcome_line(width, ended.kind, tally, parts, actions, full_view_checks)
+}
+
+/// What a turn leaves running, as the running list counts it: `3 shells
+/// still running`, `1 shell, 2 agents still running`.
+fn still_running((shells, agents): (usize, usize)) -> Option<String> {
+    let said: Vec<String> = [(shells, "shell", "shells"), (agents, "agent", "agents")]
+        .into_iter()
+        .filter(|(count, ..)| *count > 0)
+        .map(|(count, one, many)| super::turns::counted(count, one, many))
+        .collect();
+    (!said.is_empty()).then(|| format!("{} {}", said.join(", "), super::strings::STILL_RUNNING))
+}
+
+/// `HH:MM` at `unix_secs`, `utc_offset` seconds ahead of UTC; with no offset
+/// known, the UTC clock and `UTC` after it.
+fn clock_at(unix_secs: u64, utc_offset: Option<i64>) -> String {
+    let local = i64::try_from(unix_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_add(utc_offset.unwrap_or(0));
+    let minutes = local.rem_euclid(86_400) / 60;
+    let clock = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+    if utc_offset.is_some() { clock } else { format!("{clock} UTC") }
+}
+
+/// The wall clock at `unix_secs` where this machine is, as `10:33` — or, where
+/// the system does not say how far that is from UTC (no `date`, as on Windows),
+/// the UTC clock said to be one: `05:02 UTC`, never UTC passed off as the
+/// person's time (t-166830). A unit test's machine stands at UTC, so what a
+/// test reads does not hang on its runner's `date`.
+fn local_clock(unix_secs: u64) -> String {
+    clock_at(unix_secs, if cfg!(test) { Some(0) } else { core_types::date::local_utc_offset_if_known() })
 }
 
 fn turn_outcome_line(
@@ -1496,8 +1557,10 @@ fn turn_outcome_line(
     // turn has no work to find, diff or rewind.
     let actions = if not_run > 0 && not_run == tally.calls { &[] } else { actions };
     let mut row = fit_end_actions(spans, width, actions, full_view_checks.is_none(), tally.calls);
-    // Laid out for `width`: a narrower screen takes its padding, not a row.
+    // Laid out for `width`: a narrower screen takes its padding, not a row,
+    // and then the actions' columns: the verdict stays (t-165470).
     row.fill = true;
+    row.keeps_lead = true;
     row
 }
 
@@ -1977,12 +2040,16 @@ impl Ui {
         }
         match &self.segment {
             Segment::None => false,
-            Segment::Text(_, stream) | Segment::Reasoning(_, stream) => stream.is_draining(),
+            Segment::Text(_, stream) | Segment::Reasoning(_, stream) => stream.is_draining() || self.reveal.holds(),
         }
     }
 
     /// 확정된 행을 스크롤백으로 흘려보내고, 미확정 줄은 프레임당 1회만 렌더한다.
     fn commit_stream(&mut self) {
+        self.let_out(super::reveal::now());
+        if self.text_closing && !self.reveal.holds() {
+            self.close_segment();
+        }
         let is_text = matches!(self.segment, Segment::Text(..));
         let (now_drawn, out) = match &mut self.segment {
             Segment::Text(_, stream) | Segment::Reasoning(_, stream) => {
@@ -2003,6 +2070,57 @@ impl Ui {
         }
         self.segment_drawn = now_drawn;
         self.say_stream(&out);
+    }
+
+    /// `ctrl+o` during a turn does what it does between turns, in two steps
+    /// (t-165470): the view turns now, the live area with it, and the line
+    /// that says so is said now; the conversation is drawn again in that view
+    /// once the turn has ended, the way a theme chosen during a turn is
+    /// ([`App::redraw_in_chosen_theme`]). The saved setting stays as it is,
+    /// as it does between turns.
+    fn turn_view_during_turn(&mut self) {
+        self.view = self.view.other();
+        if self.flags.show_thinking {
+            self.carry_thinking_over();
+        }
+        let word = super::strings::conversation_view_note(self.view);
+        self.ask_redraw(SystemLevel::Info, word);
+    }
+
+    /// A thinking block still being written when the view turns goes on
+    /// where the new view keeps one, with what it wrote so far: the full view
+    /// in its open cell, the turns view in a buffer of its own, which draws
+    /// none. Left where it was, its two parts went to the Ctrl+T record the
+    /// second one first (t-166830).
+    fn carry_thinking_over(&mut self) {
+        if self.compact_turns() {
+            if let Segment::Reasoning(id, stream) = &self.segment {
+                let carried = (*id, stream.source());
+                self.flush_transcript_reasoning();
+                self.transcript_reasoning = Some(carried);
+                self.segment = Segment::None;
+                self.segment_drawn = 0;
+            }
+        } else if let Some((id, written)) = self.transcript_reasoning.take() {
+            // The block goes on: its row says how long it took from when it
+            // began, not from when the view turned (t-167039).
+            let began = self.reasoning_started;
+            self.open_reasoning(id);
+            self.reasoning_started = began;
+            if let Segment::Reasoning(_, stream) = &mut self.segment {
+                stream.push(&written);
+            }
+        }
+    }
+
+    /// The answer's words that are due by `now` go into its stream.
+    fn let_out(&mut self, now: Instant) {
+        if let Segment::Text(_, stream) = &mut self.segment {
+            let out = self.reveal.take(now);
+            if !out.is_empty() {
+                stream.push(&out);
+            }
+        }
     }
 
     /// The same Markdown rows enter history whether the next block is a call
@@ -2381,6 +2499,8 @@ impl Ui {
         self.transcript_reasoning = None;
         self.segment = Segment::None;
         self.segment_drawn = 0;
+        self.reveal.flush();
+        self.text_closing = false;
         self.tools.clear();
         self.unseated.clear();
         self.committed_tool_calls.clear();
@@ -2399,10 +2519,10 @@ impl Ui {
     fn reset_conversation(&mut self) {
         self.cancel_theme_picker();
         self.overlay = None;
-        self.live_details = false;
         self.transcript_items = Arc::default();
         self.transcript_bytes = 0;
         self.transcript_evict_cursor = 0;
+        self.redraw_takes_the_record = false;
         self.transcript_answer.clear();
         self.transcript_reasoning = None;
         self.last_answer.clear();
@@ -2411,6 +2531,8 @@ impl Ui {
         self.usage_known = false;
         self.segment = Segment::None;
         self.segment_drawn = 0;
+        self.reveal.flush();
+        self.text_closing = false;
         self.pending_input.clear();
         self.tools.clear();
         self.unseated.clear();
@@ -2472,7 +2594,7 @@ impl Ui {
     /// 두 번째 값은 "꼬리가 칸을 쥐었는가" — 그때 codex 는 Working 줄을
     /// 감춘다(`sync_active_stream_tail` → `hide_status_indicator`).
     fn active_cell(&self, width: usize) -> (Vec<Line>, bool) {
-        if self.compact_turns() && !self.live_details {
+        if self.compact_turns() {
             if let Some(cell) = self.tool_cell.as_ref().filter(|cell| cell.uses_turns_live_rows()) {
                 let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
                 return (cell.turns_live_rows(width, elapsed, self.history_tail == HistoryTail::ToolCell), false);
@@ -2679,6 +2801,18 @@ impl Ui {
     /// [`Self::paint`] up to the frame's end: the rows are in the painter's
     /// frame, not yet written out, and the cursor's place is handed back. A
     /// test reads the frame's bytes here.
+    /// How long the idle loop rests with nothing to wake it: to the next
+    /// second's turn while a background shell runs — the session's pulse
+    /// counts helpers and the marks of what has ended, not a shell that runs —
+    /// else [`IDLE_TEND`] (t-165470).
+    fn idle_tend(&self) -> Duration {
+        if self.background_shells.load() > 0 {
+            runtime::helper_activity::until_next_beat()
+        } else {
+            IDLE_TEND
+        }
+    }
+
     fn live_footer_tasks(&self) -> Vec<view::LiveTaskRow> {
         let shell_count = self.background_shells.load();
         if self.subagent_progress.is_empty() && shell_count == 0 {
@@ -3099,11 +3233,35 @@ impl Ui {
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
+        if self.text_closing {
+            self.close_segment();
+        } else if let Segment::Text(_, stream) = &mut self.segment {
+            // What the answer said before the note stands above it — the
+            // words held for their frames and the lines its stream has
+            // settled — and the line still being written, or a table still
+            // finding its shape, goes on under it (t-166830).
+            stream.push(&self.reveal.flush());
+            let settled = stream.tick();
+            self.say_stream(&settled);
+        }
         self.words_newest = None;
         self.warnings.record(level, text);
+        if self.theme_redraw.is_some() {
+            self.said_while_redraw_waits.push((level, text.to_string()));
+        }
         let width = self.width();
         let cell = cells::system_cell(level, text, width);
         self.history(&cell);
+    }
+
+    /// Says `text` now and asks [`App`] to draw the conversation again with
+    /// it under it ([`App::redraw_in_chosen_theme`]), in place of a redraw
+    /// already asked for. It is the redraw's own line, not one said while the
+    /// redraw waits: said with those again, it stood twice.
+    fn ask_redraw(&mut self, level: SystemLevel, text: String) {
+        self.theme_redraw = None;
+        self.note(level, &text);
+        self.theme_redraw = Some((level, text));
     }
 
     /// A note said before the start page's first frame: recorded as any note
@@ -3902,7 +4060,7 @@ impl Ui {
         } else if self.quit_reminder_until().is_some() {
             HintMode::QuitReminder
         } else if self.composer.is_empty() {
-            if running { HintMode::Running { live_details: self.live_details } } else { HintMode::Empty }
+            if running { HintMode::Running { live_details: !self.compact_turns() } } else { HintMode::Empty }
         } else if running && self.composer_has_input() {
             HintMode::Queue(self.enter_key_during_turn())
         } else {
@@ -4579,9 +4737,10 @@ impl Ui {
         let env_theme = std::env::var(super::theme::THEME_ENV).ok();
         let visible = named_theme_visible_here();
         let (level, text) = theme_chosen_note(theme, not_saved.as_deref(), visible, env_theme.as_deref());
-        self.note(level, &text);
         if theme != drawn_in && visible {
-            self.theme_redraw = Some((level, text));
+            self.ask_redraw(level, text);
+        } else {
+            self.note(level, &text);
         }
     }
 
@@ -5157,9 +5316,8 @@ impl Ui {
         };
         let separator = turn_separator(
             self.width(),
-            row.elapsed_seconds,
+            row.ended,
             row.agent_count,
-            row.end_kind,
             &row.tally,
             &riding_actions(row.actions),
             (!self.compact_turns()).then_some(row.checks.as_slice()),
@@ -5167,18 +5325,35 @@ impl Ui {
         self.history(&[Line::empty(), separator]);
     }
 
-    /// The line this turn ends on, after `elapsed_seconds`, carrying
-    /// `actions` when the conversation actions ride in it.
-    fn turn_summary(&self, elapsed_seconds: u64, end_kind: TurnEndKind, actions: &[&str]) -> Line {
+    /// How this turn ended, now. What it leaves running is what the running
+    /// list under the composer shows (t-165470).
+    fn turn_ended(&self, elapsed_seconds: u64, kind: TurnEndKind) -> TurnEnded {
+        let rows = self.live_footer_tasks();
+        let shells = rows.iter().filter(|row| matches!(row.kind, view::LiveTaskKind::Shell)).count();
+        let done_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        TurnEnded { kind, elapsed_seconds, done_at, running: (shells, rows.len() - shells) }
+    }
+
+    /// The line this turn ends on, carrying `actions` when the conversation
+    /// actions ride in it.
+    fn end_line(&self, ended: TurnEnded, actions: &[&str]) -> Line {
         turn_separator(
             self.width(),
-            elapsed_seconds,
+            ended,
             self.turn_agent_count,
-            end_kind,
             &self.turn_tally,
             actions,
             (!self.compact_turns()).then_some(self.turn_checks.as_slice()),
         )
+    }
+
+    /// The line a turn that ends now, after `elapsed_seconds`, ends on — with
+    /// the clock at the epoch, so a test can say it ([`local_clock`]`(0)`).
+    #[cfg(test)]
+    fn turn_summary(&self, elapsed_seconds: u64, end_kind: TurnEndKind, actions: &[&str]) -> Line {
+        self.end_line(TurnEnded { done_at: 0, ..self.turn_ended(elapsed_seconds, end_kind) }, actions)
     }
 
     fn park(&mut self, prompt: PendingPrompt) {
@@ -5385,7 +5560,7 @@ impl Ui {
             }
             Some(Action::CyclePermissions) => self.take_permission_mode_mid_turn(self.next_permission_mode()),
             Some(Action::QueueMessage) if self.popup().is_none() => self.queue_composer_input(),
-            Some(Action::ToggleView) => self.live_details = !self.live_details,
+            Some(Action::ToggleView) => self.turn_view_during_turn(),
             Some(Action::RedrawScreen) => self.painter.invalidate(),
             Some(Action::StepEffortDown) => self.step_effort(-1),
             Some(Action::StepEffortUp) => self.step_effort(1),
@@ -5530,7 +5705,12 @@ impl Ui {
                 if cmd == Slash::Harness {
                     if let Some(status) = &mut self.status { status.note_housekeeping(&pending); }
                 } else {
+                    // Not said again under a conversation drawn again as the
+                    // turn ends: the breakdown stands there by then
+                    // (t-167273).
+                    let waits = self.theme_redraw.take();
                     self.note(SystemLevel::Info, &pending);
+                    self.theme_redraw = waits;
                 }
             }
             Some(Slash::Goal) if arg.is_empty() || matches!(arg, "status" | "show") => {
@@ -5694,9 +5874,13 @@ impl Ui {
                 self.open_text(id.0);
                 let text = self.absorb_passport_label(&text, done);
                 self.transcript_answer.push_str(&text);
-                if let Segment::Text(_, stream) = &mut self.segment {
-                    stream.push(&text);
-                    if done && stream.written() > self.segment_drawn {
+                // A big piece comes out over the gap its model leaves between
+                // pieces, a few words a frame ([`super::reveal`], t-165470).
+                let now = super::reveal::now();
+                self.reveal.push(&text, now);
+                self.let_out(now);
+                if let Segment::Text(_, stream) = &self.segment {
+                    if done && (self.reveal.holds() || stream.written() > self.segment_drawn) {
                         let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
                         self.words_newest = Some(elapsed);
                     }
@@ -5710,7 +5894,13 @@ impl Ui {
                         self.last_answer.clone_from(&answer);
                         self.record_transcript(ReplayItem::Assistant(answer));
                     }
-                    self.close_segment();
+                    // The answer closes once the words it holds are out,
+                    // within [`super::reveal::END_WAIT`].
+                    self.reveal.hurry(now);
+                    self.text_closing = true;
+                    if !self.reveal.holds() {
+                        self.close_segment();
+                    }
                 }
             }
             RenderBlock::Reasoning { id, text, done, .. } => {
@@ -5730,6 +5920,11 @@ impl Ui {
                         .is_some_and(|(prev, _)| *prev != id.0)
                     {
                         self.flush_transcript_reasoning();
+                    }
+                    if self.transcript_reasoning.is_none() {
+                        // Timed from here, for a view turned to the full one
+                        // while it is written (t-167039).
+                        self.reasoning_started = Some(super::reveal::now());
                     }
                     let buf = &mut self
                         .transcript_reasoning
@@ -6175,20 +6370,30 @@ impl Ui {
         self.flush_tool_cell();
         self.segment = Segment::Reasoning(id, MarkdownStream::reasoning(self.width()));
         self.segment_drawn = 0;
-        self.reasoning_started = Some(Instant::now());
+        self.reasoning_started = Some(super::reveal::now());
     }
 
     fn close_segment(&mut self) {
+        self.text_closing = false;
+        let held = self.reveal.flush();
         let (tail, reasoning) = match &mut self.segment {
             Segment::None => (Vec::new(), None),
-            Segment::Text(_, stream) => (stream.finish(), None),
+            Segment::Text(_, stream) => {
+                if !held.is_empty() {
+                    stream.push(&held);
+                }
+                (stream.finish(), None)
+            }
             Segment::Reasoning(_, stream) => {
                 let tail = stream.finish();
                 let headerless = stream.finished_headerless_thinking();
                 let transcript = stream.take_reasoning_transcript();
                 let tail = if self.thinking_line {
                     // One row says the block happened; Ctrl+T keeps it whole.
-                    let took = self.reasoning_started.take().map(|began| began.elapsed());
+                    let took = self
+                        .reasoning_started
+                        .take()
+                        .map(|began| super::reveal::now().saturating_duration_since(began));
                     let about = self.reasoning_about.take();
                     thinking::one_line(about.as_deref(), transcript.as_deref(), took, self.painter.cols() as usize)
                 } else if headerless {
@@ -6669,6 +6874,8 @@ impl App {
                 pending_input: PendingInputs::default(),
                 segment: Segment::None,
                 segment_drawn: 0,
+                reveal: super::reveal::Reveal::new(Instant::now()),
+                text_closing: false,
                 tools: HashMap::new(),
                 unseated: VecDeque::new(),
                 committed_tool_calls: HashSet::new(),
@@ -6701,7 +6908,6 @@ impl App {
                 helpers_available: session.helpers_available(),
                 start: None,
                 view: super::style::current().view,
-                live_details: false,
                 thinking_line: super::style::current().thinking_line,
                 thinking_said: String::new(),
                 thinking_row: thinking::HeldRow::default(),
@@ -6713,6 +6919,7 @@ impl App {
             session_scan_cancel: std::sync::Arc::default(),
             session_page: 0,
                 theme_redraw: None,
+                said_while_redraw_waits: Vec::new(),
                 overlay: None,
                 warnings: warnings::Retained::default(),
                 transcript_items: Arc::default(),
@@ -6720,6 +6927,7 @@ impl App {
                 transcript_reasoning: None,
                 transcript_bytes: 0,
                 transcript_evict_cursor: 0,
+                redraw_takes_the_record: false,
                 last_answer: String::new(),
                 popup_selected: 0,
                 mentions: Mentions::default(),
@@ -6848,6 +7056,12 @@ impl App {
                 channel.shells_left(self.ui.background_shells.load());
             }
             let next_wakeup = self.session().next_autonomy_wakeup();
+            // A background shell's row says how long it has run and goes once
+            // it ends: while one runs the loop wakes at each second's turn,
+            // and draws once more on the wake after the last has ended
+            // (t-165470).
+            let shells_ran = self.ui.background_shells.load() > 0;
+            let rest = self.ui.idle_tend();
             tokio::select! {
                 biased;
                 event = events.next() => match event {
@@ -6961,8 +7175,8 @@ impl App {
                 // 돌고 있는 것이 있으면 초당 한 번, 없으면 [`IDLE_TEND`] 마다 pty 에
                 // 직접 묻는다([`Ui::reconcile_size`]). 이 팔의 몸은 비어 있다: 깨어난
                 // 반복의 머리가 [`Ui::tend_terminal`] 을 부른다.
-                () = pulse.next(Some(IDLE_TEND)) => {
-                    if self.ui.background_shells.load() > 0 || !self.ui.subagent_progress.is_empty() {
+                () = pulse.next(Some(rest)) => {
+                    if shells_ran || self.ui.background_shells.load() > 0 || !self.ui.subagent_progress.is_empty() {
                         self.ui.draw();
                     }
                 }
@@ -7326,9 +7540,7 @@ impl App {
         }
         self.ui.flush_history();
         self.ui.painter.clear_terminal();
-        self.ui.forget_drawn();
-        self.session_card();
-        self.replay_history();
+        self.draw_saved_turns_again();
         self.ui.note(SystemLevel::Info, &word);
     }
 
@@ -7338,22 +7550,51 @@ impl App {
     /// cleared and the session's saved turns are drawn again in the new
     /// theme, as `ctrl+o` draws them in the other view, with the line that
     /// says the theme under them. An empty conversation has drawn nothing in
-    /// the old one. The idle loop asks after every event it handles — and a
-    /// turn runs inside that handling, so a theme chosen during the turn is
-    /// drawn once the turn has ended.
+    /// the old one. The idle loop asks after every event it handles, and a
+    /// turn or `/compact` asks as it ends, whatever started it — a prompt on
+    /// the command line, a background command's completion, `/loop`, the
+    /// window (t-166830) — so a theme chosen during it is drawn once it has
+    /// ended. A view turned during a turn ([`Ui::turn_view_during_turn`]) is
+    /// drawn again the same way. What was said while it waited is said again
+    /// under that line, in the order it was said
+    /// ([`Ui::said_while_redraw_waits`]).
     fn redraw_in_chosen_theme(&mut self) {
         let Some((level, text)) = self.ui.theme_redraw.take() else {
             return;
         };
+        let said = std::mem::take(&mut self.ui.said_while_redraw_waits);
         if self.ui.start.is_some() {
             return;
         }
         self.ui.flush_history();
         self.ui.painter.clear_terminal();
+        self.draw_saved_turns_again();
+        self.ui.note(level, &text);
+        for (level, text) in said {
+            self.ui.note(level, &text);
+        }
+    }
+
+    /// The session card and the saved turns drawn again on a cleared screen,
+    /// for [`Self::turn_view`] and [`Self::redraw_in_chosen_theme`]. The
+    /// Ctrl+T record stays as it was (t-167039): the saved turns hold no
+    /// thinking, so the record a replay rebuilds had lost every thought, and
+    /// the session is the same one. The first redraw after `/rewind turn`
+    /// keeps the record the replay rebuilds instead
+    /// ([`Ui::redraw_takes_the_record`]): the one before held the turns the
+    /// rewind took out.
+    fn draw_saved_turns_again(&mut self) {
+        let record = std::mem::take(&mut self.ui.transcript_items);
+        let (bytes, evict_cursor) = (self.ui.transcript_bytes, self.ui.transcript_evict_cursor);
         self.ui.forget_drawn();
         self.session_card();
         self.replay_history();
-        self.ui.note(level, &text);
+        if std::mem::take(&mut self.ui.redraw_takes_the_record) {
+            return;
+        }
+        self.ui.transcript_items = record;
+        self.ui.transcript_bytes = bytes;
+        self.ui.transcript_evict_cursor = evict_cursor;
     }
 
     /// codex 의 세션 정보 셀 — 부팅 카드다. 새로 열 때도, `/resume` 이 세션을
@@ -7854,6 +8095,7 @@ impl App {
             use crate::session::plain_session::RewindTurn;
             match self.session_mut().rewind_last_turn() {
                 Ok(RewindTurn::Removed(removed)) => {
+                    self.ui.redraw_takes_the_record = true;
                     self.ui.note(SystemLevel::Info, &strings::rewound_turn(removed));
                 }
                 Ok(RewindTurn::Empty) => self.ui.note(SystemLevel::Info, strings::REWIND_NOTHING),
@@ -8743,6 +8985,15 @@ impl App {
             ui.observe(&block, &session_id, &mut last_assistant);
             ui.block(block);
         });
+        // The answer's last words come out on frames of their own before the
+        // turn's end row, within [`super::reveal::END_WAIT`] (t-165470).
+        if !turn_scaffold.cancelled() {
+            let until = Instant::now() + super::reveal::END_WAIT;
+            while ui.reveal.holds() && Instant::now() < until {
+                tokio::time::sleep(FRAME_TICK).await;
+                ui.draw();
+            }
+        }
         ui.close_segment();
         ui.flush_transcript_reasoning();
         // 아직 열린 도구 셀은 여기서 접힌다 — 도는 것이 남아 있으면 codex 의
@@ -8801,12 +9052,12 @@ impl App {
         // a turn that only answered included: left to the row of actions,
         // such a turn ended on `/find search · /diff changes · /rewind
         // restore` set flush under its last line — under a code block it read
-        // as more code — while a turn with one tool call ended on `✓ Done in`.
+        // as more code — while a turn with one tool call ended on `✓ Worked for`.
         let ends_on_a_row = ui.had_work_activity || answered;
         let actions_ride = answered;
         if ends_on_a_row {
-            let elapsed_seconds = started.elapsed().as_secs();
-            let separator = ui.turn_summary(elapsed_seconds, end_kind, &riding_actions(actions_ride));
+            let ended = ui.turn_ended(started.elapsed().as_secs(), end_kind);
+            let separator = ui.end_line(ended, &riding_actions(actions_ride));
             ui.refresh_status_line();
             // A cell of its own, so it carries the gap every cell carries:
             // drawn flush under the answer's last line it read as part of
@@ -8816,9 +9067,8 @@ impl App {
             if let Some(cut) = self.session.as_ref().and_then(PlainSession::replay_cut) {
                 let row = EndRow {
                     cut,
-                    elapsed_seconds,
+                    ended,
                     agent_count: ui.turn_agent_count,
-                    end_kind,
                     tally: std::mem::take(&mut ui.turn_tally),
                     checks: std::mem::take(&mut ui.turn_checks),
                     actions: actions_ride,
@@ -8852,6 +9102,11 @@ impl App {
             session.finish_autonomous_turn(saved);
         }
         if !lost_session {
+            // A theme or a view chosen during the turn is drawn now that it
+            // has ended, whatever started it — not at the next key (t-166830)
+            // — and before what the turn put off: drawn after it, the redraw
+            // wiped what that wrote, `/context`'s breakdown (t-167273).
+            self.redraw_in_chosen_theme();
             self.drain_deferred();
         }
         let completion = TurnOutcome {
@@ -8993,6 +9248,8 @@ impl App {
             ui.exit = Some(ExitReason::UserExit);
         }
         if !lost_session {
+            // As a turn ends: the redraw first (t-167273).
+            self.redraw_in_chosen_theme();
             self.drain_deferred();
         }
         self.ui.draw_with_queue(|| block_rx.len());
@@ -9302,6 +9559,8 @@ fn test_ui() -> Ui {
         pending_input: PendingInputs::default(),
         segment: Segment::None,
         segment_drawn: 0,
+        reveal: super::reveal::Reveal::whole(Instant::now()),
+        text_closing: false,
         tools: HashMap::new(),
         unseated: VecDeque::new(),
         committed_tool_calls: HashSet::new(),
@@ -9335,7 +9594,6 @@ fn test_ui() -> Ui {
         helpers_available: true,
         start: None,
         view: super::style::ConversationView::Full,
-        live_details: false,
         thinking_line: false,
         thinking_said: String::new(),
         thinking_row: thinking::HeldRow::default(),
@@ -9347,6 +9605,7 @@ fn test_ui() -> Ui {
             session_scan_cancel: std::sync::Arc::default(),
             session_page: 0,
         theme_redraw: None,
+        said_while_redraw_waits: Vec::new(),
         warnings: warnings::Retained::default(),
         transcript_items: Arc::default(),
         transcript_answer: String::new(),
@@ -9354,6 +9613,7 @@ fn test_ui() -> Ui {
         last_answer: String::new(),
         transcript_bytes: 0,
         transcript_evict_cursor: 0,
+        redraw_takes_the_record: false,
         popup_selected: 0,
         mentions: Mentions::default(),
         skill_catalog: None,
@@ -9608,7 +9868,7 @@ mod tests {
 │› Ask zo to do anything                                                       │
 ╰──────────────────────────────────────────────────────────────────────────────╯
   test-model · /test
-  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
+  esc stop · ctrl+o fold · ctrl+t transcript · ? shortcuts
 
 === 80x24: spawns returned, helpers still at work ===
 
@@ -9626,7 +9886,7 @@ mod tests {
 │› Ask zo to do anything                                                       │
 ╰──────────────────────────────────────────────────────────────────────────────╯
   test-model · /test
-  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
+  esc stop · ctrl+o fold · ctrl+t transcript · ? shortcuts
 
 === 100x36: spawn cell live ===
 
@@ -9642,7 +9902,7 @@ mod tests {
 │› Ask zo to do anything                                                                           │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
   test-model · /test
-  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
+  esc stop · ctrl+o fold · ctrl+t transcript · ? shortcuts
 
 === 100x36: spawns returned, helpers still at work ===
 
@@ -9660,7 +9920,7 @@ mod tests {
 │› Ask zo to do anything                                                                           │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
   test-model · /test
-  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
+  esc stop · ctrl+o fold · ctrl+t transcript · ? shortcuts
 
 ";
 
@@ -11351,6 +11611,127 @@ mod tests {
             .collect()
     }
 
+    /// A big piece that comes after the gap a Gemini-like model leaves
+    /// between pieces is drawn a few words a frame, not whole on the frame it
+    /// came; and the words it held are said before whatever is said after the
+    /// text ends (t-165470). The clock moves only where the test moves it —
+    /// one frame from the piece to the first draw — so a machine whose clock
+    /// reads the same twice, or a slow one, draws the same (t-166830).
+    #[test]
+    fn a_big_piece_is_drawn_a_few_words_a_frame_and_its_words_come_before_what_follows() {
+        use crate::tui::test_screen::TestScreen;
+        use std::fmt::Write as _;
+        let drawn = |rows: &[String], word: &str| rows.iter().position(|row| row.contains(word));
+        let mut ui = test_ui();
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
+        let came = std::time::Instant::now();
+        super::super::reveal::set_test_now(came);
+        ui.reveal = super::super::reveal::Reveal::after_gap(Duration::from_millis(900), came);
+        let mut screen = TestScreen::new(80, 24);
+        let id = BlockIdGen::default().next();
+        let piece = (1..=60).fold(String::new(), |mut piece, n| {
+            let _ = write!(piece, "w{n:03} ");
+            piece
+        });
+        ui.block(RenderBlock::TextDelta { id, text: piece, done: false });
+        super::super::reveal::set_test_now(came + super::FRAME_TICK);
+        let shown = painted(&mut ui, &mut screen);
+        assert!(drawn(&shown, "w001").is_some(), "the first words come at once: {shown:#?}");
+        assert!(drawn(&shown, "w060").is_none(), "the piece is not drawn whole on the frame it came: {shown:#?}");
+
+        ui.block(RenderBlock::TextDelta { id, text: String::new(), done: true });
+        ui.note(super::SystemLevel::Info, "said after the answer");
+        let shown = painted(&mut ui, &mut screen);
+        let (last_word, note) = (drawn(&shown, "w060"), drawn(&shown, "said after the answer"));
+        assert!(last_word.is_some() && last_word < note, "every word stands above the line said after them: {shown:#?}");
+    }
+
+    /// The rows an answer said in `pieces` leaves in the transcript, blank
+    /// rows aside, with `note` said after the piece numbered `at` while the
+    /// answer is still coming.
+    fn answer_rows(ui: &mut super::Ui, pieces: &[&str], note: Option<(usize, &str)>) -> Vec<String> {
+        let id = BlockIdGen::default().next();
+        for (index, piece) in pieces.iter().enumerate() {
+            let done = index + 1 == pieces.len();
+            ui.block(RenderBlock::TextDelta { id, text: (*piece).to_string(), done });
+            if let Some((_, words)) = note.filter(|(at, _)| *at == index) {
+                ui.note(super::SystemLevel::Info, words);
+            }
+        }
+        ui.close_segment();
+        history(ui).into_iter().filter(|row| !row.trim().is_empty()).collect()
+    }
+
+    /// A note said while the answer is still coming — Esc's `interrupted`,
+    /// the view's line, an account switch — leaves the answer as it found it:
+    /// the lines that came before it stand above it, the line still being
+    /// written goes on under it, and the answer reads as it does with no note,
+    /// no line twice and no fence or list cut in two (t-166830).
+    fn assert_a_note_mid_answer_moves_nothing(fresh: impl Fn() -> super::Ui) {
+        const NOTE: &str = "said while the answer streams";
+        let answers: [&[&str]; 2] = [
+            &["first line of the answer\nsecond line of the answer\nthe third is still being wr", "itten\n"],
+            &["Before the code:\n\n```rust\nlet a = 1;\n", "let b = 2;\n```\n\n- one\n- two\n"],
+        ];
+        for pieces in answers {
+            let alone = answer_rows(&mut fresh(), pieces, None);
+            let mut said = answer_rows(&mut fresh(), pieces, Some((0, NOTE)));
+            let at = said.iter().position(|row| row.contains(NOTE)).unwrap_or_else(|| panic!("the note is said: {said:#?}"));
+            if pieces[0].starts_with("first line") {
+                for line in ["first line of the answer", "second line of the answer"] {
+                    assert!(said[..at].iter().any(|row| row.contains(line)), "`{line}` came before the note and stands above it: {said:#?}");
+                }
+                assert!(said[at..].iter().any(|row| row.contains("the third is still being written")), "{said:#?}");
+            }
+            said.remove(at);
+            assert_eq!(said, alone, "the answer reads as it does with no note");
+        }
+    }
+
+    #[test]
+    fn a_note_said_while_the_answer_streams_stands_under_the_lines_that_came_before_it() {
+        assert_a_note_mid_answer_moves_nothing(test_ui);
+    }
+
+    /// The same with the answer's words held for their frames
+    /// ([`super::super::reveal`]): the note lets them out first.
+    #[test]
+    fn the_words_held_for_their_frames_come_before_a_note_said_while_the_answer_streams() {
+        assert_a_note_mid_answer_moves_nothing(|| {
+            let mut ui = test_ui();
+            ui.reveal = super::super::reveal::Reveal::after_gap(Duration::from_millis(900), std::time::Instant::now());
+            ui
+        });
+    }
+
+    /// The end row's clock is the time where the machine is when the system
+    /// says how far that is from UTC, and the UTC clock said to be one when it
+    /// does not (t-166830). A unit test's machine stands at UTC.
+    #[test]
+    fn the_end_rows_clock_says_utc_where_no_zone_is_known() {
+        assert_eq!(super::clock_at(0, None), "00:00 UTC");
+        assert_eq!(super::clock_at(0, Some(9 * 3_600)), "09:00");
+        assert_eq!(super::clock_at(0, Some(-5 * 3_600)), "19:00");
+        assert_eq!(super::local_clock(0), "00:00");
+    }
+
+    /// A background shell's row says how long it has run, and goes once it
+    /// has ended: the idle pane wakes each second while one runs, and rests
+    /// when none does (t-165470).
+    #[test]
+    fn the_idle_pane_wakes_each_second_while_a_background_shell_runs() {
+        let registry = runtime::task_registry::TaskRegistry::default();
+        let mut ui = test_ui();
+        ui.background_shells = registry.live_background_process_count(Some("session-under-test"));
+        assert_eq!(ui.idle_tend(), super::IDLE_TEND);
+        let task = registry.create_background_process("sleep 3", Some("Wait three seconds"), Some("session-under-test"));
+        assert!(ui.idle_tend() <= Duration::from_secs(1));
+        assert_eq!(ui.live_footer_tasks().len(), 1);
+        registry.confirm_background_exit(&task.task_id);
+        assert!(ui.live_footer_tasks().is_empty(), "the row goes on the next frame");
+        assert_eq!(ui.idle_tend(), super::IDLE_TEND);
+    }
+
     /// Where an answer's lines show unfinished (the marks look), the working
     /// row stands aside while the answer's words are the turn's newest —
     /// codex's rule, `hide_status_indicator` while a stream tail stands. Under
@@ -11436,7 +11817,7 @@ mod tests {
     }
 
     #[test]
-    fn live_details_expand_and_fold_only_the_active_work() {
+    fn ctrl_o_during_a_turn_expands_and_folds_the_active_work() {
         use super::{keymap, Action, KeyCode, KeyEvent, KeyModifiers};
         use crate::tui::{style::ConversationView, test_screen::TestScreen};
         let mut ui = marks_turn();
@@ -11456,16 +11837,17 @@ mod tests {
         assert_eq!(toggle, Some(Action::ToggleView));
         assert!(ui.apply_turn_shortcut(toggle));
         let expanded = painted(&mut ui, &mut screen);
-        for word in ["src/one.rs", "src/two.rs", "ctrl+o fold", "Check both files."] {
+        for word in ["src/one.rs", "src/two.rs", "ctrl+o fold", "Check both files.", "full view"] {
             assert!(expanded.iter().any(|row| row.contains(word)), "{word}: {expanded:#?}");
         }
         assert_eq!(screen.scrollback.len(), scrollback);
+        assert_eq!(ui.view, ConversationView::Full);
+        assert!(ui.apply_turn_shortcut(toggle));
+        let folded = painted(&mut ui, &mut screen);
+        for word in ["Read 2 files", "ctrl+o details", "turns view"] {
+            assert!(folded.iter().any(|row| row.contains(word)), "{word}: {folded:#?}");
+        }
         assert_eq!(ui.view, ConversationView::Turns);
-        assert!(ui.apply_turn_shortcut(toggle));
-        assert_eq!(painted(&mut ui, &mut screen), compact);
-        assert!(ui.apply_turn_shortcut(toggle));
-        ui.reset_conversation();
-        assert!(!ui.live_details);
     }
 
     #[test]
@@ -12294,9 +12676,8 @@ mod tests {
         let second = ReplayCut::at_end(&messages).expect("a turn ended");
         let row = |cut, elapsed_seconds| EndRow {
             cut,
-            elapsed_seconds,
+            ended: ended_at_epoch(TurnEndKind::Completed, elapsed_seconds),
             agent_count: 0,
-            end_kind: TurnEndKind::Completed,
             tally: TurnTally { calls: 7, added: 1, removed: 1, ..TurnTally::default() },
             checks: vec!["cargo test parser".to_string()],
             actions: true,
@@ -12311,9 +12692,9 @@ mod tests {
         // A turn ending where a kept one did has taken its place, and a turn
         // ending before it means the later one was rewound.
         ui.keep_end_row(row(second, 3));
-        assert_eq!(ui.end_rows.iter().map(|kept| kept.elapsed_seconds).collect::<Vec<_>>(), [8, 3]);
+        assert_eq!(ui.end_rows.iter().map(|kept| kept.ended.elapsed_seconds).collect::<Vec<_>>(), [8, 3]);
         ui.keep_end_row(row(first, 1));
-        assert_eq!(ui.end_rows.iter().map(|kept| kept.elapsed_seconds).collect::<Vec<_>>(), [1]);
+        assert_eq!(ui.end_rows.iter().map(|kept| kept.ended.elapsed_seconds).collect::<Vec<_>>(), [1]);
         // A place nothing is kept for says nothing.
         let rows = history(&ui).len();
         ui.redraw_end_row(4);
@@ -13936,6 +14317,12 @@ mod tests {
         );
     }
 
+    /// How a turn ended `elapsed_seconds` in, done at the epoch and leaving
+    /// nothing running: its end line says `done` and `local_clock(0)`.
+    fn ended_at_epoch(kind: super::TurnEndKind, elapsed_seconds: u64) -> super::TurnEnded {
+        super::TurnEnded { kind, elapsed_seconds, done_at: 0, running: (0, 0) }
+    }
+
     /// A turn that ran agents says how many on the row it ends on; one that
     /// ran none says nothing of them.
     #[test]
@@ -13943,9 +14330,10 @@ mod tests {
         use super::{turn_separator, TurnEndKind, TurnTally};
 
         let quiet = TurnTally::default();
-        assert!(!turn_separator(50, 30, 0, TurnEndKind::Completed, &quiet, &[], Some(&[])).plain().contains("agents"));
-        let agent_turn = turn_separator(50, 30, 2, TurnEndKind::Completed, &quiet, &[], Some(&[]));
-        assert_eq!(agent_turn.plain(), "✓ Done in 30s · agents 2");
+        let ended = ended_at_epoch(TurnEndKind::Completed, 30);
+        assert!(!turn_separator(50, ended, 0, &quiet, &[], Some(&[])).plain().contains("agents"));
+        let agent_turn = turn_separator(50, ended, 2, &quiet, &[], Some(&[]));
+        assert_eq!(agent_turn.plain(), format!("✓ Worked for 30s · done {} · agents 2", super::local_clock(0)));
     }
 
     /// A turn that ran to its end is not drawn as a failed turn when one of
@@ -13958,7 +14346,7 @@ mod tests {
         use crate::tui::palette;
 
         let tally = TurnTally { calls: 34, added: 94, removed: 10, overflow_failed: 1, ..TurnTally::default() };
-        let row = |end_kind| turn_separator(120, 255, 0, end_kind, &tally, &[], Some(&[]));
+        let row = |end_kind| turn_separator(120, ended_at_epoch(end_kind, 255), 0, &tally, &[], Some(&[]));
         let shape = |line: &Line| {
             line.spans.iter().map(|span| (span.text.clone(), span.style.fg, span.style.bold)).collect::<Vec<_>>()
         };
@@ -13967,7 +14355,7 @@ mod tests {
             shape(&ended),
             [
                 ("⏺ ".to_string(), Some(palette::NOTICE_WARN), true),
-                ("Ended in 4m 15s · 34 steps · ".to_string(), None, false),
+                (format!("Ended in 4m 15s · done {} · 34 steps · ", super::local_clock(0)), None, false),
                 ("+94".to_string(), Some(palette::CHANGE_ADDED), false),
                 (" ".to_string(), None, false),
                 ("-10".to_string(), Some(palette::CHANGE_REMOVED), false),
@@ -13989,8 +14377,9 @@ mod tests {
         use super::{turn_separator, TurnEndKind, TurnTally};
 
         let tally = TurnTally { roles: vec!["sidekick sample/helper".to_string()], ..TurnTally::default() };
-        let row = turn_separator(80, 18, 1, TurnEndKind::Completed, &tally, &[], Some(&[]));
-        assert_eq!(row.plain(), "✓ Done in 18s · agents 1 · sidekick sample/helper");
+        let clock = super::local_clock(0);
+        let row = turn_separator(80, ended_at_epoch(TurnEndKind::Completed, 18), 1, &tally, &[], Some(&[]));
+        assert_eq!(row.plain(), format!("✓ Worked for 18s · done {clock} · agents 1 · sidekick sample/helper"));
 
         let failed_with_advisor = TurnTally {
             calls: 47,
@@ -14003,17 +14392,17 @@ mod tests {
             ],
             ..TurnTally::default()
         };
-        let row = turn_separator(140, 845, 5, TurnEndKind::Completed, &failed_with_advisor, &[], Some(&[]));
+        let row = turn_separator(140, ended_at_epoch(TurnEndKind::Completed, 845), 5, &failed_with_advisor, &[], Some(&[]));
         let plain = row.plain();
         assert_eq!(
             plain,
-            "⏺ Ended in 14m 05s · 47 steps · +14 -5 · agents 5 · 1 failed · sidekick sample-fast · advisor sample-top"
+            format!("⏺ Ended in 14m 05s · done {clock} · 47 steps · +14 -5 · agents 5 · 1 failed · sidekick sample-fast · advisor sample-top")
         );
         assert!(
             plain.find("1 failed").expect("failed") < plain.find("advisor sample-top").expect("advisor"),
             "failure count must precede advisor role: {plain}"
         );
-        let narrow = turn_separator(60, 845, 5, TurnEndKind::Completed, &failed_with_advisor, &[], None).plain();
+        let narrow = turn_separator(60, ended_at_epoch(TurnEndKind::Completed, 845), 5, &failed_with_advisor, &[], None).plain();
         assert!(narrow.contains("1 failed"), "narrow pane keeps outcome before roles: {narrow}");
     }
 
@@ -14027,20 +14416,22 @@ mod tests {
         }
         super::super::style::init(&crate::preferences::Preferences::default());
         let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
+        let ended = ended_at_epoch(TurnEndKind::Completed, 5);
+        let clock = super::local_clock(0);
         assert_eq!(
-            turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &[], Some(&[])).plain(),
-            "✓ Done in 5s · 3 steps · +1 -1"
+            turn_separator(80, ended, 0, &tally, &[], Some(&[])).plain(),
+            format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1")
         );
         // The lines changed take the green and red of the rows above (안 2
         // 「길잡이」); the words are the ones above, and they are all a
         // `NO_COLOR` screen writes.
-        let row = turn_separator(80, 5, 0, TurnEndKind::Completed, &tally, &[], Some(&[]));
+        let row = turn_separator(80, ended, 0, &tally, &[], Some(&[]));
         let fg = |text: &str| row.spans.iter().find(|span| span.text == text).map(|span| span.style.fg);
         assert_eq!(fg("+1"), Some(Some(crate::tui::ansi::Color::GREEN)), "{row:?}");
         assert_eq!(fg("-1"), Some(Some(crate::tui::ansi::Color::RED)), "{row:?}");
         let mut no_color = String::new();
         crate::tui::ansi::write_plain(&row, &mut no_color);
-        assert_eq!(no_color, "✓ Done in 5s · 3 steps · +1 -1");
+        assert_eq!(no_color, format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1"));
         // On the screen: the green and red slots, `32` and `31`.
         let mut written = String::new();
         crate::tui::ansi::write_spans(&row, &mut written);
@@ -14058,23 +14449,23 @@ mod tests {
         // width unless `maxProseWidth` names one.
         let actions = ["/find", "/diff", "/rewind"];
         let checks = ["cargo test parser".to_string()];
-        let compact = |width| turn_separator(width, 5, 0, TurnEndKind::Completed, &tally, &actions, None).plain();
+        let compact = |width| turn_separator(width, ended, 0, &tally, &actions, None).plain();
         assert!(compact(201).trim_end().ends_with("ctrl+o to expand · /find · /diff · /rewind"));
         assert!(!compact(201).contains("verified by"));
-        let short = compact(44);
-        assert!(short.starts_with("✓ Done in 5s · 3 steps · +1 -1") && short.ends_with("ctrl+o"), "{short}");
-        let row = turn_separator(201, 5, 0, TurnEndKind::Completed, &tally, &actions, Some(&checks));
+        let short = compact(60);
+        assert!(short.starts_with(&format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1")) && short.ends_with("ctrl+o"), "{short}");
+        let row = turn_separator(201, ended, 0, &tally, &actions, Some(&checks));
         assert_eq!(row.width(), 201);
         let plain = row.plain();
         assert!(
-            plain.starts_with("✓ Done in 5s · 3 steps · +1 -1 · verified by cargo test parser  "),
+            plain.starts_with(&format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1 · verified by cargo test parser  ")),
             "{plain}"
         );
         assert!(plain.ends_with("  /find · /diff · /rewind"), "{plain}");
         // A row too short for both keeps how the turn went.
         assert_eq!(
-            turn_separator(44, 5, 0, TurnEndKind::Completed, &tally, &actions, Some(&[])).plain(),
-            "✓ Done in 5s · 3 steps · +1 -1"
+            turn_separator(60, ended, 0, &tally, &actions, Some(&[])).plain(),
+            format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1")
         );
     }
 
@@ -14110,7 +14501,7 @@ mod tests {
         rows.extend(read.lines(214, Duration::ZERO));
         let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
         rows.push(Line::empty());
-        rows.push(turn_separator(214, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], None));
+        rows.push(turn_separator(214, ended_at_epoch(TurnEndKind::Completed, 5), 0, &tally, &["/find", "/diff", "/rewind"], None));
 
         let shown = shrunk(&rows, 214, 120);
         let rules: Vec<&String> = shown.iter().filter(|row| !row.trim().is_empty() && row.trim().chars().all(|ch| ch == '─')).collect();
@@ -14118,7 +14509,7 @@ mod tests {
         assert_eq!(rules[0].chars().count(), 120, "{shown:#?}");
         let read_row = shown.iter().find(|row| row.contains("Read(src/app.py)")).expect("the tool row");
         assert!(read_row.ends_with("12 lines") && read_row.chars().count() == 120, "its result at the new edge: {shown:#?}");
-        let end = shown.iter().find(|row| row.contains("Done in 5s")).expect("the end row");
+        let end = shown.iter().find(|row| row.contains("Worked for 5s")).expect("the end row");
         assert!(end.ends_with("/rewind") && end.chars().count() == 120, "the actions on the row: {shown:#?}");
         assert_eq!(shown.iter().filter(|row| row.contains("word")).count(), 2, "prose wraps again at 120: {shown:#?}");
     }
@@ -14177,12 +14568,15 @@ mod tests {
         }
         super::super::style::init(&crate::preferences::Preferences::default());
         let tally = TurnTally { calls: 3, added: 1, removed: 1, ..TurnTally::default() };
-        let end = turn_separator(214, 5, 0, TurnEndKind::Completed, &tally, &["/find", "/diff", "/rewind"], None);
-        for narrow in [44_u16, 40] {
+        let end = turn_separator(214, ended_at_epoch(TurnEndKind::Completed, 5), 0, &tally, &["/find", "/diff", "/rewind"], None);
+        let clock = super::local_clock(0);
+        // 60 and 56 squeeze the row as 44 and 40 did before the verdict grew
+        // by 16 columns (`Worked for`, `· done 10:33`, t-165470).
+        for narrow in [60_u16, 56] {
             let shown = shrunk(std::slice::from_ref(&end), 214, narrow);
             let rows: Vec<&String> = shown.iter().filter(|row| !row.trim().is_empty()).collect();
             assert_eq!(rows.len(), 1, "{narrow} columns: {shown:#?}");
-            assert!(rows[0].starts_with("✓ Done in 5s · 3 steps · +1 -1 ctrl+o"), "{narrow} columns: {shown:#?}");
+            assert!(rows[0].starts_with(&format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1 ctrl+o")), "{narrow} columns: {shown:#?}");
             assert!(rows[0].chars().count() <= usize::from(narrow), "{narrow} columns: {shown:#?}");
         }
     }
@@ -14196,14 +14590,15 @@ mod tests {
         }
         super::super::style::init(&crate::preferences::Preferences::default());
         let tally = TurnTally { calls: 5, added: 0, removed: 0, ..TurnTally::default() };
+        let clock = super::local_clock(0);
         assert_eq!(
-            turn_separator(80, 74, 0, TurnEndKind::Completed, &tally, &[], Some(&[])).plain(),
-            "✓ Done in 1m 14s · 5 steps"
+            turn_separator(80, ended_at_epoch(TurnEndKind::Completed, 74), 0, &tally, &[], Some(&[])).plain(),
+            format!("✓ Worked for 1m 14s · done {clock} · 5 steps")
         );
         let one = TurnTally { calls: 1, added: 0, removed: 0, ..TurnTally::default() };
         assert_eq!(
-            turn_separator(80, 3, 0, TurnEndKind::Completed, &one, &[], Some(&[])).plain(),
-            "✓ Done in 3s · 1 step"
+            turn_separator(80, ended_at_epoch(TurnEndKind::Completed, 3), 0, &one, &[], Some(&[])).plain(),
+            format!("✓ Worked for 3s · done {clock} · 1 step")
         );
     }
 
@@ -14364,17 +14759,126 @@ mod tests {
         assert_eq!(tally.retried, 1);
     }
 
+    /// Ctrl+O during a turn turns the view as it does between turns: the
+    /// view flips for this session (the saved setting is not touched), the
+    /// line that says so is said at once, and the conversation is drawn again
+    /// in that view once the turn has ended — the road a theme chosen during
+    /// a turn already takes (t-165470).
     #[test]
-    fn ctrl_o_during_turn_toggles_live_details_without_changing_conversation_view() {
+    fn ctrl_o_during_a_turn_turns_the_view_says_so_and_redraws_after_the_turn() {
+        use super::super::style::ConversationView;
+        use crate::tui::test_screen::TestScreen;
         let mut ui = test_ui();
-        ui.view = super::super::style::ConversationView::Full;
-        ui.live_details = false;
+        ui.view = ConversationView::Turns;
+        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
+        let mut screen = TestScreen::new(80, 24);
         assert!(ui.apply_turn_shortcut(Some(super::Action::ToggleView)));
-        assert_eq!(ui.view, super::super::style::ConversationView::Full);
-        assert!(ui.live_details);
+        assert_eq!(ui.view, ConversationView::Full);
+        let shown = painted(&mut ui, &mut screen);
+        assert!(shown.iter().any(|row| row.contains("full view")), "the line that says the view: {shown:#?}");
+        let word = super::super::strings::conversation_view_note(ConversationView::Full);
+        assert_eq!(ui.theme_redraw, Some((super::SystemLevel::Info, word)), "drawn again once the turn has ended");
         assert!(ui.apply_turn_shortcut(Some(super::Action::ToggleView)));
-        assert_eq!(ui.view, super::super::style::ConversationView::Full);
-        assert!(!ui.live_details);
+        assert_eq!(ui.view, ConversationView::Turns, "and back");
+    }
+
+    /// A thinking block still being written when the view turns is one entry
+    /// in the Ctrl+T record, whole and in the order it was written, however
+    /// many times and whichever way the view turns while it comes. The full
+    /// view keeps it in its open cell and the turns view in a buffer of its
+    /// own; a turn in the middle recorded the second half first (t-166830).
+    #[test]
+    fn a_thinking_block_the_view_turns_under_is_recorded_once_whole_and_in_order() {
+        use super::super::style::ConversationView;
+        const PARTS: [&str; 4] = ["First part of the thought. ", "Second part. ", "Third part. ", "Fourth part."];
+        for start in [ConversationView::Full, ConversationView::Turns] {
+            for turned in 1..PARTS.len() {
+                let mut ui = test_ui();
+                ui.view = start;
+                let ids = BlockIdGen::default();
+                let id = ids.next();
+                for (index, part) in PARTS.iter().enumerate() {
+                    if (1..=turned).contains(&index) {
+                        ui.turn_view_during_turn();
+                    }
+                    ui.block(RenderBlock::Reasoning { id, text: (*part).to_string(), done: false, signature: None });
+                }
+                ui.block(RenderBlock::Reasoning { id, text: String::new(), done: true, signature: None });
+                ui.block(RenderBlock::TextDelta { id: ids.next(), text: "The answer.\n".to_string(), done: true });
+                ui.close_segment();
+                ui.flush_transcript_reasoning();
+                let thought: Vec<&str> = ui
+                    .transcript_items
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        super::transcript::Entry::Reasoning(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(thought, [PARTS.concat().trim()], "from the {start:?} view, turned {turned} times");
+            }
+        }
+    }
+
+    /// A thinking block's one row says how long it took from when it began,
+    /// however the view turned while it was written (t-167039): turning back
+    /// to the full view opened its row afresh and timed it from then, and a
+    /// block begun in the turns view was timed from the turn of the view. The
+    /// next block is timed from its own beginning. The test hands the
+    /// instants over.
+    #[test]
+    fn a_thought_says_how_long_it_took_from_its_beginning_however_the_view_turned() {
+        use super::super::reveal::set_test_now;
+        use super::super::style::ConversationView;
+        let began = std::time::Instant::now();
+        let at = |seconds: u64| began + Duration::from_secs(seconds);
+        let thought = |id, text: &str, done| RenderBlock::Reasoning { id, text: text.to_string(), done, signature: None };
+        // The view a block begins in, and the seconds the view turns at.
+        for (start, turned_at) in [(ConversationView::Full, &[3_u64, 6][..]), (ConversationView::Turns, &[6][..])] {
+            let mut ui = test_ui();
+            ui.thinking_line = true;
+            ui.view = start;
+            let ids = BlockIdGen::default();
+            let id = ids.next();
+            set_test_now(at(0));
+            ui.block(thought(id, "First part. ", false));
+            for second in turned_at {
+                set_test_now(at(*second));
+                ui.turn_view_during_turn();
+                ui.block(thought(id, "Another part. ", false));
+            }
+            set_test_now(at(10));
+            ui.block(thought(id, "", true));
+            let next = ids.next();
+            set_test_now(at(20));
+            ui.block(thought(next, "The next one.", false));
+            set_test_now(at(25));
+            ui.block(thought(next, "", true));
+            let rows: Vec<String> = history(&ui)
+                .into_iter()
+                .filter(|row| row.contains(crate::tui::strings::THOUGHT))
+                .collect();
+            assert_eq!(rows.len(), 2, "from the {start:?} view: {rows:#?}");
+            assert!(rows[0].contains("Thought for 10s"), "from the {start:?} view, timed from its beginning: {rows:#?}");
+            assert!(rows[1].contains("Thought for 5s"), "the next block, from its own: {rows:#?}");
+        }
+    }
+
+    /// The line a turn ends on says what Claude Code's says (t-165470): how
+    /// long the turn worked, when it was done, and what it leaves running, as
+    /// the running list under the composer counts it.
+    #[test]
+    fn the_end_line_says_how_long_the_turn_worked_when_it_was_done_and_what_still_runs() {
+        let registry = runtime::task_registry::TaskRegistry::default();
+        let mut ui = test_ui();
+        ui.background_shells = registry.live_background_process_count(Some("session-under-test"));
+        let _shell = registry.create_background_process("sleep 30", Some("Wait"), Some("session-under-test"));
+        let line = ui.turn_summary(57, super::TurnEndKind::Completed, &[]).plain();
+        let lead = format!("{} Worked for 57s · done ", crate::tui::strings::TOOL_DONE);
+        assert!(line.starts_with(&lead), "{line}");
+        let clock: Vec<char> = line[lead.len()..].chars().take(5).collect();
+        assert!(clock.iter().enumerate().all(|(at, ch)| if at == 2 { *ch == ':' } else { ch.is_ascii_digit() }), "{line}");
+        assert!(line.contains(" · 1 shell still running"), "{line}");
     }
 
     /// Honest marks terminal outcomes end-to-end through `Ui::block`, `turns`
@@ -14450,10 +14954,11 @@ mod tests {
             text: "Done! All checks succeeded.".into(),
             done: true,
         });
+        let clock = super::local_clock(0);
         let row = ui.turn_summary(5, TurnEndKind::Completed, &["/find", "/diff", "/rewind"]);
         let plain = row.plain();
-        assert!(!plain.contains('✓') && !plain.contains("Done in"), "tool failure must not draw green check: {plain}");
-        assert!(plain.starts_with("⏺ Ended in 5s · 1 step · 1 failed"), "{plain}");
+        assert!(!plain.contains('✓') && !plain.contains("Worked for"), "tool failure must not draw green check: {plain}");
+        assert!(plain.starts_with(&format!("⏺ Ended in 5s · done {clock} · 1 step · 1 failed")), "{plain}");
         assert_eq!(row.spans[0].style.fg, Some(palette::NOTICE_WARN));
         let messages = vec![
             ConversationMessage::user_text("run tests"),
@@ -14463,9 +14968,8 @@ mod tests {
         let saved_tally = std::mem::take(&mut ui.turn_tally);
         ui.keep_end_row(EndRow {
             cut,
-            elapsed_seconds: 5,
+            ended: ended_at_epoch(TurnEndKind::Completed, 5),
             agent_count: 0,
-            end_kind: TurnEndKind::Completed,
             tally: saved_tally,
             checks: Vec::new(),
             actions: true,
@@ -14473,7 +14977,7 @@ mod tests {
         ui.pending_history.clear();
         ui.redraw_end_row(0);
         let redrawn = ui.pending_history.last().expect("redrawn row").plain();
-        assert!(redrawn.starts_with("⏺ Ended in 5s · 1 step · 1 failed"), "{redrawn}");
+        assert!(redrawn.starts_with(&format!("⏺ Ended in 5s · done {clock} · 1 step · 1 failed")), "{redrawn}");
         let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 100);
         let tx_text = tx.lines(100, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
         let result_prefix = crate::tui::style::glyphs().result_first;
@@ -14501,7 +15005,7 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
         assert!(rows.iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("+1 -1")));
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
-        assert!(end.plain().starts_with("✓ Done in 4s · 2 steps · +1 -1 · 1 retried"));
+        assert!(end.plain().starts_with(&format!("✓ Worked for 4s · done {clock} · 2 steps · +1 -1 · 1 retried")));
         assert_eq!(end.spans[0].style.fg, Some(palette::TOOL_OK));
 
         // Another change to the same file is not a retry of the failed one:
@@ -14525,7 +15029,7 @@ mod tests {
         ui.retire_tool_cell();
         assert!(history(&ui).iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
-        assert!(end.plain().starts_with("⏺ Ended in 4s · 2 steps") && end.plain().contains("1 failed"), "{}", end.plain());
+        assert!(end.plain().starts_with(&format!("⏺ Ended in 4s · done {clock} · 2 steps")) && end.plain().contains("1 failed"), "{}", end.plain());
 
         // Context-adjusted Edit retry (adding surrounding lines after `not unique`/`not found`)
         // and wrapper-prefixed multi-command test pipeline retry both clear earlier failures.
@@ -14572,7 +15076,7 @@ mod tests {
         ui.retire_tool_cell();
         let end = ui.turn_summary(9, TurnEndKind::Completed, &[]);
         assert!(
-            end.plain().starts_with("✓ Done in 9s · 4 steps · +1 -1 · 2 retried"),
+            end.plain().starts_with(&format!("✓ Worked for 9s · done {clock} · 4 steps · +1 -1 · 2 retried")),
             "recovered edit + wrapped test retries should clear unresolved failures: {}",
             end.plain()
         );
@@ -14610,8 +15114,9 @@ mod tests {
         });
         ui.retire_tool_cell();
         assert!(history(&ui).iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
+        let clock = super::local_clock(0);
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
-        assert!(end.plain().starts_with("⏺ Ended in 4s · 2 steps · 1 failed"));
+        assert!(end.plain().starts_with(&format!("⏺ Ended in 4s · done {clock} · 2 steps · 1 failed")));
 
         // Not executed (permission denied) -> `not run` (amber, NOT green check, NOT red fail).
         let mut ui = test_ui();
@@ -14631,7 +15136,7 @@ mod tests {
             "denied write row should say not run: {full_lines:#?}"
         );
         let end = ui.turn_summary(2, TurnEndKind::Completed, &[]);
-        assert_eq!(end.plain(), "⏺ Ended in 2s · 1 step · 1 not run");
+        assert_eq!(end.plain(), format!("⏺ Ended in 2s · done {clock} · 1 step · 1 not run"));
         assert_eq!(end.spans[0].style.fg, Some(palette::NOTICE_WARN));
         ui.view = super::super::style::ConversationView::Turns;
         let end = ui.turn_summary(2, TurnEndKind::Completed, &["/find", "/diff", "/rewind"]).plain();
@@ -14655,9 +15160,9 @@ mod tests {
             "interrupted command row should say interrupted: {full_lines:#?}"
         );
         let stopped = ui.turn_summary(3, TurnEndKind::Cancelled, &[]);
-        assert_eq!(stopped.plain(), "⏺ Stopped in 3s · 2 steps · 2 interrupted");
+        assert_eq!(stopped.plain(), format!("⏺ Stopped in 3s · done {clock} · 2 steps · 2 interrupted"));
         let errored = ui.turn_summary(3, TurnEndKind::Error, &[]);
-        assert_eq!(errored.plain(), "✗ Ended with error in 3s · 2 steps · 2 interrupted");
+        assert_eq!(errored.plain(), format!("✗ Ended with error in 3s · done {clock} · 2 steps · 2 interrupted"));
         assert_eq!(errored.spans[0].style.fg, Some(palette::TOOL_FAIL));
         let mut tx = super::super::transcript::Transcript::from_entries(&ui.transcript_items, 120);
         let tx_text = tx.lines(120, 30).iter().map(Line::plain).collect::<Vec<_>>().join("\n");
@@ -14673,7 +15178,7 @@ mod tests {
             body: "$ cargo test\n[pid 99]\n[stderr] failed\n[exit 1]".into(),
         });
         let bg_end = ui.turn_summary(6, TurnEndKind::Completed, &[]);
-        assert_eq!(bg_end.plain(), "⏺ Ended in 6s · 1 step · 1 failed");
+        assert_eq!(bg_end.plain(), format!("⏺ Ended in 6s · done {clock} · 1 step · 1 failed"));
     }
 
     #[test]
@@ -15478,7 +15983,8 @@ mod tests {
             is_error: false,
             body: format_tool_result_from_raw("bash", r#"{"stdout": "ok", "stderr": "", "exit_code": 0}"#, false),
         });
-        let expected = format!("{} {} 57s · 3 steps · +2 -2", crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN);
+        let expected = format!("{} {} 57s · {} {} · 3 steps · +2 -2", crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN,
+            crate::tui::strings::TURN_DONE_AT, super::local_clock(0));
         assert_eq!(ui.turn_summary(57, super::TurnEndKind::Completed, &[]).plain(), expected);
     }
 
@@ -15486,7 +15992,8 @@ mod tests {
     fn a_turn_without_calls_ends_on_its_time_alone() {
         let ui = test_ui();
         let line = ui.turn_summary(65, super::TurnEndKind::Completed, &[]).plain();
-        assert_eq!(line, format!("{} {} 1m 05s", crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN));
+        assert_eq!(line, format!("{} {} 1m 05s · {} {}", crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN,
+            crate::tui::strings::TURN_DONE_AT, super::local_clock(0)));
     }
 
     /// A check the harness saw pass after the last edit is a row like the
@@ -15503,8 +16010,9 @@ mod tests {
         });
         assert!(ui.pending_history.is_empty(), "the receipt is held for the turn's end");
         let row = ui.turn_summary(5, super::TurnEndKind::Completed, &[]).plain();
-        assert_eq!(row, format!("{} {} 5s · {} python3 -m py_compile src/app.py",
-            crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN, crate::tui::strings::VERIFIED_BY));
+        assert_eq!(row, format!("{} {} 5s · {} {} · {} python3 -m py_compile src/app.py",
+            crate::tui::strings::TOOL_DONE, crate::tui::strings::TURN_DONE_IN, crate::tui::strings::TURN_DONE_AT, super::local_clock(0),
+            crate::tui::strings::VERIFIED_BY));
     }
 
     /// The card asks about the whole command, not its first sixty characters
@@ -16107,6 +16615,7 @@ mod footer_key_tests {
         use crate::tui::footer_hints::{hint_row, EnterKey, HintMode};
         let row = |ui: &super::Ui| hint_row(ui.footer_hints(), 80).plain();
         let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
         ui.status = Some(Status::working(std::time::Duration::ZERO));
         assert_eq!(ui.footer_hints().mode, HintMode::Running { live_details: false });
         assert_eq!(row(&ui), "  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts");

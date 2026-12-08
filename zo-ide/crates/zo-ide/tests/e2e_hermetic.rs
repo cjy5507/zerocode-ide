@@ -58,6 +58,7 @@ const CONTINUE_ARGS: [&str; 2] = ["--continue", "--permission-mode"];
 const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const VERSION_TOKEN: &[u8] = b"v{VERSION}";
 const ELAPSED_TOKEN: &str = "{ELAPSED}";
+const CLOCK_TOKEN: &str = "{CLOCK}";
 
 struct Layout {
     root: TempDir,
@@ -287,7 +288,9 @@ fn mask_run_elapsed(text: &str, mode: Seconds) -> Option<Vec<u8>> {
 }
 
 /// Normalize the turn timer and its contribution to the padding before the
-/// right-aligned shortcuts. A change to the padding itself still fails.
+/// right-aligned shortcuts, and the wall clock the turn was done at (`HH:MM`,
+/// and ` UTC` after it where the machine names no zone, t-166830 — those
+/// columns go back to the padding). A change to the padding itself still fails.
 fn mask_turn_elapsed(text: &str) -> Vec<u8> {
     let first = &text[sgr_prefix_len(text)..];
     let end_marks = [strings::TOOL_DONE, strings::TOOL_FAILED, style::glyphs().tool_failed];
@@ -304,16 +307,34 @@ fn mask_turn_elapsed(text: &str) -> Vec<u8> {
         return text.as_bytes().to_vec();
     }
     let before = &text[..text.len() - clock.len()];
-    let tail = &clock[time..];
+    let (tail, utc) = mask_done_clock(&clock[time..]);
     let mut masked = format!("{before}{ELAPSED_TOKEN}");
     if let Some((label, actions)) = tail.split_once("  ") {
         masked.push_str(label);
-        masked.push_str(&" ".repeat(time));
+        masked.push_str(&" ".repeat(time + utc));
         masked.push_str(actions);
     } else {
-        masked.push_str(tail);
+        masked.push_str(&tail);
     }
     masked.into_bytes()
+}
+
+/// `tail` with the `HH:MM` after its leading ` · done ` as [`CLOCK_TOKEN`],
+/// the ` UTC` after it too, and the columns that ` UTC` took.
+fn mask_done_clock(tail: &str) -> (String, usize) {
+    let done = format!(" · {} ", strings::TURN_DONE_AT);
+    let is_clock = |at: &str| {
+        at.as_bytes().get(..5).is_some_and(|hhmm| {
+            hhmm.iter().enumerate().all(|(index, byte)| if index == 2 { *byte == b':' } else { byte.is_ascii_digit() })
+        })
+    };
+    match tail.strip_prefix(done.as_str()) {
+        Some(at) if is_clock(at) => {
+            let utc = if at[5..].starts_with(" UTC") { " UTC".len() } else { 0 };
+            (format!("{done}{CLOCK_TOKEN}{}", &at[5 + utc..]), utc)
+        }
+        _ => (tail.to_string(), 0),
+    }
 }
 
 /// The bytes of the SGR sequences `text` opens with.
@@ -354,17 +375,77 @@ fn elapsed_len(text: &str) -> usize {
 fn the_turn_clock_mask_keeps_the_tally_and_alignment() {
     let mark = strings::TOOL_DONE;
     let lead = strings::TURN_DONE_IN;
-    let row = |time: &str, steps: usize, gap: usize| {
-        format!("\x1b[1m{mark} \x1b[22m\x1b[2m{lead} {time} · {steps} steps\x1b[22m{}\x1b[1m/find", " ".repeat(gap))
+    let done = strings::TURN_DONE_AT;
+    let row = |time: &str, at: &str, steps: usize, gap: usize| {
+        format!("\x1b[1m{mark} \x1b[22m\x1b[2m{lead} {time} · {done} {at} · {steps} steps\x1b[22m{}\x1b[1m/find", " ".repeat(gap))
     };
-    let expected = mask_turn_elapsed(&row("3s", 2, 7));
-    assert_eq!(mask_turn_elapsed(&row("12s", 2, 6)), expected);
-    assert_eq!(mask_turn_elapsed(&row("1m 05s", 2, 3)), expected);
-    assert_ne!(mask_turn_elapsed(&row("3s", 3, 7)), expected);
-    assert_ne!(mask_turn_elapsed(&row("3s", 2, 6)), expected);
+    let expected = mask_turn_elapsed(&row("3s", "09:41", 2, 7));
+    assert_eq!(mask_turn_elapsed(&row("12s", "23:05", 2, 6)), expected);
+    assert_eq!(mask_turn_elapsed(&row("1m 05s", "00:00", 2, 3)), expected);
+    assert_ne!(mask_turn_elapsed(&row("3s", "09:41", 3, 7)), expected);
+    assert_ne!(mask_turn_elapsed(&row("3s", "09:41", 2, 6)), expected);
     for text in [format!(" {mark} {lead} 3s"), format!("{mark} {lead} 3x"), "3s in the answer".into()] {
         assert_eq!(mask_turn_elapsed(&text), text.as_bytes());
     }
+}
+
+/// A machine that does not say its zone ends a turn on the UTC clock and says
+/// so (`done 05:02 UTC`, t-166830): the mask reads that row as it reads a
+/// local clock's, its padding included, so a golden is the same bytes on a
+/// runner with `date` and on one without.
+#[test]
+fn the_turn_clock_mask_reads_a_clock_said_in_utc_as_a_local_one() {
+    let mark = strings::TOOL_DONE;
+    let lead = strings::TURN_DONE_IN;
+    let done = strings::TURN_DONE_AT;
+    let row = |at: &str, gap: usize| {
+        format!("\x1b[1m{mark} \x1b[22m\x1b[2m{lead} 3s · {done} {at} · 2 steps\x1b[22m{}\x1b[1m/find", " ".repeat(gap))
+    };
+    assert_eq!(mask_turn_elapsed(&row("05:02 UTC", 3)), mask_turn_elapsed(&row("14:02", 7)));
+}
+
+/// A machine that does not say how far it is from UTC — no `date`, as on
+/// Windows; here a `date` that fails — ends a turn on the UTC clock and says
+/// it is UTC: `done 05:02 UTC`, not `done 05:02` as if it were the time where
+/// the person is (t-166830).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_turn_ended_where_the_zone_is_not_known_says_its_clock_is_utc() {
+    use std::os::unix::fs::PermissionsExt;
+    const ROWS: u16 = 40;
+    let layout = Layout::new();
+    let stub = TempDir::new().expect("a folder for the failing date");
+    let date = stub.path().join("date");
+    fs::write(&date, "#!/bin/sh\nexit 1\n").expect("write the failing date");
+    fs::set_permissions(&date, fs::Permissions::from_mode(0o755)).expect("make it runnable");
+    let path = format!("{}:{}", stub.path().display(), std::env::var("PATH").unwrap_or_default());
+    let service = ScriptedAnthropicService::text("### Done\n\n- answered\n")
+        .await
+        .expect("start text provider");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[("PATH", path.as_str())],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Answer\r").expect("send prompt");
+    run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let capture = run.finish();
+    let transcript = settled_screen(&capture, ROWS).transcript();
+    let done = format!("· {} ", strings::TURN_DONE_AT);
+    let clock = transcript
+        .iter()
+        .find_map(|row| row.split_once(done.as_str()).map(|(_, clock)| clock))
+        .unwrap_or_else(|| panic!("no row says when the turn was done: {transcript:#?}"));
+    assert_eq!(clock.get(5..9), Some(" UTC"), "the clock says it is UTC: {clock}");
 }
 
 /// Whether a command took a second, and so shows its seconds after its
@@ -5364,6 +5445,767 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
     assert!(idle.iter().any(|row| row.contains("also check the tests")), "the draft waits: {idle:#?}");
 }
 
+/// The line ctrl+o says when it turns the view to turns.
+const TURNS_VIEW_SAID: &str = "turns view · work stays under each message";
+
+/// Ctrl+O during a turn draws the conversation again in the view it chose
+/// once the turn has ended, whatever started the turn (t-166830). The redraw
+/// clears the screen and its scrollback, draws the conversation, then says
+/// the view's line under it — so the line stands once, under the turn's last
+/// answer. Left to the next key, it stood where ctrl+o said it, over that
+/// answer, with the rows around it in two views.
+fn assert_drawn_again_when_the_turn_ended(capture: &[u8], rows: u16, answer: &str, scenario: &str) {
+    let transcript = settled_screen(capture, rows).transcript();
+    let said: Vec<usize> = transcript
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.contains(TURNS_VIEW_SAID))
+        .map(|(at, _)| at)
+        .collect();
+    let answered = transcript.iter().rposition(|row| row.contains(answer));
+    assert!(
+        said.len() == 1 && answered.is_some_and(|answered| answered < said[0]),
+        "{scenario}: the conversation is drawn again once the turn has ended, without waiting for a key: {transcript:#?}"
+    );
+}
+
+/// The prompt given on the command line runs its turn before the idle loop
+/// reads a key: ctrl+o during it draws the conversation again when it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_o_during_the_command_lines_turn_draws_the_conversation_again_when_it_ends() {
+    const ROWS: u16 = 40;
+    const ANSWER: &str = "slow work settled";
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let service = ScriptedAnthropicService::slow_tool(format!("### Done\n\n- {ANSWER}\n"))
+        .await
+        .expect("start slow-tool provider");
+    let [mode, permission] = interactive_args();
+    let args = [mode, permission, "Run the slow command"];
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for("sleep 3", TEST_TIMEOUT);
+    run.send(b"\x0f").expect("turn the view mid-turn");
+    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_for_history_row(ANSWER, TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    // Read before `finish` types `/exit`: that key would draw it again.
+    let capture = run.snapshot_output();
+    let _ = run.finish();
+    dump_capture(&capture, "ctrl-o-command-line-turn");
+    assert_drawn_again_when_the_turn_ended(&capture, ROWS, ANSWER, "the command line's turn");
+}
+
+/// A background command's completion opens a turn of its own, with no key
+/// behind it: ctrl+o during that turn draws the conversation again when it
+/// ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_o_during_a_background_commands_follow_up_turn_draws_the_conversation_again_when_it_ends() {
+    const ROWS: u16 = 40;
+    const ANSWER: &str = "background work settled";
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let service = ScriptedAnthropicService::background_bash_with_followup_held(
+        "sleep 3",
+        Duration::from_secs(3),
+        format!("### Done\n\n- {ANSWER}\n"),
+    )
+    .await
+    .expect("start background bash script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Run the command in the background\r").expect("send prompt");
+    // The turn that started the command ends, and the pane rests …
+    run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    // … until the command's completion opens the follow-up turn, held for
+    // its answer: ctrl+o lands in it.
+    run.wait_for_screen("esc stop", usize::from(ROWS), TEST_TIMEOUT);
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view mid-turn");
+    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_until(toggled_at, TEST_TIMEOUT, |bytes| find_bytes(bytes, ANSWER.as_bytes()).is_some());
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    // Read before `finish` types `/exit`: that key would draw it again.
+    let capture = run.snapshot_output();
+    let _ = run.finish();
+    dump_capture(&capture, "ctrl-o-follow-up-turn");
+    assert_drawn_again_when_the_turn_ended(&capture, ROWS, ANSWER, "the follow-up turn");
+}
+
+/// The redraw's first write: the screen and its scrollback cleared
+/// (`Painter::clear_terminal`).
+const SCREEN_CLEARED: &[u8] = b"\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[H";
+
+fn times_cleared(bytes: &[u8]) -> usize {
+    bytes.windows(SCREEN_CLEARED.len()).filter(|window| *window == SCREEN_CLEARED).count()
+}
+
+/// What was said while the conversation waited to be drawn again in the view
+/// chosen during the work stands once, under the view's line, on the screen
+/// the redraw left (t-167039) — and the one request drew it again once.
+/// Before, the redraw cleared the screen and drew only the saved turns: a line
+/// said just before it was gone the moment it was said.
+fn assert_said_once_under_the_redraw(capture: &[u8], rows: u16, toggled_at: usize, said: &str, scenario: &str) {
+    let transcript = settled_screen(capture, rows).transcript();
+    let rows_with = |needle: &str| -> Vec<usize> {
+        transcript.iter().enumerate().filter(|(_, row)| row.contains(needle)).map(|(at, _)| at).collect()
+    };
+    let view = rows_with(TURNS_VIEW_SAID);
+    let lines = rows_with(said);
+    assert!(
+        view.len() == 1 && lines.len() == 1 && view[0] < lines[0],
+        "{scenario}: `{said}` stands once under the conversation drawn again, without another key: {transcript:#?}"
+    );
+    assert_eq!(times_cleared(&capture[toggled_at..]), 1, "{scenario}: one request draws the conversation again once");
+}
+
+/// A turn the view was turned in that then fails says why under the
+/// conversation drawn again as it ends (t-167039). `turn ended: …` was said
+/// just before the redraw, and a turn that ran no tool ends on no row of its
+/// own: nothing on the screen said it had failed. The prompt queued behind it
+/// runs as the next turn of the chain, which draws nothing again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_turn_that_fails_after_ctrl_o_says_why_under_the_conversation_drawn_again() {
+    const ROWS: u16 = 40;
+    const FAILED: &str = "turn ended:";
+    const WHY: &str = "scripted first-turn failure";
+    const ANSWER: &str = "the queued turn answered";
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let service = ScriptedAnthropicService::held_error_then_text(Duration::from_secs(8), format!("### Done\n\n- {ANSWER}\n"))
+        .await
+        .expect("start held-error script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Start the work\r").expect("send prompt");
+    run.wait_for_screen("esc stop", usize::from(ROWS), TEST_TIMEOUT);
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view mid-turn");
+    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.send(b"then say what you found").expect("type the next prompt");
+    run.wait_for_screen("tab to queue next turn", usize::from(ROWS), TEST_TIMEOUT);
+    run.send(b"\t").expect("queue it behind the turn");
+    run.wait_until(toggled_at, Duration::from_secs(30), |after| find_bytes(after, ANSWER.as_bytes()).is_some());
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    // Read before `finish` types `/exit`: that key would draw it again.
+    let capture = run.snapshot_output();
+    let _ = run.finish();
+    dump_capture(&capture, "ctrl-o-failed-turn");
+    assert_said_once_under_the_redraw(&capture, ROWS, toggled_at, FAILED, "the failed turn");
+    // The note wraps at the pane's width: its rows read as one line.
+    let transcript = settled_screen(&capture, ROWS).transcript();
+    let at = transcript.iter().position(|row| row.contains(FAILED)).unwrap_or_default();
+    let said = std::iter::once(&transcript[at])
+        .chain(transcript[at + 1..].iter().take_while(|row| row.starts_with("  ") && !row.trim().is_empty()))
+        .flat_map(|row| row.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(said.contains(WHY), "the failed turn: the whole of why it ended: {transcript:#?}");
+}
+
+/// Esc in a turn the view was turned in says that the turn was stopped under
+/// the conversation drawn again as it ends (t-167039): `interrupted` was said
+/// as the turn wound down and went with the redraw, and a turn that ran no
+/// tool ends on no row that says it was stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_turn_stopped_after_ctrl_o_says_so_under_the_conversation_drawn_again() {
+    const ROWS: u16 = 40;
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let service = ScriptedAnthropicService::held_error_then_text(Duration::from_secs(10), "unused\n")
+        .await
+        .expect("start held-error script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Start the work\r").expect("send prompt");
+    run.wait_for_screen("esc stop", usize::from(ROWS), TEST_TIMEOUT);
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view mid-turn");
+    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.send(b"\x1b").expect("press Esc");
+    run.wait_until(toggled_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    // Read before `finish` types `/exit`: that key would draw it again.
+    let capture = run.snapshot_output();
+    let _ = run.finish();
+    dump_capture(&capture, "ctrl-o-stopped-turn");
+    // The note's own row: `• ` and the word, as `cells::system_cell` draws it.
+    assert_said_once_under_the_redraw(&capture, ROWS, toggled_at, "• interrupted", "the stopped turn");
+}
+
+/// `/compact` with the view turned while it worked says what it did under the
+/// conversation drawn again as it ends (t-167039): its line was said just
+/// before the redraw and went with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_compact_after_ctrl_o_says_what_it_did_under_the_conversation_drawn_again() {
+    const ROWS: u16 = 40;
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    write_long_transcript(&layout, C10956_SESSION, C10956_EXCHANGES, C10956_LINES);
+    let service = ScriptedAnthropicService::slow_summary("C10956 ok", C10956_PIECES, C10956_GAP)
+        .await
+        .expect("start the slow-summary provider");
+    let args = ["--resume", C10956_SESSION, "--permission-mode", "danger-full-access"];
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(&format!("C10956 answer {}", C10956_EXCHANGES - 1), C10956_TIMEOUT);
+    run.send(b"/compact\r").expect("run /compact");
+    wait_for_summary_request(&service).await;
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view while it works");
+    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), C10956_TIMEOUT);
+    run.wait_until(toggled_at, C10956_TIMEOUT, |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(500), C10956_TIMEOUT);
+    // Read before `finish` types `/exit`: that key would draw it again.
+    let capture = run.snapshot_output();
+    let _ = run.finish();
+    dump_capture(&capture, "ctrl-o-compact");
+    assert_said_once_under_the_redraw(&capture, ROWS, toggled_at, " removed · ", "/compact");
+}
+
+/// The line `/context` typed during a turn says until the turn ends.
+const CONTEXT_WAITS: &str = "runs when this turn ends";
+
+/// The rows of the `/context` breakdown in these sessions, title to last
+/// (`ConversationRuntime::context_breakdown_report`), each `#` a figure. The
+/// compaction window is not the model's, so the row naming it stands; no
+/// reminder waits and no memory recall is set up, so neither of their rows
+/// does; auto-compaction is on.
+const CONTEXT_BREAKDOWN: [&str; 12] = [
+    "Context",
+    "  Window             # tokens",
+    "  In use             # (#%)",
+    "    System prompt    #",
+    "    Messages         # · # messages",
+    "  Compaction window  # tokens (ladder % of this; In use % of Window)",
+    "  Ladder",
+    "    Microcompact     # (#%)",
+    "    State distill    # (#%)",
+    "    Warn             # (#%)",
+    "    Auto compact     # (#%)",
+    "  Headroom           # until auto-compact",
+];
+
+/// `/context` typed while a held command keeps the turn going — after ctrl+o
+/// turned the view, when `turn_the_view` says so — and the capture once the
+/// turn has ended and the screen rests, with its length when the keys began.
+async fn context_typed_mid_turn(rows: u16, turn_the_view: bool) -> (Vec<u8>, usize) {
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let hold = layout.root.path().join("hold");
+    fs::create_dir(&hold).expect("make the held command's folder");
+    let service = ScriptedAnthropicService::held_tool(&hold, "### Done\n\n- the held command settled\n")
+        .await
+        .expect("start held-tool script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        rows,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Run the held command\r").expect("send prompt");
+    wait_for_path(&hold.join("started"), TEST_TIMEOUT);
+    let keys_at = run.output_len();
+    if turn_the_view {
+        run.send(b"\x0f").expect("turn the view mid-turn");
+        run.wait_for_screen(TURNS_VIEW_SAID, usize::from(rows), TEST_TIMEOUT);
+    }
+    run.send(b"/context\r").expect("ask for the breakdown mid-turn");
+    run.wait_for_screen(CONTEXT_WAITS, usize::from(rows), TEST_TIMEOUT);
+    fs::write(hold.join("release"), "").expect("let the held command end");
+    // The turn's end row and, when a redraw was asked for, the line it says
+    // once it has drawn — not the breakdown: a redraw after it threw it away
+    // before it reached the screen.
+    run.wait_until(0, TEST_TIMEOUT, |bytes| {
+        let transcript = settled_screen(bytes, rows).transcript();
+        let said = |needle: &str| transcript.iter().any(|row| row.contains(needle));
+        said(strings::TURN_DONE_IN) && (!turn_the_view || (times_cleared(&bytes[keys_at..]) > 0 && said(TURNS_VIEW_SAID)))
+    });
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    // Read before `finish` types `/exit`: that key would draw it again.
+    let capture = run.snapshot_output();
+    let _ = run.finish();
+    (capture, keys_at)
+}
+
+/// Where each of `needles` stands among `rows`, one list a needle.
+fn rows_holding(rows: &[String], needles: &[&str]) -> Vec<Vec<usize>> {
+    needles
+        .iter()
+        .map(|needle| rows.iter().enumerate().filter(|(_, row)| row.contains(needle)).map(|(at, _)| at).collect())
+        .collect()
+}
+
+/// Whether `row` reads as `shape`, each `#` in it a figure as the breakdown
+/// writes one: a count, or past a thousand its thousands to a tenth and a
+/// `k` (`format_kilo_tokens`).
+fn row_has_shape(row: &str, shape: &str) -> bool {
+    let mut rest = row;
+    for (at, words) in shape.split('#').enumerate() {
+        if at > 0 {
+            let whole = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            if whole == 0 {
+                return false;
+            }
+            rest = &rest[whole..];
+            if let Some(tenth) = rest.strip_prefix('.') {
+                let Some(after) = tenth.strip_prefix(|c: char| c.is_ascii_digit()).and_then(|kilo| kilo.strip_prefix('k')) else {
+                    return false;
+                };
+                rest = after;
+            }
+        }
+        let Some(after) = rest.strip_prefix(words) else {
+            return false;
+        };
+        rest = after;
+    }
+    rest.is_empty()
+}
+
+/// The row the `/context` breakdown's title stands on among `rows`, when
+/// every row of [`CONTEXT_BREAKDOWN`] stands there once, whole, in order and
+/// one under another.
+fn breakdown_at(rows: &[String]) -> Option<usize> {
+    let title = rows.iter().position(|row| row_has_shape(row, CONTEXT_BREAKDOWN[0]))?;
+    let once = CONTEXT_BREAKDOWN.iter().enumerate().all(|(n, shape)| {
+        let mut holding = rows.iter().enumerate().filter(|(_, row)| row_has_shape(row, shape)).map(|(at, _)| at);
+        holding.next() == Some(title + n) && holding.next().is_none()
+    });
+    once.then_some(title)
+}
+
+/// `/context` typed in a turn the view was turned in is answered under the
+/// conversation drawn again as the turn ends: the breakdown stands there,
+/// whole and once, and the line that said it would run then is not said
+/// again (t-167273). The turn's end ran it and then drew the conversation
+/// again: the breakdown, written straight to the screen, went with the
+/// redraw, and the line saying it waited stood alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_context_typed_after_ctrl_o_is_answered_under_the_conversation_drawn_again() {
+    const ROWS: u16 = 40;
+    let (capture, toggled_at) = context_typed_mid_turn(ROWS, true).await;
+    dump_capture(&capture, "ctrl-o-context");
+    let transcript = settled_screen(&capture, ROWS).transcript();
+    let rows = rows_holding(&transcript, &[TURNS_VIEW_SAID, "the held command settled", CONTEXT_WAITS]);
+    let (view, answered, waits) = (&rows[0], &rows[1], &rows[2]);
+    assert!(
+        view.len() == 1
+            && answered.last().is_some_and(|answered| *answered < view[0])
+            && breakdown_at(&transcript).is_some_and(|title| view[0] < title),
+        "the breakdown stands whole and once under the conversation drawn again: {transcript:#?}"
+    );
+    assert!(waits.is_empty(), "the line that said `/context` waited is not said again once it has run: {transcript:#?}");
+    assert_eq!(times_cleared(&capture[toggled_at..]), 1, "one request draws the conversation again once");
+}
+
+/// `/context` typed in a turn nobody asked to draw again is answered as that
+/// turn ends, under the line that said it would be, as before t-167273.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_context_typed_mid_turn_is_answered_under_the_line_that_said_it_waited() {
+    const ROWS: u16 = 40;
+    let (capture, typed_at) = context_typed_mid_turn(ROWS, false).await;
+    dump_capture(&capture, "context-mid-turn");
+    let transcript = settled_screen(&capture, ROWS).transcript();
+    let rows = rows_holding(&transcript, &[CONTEXT_WAITS, "the held command settled"]);
+    let (waits, answered) = (&rows[0], &rows[1]);
+    assert!(
+        waits.len() == 1
+            && answered.last().is_some_and(|answered| {
+                waits[0] < *answered && breakdown_at(&transcript).is_some_and(|title| *answered < title)
+            }),
+        "the breakdown stands whole and once under the answer, below the line that said it waited: {transcript:#?}"
+    );
+    assert_eq!(times_cleared(&capture[typed_at..]), 0, "nothing asked to draw the conversation again");
+}
+
+/// The prompt of the turns that think aloud in [`THINKING_SENTENCES`].
+const THINKING_PROMPT: &str = "Summarise the fixture";
+
+/// What Ctrl+T shows: the overlay opened on the screen as it stands, its rows
+/// between the line under its title and the line that closes it, joined with
+/// their blanks made one, so a sentence the overlay wraps reads whole. Read
+/// once the line under the title no longer says the saved history is being
+/// read: opened with no search, the overlay goes on showing this
+/// conversation's record after that read. The overlay is closed again before
+/// this returns.
+fn ctrl_t_record(run: &mut PtyRun, rows: u16) -> String {
+    const TITLE: &str = "Transcript";
+    const READING: &str = "reading saved history";
+    const CLOSES: &str = "ctrl+t/esc close";
+    let shown = |bytes: &[u8], read: bool| {
+        let visible = settled_screen(bytes, rows).visible();
+        visible.iter().any(|row| row.contains(CLOSES)) && !(read && visible.iter().any(|row| row.contains(READING)))
+    };
+    run.send(&[0x14]).expect("open Ctrl+T");
+    run.wait_until(0, TEST_TIMEOUT, |bytes| shown(bytes, true));
+    wait_until_quiet(run, Duration::from_millis(300), TEST_TIMEOUT);
+    let visible = settled_screen(&run.snapshot_output(), rows).visible();
+    run.send(&[0x14]).expect("close Ctrl+T");
+    run.wait_until(0, TEST_TIMEOUT, |bytes| !shown(bytes, false));
+    let title = visible.iter().position(|row| row.trim() == TITLE).expect("the overlay's title");
+    let closes = visible.iter().rposition(|row| row.contains(CLOSES)).expect("the overlay's closing line");
+    visible[title + 2..closes].join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The Ctrl+T record of one turn that thought aloud holds its prompt, its
+/// thought word for word and its answer, each once and in that order.
+fn assert_the_record_holds_the_turn(record: &str, scenario: &str) {
+    let words = THINKING_SENTENCES.concat();
+    let once = |needle: &str| {
+        assert_eq!(record.matches(needle).count(), 1, "{scenario}: `{needle}` stands once in Ctrl+T: {record}");
+        record.find(needle).unwrap_or_default()
+    };
+    let (prompt, thought, answer) = (once(THINKING_PROMPT), once(words.as_str()), once("Summary"));
+    assert!(prompt < thought && thought < answer, "{scenario}: in the order it came: {record}");
+}
+
+/// A thought the view turned under during the turn stays in the Ctrl+T
+/// record, word for word and once, after the turn's end draws the
+/// conversation again (t-167039). The redraw emptied the record and built it
+/// again from the saved turns, which hold no thinking: the thought that row
+/// said Ctrl+T keeps whole was gone the moment the turn ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_t_keeps_a_thought_the_view_turned_under_once_the_turn_has_ended() {
+    const ROWS: u16 = 40;
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let service = ScriptedAnthropicService::thinking(&THINKING_SENTENCES, Duration::from_millis(500), THINKING_ANSWER)
+        .await
+        .expect("start thinking script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(format!("{THINKING_PROMPT}\r").as_bytes()).expect("send prompt");
+    // The second sentence is out (event 3), so the first has come: the view
+    // turns inside the block.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !service.event_marks().iter().any(|mark| mark.request_index == 0 && mark.event_index == 3) {
+        assert!(Instant::now() < deadline, "the second sentence was never sent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view inside the thought");
+    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_until(toggled_at, Duration::from_secs(30), |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let record = ctrl_t_record(&mut run, ROWS);
+    let _ = run.finish();
+    assert_the_record_holds_the_turn(&record, "after the turn's redraw");
+}
+
+/// Ctrl+T before and after a redraw the person asks for while zo rests: one
+/// turn that thought aloud, then `redraw` typed and the screen cleared.
+async fn ctrl_t_around_a_redraw(redraw: &[u8], env: &[(&str, &str)]) -> (String, String) {
+    const ROWS: u16 = 40;
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let service = ScriptedAnthropicService::thinking(&THINKING_SENTENCES, Duration::from_millis(50), THINKING_ANSWER)
+        .await
+        .expect("start thinking script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        env,
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(format!("{THINKING_PROMPT}\r").as_bytes()).expect("send prompt");
+    run.wait_for_history_row(strings::TURN_DONE_IN, Duration::from_secs(20));
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let before = ctrl_t_record(&mut run, ROWS);
+    let asked_at = run.output_len();
+    run.send(redraw).expect("ask for the redraw");
+    run.wait_until(asked_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let after = ctrl_t_record(&mut run, ROWS);
+    let _ = run.finish();
+    (before, after)
+}
+
+/// Ctrl+O while zo rests draws the conversation again in the other view, and
+/// the Ctrl+T record is what it was, its thought too (t-167039). The redraw
+/// built the record again from the saved turns, which hold no thinking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_t_holds_what_it_held_after_ctrl_o_draws_the_conversation_again() {
+    let (before, after) = ctrl_t_around_a_redraw(b"\x0f", &[]).await;
+    assert_the_record_holds_the_turn(&before, "before ctrl+o");
+    assert_eq!(after, before, "Ctrl+T holds what it held before ctrl+o");
+}
+
+/// A theme chosen while zo rests draws the conversation again in it, and the
+/// Ctrl+T record is what it was, its thought too, with the command under it
+/// as any command is (t-167039).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_t_holds_what_it_held_after_a_theme_draws_the_conversation_again() {
+    let (before, after) = ctrl_t_around_a_redraw(b"/theme dracula\r", &[("COLORTERM", "truecolor")]).await;
+    assert_the_record_holds_the_turn(&before, "before /theme");
+    assert!(
+        after.strip_prefix(&before).is_some_and(|added| added.matches("/theme dracula").count() == 1),
+        "Ctrl+T holds what it held before /theme, and the command under it:\nbefore: {before}\nafter: {after}"
+    );
+}
+
+/// A session resumed after ctrl+o drew the one before it again has its own
+/// Ctrl+T record, built from its saved turns, as before t-167039: the record
+/// ctrl+o keeps is the session's own and goes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_t_after_resume_holds_the_resumed_sessions_record() {
+    const ROWS: u16 = 40;
+    const FIRST: &str = "PROMPT-OF-THE-FIRST-CHAT";
+    const SECOND: &str = "PROMPT-OF-THE-SECOND-CHAT";
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("answered\n").await.expect("start text script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(format!("{FIRST}\r").as_bytes()).expect("send the first prompt");
+    run.wait_for_history_row(strings::TURN_DONE_IN, Duration::from_secs(20));
+    let first = session_id_of(&wait_for_transcript(&layout, FIRST, TEST_TIMEOUT));
+    let new_at = run.output_len();
+    run.send(b"/new\r").expect("start a new chat");
+    run.wait_for_after(strings::START_HEADING, new_at, TEST_TIMEOUT);
+    run.send(format!("{SECOND}\r").as_bytes()).expect("send the second prompt");
+    // `/new` leaves the first chat's rows on the screen: its turn ended too.
+    run.wait_until(0, Duration::from_secs(20), |bytes| {
+        settled_screen(bytes, ROWS).transcript().iter().filter(|row| row.contains(strings::TURN_DONE_IN)).count() >= 2
+    });
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view");
+    run.wait_until(toggled_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    run.send(format!("/resume {first}\r").as_bytes()).expect("resume the first chat");
+    // ctrl+o cleared the first chat's rows; the resume draws them again.
+    run.wait_until(0, TEST_TIMEOUT, |bytes| settled_screen(bytes, ROWS).visible().iter().any(|row| row.contains(FIRST)));
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let record = ctrl_t_record(&mut run, ROWS);
+    let _ = run.finish();
+    assert!(
+        record.matches(FIRST).count() == 1 && !record.contains(SECOND),
+        "Ctrl+T after /resume is the resumed chat's, once: {record}"
+    );
+}
+
+/// `/rewind turn` takes the last turn out of the conversation and leaves the
+/// Ctrl+T record as it was until the conversation is drawn again. The first
+/// redraw after it takes the record from the saved turns, as every redraw
+/// did before t-167039: the turn taken out is gone, and the turn before keeps
+/// its question and answer but not its thought, which no saved turn holds
+/// (t-167273). That redraw is the only one: a turn after it keeps its
+/// thought across the next ctrl+o. The record kept the turn the conversation
+/// no longer held, and a redraw keeps the record: it stood there until the
+/// session changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_t_lets_go_of_the_turn_rewind_took_out() {
+    const ROWS: u16 = 40;
+    const SECOND: &str = "PROMPT-OF-THE-TURN-REWOUND";
+    const THIRD: &str = "PROMPT-OF-THE-TURN-AFTER-THE-REDRAW";
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("full"));
+    let service = ScriptedAnthropicService::thinking(&THINKING_SENTENCES, Duration::from_millis(50), THINKING_ANSWER)
+        .await
+        .expect("start thinking script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(format!("{THINKING_PROMPT}\r").as_bytes()).expect("send the first prompt");
+    run.wait_for_history_row(strings::TURN_DONE_IN, Duration::from_secs(20));
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    run.send(format!("{SECOND}\r").as_bytes()).expect("send the second prompt");
+    run.wait_until(0, Duration::from_secs(20), |bytes| {
+        settled_screen(bytes, ROWS).transcript().iter().filter(|row| row.contains(strings::TURN_DONE_IN)).count() >= 2
+    });
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    run.send(b"/rewind turn\r").expect("rewind the last turn");
+    run.wait_for_screen("Rewound 1 turn", usize::from(ROWS), TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let rewound = ctrl_t_record(&mut run, ROWS);
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view");
+    run.wait_until(toggled_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let redrawn = ctrl_t_record(&mut run, ROWS);
+    let third_at = run.output_len();
+    run.send(format!("{THIRD}\r").as_bytes()).expect("send a prompt after the redraw");
+    run.wait_until(third_at, Duration::from_secs(20), |after| find_bytes(after, strings::TURN_DONE_IN.as_bytes()).is_some());
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let toggled_back_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view back");
+    run.wait_until(toggled_back_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let turned_back = ctrl_t_record(&mut run, ROWS);
+    let _ = run.finish();
+    let records = format!("right after /rewind turn: {rewound}\nafter ctrl+o: {redrawn}\nafter a turn and ctrl+o again: {turned_back}");
+    let thought = THINKING_SENTENCES.concat();
+    assert!(rewound.contains(SECOND), "right after /rewind turn, Ctrl+T is as it was until a redraw\n{records}");
+    assert!(
+        !redrawn.contains(SECOND)
+            && redrawn.matches(THINKING_PROMPT).count() == 1
+            && redrawn.matches("Summary").count() == 1
+            && !redrawn.contains(thought.as_str()),
+        "the first redraw after /rewind turn takes Ctrl+T from the saved turns: the turn before, question and answer, and no thought\n{records}"
+    );
+    assert!(
+        !turned_back.contains(SECOND)
+            && turned_back.matches(thought.as_str()).count() == 1
+            && turned_back.find(THIRD).zip(turned_back.find(thought.as_str())).is_some_and(|(asked, thought_at)| asked < thought_at),
+        "a turn after that redraw keeps its thought across the next ctrl+o\n{records}"
+    );
+}
+
+/// A turn asked in a command's own words — `//rewind turn` sends the words
+/// `/rewind turn` — leaves Ctrl+T, question and answer, once `/rewind turn`
+/// has taken it out and ctrl+o has drawn the conversation again, and the
+/// turn before stays (t-167273). Ctrl+T kept the record as it was, and a
+/// redraw keeps the record (t-167039).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_turn_asked_in_a_commands_words_leaves_ctrl_t_once_rewound_and_drawn_again() {
+    const ROWS: u16 = 40;
+    const FIRST: &str = "PROMPT-OF-THE-TURN-THAT-STAYS";
+    const ANSWER: &str = "ANSWER-OF-EVERY-TURN";
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text(format!("{ANSWER}\n")).await.expect("start text script");
+    let args = interactive_args();
+    let mut run = PtyRun::spawn_sized(
+        ROWS,
+        120,
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    for prompt in [FIRST, "//rewind turn"] {
+        let sent_at = run.output_len();
+        run.send(format!("{prompt}\r").as_bytes()).expect("send a prompt");
+        run.wait_until(sent_at, TEST_TIMEOUT, |after| find_bytes(after, strings::TURN_DONE_IN.as_bytes()).is_some());
+        wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    }
+    run.send(b"/rewind turn\r").expect("rewind the last turn");
+    run.wait_for_screen("Rewound 1 turn", usize::from(ROWS), TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let toggled_at = run.output_len();
+    run.send(b"\x0f").expect("turn the view");
+    run.wait_until(toggled_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let redrawn = ctrl_t_record(&mut run, ROWS);
+    let _ = run.finish();
+    assert!(
+        !redrawn.contains("rewind turn") && redrawn.matches(FIRST).count() == 1 && redrawn.matches(ANSWER).count() == 1,
+        "after /rewind turn and ctrl+o, Ctrl+T holds the turn before, question and answer once, and nothing of the turn asked in the command's words: {redrawn}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_grow_after_context_trim_with_a_live_spinner_pins_the_footer() {
     let layout = Layout::new();
@@ -8515,7 +9357,7 @@ async fn e2e_marks_counted_reads_keep_their_row_through_turn_end() {
 
     fs::write(hold.join("release"), b"").expect("let the held command go");
     run.wait_for_screen("the stack landed", ROWS, TEST_TIMEOUT);
-    run.wait_for_screen("Done in", ROWS, TEST_TIMEOUT);
+    run.wait_for_screen("Worked for", ROWS, TEST_TIMEOUT);
     let visible = screen_of(&run.snapshot_output());
     assert_eq!(row_of(&visible, &count), Some(read), "{visible:#?}");
     let words = row_of(&visible, "Read the six files").expect("the person's words");
@@ -8613,7 +9455,7 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
     // The turn's end frame: nobody is working, and the composer is empty.
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         let visible = screen_of(bytes);
-        row_of(&visible, "esc to interrupt").is_none() && row_of(&visible, "Done in").is_some()
+        row_of(&visible, "esc to interrupt").is_none() && row_of(&visible, "Worked for").is_some()
     });
     let visible = screen_of(&run.snapshot_output());
     let words = row_of(&visible, "Run the held command").expect("the person's words");
@@ -8633,9 +9475,9 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
 }
 
 /// A turn that only answers ends as a turn at work does, in the marks look:
-/// on its one row, `✓ Done in`, one blank row under the answer. Before, such
+/// on its one row, `✓ Worked for`, one blank row under the answer. Before, such
 /// a turn ended on a row of conversation actions set flush under the answer's
-/// last line, and a turn with one tool call on `✓ Done in`. The answer's
+/// last line, and a turn with one tool call on `✓ Worked for`. The answer's
 /// emphasis closes against a Korean particle, so the row keeps no asterisk
 /// ("출력이 이상해", 2026-11-11).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8668,11 +9510,11 @@ async fn e2e_marks_a_turn_that_only_answers_ends_on_its_done_row_and_korean_emph
     run.send(b"What is TOML good at\r").expect("send the prompt");
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         let visible = screen_of(bytes);
-        row_of(&visible, "Done in").is_some() && row_of(&visible, "esc to interrupt").is_none()
+        row_of(&visible, "Worked for").is_some() && row_of(&visible, "esc to interrupt").is_none()
     });
     let visible = screen_of(&run.snapshot_output());
     let answer = row_of(&visible, "readable").expect("the answer");
-    let done = row_of(&visible, "Done in").expect("the turn's end row");
+    let done = row_of(&visible, "Worked for").expect("the turn's end row");
     assert!(
         visible[answer].contains("TOML is \"readable\"") && !visible[answer].contains('*'),
         "the emphasis closed and left no asterisk: {:?}",

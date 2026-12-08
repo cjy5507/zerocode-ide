@@ -262,7 +262,7 @@ fn step_tail(step: &Step) -> Vec<Span> {
 }
 
 /// `1 file`, `3 files`.
-fn counted(count: usize, one: &str, many: &str) -> String {
+pub(super) fn counted(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 

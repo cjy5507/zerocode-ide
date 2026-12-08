@@ -77,6 +77,7 @@ pub mod permissions;
 pub mod paths;
 pub mod question;
 mod recovery;
+mod reveal;
 pub mod sessions;
 pub mod shortcuts;
 pub mod shimmer;

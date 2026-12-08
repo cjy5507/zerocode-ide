@@ -20,8 +20,10 @@ enum Script {
     #[allow(dead_code)] // Used by the separate quality_baseline binary.
     Baseline { task: String, root: String, patch: String },
     Text(String),
+    /// A failed first request — its failure written `hold` after it came, so
+    /// a test can act in the turn before it fails (t-167039) — then `text`.
     #[allow(dead_code)]
-    ErrorThenText(String),
+    ErrorThenText { hold: Duration, text: String },
     BashRead { final_text: String },
     /// One `Agent` spawn, then a final answer. Drives the delegation cell and
     /// the mid-turn steering path.
@@ -51,7 +53,9 @@ enum Script {
     /// then a final answer — for every later request too, because the task's
     /// completion re-enters as a follow-up turn of its own (t-3177).
     #[allow(dead_code)] // e2e_hermetic only; the module is shared by every e2e binary.
-    BackgroundBash { command: String, final_text: String },
+    /// The task's completion request waits `followup_hold` before its answer,
+    /// so a test can act during the follow-up turn it opened (t-166830).
+    BackgroundBash { command: String, final_text: String, followup_hold: Duration },
     /// `count` requests answered with one `bash` call each running `command`
     /// with `{n}` replaced by the request index (the runtime skips an exact
     /// repeat of a call, so each one has to differ), then a final answer — a
@@ -162,8 +166,8 @@ impl Script {
         match self {
             Self::Baseline { task, root, patch } => baseline_response(task, root, patch, request),
             Self::Text(text) => text_sse("msg_text_script", text),
-            Self::ErrorThenText(_) if request_index == 0 => provider_error_sse(),
-            Self::ErrorThenText(text) => text_sse("msg_recovered_script", text),
+            Self::ErrorThenText { .. } if request_index == 0 => provider_error_sse(),
+            Self::ErrorThenText { text, .. } => text_sse("msg_recovered_script", text),
             Self::BashRead { .. } if request_index == 0 => bash_read_sse(),
             Self::BashRead { final_text } => text_sse("msg_bash_read_final", final_text),
             Self::Bash { command, .. } if request_index == 0 => bash_sse(command),
@@ -267,8 +271,10 @@ impl Script {
     /// live on screen, or a helper's request that reaches it late.
     fn delay_before(&self, request_index: usize, request: &str) -> Duration {
         match self {
+            Self::ErrorThenText { hold, .. } if request_index == 0 => *hold,
             Self::WritesThenBash { hold, .. } if request_index == 1 => *hold,
             Self::ManyBash { hold, .. } if request_index >= 1 => *hold,
+            Self::BackgroundBash { followup_hold, .. } if request.contains(BACKGROUND_PROCESS_NOTICE) => *followup_hold,
             Self::WorkflowTwoHelpers { late, .. }
                 if workflow_helper_first_request(request) == Some(LATE_WORKFLOW_HELPER) =>
             {
@@ -392,7 +398,14 @@ impl ScriptedAnthropicService {
     /// A failed turn followed by a valid response on the next request.
     #[allow(dead_code)] // cli_automation; this fixture is shared by e2e binaries.
     pub async fn error_then_text(text: impl Into<String>) -> io::Result<Self> {
-        Self::spawn(Script::ErrorThenText(text.into())).await
+        Self::held_error_then_text(Duration::ZERO, text).await
+    }
+
+    /// [`Self::error_then_text`] whose failure is written `hold` after the
+    /// first request came.
+    #[allow(dead_code)] // e2e_hermetic only; the module is shared by every e2e binary.
+    pub async fn held_error_then_text(hold: Duration, text: impl Into<String>) -> io::Result<Self> {
+        Self::spawn(Script::ErrorThenText { hold, text: text.into() }).await
     }
 
     /// Respond first with Bash and Read tool calls, then with `final_text`.
@@ -423,9 +436,21 @@ impl ScriptedAnthropicService {
         command: impl Into<String>,
         final_text: impl Into<String>,
     ) -> io::Result<Self> {
+        Self::background_bash_with_followup_held(command, Duration::ZERO, final_text).await
+    }
+
+    /// [`Self::background_bash`] whose follow-up turn — the one the task's
+    /// completion opens — waits `hold` for its answer.
+    #[allow(dead_code)] // e2e_hermetic only
+    pub async fn background_bash_with_followup_held(
+        command: impl Into<String>,
+        hold: Duration,
+        final_text: impl Into<String>,
+    ) -> io::Result<Self> {
         Self::spawn(Script::BackgroundBash {
             command: command.into(),
             final_text: final_text.into(),
+            followup_hold: hold,
         })
         .await
     }
@@ -925,6 +950,11 @@ async fn read_http_request(socket: &mut TcpStream) -> io::Result<(String, String
 /// a measurement with "compaction never fired" and no way to tell that apart
 /// from a threshold that was set too high.
 pub const COMPACTION_MARKER: &str = "You are summarizing a coding conversation";
+
+/// The words a background command's completion opens its follow-up request
+/// with (`runtime::background_log::notification_header`); the tools' own
+/// descriptions speak of task notifications, never of this one.
+const BACKGROUND_PROCESS_NOTICE: &str = "[task notification \u{2014} background process ";
 
 /// Whether a request body is a compaction's summary round-trip — it carries
 /// the compaction prompt, whose opening words are the same in every shape.

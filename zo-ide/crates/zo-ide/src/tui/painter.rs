@@ -1641,7 +1641,8 @@ pub(super) fn cup(out: &mut String, col: u16, row: u16) {
 /// space or a rule's `─`, two columns or more — gives up the columns the row
 /// is over by, down to one; if that is not enough, the longer side of the
 /// filler gives up the rest (a long target before a result, the actions
-/// after a turn's verdict), and what is still over is cut at the edge. A
+/// after a turn's verdict), or its end when the row keeps its lead
+/// ([`Line::keeps_lead`]), and what is still over is cut at the edge. A
 /// row with no filler is cut at the edge, as its producer cuts it.
 fn fit_to(line: &Line, width: usize) -> Line {
     let filler = line
@@ -1665,7 +1666,7 @@ fn fit_to(line: &Line, width: usize) -> Line {
         let after = Line::new(fitted.spans.split_off(index + 1));
         let filler = fitted.spans.split_off(index);
         let before = Line::new(std::mem::take(&mut fitted.spans));
-        let (before, after) = if before.width() >= after.width() {
+        let (before, after) = if before.width() >= after.width() && !line.keeps_lead {
             let keep = before.width().saturating_sub(over);
             (before.truncated(keep), after)
         } else {
