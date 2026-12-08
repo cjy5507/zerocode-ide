@@ -94,6 +94,10 @@ pub(crate) struct Overview {
     /// resolves the picked id in (t-2511).
     registry: std::sync::Arc<tools::AgentRegistry>,
     shell_source: ShellSource,
+    /// Where the open shell page's rows began in its output at the last
+    /// read, counted in lines; `None` when the registry had cut that log's
+    /// head off, so no count lines up with an earlier one (t-167212).
+    shell_start: Option<usize>,
 }
 
 impl Overview {
@@ -113,6 +117,7 @@ impl Overview {
             composer: Composer::new(),
             registry,
             shell_source,
+            shell_start: None,
         }
     }
 
@@ -133,11 +138,13 @@ impl Overview {
             }
             Stage::Shell(task_id) => {
                 // The page follows the output while its newest line is in
-                // view; scrolled back, it stays where the person put it. A
-                // task the registry no longer holds leaves the page as it was.
+                // view; scrolled back, it stays on the line the person put
+                // it on (`shell_view`). A task the registry no longer holds
+                // leaves the page as it was.
                 let follows = self.view.selected + 1 >= self.view.rows.len();
                 if let Some(task) = self.shell_source.tasks.get(&task_id) {
-                    self.view = shell_view(Some(&task), now_unix(), (!follows).then_some(self.view.selected));
+                    let kept = (!follows).then_some((self.view.selected, self.shell_start));
+                    (self.view, self.shell_start) = shell_view(Some(&task), now_unix(), kept);
                 }
             }
             Stage::Detail(_) | Stage::Message(_) | Stage::Stop(_) => {}
@@ -488,7 +495,7 @@ impl Overview {
                     self.stage = Stage::Detail(id);
                 } else if let Some(shell) = self.view.selected.checked_sub(self.agents.len()).and_then(|at| self.shells.get(at)) {
                     let task_id = shell.task_id.clone();
-                    self.view = shell_view(self.shell_source.tasks.get(&task_id).as_ref(), now_unix(), None);
+                    (self.view, self.shell_start) = shell_view(self.shell_source.tasks.get(&task_id).as_ref(), now_unix(), None);
                     self.stage = Stage::Shell(task_id);
                 }
                 Action::None
@@ -733,13 +740,20 @@ fn read_shells(source: &ShellSource, known: &[Shell]) -> Vec<Shell> {
 
 /// One shell's page (t-167212): its command, how long it has run and whether
 /// it still runs — `ended · exit N` once it has ended — then the end of its
-/// output, opened on the newest line (`selected` keeps a place scrolled
-/// back to). Drawn on the screen only: nothing here is recorded or sent.
-fn shell_view(task: Option<&Task>, now: u64, selected: Option<usize>) -> Picker {
+/// output, opened on the newest line. `kept` is a page scrolled back: the
+/// row it stands on and where its rows began in the output at that read.
+/// The page keeps that line, on the row it has moved up to, or on the first
+/// row once the line has left the page; with no count to line up (a log the
+/// registry cut) it keeps the row. Returns the page and where its rows begin
+/// in the output, `None` for a cut log. Drawn on the screen only: nothing
+/// here is recorded or sent.
+fn shell_view(task: Option<&Task>, now: u64, kept: Option<(usize, Option<usize>)>) -> (Picker, Option<usize>) {
     let log = task.map_or("", |task| task.output.as_str());
     // A log over the registry's cap has lost its `$ command` head: its tail
     // is shown as the registry holds it.
-    let output = runtime::background_log::parse(log).map_or_else(|| log.to_string(), |log| log.output);
+    let parsed = runtime::background_log::parse(log);
+    let whole = parsed.is_some();
+    let output = parsed.map_or_else(|| log.to_string(), |log| log.output);
     let lines: Vec<&str> = output.lines().collect();
     let start = lines.len().saturating_sub(OUTPUT_LINES);
     let mut rows: Vec<PickerRow> = lines[start..]
@@ -772,16 +786,22 @@ fn shell_view(task: Option<&Task>, now: u64, selected: Option<usize>) -> Picker 
         None => (0, "ended".to_string()),
     };
     let last = rows.len() - 1;
-    Picker {
+    let selected = match kept {
+        None => last,
+        Some((row, Some(was))) if whole => (was + row).saturating_sub(start),
+        Some((row, _)) => row,
+    };
+    let page = Picker {
         title: clean(first_line(task.map_or("", |task| task.prompt.as_str()))),
         title_style: Style::new().bold(),
         note: format!("shell · {} · {state}", fmt_elapsed_compact(ran)),
-        selected: selected.unwrap_or(last).min(last),
+        selected: selected.min(last),
         rows,
         footer: "up/down scroll · esc back".to_string(),
         preview: Vec::new(),
         highlight_selected_row: false,
-    }
+    };
+    (page, whole.then_some(start))
 }
 
 fn detail_view(agent: &SubagentProgress, selected: usize) -> Picker {
@@ -1151,6 +1171,59 @@ mod tests {
         assert_eq!(list.title, "Running agents");
         assert_eq!(list.note, "No running agents in this session.");
         assert!(list.rows.is_empty());
+    }
+
+    /// t-167212 (review F1): scrolled back on a full page (24 lines), the
+    /// selected line keeps its words when more output moves the page up, and
+    /// the page's first row is selected once that line has left the page.
+    #[test]
+    fn a_shell_page_scrolled_back_keeps_its_line_as_the_output_moves_the_page() {
+        let numbered = |from: usize, to: usize| (from..=to).map(|n| format!("line {n}\n")).collect::<Vec<_>>().concat();
+        let (source, task_id) = running_shell("make serve", &numbered(1, 24));
+        let tasks = std::sync::Arc::clone(&source.tasks);
+        let mut overview = Overview::new(Vec::new(), test_registry(), source);
+        press(&mut overview, KeyCode::Enter);
+        press(&mut overview, KeyCode::Up);
+        let words = |overview: &Overview| {
+            let page = overview.picker().expect("page");
+            page.rows[page.selected].description.clone()
+        };
+        assert_eq!(words(&overview), "line 23");
+
+        tasks.append_output(&task_id, &numbered(25, 25)).unwrap();
+        overview.tend_shells();
+        assert_eq!(words(&overview), "line 23", "the selected line keeps its words");
+        let page = overview.picker().expect("page");
+        assert_eq!(page.rows.last().map(|row| row.description.as_str()), Some("line 25"));
+
+        tasks.append_output(&task_id, &numbered(26, 60)).unwrap();
+        overview.tend_shells();
+        let page = overview.picker().expect("page");
+        assert_eq!((page.selected, page.rows[0].description.as_str()), (0, "line 37"), "the line left the page: its first row");
+    }
+
+    /// t-167212 (review F1): the registry keeps a shell's log under its cap
+    /// by cutting its head off, and then no line count lines up with the
+    /// last read: a page scrolled back stays on its row, as it did before.
+    #[test]
+    fn a_shell_page_whose_log_the_registry_cut_stays_on_its_row() {
+        let filler = "x".repeat(99);
+        // 700 lines of 106 bytes: over the registry's 64 KiB.
+        let long = (1..=700).map(|n| format!("{n:05} {filler}\n")).collect::<Vec<_>>().concat();
+        let (source, task_id) = running_shell("make serve", &long);
+        let tasks = std::sync::Arc::clone(&source.tasks);
+        let mut overview = Overview::new(Vec::new(), test_registry(), source);
+        press(&mut overview, KeyCode::Enter);
+        press(&mut overview, KeyCode::Up);
+        assert_eq!(overview.picker().expect("page").selected, 22);
+
+        // Fifty short lines: the cut takes about one long line off the head,
+        // so a count of lines would say the page moved fifty lines.
+        tasks.append_output(&task_id, &"y\n".repeat(50)).unwrap();
+        overview.tend_shells();
+        let page = overview.picker().expect("page");
+        assert_eq!(page.rows.last().map(|row| row.description.as_str()), Some("y"));
+        assert_eq!(page.selected, 22, "the same row");
     }
 
     /// With no shell running the list is the agents' list as it was.
