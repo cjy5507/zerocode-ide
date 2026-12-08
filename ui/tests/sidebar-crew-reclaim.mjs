@@ -30,7 +30,11 @@ import { ownedChildrenViolations } from "./sidebar-aria.mjs";
  *   ⑩ (review F2) a worker at a pane in another checkout that still stands under its coordinator — its work waiting on
  *      the coordinator, or the person on its tab — says on its row what its crew line said of the window's reclaim:
  *      「회수 보류」 in the caution's ink with the reason, 「회수 중」 while the window closes the pane. Its checkout's
- *      branch line says where the work stands. A worker in the coordinator's own checkout keeps its own word. */
+ *      branch line says where the work stands. A worker in the coordinator's own checkout keeps its own word;
+ *   ⑪ (t-166146) a refused reclaim waits for the person's hand, as a question does: with the coordinator's row folded,
+ *      the worker's row that says 「회수 보류」 still stands under it, and so does the 「완료 N개」 line that counts one,
+ *      unopened, as 1.1.200's crew line stood. Released, each folds again; 「회수 중」 folds, the window ends it by itself.
+ *      A press on the line opens it and the coordinator's fold with it. */
 
 const RUN = { run: "run-crew", name: "크루 런", generation: 1 };
 const LEAD = 9901;
@@ -752,6 +756,57 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
         "a worker in the coordinator's own checkout, its work waiting on the coordinator and its pane being closed, keeps its own word 「검증 대기」, as in 1.1.200",
         home.shown && home.status === words.review && !home.classes.includes("is-reclaim-"),
         JSON.stringify(home),
+      );
+
+      /* ⑪ the coordinator's row folded, on the same scene: the person off the worker's tab. */
+      const folded = await scene.evaluate(async ({ lead, worker, reason }) => {
+        setActiveTab(`tab-${lead}`);
+        if (!agentFolded.has(lead)) flipAgentFold(lead);
+        await window.__PAINTED__();
+        // ㉠ its work waits on the coordinator, its pane held open by words in its line.
+        await window.__SAYS__(worker, { progress: { stage: "report_only" }, release_held: reason,
+          review: { verified: false, merged: false, deployed: false, written: false, author: null } });
+        const waiting = window.__STANDS__(worker, "/r/w-a");
+        await window.__SAYS__(worker, { release_held: "" });
+        const waitingGone = window.__STANDS__(worker, "/r/w-a");
+        // ㉡ its work landed, so its pane is counted in the 「완료 N개」 line — and held open again.
+        await window.__SAYS__(worker, { progress: { stage: "merged" }, release_held: reason,
+          review: { verified: true, merged: true, deployed: false, written: true, author: "coordinator" } });
+        const line = window.__HISTORY__("/r/main");
+        const row = window.__STANDS__(worker, "/r/w-a");
+        await window.__SAYS__(worker, { release_held: "" });
+        const lineGone = window.__HISTORY__("/r/main");
+        await window.__SAYS__(worker, { release_held: reason });
+        // A press on that line opens it, and with it the coordinator's fold: what it counts stands under it.
+        document.querySelector('.wt-agents[data-worktree-path="/r/main"] .wt-agent.is-history')?.click();
+        await window.__PAINTED__();
+        const opened = {
+          folded: agentFolded.has(lead),
+          line: window.__HISTORY__("/r/main"),
+          row: [...document.querySelectorAll(`.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${worker}"]:not(.is-crew)`)]
+            .filter((node) => !node.classList.contains("is-history") && node.getClientRects().length > 0)
+            .map((node) => node.querySelector(":scope > .wt-agent-state")?.textContent ?? ""),
+        };
+        return { stillFolded: agentFolded.has(lead), waiting, waitingGone, line, row, lineGone, opened };
+      }, { lead: LEAD, worker: WORKER, reason: HELD_REASON });
+      ok(
+        "⑪㉠ with the coordinator's row folded, a worker whose work waits on it and whose pane the window cannot close still stands under it, 「회수 보류」 in the caution's ink with the reason — and folds away once nothing holds the pane (「회수 중」 folds, the window ends it by itself)",
+        folded.stillFolded && folded.waiting.shown && folded.waiting.status === words.held && folded.waiting.statusInk === words.inks.wait
+          && folded.waiting.tip.includes(HELD_REASON) && !folded.waiting.classes.includes("is-ancestry")
+          && !folded.waitingGone.shown,
+        JSON.stringify({ waiting: folded.waiting, waitingGone: folded.waitingGone }),
+      );
+      ok(
+        "⑪㉡ with the coordinator's row folded, the 「완료 N개」 line that counts a pane held open stands under it unopened, its 보류 in the caution's tone — the worker's own row stays folded in it, and the line folds away once nothing holds the pane",
+        folded.line !== null && folded.line.expanded === "false" && folded.line.parts.some((part) => part.tone === "held")
+          && folded.line.tip.includes(HELD_REASON) && !folded.row.shown && folded.lineGone === null,
+        JSON.stringify({ line: folded.line, row: folded.row.shown, lineGone: folded.lineGone }),
+      );
+      ok(
+        "⑪ a press on that line opens it and the coordinator's fold with it: the worker's row stands in it and says 보류",
+        !folded.opened.folded && folded.opened.line?.expanded === "true" && folded.opened.row.length === 1
+          && folded.opened.row[0].includes(HELD_REASON),
+        JSON.stringify(folded.opened),
       );
     } finally {
       await scene.close();

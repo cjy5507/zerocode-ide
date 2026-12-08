@@ -10843,7 +10843,8 @@ function worktreeAgentRows(path, homes = null) {
   // walked. The CSS keeps the visible indent within a narrow column, but the
   // model must retain the distinction between a child and a grandchild.
   // `inHistory` marks a finished pane drawn inside an opened 「완료 N개」 line: its row says where its reclaim stands.
-  const walk = (row, depth, buried = false, inHistory = false) => {
+  // `underFold` marks a row hidden only by its own lead's fold, the lead standing: a refused reclaim stands there.
+  const walk = (row, depth, buried = false, inHistory = false, underFold = false) => {
     if (seen.has(row.term)) return;
     seen.add(row.term);
     const children = here.filter((child) => parentOf.get(child.term) === row.term);
@@ -10881,6 +10882,10 @@ function worktreeAgentRows(path, homes = null) {
     // or standing in its coordinator's card in place of the crew line it had (`standingReclaim`).
     const reclaimOf = inHistory ? finishedPaneReclaim(paneLedger.get(row.term) ?? null) : standingReclaim(row, path);
     const reclaimed = reclaimOf?.word ? { reclaimOf } : {};
+    // 「회수 보류」 waits for the person's hand, as a question does (words left in the pane's line): under its lead's fold it
+    // still stands, as 1.1.200's crew line stood under a folded coordinator. 「회수 중」 and a rest fold — the window ends
+    // those by itself (the coordinator, t-166146).
+    const holding = underFold && reclaimOf?.tone === "held";
     if (!buried) {
       ordered.push({ ...row, depth, kids, kidsShown: shown, ...reclaimed });
       // A coordinator's workers at panes elsewhere, a line each under it (`coordinatorCrew`). `held` is this card's
@@ -10888,14 +10893,16 @@ function worktreeAgentRows(path, homes = null) {
       for (const crew of coordinatorCrew(row, held)) {
         ordered.push({ ...row, depth: depth + 1, sub: null, kids: 0, kidsShown: false, crew });
       }
-    } else if (live) {
+    } else if (live || holding) {
       ordered.push({
         ...row, depth, kids, kidsShown: shown,
-        ancestry: !LIVE_HOOK_STATES.has(row.state) && !agentRowAsking(row),
+        ancestry: !LIVE_HOOK_STATES.has(row.state) && !agentRowAsking(row) && !holding,
         ...reclaimed,
       });
     }
     const hideBelow = buried || (kids > 0 && !shown);
+    // This row stands, and its own fold is what hides the rows under it.
+    const folding = hideBelow && !buried;
     // The helpers running inside THIS agent, immediately under it. They carry
     // the parent's tab and term on purpose: a helper has no pane of its own,
     // so clicking its row goes where its work is being written.
@@ -10929,7 +10936,7 @@ function worktreeAgentRows(path, homes = null) {
       !ledgerAwaitsCoordinator(paneLedger.get(child.term));
     const standing = dressed.filter((child) => !settled(child));
     const finished = dressed.filter(settled);
-    for (const child of standing) walk(child, depth + 1, hideBelow);
+    for (const child of standing) walk(child, depth + 1, hideBelow, false, folding);
     // 판이 떠난 워커의 일은 코디가 아직 할 일이 남았으면 기다리는 자식들 곁에 선다 — 넘김 끝·검토 중·착지 대기·실패,
     // 팀 보기가 released 워커의 행을 남기는 그 단계들(`TEAM_SETTLED_STAGES`). 착지했거나 착지할 것이 없거나 닫힌
     // 일은 「완료 N개」로 간다.
@@ -10937,13 +10944,14 @@ function worktreeAgentRows(path, homes = null) {
     if (owed && !hideBelow) ordered.push(settledWorkRow(row, work, depth + 1));
     const history = done.length + finished.length + (work !== null && !owed ? 1 : 0);
     const historyShown = agentHistoryShown.has(row.term);
-    // The line stands first and what it folds opens under it (t-95957, the draft's opened 「완료 4개」).
-    if (!hideBelow && history > 0) {
+    // Where those finished panes stand with the window's reclaim (2026-11-05, `historyReclaim`).
+    const reclaim = historyReclaim(finished, work !== null && !owed ? 1 : 0);
+    // The line stands first and what it folds opens under it (t-95957, the draft's opened 「완료 4개」). A line that counts
+    // a refused reclaim stands under its lead's fold too, unopened (t-166146).
+    if (history > 0 && (!hideBelow || (folding && reclaim?.tone === "held"))) {
       ordered.push({
         ...row, depth: depth + 1, sub: null, kids: 0, kidsShown: false,
-        history, historyShown,
-        // Where those finished panes stand with the window's reclaim (2026-11-05, `historyReclaim`).
-        reclaim: historyReclaim(finished, work !== null && !owed ? 1 : 0),
+        history, historyShown: historyShown && !hideBelow, reclaim,
       });
     }
     if (!hideBelow && historyShown) {
@@ -12569,8 +12577,13 @@ function makeAgentRow(row, gutter = false) {
     node.addEventListener("click", (event) => {
       event.stopPropagation();
       event.preventDefault();
-      if (agentHistoryShown.has(row.term)) agentHistoryShown.delete(row.term);
-      else agentHistoryShown.add(row.term);
+      // The press does what the line says it will. A line standing unopened under its folded lead (a refused reclaim,
+      // t-166146) opens with that lead: what it folds stands under it.
+      if (row.historyShown) agentHistoryShown.delete(row.term);
+      else {
+        agentHistoryShown.add(row.term);
+        agentFolded.delete(row.term);
+      }
       paintWorktreeAgents();
     });
     const dot = document.createElementNS("http://www.w3.org/2000/svg", "svg");
