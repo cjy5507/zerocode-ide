@@ -244,3 +244,22 @@ fn an_unpriced_twin_folded_away_takes_no_price_from_the_models_that_stand() {
         assert!(rank("c") < rank("b") && rank("b") < rank("acme-house[blue]"), "by list price: {tiers:?}");
     }
 }
+
+/// A list price chooses between twins and nothing else: two lines of one
+/// class, alike in release, window and effort ceiling, one of them priced,
+/// stand in the order their provider lists them — the price is no fact of
+/// a class that has a model without one (t-166893). With a deep class the
+/// one listed first takes the top band; without one, the second band and
+/// the first rank.
+#[test]
+fn a_price_on_one_line_moves_no_line_alike_in_every_fact() {
+    let unpriced = |class| row("acme-north", "p", class, 1);
+    let priced = |class| row("acme-south", "p", class, 1).list_price_micro_usd(3_000_000, 15_000_000);
+    for (class, band) in [(FRONTIER, ModelBand::Top), (BALANCED, ModelBand::Second)] {
+        for listed in [[unpriced(class), priced(class)], [priced(class), unpriced(class)]] {
+            let tiers = classify_model_tiers(&listed);
+            let first = placed(&tiers, listed[0].id());
+            assert_eq!((first.rank, first.band), (1, band), "{} is listed first: {tiers:?}", listed[0].id());
+        }
+    }
+}

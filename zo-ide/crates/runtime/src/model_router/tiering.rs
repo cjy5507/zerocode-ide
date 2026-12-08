@@ -247,28 +247,34 @@ pub fn classify_model_tiers(models: &[ModelDescriptor]) -> Vec<ModelTierAssignme
     let mut assignments: Vec<ModelTierAssignment> = Vec::with_capacity(models.len());
     for provider in providers {
         // One place per lineage: of the releases of one line the newest
-        // stands (release recency, then a list price over none, then the fact
-        // rule) and the older ones are superseded — an old model is filtered
-        // out, never a second-band twin of its own successor. Of two twins of
-        // one release, the priced one stands whichever its provider lists
-        // first: the unpriced one standing would take the price fact from its
-        // whole class (t-166598).
+        // stands (release recency, then the fact rule) and the older ones are
+        // superseded — an old model is filtered out, never a second-band twin
+        // of its own successor. Of two twins of one release, the priced one
+        // takes the place whichever its provider lists first: the unpriced one
+        // standing would take the price fact from its whole class (t-166598).
+        // That is settled where a line's place is taken, not in the sort: a
+        // price on one line is no fact about another (t-166893).
         let mut candidates: Vec<&ModelDescriptor> = models
             .iter()
             .filter(|model| usable(model) && model.provider() == provider)
             .collect();
         let rule = FactRule::of(&candidates);
         candidates.sort_by(|left, right| {
-            (right.release_rank_value(), right.list_price_value().is_some(), rule.key(right))
-                .cmp(&(left.release_rank_value(), left.list_price_value().is_some(), rule.key(left)))
+            (right.release_rank_value(), rule.key(right)).cmp(&(left.release_rank_value(), rule.key(left)))
         });
         let mut ordered: Vec<&ModelDescriptor> = Vec::new();
         let mut superseded: Vec<&ModelDescriptor> = Vec::new();
         for model in candidates {
-            if ordered.iter().any(|kept| lineage(kept) == lineage(model)) {
-                superseded.push(model);
-            } else {
-                ordered.push(model);
+            match ordered.iter().position(|kept| lineage(kept) == lineage(model)) {
+                None => ordered.push(model),
+                Some(at)
+                    if model.release_rank_value() == ordered[at].release_rank_value()
+                        && model.list_price_value().is_some()
+                        && ordered[at].list_price_value().is_none() =>
+                {
+                    superseded.push(std::mem::replace(&mut ordered[at], model));
+                }
+                Some(_) => superseded.push(model),
             }
         }
         // The models that stand are ordered by the facts all of them carry: a
