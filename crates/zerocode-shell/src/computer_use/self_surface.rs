@@ -240,6 +240,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // ZeroCode Bots human-only mutations & approvals (ZeroCode Bots Phase 2).
     "bots_auto_generate_draft",
     "bots_delete",
+    "bots_save_docs",
     "bots_send_message",
     "bots_resolve_approval",
     "bots_take_control",

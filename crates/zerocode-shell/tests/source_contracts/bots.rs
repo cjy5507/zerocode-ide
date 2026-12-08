@@ -29,6 +29,7 @@ const SHELL_I18N_CATALOGS: &str = super::support::I18N_CATALOGS;
 const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_auto_generate_draft",
     "bots_delete",
+    "bots_save_docs",
     "bots_send_message",
     "bots_peer_reply",
     "bots_continue_relay",
@@ -96,20 +97,9 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
             person_only.contains(&format!("\"{command}\",")),
             "`{command}` is missing from PERSON_ONLY_COMMANDS (computer_use/self_surface.rs)"
         );
-        // These commands are backend-only until the next stage adds their controls.
-        let awaits_window = [
-            "bots_continue_relay",
-            "bots_stop_relay",
-            "bots_queue_enqueue",
-            "bots_queue_cancel",
-            "bots_queue_resume",
-            "bots_queue_clear",
-        ]
-        .contains(&command);
         assert!(
             !pressed.contains(&format!("invokeCmd(\"{command}\""))
-                && (pressed.contains(&format!("invokePerson(\"{command}\""))
-                    || (awaits_window && !pressed.contains(&format!("\"{command}\"")))),
+                && pressed.contains(&format!("invokePerson(\"{command}\"")),
             "ui/bots/bots.js must press `{command}` through `invokePerson`, with the person's hand"
         );
     }
@@ -150,6 +140,36 @@ fn bots_human_queue_exposes_controls_and_snapshots() {
             "missing queue interface: {expected}"
         );
     }
+}
+
+#[test]
+fn bots_bootstrap_can_warn_about_the_queue_without_stopping_delete_or_routines() {
+    let code = shipped_bots_cmd();
+    let bootstrap = block_after(&code, "fn bots_bootstrap(");
+    let delete = block_after(&code, "fn bots_delete(");
+    let routines = block_after(&code, "fn spawn_bots_routine_loop(");
+    assert!(
+        bootstrap.contains("queue_load_warning:"),
+        "bootstrap must return the queue warning"
+    );
+    for path in [bootstrap, delete, routines] {
+        let compact: String = path.split_whitespace().collect();
+        assert!(
+            compact.contains(".hydrate_human_queue(state.config_root());"),
+            "queue hydration must not abort this command or routine sweep"
+        );
+    }
+}
+
+#[test]
+fn bots_turn_finish_guard_always_emits_a_nonworking_mood() {
+    let code = shipped_bots_cmd();
+    let guard = block_after(&code, "impl Drop for TurnFinishGuard<'_>");
+    assert!(
+        guard.contains("kind: \"bot_mood\""),
+        "turn completion must emit mood even when there is no reply or queue change"
+    );
+    assert!(guard.contains("mood: Some(self.final_mood)"));
 }
 
 #[test]

@@ -167,18 +167,33 @@ pub(crate) fn save_routines(
         .map_err(|err| format!("failed writing routines: {err}"))
 }
 
-/// Loads the queue once per process and saves the stopped status before it can be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum QueueLoadWarning {
+    PreservedAside,
+    LeftUntouched,
+    RestartNotSaved,
+}
+
+/// Loads the queue and stops pending entries before it can be used.
 pub(crate) fn load_pending_human_queue(
     config_root: &Path,
-) -> Result<Vec<QueuedHumanMessage>, String> {
+) -> Result<(Vec<QueuedHumanMessage>, Option<QueueLoadWarning>), QueueLoadWarning> {
     let path = bots_root(config_root).join(PENDING_QUEUE_FILE);
-    let raw = match fs::read(&path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(format!("failed reading pending bot messages: {err}")),
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(QueueLoadWarning::LeftUntouched),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(_) => return Err(QueueLoadWarning::LeftUntouched),
+    }
+    let raw = fs::read(&path).map_err(|_| QueueLoadWarning::LeftUntouched)?;
+    let Ok(mut entries) = serde_json::from_slice::<Vec<QueuedHumanMessage>>(&raw) else {
+        return if preserve_corrupt_queue(&path).is_ok() {
+            Ok((Vec::new(), Some(QueueLoadWarning::PreservedAside)))
+        } else {
+            Err(QueueLoadWarning::LeftUntouched)
+        };
     };
-    let mut entries: Vec<QueuedHumanMessage> = serde_json::from_slice(&raw)
-        .map_err(|_| "invalid pending bot messages JSON".to_string())?;
     let mut changed = false;
     for entry in &mut entries {
         if entry.status == QueuedMessageStatus::Pending {
@@ -186,10 +201,34 @@ pub(crate) fn load_pending_human_queue(
             changed = true;
         }
     }
-    if changed {
-        save_pending_human_queue(config_root, &entries)?;
+    let warning = (changed && save_pending_human_queue(config_root, &entries).is_err())
+        .then_some(QueueLoadWarning::RestartNotSaved);
+    Ok((entries, warning))
+}
+
+fn preserve_corrupt_queue(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
-    Ok(entries)
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let backup = path.with_file_name(format!("pending_queue.corrupt.{timestamp}.json"));
+    // Reserve the name before renaming so an earlier backup is never replaced.
+    drop(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)?,
+    );
+    if let Err(err) = fs::rename(path, &backup) {
+        let _ = fs::remove_file(backup);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub(crate) fn save_pending_human_queue(

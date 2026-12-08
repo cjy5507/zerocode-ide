@@ -22,13 +22,12 @@ use zerocode_core::provider_profile::{ProfileSummary, short_profile_id};
 use crate::bots_runtime::{
     BotApproval, BotsRelayContinueResponse, BotsRuntime, HumanQueueError, HumanRelayAdmission,
     PendingRelaySummary, QueuedHumanTurn, RelayWindow, RuntimeBudgetSnapshot, binding_mode_summary,
-    bounded_relay_text, clamp_bounds_to_primary_monitor, format_channel_history,
-    relay_hops_from_mentions,
+    clamp_bounds_to_primary_monitor, format_channel_history, relay_hops_from_mentions,
 };
 use crate::bots_store::{
-    BotDocsPayload, ChannelPage, append_channel_message, bot_workspace_dir, ensure_bot_docs,
-    list_channels, load_registry, load_routines, read_bot_docs, read_channel_page, remove_bot_dir,
-    save_bot_docs, save_cursor, save_registry, save_routines,
+    BotDocsPayload, ChannelPage, QueueLoadWarning, append_channel_message, bot_workspace_dir,
+    ensure_bot_docs, list_channels, load_registry, load_routines, read_bot_docs, read_channel_page,
+    remove_bot_dir, save_bot_docs, save_cursor, save_registry, save_routines,
 };
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
 use crate::explain_door::{budget_token, refused_token, why};
@@ -134,6 +133,8 @@ pub(crate) struct BotsBootstrapPayload {
     pub(crate) approvals: Vec<BotApproval>,
     pub(crate) pending_relays: Vec<PendingRelaySummary>,
     pub(crate) queued_messages: Vec<QueuedHumanMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) queue_load_warning: Option<QueueLoadWarning>,
     pub(crate) routines: Vec<RoutineRecord>,
     pub(crate) runtime_budget: RuntimeBudgetSnapshot,
 }
@@ -196,6 +197,8 @@ pub(crate) struct SendTurnOutcome {
     pub(crate) dynamic_memory_sent: bool,
     pub(crate) pending_relay: Option<PendingRelaySummary>,
     pub(crate) discarded_relay_peers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) relay_discard_reason: Option<RelayDiscardReason>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -218,6 +221,13 @@ fn emit_bots_delta(app: &AppHandle, state: &AppState, delta: impl Serialize + Cl
     let _ = app.emit_to(BOTS_WINDOW_LABEL, BOTS_DELTA_EVENT, delta);
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RelayDiscardReason {
+    NewMessage,
+    DeadlineExpired,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind")]
 enum RelayDelta<'a> {
@@ -227,7 +237,10 @@ enum RelayDelta<'a> {
         pending_relay: &'a PendingRelaySummary,
     },
     #[serde(rename = "relay_discarded")]
-    Discarded { discarded_relay_peers: &'a [String] },
+    Discarded {
+        discarded_relay_peers: &'a [String],
+        reason: RelayDiscardReason,
+    },
     #[serde(rename = "relay_stopped")]
     Stopped,
 }
@@ -617,7 +630,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
         if let Ok(disk_routines) = load_routines(state.config_root()) {
             state.bots().hydrate_routines_if_empty(disk_routines);
         }
-        state.bots().hydrate_human_queue(state.config_root())?;
+        let queue_load = state.bots().hydrate_human_queue(state.config_root());
         let moods = state.bots().moods_snapshot(&registry.bots);
         let recent_page = read_channel_page(state.config_root(), DEFAULT_CHANNEL_ID, None, 60)?;
         let BotsSharedContext {
@@ -641,6 +654,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             approvals: state.bots().approvals_snapshot(),
             pending_relays: state.bots().pending_relays_snapshot(),
             queued_messages: state.bots().queued_human_messages_snapshot(),
+            queue_load_warning: queue_load.unwrap_or_else(Some),
             routines: state.bots().routines_snapshot(),
             runtime_budget: state.bots().budget_snapshot(),
         })
@@ -1093,13 +1107,15 @@ pub(crate) fn bots_delete(
     }
     let mut registry = load_registry(state.config_root())?;
     registry.remove_bot(&bot_id).map_err(|e| e.to_string())?;
-    state.bots().hydrate_human_queue(state.config_root())?;
-    let cleared = state
-        .bots()
-        .clear_queued_human_messages(TurnHand::Person, &bot_id)
-        .map_err(|_| "bot message queue is unavailable".to_string())?;
-    if cleared {
-        emit_queue_updated(&app, &state, Some(&bot_id));
+    let queue_load = state.bots().hydrate_human_queue(state.config_root());
+    if queue_load.is_ok() {
+        let cleared = state
+            .bots()
+            .clear_queued_human_messages(TurnHand::Person, &bot_id)
+            .map_err(|_| "bot message queue is unavailable".to_string())?;
+        if cleared {
+            emit_queue_updated(&app, &state, Some(&bot_id));
+        }
     }
     let _ = state
         .bots()
@@ -1136,10 +1152,14 @@ pub(crate) fn bots_read_docs(
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_save_docs(
     state: State<'_, AppState>,
+    hand: Hand<'_>,
     bot_id: String,
     role_md: String,
     memory_md: String,
 ) -> Result<BotDocsPayload, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
     save_bot_docs(state.config_root(), &bot_id, &role_md, &memory_md)
 }
 
@@ -1161,14 +1181,37 @@ pub(crate) fn bots_channel_page(
 struct TurnFinishGuard<'a> {
     app: &'a AppHandle,
     state: &'a AppState,
+    channel_id: &'a str,
     bot_id: String,
     final_mood: BotMood,
+    primary_relay_generation: Option<u64>,
 }
 
 impl Drop for TurnFinishGuard<'_> {
     fn drop(&mut self) {
-        if self.state.bots().finish_turn(&self.bot_id, self.final_mood) {
+        let queue_changed = self.state.bots().finish_turn(&self.bot_id, self.final_mood);
+        emit_bots_delta(
+            self.app,
+            self.state,
+            BotDeltaEvent {
+                kind: "bot_mood",
+                bot_id: Some(self.bot_id.clone()),
+                channel_id: Some(self.channel_id.to_string()),
+                mood: Some(self.final_mood),
+                live_text: None,
+                message: None,
+                approval: None,
+                runtime_budget: self.state.bots().budget_snapshot(),
+            },
+            true,
+        );
+        if queue_changed {
             emit_queue_updated(self.app, self.state, Some(&self.bot_id));
+        }
+        if self.final_mood == BotMood::Failed
+            && let Some(generation) = self.primary_relay_generation
+        {
+            finish_relay_and_wake_queue(self.app, self.state, self.channel_id, generation);
         }
     }
 }
@@ -1749,6 +1792,28 @@ fn reply_kind(reply: &str, said: ChannelMessageKind) -> ChannelMessageKind {
     }
 }
 
+fn append_peer_reply(
+    config_root: &Path,
+    channel_id: &str,
+    bot_id: &str,
+    kind: ChannelMessageKind,
+    text: String,
+    reply_to_seq: Option<u64>,
+) -> Result<ChannelMessage, String> {
+    let now_ms = epoch_ms_now();
+    let message = ChannelMessage {
+        seq: next_message_seq(now_ms),
+        channel_id: channel_id.to_string(),
+        sender_id: bot_id.to_string(),
+        kind,
+        text,
+        reply_to_seq,
+        created_at_ms: now_ms,
+    };
+    append_channel_message(config_root, &message)?;
+    Ok(message)
+}
+
 fn execute_bot_turn_for_spec(
     app: &AppHandle,
     state: &AppState,
@@ -1819,13 +1884,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
             loop {
                 std::thread::sleep(Duration::from_secs(30));
                 let state = app.state::<AppState>();
-                if state
-                    .bots()
-                    .hydrate_human_queue(state.config_root())
-                    .is_err()
-                {
-                    continue;
-                }
+                let _ = state.bots().hydrate_human_queue(state.config_root());
                 let registry = match load_registry(state.config_root()) {
                     Ok(reg) => reg,
                     Err(_) => continue,
@@ -1864,8 +1923,10 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                         let mut finish_guard = TurnFinishGuard {
                             app: &app,
                             state: &state,
+                            channel_id: &action.channel_id,
                             bot_id: bot.id.clone(),
                             final_mood: BotMood::Failed,
+                            primary_relay_generation: None,
                         };
                         let (prompt_text, _, _) = compile_prompt_for_bot(
                             state.config_root(),
@@ -2034,8 +2095,10 @@ fn run_human_message_turn(
     let mut finish_guard = TurnFinishGuard {
         app,
         state,
+        channel_id,
         bot_id: bot.id.clone(),
         final_mood: BotMood::Failed,
+        primary_relay_generation: Some(relay.generation),
     };
     if !relay.discarded_relay_peers.is_empty() {
         emit_relay_delta(
@@ -2044,6 +2107,7 @@ fn run_human_message_turn(
             channel_id,
             RelayDelta::Discarded {
                 discarded_relay_peers: &relay.discarded_relay_peers,
+                reason: RelayDiscardReason::NewMessage,
             },
         );
     }
@@ -2122,10 +2186,25 @@ fn run_human_message_turn(
         state
             .bots()
             .start_relay_after_turn(channel_id, relay.generation, epoch_ms_now(), hops);
-    // Human work need not wait for this turn's peers to finish.
+    // Queued messages for another room can run while peers reply here.
     schedule_human_queue_drain(app, state, &bot.id);
-    let pending_relay =
-        window.and_then(|window| run_relay_hops(app, state, channel_id, window).pending_relay);
+    let response = if let Some(window) = window {
+        run_relay_hops(app, state, channel_id, window)
+    } else {
+        finish_relay_and_wake_queue(app, state, channel_id, relay.generation);
+        BotsRelayContinueResponse::default()
+    };
+    let (discarded_relay_peers, relay_discard_reason) = if response.discarded_relay_peers.is_empty()
+    {
+        let reason =
+            (!relay.discarded_relay_peers.is_empty()).then_some(RelayDiscardReason::NewMessage);
+        (relay.discarded_relay_peers, reason)
+    } else {
+        (
+            response.discarded_relay_peers,
+            Some(RelayDiscardReason::DeadlineExpired),
+        )
+    };
 
     Ok(SendTurnOutcome {
         human_message: human_msg,
@@ -2133,8 +2212,9 @@ fn run_human_message_turn(
         binding_mode,
         reanchored,
         dynamic_memory_sent,
-        pending_relay,
-        discarded_relay_peers: relay.discarded_relay_peers,
+        pending_relay: response.pending_relay,
+        discarded_relay_peers,
+        relay_discard_reason,
     })
 }
 
@@ -2144,6 +2224,7 @@ fn run_relay_hops(
     channel_id: &str,
     window: RelayWindow,
 ) -> BotsRelayContinueResponse {
+    let generation = window.generation;
     let response = state.bots().run_relay_window(
         window,
         epoch_ms_now,
@@ -2153,8 +2234,10 @@ fn run_relay_hops(
             let mut finish_guard = TurnFinishGuard {
                 app,
                 state,
+                channel_id,
                 bot_id: peer_bot.id.clone(),
                 final_mood: BotMood::Failed,
+                primary_relay_generation: None,
             };
             let mut input = format!(
                 "[COLLABORATION FROM @{}]\n{}",
@@ -2177,24 +2260,19 @@ fn run_relay_hops(
                 execute_bot_turn_for_spec(app, state, peer_bot, channel_id, &prompt)
             })();
             let (kind, text) = match turn {
-                Ok(reply) => (
-                    reply_kind(&reply, ChannelMessageKind::PeerRelay),
-                    bounded_relay_text(&reply).to_string(),
-                ),
+                Ok(reply) => (reply_kind(&reply, ChannelMessageKind::PeerRelay), reply),
                 Err(error) => failed_turn_line(state.local_data_root(), &peer_bot.id, error),
             };
             let ran = kind != ChannelMessageKind::TurnFailed;
-            let now_ms = epoch_ms_now();
-            let message = ChannelMessage {
-                seq: next_message_seq(now_ms),
-                channel_id: channel_id.to_string(),
-                sender_id: peer_bot.id.clone(),
+            let message = append_peer_reply(
+                state.config_root(),
+                channel_id,
+                &peer_bot.id,
                 kind,
                 text,
-                reply_to_seq: Some(hop.reply_to_seq),
-                created_at_ms: now_ms,
-            };
-            append_channel_message(state.config_root(), &message).ok()?;
+                Some(hop.reply_to_seq),
+            )
+            .ok()?;
             if ran {
                 finish_guard.final_mood = BotMood::Responded;
             }
@@ -2236,7 +2314,31 @@ fn run_relay_hops(
             },
         );
     }
+    if !response.discarded_relay_peers.is_empty() {
+        emit_relay_delta(
+            app,
+            state,
+            channel_id,
+            RelayDelta::Discarded {
+                discarded_relay_peers: &response.discarded_relay_peers,
+                reason: RelayDiscardReason::DeadlineExpired,
+            },
+        );
+    }
+    finish_relay_and_wake_queue(app, state, channel_id, generation);
     response
+}
+
+fn finish_relay_and_wake_queue(
+    app: &AppHandle,
+    state: &AppState,
+    channel_id: &str,
+    generation: u64,
+) {
+    state.bots().finish_relay_window(channel_id, generation);
+    for bot_id in state.bots().ready_queued_bots_in_channel(channel_id) {
+        schedule_human_queue_drain(app, state, &bot_id);
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2368,8 +2470,10 @@ fn peer_reply_turn(
         let finish_guard = TurnFinishGuard {
             app: &app,
             state: &state,
+            channel_id: &channel_id,
             bot_id: peer_bot.id.clone(),
             final_mood: BotMood::Failed,
+            primary_relay_generation: None,
         };
         let mut ask_text =
             "Respond naturally in the ongoing shared session above, building concisely on what the user and peer bots just said."
@@ -2393,17 +2497,14 @@ fn peer_reply_turn(
     } else {
         (trimmed.to_string(), None)
     };
-    let now_ms = epoch_ms_now();
-    let msg = ChannelMessage {
-        seq: next_message_seq(now_ms),
-        channel_id: channel_id.clone(),
-        sender_id: speaker_bot_id.clone(),
-        kind: reply_kind(&final_text, ChannelMessageKind::PeerRelay),
-        text: bounded_relay_text(&final_text).to_string(),
-        reply_to_seq: None,
-        created_at_ms: now_ms,
-    };
-    append_channel_message(state.config_root(), &msg)?;
+    let msg = append_peer_reply(
+        state.config_root(),
+        &channel_id,
+        &speaker_bot_id,
+        reply_kind(&final_text, ChannelMessageKind::PeerRelay),
+        final_text,
+        None,
+    )?;
     if let Some(guard) = &mut finish_guard {
         guard.final_mood = BotMood::Responded;
     }
@@ -2810,4 +2911,39 @@ pub(crate) fn bots_routine_delete(
         &state.bots().routines_scheduler_snapshot(),
     )?;
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_full_peer_history(reply_to_seq: Option<u64>) {
+        let root = tempfile::tempdir().unwrap();
+        let reply = "é".repeat(2_600);
+        let message = append_peer_reply(
+            root.path(),
+            "ch-review",
+            "bot-peer",
+            ChannelMessageKind::PeerRelay,
+            reply.clone(),
+            reply_to_seq,
+        )
+        .unwrap();
+        let page = read_channel_page(root.path(), "ch-review", None, 10).unwrap();
+        assert_eq!(page.messages, [message]);
+        let saved = &page.messages[0];
+        assert_eq!(saved.text.chars().count(), 2_600, "history lost reply text");
+        assert_eq!(saved.text, reply);
+        assert_eq!(saved.reply_to_seq, reply_to_seq);
+    }
+
+    #[test]
+    fn bots_multi_hop_saves_full_peer_reply_in_history() {
+        assert_full_peer_history(Some(1));
+    }
+
+    #[test]
+    fn bots_peer_reply_saves_full_peer_reply_in_history() {
+        assert_full_peer_history(None);
+    }
 }
