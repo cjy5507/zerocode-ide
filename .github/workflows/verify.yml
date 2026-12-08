@@ -108,7 +108,8 @@ jobs:
           # Each window suite's wall time on this runner (window-shards.mjs
           # merges its shares'), uploaded below: what the shares are planned
           # from (ui/tests/window-suite-weights.json), measured where they run.
-          WINDOW_SUITE_TIMES: ${{ runner.temp }}/window-suite-times.json
+          # The browser legs' only: the cargo legs run no window harness.
+          WINDOW_SUITE_TIMES: ${{ matrix.shard == 'browser' && format('{0}/window-suite-times.json', runner.temp) || '' }}
 
       # A red recipe's failed tests judged as the release lane judges a red
       # gate, by the lane's own judgment (lane.sh --judge-flakes, through

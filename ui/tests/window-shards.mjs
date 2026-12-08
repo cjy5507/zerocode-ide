@@ -37,7 +37,8 @@ export function shardCount(env = process.env, argv = process.argv.slice(2)) {
 /* Start `count` shares of `script`, wait for every one, print one report of all their checks, and answer the exit
  * code — 1 when a check failed, a share's suite went missing or the run was cut. A share's own output (everything
  * but a report) is passed on whole when that share ends, so two shares' lines never interleave. `WINDOW_SUITE_TIMES`
- * gets every share's suites, as a whole run writes them. */
+ * gets every share's suites, as a whole run writes them; a file it cannot write is said on stderr and changes neither
+ * the report nor the exit code. */
 export async function runShards({ count, script, argv = [], env = process.env, log = console.log,
   out = process.stdout, err = process.stderr, spawnShare = spawn } = {}) {
   const folder = await mkdtemp(join(tmpdir(), "window-shards-"));
@@ -76,7 +77,8 @@ export async function runShards({ count, script, argv = [], env = process.env, l
   for (const [signal, handler] of handlers) process.removeListener(signal, handler);
   const { results, times } = await mergeShares(shares, count);
   if (cut !== null) results.push({ suite: null, name: "the run reached its end", pass: false, detail: `cut by ${cut}` });
-  if (timesFile) await writeFile(timesFile, `${JSON.stringify(times, null, 1)}\n`);
+  if (timesFile) await writeFile(timesFile, `${JSON.stringify(times, null, 1)}\n`)
+    .catch((error) => err.write(`window shards: the suites' times were not written: ${error.message}\n`));
   const failed = writeReport(results, log);
   await new Promise((done) => out.write("", done));
   await rm(folder, { recursive: true, force: true });

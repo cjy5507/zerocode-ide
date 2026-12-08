@@ -51,13 +51,19 @@ test("zo verification starts with the run, and nothing skips it", { skip: workfl
 // The window shares are planned from each suite's time (ui/tests/window-suite-weights.json, measured on a Mac for
 // v1.1.145; 24 suites added since weigh the middle one's 1.7 s). In the first split CI run (v1.1.200) the longest
 // share ran 222 s (macOS) and 166 s (Windows) past the mean, and no runner kept a suite's time to plan from again.
+// Only the browser legs' verify step is told the file: the cargo legs run no window harness, and a solo re-run in the
+// judge step would write its few suites over the whole run's.
 test("the browser legs keep each window suite's time", { skip: workflowLeftOut }, async () => {
   const { steps } = parse(await readFile(WORKFLOW, "utf8")).jobs.verify;
-  const file = steps.find(step => step.id === "verify").env?.WINDOW_SUITE_TIMES;
-  assert(file, "the window harness writes each suite's time");
-  const upload = steps.find(step => String(step.uses ?? "").startsWith("actions/upload-artifact@") && step.with?.path === file);
+  assert.deepEqual(steps.filter(step => step.env?.WINDOW_SUITE_TIMES !== undefined).map(step => [step.id, step.env.WINDOW_SUITE_TIMES]),
+    [["verify", "${{ matrix.shard == 'browser' && format('{0}/window-suite-times.json', runner.temp) || '' }}"]],
+    "the browser legs' verify step, and no other step or leg, writes each suite's time");
+  const upload = steps.find(step => String(step.uses ?? "").startsWith("actions/upload-artifact@") &&
+    step.with?.path === "${{ runner.temp }}/window-suite-times.json");
   assert(upload, "an artifact keeps the suites' times");
-  assert.match(String(upload.if), /always\(\)/, "a red run keeps them too");
+  assert.equal(upload.if, "always() && matrix.shard == 'browser'", "a red browser leg keeps them too");
+  assert.equal(upload.with.name, "window-suite-times-${{ matrix.os }}", "one artifact an OS");
+  assert.equal(upload.with["retention-days"], 14);
 });
 
 const passed = { root: "success", zo: "success", quality: "success", event: "push" };

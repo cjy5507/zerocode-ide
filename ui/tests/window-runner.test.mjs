@@ -480,6 +480,10 @@ test("shares that died, disagreed or never planned leave FAILs under the suites 
 
 test("a split run prints one report of every share's checks and ends red when a share died mid-suite", async () => {
   const folder = await mkdtemp(join(tmpdir(), "window-shards-test-"));
+  // CI's browser legs run this file before the window harness, under the harness's WINDOW_SUITE_TIMES
+  // (.github/workflows/verify.yml): the fake suites below must not land in that file.
+  const outerTimes = process.env.WINDOW_SUITE_TIMES;
+  process.env.WINDOW_SUITE_TIMES = join(folder, "outer-times.json");
   try {
     const weights = join(folder, "weights.json");
     await writeFile(weights, JSON.stringify(["s1", "s2", "s3", "s4", "s5", "s6"].map((suite) => ({ suite, ms: 10 }))));
@@ -501,17 +505,20 @@ test("a split run prints one report of every share's checks and ends red when a 
       const { said, log } = lines();
       let out = "";
       let err = "";
-      const code = await runShards({ count: 3, script, env: { ...process.env, WINDOW_SHARD_WEIGHTS: weights, ...env }, log,
+      const code = await runShards({ count: 3, script, env: { ...process.env, WINDOW_SUITE_TIMES: undefined, WINDOW_SHARD_WEIGHTS: weights, ...env }, log,
         out: { write: (bytes, done) => { out += String(bytes); if (typeof done === "function") done(); return true; } },
         err: { write: (bytes) => { err += String(bytes); return true; } } });
       return { code, said, out, err };
     };
-    const green = await run({});
+    const times = join(folder, "times.json");
+    const green = await run({ WINDOW_SUITE_TIMES: times });
     assert.equal(green.code, 0, green.err);
     assert.equal(green.said.at(-1), "6/6 passed");
     assert.deepEqual(green.said.filter((line) => line.startsWith(REPORT.suite)), ["s1", "s2", "s3", "s4", "s5", "s6"].map((name) => `SUITE  ${name}`));
     assert.equal((green.out.match(/^NOISE from /gm) ?? []).length, 6, "every share's own lines are passed on");
     assert.doesNotMatch(green.out, /passed$/m, "no share printed a report of its own");
+    assert.deepEqual(JSON.parse(await readFile(times, "utf8")).map((one) => one.suite), ["s1", "s2", "s3", "s4", "s5", "s6"],
+      "one times file of every share's suites, in the run's order");
     const died = await run({ FAKE_DIES_IN: "s3" });
     assert.equal(died.code, 1);
     assert.match(died.said.join("\n"), /^FAIL {2}the s3 suite ran to its end {2}— its share \d\/3 ended rc 3 before the suite did$/m);
@@ -520,7 +527,15 @@ test("a split run prints one report of every share's checks and ends red when a 
     assert.ok(owed.length >= 1, died.said.join("\n"));
     const reported = new Set(died.said.filter((line) => line.startsWith(REPORT.suite)).map((line) => line.slice(7)));
     assert.deepEqual([...reported].sort(), ["s1", "s2", "s3", "s4", "s5", "s6"], "every suite is in the report, red or green");
+    // The times stand beside the report: a file that cannot be written is said, and the report and its verdict stay.
+    const unwritten = await run({ WINDOW_SUITE_TIMES: join(folder, "no-such-folder", "times.json") });
+    assert.equal(unwritten.code, 0, unwritten.err);
+    assert.equal(unwritten.said.at(-1), "6/6 passed");
+    assert.match(unwritten.err, /the suites' times were not written/);
+    await assert.rejects(readFile(process.env.WINDOW_SUITE_TIMES), { code: "ENOENT" }, "the run's own WINDOW_SUITE_TIMES is left alone");
   } finally {
+    if (outerTimes === undefined) delete process.env.WINDOW_SUITE_TIMES;
+    else process.env.WINDOW_SUITE_TIMES = outerTimes;
     await rm(folder, { recursive: true, force: true });
   }
 });
