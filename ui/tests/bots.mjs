@@ -59,6 +59,165 @@ function expect(cond, msg) {
   if (!cond) failed.push(msg);
 }
 
+async function stageB2Case(page, baseUrl, name, run) {
+  try {
+    await page.goto(`${baseUrl}?stage-b2`);
+    await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: 3000 });
+    await run();
+  } catch (err) {
+    expect(false, `Stage B-2 ${name}: ${err.message}`);
+  }
+}
+
+async function checkStageB2MentionsAndRelay(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const popup = page.locator("#mention-popup");
+  const options = popup.getByRole("option");
+  const card = page.locator("#relay-card");
+  const note = page.locator("#relay-discarded-note");
+  const research = page.getByRole("option", { name: /^기획봇/ });
+  const designer = page.getByRole("option", { name: /^디자이너/ });
+  const room = (name) => page.getByRole("option", { name: `#${name}`, exact: true });
+  const sendCount = () => page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message || 0);
+  const sendText = async (text) => {
+    await composer.fill(text);
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+  };
+
+  await stageB2Case(page, baseUrl, "mention autocomplete and routing", async () => {
+    const originalSends = await sendCount();
+    await composer.press("@");
+    assert(await popup.isVisible(), "typing @ must open the popup");
+    assert(await options.count() === 3, "@ must list all three workspace bots");
+    assert(await popup.getByText("대기 중", { exact: true }).count() === 3, "mention rows must show bot mood as text");
+    const [inputBox, popupBox] = await Promise.all([composer.boundingBox(), popup.boundingBox()]);
+    assert(popupBox.y + popupBox.height <= inputBox.y && popupBox.x === inputBox.x, "the popup must anchor above the textarea");
+    assert(await page.locator('html[lang="ko"][data-theme="dark"]').count() === 1, "the mention screenshot must be dark Korean");
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-b-mention-popup.png"), animations: "disabled" });
+
+    await composer.fill("@자이");
+    assert(await options.count() === 1 && (await options.textContent()).includes("디자이너"), "Korean substrings must filter the list");
+    await composer.press("Enter");
+    assert(await composer.inputValue() === "@디자이너 " && await popup.isHidden(), "Enter must select a Korean display name");
+    assert(await sendCount() === originalSends, "Enter in the popup must not send a message");
+    await composer.press("End");
+    await composer.press("Backspace");
+    await page.keyboard.insertText("가 ");
+    await composer.press("Enter");
+    await page.getByText("[bot-reviewer] live wire reply to: @디자이너가", { exact: true }).waitFor();
+    assert(await page.locator("#active-bot-name").textContent() === "디자이너", "send must select the first tagged bot");
+
+    await composer.fill("먼저 @STUD");
+    assert(await options.count() === 1 && (await options.textContent()).includes("Studio Bot"), "ASCII filtering must ignore case");
+    await composer.press("Tab");
+    assert(await composer.inputValue() === "먼저 @studio ", "Tab must use the ID for a display name with spaces");
+    await composer.fill("@REVIEWER");
+    assert(await options.count() === 1, "filtering must also match bot IDs");
+    await composer.press("Escape");
+    assert(await popup.isHidden() && await composer.inputValue() === "@REVIEWER", "Escape must dismiss without changing the draft");
+
+    await composer.fill("@");
+    await composer.press("ArrowDown");
+    assert(await options.nth(1).getAttribute("aria-selected") === "true", "ArrowDown must highlight the next option");
+    await composer.press("ArrowUp");
+    assert(await options.first().getAttribute("aria-selected") === "true", "ArrowUp must highlight the previous option");
+    await options.nth(2).click();
+    assert(await composer.inputValue() === "@studio ", "clicking an option must insert the mention without sending");
+
+    await sendText("먼저 @STUDIO 확인, 뒤에 @디자이너");
+    assert(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "studio", "the first valid explicit tag must win even mid-message");
+    await sendText("example@bot-research @bot-reviewer-extra @unknown");
+    assert(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "studio", "invalid tags must leave the selected bot unchanged");
+  });
+
+  await stageB2Case(page, baseUrl, "relay cards and notices", async () => {
+    assert(await card.count() === 1 && await card.isHidden(), "waiting relays must stay in their own rooms");
+    await room("ch-design").click();
+    assert((await card.textContent()).includes("@디자이너"), "a waiting relay must hydrate from bootstrap");
+    const stop = card.getByRole("button", { name: "멈추기" });
+    await stop.click();
+    await card.waitFor({ state: "hidden" });
+    assert(await page.evaluate(() => window.__TEST_STATE__.lastStopArgs.channel_id) === "ch-design", "stop must use channel_id");
+
+    await room("ch-main").click();
+    const pending = { channel_id: "ch-main", waiting_peer_ids: ["bot-reviewer", "studio"], total_replies_used: 2, max_replies: 2 };
+    await page.evaluate((pending_relay) => { window.__TEST_STATE__.nextSendOutcome = { pending_relay }; }, pending);
+    await sendText("두 봇의 의견을 알려 주세요.");
+    assert((await card.textContent()).includes("@디자이너, @Studio Bot"), "a send response alone must populate the relay card");
+    assert((await card.textContent()).includes("눌러서 이어가면 최대 2턴의 모델 사용량이 추가됩니다"), "the card must disclose the extra model usage");
+    const extend = card.getByRole("button", { name: "+2턴 이어가기", exact: true });
+    await extend.click();
+    assert(await card.getByRole("button", { name: "이어가는 중…" }).isDisabled() && await stop.isDisabled(), "relay controls must lock while continuing");
+    await page.getByText("디자이너의 릴레이 답변", { exact: true }).waitFor();
+    await page.evaluate(() => window.__TEST_STATE__.finishRelay());
+    await page.getByText("스튜디오의 릴레이 답변", { exact: true }).waitFor();
+    assert(await page.getByText("디자이너의 릴레이 답변", { exact: true }).count() === 1, "a reply delivered by both IPC and delta must appear once");
+    await extend.waitFor();
+    assert(await extend.isEnabled() && (await card.textContent()).includes("@기획봇"), "a continuation response must update the waiting peers");
+    assert(await page.evaluate(() => window.__TEST_STATE__.lastContinueArgs.channel_id) === "ch-main", "continue must use channel_id");
+
+    await page.evaluate((pending_relay) => window.__TEST_STATE__.deltaListener({ kind: "relay_paused", channel_id: "ch-main", pending_relay }), pending);
+    await card.getByText(/@디자이너, @Studio Bot/).waitFor();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.nextSendOutcome = { pending_relay: null, discarded_relay_peers: ["bot-reviewer", "studio"] };
+    });
+    await sendText("이전 응답은 기다리지 않아도 됩니다.");
+    assert(await card.isHidden() && (await note.textContent()).includes("이전 대기(@디자이너, @Studio Bot)를 비웠습니다"), "a new send must explain a discarded relay from its response");
+    await page.evaluate(async (pending_relay) => {
+      const { deltaListener } = window.__TEST_STATE__;
+      deltaListener({ kind: "relay_paused", channel_id: "ch-main", pending_relay });
+      deltaListener({ kind: "relay_discarded", channel_id: "ch-design", discarded_relay_peers: ["studio"] });
+      await new Promise(requestAnimationFrame);
+    }, pending);
+    assert(await card.isVisible() && !(await note.textContent()).includes("대기(@Studio Bot)"), "another room's discard must not change the visible room");
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "relay_discarded", channel_id: "ch-main", discarded_relay_peers: ["bot-reviewer"] }));
+    await note.filter({ hasText: /이전 대기\(@디자이너\)를 비웠습니다/ }).waitFor();
+    assert(await card.isHidden(), "an active room's discard delta must also hide its card");
+    const relayHands = await page.evaluate(() => window.__TEST_STATE__.personHeadersSeen.filter(({ cmd }) => ["bots_continue_relay", "bots_stop_relay"].includes(cmd)));
+    assert(relayHands.length === 2 && relayHands.every(({ hand }) => hand === "person"), "relay actions must use the person header");
+  });
+
+  await stageB2Case(page, baseUrl, "send lock and stream cleanup", async () => {
+    await page.evaluate(() => { window.__TEST_STATE__.sendStreamOnly = true; });
+    await composer.fill("완료 이벤트가 없는 차례");
+    await send.click();
+    const stream = page.locator("#live-stream-banner");
+    await stream.getByText("응답을 쓰는 중", { exact: true }).waitFor();
+    const peerButton = page.locator("#btn-peer-relay");
+    const peerDisabled = await peerButton.isDisabled();
+    await peerButton.dispatchEvent("click");
+    expect(peerDisabled && await page.evaluate(() => !window.__TEST_STATE__.counts.bots_peer_reply), "Stage B-2: the relay button must be disabled and guarded under the room send lock");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    assert(await stream.isHidden() && await stream.locator("#live-stream-text").textContent() === "" &&
+      await stream.locator("#live-stream-sender").textContent() === "", "send finally must hide and clear the stream without a turn_completed or peer_reply delta");
+    await page.evaluate(async () => {
+      window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-design", bot_id: "bot-reviewer", mood: "working" });
+      await new Promise(requestAnimationFrame);
+    });
+    await sendText("@기획봇 @디자이너 의견을 모아 주세요.");
+    assert((await page.locator("#last-compile-info").textContent()).includes("@디자이너는 다른 차례에 응답 중입니다"), "a busy mentioned peer must get a quiet note");
+  });
+
+  await stageB2Case(page, baseUrl, "stale failed draft", async () => {
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+    await composer.fill("이전 실패 초안");
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
+    await composer.fill("직접 다시 쓴 메시지");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject(new Error("Fixture send failure")));
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    assert(await composer.inputValue() === "직접 다시 쓴 메시지", "failure must not overwrite a new draft");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await designer.click();
+    await research.click();
+    assert(await composer.inputValue() === "", "a manual resend must clear the previous failed draft");
+  });
+}
+
 async function main() {
   await mkdir(SCREENSHOT_DIR, { recursive: true });
   const chromium = await loadChromium();
@@ -221,7 +380,19 @@ async function main() {
       settings: { theme: "dark", locale: "ko", system_locale: "ko" },
     };
 
-    if (new URLSearchParams(window.location.search).has("empty")) {
+    const query = new URLSearchParams(window.location.search);
+    const stageB2 = query.has("stage-b2");
+    if (stageB2) {
+      const [research, designer] = state.bootstrap.registry.bots;
+      Object.assign(research, { name: "기획봇", summary: "요구 사항을 검토합니다." });
+      Object.assign(designer, { name: "디자이너", summary: "화면 구성을 제안합니다." });
+      state.bootstrap.registry.bots.push({ ...designer, id: "studio", name: "Studio Bot", summary: "시안을 비교합니다." });
+      state.bootstrap.approvals = [];
+      state.bootstrap.recent_page.messages[0].text = "초안을 읽었습니다. 화면 구성부터 함께 검토해 볼까요?";
+      state.bootstrap.routines[0].spec.prompt = "새 시안 확인";
+      state.bootstrap.pending_relays = [{ channel_id: "ch-design", waiting_peer_ids: ["bot-reviewer"], total_replies_used: 2, max_replies: 2 }];
+    }
+    if (query.has("empty")) {
       state.bootstrap.registry.bots = [];
       state.bootstrap.recent_page.messages = [];
       state.bootstrap.approvals = [];
@@ -321,8 +492,11 @@ async function main() {
             return { ...registered, ...args.draft, updated_at_ms: Date.now() };
           }
           case "bots_send_message": {
-            const relayToReviewer = args.text.includes("@bot-reviewer");
+            state.lastSendArgs = args;
+            const relayToReviewer = !stageB2 && args.text.includes("@bot-reviewer");
             const holdSend = state.holdSendForBot === args.bot_id;
+            const streamOnly = state.sendStreamOnly;
+            state.sendStreamOnly = false;
             if (holdSend) state.holdSendForBot = null;
             const waitForRelease = async () => {
               try {
@@ -344,7 +518,10 @@ async function main() {
               created_at_ms: now + 1,
             };
             // Simulate real Tauri event race: live_text streaming then turn_completed BEFORE IPC resolves
-            if (state.deltaListener) {
+            if (streamOnly) {
+              state.deltaListener({ kind: "turn_streaming", channel_id: args.channel_id, bot_id: args.bot_id, live_text: "응답을 쓰는 중" });
+              await waitForRelease();
+            } else if (state.deltaListener) {
               state.deltaListener({
                 kind: "turn_streaming",
                 bot_id: args.bot_id,
@@ -384,6 +561,8 @@ async function main() {
             }
             // Keep the relay result pending so the test can check the event before IPC resolves.
             if (holdSend && relayToReviewer) await waitForRelease();
+            const relayOutcome = state.nextSendOutcome;
+            state.nextSendOutcome = null;
             return {
               human_message: {
                 seq: now,
@@ -398,8 +577,30 @@ async function main() {
               binding_mode: "multiplexed",
               reanchored: Boolean(args.force_reanchor),
               dynamic_memory_sent: Boolean(args.force_reanchor),
+              pending_relay: null,
+              discarded_relay_peers: [],
+              ...relayOutcome,
             };
           }
+          case "bots_continue_relay": {
+            state.lastContinueArgs = args;
+            const now = Date.now();
+            const peer_replies = [
+              ["bot-reviewer", "디자이너의 릴레이 답변"], ["studio", "스튜디오의 릴레이 답변"],
+            ].map(([sender_id, text], index) => ({
+              seq: now + index, channel_id: args.channel_id, kind: "peer_relay", sender_id, text, created_at_ms: now,
+            }));
+            state.deltaListener({ kind: "peer_reply", message: peer_replies[0] });
+            await new Promise((resolve) => { state.finishRelay = resolve; });
+            return {
+              peer_replies,
+              pending_relay: { channel_id: args.channel_id, waiting_peer_ids: ["bot-research"], total_replies_used: 4, max_replies: 4 },
+            };
+          }
+          case "bots_stop_relay":
+            state.lastStopArgs = args;
+            state.deltaListener({ kind: "relay_stopped", channel_id: args.channel_id });
+            return null;
           case "bots_delete":
             state.bootstrap.registry.bots = state.bootstrap.registry.bots.filter((bot) => bot.id !== args.bot_id);
             return null;
@@ -1026,7 +1227,7 @@ async function main() {
   const waitForSendEnabled = () => page.locator("#btn-send:not([disabled])").waitFor();
   await research.click();
   await holdResearch();
-  await composer.fill("@bot-reviewer check the response");
+  await composer.fill("@bot-research ask @bot-reviewer to check the response");
   await send.click();
   await page.getByText("Reviewer follow-up", { exact: true }).waitFor();
   await waitForPendingSend();
@@ -1528,6 +1729,9 @@ async function main() {
   await page.fill("#form-bot-name", "테스트 리뷰어");
   assert(await page.inputValue("#form-bot-id") === "bot-2", "fallback IDs must skip bot-1 while a routine still references it");
   await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  page.setDefaultTimeout(3500);
+  await checkStageB2MentionsAndRelay(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();

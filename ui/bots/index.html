@@ -227,22 +227,46 @@
             <span class="bots-live-text" id="live-stream-text"></span>
           </div>
 
+          <p class="bots-relay-discarded" id="relay-discarded-note" role="status" hidden></p>
+          <section class="bots-relay-card" id="relay-card" aria-labelledby="relay-peer-summary" hidden>
+            <div class="bots-relay-copy">
+              <strong id="relay-peer-summary"></strong>
+              <span class="bots-field-hint" id="relay-usage"></span>
+            </div>
+            <div class="bots-inline-actions">
+              <button type="button" class="bots-btn bots-btn-primary" id="btn-continue-relay"></button>
+              <button type="button" class="bots-btn bots-btn-secondary" id="btn-stop-relay"></button>
+            </div>
+          </section>
+
           <form class="bots-composer" id="composer-form">
             <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션"></div>
-            <textarea
-              id="composer-input"
-              class="bots-textarea"
-              rows="2"
-              placeholder="지시를 입력하거나 @봇 이름으로 협업을 시작하세요..."
-              data-i18n-placeholder="bots.composerPlaceholder"
-            ></textarea>
+            <div
+              class="bots-composer-field"
+              role="combobox"
+              aria-expanded="false"
+              aria-controls="mention-popup"
+              aria-label="지시를 입력하거나 @봇 이름으로 협업을 시작하세요..."
+              data-i18n-aria="bots.composerPlaceholder"
+            >
+              <textarea
+                id="composer-input"
+                class="bots-textarea"
+                rows="2"
+                placeholder="지시를 입력하거나 @봇 이름으로 협업을 시작하세요..."
+                data-i18n-placeholder="bots.composerPlaceholder"
+                aria-autocomplete="list"
+                aria-controls="mention-popup"
+              ></textarea>
+              <div class="bots-mention-popup" id="mention-popup" role="listbox" hidden></div>
+            </div>
             <div class="bots-composer-bar">
               <div class="bots-composer-meta">
                 <label class="bots-check-label">
                   <input type="checkbox" id="chk-force-reanchor" />
                   <span data-i18n="bots.reanchorNext">압축 후 역할 재고정</span>
                 </label>
-                <span class="bots-field-hint" id="last-compile-info"></span>
+                <span class="bots-field-hint" id="last-compile-info" role="status"></span>
               </div>
               <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-i18n="bots.sendBtn">
                 전송
