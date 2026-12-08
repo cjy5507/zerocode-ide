@@ -1012,12 +1012,14 @@ wait"#
             let zo = fake_zo(dir.path(), "zo-hang", &body);
             let parent = dir.path().join("parent");
             let started = Instant::now();
-            let outcome = run(&parent, &zo, None, Duration::from_secs(1));
+            // Long enough for a loaded machine to start the script and set its trap
+            // before the limit runs out; the stop is what is under test, not the speed.
+            let outcome = run(&parent, &zo, None, Duration::from_secs(5));
             assert_eq!(
                 outcome,
                 Err(EndpointRunError::EndpointTimedOut {
                     host: "127.0.0.1:11434".to_string(),
-                    timeout_secs: 1
+                    timeout_secs: 5
                 })
             );
             // Far under the 600 s its child would sleep: the stop does not wait for it.
