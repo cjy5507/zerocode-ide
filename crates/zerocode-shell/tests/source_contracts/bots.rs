@@ -197,6 +197,17 @@ fn bots_codex_system_home_label_comes_from_the_backend() {
 }
 
 #[test]
+fn bots_manual_id_suggestions_use_only_backend_reserved_ids() {
+    let js = strip_comments(BOTS_JS);
+    let suggest = block_after(&js, "function suggestBotId() {");
+    assert!(suggest.contains("new Set(state.reservedBotIds)"));
+    assert!(
+        !suggest.contains("state.routines") && !suggest.contains("state.registry"),
+        "suggestBotId must not rebuild the reserved ID list from local bots or routines"
+    );
+}
+
+#[test]
 fn bots_draft_uses_the_named_wall_timeout() {
     let code = shipped_bots_cmd();
     let command = block_after(&code, "pub(crate) async fn bots_auto_generate_draft(");

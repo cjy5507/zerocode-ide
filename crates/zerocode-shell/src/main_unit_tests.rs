@@ -36833,6 +36833,29 @@ mod bot_turns {
         }
     }
 
+    #[test]
+    fn bots_reserve_registered_ids_and_ids_kept_only_by_routines() {
+        use crate::cmd::bots::reserved_bot_ids;
+        use zerocode_core::bots::{MIN_INTERVAL_MS, RoutineSpec};
+
+        let mut registry = BotRegistry::default();
+        registry
+            .add_bot(bot("bot-registered", BotProvider::Codex, None, None))
+            .unwrap();
+        let routine = |bot_id: &str| RoutineSpec {
+            id: format!("r-{bot_id}"),
+            bot_id: bot_id.to_string(),
+            channel_id: "ch-main".to_string(),
+            prompt: "Check the build".to_string(),
+            interval_ms: MIN_INTERVAL_MS,
+            enabled: true,
+        };
+        assert_eq!(
+            reserved_bot_ids(&registry, &[routine("bot-removed"), routine("bot-registered")]),
+            ["bot-registered", "bot-removed"]
+        );
+    }
+
     /// A bot whose folder was left empty, or cleared, never runs in the
     /// window's config folder (where the account logins and the shared Claude
     /// home live): each runs in an empty folder of its own — a bot saved

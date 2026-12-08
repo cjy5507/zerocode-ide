@@ -228,6 +228,11 @@ async function main() {
       state.bootstrap.providers.forEach((provider) => { provider.autogen_provider = "claude"; });
     }
     window.__TEST_STATE__ = state;
+    const reservedBotIds = () => [...new Set([
+      ...state.bootstrap.registry.bots.map((bot) => bot.id),
+      ...state.bootstrap.routines.map((routine) => routine.spec.bot_id),
+      ...(state.extraReservedBotIds ?? []),
+    ])].sort();
     window.__BOTS_BRIDGE__ = {
       async listen(eventName, cb) {
         if (eventName === "bots:delta") state.deltaListener = cb;
@@ -243,10 +248,11 @@ async function main() {
         }
         switch (cmd) {
           case "bots_bootstrap":
-            return structuredClone(state.bootstrap);
+            return structuredClone({ ...state.bootstrap, reserved_bot_ids: reservedBotIds() });
           case "bots_refresh_context": {
+            if (state.contextRefreshGate) await state.contextRefreshGate;
             const { accounts, providers, oauth_connections, lineup } = state.context ?? state.bootstrap;
-            return structuredClone({ accounts, providers, oauth_connections, lineup });
+            return structuredClone({ accounts, providers, oauth_connections, lineup, reserved_bot_ids: reservedBotIds() });
           }
           case "settings_snapshot":
             return structuredClone(state.settings);
@@ -297,6 +303,7 @@ async function main() {
             }
             state.createdPayloads.push(args.draft);
             const created = { ...args.draft, created_at_ms: Date.now(), updated_at_ms: Date.now() };
+            state.bootstrap.registry.bots.push(created);
             state.docs[created.id] = {
               bot_id: created.id,
               role_md: args.draft.role_md,
@@ -363,6 +370,7 @@ async function main() {
             };
           }
           case "bots_delete":
+            state.bootstrap.registry.bots = state.bootstrap.registry.bots.filter((bot) => bot.id !== args.bot_id);
             return null;
           case "bots_channel_page": {
             const messages =
@@ -1212,8 +1220,22 @@ async function main() {
   await page.click('[data-channel-id="ch-main"]');
   await page.click("#btn-view-shared-settings");
   assert(await page.locator("#inspector-shared").isVisible(), "onboarding must link to the shared inspector");
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.extraReservedBotIds = ["bot-1"];
+    mock.contextRefreshGate = new Promise((release) => { mock.releaseContextRefresh = release; });
+  });
   await page.click("#btn-first-bot");
   assert(await page.locator("#bot-modal").isVisible(), "the onboarding button must open the new bot form");
+  await page.fill("#form-bot-name", "성능 리뷰어");
+  assert(await page.inputValue("#form-bot-id") === "bot-1", "before refresh, the first fallback ID should be available");
+  await page.evaluate(() => window.__TEST_STATE__.releaseContextRefresh());
+  await page.waitForFunction(() => document.getElementById("form-bot-id").value === "bot-2");
+  await page.evaluate(() => {
+    const mock = window.__TEST_STATE__;
+    mock.extraReservedBotIds = [];
+    mock.contextRefreshGate = null;
+  });
   await page.keyboard.press("Escape");
 
   await page.setViewportSize({ width: 390, height: 844 });
@@ -1228,6 +1250,7 @@ async function main() {
   await page.setViewportSize({ width: 1440, height: 900 });
 
   assert((await quotaHint.textContent()).includes("Team Claude (p…c1)의 구독 사용량"), "the quota hint must name the drafting account when it differs from the form provider");
+  await page.waitForFunction(() => !document.getElementById("btn-refresh-context").hasAttribute("aria-busy"));
   await page.fill("#form-bot-name", "성능 리뷰어");
   assert(await page.inputValue("#form-bot-id") === "bot-1", "Korean names must suggest a valid fallback ID");
   await page.fill("#form-bot-name", "Sample Bot");

@@ -38,6 +38,7 @@
 
   const state = {
     registry: { schema_version: 1, bots: [] },
+    reservedBotIds: [],
     accounts: [],
     providers: null,
     oauthConnections: [],
@@ -501,6 +502,7 @@
   }
 
   function applySharedContext(snap) {
+    state.reservedBotIds = snap.reserved_bot_ids ?? [];
     state.accounts = snap.accounts ?? [];
     state.lineup = snap.lineup ?? {};
     state.oauthConnections = snap.oauth_connections ?? [];
@@ -527,6 +529,7 @@
         if (Array.isArray(snap?.accounts)) {
           applySharedContext(snap);
           renderSharedContext();
+          if (!dom.modal.hidden) suggestBotId();
         }
       } while (sharedContextQueued);
     } finally {
@@ -831,6 +834,8 @@
           renderRoutines();
         } catch (err) {
           setRoutineFeedback(String(err));
+        } finally {
+          void refreshSharedContext();
         }
       });
 
@@ -1144,10 +1149,7 @@
       dom.formId.value = "";
       return;
     }
-    const used = new Set([
-      ...state.registry.bots.map((bot) => bot.id),
-      ...(state.routines || []).map((routine) => routine.spec?.bot_id ?? routine.bot_id),
-    ]);
+    const used = new Set(state.reservedBotIds);
     let id = slug && `bot-${slug}`;
     if (!id || used.has(id)) {
       let n = 1;
@@ -1497,6 +1499,8 @@
         await selectBot(saved.id);
       } catch (err) {
         setModalError(String(err));
+      } finally {
+        if (cmd === "bots_create") void refreshSharedContext();
       }
     });
 
@@ -1610,6 +1614,8 @@
         else renderStageBanner();
       } catch (err) {
         dom.inspectorFeedback.textContent = String(err);
+      } finally {
+        void refreshSharedContext();
       }
     });
 
@@ -1634,6 +1640,8 @@
         renderRoutines();
       } catch (err) {
         setRoutineFeedback(String(err));
+      } finally {
+        void refreshSharedContext();
       }
     });
   }

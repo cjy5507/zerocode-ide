@@ -109,6 +109,7 @@ pub(crate) struct BotLineupModel {
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct BotsSharedContext {
+    pub(crate) reserved_bot_ids: Vec<String>,
     pub(crate) accounts: Vec<BotAccountOption>,
     pub(crate) providers: Vec<BotProviderMeta>,
     pub(crate) oauth_connections: Vec<BotSharedOAuthEntry>,
@@ -118,6 +119,7 @@ pub(crate) struct BotsSharedContext {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct BotsBootstrapPayload {
     pub(crate) registry: BotRegistry,
+    pub(crate) reserved_bot_ids: Vec<String>,
     pub(crate) accounts: Vec<BotAccountOption>,
     pub(crate) providers: Vec<BotProviderMeta>,
     pub(crate) oauth_connections: Vec<BotSharedOAuthEntry>,
@@ -492,7 +494,18 @@ pub(crate) fn open_ide_accounts_settings(app: AppHandle) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn collect_shared_context(state: &AppState) -> BotsSharedContext {
+fn collect_shared_context(
+    state: &AppState,
+    registry: &BotRegistry,
+) -> Result<BotsSharedContext, String> {
+    let routines = state.bots().routines_snapshot();
+    let routines = if routines.is_empty() {
+        // A context read can arrive before the scheduler loads the saved routines.
+        load_routines(state.config_root())?.list().to_vec()
+    } else {
+        routines
+    };
+    let routines: Vec<_> = routines.into_iter().map(|record| record.spec).collect();
     let settings = load_settings_resilient(state.settings()).document;
     let accounts = collect_accounts(state.config_root(), state.local_data_root(), &settings);
     let lineup = collect_lineup();
@@ -508,19 +521,24 @@ fn collect_shared_context(state: &AppState) -> BotsSharedContext {
                 .and_then(|row| row.found_as.clone())
         },
     );
-    BotsSharedContext {
+    Ok(BotsSharedContext {
+        reserved_bot_ids: reserved_bot_ids(registry, &routines),
         accounts,
         providers,
         oauth_connections: collect_oauth_connections(settings.google_account_email),
         lineup,
-    }
+    })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) async fn bots_refresh_context(app: AppHandle) -> Result<BotsSharedContext, String> {
-    tauri::async_runtime::spawn_blocking(move || collect_shared_context(&app.state::<AppState>()))
-        .await
-        .map_err(|error| error.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let registry = load_registry(state.config_root())?;
+        collect_shared_context(&state, &registry)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Single-IPC bootstrap returning registry, accounts, live models, recent transcript,
@@ -536,13 +554,15 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
         let moods = state.bots().moods_snapshot(&registry.bots);
         let recent_page = read_channel_page(state.config_root(), DEFAULT_CHANNEL_ID, None, 60)?;
         let BotsSharedContext {
+            reserved_bot_ids,
             accounts,
             providers,
             oauth_connections,
             lineup,
-        } = collect_shared_context(&state);
+        } = collect_shared_context(&state, &registry)?;
         Ok(BotsBootstrapPayload {
             registry,
+            reserved_bot_ids,
             accounts,
             providers,
             oauth_connections,
