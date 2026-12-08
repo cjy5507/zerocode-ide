@@ -287,7 +287,7 @@ pub use model_router::{
     classify_model_tiers, ListPrice,
     deep_tier_model_matches, default_deep_tier_models, default_difficulty_tier,
     dynamic_deep_tier_models,
-    exploration_slot_for_route, ImplRung, ModelBand, ModelTierAssignment,
+    exploration_slot_for_route, ImplRung, ModelBand, ModelTierAssignment, stronger_by_class_or_price,
     fuse_probe_assessment, implementation_route_model_allowed, is_deep_tier_model,
     is_reserved_orchestrator_model,
     is_terminal_outcome_status, parse_probe_response, probe_prompt, ComplexityCalibration,

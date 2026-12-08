@@ -170,16 +170,43 @@ impl FactRule {
     pub(super) fn key(&self, model: &ModelDescriptor) -> impl Ord {
         let class = class_rank(model);
         (
-            class,
-            model
-                .list_price_value()
-                .filter(|_| self.priced.contains(&class))
-                .map(|price| price.input_micro_usd.saturating_add(price.output_micro_usd)),
+            self.strength(model),
             model.context_window_value().filter(|_| self.windowed.contains(&class)),
             model.release_rank_value(),
             model.effort_ceiling_value(),
         )
     }
+
+    /// The rule's first two terms — the declared class, then the list price
+    /// — the ones that speak to how capable a model is. The terms after them
+    /// only break ties.
+    fn strength(&self, model: &ModelDescriptor) -> (u8, Option<u64>) {
+        let class = class_rank(model);
+        (
+            class,
+            model
+                .list_price_value()
+                .filter(|_| self.priced.contains(&class))
+                .map(|price| price.input_micro_usd.saturating_add(price.output_micro_usd)),
+        )
+    }
+}
+
+/// Whether the facts that speak to strength place `model` above `than`
+/// within `lineup` (one provider's): a stronger declared class, or a higher
+/// list price within one class. The context window, the release order and
+/// the effort ceiling only order the classifier's ladder, and models alike in
+/// every fact stand in the order their provider listed them — neither says
+/// one model is stronger (t-165465: Google's cheapest model stood second, its
+/// default one below it, by the alphabet). A model automatic choice passes
+/// over — deprecated, or retired once its provider's list stopped naming it
+/// — stands above nobody and takes no fact from the others (Google's
+/// withdrawn `gemini-3.1-pro-preview`, deep by its name, stood above Carbon).
+#[must_use]
+pub fn stronger_by_class_or_price(lineup: &[&ModelDescriptor], model: &ModelDescriptor, than: &ModelDescriptor) -> bool {
+    let usable_lineup: Vec<&ModelDescriptor> = lineup.iter().copied().filter(|listed| usable(listed)).collect();
+    let rule = FactRule::of(&usable_lineup);
+    usable(model) && rule.strength(model) > rule.strength(than)
 }
 
 fn usable(model: &ModelDescriptor) -> bool {

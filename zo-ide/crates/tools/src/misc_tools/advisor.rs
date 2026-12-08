@@ -356,8 +356,10 @@ fn connected<'a>(inventory: &'a runtime::ModelInventory, model: &str) -> Option<
 
 /// `auto`: the first model of the connected top tier that runs at the
 /// caller's provider — computed from the catalog every call, so no model is
-/// named here — or, where that provider has one model only (a person's own
-/// endpoint), that model. `auto` never crosses to another provider, nor to
+/// named here — or, where that provider has no top model, the strongest of
+/// its models the facts place above the caller (a stronger class, a higher
+/// list price), else the caller itself: never a model a tie put first
+/// (t-165465). `auto` never crosses to another provider, nor to
 /// another login or endpoint of the caller's: `on_the_callers_road` says
 /// which models a client would send where the caller's goes, on its login.
 fn auto_advisor(
@@ -389,17 +391,20 @@ fn auto_advisor(
             if provider_has_top {
                 return None;
             }
-            scoped_inventory
+            let lineup: Vec<&runtime::ModelDescriptor> = scoped_inventory
                 .models()
                 .iter()
                 .filter(|model| {
                     model.provider() == provider
                         && on_the_callers_road(model.id())
-                        && model.band() <= caller_desc.band()
                         && model.band() != runtime::ModelBand::Superseded
                 })
-                .min_by_key(|model| model.band())
-                .map(|model| model.id().to_string())
+                .collect();
+            let stronger = lineup
+                .iter()
+                .filter(|model| runtime::stronger_by_class_or_price(&lineup, model, caller_desc))
+                .min_by_key(|model| model.band());
+            Some(stronger.map_or(caller_desc.id(), |model| model.id()).to_string())
         })
 }
 
@@ -553,6 +558,85 @@ mod tests {
         assert_eq!(
             advisor_for(AUTO, "google-small", &inv, &|_| true).ok().as_deref(),
             Some("google-new-codename"),
+        );
+    }
+
+    /// The shape the person's Google models took on 12-08 (t-165465): no top
+    /// band, one second, two rest, the caller among the rest. The three are
+    /// one class with one context window and one release, and no row of the
+    /// price table names them, so the order the provider listed them put the
+    /// second band on its cheapest model — and `auto` stepped there, below
+    /// the caller. Only a stronger class or a higher list price is a step up;
+    /// where no price row names a provider's models, the caller advises
+    /// itself.
+    #[test]
+    fn auto_without_a_top_band_steps_only_to_a_model_the_facts_place_above_the_caller() {
+        use runtime::{EffortCeiling, ModelBand, ModelDescriptor, ModelInventory, ModelTier};
+        let model = |id: &str, ceiling: EffortCeiling| {
+            ModelDescriptor::new(id, "google", "family")
+                .tiers([ModelTier::Balanced, ModelTier::Strong])
+                .release_rank(40)
+                .context_window(1_048_576)
+                .effort_ceiling(ceiling)
+        };
+        let ids = ["google-listed-first", "google-caller", "google-capped"];
+        let unpriced = ModelInventory::new(
+            "google-caller",
+            vec![
+                model(ids[0], EffortCeiling::Xhigh),
+                model(ids[1], EffortCeiling::Xhigh),
+                model(ids[2], EffortCeiling::High),
+            ],
+        );
+        let bands: Vec<ModelBand> = ids.iter().filter_map(|id| unpriced.find(id)).map(ModelDescriptor::band).collect();
+        assert_eq!(bands, [ModelBand::Second, ModelBand::Rest, ModelBand::Rest], "the person's shape");
+        assert_eq!(
+            advisor_for(AUTO, "google-caller", &unpriced, &|_| true).ok().as_deref(),
+            Some("google-caller"),
+            "a second band the listing order gave is no step up"
+        );
+        let priced = ModelInventory::new(
+            "google-caller",
+            vec![
+                model(ids[0], EffortCeiling::Xhigh).list_price_micro_usd(1_500_000, 7_500_000),
+                model(ids[1], EffortCeiling::Xhigh).list_price_micro_usd(3_000_000, 15_000_000),
+                model(ids[2], EffortCeiling::High).list_price_micro_usd(4_000_000, 20_000_000),
+            ],
+        );
+        assert_eq!(
+            advisor_for(AUTO, "google-caller", &priced, &|_| true).ok().as_deref(),
+            Some("google-capped"),
+            "a higher list price is a step up"
+        );
+    }
+
+    /// A model its provider's list no longer names is retired, and automatic
+    /// choice passes it over: `auto` from the provider's strongest listed
+    /// model stays on that model, beside a retired one its name made deep
+    /// (t-165465: Google's withdrawn `gemini-3.1-pro-preview` was picked for
+    /// Carbon and refused as ranking below it, and Carbon went unadvised).
+    #[test]
+    fn auto_never_steps_up_to_a_model_its_provider_no_longer_lists() {
+        use runtime::{ModelDescriptor, ModelInventory, ModelStatus, ModelTier};
+        let listed = |id: &str, input: u64, output: u64| {
+            ModelDescriptor::new(id, "google", "family")
+                .tiers([ModelTier::Balanced, ModelTier::Strong])
+                .list_price_micro_usd(input, output)
+        };
+        let inventory = ModelInventory::new(
+            "google-dearest",
+            vec![
+                listed("google-cheaper", 3_000_000, 15_000_000),
+                listed("google-dearest", 4_000_000, 20_000_000),
+                ModelDescriptor::new("google-withdrawn", "google", "family")
+                    .tiers([ModelTier::Deep, ModelTier::Strong])
+                    .status(ModelStatus::Retired),
+            ],
+        );
+        assert_eq!(
+            advisor_for(AUTO, "google-dearest", &inventory, &|_| true).ok().as_deref(),
+            Some("google-dearest"),
+            "a model the provider no longer lists is no step up"
         );
     }
 
