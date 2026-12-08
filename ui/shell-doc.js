@@ -13294,7 +13294,7 @@ function liftArtifactShadeAfterPane(tab, host) {
   const shade = artifactShadeOf(host);
   if (!shade || shade.hidden) return;
   requestAnimationFrame(() => {
-    if (host._browserTab === tab && artifactShadeWanted(tab, host, browserCovered())) return;
+    if (host._browserTab === tab && artifactShadeWanted(tab, host, browserTabCovered(tab))) return;
     liftArtifactShade(host);
   });
 }
