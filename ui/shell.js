@@ -10694,6 +10694,48 @@ function agentParentOf(term) {
   return ledgerSeatOf(term)?.term ?? paneParents.get(term);
 }
 
+/* The card each pane's row stands in on the branch list (t-165510). The person, 12-08, over two photos of the list:
+ * 「지금 판에 같은 봇이 2개식 표시된다는거야..」 — a worker in a checkout of its own stood twice: its row in its
+ * checkout's card, and a line under its coordinator (`coordinatorCrew`). It stands once now, as a worker in its
+ * coordinator's checkout does: in the card of the pane seated in its run (`ledgerSeatOf`), under that pane, with the
+ * panes under it in its checkout. Its checkout keeps its card on the list, the branch line saying what the checkout
+ * holds. Only the ledger's seat moves a row to another card — it outlives a restart, `paneParents` does not, and a row
+ * that changed cards with a restart is the 「될때도있고 안될때도있고」 of t-139200 — and only to a card on the list
+ * (`worktreeOrder`): a coordinator in a closed project or behind a filter leaves its worker in its own card. The
+ * branch list's cards alone read this (`paintWorktreeAgents`); a checkout's title, the board and every other reader
+ * of a checkout's rows read `worktreeAgentRows(path)`, the panes that are in it. */
+function sidebarAgentHomes() {
+  const cardOf = new Map();
+  for (const tab of tabs) {
+    if (tab.kind !== "term") continue;
+    for (const term of paneLeaves(tab.layout)) cardOf.set(term, tab.worktree);
+  }
+  for (const [term, worktree] of detachedAgents) cardOf.set(term, worktree);
+  const listed = new Set(worktreeOrder);
+  const homes = new Map();
+  const homeOf = (term, walked = new Set()) => {
+    if (homes.has(term)) return homes.get(term);
+    const own = cardOf.get(term);
+    const parent = agentParentOf(term);
+    // A parent with no pane in this window, or a cycle in the parents' edges: the pane stands in its own card.
+    if (parent === undefined || !cardOf.has(parent) || walked.has(term)) return own;
+    walked.add(term);
+    const above = homeOf(parent, walked);
+    // A worker goes where its seat's pane stands. A pane no seat names follows its parent only out of the checkout
+    // they share, never across checkouts on an edge a restart forgets.
+    const moves = ledgerSeatOf(term) !== null
+      ? above !== own && listed.has(above)
+      : cardOf.get(parent) === own && above !== own;
+    return moves ? above : own;
+  };
+  for (const term of cardOf.keys()) homes.set(term, homeOf(term));
+  return homes;
+}
+
+/* The cards the last paint of the branch list stood the rows in: where a title written in place finds its row
+ * (`writeTermTitleLeaves`). */
+let sidebarAgentHomesDrawn = new Map();
+
 /* The agents to draw under one workspace, parents first and children under
  * them.
  *
@@ -10713,13 +10755,16 @@ function endWorktreeAgentRowsPass(owner) {
   if (owner) worktreeAgentRowsCache = null;
 }
 
-function worktreeAgentRows(path) {
-  const cached = worktreeAgentRowsCache?.get(path);
+function worktreeAgentRows(path, homes = null) {
+  // `homes`: the branch list's reading of where each pane's row stands (`sidebarAgentHomes`) — the rows of the panes
+  // that stand in this card, its own and the ones moved to it. Read afresh: the pass's cache holds the panes in it.
+  const cached = homes === null ? worktreeAgentRowsCache?.get(path) : undefined;
   if (cached !== undefined) return cached;
   const here = [];
   for (const tab of tabs) {
-    if (tab.kind !== "term" || tab.worktree !== path) continue;
+    if (tab.kind !== "term" || (homes === null && tab.worktree !== path)) continue;
     for (const term of paneLeaves(tab.layout)) {
+      if ((homes?.get(term) ?? tab.worktree) !== path) continue;
       const state = hookStates.get(term);
       const session = paneSessions.get(term);
       // An agent that has never said anything is a shell, not an agent. This
@@ -10764,7 +10809,7 @@ function worktreeAgentRows(path) {
   // 판을 닫아도 돌고 있는 에이전트. 탭이 없으므로 위의 훑기가 볼 수 없고,
   // 그래서 이 줄이 그 에이전트에게 남은 유일한 문이다 — 누르면 다시 붙는다.
   for (const [term, worktree] of detachedAgents) {
-    if (worktree !== path) continue;
+    if ((homes?.get(term) ?? worktree) !== path) continue;
     const session = paneSessions.get(term);
     here.push({
       term,
@@ -10818,8 +10863,9 @@ function worktreeAgentRows(path) {
     // 이 행 밑에 몇이 사는가 — 셰브론이 세는 그 수(실측: childAgentCount).
     // 접힌 한 쌍은 판으로 한 번만 센다.
     const subs = (paneSubagents.get(row.term) ?? []).filter((sub) => !folded.has(sub.id));
-    // 판이 떠난 워커의 일도 그 코디의 자식으로 센다(t-66539, `coordinatorWorkIn`).
-    const work = coordinatorWorkIn(row.term, path);
+    // 판이 떠난 워커의 일도 그 코디의 자식으로 센다(t-66539, `coordinatorWorkIn`). 그 판의 체크아웃에서 읽는다 — 다른
+    // 카드로 옮겨 선 판(`sidebarAgentHomes`)도 제 체크아웃의 일을 데려간다.
+    const work = coordinatorWorkIn(row.term, row.worktree);
     const kids = subs.length + children.length + (work === null ? 0 : 1);
     // 접힌 부모의 후손은 화면에서 빠지되 소비된다(seen) — 고아 패스가 되살려
     // 루트인 척 세우는 길을 막는다. 기본은 펼침(실측:
@@ -10914,7 +10960,7 @@ function worktreeAgentRows(path) {
   // coordinator happens to sit, and `seen` is what keeps this from drawing one
   // twice.
   for (const row of here) walk(row, 0);
-  worktreeAgentRowsCache?.set(path, ordered);
+  if (homes === null) worktreeAgentRowsCache?.set(path, ordered);
   return ordered;
 }
 
@@ -13221,9 +13267,12 @@ function paintWorktreeAgents() {
   const leaving = [];
   // The cards this pass changed, whose rings are pinned once after the last of them (`keepTurnsInStep`).
   const stirred = [];
+  // Which card each pane's row stands in: a worker under its coordinator, once (t-165510).
+  const homes = sidebarAgentHomes();
+  sidebarAgentHomesDrawn = homes;
   for (const host of hosts) {
     const path = host.dataset.worktreePath;
-    const all = worktreeAgentRows(path);
+    const all = worktreeAgentRows(path, homes);
     const open = expandedWorktrees.has(path);
     const full = agentActivityDisplay === "full";
     const owned = held.get(path) ?? [];
@@ -13234,22 +13283,26 @@ function paintWorktreeAgents() {
     const liveSummary = summarizeAgentRows(all, { open, full });
     const waiting = new Set(all.filter((row) => agentRowReviewWaiting(row) > 0).map((row) => row.term)).size;
     const rows = liveSummary.rows;
+    // A checkout whose agents all stand under their coordinator in another card (`sidebarAgentHomes`) draws no row here,
+    // and no past session in place of one: its card is its branch line, as a card's is while its agents stand in it.
+    const away = all.length === 0 && worktreeAgentRows(path).length > 0;
+    const quiet = rows.length === 0 && !away;
     // 원장이 이 체크아웃에 든 끝난 작업(t-10993)이 그 워커의 대화 줄을 대신한다 —
     // 과업과 단계를 아는 쪽이 그 줄의 더 나은 화자다.
-    const finished = rows.length === 0 ? finishedWorkIn(path) : null;
+    const finished = quiet ? finishedWorkIn(path) : null;
     const spoken = (session) => finished?.session != null && session?.id === finished.session;
-    const survivors = rows.length === 0
+    const survivors = quiet
       ? lastNewsFor(path).filter((one) => !spoken(one.session))
       : [];
     // 같은 대화가 원장과 디스크 스캔에 다 있으면 원장이 이긴다 — 상태와
     // 낱말을 아는 쪽이 그 줄의 더 나은 화자다.
-    const retained = rows.length === 0
+    const retained = quiet
       ? retainedSessionsFor(path).filter(
           (one) => !spoken(one.session) &&
             !survivors.some((past) => past.session?.id === one.session.id),
         )
       : [];
-    const restoring = rows.length === 0 ? restoringWorkers.get(path) : null;
+    const restoring = quiet ? restoringWorkers.get(path) : null;
     const restartSessions = rows.length === 0
       ? [
         ...(finished ? [{ kind: "finished", row: finished }] : []),
@@ -13359,9 +13412,12 @@ function paintWorktreeAgents() {
   // pass for each card changed (review t-102958 #1); the first ask settles the style, the asks after it find nothing.
   for (const host of stirred) keepTurnsInStep(host.closest(".wt-node") ?? host);
   // The project heads count the cards that hold nothing — read off the cards themselves, so a card that held (a
-  // restore-waiting row, a finished work's row) is not counted as empty (r2 P3-7).
+  // restore-waiting row, a finished work's row) is not counted as empty (r2 P3-7). Nor is a card whose agents stand
+  // under their coordinator in another card: an agent window is open in that checkout.
   const seatless = new Set();
-  for (const host of hosts) if (host.hidden) seatless.add(host.dataset.worktreePath);
+  for (const host of hosts) {
+    if (host.hidden && worktreeAgentRows(host.dataset.worktreePath).length === 0) seatless.add(host.dataset.worktreePath);
+  }
   paintProjectUnseated(seatless);
   retainedTicker.sync();
 }
@@ -13511,12 +13567,14 @@ function writeTermTitleLeaves(term) {
   const label = tabNode?.querySelector(".tab-label") ?? null;
   if (label === null) return false;
 
+  // The card the last paint stood the row in: its checkout's, or its coordinator's (`sidebarAgentHomes`).
+  const path = sidebarAgentHomesDrawn.get(term) ?? tab.worktree;
   const host = [...worktreeList.querySelectorAll(".wt-agents[data-worktree-path]")]
-    .find((one) => one.dataset.worktreePath === tab.worktree) ?? null;
+    .find((one) => one.dataset.worktreePath === path) ?? null;
   if (host === null) return false;
-  const open = expandedWorktrees.has(tab.worktree);
+  const open = expandedWorktrees.has(path);
   const full = agentActivityDisplay === "full";
-  const rows = summarizeAgentRows(worktreeAgentRows(tab.worktree), { open, full }).rows;
+  const rows = summarizeAgentRows(worktreeAgentRows(path, sidebarAgentHomesDrawn), { open, full }).rows;
   const at = rows.findIndex((row) => row.term === term && !row.sub);
   if (at < 0) return false;
   const rowNode = [...host.children].find(

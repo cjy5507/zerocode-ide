@@ -457,7 +457,10 @@ async function sceneRows(page) {
     return {
       checkouts: [...document.querySelectorAll("#worktrees .wt-row")].filter(shown).length,
       agents: [...document.querySelectorAll("#worktrees .wt-agent")].filter(shown).length,
-      crew: [...document.querySelectorAll("#worktrees .wt-agent.is-crew")].filter(shown).length,
+      // The coordinators' workers, each a row under its coordinator's in the coordinator's card (t-165510).
+      under: [...document.querySelectorAll(
+        '#worktrees .wt-agents:is([data-worktree-path="/w/main"], [data-worktree-path="/b/main"]) .wt-agent[data-depth="1"]:not(.is-crew):not(.is-history):not([data-sub])',
+      )].filter(shown).length,
       working: document.querySelectorAll("#worktrees .wt-agent.is-working").length,
       chat: [...document.querySelectorAll("#chat-list .chat-row")].filter(shown).length,
       chatShown: !document.getElementById("chat-list")?.hidden,
@@ -473,7 +476,7 @@ export async function testSidebarFlicker({ browser, origin, ok, faults }) {
     const scene = await sceneRows(page);
     ok(
       "the scene stands: three projects, the first with twelve checkouts and ten agents, two coordinators' workers under them, and the conversation list",
-      scene.checkouts >= ZERO_TREES.length + 3 && scene.agents >= 10 && scene.crew >= 1 && scene.chatShown && scene.chat > 0,
+      scene.checkouts >= ZERO_TREES.length + 3 && scene.agents >= 10 && scene.under >= 1 && scene.chatShown && scene.chat > 0,
       JSON.stringify(scene),
     );
     // The workers listed before the ledger named them left the list when it did: conversations that leave take their
@@ -549,10 +552,10 @@ export async function testSidebarFlicker({ browser, origin, ok, faults }) {
         top: turns.top.slice(0, 6) }),
     );
     // Every working agent naming its terminal again: the words move, no row is built — the conversation rows hold
-    // their titles in place, and a coordinator's crew line holds its node.
+    // their titles in place, and so does a worker's row under its coordinator in the coordinator's card.
     const titles = await playSource(page, "titles", { ms: 2300 });
     ok(
-      "⑥ agents naming their terminals again write their rows' words in place — no conversation row, agent row or crew line is built again",
+      "⑥ agents naming their terminals again write their rows' words in place — no conversation row or agent row, a worker's under its coordinator included, is built again",
       titles.events > 0 && titles.rows.replaced === 0 && titles.rows.moved === 0 && titles.rows.rebuilds === 0,
       JSON.stringify({ events: titles.events, replaced: titles.rows.replacedKeys, moved: titles.rows.movedKeys,
         top: titles.top.slice(0, 6) }),

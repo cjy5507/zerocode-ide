@@ -25,13 +25,20 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *   ⑤ the guide reads (t-141733): the line that ties a row to the one above it is 2:1 or more against its ground,
  *      on a selected card and on one that is not, in both themes — it was 1.02:1 on a selected light card. 3:1 was
  *      asked first and made the dark tree louder than the card it stands in (12-02, 「미감이 떨어지는거같지 않아」):
- *      the indent of ④ says who stands under whom, the line follows it (t-144282). */
+ *      the indent of ④ says who stands under whom, the line follows it (t-144282);
+ *   ⑥ a worker in a checkout of its own stands once (t-165510). The person, 12-08, over two photos of the sidebar:
+ *      「지금 판에 같은 봇이 2개식 표시된다는거야..」 — such a worker stood twice, a line under its coordinator
+ *      (`coordinatorCrew`, 12-01) and its row in its own checkout's card. It stands under its coordinator now, in the
+ *      shape a worker in the coordinator's checkout has, with its helper; its checkout keeps its place on the list and
+ *      its branch's words, and is not counted as one with no agent window. Where the coordinator's card is not on the
+ *      list, the worker stands in its own card — once either way. */
 
 const RUN = "run-hier";
 const LEAD = 9801;
 const WORKER = 9802;
 const NEXT = 9803;
 const HELPER = 9804;
+const AWAY = 9805;
 
 /* One scene on a fresh page: the coordinator's pane and the worker's in /r/main, the worker's ledger row and its run's
  * seat, and the catalog (main and an idle checkout). `parented` is the window before a restart: `paneParents` holds
@@ -401,6 +408,106 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         reads("dark") && reads("light"),
         JSON.stringify(guide),
       );
+    } finally {
+      await page.close();
+    }
+  }
+
+  /* ⑥ a worker in a checkout of its own, with a helper at work inside it, beside the worker in the coordinator's. */
+  {
+    const { page } = await openWindowTestPage(browser, origin, { faults });
+    try {
+      await standScene(page, { parented: false });
+      await page.evaluate(async ({ away }) => {
+        tabs.push({ kind: "term", worktree: "/r/idle", id: `tab-${away}`, layout: { type: "leaf", term: away } });
+        paneAgents.set(away, "claude");
+        window.__TELL__("hook:agent", { term: away, state: "working", agent: "claude", session: `s-${away}`, model: "claude-opus-5-5" });
+        window.__TELL__("hook:subagent", { term: away, rows: [{ id: "h-away", name: "explore", state: "running", tool_calls: 3 }] });
+        window.__LEDGER__ = [...window.__LEDGER__, {
+          ...window.__LEDGER__[0], term: away, worker: `w-${away}`, checkout: "/r/idle", task: "제 작업 트리 과업", task_id: `t-${away}`,
+        }];
+        await window.__LEDGER_MOVED__();
+        for (let tries = 0; tries < 80 && !paneLedger.has(away); tries += 1) await new Promise((done) => setTimeout(done, 25));
+        await window.__SETTLE__();
+      }, { away: AWAY });
+      // How many times each agent stands in the whole list — its own row, or a line under a coordinator that names it —
+      // and how the rows that name the worker elsewhere are drawn.
+      const read = () => page.evaluate(({ lead, worker, away }) => {
+        const drawn = [...worktreeList.querySelectorAll(".wt-agents:not([hidden]) .wt-agent")];
+        const stands = Object.fromEntries([lead, worker, away].map((term) => [term, drawn.filter((one) =>
+          !one.classList.contains("is-history") && one.dataset.sub === undefined
+            && (one.classList.contains("is-crew") ? one.dataset.crewTerm === String(term) : one.dataset.term === String(term))).length]));
+        const host = (path) => document.querySelector(`.wt-agents[data-worktree-path="${path}"]`);
+        const rowIn = (path, term) => host(path)?.querySelector(`.wt-agent[data-term="${term}"]:not(.is-crew):not(.is-history):not([data-sub])`) ?? null;
+        const shape = (node) => (node ? {
+          role: node.dataset.role ?? "",
+          task: node.querySelector(".wt-agent-meta .wt-agent-task")?.textContent ?? "",
+          lead: node.querySelector(".wt-agent-meta .wt-agent-lead")?.textContent ?? "",
+        } : null);
+        const line = document.querySelector('.wt-row[data-worktree-path="/r/idle"]');
+        return {
+          stands,
+          away: shape(rowIn("/r/main", away)),
+          home: shape(rowIn("/r/idle", away)),
+          worker: shape(rowIn("/r/main", worker)),
+          helper: Number(host("/r/main")?.querySelector(`.wt-agent[data-term="${away}"][data-sub="h-away"]`)?.dataset.depth ?? -1),
+          line: line ? line.querySelector(".wt-title")?.textContent ?? "" : null,
+          listed: [...worktreeOrder],
+          seatless: projectSeatless === null ? null : [...projectSeatless],
+        };
+      }, { lead: LEAD, worker: WORKER, away: AWAY });
+      const once = await read();
+      const drawn = await rows(page);
+      ok(
+        "⑥ a worker in a checkout of its own stands once in the list — under its coordinator, one step in — and so does every other agent",
+        Object.values(once.stands).every((count) => count === 1) && standsUnder(drawn, AWAY, LEAD) && standsUnder(drawn, WORKER, LEAD)
+          && once.home === null,
+        JSON.stringify({ once, drawn }),
+      );
+      ok(
+        "⑥ it is drawn as the worker in the coordinator's checkout is — a worker, its task and its coordinator on its second line — and its helper stands under it",
+        once.away?.role === "worker" && once.away.task === `t-${AWAY}` && once.away.lead !== "" && once.away.lead === once.worker?.lead
+          && once.helper === 2,
+        JSON.stringify(once),
+      );
+      ok(
+        "⑥ its checkout keeps its place on the list and its task's words, and is not counted as a checkout with no agent window",
+        once.listed.includes("/r/idle") && once.line === "제 작업 트리 과업" && Array.isArray(once.seatless) && !once.seatless.includes("/r/idle"),
+        JSON.stringify(once),
+      );
+      const went = await page.evaluate(({ away }) => {
+        const node = document.querySelector(`.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${away}"]:not(.is-crew):not(.is-history):not([data-sub])`);
+        const seen = [];
+        const real = window.focusAgentPane;
+        window.focusAgentPane = (...args) => { seen.push(args.slice(0, 3)); return Promise.resolve(); };
+        try {
+          node?.click();
+        } finally {
+          window.focusAgentPane = real;
+        }
+        return seen;
+      }, { away: AWAY });
+      ok(
+        "⑥ a press on that worker's row goes to its own pane, in its own checkout",
+        JSON.stringify(went) === JSON.stringify([["/r/idle", `tab-${AWAY}`, AWAY]]),
+        JSON.stringify(went),
+      );
+      await page.evaluate(async () => {
+        hideDefaultBranchWorkspaces = true;
+        await refreshWorktrees();
+        await window.__SETTLE__();
+      });
+      const alone = await read();
+      ok(
+        "⑥ with the coordinator's card off the list (the default branch hidden), the worker stands in its own card — still once",
+        !alone.listed.includes("/r/main") && alone.stands[AWAY] === 1 && alone.home?.role === "worker" && alone.away === null,
+        JSON.stringify(alone),
+      );
+      await page.evaluate(async () => {
+        hideDefaultBranchWorkspaces = false;
+        await refreshWorktrees();
+        await window.__SETTLE__();
+      });
     } finally {
       await page.close();
     }
