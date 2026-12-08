@@ -10,7 +10,7 @@ set windows-shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 # 않도록 zerocode-shell을 제외하고, 창은 shell-lint/shell-test 단계가 따로
 # 게이트한다.
 # The small source/runner checks answer before the Rust builds start.
-verify: pii-check fmt-check package-runner-test quality-runner-test window-runner-test lint doc test shell-lint shell-test tools-test swift-test settings-browser-test window-browser-test profile-browser-test browser-observation-test browser-door-test knowledge-browser-test win-check-if-available
+verify: pii-check fmt-check package-runner-test quality-runner-test window-runner-test lint doc test shell-lint shell-test tools-test swift-test settings-browser-test window-browser-test profile-browser-test browser-observation-test browser-door-test knowledge-browser-test bots-browser-test win-check-if-available
 
 # The re-entry gate for private values (3.9 s over 1,687 tracked files, the
 # median of 3 on an idle machine): a home directory, an office address, a
@@ -204,6 +204,9 @@ browser-door-test:
 # red for four days after t-2931 (2026-09-07 → 09-11) and nobody saw it.
 knowledge-browser-test:
     node ui/tests/test-knowledge-graph.mjs
+
+bots-browser-test:
+    node ui/tests/bots.mjs
 
 # The long-form Computer Use bench's page, fake desk and oracle in Chromium,
 # without a model (t-37883): a scripted hand through the desktop verbs passes,
