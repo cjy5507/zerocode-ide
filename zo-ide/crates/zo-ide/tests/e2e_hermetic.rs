@@ -5723,9 +5723,25 @@ async fn e2e_compact_after_ctrl_o_says_what_it_did_under_the_conversation_drawn_
 /// The line `/context` typed during a turn says until the turn ends.
 const CONTEXT_WAITS: &str = "runs when this turn ends";
 
-/// The labels rows of the `/context` breakdown begin with, first to last
-/// (`ConversationRuntime::context_breakdown_report`).
-const CONTEXT_BREAKDOWN: [&str; 4] = ["In use", "Ladder", "Auto compact", "Headroom"];
+/// The rows of the `/context` breakdown in these sessions, title to last
+/// (`ConversationRuntime::context_breakdown_report`), each `#` a figure. The
+/// compaction window is not the model's, so the row naming it stands; no
+/// reminder waits and no memory recall is set up, so neither of their rows
+/// does; auto-compaction is on.
+const CONTEXT_BREAKDOWN: [&str; 12] = [
+    "Context",
+    "  Window             # tokens",
+    "  In use             # (#%)",
+    "    System prompt    #",
+    "    Messages         # · # messages",
+    "  Compaction window  # tokens (ladder % of this; In use % of Window)",
+    "  Ladder",
+    "    Microcompact     # (#%)",
+    "    State distill    # (#%)",
+    "    Warn             # (#%)",
+    "    Auto compact     # (#%)",
+    "  Headroom           # until auto-compact",
+];
 
 /// `/context` typed while a held command keeps the turn going — after ctrl+o
 /// turned the view, when `turn_the_view` says so — and the capture once the
@@ -5785,17 +5801,43 @@ fn rows_holding(rows: &[String], needles: &[&str]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// The `/context` breakdown stands once on `rows`, whole and in order, under
-/// row `under`. A row is found by the label it begins with: "In use" stands
-/// in the words of another row too.
-fn breakdown_stands_once_under(rows: &[String], under: usize) -> bool {
-    let breakdown: Vec<Vec<usize>> = CONTEXT_BREAKDOWN
-        .iter()
-        .map(|label| rows.iter().enumerate().filter(|(_, row)| row.trim_start().starts_with(label)).map(|(at, _)| at).collect())
-        .collect();
-    breakdown.iter().all(|at| at.len() == 1)
-        && under < breakdown[0][0]
-        && breakdown.windows(2).all(|pair| pair[0][0] < pair[1][0])
+/// Whether `row` reads as `shape`, each `#` in it a figure as the breakdown
+/// writes one: a count, or past a thousand its thousands to a tenth and a
+/// `k` (`format_kilo_tokens`).
+fn row_has_shape(row: &str, shape: &str) -> bool {
+    let mut rest = row;
+    for (at, words) in shape.split('#').enumerate() {
+        if at > 0 {
+            let whole = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            if whole == 0 {
+                return false;
+            }
+            rest = &rest[whole..];
+            if let Some(tenth) = rest.strip_prefix('.') {
+                let Some(after) = tenth.strip_prefix(|c: char| c.is_ascii_digit()).and_then(|kilo| kilo.strip_prefix('k')) else {
+                    return false;
+                };
+                rest = after;
+            }
+        }
+        let Some(after) = rest.strip_prefix(words) else {
+            return false;
+        };
+        rest = after;
+    }
+    rest.is_empty()
+}
+
+/// The row the `/context` breakdown's title stands on among `rows`, when
+/// every row of [`CONTEXT_BREAKDOWN`] stands there once, whole, in order and
+/// one under another.
+fn breakdown_at(rows: &[String]) -> Option<usize> {
+    let title = rows.iter().position(|row| row_has_shape(row, CONTEXT_BREAKDOWN[0]))?;
+    let once = CONTEXT_BREAKDOWN.iter().enumerate().all(|(n, shape)| {
+        let mut holding = rows.iter().enumerate().filter(|(_, row)| row_has_shape(row, shape)).map(|(at, _)| at);
+        holding.next() == Some(title + n) && holding.next().is_none()
+    });
+    once.then_some(title)
 }
 
 /// `/context` typed in a turn the view was turned in is answered under the
@@ -5815,7 +5857,7 @@ async fn e2e_context_typed_after_ctrl_o_is_answered_under_the_conversation_drawn
     assert!(
         view.len() == 1
             && answered.last().is_some_and(|answered| *answered < view[0])
-            && breakdown_stands_once_under(&transcript, view[0]),
+            && breakdown_at(&transcript).is_some_and(|title| view[0] < title),
         "the breakdown stands whole and once under the conversation drawn again: {transcript:#?}"
     );
     assert!(waits.is_empty(), "the line that said `/context` waited is not said again once it has run: {transcript:#?}");
@@ -5830,10 +5872,14 @@ async fn e2e_context_typed_mid_turn_is_answered_under_the_line_that_said_it_wait
     let (capture, typed_at) = context_typed_mid_turn(ROWS, false).await;
     dump_capture(&capture, "context-mid-turn");
     let transcript = settled_screen(&capture, ROWS).transcript();
-    let waits = &rows_holding(&transcript, &[CONTEXT_WAITS])[0];
+    let rows = rows_holding(&transcript, &[CONTEXT_WAITS, "the held command settled"]);
+    let (waits, answered) = (&rows[0], &rows[1]);
     assert!(
-        waits.len() == 1 && breakdown_stands_once_under(&transcript, waits[0]),
-        "the breakdown stands whole and once under the line that said it waited: {transcript:#?}"
+        waits.len() == 1
+            && answered.last().is_some_and(|answered| {
+                waits[0] < *answered && breakdown_at(&transcript).is_some_and(|title| *answered < title)
+            }),
+        "the breakdown stands whole and once under the answer, below the line that said it waited: {transcript:#?}"
     );
     assert_eq!(times_cleared(&capture[typed_at..]), 0, "nothing asked to draw the conversation again");
 }
