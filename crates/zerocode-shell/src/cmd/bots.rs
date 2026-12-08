@@ -642,6 +642,19 @@ const AUTOGEN_SHAPES: [&str; 6] = ["bloub", "cloud", "sprout", "pebble", "star",
 const AUTOGEN_PALETTES: [&str; 6] = ["emerald", "sky", "amber", "rose", "violet", "slate"];
 const AUTOGEN_WALL_TIMEOUT: Duration = Duration::from_secs(90);
 
+pub(crate) fn reserved_bot_ids(registry: &BotRegistry, routines: &[RoutineSpec]) -> Vec<String> {
+    let mut ids: Vec<_> = registry
+        .bots
+        .iter()
+        .map(|bot| &bot.id)
+        .chain(routines.iter().map(|routine| &routine.bot_id))
+        .cloned()
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 pub(crate) fn build_bot_autogen_prompt(
     idea: &str,
     locale: &str,
@@ -851,9 +864,15 @@ pub(crate) async fn bots_auto_generate_draft(
     let config_root = state.config_root().to_path_buf();
     let local_data_root = state.local_data_root().to_path_buf();
     let settings = state.settings().clone();
+    let routines: Vec<_> = state
+        .bots()
+        .routines_snapshot()
+        .into_iter()
+        .map(|routine| routine.spec)
+        .collect();
     tauri::async_runtime::spawn_blocking(move || {
         let registry = load_registry(&config_root).map_err(|_| "generation_failed")?;
-        let existing_ids: Vec<_> = registry.bots.into_iter().map(|bot| bot.id).collect();
+        let existing_ids = reserved_bot_ids(&registry, &routines);
         let settings = load_settings_resilient(&settings).document;
         let accounts = collect_accounts(&config_root, &local_data_root, &settings);
         let lineup = collect_lineup();

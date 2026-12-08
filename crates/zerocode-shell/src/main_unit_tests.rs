@@ -37565,10 +37565,13 @@ mod bots_autogen {
 
     use crate::cmd::bots::{
         AutoGenRoute, BotAccountOption, BotLineupModel, autogen_argv, build_bot_autogen_prompt,
-        parse_autogen_draft_json, resolve_autogen_main_route,
+        parse_autogen_draft_json, reserved_bot_ids, resolve_autogen_main_route,
     };
     use zerocode_core::bots::model::validate_bot_id;
-    use zerocode_core::bots::{BotProvider, MAX_BOT_ID_LEN, MAX_ROLE_BYTES, RoleDocument};
+    use zerocode_core::bots::{
+        BotProvider, BotRegistry, MAX_BOT_ID_LEN, MAX_ROLE_BYTES, MIN_INTERVAL_MS, RoleDocument,
+        RoutineSpec,
+    };
 
     const FENCED_DRAFT: &str = r##"```json
 {"id":"Bot Reviewer","name":"Reviewer","summary":"Reviews changes.","shape":"star","palette":"sky","role_md":"# Identity\nReview the author's changes."}
@@ -37642,6 +37645,24 @@ mod bots_autogen {
             (draft.generated_by_agent.as_str(), draft.generated_by_model),
             ("claude", None)
         );
+    }
+
+    #[test]
+    fn generated_drafts_do_not_reuse_bot_ids_kept_by_routines() {
+        let registry = BotRegistry::default();
+        let routine = |id: &str| RoutineSpec {
+            id: id.to_string(),
+            bot_id: "bot-change-reviewer".to_string(),
+            channel_id: "ch-main".to_string(),
+            prompt: "Review changes.".to_string(),
+            interval_ms: MIN_INTERVAL_MS,
+            enabled: true,
+        };
+        let ids = reserved_bot_ids(&registry, &[routine("review-first"), routine("review-next")]);
+        assert_eq!(ids, ["bot-change-reviewer"]);
+        let raw = FENCED_DRAFT.replace("Bot Reviewer", "bot-change-reviewer");
+        let draft = parse_autogen_draft_json(&raw, &ids, &default_route()).unwrap();
+        assert_eq!(draft.id, "bot-change-reviewer-2");
     }
 
     #[test]
