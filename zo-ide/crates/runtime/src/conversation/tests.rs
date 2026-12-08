@@ -198,13 +198,13 @@ fn read_file_fingerprint_preserves_line_window() {
 /// held for the guard's lifetime: the store is re-read mid-`run_turn` after
 /// every tool batch, so a scoped set/restore around setup would not cover the
 /// reads that matter.
-struct HermeticTodoStore {
+pub(super) struct HermeticTodoStore {
     _lock: std::sync::MutexGuard<'static, ()>,
     prior: Option<std::ffi::OsString>,
 }
 
 impl HermeticTodoStore {
-    fn pin() -> Self {
+    pub(super) fn pin() -> Self {
         let lock = crate::test_env_lock();
         let prior = std::env::var_os("ZO_TODO_STORE");
         let nanos = std::time::SystemTime::now()

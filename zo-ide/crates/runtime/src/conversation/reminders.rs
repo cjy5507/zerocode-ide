@@ -303,12 +303,15 @@ where
         }
         // A turn notice the transcript holds the turn's copy of is left out:
         // told again mid-turn it reads as news, and a model told a second time
-        // that the person interrupted stopped its work (t-165465).
+        // that the person interrupted stopped its work (t-165465). An isolated
+        // VERIFY leg is told none: they belong to the conversation it must not
+        // see, and a copy written there would land behind the turn's own once
+        // the leg ends (t-166893).
         let (told, untold): (Vec<&TurnNotice>, Vec<&TurnNotice>) = self
             .turn_notices
             .iter()
             .filter(|notice| reminders.contains(&notice.text))
-            .partition(|notice| self.transcript_tells(notice));
+            .partition(|notice| self.turn_notices_withheld || self.transcript_tells(notice));
         let told: Vec<String> = told.into_iter().map(|notice| notice.text.clone()).collect();
         let untold: Vec<String> = untold.into_iter().map(|notice| notice.text.clone()).collect();
         // Session-scope recall dedup at the one choke point both the sync and
@@ -496,7 +499,8 @@ where
     /// with its request, gone with a swapped session — is told by the next
     /// request, once (t-166598); so is a copy a full compaction keeps in its
     /// tail under a new number, unless the newest reminder message says it.
-    /// Set again, it is told again.
+    /// Set again, it is told again. An isolated VERIFY leg is told none, and
+    /// one set while the leg runs is told after it (t-166893).
     pub fn set_turn_notice(&mut self, prefix: &str, notice: Option<&str>) {
         self.hold_turn_notice(prefix, notice, false);
     }

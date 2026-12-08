@@ -1694,6 +1694,9 @@ struct DeepSubturnPermissionGuard<'a, C, T> {
     /// Detached parent steering queue during an isolated VERIFY subturn so
     /// user/IDE steers never hijack the read-only verifier and survive in Drop.
     saved_steering: Option<(crate::SteeringQueue, super::WindowNotices)>,
+    /// `Some(prior)` when an isolated VERIFY leg withheld the turn notices;
+    /// Drop puts the prior back.
+    saved_turn_notices_withheld: Option<bool>,
 }
 
 impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
@@ -1754,6 +1757,11 @@ impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
             .then(|| std::mem::replace(&mut runtime.session.messages, Arc::new(Vec::new())));
         let saved_steering = (client == SubturnClient::Verify)
             .then(|| (std::mem::take(&mut runtime.steering), std::mem::take(&mut runtime.window_notices)));
+        // The turn's notices are that conversation too. They stay set, with
+        // the places that told them, and the leg's requests leave them out
+        // (t-166893).
+        let saved_turn_notices_withheld = (client == SubturnClient::Verify)
+            .then(|| std::mem::replace(&mut runtime.turn_notices_withheld, true));
         let message_start = runtime.session.messages.len();
         let swapped = swap.is_some().then_some(client);
         // A leg on its own client is a model switch the router never saw:
@@ -1812,6 +1820,7 @@ impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
             saved_phase_tool_block,
             saved_max_iterations,
             saved_steering,
+            saved_turn_notices_withheld,
         }
     }
 }
@@ -1866,6 +1875,9 @@ impl<C, T> Drop for DeepSubturnPermissionGuard<'_, C, T> {
         self.runtime.deep_subturn_depth = self.runtime.deep_subturn_depth.saturating_sub(1);
         if let Some(prior) = self.saved_steering.take() {
             (self.runtime.steering, self.runtime.window_notices) = prior;
+        }
+        if let Some(prior) = self.saved_turn_notices_withheld.take() {
+            self.runtime.turn_notices_withheld = prior;
         }
         if let Some(mut prior) = self.saved_isolated_messages.take() {
             let leg_messages =
@@ -8456,5 +8468,268 @@ mod tests {
         // Whatever the ambient repo state, the call must resolve to a Vec (never
         // hang, never panic) when awaited from the async context.
         let _snapshot: Vec<String> = changed_files_snapshot_async().await;
+    }
+
+    /// An isolated VERIFY leg and the turn's notices (t-166893).
+    mod verify_leg_notices {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+
+        use super::*;
+        use crate::conversation::{ApiRequest, AssistantEvent, RuntimeError, StaticToolExecutor};
+        use crate::message_stream::types::BlockId;
+        use crate::permission::{
+            PermissionDecision as AsyncPermissionDecision, PermissionError,
+            PermissionRequest as AsyncPermissionRequest,
+        };
+        use crate::session::Session;
+
+        const OPENING: &str = "[zo:test-opening-notice]";
+        const PLAIN: &str = "[zo:test-turn-notice]";
+        const LATE: &str = "[zo:test-late-notice]";
+        const REJECT: &str = r#"{"accepted":false,"issues":["the empty input is not handled"],"evidence":"read the diff"}"#;
+        const PLAN: &str = r#"[{"content":"handle the empty input","activeForm":"Handling the empty input","status":"in_progress"}]"#;
+
+        /// The way the leg goes.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Leg {
+            /// The plan joins the reminder set in the leg: EXEC wrote the plan,
+            /// so the turn has it in view, and the verifier has not.
+            PlanJoins,
+            /// Six inspections: the leg outgrows the dedupe window.
+            Long,
+            /// The verifier fails at its second request, and the main model
+            /// verifies in its place.
+            Fails,
+        }
+
+        #[derive(Clone, Copy)]
+        enum Model {
+            Main,
+            Verifier,
+        }
+
+        struct NoopApiClient;
+        impl ApiClient for NoopApiClient {
+            fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                Ok(vec![AssistantEvent::MessageStop])
+            }
+        }
+
+        /// A model that keeps every request it is sent and answers it as
+        /// [`answer`] says.
+        struct Scripted {
+            sent: Arc<Mutex<Vec<ApiRequest>>>,
+            model: Model,
+            leg: Leg,
+        }
+        impl AsyncApiClient for Scripted {
+            fn stream_async<'a>(
+                &'a self,
+                request: ApiRequest,
+                _render_tx: mpsc::Sender<RenderBlock>,
+                _text_block_id: BlockId,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>> {
+                let mut sent = self.sent.lock().expect("requests");
+                let answer = answer(self.model, self.leg, sent.len());
+                sent.push(request);
+                Box::pin(async move { answer })
+            }
+        }
+
+        struct DenyAsyncPrompter;
+        impl AsyncPermissionPrompter for DenyAsyncPrompter {
+            fn decide<'a>(
+                &'a self,
+                _request: AsyncPermissionRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<AsyncPermissionDecision, PermissionError>> + Send + 'a>> {
+                Box::pin(async { Ok(AsyncPermissionDecision::Deny) })
+            }
+        }
+
+        /// The answer to the `n`th request `model` is sent in a turn whose leg
+        /// goes `leg`'s way.
+        fn answer(model: Model, leg: Leg, n: usize) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            let tool = |id: String, name: &str, input: String| AssistantEvent::ToolUse { id, name: name.to_string(), input };
+            let say = |text: &str| vec![AssistantEvent::TextDelta(text.to_string()), AssistantEvent::MessageStop];
+            let inspections = if leg == Leg::Long { 6 } else { 1 };
+            match model {
+                Model::Main => Ok(match n {
+                    0 => {
+                        let plan = (leg == Leg::PlanJoins).then(|| tool("plan".to_string(), "TodoWrite", "{}".to_string()));
+                        let write = r#"{"path":"src/notice.rs","content":"fn f() {}"}"#.to_string();
+                        plan.into_iter().chain([tool("write".to_string(), "write_file", write), AssistantEvent::MessageStop]).collect()
+                    }
+                    1 => say("implemented"),
+                    2 if leg == Leg::Fails => say(REJECT),
+                    // The repair attempt makes no edit, which ends the turn.
+                    _ => say("repaired"),
+                }),
+                Model::Verifier if n < inspections => {
+                    Ok(vec![tool(format!("probe-{n}"), "probe", format!(r#"{{"n":{n}}}"#)), AssistantEvent::MessageStop])
+                }
+                Model::Verifier if leg == Leg::Fails => Err(RuntimeError::new("api failed after 6 attempts: no verdict")),
+                Model::Verifier => Ok(say(REJECT)),
+            }
+        }
+
+        /// How many copies of `notice` the reminder messages of `messages` hold.
+        fn copies(messages: &[ConversationMessage], notice: &str) -> usize {
+            let copy = crate::convert_messages::wrap_reminder(notice);
+            messages
+                .iter()
+                .filter(|message| message.role == MessageRole::System)
+                .flat_map(|message| message.blocks.iter())
+                .filter(|block| matches!(block, ContentBlock::Text { text } if *text == copy))
+                .count()
+        }
+
+        fn carries_plan(request: &ApiRequest) -> bool {
+            let prefix = crate::conversation::TODO_PROGRESS_REMINDER_PREFIX;
+            request.messages.iter().any(|message| {
+                message.role == MessageRole::System
+                    && message.blocks.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains(prefix)))
+            })
+        }
+
+        fn notices() -> [String; 2] {
+            [
+                format!("{OPENING} <system-reminder>the person stopped the work</system-reminder>"),
+                format!("{PLAIN} <system-reminder>a mail line</system-reminder>"),
+            ]
+        }
+
+        /// One auto turn that tells an opening notice and a plain one, whose
+        /// isolated VERIFY leg goes `leg`'s way and rejects the change, and
+        /// whose repair attempt makes no edit. The leg's requests carry
+        /// neither notice; every request on the main model, the repair
+        /// attempt's among them, carries the one copy the turn wrote; and the
+        /// transcript holds that copy alone.
+        #[allow(clippy::await_holding_lock)] // the guards keep sibling tests off the quota and env state for the whole turn
+        async fn check(leg: Leg) {
+            let _quota_serial = api::quota::rate_limit_test_guard();
+            api::quota::isolate_rate_limit_state_for_tests();
+            ConversationRuntime::<NoopApiClient, StaticToolExecutor>::set_quota_preflight_clean_for_this_thread();
+            let _store = crate::conversation::tests::HermeticTodoStore::pin();
+            let store = std::env::var_os("ZO_TODO_STORE").map(std::path::PathBuf::from).expect("a pinned store");
+            if leg == Leg::PlanJoins {
+                std::fs::write(&store, PLAN).expect("the plan");
+            }
+            let to_main = Arc::new(Mutex::new(Vec::new()));
+            let to_verifier = Arc::new(Mutex::new(Vec::new()));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                NoopApiClient,
+                StaticToolExecutor::new()
+                    .register("write_file", |_| Ok(r#"{"filePath":"src/notice.rs"}"#.to_string()))
+                    .register("TodoWrite", |_| Ok("{}".to_string()))
+                    .register("probe", |_| Ok("probed".to_string())),
+                crate::PermissionPolicy::new(PermissionMode::WorkspaceWrite)
+                    .with_tool_requirement("write_file", PermissionMode::WorkspaceWrite)
+                    .with_tool_requirement("TodoWrite", PermissionMode::ReadOnly)
+                    .with_tool_requirement("probe", PermissionMode::ReadOnly),
+                vec!["system".to_string()],
+            )
+            .with_async_api_client(Arc::new(Scripted { sent: Arc::clone(&to_main), model: Model::Main, leg }));
+            runtime.set_deep_verify_client(Some((
+                Arc::new(Scripted { sent: Arc::clone(&to_verifier), model: Model::Verifier, leg }),
+                "cross-verifier-model".to_string(),
+            )));
+            runtime.set_deep_gate(Some(DeepGateConfig { mode: DeepMode::Reactive, check_command: None, max_attempts: 2 }));
+            runtime.set_verify_intent(RouteTaskIntent::Design);
+            runtime.session.push_user_text("earlier").expect("an earlier turn");
+            let done = ConversationMessage::assistant(vec![ContentBlock::Text { text: "done".to_string() }]);
+            runtime.session.push_message(done).expect("its answer");
+            let notices = notices();
+            runtime.set_turn_opening_notice(OPENING, Some(&notices[0]));
+            runtime.set_turn_notice(PLAIN, Some(&notices[1]));
+            let (render_tx, mut render_rx) = mpsc::channel(64);
+            let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
+            runtime
+                .run_auto_turn_streaming("handle the empty input", Vec::new(), render_tx, Arc::new(DenyAsyncPrompter))
+                .await
+                .expect("the auto turn");
+            let _ = std::fs::remove_file(&store);
+            let to_main: &[ApiRequest] = &to_main.lock().expect("requests");
+            let to_verifier: &[ApiRequest] = &to_verifier.lock().expect("requests");
+            match leg {
+                Leg::PlanJoins => assert!(to_verifier.iter().any(carries_plan), "the plan joins in the leg"),
+                Leg::Long => assert!(
+                    to_verifier.last().is_some_and(|request| request.messages.len() > 12),
+                    "the leg outgrows the dedupe window"
+                ),
+                Leg::Fails => assert_eq!(to_verifier.len(), 2, "the verifier fails at its second request"),
+            }
+            let main_requests = if leg == Leg::Fails { 4 } else { 3 };
+            assert_eq!(to_main.len(), main_requests, "EXEC's two, the main model's verification in a failed leg's place, the repair");
+            for notice in &notices {
+                for request in to_verifier {
+                    assert_eq!(copies(&request.messages, notice), 0, "{leg:?}: the verifier was told {notice}");
+                }
+                for request in to_main {
+                    assert_eq!(copies(&request.messages, notice), 1, "{leg:?}: a request on the main model holds {notice}");
+                }
+                assert_eq!(copies(&runtime.session.messages, notice), 1, "{leg:?}: the transcript holds {notice}");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_isolated_verify_leg_the_plan_joins_in_tells_no_turn_notice() {
+            Box::pin(check(Leg::PlanJoins)).await;
+        }
+
+        #[tokio::test]
+        async fn an_isolated_verify_leg_past_the_dedupe_window_tells_no_turn_notice() {
+            Box::pin(check(Leg::Long)).await;
+        }
+
+        #[tokio::test]
+        async fn an_isolated_verify_leg_that_fails_tells_no_turn_notice() {
+            Box::pin(check(Leg::Fails)).await;
+        }
+
+        /// The leg sets nothing aside: the turn's notices keep the places that
+        /// told them, and one set while the leg runs — as a turn note landing
+        /// there is, through `install_turn_note` — is told after it, once.
+        #[test]
+        fn a_turn_notice_set_in_an_isolated_leg_is_told_after_it_and_the_told_places_stay() {
+            let [stop, mail] = notices();
+            let late = format!("{LATE} <system-reminder>a judgment that landed in the leg</system-reminder>");
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                NoopApiClient,
+                StaticToolExecutor::new(),
+                crate::PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+                vec!["system".to_string()],
+            );
+            runtime.session.push_user_text("earlier").expect("an earlier turn");
+            let done = ConversationMessage::assistant(vec![ContentBlock::Text { text: "done".to_string() }]);
+            runtime.session.push_message(done).expect("its answer");
+            runtime.session.push_user_text("go").expect("the turn's message");
+            runtime.set_turn_opening_notice(OPENING, Some(&stop));
+            runtime.set_turn_notice(PLAIN, Some(&mail));
+            runtime.build_request(None).expect("the turn's first request");
+            let told = format!("{:?}", runtime.turn_notices);
+            {
+                let guard = DeepSubturnPermissionGuard::new(
+                    &mut runtime,
+                    PermissionMode::ReadOnly,
+                    SubturnClient::Verify,
+                    DeepSubturnPhase::Verify,
+                );
+                guard.runtime.session.push_user_text("verify the diff").expect("the leg's packet");
+                guard.runtime.set_turn_notice(LATE, Some(&late));
+                let request = guard.runtime.build_request(None).expect("the leg's request");
+                for notice in [&stop, &mail, &late] {
+                    assert_eq!(copies(&request.messages, notice), 0, "the leg was told {notice}");
+                }
+            }
+            assert_eq!(format!("{:?}", &runtime.turn_notices[..2]), told, "the told places stay");
+            let request = runtime.build_request(None).expect("the first request after the leg");
+            for notice in [&stop, &mail, &late] {
+                assert_eq!(copies(&request.messages, notice), 1, "after the leg: {notice}");
+            }
+        }
     }
 }

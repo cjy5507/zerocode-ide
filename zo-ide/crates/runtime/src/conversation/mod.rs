@@ -751,6 +751,9 @@ pub struct ConversationRuntime<C, T> {
     /// the message that told it. One the transcript still holds is not written
     /// again until it is set anew, however long the turn runs.
     turn_notices: Vec<reminders::TurnNotice>,
+    /// Set while an isolated VERIFY leg runs: its requests carry none of the
+    /// turn notices and mark none of them told (t-166893).
+    turn_notices_withheld: bool,
     /// Slugs of memory entries whose full body is already persisted in this
     /// session's transcript. A re-appearing entry collapses to a pointer line
     /// at the absorb seam, since its body is still in context. Derived from
@@ -2003,6 +2006,7 @@ where
             system_prompt: Arc::from(system_prompt),
             transient_reminders,
             turn_notices: Vec::new(),
+            turn_notices_withheld: false,
             recalled_memory_slugs,
             recall_withheld_gateways: HashSet::new(),
             verified_state: crate::verified_state::VerifiedStateLedger::new(),
