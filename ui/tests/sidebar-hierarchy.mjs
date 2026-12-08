@@ -631,6 +631,7 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
           label: node.getAttribute("aria-label") ?? "",
           depth: Number(node.dataset.depth ?? -1),
           ancestry: node.classList.contains("is-ancestry"),
+          asking: node.classList.contains("is-asking"),
         };
       }, { away: AWAY });
       const open = await read();
@@ -653,6 +654,36 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         "⑧ with the coordinator's lineage folded, the worker that waits for an answer still stands under it, saying so",
         folded !== null && folded.word === "답 기다림" && !folded.ancestry,
         JSON.stringify(folded),
+      );
+      // (review I4) the pane asks the person itself — its own hook says so — and then the question is answered.
+      const hook = (state) => page.evaluate(async ({ away, state }) => {
+        window.__TELL__("hook:agent", { term: away, state, agent: "claude", session: `s-${away}`, model: "claude-opus-5-5" });
+        await window.__SETTLE__();
+      }, { away: AWAY, state });
+      await hook("needs-attention");
+      const attention = await read();
+      await hook("done");
+      const again = await read();
+      await page.evaluate(async ({ away }) => {
+        window.__LEDGER__ = window.__LEDGER__.map((row) => (row.term === away ? { ...row, asking: false } : row));
+        for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: Date.now() });
+        for (let tries = 0; tries < 80 && paneLedger.get(away)?.asking !== false; tries += 1) {
+          await new Promise((done) => setTimeout(done, 25));
+        }
+        await window.__SETTLE__();
+      }, { away: AWAY });
+      const answered = await read();
+      const said = await page.evaluate(() => ({ attention: bucketWord("attention"), asking: t("agent.crew.asking", "답 기다림") }));
+      ok(
+        "⑧ the pane asking the person itself says its own 「확인 필요」 before the question's 「답 기다림」, and says 「답 기다림」 again once it stops",
+        attention !== null && attention.word === said.attention && again !== null && again.word === said.asking && again.asking,
+        JSON.stringify({ attention, again }),
+      );
+      ok(
+        "⑧ once the question is answered the row says its own word again — not 「답 기다림」, not in the question's tone, not in its name",
+        answered !== null && answered.word !== "" && answered.word !== said.asking && !answered.asking
+          && answered.ink !== answered.you && !answered.label.includes(said.asking),
+        JSON.stringify(answered),
       );
     } finally {
       await page.close();
