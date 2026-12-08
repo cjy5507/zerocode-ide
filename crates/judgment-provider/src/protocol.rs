@@ -56,7 +56,7 @@ impl Provider {
             Protocol::GeminiDecisions => crate::gemini::decode(&self.model, questions, &body)?,
             Protocol::SystemOne => serde_json::from_slice(&body).map_err(|_| Refusal::Response)?,
         };
-        validate_answers(questions, &response)?;
+        validate_answers(questions, &response, self.protocol)?;
         let model = response
             .get("model")
             .and_then(Value::as_str)
@@ -167,7 +167,11 @@ fn probability(value: Option<&Value>) -> Result<f64, Refusal> {
         .ok_or(Refusal::Response)
 }
 
-fn validate_answers(questions: &Value, response: &Value) -> Result<(), Refusal> {
+fn validate_answers(
+    questions: &Value,
+    response: &Value,
+    protocol: Protocol,
+) -> Result<(), Refusal> {
     let usage = response
         .get("usage")
         .and_then(Value::as_object)
@@ -257,7 +261,13 @@ fn validate_answers(questions: &Value, response: &Value) -> Result<(), Refusal> 
             greatest = greatest.max(chance);
             expected += chance * index as f64;
         }
-        let tolerance = options.len() as f64 * 0.005 + 0.000_001;
+        let (step_tolerance, choice_gap) = match protocol {
+            Protocol::GeminiDecisions => (0.005, 0.005 + 0.000_001),
+            Protocol::SystemOne | Protocol::OpenaiJson | Protocol::OpenaiLogprobs => {
+                (0.000_051, 0.000_101)
+            }
+        };
+        let tolerance = options.len() as f64 * step_tolerance + 0.000_001;
         if (total - 1.0).abs() > tolerance {
             return Err(Refusal::Response);
         }
@@ -267,7 +277,7 @@ fn validate_answers(questions: &Value, response: &Value) -> Result<(), Refusal> 
                 .and_then(Value::as_str)
                 .ok_or(Refusal::Response)?;
             let chance = probability(probabilities.get(chosen))?;
-            if greatest - chance > 0.005 + 0.000_001 {
+            if greatest - chance > choice_gap {
                 return Err(Refusal::Response);
             }
         } else {
