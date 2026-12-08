@@ -3849,6 +3849,11 @@ mod tests {
             runtime::PermissionPolicy::new(PermissionMode::ReadOnly).with_tool_requirement(PROBE, PermissionMode::ReadOnly),
             vec![prompt],
         );
+        // The turns' traces go to a folder of the test's own: without a
+        // workspace the product roots them at the working folder, which under
+        // `cargo test` is this crate's (`tests/stray_dot_zo.rs`).
+        let traces = tempfile::tempdir().expect("a test folder");
+        conversation.set_workspace_cwd(traces.path().to_path_buf());
         let (mut sent, mut began) = (Vec::new(), 0);
         for (turn, setting) in settings.into_iter().enumerate() {
             sync(&mut conversation, setting);
