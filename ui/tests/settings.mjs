@@ -180,6 +180,7 @@ const JEV_SEATS = Object.freeze([
   Object.freeze({ id: "emulator", setting: "emulatorAction", modes: "off shadow on auto", recommended: "auto" }),
   Object.freeze({ id: "cover", setting: "jevCover", modes: "off shadow on auto", recommended: "auto" }),
   Object.freeze({ id: "stall", setting: "stallCause", modes: "off shadow on auto", recommended: "auto" }),
+  Object.freeze({ id: "loop_verdict", setting: "jevLoopVerdict", modes: "off shadow", recommended: "off" }),
   Object.freeze({ id: "placement", setting: "workerPlacement", modes: "off shadow on auto", recommended: "auto" }),
   Object.freeze({ id: "summon", setting: "summonChoice", modes: "off shadow on auto", recommended: "auto" }),
   Object.freeze({ id: "summon_difficulty", setting: "summonDifficulty", modes: "off shadow on auto", recommended: "auto" }),

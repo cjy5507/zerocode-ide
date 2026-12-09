@@ -12,6 +12,10 @@ pub fn default_questions(id: &str) -> Option<Vec<QuestionDefinition>> {
         (jev::EMULATOR.id, crate::screen_action::question_definitions),
         (jev::STALL.id, crate::stall_cause::question_definitions),
         (
+            jev::LOOP_VERDICT.id,
+            crate::loop_verdict::question_definitions,
+        ),
+        (
             jev::PLACEMENT.id,
             crate::worker_placement::question_definitions,
         ),

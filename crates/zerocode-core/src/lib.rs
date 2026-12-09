@@ -92,6 +92,7 @@ pub mod linear;
 pub mod live_hook_turns;
 pub mod localhost_label;
 pub mod login_renewal;
+pub mod loop_verdict;
 pub mod mcp_first_call;
 pub mod mermaid;
 pub mod notify;

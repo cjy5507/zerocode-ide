@@ -294,6 +294,7 @@ pub fn default_words(id: &str) -> Option<String> {
         (super::EMULATOR.id, crate::screen_action::rubric_words),
         (super::COVER.id, super::questions::cover_rubric_words),
         (super::STALL.id, crate::stall_cause::rubric_words),
+        (super::LOOP_VERDICT.id, crate::loop_verdict::rubric_words),
         (super::PLACEMENT.id, crate::worker_placement::rubric_words),
         (super::SUMMON.id, crate::summon_choice::rubric_words),
         (
@@ -522,6 +523,7 @@ mod tests {
             "emulator",
             "cover",
             "stall",
+            "loop_verdict",
             "placement",
             "summon",
             "summon_difficulty",

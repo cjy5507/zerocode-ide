@@ -45,6 +45,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::hook::{Activity, INPUT_KEYS, Phase, tool_name_in_parsed};
+use crate::loop_verdict::{LoopVerdictFacts, Trace, rework_alone_pauses};
 use crate::payload::HookPayload;
 
 /// Tool calls between two forced checkpoints. Two hundred: the activity ring's
@@ -235,6 +236,16 @@ impl Code {
             Self::ReworkLoop | Self::TaskBudgetNear | Self::DayBudgetNear => Verdict::Pause,
             Self::TaskBudgetStop | Self::DayBudgetStop => Verdict::Stop,
         }
+    }
+
+    /// Whether this fact is a budget a person set — the one kind no reading
+    /// of a loop ([`crate::loop_verdict`]) may soften.
+    #[must_use]
+    pub const fn is_cap(self) -> bool {
+        matches!(
+            self,
+            Self::TaskBudgetNear | Self::DayBudgetNear | Self::TaskBudgetStop | Self::DayBudgetStop
+        )
     }
 
     /// The word this code is serialized as — what a row and a screen key on.
@@ -475,6 +486,10 @@ pub struct StepBook {
     /// The latest calls, newest last: whether each redid something or failed.
     window: VecDeque<bool>,
     rework_in_window: u32,
+    /// The same calls as the loop reading counts them. Written beside the
+    /// window and read by nothing in [`Self::judge`]: what it holds cannot
+    /// move a verdict.
+    trace: Trace,
     /// What each of the latest model calls cost, in dollars, newest last.
     costs: VecDeque<f64>,
     spent_usd: f64,
@@ -490,14 +505,21 @@ impl StepBook {
     /// gate reads.
     pub fn note_activity(&mut self, activity: &Activity, payload: &str) {
         match activity.phase {
-            Phase::Started => self.note_call(payload),
-            Phase::Failed => self.note_failure(),
+            Phase::Started => {
+                let repeat = self.note_call(payload);
+                self.trace.note_call(activity, repeat);
+            }
+            Phase::Failed => {
+                self.note_failure();
+                self.trace.note_failure();
+            }
             Phase::Prompted => self.last_call = None,
             Phase::Finished | Phase::Stopped => {}
         }
     }
 
-    fn note_call(&mut self, payload: &str) {
+    /// One call counted; whether it repeated the one before it.
+    fn note_call(&mut self, payload: &str) -> bool {
         self.steps = self.steps.saturating_add(1);
         self.since_checkpoint = self.since_checkpoint.saturating_add(1);
         let print = call_print(payload);
@@ -512,6 +534,7 @@ impl StepBook {
                 self.rework_in_window -= 1;
             }
         }
+        repeat
     }
 
     /// The call that just failed was rework, whether or not it repeated one.
@@ -694,6 +717,22 @@ impl StepBook {
             reasons,
             metrics: self.metrics(),
         }
+    }
+
+    /// The counts a loop reading would be asked on ([`crate::loop_verdict`]),
+    /// for `rule`, a judgment of this book — and only when the rework rule
+    /// alone holds it at a pause ([`crate::loop_verdict::rework_alone_pauses`]):
+    /// a normal turn, a checkpoint, a stop and a pause with a person's budget
+    /// among its reasons all give `None`, so nothing is asked about them.
+    ///
+    /// Pure: it reads the book and changes neither it nor the judgment, and a
+    /// caller that never calls it sees every verdict as it was.
+    #[must_use]
+    pub fn loop_facts(&self, rule: &Judgement) -> Option<LoopVerdictFacts> {
+        if !rework_alone_pauses(rule) {
+            return None;
+        }
+        Some(self.trace.facts(rule.metrics.rework_permille?))
     }
 }
 
