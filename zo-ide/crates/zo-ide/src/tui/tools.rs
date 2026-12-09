@@ -1053,10 +1053,18 @@ impl ToolOutcomeKind {
 /// comment; a last piece cut out of `$(…)` or backticks; and a search behind
 /// `&&` and a command other than `cd` — that command may have ended 1 in
 /// silence, and the search never ran (a `cd` that fails says so on stderr).
+/// Two more of the same kind (t-169435). Under `set -e` the shell ends at the
+/// first command that fails: a `set -` whose letters have an `e` (`set -e`,
+/// `set -eu`), or the word `errexit`. And the rules cut the `&` of `2>&1` and
+/// `&>file` as they cut the one that sends a command to the background, so
+/// the way back from the search goes on through an `&` to what stands before
+/// it — a search behind `a && b &` stays a failed step with it.
 #[must_use]
 pub(super) fn search_found_nothing(command: &str, exit_code: i32, stderr: &str) -> bool {
     let comment = command.match_indices('#').any(|(at, _)| at == 0 || command.as_bytes()[at - 1].is_ascii_whitespace());
-    if exit_code != 1 || !stderr.is_empty() || command.contains("pipefail") || command.contains("\\\n") || comment {
+    let errexit = command.contains("errexit")
+        || command.match_indices("set -").any(|(at, set)| command[at + set.len()..].bytes().take_while(u8::is_ascii_alphabetic).any(|flag| flag == b'e'));
+    if exit_code != 1 || !stderr.is_empty() || command.contains("pipefail") || command.contains("\\\n") || comment || errexit {
         return false;
     }
     let pieces = runtime::bash_validation::split_command_segments(command);
@@ -1073,15 +1081,15 @@ pub(super) fn search_found_nothing(command: &str, exit_code: i32, stderr: &str) 
         _ => return false,
     }
     // Back from the search, by what stands between the pieces of the
-    // command: a pipe goes on, and so does `&&` behind a `cd`; `;`, a
-    // newline, `||` and `&` end the list the search ended.
+    // command: a pipe goes on, and so do an `&` and `&&` behind a `cd`; `;`,
+    // a newline and `||` end the list the search ended.
     let at = |piece: &str| piece.as_ptr().addr() - command.as_ptr().addr();
     let mut next = last;
     for &piece in before.iter().rev() {
         match command[at(piece) + piece.len()..at(next)].trim() {
-            "|" => {}
+            "|" | "&" => {}
             "&&" if piece.split_whitespace().next() == Some("cd") => {}
-            ";" | "" | "||" | "&" => break,
+            ";" | "" | "||" => break,
             _ => return false,
         }
         next = piece;
