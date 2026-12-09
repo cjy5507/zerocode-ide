@@ -20,8 +20,9 @@ pub(super) const WRAPPER_COMMANDS: &[&str] = &[
 /// either one marks (t-169208). The first is this function's reading from
 /// before (`operators_first_read`): a quote ends at its next quote letter
 /// not right after a backslash, so it reads `'it'\''s'`, `'a\'` and `"a\\"`
-/// as still open, and a `\"` or an apostrophe in a comment as opening a
-/// quote. The second reads quotes and comments as the shell does
+/// as still open, and a `\"` or an apostrophe in a comment or in a
+/// here-document's body as opening a quote. The second reads quotes,
+/// comments and here-document bodies as the shell does
 /// (`add_operators_the_shell_reads`). It only adds cuts: a rule that judges
 /// the pieces gets every piece it got before, cut finer where the two
 /// readings part.
@@ -69,12 +70,16 @@ fn operators_first_read(command: &str) -> Vec<bool> {
 }
 
 /// Marks in `cut` the operators the shell reads in `command`, and clears
-/// none: `&`, `|`, `;` and newline outside quotes and comments. Nothing
-/// escapes inside single quotes; a backslash keeps the letter after it inside
-/// `$'…'`, inside double quotes and outside quotes. A comment runs from a
-/// word's first `#` to the end of its line.
+/// none: `&`, `|`, `;` and newline outside quotes, comments and
+/// here-document bodies. Nothing escapes inside single quotes; a backslash
+/// keeps the letter after it inside `$'…'`, inside double quotes and outside
+/// quotes. A comment runs from a word's first `#` to the end of its line, and
+/// a here-document's body from the line after its `<<` to the line that is
+/// its end word.
 fn add_operators_the_shell_reads(command: &str, cut: &mut [bool]) {
     let bytes = command.as_bytes();
+    // The end words of the here-documents opened on the line being read.
+    let mut ends: Vec<(Vec<u8>, bool)> = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
@@ -94,9 +99,21 @@ fn add_operators_the_shell_reads(command: &str, cut: &mut [bool]) {
                     i += 1;
                 }
             }
-            b'&' | b'|' | b';' | b'\n' => {
+            b'<' if bytes.get(i + 1) == Some(&b'<') => i = here_document(bytes, i + 2, &mut ends),
+            b'&' | b'|' | b';' => {
                 cut[i] = true;
                 i += 1;
+            }
+            b'\n' => {
+                cut[i] = true;
+                i += 1;
+                for (end, tabs) in ends.drain(..) {
+                    i = body_end(bytes, i, &end, tabs);
+                    if i < bytes.len() {
+                        cut[i] = true;
+                        i += 1;
+                    }
+                }
             }
             _ => i += 1,
         }
@@ -113,6 +130,70 @@ fn quote_end(bytes: &[u8], mut at: usize, quote: u8, escapes: bool) -> usize {
             b if b == quote => return at + 1,
             _ => at += 1,
         }
+    }
+    bytes.len()
+}
+
+/// Reads the end word of the here-document whose `<<` ends before `at` into
+/// `ends`, and returns where the word ends. The word is its letters with
+/// quotes and backslashes taken off, and `<<-` takes the leading tabs off the
+/// body's lines. A here-string (`<<<`) has no body.
+fn here_document(bytes: &[u8], mut at: usize, ends: &mut Vec<(Vec<u8>, bool)>) -> usize {
+    if bytes.get(at) == Some(&b'<') {
+        return at + 1;
+    }
+    let tabs = bytes.get(at) == Some(&b'-');
+    if tabs {
+        at += 1;
+    }
+    while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    let start = at;
+    while at < bytes.len()
+        && !matches!(
+            bytes[at],
+            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')'
+        )
+    {
+        at = match bytes[at] {
+            b'\\' => at + 2,
+            b'\'' => quote_end(bytes, at + 1, b'\'', false),
+            b'"' => quote_end(bytes, at + 1, b'"', true),
+            _ => at + 1,
+        };
+    }
+    let at = at.min(bytes.len());
+    let end: Vec<u8> = bytes[start..at]
+        .iter()
+        .copied()
+        .filter(|b| !matches!(b, b'\'' | b'"' | b'\\'))
+        .collect();
+    if !end.is_empty() {
+        ends.push((end, tabs));
+    }
+    at
+}
+
+/// Where the body of a here-document that starts at `at` ends: at the
+/// newline after its line that is its `end` word (with the line's leading
+/// tabs taken off first when `tabs`), or at the command's end.
+fn body_end(bytes: &[u8], mut at: usize, end: &[u8], tabs: bool) -> usize {
+    while at < bytes.len() {
+        let line_end = bytes[at..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |n| at + n);
+        let line = &bytes[at..line_end];
+        let lead = if tabs {
+            line.iter().take_while(|&&b| b == b'\t').count()
+        } else {
+            0
+        };
+        if line[lead..] == *end {
+            return line_end;
+        }
+        at = line_end + 1;
     }
     bytes.len()
 }
