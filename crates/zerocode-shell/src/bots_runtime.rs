@@ -866,7 +866,7 @@ impl BotsRuntime {
         if !ends_chain {
             return Ok(None);
         }
-        if !stopped.iter().any(|bot| bot == bot_id) {
+        if !stopped.iter().any(|bot| bot.as_str() == bot_id) {
             stopped.push(bot_id.to_string());
         }
         let waiting: Vec<String> = state
