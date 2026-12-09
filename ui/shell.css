@@ -8280,7 +8280,13 @@ body.is-dragging-pane {
    * 1440 px window nine 115 px tabs with one letter of name each. */
   flex: 0 1 auto;
   min-width: var(--tab-min-width);
-  max-width: min(var(--tab-max-width), max(var(--tab-min-width), calc(100% - var(--tab-fade) * 2)));
+  /* A definite cap, no percentage. `.tab-list` is `flex: 0 1 auto`, and a `%`
+   * in a child's max-width is indefinite while the list is sized to its
+   * content, so the cap was dropped there: one long name made the list as wide
+   * as the whole name and left the ＋ hundreds of px past a 200 px tab
+   * (2026-12-09). The fade-safe cap is `.tab-list:is(.is-scrolled, .has-more)`
+   * below, where the list is overflowing and its width is already fixed. */
+  max-width: var(--tab-max-width);
   /* 6px, not 12 (`px-1.5`). At `--space-3` a quarter of an 88px minimum tab
    * was gutter, which is why names truncated here that do not truncate in
    * Orca. */
@@ -8296,6 +8302,14 @@ body.is-dragging-pane {
   color: var(--ink-mist);
   cursor: pointer;
   user-select: none;
+}
+
+/* Once the list overflows, a tab brought into view stops clear of both fades
+ * rather than under one: its cap is the list less the fade on each side, never
+ * under the floor. The `%` is safe only here — an overflowing list is already
+ * as wide as the strip allows, whatever its tabs' names measure. */
+.tab-list:is(.is-scrolled, .has-more) .tab {
+  max-width: min(var(--tab-max-width), max(var(--tab-min-width), calc(100% - var(--tab-fade) * 2)));
 }
 
 .tab:hover,
