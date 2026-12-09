@@ -5838,8 +5838,13 @@ mod tests {
                     assert_eq!(harness_profile_for_model(id).edit_tool.key(), expected["edit_tool"].as_str().unwrap(), "model {id}");
                 }
             }
+            let mut seen_ids = std::collections::HashSet::new();
             for row in &catalog.models {
                 for id in &row.ids {
+                    assert!(
+                        seen_ids.insert(id.to_ascii_lowercase()),
+                        "duplicate shipped model id {id}"
+                    );
                     assert_eq!(harness_profile_for_model(id).edit_tool, v155_edit_tool(id), "model {id}");
                 }
             }
