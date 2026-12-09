@@ -12,10 +12,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
     BotAppearance, BotCustomEndpoint, BotMood, BotProvider, BotRegistry, BotRuntimeBinding,
-    BotSpec, ChannelMessage, ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
+    BotSpec, ChannelMessage, ChannelMessageKind, DiscussionRole, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
     MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, QueuedHumanMessage, QueuedMessageStatus,
     RelayDecision, RoleDocument, RoutineRecord, RoutineSpec, TurnFailure, TurnHand,
-    compile_turn_context_for_session,
+    compile_turn_context_for_session, discussion_input, discussion_reply,
 };
 use zerocode_core::capabilities::OneShotRoad;
 use zerocode_core::explain::{self, OneShotPrompt};
@@ -26,14 +26,14 @@ use crate::bots_runtime::{
     APPROVAL_CARD, ApprovalReply, BotApproval, BotQuestionOption, BotQuestionPrompt,
     BotsRelayContinueResponse, BotsRuntime, HumanQueueError, HumanRelayAdmission,
     PendingRelaySummary, QUESTION_CARD, QueuedHumanTurn, RelayWindow, RuntimeBudgetSnapshot,
-    TurnCancel, binding_mode_summary, clamp_bounds_to_primary_monitor, format_channel_history,
-    relay_hops_from_mentions,
+    TurnCancel, binding_mode_summary, clamp_bounds_to_primary_monitor, discussion_hops,
+    format_channel_history, opens_discussion, peer_hops_after_reply, room_members,
 };
 use crate::bots_store::{
     BotChannelInfo, BotDocsPayload, ChannelPage, QueueLoadWarning, append_channel_message,
     bot_workspace_dir, create_channel, ensure_bot_docs, list_channel_infos, list_channels,
-    load_registry, load_routines, read_bot_docs, read_channel_page, remove_bot_dir, save_bot_docs,
-    save_cursor, save_registry, save_routines,
+    load_registry, load_routines, read_bot_docs, read_channel_page, remove_bot_dir,
+    room_discussion, save_bot_docs, save_cursor, save_registry, save_routines, update_channel_meta,
 };
 use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
@@ -728,6 +728,34 @@ pub(crate) fn bots_create_channel(
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
     create_channel(state.config_root(), &name, epoch_ms_now())
+}
+
+/// The person changes what a room carries: its name, its topic, and which bots
+/// talk in it in what order — the first is the chair of its discussion. A member
+/// that was deleted since drops out; nothing is saved unless every part is fine.
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_update_channel_meta(
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    channel_id: String,
+    display_name: Option<String>,
+    topic: String,
+    member_bot_ids: Vec<String>,
+) -> Result<BotChannelInfo, String> {
+    let known: Vec<String> = load_registry(state.config_root())?
+        .bots
+        .into_iter()
+        .map(|bot| bot.id)
+        .collect();
+    update_channel_meta(
+        state.config_root(),
+        turn_hand_of(hand),
+        &channel_id,
+        display_name.as_deref(),
+        &topic,
+        &member_bot_ids,
+        &known,
+    )
 }
 
 /// For each endpoint bot, whether a key is saved for it. A keychain that cannot
@@ -2764,6 +2792,16 @@ fn send_message_turn(
     let bot = registry
         .get(&bot_id)
         .ok_or_else(|| format!("bot `{bot_id}` not found"))?;
+    // A message with no tag in a room of two bots or more is the room's to discuss,
+    // and the chair speaks first; a tag is that bot's alone to answer.
+    let RoomTurn {
+        discussion,
+        discusses,
+    } = room_discussion_for(state.config_root(), &registry, &channel_id, trimmed);
+    let bot = discussion
+        .as_ref()
+        .and_then(|run| registry.get(&run.members[0]))
+        .unwrap_or(bot);
     let relay = state
         .bots()
         .begin_human_turn(verified_hand, &channel_id, bot, epoch_ms_now())?;
@@ -2778,9 +2816,45 @@ fn send_message_turn(
             force_reanchor: force_reanchor.unwrap_or(false),
             relay,
             queued: false,
+            discussion,
+            room_discusses: discusses,
         },
     )
     .map_err(|error| error.detail)
+}
+
+/// What a person's message opened in a room of two bots or more: the room's topic
+/// and its member bots in order, the chair first.
+struct DiscussionRun {
+    topic: Option<String>,
+    members: Vec<String>,
+}
+
+/// How a room takes a person's message: the discussion it opens, if any, and
+/// whether the room discusses at all. A room of two bots or more that opens no
+/// discussion for a message was tagged, and the tagged bot answers it alone.
+struct RoomTurn {
+    discussion: Option<DiscussionRun>,
+    discusses: bool,
+}
+
+/// How the room takes a person's message: the discussion it opens — the room's
+/// own topic and members when it lists two bots or more that exist and the
+/// message tags none — and whether the room discusses at all.
+fn room_discussion_for(
+    config_root: &Path,
+    registry: &BotRegistry,
+    channel_id: &str,
+    text: &str,
+) -> RoomTurn {
+    let (topic, member_ids) = room_discussion(config_root, channel_id);
+    let members = room_members(registry, &member_ids);
+    let discusses = members.len() >= 2;
+    RoomTurn {
+        discussion: opens_discussion(registry, &members, text)
+            .then_some(DiscussionRun { topic, members }),
+        discusses,
+    }
 }
 
 struct HumanMessageTurn<'a> {
@@ -2789,6 +2863,8 @@ struct HumanMessageTurn<'a> {
     force_reanchor: bool,
     relay: HumanRelayAdmission,
     queued: bool,
+    discussion: Option<DiscussionRun>,
+    room_discusses: bool,
 }
 
 fn run_human_message_turn(
@@ -2804,6 +2880,8 @@ fn run_human_message_turn(
         force_reanchor,
         relay,
         queued,
+        discussion,
+        room_discusses,
     } = turn;
     let mut finish_guard = TurnFinishGuard {
         app,
@@ -2853,12 +2931,23 @@ fn run_human_message_turn(
         );
     }
 
+    let asked = discussion.as_ref().map_or_else(
+        || text.to_string(),
+        |run| {
+            let first = DiscussionRole::Speak {
+                index: 1,
+                of: u8::try_from(run.members.len()).unwrap_or(u8::MAX),
+                may_pass: false,
+            };
+            discussion_input(first, run.topic.as_deref(), text)
+        },
+    );
     let (prompt_text, reanchored, dynamic_memory_sent) = compile_prompt_for_bot(
         state.config_root(),
         channel_id,
         &registry.bots,
         &bot.id,
-        text,
+        &asked,
         force_reanchor,
         Some(human_msg.seq),
     )?;
@@ -2924,12 +3013,30 @@ fn run_human_message_turn(
         true,
     );
 
-    let combined_mentions = format!("{text}\n{}", bot_msg.text);
-    let hops = relay_hops_from_mentions(&combined_mentions, &registry.bots, &bot.id, bot_msg.seq);
-    let window =
+    let window = if let Some(run) = &discussion {
+        // The round's other members, then the chair's conclusion. What the replies
+        // mention asks no one: the room's order is the only order.
+        let hops = discussion_hops(&run.members, text, human_msg.seq, false);
+        state.bots().start_discussion_after_turn(
+            channel_id,
+            relay.generation,
+            epoch_ms_now(),
+            hops,
+            run.members.len(),
+        )
+    } else {
+        let hops = peer_hops_after_reply(
+            room_discusses,
+            text,
+            &bot_msg.text,
+            &registry.bots,
+            &bot.id,
+            bot_msg.seq,
+        );
         state
             .bots()
-            .start_relay_after_turn(channel_id, relay.generation, epoch_ms_now(), hops);
+            .start_relay_after_turn(channel_id, relay.generation, epoch_ms_now(), hops)
+    };
     // Queued messages for another room can run while peers reply here.
     schedule_human_queue_drain(app, state, &bot.id);
     let response = if let Some(window) = window {
@@ -2983,10 +3090,16 @@ fn run_relay_hops(
                 final_mood: BotMood::Failed,
                 primary_relay_generation: None,
             };
-            let mut input = format!(
-                "[COLLABORATION FROM @{}]\n{}",
-                hop.triggered_by_bot_id, hop.source_text,
-            );
+            let mut input = match hop.role {
+                Some(role) => {
+                    let (topic, _) = room_discussion(state.config_root(), channel_id);
+                    discussion_input(role, topic.as_deref(), &hop.source_text)
+                }
+                None => format!(
+                    "[COLLABORATION FROM @{}]\n{}",
+                    hop.triggered_by_bot_id, hop.source_text,
+                ),
+            };
             if let Some(hint) = grant.system_hint {
                 input.push_str("\n\n[RELAY LIMIT]\n");
                 input.push_str(hint);
@@ -3011,7 +3124,10 @@ fn run_relay_hops(
                 )
             })();
             let (kind, text) = match turn {
-                Ok(reply) => (reply_kind(&reply, ChannelMessageKind::PeerRelay), reply),
+                Ok(reply) => match hop.role {
+                    Some(role) => discussion_reply(role, reply),
+                    None => (reply_kind(&reply, ChannelMessageKind::PeerRelay), reply),
+                },
                 Err(error) if error.is_cancelled() => {
                     // Stopped by the person: nothing is said in the room, and
                     // the chain ends here (`cancel_turn` closed it).
@@ -3119,6 +3235,50 @@ pub(crate) async fn bots_continue_relay(
                 run_relay_hops(&app, &state, &channel_id, window)
             }),
         )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The person's `+1 round` under a room's conclusion: its members speak once more,
+/// each free to stand aside with one word, and the chair concludes again. It runs
+/// only in a room of two bots or more whose last line is a conclusion.
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn bots_discussion_round(
+    app: AppHandle,
+    hand: Hand<'_>,
+    channel_id: String,
+) -> Result<BotsRelayContinueResponse, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    let clicked_ms = epoch_ms_now();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let registry = load_registry(state.config_root())?;
+        let (_, member_ids) = room_discussion(state.config_root(), &channel_id);
+        let members = room_members(&registry, &member_ids);
+        if members.len() < 2 {
+            return Err("this room has no discussion to continue".to_string());
+        }
+        let recent = read_channel_page(state.config_root(), &channel_id, None, 200)?.messages;
+        if recent.last().map(|line| line.kind) != Some(ChannelMessageKind::DiscussionConclusion) {
+            return Err("there is no conclusion to continue from".to_string());
+        }
+        let asked = recent
+            .iter()
+            .rev()
+            .find(|line| line.kind == ChannelMessageKind::Human)
+            .ok_or_else(|| "there is no question to continue from".to_string())?;
+        let hops = discussion_hops(&members, &asked.text, asked.seq, true);
+        let window = state.bots().continue_discussion(
+            TurnHand::Person,
+            &channel_id,
+            members.len(),
+            clicked_ms,
+            hops,
+        )?;
+        Ok(run_relay_hops(&app, &state, &channel_id, window))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -3360,6 +3520,12 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
         return;
     };
     emit_queue_updated(app, state, Some(bot_id));
+    // A queued message the chair was waiting on opens the room's discussion as a sent one does.
+    let RoomTurn {
+        discussion,
+        discusses,
+    } = room_discussion_for(state.config_root(), &registry, &item.channel_id, &item.text);
+    let discussion = discussion.filter(|run| run.members.first() == Some(&bot.id));
     let turn = run_human_message_turn(
         app,
         state,
@@ -3371,6 +3537,8 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
             force_reanchor: item.force_reanchor,
             relay,
             queued: true,
+            discussion,
+            room_discusses: discusses,
         },
     );
     if let Err(error) = turn {

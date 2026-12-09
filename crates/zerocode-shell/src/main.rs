@@ -474,7 +474,8 @@ use cmd::{
 use cmd::{artifact_export_formats, artifact_export_reveal};
 use cmd::{
     bots_auto_generate_draft, bots_cancel_turn, bots_continue_relay, bots_create_channel,
-    bots_queue_cancel, bots_queue_clear, bots_queue_enqueue, bots_queue_resume, bots_stop_relay,
+    bots_discussion_round, bots_queue_cancel, bots_queue_clear, bots_queue_enqueue,
+    bots_queue_resume, bots_stop_relay, bots_update_channel_meta,
 };
 use cmd::{
     check_custom_decision, delete_custom_decision, list_custom_decisions, save_custom_decision,
@@ -3396,6 +3397,8 @@ fn main() -> ExitCode {
             bots_resolve_approval,
             bots_cancel_turn,
             bots_create_channel,
+            bots_update_channel_meta,
+            bots_discussion_round,
             bots_take_control,
             bots_routine_save,
             bots_routine_resume,

@@ -24,9 +24,10 @@ pub use model::{
     QueuedHumanMessage, QueuedMessageStatus, TurnFailure, ZO_BOT_TURN_TIMEOUT_SECS,
 };
 pub use relay::{
-    DEFAULT_RESOURCE_LEASE_MS, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_RESOURCE_LOCKS,
-    RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey, ResourceLease, ResourceLockTable,
-    TurnHand, WINDING_DOWN_DIRECTIVE,
+    ChainClock, DEFAULT_RESOURCE_LEASE_MS, DiscussionRole, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS,
+    MAX_RESOURCE_LOCKS, MAX_ROOM_MEMBERS, MAX_ROOM_TOPIC_CHARS, RelayDecision, RelayDenyReason,
+    RelayGuardState, ResourceKey, ResourceLease, ResourceLockTable, TurnHand,
+    WINDING_DOWN_DIRECTIVE, discussion_input, discussion_reply, discussion_turns,
 };
 pub use routine::{
     FATIGUE_FAILURE_LIMIT, MAX_ACTIVE_ROUTINES, MAX_ROUTINES_TOTAL, MIN_INTERVAL_MS, RoutineRecord,

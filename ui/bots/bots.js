@@ -49,6 +49,9 @@
     activeChannelId: "ch-main",
     channels: ["ch-main"],
     channelNames: new Map(),
+    rooms: new Map(),
+    roomDraft: [],
+    roundActions: new Set(),
     unread: new Map(),
     creatingChannel: false,
     activeBotId: null,
@@ -138,6 +141,18 @@
     channelsCount: document.getElementById("channels-count"),
     channelForm: document.getElementById("channel-form"),
     channelNameInput: document.getElementById("channel-name-input"),
+    roomBar: document.getElementById("room-bar"),
+    roomTopic: document.getElementById("room-topic"),
+    roomMembers: document.getElementById("room-members"),
+    btnRoomSettings: document.getElementById("btn-room-settings"),
+    roomSettings: document.getElementById("room-settings"),
+    roomNameInput: document.getElementById("room-name-input"),
+    roomTopicInput: document.getElementById("room-topic-input"),
+    roomPicks: document.getElementById("room-picks"),
+    roomSettingsHint: document.getElementById("room-settings-hint"),
+    btnRoomClose: document.getElementById("btn-room-close"),
+    discussionCost: document.getElementById("discussion-cost"),
+    btnMoreRound: document.getElementById("btn-more-round"),
     mentionChips: document.getElementById("mention-chips"),
     mentionPopup: document.getElementById("mention-popup"),
     routinesList: document.getElementById("routines-list"),
@@ -284,6 +299,7 @@
     dom.onboard.hidden = !noBots;
     dom.viewport.inert = noBots;
     dom.empty.hidden = noBots || state.messages.length > 0;
+    renderMoreRound();
   }
 
   function resetMessages(list) {
@@ -457,7 +473,8 @@
   function renderMessageRow(node, msg) {
     const facts = rowFacts(msg);
     const mine = msg.kind === "human";
-    const note = msg.kind === "system_handoff" || msg.kind === "turn_failed";
+    const note = msg.kind === "system_handoff" || msg.kind === "turn_failed" || msg.kind === "discussion_skip";
+    const conclusion = msg.kind === "discussion_conclusion" && !msg._live;
     const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
     node.className = [
       "bots-msg",
@@ -485,7 +502,9 @@
       words.className = "bots-msg-text";
       words.textContent = msg.kind === "system_handoff"
         ? t("bots.handoffNote", "사용자가 직접 제어를 넘겨받았습니다.")
-        : turnFailedNote(msg.text);
+        : msg.kind === "discussion_skip"
+          ? t("bots.discussionSkip", "덧붙일 말이 없어 넘어갔어요")
+          : turnFailedNote(msg.text);
       pill.append(name, words);
       line.appendChild(pill);
       return;
@@ -536,6 +555,7 @@
     row.className = "bots-msg-row";
     const bubble = document.createElement("div");
     bubble.className = mine ? "bots-bubble bots-bubble-me" : "bots-bubble bots-bubble-bot";
+    if (conclusion) bubble.classList.add("bots-conclusion");
     const words = document.createElement("div");
     words.className = "bots-msg-text";
     if (msg._live) words.id = "live-stream-text";
@@ -554,6 +574,8 @@
       label.className = "sr-only";
       label.textContent = t("bots.writingNamed", "{{name}} 쓰는 중…", { name: senderName(msg) });
       words.appendChild(label);
+    } else if (conclusion) {
+      renderConclusionCells(words, msg.text);
     } else {
       // What a bot wrote is read as markdown. The person's own words stand as typed.
       words.classList.add("bots-md");
@@ -570,6 +592,58 @@
       row.appendChild(time);
     }
     col.appendChild(row);
+  }
+
+  /* The chair's closing turn is written as labelled lines (`CONCLUSION:`, an optional `DISSENT:`, `NEXT:`), in the
+   * person's language after the label. Each label opens its cell; words before any label belong to the conclusion, and
+   * a reply that kept none of them is shown whole as the conclusion rather than dropped. */
+  function parseConclusion(text) {
+    const parts = { conclusion: "", dissent: "", next: "" };
+    const keys = { CONCLUSION: "conclusion", DISSENT: "dissent", NEXT: "next" };
+    let at = "conclusion";
+    for (const line of String(text ?? "").split("\n")) {
+      const label = /^\s*(?:[-*#>\s]*)(?:\*\*|__)?(CONCLUSION|DISSENT|NEXT)(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?(.*)$/i.exec(line);
+      if (label) {
+        at = keys[label[1].toUpperCase()];
+        parts[at] = parts[at] ? `${parts[at]}\n${label[2]}` : label[2];
+      } else {
+        parts[at] = parts[at] || line.trim() ? `${parts[at]}\n${line}` : parts[at];
+      }
+    }
+    for (const key of Object.keys(parts)) parts[key] = parts[key].trim();
+    return parts;
+  }
+
+  /* The conclusion card: two cells, what the room concluded (and, only when someone still disagrees, one line of
+   * it) and what to do next. */
+  function renderConclusionCells(host, text) {
+    const parts = parseConclusion(text);
+    const cell = (heading, body, extra) => {
+      const box = document.createElement("section");
+      box.className = "bots-conclusion-cell";
+      const title = document.createElement("h3");
+      title.className = "bots-conclusion-title";
+      title.textContent = heading;
+      const words = document.createElement("div");
+      words.className = "bots-msg-text bots-md";
+      window.BOTS_MARKDOWN.render(words, body || "—", markdownWords());
+      box.append(title, words);
+      if (extra) box.appendChild(extra);
+      return box;
+    };
+    let dissent = null;
+    if (parts.dissent) {
+      dissent = document.createElement("p");
+      dissent.className = "bots-conclusion-dissent";
+      const label = document.createElement("strong");
+      label.textContent = t("bots.conclusionDissent", "남은 이견");
+      dissent.append(label, ` ${parts.dissent}`);
+    }
+    host.className = "bots-conclusion-cells";
+    host.replaceChildren(
+      cell(t("bots.conclusionLabel", "결론"), parts.conclusion, dissent),
+      cell(t("bots.conclusionNext", "다음에 할 일"), parts.next),
+    );
   }
 
   const vlist = window.createBotsVirtualList({
@@ -656,6 +730,8 @@
       [/routine interval .* below minimum/i, () => t("bots.errRoutineShort", "반복 간격은 15분 이상이어야 합니다.")],
       [/routine capacity exceeded/i, () => t("bots.errRoutineLimit", "루틴을 더 만들 수 없습니다. 쓰지 않는 루틴을 지운 뒤 다시 시도하세요.")],
       [/invalid channel name/i, () => t("bots.channelNameInvalid", "방 이름을 확인하세요. 1~40자로 적고, 줄바꿈이나 제어 문자는 쓸 수 없습니다.")],
+      [/invalid room topic/i, () => t("bots.errRoomTopic", "방 주제를 확인하세요. 한 줄로 120자 안에 적고, 제어 문자는 쓸 수 없습니다.")],
+      [/invalid room members/i, () => t("bots.errRoomMembers", "참여 봇을 확인하세요. 없는 봇을 넣었거나 6명을 넘었습니다.")],
       // What the form's own fields can be refused for (core `BotsError`): each says which field to fix and how.
       [/invalid bot endpoint.*too long/i, () => t("bots.errEndpointLong", "끝점 주소나 모델 이름이 너무 깁니다. 줄여서 다시 입력하세요.")],
       [/invalid bot endpoint.*model/i, () => t("bots.errEndpointModel", "끝점의 모델 이름을 확인하세요. 비워 둘 수 없고, 공백이나 주소(://)가 들어 있으면 안 됩니다.")],
@@ -1216,7 +1292,203 @@
     if (!room?.id) return;
     if (!state.channels.includes(room.id)) state.channels.push(room.id);
     if (room.display_name) state.channelNames.set(room.id, room.display_name);
+    state.rooms.set(room.id, { topic: room.topic ?? "", member_bot_ids: room.member_bot_ids ?? [] });
   }
+
+  /* The bots that talk in a room, in its order — the first is the chair — as the bots that still exist. */
+  function roomMembers(channelId = state.activeChannelId) {
+    const ids = state.rooms.get(channelId)?.member_bot_ids ?? [];
+    return ids.map((id) => state.registry.bots.find((bot) => bot.id === id)).filter(Boolean);
+  }
+
+  /* A room of two bots or more discusses what the person says to it, unless they tag a bot. */
+  function isDiscussionRoom(channelId = state.activeChannelId) {
+    return roomMembers(channelId).length >= 2;
+  }
+
+  /* Who a send goes to: the tagged bot alone, else the room's chair when the room discusses, else the bot in view. */
+  function composerTarget(text) {
+    const tagged = mentionedBots(text)[0];
+    if (tagged) return tagged;
+    return isDiscussionRoom() ? roomMembers()[0] : activeBot();
+  }
+
+  /* The account a bot's turn spends, as the header says it. */
+  function accountNote(bot) {
+    if (isEndpointProvider(bot.binding.provider)) return endpointHost(bot);
+    const accounts = state.accounts.filter((account) => account.provider === bot.binding.provider);
+    const acc = bot.binding.account_id
+      ? accounts.find((account) => account.id === bot.binding.account_id)
+      : activeIdeAccount(accounts);
+    return acc ? accountLabel(acc, { withId: false }) : bot.binding.account_id || t("bots.followIdeAccount", "IDE 선택을 따름");
+  }
+
+  /* What a send costs, said before it is sent: a tag runs one bot alone; otherwise each member speaks once and the
+   * chair concludes, so a room of N bots takes at most N + 1 turns on these accounts. */
+  function renderDiscussionCost() {
+    const members = roomMembers();
+    const tagged = members.length >= 2 ? mentionedBots(dom.composerInput.value)[0] : null;
+    const words = members.length < 2 ? ""
+      : tagged ? t("bots.costTagged", "@{{name}} 단독 1턴 (방 토론 미실행)", { name: tagged.name })
+        : t("bots.costDiscussion", "봇 {{n}} × 1바퀴 + 결론 1 = 최대 {{turns}}턴 · 계정({{accounts}})", {
+          n: members.length,
+          turns: members.length + 1,
+          accounts: [...new Set(members.map(accountNote))].join(", "),
+        });
+    dom.discussionCost.hidden = !words;
+    if (dom.discussionCost.textContent !== words) dom.discussionCost.textContent = words;
+    dom.discussionCost.dataset.tagged = String(Boolean(tagged));
+  }
+
+  /* The person's `+1 round` sits under a conclusion, and says what it can cost before it is pressed. */
+  function renderMoreRound() {
+    const last = state.messages[state.messages.length - 1];
+    const members = roomMembers();
+    const shown = members.length >= 2 && last?.kind === "discussion_conclusion";
+    dom.btnMoreRound.hidden = !shown;
+    if (!shown) return;
+    const running = state.roundActions.has(state.activeChannelId);
+    dom.btnMoreRound.textContent = running
+      ? t("bots.moreRoundRunning", "토론 중…")
+      : t("bots.moreRound", "+1바퀴 더 (최대 {{turns}}턴)", { turns: members.length + 1 });
+    dom.btnMoreRound.disabled = isChannelLocked(state.activeChannelId);
+    dom.btnMoreRound.setAttribute("aria-busy", String(running));
+  }
+
+  async function moreRound(ev) {
+    const channel_id = state.activeChannelId;
+    if (!isDiscussionRoom(channel_id) || isChannelLocked(channel_id)) return;
+    state.roundActions.add(channel_id);
+    syncSendButtonState();
+    try {
+      const out = await invokePerson("bots_discussion_round", { channel_id }, ev);
+      if (state.activeChannelId === channel_id) {
+        for (const msg of out?.peer_replies ?? []) appendMessageIfNew(msg);
+      }
+    } catch (err) {
+      if (state.activeChannelId === channel_id) dom.compileInfo.textContent = plainError(err);
+    } finally {
+      endChannelStream(channel_id);
+      state.roundActions.delete(channel_id);
+      syncSendButtonState();
+    }
+  }
+
+  /* Draws the buttons of `host` anew and puts the keyboard back on the one it stood on, so a press that redraws its own
+   * button does not drop the person's place to the page. */
+  function replaceKeepingFocus(host, buttons) {
+    const stood = host.contains(document.activeElement) ? document.activeElement.dataset.botId : null;
+    host.replaceChildren(buttons);
+    if (stood) host.querySelector(`[data-bot-id="${CSS.escape(stood)}"]`)?.focus();
+  }
+
+  /* The room's header: its topic in a line, and its bots as chips — the first is the chair, and pressing another
+   * makes it the chair. Redrawn only when something it shows changed, so a streaming turn leaves a hovered chip be. */
+  let roomBarSig = "";
+  function renderRoomBar() {
+    const noBots = state.registry.bots.length === 0;
+    dom.roomBar.hidden = noBots;
+    // A discussion room has its own cost line and `+1 round`: the two-reply relay words would mislead there.
+    dom.relayPill.hidden = isDiscussionRoom() && !dom.relayPill.dataset.state;
+    dom.btnPeerRelay.hidden = !activeBot() || isDiscussionRoom();
+    if (noBots) return;
+    const room = state.rooms.get(state.activeChannelId);
+    const members = roomMembers();
+    const sig = [state.activeChannelId, room?.topic ?? "", document.documentElement.lang,
+      ...members.map((bot) => `${bot.id}:${bot.name}`)].join("|");
+    if (sig === roomBarSig) return;
+    roomBarSig = sig;
+    const topic = room?.topic ?? "";
+    dom.roomTopic.textContent = topic || t("bots.roomTopicEmpty", "방 주제를 적어 보세요");
+    dom.roomTopic.classList.toggle("is-empty", !topic);
+    const chips = document.createDocumentFragment();
+    members.forEach((bot, index) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = index === 0 ? "bots-room-chip is-chair" : "bots-room-chip";
+      chip.dataset.botId = bot.id;
+      chip.setAttribute("aria-pressed", String(index === 0));
+      const name = document.createElement("span");
+      name.textContent = bot.name;
+      chip.appendChild(name);
+      if (index === 0) {
+        const role = document.createElement("span");
+        role.className = "bots-room-chair";
+        role.textContent = t("bots.roomChair", "진행자 · 맺는 이");
+        chip.appendChild(role);
+      } else {
+        chip.title = t("bots.roomPromote", "눌러서 진행자로 바꾸기");
+        chip.addEventListener("click", (ev) => void promoteMember(bot.id, ev));
+      }
+      chips.appendChild(chip);
+    });
+    replaceKeepingFocus(dom.roomMembers, chips);
+  }
+
+  /* Saves what a room carries; what the change leaves out stays as it was. */
+  async function saveRoom(change, ev) {
+    const channel_id = state.activeChannelId;
+    const room = state.rooms.get(channel_id);
+    const saved = await invokePerson("bots_update_channel_meta", {
+      channel_id,
+      display_name: change.display_name ?? null,
+      topic: change.topic ?? room?.topic ?? "",
+      member_bot_ids: change.member_bot_ids ?? roomMembers(channel_id).map((bot) => bot.id),
+    }, ev);
+    rememberChannel(saved);
+    renderChannels();
+    renderStageBanner();
+    syncSendButtonState();
+    return saved;
+  }
+
+  async function promoteMember(botId, ev) {
+    const ids = roomMembers().map((bot) => bot.id);
+    try {
+      await saveRoom({ member_bot_ids: [botId, ...ids.filter((id) => id !== botId)] }, ev);
+    } catch (err) {
+      dom.compileInfo.textContent = plainError(err);
+    }
+  }
+
+  function showRoomHint(words) {
+    dom.roomSettingsHint.dataset.refused = words;
+    dom.roomSettingsHint.hidden = !words;
+    dom.roomSettingsHint.textContent = words ? plainError(words) : "";
+  }
+
+  function renderRoomPicks() {
+    const picks = document.createDocumentFragment();
+    for (const bot of state.registry.bots) {
+      const at = state.roomDraft.indexOf(bot.id);
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.className = at >= 0 ? "bots-room-chip is-picked" : "bots-room-chip";
+      pick.setAttribute("aria-pressed", String(at >= 0));
+      pick.dataset.botId = bot.id;
+      pick.textContent = at >= 0 ? `${at + 1} · ${bot.name}` : bot.name;
+      pick.addEventListener("click", () => {
+        state.roomDraft = at >= 0 ? state.roomDraft.filter((id) => id !== bot.id) : [...state.roomDraft, bot.id];
+        renderRoomPicks();
+      });
+      picks.appendChild(pick);
+    }
+    replaceKeepingFocus(dom.roomPicks, picks);
+  }
+
+  function setRoomSettingsOpen(open) {
+    dom.roomSettings.hidden = !open;
+    for (const trigger of [dom.btnRoomSettings, dom.roomTopic]) trigger.setAttribute("aria-expanded", String(open));
+    if (!open) return;
+    const room = state.rooms.get(state.activeChannelId);
+    dom.roomNameInput.value = state.channelNames.get(state.activeChannelId) ?? "";
+    dom.roomTopicInput.value = room?.topic ?? "";
+    state.roomDraft = roomMembers().map((bot) => bot.id);
+    renderRoomPicks();
+    showRoomHint("");
+    dom.roomTopicInput.focus();
+  }
+
 
   /* A message from a bot in a room the person is not looking at is unread there until they open it. Counted by
    * message, so the same one told twice (the delta, then the answer to the send) counts once. */
@@ -1299,6 +1571,8 @@
     syncLiveStreamBanner();
     renderChannels();
     renderRoomName();
+    setRoomSettingsOpen(false);
+    renderRoomBar();
     if (!activeBot()) renderStageBanner();
     try {
       const page = await invokeCmd("bots_channel_page", {
@@ -1319,9 +1593,10 @@
     const bot = activeBot();
     renderTranscriptEmpty();
     renderRoomName();
+    renderRoomBar();
     dom.inspectorNoBot.hidden = Boolean(bot);
     dom.inspectorDocs.hidden = !bot;
-    dom.btnPeerRelay.hidden = !bot;
+    dom.btnPeerRelay.hidden = !bot || isDiscussionRoom();
     dom.btnTakeControl.hidden = !bot;
     dom.takeControlHelp.hidden = !bot;
     if (!bot) {
@@ -1648,7 +1923,7 @@
    * out (or while there is nothing to queue). Enter never queues: adding to the queue is the person's press. */
   function syncSendButtonState() {
     const text = dom.composerInput.value.trim();
-    const bot = mentionedBots(text)[0] || activeBot();
+    const bot = composerTarget(text);
     const queueAction = state.queueActions.has(bot?.id);
     const mode = canQueueFor(bot) ? "queue" : isChannelLocked(state.activeChannelId) || queueAction ? "locked" : "send";
     dom.btnSend.dataset.mode = mode;
@@ -1660,6 +1935,8 @@
     dom.btnSend.textContent = mode === "queue" ? t("bots.queueEnqueue", "대기 줄에 올리기")
       : mode === "locked" ? t("bots.sendingLabel", "전송 중...") : t("bots.sendBtn", "전송");
     dom.btnPeerRelay.disabled = isChannelLocked(state.activeChannelId);
+    renderDiscussionCost();
+    renderMoreRound();
     paintQueueUsage();
     renderRelayCard();
     syncStopButton();
@@ -1737,7 +2014,7 @@
   }
 
   function isChannelLocked(channelId) {
-    return state.sendingTurns.has(channelId) || state.relayActions.has(channelId);
+    return state.sendingTurns.has(channelId) || state.relayActions.has(channelId) || state.roundActions.has(channelId);
   }
 
   function peerNames(ids) {
@@ -1942,7 +2219,7 @@
   async function enqueueComposerMessage(ev) {
     const draft = dom.composerInput.value;
     const text = draft.trim();
-    const bot = mentionedBots(text)[0] || activeBot();
+    const bot = composerTarget(text);
     if (!text || !canQueueFor(bot) || state.queueActions.has(bot.id)) return;
     const channel_id = state.activeChannelId;
     const force_reanchor = dom.reanchorCheck.checked;
@@ -2653,8 +2930,7 @@
       const text = dom.composerInput.value.trim();
       const targetChannelId = state.activeChannelId;
       if (!text || isChannelLocked(targetChannelId)) return;
-      const taggedBots = mentionedBots(text);
-      const bot = taggedBots[0] || activeBot();
+      const bot = composerTarget(text);
       if (!bot || canQueueFor(bot) || state.queueActions.has(bot.id)) return;
       state.failedDrafts.delete(failedDraftKey(targetChannelId, bot.id));
       state.discardedRelays.delete(targetChannelId);
@@ -2924,6 +3200,36 @@
       }
     });
 
+    dom.btnMoreRound.addEventListener("click", (ev) => void moreRound(ev));
+    for (const opener of [dom.btnRoomSettings, dom.roomTopic]) {
+      opener.addEventListener("click", () => setRoomSettingsOpen(dom.roomSettings.hidden));
+    }
+    dom.btnRoomClose.addEventListener("click", () => {
+      setRoomSettingsOpen(false);
+      dom.btnRoomSettings.focus();
+    });
+    dom.roomSettings.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape") return;
+      ev.stopPropagation();
+      setRoomSettingsOpen(false);
+      dom.btnRoomSettings.focus();
+    });
+    dom.roomSettings.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const name = dom.roomNameInput.value.trim();
+      try {
+        await saveRoom({
+          display_name: name && name !== state.channelNames.get(state.activeChannelId) ? name : null,
+          topic: dom.roomTopicInput.value,
+          member_bot_ids: state.roomDraft,
+        }, ev);
+        setRoomSettingsOpen(false);
+        dom.btnRoomSettings.focus();
+      } catch (err) {
+        showRoomHint(errorWords(err) || "invalid room topic");
+      }
+    });
+
     if (dom.channelForm) {
       dom.channelForm.addEventListener("submit", async (ev) => {
         ev.preventDefault();
@@ -3057,6 +3363,11 @@
     renderApprovals();
     renderChannels();
     renderRoomName();
+    renderRoomBar();
+    if (!dom.roomSettings.hidden) {
+      renderRoomPicks();
+      showRoomHint(dom.roomSettingsHint.dataset.refused ?? "");
+    }
     renderRoutines();
     renderQueueTray();
     if (!dom.modal.hidden) {
@@ -3111,6 +3422,8 @@
     state.activeChannelId = snap.active_channel_id || "ch-main";
     state.channels = Array.isArray(snap.channels) && snap.channels.length ? snap.channels : [state.activeChannelId];
     state.channelNames = new Map((snap.channel_infos ?? []).filter((room) => room?.id && room.display_name).map((room) => [room.id, room.display_name]));
+    state.rooms = new Map((snap.channel_infos ?? []).filter((room) => room?.id)
+      .map((room) => [room.id, { topic: room.topic ?? "", member_bot_ids: room.member_bot_ids ?? [] }]));
     state.moods = snap.moods || {};
     state.approvals = snap.approvals || [];
     for (const pending of snap.pending_relays ?? []) setPendingRelay(pending.channel_id, pending);

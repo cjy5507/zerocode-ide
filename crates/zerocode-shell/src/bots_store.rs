@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use zerocode_core::atomic_file::{write_atomically, write_atomically_sealed};
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
-    BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MemoryDocument, QueuedHumanMessage,
-    QueuedMessageStatus, RoleDocument, RoutineScheduler, TurnContextCursor,
+    BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MAX_ROOM_MEMBERS, MAX_ROOM_TOPIC_CHARS,
+    MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoutineScheduler,
+    TurnContextCursor, TurnHand,
 };
 
 const BOTS_DIR: &str = "bots";
@@ -394,6 +395,13 @@ pub(crate) struct ChannelMeta {
     pub(crate) display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) created_ms: Option<i64>,
+    /// The bots that talk in this room, in order: the first is the chair, who
+    /// opens a discussion and closes it. Fewer than two means a room of one bot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) member_bot_ids: Vec<String>,
+    /// What the room is about, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) topic: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -404,10 +412,24 @@ struct ChannelsMetaFile {
 
 /// A room as the window lists it: the id it is kept under, and the name its
 /// person gave it, if they gave one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct BotChannelInfo {
     pub(crate) id: String,
     pub(crate) display_name: Option<String>,
+    pub(crate) topic: Option<String>,
+    pub(crate) member_bot_ids: Vec<String>,
+}
+
+impl BotChannelInfo {
+    fn of(id: String, meta: Option<ChannelMeta>) -> Self {
+        let meta = meta.unwrap_or_default();
+        Self {
+            id,
+            display_name: meta.display_name,
+            topic: meta.topic,
+            member_bot_ids: meta.member_bot_ids,
+        }
+    }
 }
 
 /// One writer at a time reads, changes and saves the names, so two rooms made
@@ -428,6 +450,37 @@ fn clean_channel_name(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(name)
+}
+
+/// A room's topic as it is kept: one line, no control or direction-changing
+/// characters, at most [`MAX_ROOM_TOPIC_CHARS`] characters; nothing at all is no topic.
+fn clean_topic(raw: &str) -> Result<Option<String>, String> {
+    let bidi = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    if raw
+        .chars()
+        .any(|c| (c.is_control() && !c.is_whitespace()) || bidi(c))
+    {
+        return Err("invalid room topic: it holds a control character".to_string());
+    }
+    let topic = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if topic.chars().count() > MAX_ROOM_TOPIC_CHARS {
+        return Err(format!(
+            "invalid room topic: it must be at most {MAX_ROOM_TOPIC_CHARS} characters"
+        ));
+    }
+    Ok((!topic.is_empty()).then_some(topic))
+}
+
+/// A room's member list as it is kept: valid ids, each once, in the order given,
+/// at most [`MAX_ROOM_MEMBERS`].
+fn clean_members(ids: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for id in ids {
+        if validate_bot_id(&id).is_ok() && !kept.contains(&id) && kept.len() < MAX_ROOM_MEMBERS {
+            kept.push(id);
+        }
+    }
+    kept
 }
 
 /// The names kept for rooms. A missing, unreadable or hand-edited file says
@@ -451,6 +504,10 @@ fn load_channels_meta(config_root: &Path) -> BTreeMap<String, ChannelMeta> {
                 ChannelMeta {
                     display_name,
                     created_ms: meta.created_ms,
+                    member_bot_ids: clean_members(meta.member_bot_ids),
+                    topic: meta
+                        .topic
+                        .and_then(|topic| clean_topic(&topic).ok().flatten()),
                 },
             )
         })
@@ -502,9 +559,9 @@ pub(crate) fn list_channel_infos(config_root: &Path) -> Vec<BotChannelInfo> {
     let mut meta = load_channels_meta(config_root);
     list_channels(config_root)
         .into_iter()
-        .map(|id| BotChannelInfo {
-            display_name: meta.remove(&id).and_then(|kept| kept.display_name),
-            id,
+        .map(|id| {
+            let kept = meta.remove(&id);
+            BotChannelInfo::of(id, kept)
         })
         .collect()
 }
@@ -570,47 +627,98 @@ pub(crate) fn create_channel(
     let existing: BTreeSet<String> = list_channels(config_root).into_iter().collect();
     if validate_bot_id(&name).is_ok() {
         if existing.contains(&name) {
-            let display_name = meta.remove(&name).and_then(|kept| kept.display_name);
-            return Ok(BotChannelInfo {
-                id: name,
-                display_name,
-            });
+            let kept = meta.remove(&name);
+            return Ok(BotChannelInfo::of(name, kept));
         }
-        meta.insert(
-            name.clone(),
-            ChannelMeta {
-                display_name: Some(name.clone()),
-                created_ms: Some(now_ms),
-            },
-        );
+        let made = ChannelMeta {
+            display_name: Some(name.clone()),
+            created_ms: Some(now_ms),
+            ..ChannelMeta::default()
+        };
+        meta.insert(name.clone(), made.clone());
         save_channels_meta(config_root, &meta)?;
-        return Ok(BotChannelInfo {
-            id: name.clone(),
-            display_name: Some(name),
-        });
+        return Ok(BotChannelInfo::of(name, Some(made)));
     }
-    if let Some((id, _)) = meta
+    if let Some((id, kept)) = meta
         .iter()
         .find(|(_, kept)| kept.display_name.as_deref() == Some(name.as_str()))
     {
-        return Ok(BotChannelInfo {
-            id: id.clone(),
-            display_name: Some(name),
-        });
+        return Ok(BotChannelInfo::of(id.clone(), Some(kept.clone())));
     }
     let id = new_channel_id(&name, now_ms, &existing);
-    meta.insert(
-        id.clone(),
-        ChannelMeta {
-            display_name: Some(name.clone()),
-            created_ms: Some(now_ms),
-        },
-    );
-    save_channels_meta(config_root, &meta)?;
-    Ok(BotChannelInfo {
-        id,
+    let made = ChannelMeta {
         display_name: Some(name),
-    })
+        created_ms: Some(now_ms),
+        ..ChannelMeta::default()
+    };
+    meta.insert(id.clone(), made.clone());
+    save_channels_meta(config_root, &meta)?;
+    Ok(BotChannelInfo::of(id, Some(made)))
+}
+
+/// The person changes what a room carries: its name when they give one, its
+/// topic, and which bots talk in it and in what order (the first is the chair).
+/// Only the person's hand does it; the members are each listed once, at most
+/// [`MAX_ROOM_MEMBERS`], and one that is not in `known_bot_ids` — a bot deleted
+/// since the room was set up — drops out, so a deleted member never keeps the
+/// rest from being saved; the room must already exist. Nothing is written
+/// unless every part is accepted.
+///
+/// # Errors
+/// [`zerocode_core::bots::BotsError::HumanHandRequired`] for any other hand, or
+/// the words of the first part that was refused.
+pub(crate) fn update_channel_meta(
+    config_root: &Path,
+    hand: TurnHand,
+    channel_id: &str,
+    display_name: Option<&str>,
+    topic: &str,
+    member_bot_ids: &[String],
+    known_bot_ids: &[String],
+) -> Result<BotChannelInfo, String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    validate_bot_id(channel_id).map_err(|err| err.to_string())?;
+    let name = display_name.map(clean_channel_name).transpose()?;
+    let topic = clean_topic(topic)?;
+    if member_bot_ids.len() > MAX_ROOM_MEMBERS {
+        return Err(format!(
+            "invalid room members: at most {MAX_ROOM_MEMBERS} bots may talk in one room"
+        ));
+    }
+    let mut members = clean_members(member_bot_ids.to_vec());
+    if members.len() != member_bot_ids.len() {
+        return Err("invalid room members: a bot id is malformed or listed twice".to_string());
+    }
+    members.retain(|id| known_bot_ids.contains(id));
+    let _writer = CHANNELS_META_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !list_channels(config_root).iter().any(|id| id == channel_id) {
+        return Err(format!("channel `{channel_id}` not found"));
+    }
+    let mut meta = load_channels_meta(config_root);
+    let kept = meta.entry(channel_id.to_string()).or_default();
+    if name.is_some() {
+        kept.display_name = name;
+    }
+    kept.topic = topic;
+    kept.member_bot_ids = members;
+    let info = BotChannelInfo::of(channel_id.to_string(), Some(kept.clone()));
+    save_channels_meta(config_root, &meta)?;
+    Ok(info)
+}
+
+/// What a room carries beyond its id, as the discussion reads it: its topic and
+/// its member bots in order. A room never given either has neither.
+pub(crate) fn room_discussion(
+    config_root: &Path,
+    channel_id: &str,
+) -> (Option<String>, Vec<String>) {
+    load_channels_meta(config_root)
+        .remove(channel_id)
+        .map_or((None, Vec::new()), |meta| (meta.topic, meta.member_bot_ids))
 }
 
 /// Appends one `ChannelMessage` line to `channels/<channel_id>.jsonl`.
@@ -1213,5 +1321,256 @@ mod tests {
         assert_eq!(names, (0..8).map(|n| format!("방 {n}")).collect::<Vec<_>>());
         let ids: BTreeSet<&str> = rooms.iter().map(|room| room.id.as_str()).collect();
         assert_eq!(ids.len(), 9, "every room has an id of its own");
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    #[test]
+    fn a_room_keeps_its_members_in_order_and_its_topic_and_nothing_else_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let room = create_channel(dir.path(), "기획 회의방", 1_000).expect("create");
+        let known = ids(&["planner", "critic", "writer"]);
+        let members = ids(&["critic", "planner", "writer"]);
+
+        let updated = update_channel_meta(
+            dir.path(),
+            TurnHand::Person,
+            &room.id,
+            None,
+            "  신제품   출시 순서 ",
+            &members,
+            &known,
+        )
+        .expect("update");
+        assert_eq!(
+            updated.display_name.as_deref(),
+            Some("기획 회의방"),
+            "no name given keeps it"
+        );
+        assert_eq!(updated.topic.as_deref(), Some("신제품 출시 순서"));
+        assert_eq!(updated.member_bot_ids, members, "the first is the chair");
+        assert_eq!(
+            room_discussion(dir.path(), &room.id),
+            (updated.topic.clone(), members.clone())
+        );
+        let listed = list_channel_infos(dir.path());
+        assert_eq!(listed.iter().find(|r| r.id == room.id), Some(&updated));
+
+        // The file stays sealed to its owner and carries only the two new fields.
+        let raw = fs::read_to_string(channels_meta_path(dir.path())).expect("meta file");
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        let entry = &value["channels"][&room.id];
+        assert_eq!(entry["topic"], "신제품 출시 순서");
+        assert_eq!(
+            entry["member_bot_ids"],
+            serde_json::json!(["critic", "planner", "writer"])
+        );
+        assert!(entry.get("rounds").is_none() && entry.get("chair_bot_id").is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(channels_meta_path(dir.path()))
+                .expect("meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Promoting a member is only a new order, and a rename changes only the name.
+        let promoted = ids(&["writer", "critic", "planner"]);
+        let again = update_channel_meta(
+            dir.path(),
+            TurnHand::Person,
+            &room.id,
+            Some(" 출시   회의 "),
+            "신제품 출시 순서",
+            &promoted,
+            &known,
+        )
+        .expect("promote");
+        assert_eq!(again.member_bot_ids, promoted);
+        assert_eq!(again.display_name.as_deref(), Some("출시 회의"));
+
+        // The main room can be given a topic and members without being renamed or remade.
+        let main = update_channel_meta(
+            dir.path(),
+            TurnHand::Person,
+            "ch-main",
+            None,
+            "",
+            &ids(&["planner", "critic"]),
+            &known,
+        )
+        .expect("main");
+        assert_eq!((main.display_name, main.topic), (None, None));
+        assert_eq!(list_channels(dir.path())[0], "ch-main");
+    }
+
+    #[test]
+    fn a_member_bot_that_was_deleted_drops_out_of_the_room_and_never_blocks_its_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let room = create_channel(dir.path(), "review", 1_000).expect("create");
+        let three = ids(&["planner", "critic", "writer"]);
+        update_channel_meta(
+            dir.path(),
+            TurnHand::Person,
+            &room.id,
+            None,
+            "launch order",
+            &three,
+            &three,
+        )
+        .expect("a room of three");
+
+        // `critic` is deleted: the room still lists it, and the person's next save carries it back.
+        let alive = ids(&["planner", "writer"]);
+        let saved = update_channel_meta(
+            dir.path(),
+            TurnHand::Person,
+            &room.id,
+            None,
+            "launch order, second try",
+            &three,
+            &alive,
+        )
+        .expect("a deleted member must not wedge the room's settings");
+        assert_eq!(
+            saved.member_bot_ids, alive,
+            "the deleted bot is dropped, the order kept"
+        );
+        assert_eq!(saved.topic.as_deref(), Some("launch order, second try"));
+        assert_eq!(
+            room_discussion(dir.path(), &room.id),
+            (saved.topic.clone(), alive.clone()),
+            "and it is dropped from what the file keeps"
+        );
+
+        // Every member gone leaves a room of no bots, and a bot listed twice is still refused.
+        let emptied = update_channel_meta(
+            dir.path(),
+            TurnHand::Person,
+            &room.id,
+            None,
+            "",
+            &three,
+            &[],
+        )
+        .expect("no member left");
+        assert!(emptied.member_bot_ids.is_empty());
+        assert!(
+            update_channel_meta(
+                dir.path(),
+                TurnHand::Person,
+                &room.id,
+                None,
+                "",
+                &ids(&["planner", "planner"]),
+                &alive
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_room_update_from_any_hand_but_the_persons_or_with_a_bad_part_writes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let room = create_channel(dir.path(), "review", 1_000).expect("create");
+        let known = ids(&["planner", "critic"]);
+        let good = ids(&["planner", "critic"]);
+        for hand in [TurnHand::Bot, TurnHand::Routine] {
+            assert_eq!(
+                update_channel_meta(dir.path(), hand, &room.id, None, "topic", &good, &known),
+                Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string())
+            );
+        }
+        let before = fs::read_to_string(channels_meta_path(dir.path())).expect("meta file");
+        let long_topic = "가".repeat(MAX_ROOM_TOPIC_CHARS + 1);
+        let too_many: Vec<String> = (0..=MAX_ROOM_MEMBERS).map(|n| format!("bot-{n}")).collect();
+        let everyone: Vec<String> = too_many.clone();
+        for (what, name, topic, members, known_ids, room_id) in [
+            (
+                "a bot listed twice",
+                None,
+                "t",
+                ids(&["planner", "planner"]),
+                known.clone(),
+                room.id.as_str(),
+            ),
+            (
+                "a malformed id",
+                None,
+                "t",
+                ids(&["Planner/../x"]),
+                ids(&["Planner/../x"]),
+                room.id.as_str(),
+            ),
+            (
+                "too many bots",
+                None,
+                "t",
+                too_many,
+                everyone,
+                room.id.as_str(),
+            ),
+            (
+                "a control character in the topic",
+                None,
+                "a\u{0}b",
+                good.clone(),
+                known.clone(),
+                room.id.as_str(),
+            ),
+            (
+                "a topic that is too long",
+                None,
+                long_topic.as_str(),
+                good.clone(),
+                known.clone(),
+                room.id.as_str(),
+            ),
+            (
+                "an empty name",
+                Some("   "),
+                "t",
+                good.clone(),
+                known.clone(),
+                room.id.as_str(),
+            ),
+            (
+                "a room that does not exist",
+                None,
+                "t",
+                good.clone(),
+                known.clone(),
+                "ch-nowhere",
+            ),
+        ] {
+            assert!(
+                update_channel_meta(
+                    dir.path(),
+                    TurnHand::Person,
+                    room_id,
+                    name,
+                    topic,
+                    &members,
+                    &known_ids
+                )
+                .is_err(),
+                "{what} must be refused"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(channels_meta_path(dir.path())).expect("meta file"),
+            before,
+            "a refused update leaves the file as it was"
+        );
+
+        // A legacy room, and a file written before these fields, read as no topic and no members.
+        let legacy = r#"{"channels":{"ch-old":{"display_name":"옛 방","created_ms":5}}}"#;
+        fs::write(channels_meta_path(dir.path()), legacy).expect("write legacy");
+        assert_eq!(room_discussion(dir.path(), "ch-old"), (None, Vec::new()));
+        assert_eq!(room_discussion(dir.path(), "ch-absent"), (None, Vec::new()));
     }
 }

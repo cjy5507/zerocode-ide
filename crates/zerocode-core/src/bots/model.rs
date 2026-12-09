@@ -328,6 +328,12 @@ pub enum ChannelMessageKind {
     /// A collaboration turn that did not run: its text is why — its fixed
     /// reason's word ([`TurnFailure::word`]) — not the bot's words.
     TurnFailed,
+    /// A member that had nothing new to add in an extra round of a room's
+    /// discussion. It keeps no words: the window says who stood aside.
+    DiscussionSkip,
+    /// The chair's closing turn of a room's discussion, written as the labelled
+    /// lines `relay::CONCLUSION_DIRECTIVE` asks for.
+    DiscussionConclusion,
 }
 
 /// Why a bot's turn did not run, as a routine's record, the room and the
