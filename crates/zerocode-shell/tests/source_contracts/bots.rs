@@ -58,6 +58,7 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_set_endpoint_api_key",
     "bots_clear_endpoint_api_key",
     "bots_copy_saved_api_key",
+    "bots_saved_api_key_present",
 ];
 
 /// `cmd/bots.rs` as it ships: its tests and its prose cut away, its strings kept.

@@ -8779,7 +8779,7 @@ registerI18nCatalog("en", {
     "bots.resultCellResult": "Result",
     "bots.resultCellWho": "Who did what",
     "bots.resultCellRemaining": "What is left",
-    "bots.roomShareNote": "When the chair and the members use different providers, summaries of each member's role (soul) and memory, limited in bytes, are sent to the chair's model so it can split the work.",
+    "bots.roomShareNote": "Whenever a room has 2 or more bots, each untagged message sends bounded summaries of every member's role (ROLE.md) and memory (MEMORY.md) to the chair's model so it can split the work.",
     "bots.stopDelegation": "Stop the whole split",
     "bots.stopDelegationHelp": "Stops the whole split now. The bots still to go and the result card do not run, and nothing half-said is kept.",
     "bots.errRoomTopic": "Check the room topic: one line of at most 120 characters, with no control characters.",

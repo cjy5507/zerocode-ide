@@ -271,6 +271,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_set_endpoint_api_key",
     "bots_clear_endpoint_api_key",
     "bots_copy_saved_api_key",
+    "bots_saved_api_key_present",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a
@@ -289,7 +290,6 @@ pub(crate) const AGENT_ALLOWED_SENSITIVE: &[&str] = &[
     // Whether a keychain keeps router keys, which accounts stand, what they
     // used, and whether their logins still hold: reads.
     "api_router_keys_kept",
-    "bots_saved_api_key_present",
     "antigravity_accounts",
     "antigravity_account_usage",
     "antigravity_login_status",

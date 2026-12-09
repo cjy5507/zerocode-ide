@@ -260,6 +260,16 @@ impl RelayGuardState {
         text: &str,
         now_ms: i64,
     ) -> RelayDecision {
+        self.check_peer_reply(speaker_bot_id, hand, Some(text), now_ms)
+    }
+
+    fn check_peer_reply(
+        &self,
+        speaker_bot_id: &str,
+        hand: TurnHand,
+        text: Option<&str>,
+        now_ms: i64,
+    ) -> RelayDecision {
         if hand != TurnHand::Bot {
             return RelayDecision::Deny(RelayDenyReason::NonBotSpeaker);
         }
@@ -276,7 +286,7 @@ impl RelayGuardState {
         {
             return RelayDecision::Deny(RelayDenyReason::SelfReply);
         }
-        if text.chars().count() > MAX_PEER_REPLY_CHARS {
+        if text.is_some_and(|words| words.chars().count() > MAX_PEER_REPLY_CHARS) {
             return RelayDecision::Deny(RelayDenyReason::MessageTooLong);
         }
         if self.replies_used >= self.reply_budget() {
@@ -293,7 +303,29 @@ impl RelayGuardState {
         text: &str,
         now_ms: i64,
     ) -> RelayDecision {
-        let decision = self.peek_peer_reply(speaker_bot_id, hand, text, now_ms);
+        self.request_checked_reply(speaker_bot_id, hand, Some(text), now_ms)
+    }
+
+    /// Evaluates and records a delegation turn whose source text is the person's
+    /// verbatim instruction rather than a peer reply, skipping `MAX_PEER_REPLY_CHARS`
+    /// while keeping every other guard unchanged.
+    pub fn request_delegation_turn(
+        &mut self,
+        speaker_bot_id: &str,
+        hand: TurnHand,
+        now_ms: i64,
+    ) -> RelayDecision {
+        self.request_checked_reply(speaker_bot_id, hand, None, now_ms)
+    }
+
+    fn request_checked_reply(
+        &mut self,
+        speaker_bot_id: &str,
+        hand: TurnHand,
+        text: Option<&str>,
+        now_ms: i64,
+    ) -> RelayDecision {
+        let decision = self.check_peer_reply(speaker_bot_id, hand, text, now_ms);
         if let RelayDecision::Allow { reply_index, .. } = decision {
             self.replies_used = reply_index;
             self.last_speaker_bot_id = Some(speaker_bot_id.to_string());
@@ -503,12 +535,26 @@ fn one_line(text: &str) -> String {
         .join(" ")
 }
 
+/// Redacts bare API key and JWT token shapes that lack a `KEY=` prefix before
+/// roster truncation so none leak to another provider's model.
+fn mask_bare_api_keys(text: &str) -> String {
+    static BARE_KEY_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = BARE_KEY_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"\b(?:sk-or-v1-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,})",
+        )
+        .expect("bare API key regex compiles")
+    });
+    re.replace_all(text, crate::credential::MASK).into_owned()
+}
+
 /// A document's words for the roster, on one line, with every private value the
 /// core's table names — a credential, a mailbox, a private address, a home
 /// folder's account name — taken out first: the chair's model may be another
 /// company's, and a word that merely looks like a key (`disk-guard`) stays.
 fn masked_line(text: &str) -> String {
-    one_line(&crate::private_data::mask(text).text)
+    let bare_masked = mask_bare_api_keys(text);
+    one_line(&crate::private_data::mask(&bare_masked).text)
 }
 
 /// `text` cut to at most `cap` bytes on a character boundary, the cut marked with `…`.
@@ -618,20 +664,56 @@ impl DelegationPlan {
 }
 
 /// The text after `label` and its colon, when `line` starts with that label
-/// (any case, with the markdown a model dresses a label in around it).
+/// (any case, with the markdown a model dresses a label in around it, outside
+/// fenced code blocks).
 fn after_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
     let line = line.trim_start_matches(|glyph: char| {
-        matches!(glyph, '-' | '*' | '#' | '>' | '•' | '_' | '`') || glyph.is_whitespace()
+        matches!(glyph, '-' | '*' | '#' | '>' | '•' | '_') || glyph.is_whitespace()
     });
+    if line.starts_with("``") || line.starts_with("~~~") {
+        return None;
+    }
+    let line = line.strip_prefix('`').unwrap_or(line).trim_start();
     let head = line.get(..label.len())?;
     if !head.eq_ignore_ascii_case(label) {
         return None;
     }
-    let rest = line[label.len()..].trim_start_matches(|glyph: char| {
-        matches!(glyph, '*' | '_' | '`') || glyph.is_whitespace()
-    });
+    let rest = line[label.len()..]
+        .trim_start_matches(|glyph: char| matches!(glyph, '*' | '_') || glyph.is_whitespace());
+    let rest = rest.strip_prefix('`').unwrap_or(rest).trim_start();
     let rest = rest.strip_prefix([':', '：'])?;
-    Some(rest.trim_matches(|glyph: char| matches!(glyph, '*' | '_' | '`') || glyph.is_whitespace()))
+    let rest = rest.trim_matches(|glyph: char| matches!(glyph, '*' | '_') || glyph.is_whitespace());
+    Some(rest.strip_suffix('`').unwrap_or(rest).trim())
+}
+
+fn advance_code_fence(fence: &mut Option<(char, usize)>, line: &str) -> bool {
+    let trimmed = line.trim();
+    if let Some((open_char, open_len)) = *fence {
+        let close_len = trimmed
+            .bytes()
+            .take_while(|&byte| byte as char == open_char)
+            .count();
+        if close_len >= open_len && close_len == trimmed.len() {
+            *fence = None;
+        }
+        return true;
+    }
+    let trimmed_start = line.trim_start();
+    for open_char in ['`', '~'] {
+        let open_len = trimmed_start
+            .bytes()
+            .take_while(|&byte| byte as char == open_char)
+            .count();
+        if open_len >= 3 {
+            let info = &trimmed_start[open_len..];
+            if open_char == '`' && info.contains('`') {
+                return false;
+            }
+            *fence = Some((open_char, open_len));
+            return true;
+        }
+    }
+    false
 }
 
 /// `id: body` of one plan line, once its list marker and markdown are taken off.
@@ -690,9 +772,19 @@ fn clean_share(text: &str) -> String {
 #[must_use]
 pub fn parse_delegation_plan(reply: &str, member_ids: &[String]) -> Option<DelegationPlan> {
     let mut lines = reply.lines();
-    lines.find(|line| after_label(line, "DELEGATE").is_some_and(str::is_empty))?;
+    let mut fence = None;
+    lines.find(|line| {
+        !advance_code_fence(&mut fence, line)
+            && after_label(line, "DELEGATE").is_some_and(str::is_empty)
+    })?;
     let mut shares: Vec<PlannedShare> = Vec::new();
     for line in lines.by_ref() {
+        if advance_code_fence(&mut fence, line) {
+            if shares.is_empty() {
+                return None;
+            }
+            break;
+        }
         let line = line.trim();
         if line.is_empty() {
             if shares.is_empty() {
@@ -721,11 +813,12 @@ pub fn parse_delegation_plan(reply: &str, member_ids: &[String]) -> Option<Deleg
         shares.push(planned);
     }
     let split_in_two = lines.any(|line| {
-        plan_entry(line.trim()).is_some_and(|(id, _)| {
-            member_ids
-                .iter()
-                .any(|member| member.eq_ignore_ascii_case(id))
-        })
+        !advance_code_fence(&mut fence, line)
+            && plan_entry(line.trim()).is_some_and(|(id, _)| {
+                member_ids
+                    .iter()
+                    .any(|member| member.eq_ignore_ascii_case(id))
+            })
     });
     let plan = DelegationPlan { shares };
     let has_work = plan.assigned().next().is_some();
@@ -1844,6 +1937,28 @@ mod tests {
     }
 
     #[test]
+    fn a_roster_masks_bare_api_keys_and_jwts_before_truncation() {
+        let openrouter = format!("{}{}", "sk-or-v1-", "fixtureopenrouter001");
+        let xai = format!("{}{}", "xai-", "fixturexaikey002");
+        let groq = format!("{}{}", "gsk_", "fixturegroqkey003");
+        let jwt = format!(
+            "{}.{}.{}",
+            "eyJfixturehdr", "eyJfixturepld", "fixturesig004"
+        );
+        let role =
+            format!("Keys left bare in prose: {openrouter} and {xai}.\nAlso {groq} near the end.");
+        let memory = format!("## Confirmed Facts\n- {jwt}\n");
+        let roster = build_member_roster(&[member("bot-a", "Ops", &role, &memory)]);
+        for secret in [&openrouter, &xai, &groq, &jwt] {
+            assert!(
+                !roster.contains(secret),
+                "`{secret}` leaked into roster: {roster}"
+            );
+        }
+        assert!(roster.contains("Keys left bare in prose:"));
+    }
+
+    #[test]
     fn a_plan_is_read_only_when_every_line_of_it_is_a_member_with_a_share_or_a_skip() {
         let members = ids(&["bot-a", "bot-b", "bot-c"]);
         let plan = parse_delegation_plan(
@@ -1947,9 +2062,40 @@ mod tests {
                 "a second block of entries",
                 "DELEGATE:\nbot-a: do it\n\nDELEGATE:\nbot-b: help",
             ),
+            (
+                "fenced block containing DELEGATE and blank line before closing fence",
+                "Here is how the format works:\n```\nDELEGATE:\nbot-a: do it\nbot-b: help\n\n```\nHope that helps.",
+            ),
+            (
+                "tilde fenced block containing DELEGATE and blank line before closing fence",
+                "~~~\nDELEGATE:\nbot-a: do it\n\n~~~",
+            ),
+            (
+                "opening backtick fence directly before DELEGATE",
+                "```DELEGATE:\nbot-a: do it\nbot-b: help\n```",
+            ),
+            (
+                "opening tilde fence directly before DELEGATE",
+                "~~~DELEGATE:\nbot-a: do it\nbot-b: help\n~~~",
+            ),
         ] {
             assert_eq!(parse_delegation_plan(reply, &members), None, "{what}");
         }
+        // A fenced example before a real plan outside fences is ignored and the real plan still parses.
+        let after_example = parse_delegation_plan(
+            "Example:\n```\nDELEGATE:\nbot-a: example only\n\n```\n\nDELEGATE:\nbot-b: real work\n",
+            &members,
+        )
+        .expect("plan after closed fence");
+        assert_eq!(
+            after_example.shares,
+            vec![PlannedShare::Assigned {
+                bot_id: "bot-b".into(),
+                share: "real work".into()
+            }]
+        );
+        // Inline single backticks on a non-fenced header still parse.
+        assert!(parse_delegation_plan("`DELEGATE:`\nbot-a: do it\n", &members).is_some());
         assert_eq!(
             parse_delegation_plan("DELEGATE:\nbot-a: do it", &[]),
             None,

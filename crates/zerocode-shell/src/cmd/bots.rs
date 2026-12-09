@@ -1664,17 +1664,39 @@ pub(crate) fn copy_saved_api_key(
     save_endpoint_api_key(config_root, bot_id, key.to_string())
 }
 
+/// Probes whether a single chosen saved API connection has a key stored for `hand`.
+pub(crate) fn saved_api_key_present_for_hand(
+    hand: TurnHand,
+    saved_api_id: &str,
+    root: &serde_json::Value,
+    keys: &dyn api_routers::RouterKeys,
+) -> Result<bool, String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    Ok(saved_api_key_present(saved_api_id, root, keys))
+}
+
 /// Probes whether one chosen saved API connection has a key stored. Never returns the key.
 #[tauri::command(async, rename_all = "snake_case")]
-pub(crate) async fn bots_saved_api_key_present(saved_api_id: String) -> Result<bool, String> {
+pub(crate) async fn bots_saved_api_key_present(
+    hand: Hand<'_>,
+    saved_api_id: String,
+) -> Result<bool, String> {
+    let verified_hand = turn_hand_of(hand);
+    if verified_hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(saved_connections_root().is_some_and(|root| {
-            saved_api_key_present(
-                &saved_api_id,
-                &root,
-                &api_routers::Keychain::of_this_machine(),
-            )
-        }))
+        let Some(root) = saved_connections_root() else {
+            return Ok(false);
+        };
+        saved_api_key_present_for_hand(
+            verified_hand,
+            &saved_api_id,
+            &root,
+            &api_routers::Keychain::of_this_machine(),
+        )
     })
     .await
     .map_err(|error| error.to_string())?
@@ -2739,6 +2761,23 @@ fn reply_kind(reply: &str, said: ChannelMessageKind) -> ChannelMessageKind {
     }
 }
 
+/// Persists a finished turn's reply only if the turn has not been cancelled
+/// and the room's relay generation has not advanced past `generation`.
+pub(crate) fn try_append_if_not_cancelled(
+    runtime: &BotsRuntime,
+    channel_id: &str,
+    bot_id: &str,
+    generation: u64,
+    persist: impl FnOnce() -> Result<ChannelMessage, String>,
+) -> Result<Option<ChannelMessage>, String> {
+    if runtime.turn_cancel(channel_id, bot_id).is_cancelled()
+        || !runtime.is_relay_generation(channel_id, generation)
+    {
+        return Ok(None);
+    }
+    persist().map(Some)
+}
+
 pub(crate) fn append_peer_reply(
     config_root: &Path,
     channel_id: &str,
@@ -3318,7 +3357,33 @@ fn run_human_message_turn(
         reply_to_seq: Some(human_msg.seq),
         created_at_ms: reply_now,
     };
-    append_channel_message(state.config_root(), &bot_msg)?;
+    let Some(bot_msg) =
+        try_append_if_not_cancelled(state.bots(), channel_id, &bot.id, relay.generation, || {
+            append_channel_message(state.config_root(), &bot_msg)?;
+            Ok(bot_msg)
+        })?
+    else {
+        finish_guard.final_mood = BotMood::Idle;
+        state
+            .bots()
+            .finish_relay_window(channel_id, relay.generation);
+        emit_bots_delta(
+            app,
+            state,
+            BotDeltaEvent {
+                kind: "turn_cancelled",
+                bot_id: Some(bot.id.clone()),
+                channel_id: Some(channel_id.to_string()),
+                mood: Some(BotMood::Idle),
+                live_text: None,
+                message: Some(human_msg),
+                approval: None,
+                runtime_budget: state.bots().budget_snapshot(),
+            },
+            true,
+        );
+        return Err(TurnError::cancelled());
+    };
     finish_guard.final_mood = BotMood::Responded;
     drop(finish_guard);
     emit_bots_delta(
@@ -3577,15 +3642,29 @@ fn run_relay_hops(
                     .turn_waits_on_person(channel_id, &peer_bot.id, began_ms);
             let kind = delegation_member_kind(kind, waits);
             let ran = kind != ChannelMessageKind::TurnFailed;
-            let message = append_peer_reply(
-                state.config_root(),
+            let message = match try_append_if_not_cancelled(
+                state.bots(),
                 channel_id,
                 &peer_bot.id,
-                kind,
-                text,
-                Some(hop.reply_to_seq),
-            )
-            .ok()?;
+                generation,
+                || {
+                    append_peer_reply(
+                        state.config_root(),
+                        channel_id,
+                        &peer_bot.id,
+                        kind,
+                        text,
+                        Some(hop.reply_to_seq),
+                    )
+                },
+            ) {
+                Ok(Some(message)) => message,
+                Ok(None) => {
+                    finish_guard.final_mood = BotMood::Idle;
+                    return None;
+                }
+                Err(_) => return None,
+            };
             if ran {
                 finish_guard.final_mood = BotMood::Responded;
             }
@@ -4194,7 +4273,7 @@ pub(crate) fn bots_cancel_turn(
     let antigravity = load_registry(state.config_root())?
         .get(&bot_id)
         .is_some_and(|bot| matches!(bot.binding.provider, BotProvider::Antigravity));
-    if antigravity {
+    if antigravity && !state.bots().has_active_delegation_or_chain(&channel_id) {
         return Ok(false);
     }
     let Some(stopped) = state

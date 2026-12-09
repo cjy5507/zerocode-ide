@@ -8779,7 +8779,7 @@ registerI18nCatalog("ja", {
     "bots.resultCellResult": "結果",
     "bots.resultCellWho": "誰が何をしたか",
     "bots.resultCellRemaining": "残っていること",
-    "bots.roomShareNote": "進行役と参加メンバーが別のプロバイダーを使う場合、作業を分担するため、各メンバーの役割（ソウル）と記憶の要約（バイト数の上限あり）が進行役のモデルに送られます。",
+    "bots.roomShareNote": "メンバーが2体以上のルームでは、タグなしのメッセージごとに作業を分担するため、各メンバーの役割（ROLE.md）と記憶（MEMORY.md）の要約（バイト数の上限あり）が進行役のモデルに送られます。",
     "bots.stopDelegation": "分担をすべて停止",
     "bots.stopDelegationHelp": "分担のすべてを今すぐ止めます。残りのボットと結果カードは実行されず、途中の発言も残りません。",
     "bots.errRoomTopic": "ルームの話題を確認してください。1行・120文字以内で、制御文字は使えません。",

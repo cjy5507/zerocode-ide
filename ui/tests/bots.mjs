@@ -2921,6 +2921,31 @@ async function checkDelegation(page, baseUrl) {
     expect(await page.evaluate(() => window.__TEST_STATE__.counts.bots_cancel_turn) === 1, "delegation: one press was enough");
   }, past);
 
+  await stageB2Case(page, baseUrl, "delegation: Stop stays available between turns when the chair uses Antigravity", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.sendStreamOnly = true;
+      window.__TEST_STATE__.cancelResolvesSend = true;
+    });
+    await composer.fill("Antigravity 진행자 분담을 시작해 주세요.");
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
+    await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "Antigravity 진행자 분담을 시작해 주세요.") });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    await tell({ kind: "turn_streaming", bot_id: "bot-writer", channel_id: "ch-main", mood: "working", live_text: "" });
+    await tell({ kind: "peer_reply", bot_id: "bot-writer", channel_id: "ch-main", mood: "responded", message: bot(8, "bot-writer", "bot", "안내 글을 썼어요.", 7) });
+    await tell({ kind: "bot_mood", bot_id: "bot-writer", channel_id: "ch-main", mood: "idle" });
+    expect(await stop.isVisible(), "delegation: Stop stays visible between turns even when the chair uses Antigravity");
+    await stop.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.cancelCalls?.length === 1);
+    const press = await page.evaluate(() => window.__TEST_STATE__.cancelCalls[0]);
+    expect(press.hand === "person" && press.channel_id === "ch-main" && press.bot_id === "bot-research", `delegation: Antigravity chair Stop sends person hand in channel: ${JSON.stringify(press)}`);
+    await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
+    await frames();
+    const stopped = await card(7);
+    expect(stopped?.phase === "stopped" && await stop.isHidden(), "delegation: Stop ends the Antigravity-chair delegation cleanly");
+  }, `${past}&antigravity-chair`);
+
   await stageB2Case(page, baseUrl, "delegation: a tag runs one bot alone and a room's settings say what the chair is told", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
     await composer.fill("@문서봇 한마디만 해 주세요");
@@ -2937,7 +2962,7 @@ async function checkDelegation(page, baseUrl) {
     await page.locator("#btn-room-settings").click();
     await page.locator("#room-settings").waitFor();
     const said = (await note.textContent()).trim();
-    expect(await note.isVisible() && said.includes("서로 다른 제공자") && said.includes("역할(소울)과 기억") && said.includes("바이트 상한") && said.includes("진행자의 모델"), `delegation: one quiet line in the settings says the chair's model is sent bounded summaries of its members' soul and memory: ${said}`);
+    expect(await note.isVisible() && said.includes("2개 이상") && !said.includes("서로 다른 제공자") && said.includes("ROLE.md") && said.includes("MEMORY.md") && said.includes("바이트 상한") && said.includes("진행자의 모델"), `delegation: one quiet line in the settings says rooms with 2+ bots send bounded summaries of every member's role and memory to the chair's model: ${said}`);
     expect(await note.evaluate((node) => node.tagName === "P" && node.getAttribute("role") === null), "delegation: it is a plain paragraph, not an alert");
     // With one member left there is no split, and nothing is sent.
     const picks = page.locator("#room-picks .bots-room-chip");
@@ -3262,6 +3287,8 @@ async function checkStageC2Endpoint(page, baseUrl) {
 async function checkIdeTools(page, baseUrl) {
   const toolsCase = (name, run) => stageB2Case(page, baseUrl, `ide tools ${name}`, run, "&stage-c2&ide-tools");
   const keyCalls = () => page.evaluate(() => window.__TEST_STATE__.keyCalls);
+  const count = (cmd) => page.evaluate((cmd) => window.__TEST_STATE__.counts[cmd] || 0, cmd);
+  const handOf = (cmd) => page.evaluate((cmd) => window.__TEST_STATE__.personHeadersSeen.filter((seen) => seen.cmd === cmd).map((seen) => seen.hand), cmd);
   const picker = page.locator("#form-saved-api");
   const note = page.locator("#saved-api-note");
   const speak = async (language) => {
@@ -3424,9 +3451,18 @@ async function checkIdeTools(page, baseUrl) {
     });
     await openEndpointForm();
     assert((await count("bots_saved_api_key_present")) === 0, "bootstrap and modal refresh do not probe saved connection keys upfront");
+    const nonPersonProbe = await page.evaluate(async () => {
+      try {
+        await window.__BOTS_BRIDGE__.invoke("bots_saved_api_key_present", { saved_api_id: "connection-lazy" });
+        return "allowed";
+      } catch (err) {
+        return err?.code ?? String(err);
+      }
+    });
+    assert(nonPersonProbe === "human_hand_required", `bots_saved_api_key_present refuses non-person calls: ${nonPersonProbe}`);
     await picker.selectOption("connection-lazy");
     await note.waitFor();
-    assert((await count("bots_saved_api_key_present")) === 1, "picking the connection probes that one connection lazily");
+    assert((await count("bots_saved_api_key_present")) === 2 && (await handOf("bots_saved_api_key_present")).join() === "person", "picking the connection probes that one connection lazily with the person's hand");
     await fillIdentity("Lazy Bot");
     const lazy = await save();
     const calls = await keyCalls();
@@ -4099,6 +4135,10 @@ async function main() {
         state.bootstrap.recent_page.messages = state.bootstrap.recent_page.messages.slice(0, 5);
         state.bootstrap.approvals = [];
       }
+      if (query.has("antigravity-chair")) {
+        const chair = state.bootstrap.registry.bots.find((bot) => bot.id === "bot-research");
+        if (chair) chair.binding.provider = "antigravity";
+      }
       state.bootstrap.queued_messages = [];
       state.bootstrap.pending_relays = [];
       state.bootstrap.channels = ["ch-main", "ch-3f9a7c10", "ch-design"];
@@ -4287,6 +4327,7 @@ async function main() {
             return null;
           }
           case "bots_saved_api_key_present": {
+            if (hand !== "person") throw "human_hand_required";
             const connection = (state.bootstrap.saved_api_connections ?? []).find(
               (row) => row.id === args.saved_api_id && row.api_style === "openai_compatible",
             );
@@ -4301,7 +4342,7 @@ async function main() {
               throw failure;
             }
             const connection = (state.bootstrap.saved_api_connections ?? []).find(
-              (row) => row.id === args.saved_api_id && row.has_api_key && row.api_style === "openai_compatible",
+              (row) => row.id === args.saved_api_id && (row.has_api_key || state.lazySavedKeys?.has(args.saved_api_id)) && row.api_style === "openai_compatible",
             );
             if (!connection) throw "saved_connection_missing";
             const url = state.bootstrap.registry.bots.find((bot) => bot.id === args.bot_id)?.custom_endpoint?.base_url ?? "";
@@ -5623,9 +5664,14 @@ async function main() {
   ]) {
     await page.evaluate((reason) => { window.__TEST_STATE__.autogenRefusal = reason; }, reason);
     await page.click("#btn-autogen-bot");
+    await askingStatus.waitFor();
+    await page.click("#btn-autogen-bot");
+    await failedStatus.waitFor();
     assert((await failedStatus.textContent()).includes(words), `${reason} must have its own localized explanation`);
   }
   await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = null; });
+  await page.click("#btn-autogen-bot");
+  await askingStatus.waitFor();
   await page.click("#btn-autogen-bot");
   await page.waitForFunction(() => Boolean(window.__TEST_STATE__.finishAutogen));
   assert(await page.locator("#btn-autogen-bot").isDisabled(), "generation must disable the button while the model is running");

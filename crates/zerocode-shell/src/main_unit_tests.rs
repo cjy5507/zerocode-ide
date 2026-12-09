@@ -41107,8 +41107,6 @@ mod bots_autogen {
 /// The providers the Bots window lists: the four a bot runs on, the IDE's other tools beside them with an honest
 /// status and no way to pick one, and the IDE's saved API connections with no key among what the window reads.
 mod bots_providers {
-    use std::collections::HashMap;
-
     use crate::api_routers::{HeldKeys, RouterKeys, router_keychain_service_for_env};
     use crate::bot_endpoint_keychain::{
         delete_bot_endpoint_api_key, has_bot_endpoint_api_key, read_bot_endpoint_api_key,
@@ -41565,5 +41563,101 @@ mod bots_providers {
             collect_saved_api_connections(&blank_ua, &EnvOnlyRouterKeys)[0].api_style,
             "openai_compatible"
         );
+    }
+
+    #[test]
+    fn saved_api_key_present_refuses_non_person_hands_before_probing_keychain() {
+        use crate::cmd::bots::saved_api_key_present_for_hand;
+        use zerocode_core::bots::TurnHand;
+
+        let root = saved_root();
+        let keys = held();
+        let acme = judgment_provider::connections::metadata(&root["providers"][0])
+            .expect("the IDE's own id")
+            .id;
+
+        assert_eq!(
+            saved_api_key_present_for_hand(TurnHand::Person, &acme, &root, &keys),
+            Ok(true)
+        );
+        for non_person in [TurnHand::Bot, TurnHand::Routine] {
+            assert_eq!(
+                saved_api_key_present_for_hand(non_person, &acme, &root, &keys),
+                Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string()),
+                "{non_person:?} must be refused before reading keychain"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_arriving_before_persistence_discards_late_reply_and_keeps_idle_mood() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::read_channel_page;
+        use crate::cmd::bots::{append_peer_reply, try_append_if_not_cancelled};
+        use zerocode_core::bots::{
+            BotAppearance, BotMood, BotProvider, BotRuntimeBinding, BotSpec, ChannelMessageKind,
+            TurnHand,
+        };
+
+        let config = tempfile::tempdir().expect("temp config");
+        let rt = BotsRuntime::default();
+        let bot = BotSpec {
+            id: "bot-late".to_string(),
+            name: "Late Bot".to_string(),
+            summary: String::new(),
+            appearance: BotAppearance {
+                shape: "pebble".to_string(),
+                palette: "cobalt".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider: BotProvider::Codex,
+                account_id: None,
+                model: "gpt-5".to_string(),
+                effort: None,
+            },
+            workspace_path: None,
+            custom_endpoint: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, "ch-late", &bot, 1_000)
+            .expect("human turn admitted");
+
+        // Stop arrives right after the model returns Ok(reply) and before persistence runs.
+        let stopped = rt
+            .cancel_turn(TurnHand::Person, "ch-late", &bot.id)
+            .expect("person stop")
+            .expect("active turn stopped");
+        assert!(stopped.bots.contains(&bot.id));
+
+        let persisted =
+            try_append_if_not_cancelled(&rt, "ch-late", &bot.id, admission.generation, || {
+                append_peer_reply(
+                    config.path(),
+                    "ch-late",
+                    &bot.id,
+                    ChannelMessageKind::Bot,
+                    "late answer that must not be saved".to_string(),
+                    None,
+                )
+            })
+            .expect("check succeeds cleanly");
+        assert!(persisted.is_none(), "late reply must not be persisted");
+
+        let final_mood = if persisted.is_some() {
+            BotMood::Responded
+        } else {
+            BotMood::Idle
+        };
+        rt.finish_turn(&bot.id, final_mood);
+        assert_eq!(
+            rt.moods_snapshot(std::slice::from_ref(&bot)).get(&bot.id),
+            Some(&BotMood::Idle),
+            "mood remains Idle when persistence is skipped after Stop"
+        );
+        let page = read_channel_page(config.path(), "ch-late", None, 50).expect("read channel");
+        assert!(page.messages.is_empty(), "0 lines saved to channel jsonl");
     }
 }

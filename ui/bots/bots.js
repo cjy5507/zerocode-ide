@@ -1412,12 +1412,6 @@
       ? snap.providers
       : [...new Set([...state.accounts.map((account) => account.provider), ...Object.keys(state.lineup)])]
         .map((provider) => ({ provider, supports_effort: true }));
-    if (!dom.modal.hidden && modalSavedApiId) {
-      const chosen = savedApiById(modalSavedApiId);
-      if (chosen && chosen.api_style === "openai_compatible" && !chosen.has_api_key) {
-        void probeSavedApiKey(chosen.id);
-      }
-    }
   }
 
   async function refreshSharedContext() {
@@ -2336,15 +2330,16 @@
    * and the backend says whether anything was running there. */
   function stoppableTurn() {
     const channelId = state.activeChannelId;
-    // An Antigravity turn is one blocking call to its CLI that nothing can end early, so no Stop is offered for it.
+    // An Antigravity turn is one blocking call to its CLI that nothing can end early on its own; during an open
+    // delegation, Stop stays offered to end all remaining turns and the closing result regardless of provider.
     const bot = [activeBot(), ...state.registry.bots].find((candidate) => candidate
       && candidate.binding?.provider !== "antigravity"
       && isTurnMood(botMood(candidate)) && (state.turnChannels.get(candidate.id) ?? channelId) === channelId);
     if (bot) return { bot, channelId };
     // Between two turns of a delegation nothing runs, yet the chain is open: the person's Stop is still there, naming
-    // the chair, and ends the whole of it.
+    // the chair, and ends the whole of it even when the chair uses Antigravity.
     const plan = isChannelLocked(channelId) ? openDelegationPlan() : null;
-    const chair = plan && state.registry.bots.find((candidate) => candidate.id === plan.sender_id && candidate.binding?.provider !== "antigravity");
+    const chair = plan && state.registry.bots.find((candidate) => candidate.id === plan.sender_id);
     return chair ? { bot: chair, channelId } : null;
   }
 
@@ -2781,13 +2776,14 @@
       && connection.base_url.trim().replace(/\/+$/, "") === dom.formEndpointUrl.value.trim().replace(/\/+$/, "");
   }
 
-  function probeSavedApiKey(savedApiId) {
+  function probeSavedApiKey(savedApiId, event = null) {
+    if (!event) return Promise.resolve(false);
     const connection = savedApiById(savedApiId);
     if (!connection || connection.api_style !== "openai_compatible" || connection.has_api_key) {
       return Promise.resolve(Boolean(connection?.api_style === "openai_compatible" && connection?.has_api_key));
     }
     if (savedApiKeyProbes.has(savedApiId)) return savedApiKeyProbes.get(savedApiId);
-    const pending = invokeCmd("bots_saved_api_key_present", { saved_api_id: savedApiId })
+    const pending = invokePerson("bots_saved_api_key_present", { saved_api_id: savedApiId }, event)
       .then((present) => {
         const current = savedApiById(savedApiId);
         if (current === connection && present === true) {
@@ -2815,14 +2811,14 @@
       : "";
   }
 
-  function pickSavedApi() {
+  function pickSavedApi(ev) {
     const connection = savedApiById(dom.formSavedApi.value);
     modalSavedApiId = connection ? connection.id : "";
     if (connection) {
       dom.formEndpointUrl.value = connection.base_url;
       dom.formEndpointModel.value = connection.models[0] ?? "";
       if (connection.api_style === "openai_compatible" && !connection.has_api_key) {
-        void probeSavedApiKey(connection.id);
+        void probeSavedApiKey(connection.id, ev);
       }
     }
     paintSavedApiModels();
@@ -3648,7 +3644,7 @@
       if (endpoint && !apiKey && savedApiApplies()) {
         const chosen = savedApiById(modalSavedApiId);
         if (chosen && chosen.api_style === "openai_compatible" && !chosen.has_api_key) {
-          await probeSavedApiKey(chosen.id);
+          await probeSavedApiKey(chosen.id, ev);
         }
       }
       const selectedSavedApi = savedApiById(modalSavedApiId);

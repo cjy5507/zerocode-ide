@@ -54,8 +54,13 @@ enum Slot {
     /// The person's manual relay (`bots_peer_reply`): no window, so no generation to hold.
     Manual,
     /// A turn of the window opened at `generation`. `closing` is the chair's conclusion or result — the one turn
-    /// that may follow a turn of its own, since it closes what the chair spoke in.
-    Window { generation: u64, closing: bool },
+    /// that may follow a turn of its own, since it closes what the chair spoke in. `unbounded_source` is a
+    /// delegation turn whose `source_text` is the person's full instruction rather than a peer reply.
+    Window {
+        generation: u64,
+        closing: bool,
+        unbounded_source: bool,
+    },
 }
 
 /// What a relay hop was admitted with.
@@ -688,6 +693,10 @@ impl BotsRuntime {
                 hop.role,
                 Some(DiscussionRole::Conclude { .. } | DiscussionRole::Report)
             );
+            let unbounded_source = matches!(
+                hop.role,
+                Some(DiscussionRole::Assigned { .. } | DiscussionRole::Report)
+            );
             let decision = self.try_relay_reply(
                 channel_id,
                 &hop.bot_id,
@@ -697,6 +706,7 @@ impl BotsRuntime {
                 Slot::Window {
                     generation: window.generation,
                     closing,
+                    unbounded_source,
                 },
             );
             match decision {
@@ -790,6 +800,23 @@ impl BotsRuntime {
         if state.running_relays.get(channel_id) == Some(&generation) {
             state.running_relays.remove(channel_id);
         }
+    }
+
+    pub(crate) fn is_relay_generation(&self, channel_id: &str, generation: u64) -> bool {
+        self.lock_state()
+            .relays
+            .get(channel_id)
+            .is_some_and(|relay| relay.generation == generation)
+    }
+
+    pub(crate) fn has_active_delegation_or_chain(&self, channel_id: &str) -> bool {
+        let state = self.lock_state();
+        state.running_relays.get(channel_id).is_some_and(|open| {
+            state.relays.get(channel_id).is_some_and(|relay| {
+                relay.generation == *open
+                    && (relay.delegation_cap > 0 || relay.deadline_ms.is_some())
+            })
+        })
     }
 
     /// Frees the turn's resources and pauses its queue on failure before anything else can start.
@@ -1120,12 +1147,13 @@ impl BotsRuntime {
         bot: Option<&BotSpec>,
         slot: Slot,
     ) -> Result<RelayDecision, TurnSlotBusy> {
-        let (generation, closing) = match slot {
-            Slot::Manual => (None, false),
+        let (generation, closing, unbounded_source) = match slot {
+            Slot::Manual => (None, false, false),
             Slot::Window {
                 generation,
                 closing,
-            } => (Some(generation), closing),
+                unbounded_source,
+            } => (Some(generation), closing, unbounded_source),
         };
         let mut state = self.lock_state();
         let Some(mut relay) = state.relays.get(channel_id).cloned() else {
@@ -1150,13 +1178,16 @@ impl BotsRuntime {
         }
         // An endpoint bot's reply is made by a model that is about to be called, so
         // its slot is taken now, before the call. What it is asked to answer is held to
-        // the bound an account bot's is.
+        // the bound an account bot's is, unless the turn carries the person's full
+        // delegation instruction.
         let decision = if bot.is_some_and(|bot| bot.binding.provider.uses_custom_endpoint()) {
-            if text.chars().count() > MAX_PEER_REPLY_CHARS {
+            if !unbounded_source && text.chars().count() > MAX_PEER_REPLY_CHARS {
                 RelayDecision::Deny(RelayDenyReason::MessageTooLong)
             } else {
                 relay.reserve_peer_reply_slot(speaker_bot_id, TurnHand::Bot, now_ms)
             }
+        } else if unbounded_source {
+            relay.request_delegation_turn(speaker_bot_id, TurnHand::Bot, now_ms)
         } else {
             relay.request_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms)
         };
@@ -5602,6 +5633,171 @@ mod tests {
     }
 
     #[test]
+    fn a_2001_char_instruction_runs_every_delegation_turn_and_the_closing_result_through_run_relay_window()
+     {
+        let rt = BotsRuntime::default();
+        // Mix account bots (bot-a, bot-b) and an endpoint bot (bot-c) to cover both branches of try_relay_reply.
+        let registry = mixed_registry(&["bot-c"]);
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        let long = format!("{}!", "가".repeat(MAX_PEER_REPLY_CHARS));
+        assert_eq!(long.chars().count(), 2_001);
+        let chair = registry.get("bot-a").unwrap();
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, chair, 1_000)
+            .unwrap();
+        rt.finish_turn(&chair.id, BotMood::Responded);
+        let plan = zerocode_core::bots::parse_delegation_plan(
+            "DELEGATE:\nbot-b: Draft\nbot-c: Implement",
+            &members,
+        )
+        .expect("plan");
+        let hops = delegation_hops("bot-a", &plan, &long, PLAN_SEQ);
+        let window = rt
+            .start_delegation_after_turn(
+                RELAY_CHANNEL,
+                admission.generation,
+                1_500,
+                hops,
+                members.len(),
+                plan.assigned().count(),
+            )
+            .expect("delegation window");
+        let clock = std::cell::Cell::new(2_000);
+        let (ran, kept, response) =
+            run_delegation(&rt, &registry, window, Some(&plan), &clock, |bot, role| {
+                Said::Words(match role {
+                    DiscussionRole::Report => "RESULT: done".to_string(),
+                    _ => format!("{bot} done"),
+                })
+            });
+        assert_eq!(
+            ran.iter()
+                .map(|turn| (turn.bot.as_str(), turn.admitted))
+                .collect::<Vec<_>>(),
+            [("bot-b", true), ("bot-c", true), ("bot-a", true)],
+            "every assigned bot and the chair result turn are admitted"
+        );
+        assert!(
+            ran.iter().all(|turn| turn.prompt.ends_with(&long)),
+            "all 2,001 chars reach every assigned bot and the closing result turn"
+        );
+        assert_eq!(
+            kept.iter()
+                .map(|msg| (msg.sender_id.as_str(), msg.kind))
+                .collect::<Vec<_>>(),
+            [
+                ("bot-b", ChannelMessageKind::Bot),
+                ("bot-c", ChannelMessageKind::Bot),
+                ("bot-a", ChannelMessageKind::DelegationResult),
+            ]
+        );
+        assert_eq!(response.peer_replies.len(), 3);
+        // Normal @mention peer replies remain bounded to MAX_PEER_REPLY_CHARS.
+        assert_eq!(
+            rt.request_peer_reply(RELAY_CHANNEL, "bot-b", &long, 2_500, registry.get("bot-b")),
+            Ok(RelayDecision::Deny(RelayDenyReason::MessageTooLong))
+        );
+        assert_eq!(
+            rt.request_peer_reply(RELAY_CHANNEL, "bot-c", &long, 2_500, registry.get("bot-c")),
+            Ok(RelayDecision::Deny(RelayDenyReason::MessageTooLong))
+        );
+    }
+
+    #[test]
+    fn stop_between_delegation_turns_in_an_antigravity_chair_room_ends_all_remaining_and_result_turns()
+     {
+        let rt = BotsRuntime::default();
+        let mut registry = mixed_registry(&["bot-c"]);
+        let mut chair_agy = make_bot("bot-a", BotProvider::Antigravity, "agy-profile");
+        chair_agy.workspace_path = None;
+        let mut updated = BotRegistry::default();
+        updated.add_bot(chair_agy).unwrap();
+        for id in ["bot-b", "bot-c", "bot-d"] {
+            updated.add_bot(registry.get(id).unwrap().clone()).unwrap();
+        }
+        registry = updated;
+
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        let chair = registry.get("bot-a").unwrap();
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, chair, 1_000)
+            .unwrap();
+        // During a solo/first turn before a delegation or chain starts, no chain is open yet.
+        assert!(!rt.has_active_delegation_or_chain(RELAY_CHANNEL));
+        rt.finish_turn("bot-a", BotMood::Responded);
+
+        let plan = zerocode_core::bots::parse_delegation_plan(
+            "DELEGATE:\nbot-b: Draft\nbot-c: Verify",
+            &members,
+        )
+        .expect("plan");
+        let hops = delegation_hops("bot-a", &plan, WORK, PLAN_SEQ);
+        let window = rt
+            .start_delegation_after_turn(
+                RELAY_CHANNEL,
+                admission.generation,
+                1_500,
+                hops,
+                members.len(),
+                plan.assigned().count(),
+            )
+            .expect("delegation window");
+        assert!(rt.has_active_delegation_or_chain(RELAY_CHANNEL));
+
+        let generation = window.generation;
+        let begun = std::cell::RefCell::new(Vec::new());
+        let stopped_between = std::cell::RefCell::new(None);
+        let response = rt.run_relay_window(
+            window,
+            || 2_000,
+            || {
+                // After bot-b finishes and before bot-c begins, the person clicks Stop naming the Antigravity chair.
+                if begun.borrow().len() == 1 && stopped_between.borrow().is_none() {
+                    assert!(rt.has_active_delegation_or_chain(RELAY_CHANNEL));
+                    *stopped_between.borrow_mut() = rt
+                        .cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-a")
+                        .expect("person stop");
+                }
+                Ok(registry.clone())
+            },
+            |_, bot, hop, grant| {
+                let seq = {
+                    let mut list = begun.borrow_mut();
+                    list.push(bot.id.clone());
+                    100 + list.len() as u64
+                };
+                assert!(grant.admitted);
+                rt.finish_turn(&bot.id, BotMood::Responded);
+                Some(ChannelMessage {
+                    seq,
+                    channel_id: RELAY_CHANNEL.to_string(),
+                    sender_id: bot.id.clone(),
+                    kind: ChannelMessageKind::Bot,
+                    text: format!("{} finished", bot.id),
+                    reply_to_seq: Some(hop.reply_to_seq),
+                    created_at_ms: 2_000,
+                })
+            },
+        );
+        rt.finish_relay_window(RELAY_CHANNEL, generation);
+        let stopped = stopped_between
+            .into_inner()
+            .expect("stop between turns succeeded for Antigravity chair");
+        let begun = begun.into_inner();
+        assert!(stopped.bots.contains(&"bot-a".to_string()));
+        assert_eq!(
+            begun,
+            vec!["bot-b".to_string()],
+            "0 further turns ran after Stop"
+        );
+        assert_eq!(response.peer_replies.len(), 1);
+        assert!(!begun.contains(&"bot-c".to_string()));
+        assert!(!begun.contains(&"bot-a".to_string()));
+        assert!(!rt.has_active_delegation_or_chain(RELAY_CHANNEL));
+        assert!(guard_of(&rt).generation > generation);
+    }
+
+    #[test]
     fn a_closing_turn_that_is_refused_never_forgets_who_spoke_last() {
         let registry = mixed_registry(&[]);
         let members = names(&["bot-a", "bot-b"]);
@@ -5621,6 +5817,7 @@ mod tests {
                 Slot::Window {
                     generation: window.generation,
                     closing: false,
+                    unbounded_source: true,
                 },
             );
             assert!(
@@ -5652,6 +5849,7 @@ mod tests {
             Slot::Window {
                 generation,
                 closing: true,
+                unbounded_source: true,
             },
         );
         assert!(
@@ -5671,6 +5869,7 @@ mod tests {
             Slot::Window {
                 generation,
                 closing: true,
+                unbounded_source: true,
             },
         )
         .unwrap();
@@ -5685,7 +5884,8 @@ mod tests {
                 Some(chair),
                 Slot::Window {
                     generation,
-                    closing: true
+                    closing: true,
+                    unbounded_source: true,
                 }
             )
             .unwrap(),
@@ -5705,7 +5905,8 @@ mod tests {
                 Some(chair),
                 Slot::Window {
                     generation: generation + 1,
-                    closing: true
+                    closing: true,
+                    unbounded_source: true,
                 }
             )
             .unwrap(),
@@ -5726,7 +5927,8 @@ mod tests {
                 Some(chair),
                 Slot::Window {
                     generation,
-                    closing: true
+                    closing: true,
+                    unbounded_source: true,
                 }
             )
             .is_err(),
@@ -5755,7 +5957,8 @@ mod tests {
                 Some(chair),
                 Slot::Window {
                     generation,
-                    closing: true
+                    closing: true,
+                    unbounded_source: true,
                 }
             )
             .unwrap(),
@@ -5780,7 +5983,8 @@ mod tests {
                 Some(chair),
                 Slot::Window {
                     generation,
-                    closing: false
+                    closing: false,
+                    unbounded_source: false,
                 }
             )
             .unwrap(),
