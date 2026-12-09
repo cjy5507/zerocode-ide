@@ -1172,13 +1172,13 @@ fn the_reworded_manual_keeps_its_system_and_task_rules() {
     for term in [
         "permission mode", "user chose", "automatic permission", "approval or refusal",
         "user's decision", "instead of repeating that exact call", "<system-reminder>",
-        "system information", "hooks",
+        "system information", "external sources", "prompt injection", "hooks",
         "stop or redirect", "user feedback", "compressed automatically", "summary",
         "retained context", "next window", "no reason to finish early or hand work off",
     ] {
         assert!(system.contains(term), "system rule lost {term:?}: {system}");
     }
-    assert_eq!(system.lines().filter(|line| line.starts_with(" - ")).count(), 5);
+    assert_eq!(system.lines().filter(|line| line.starts_with(" - ")).count(), 6);
 
     let trust = super::sections::get_context_trust_label_section();
     assert!(trust.contains("tool/web outputs"), "{trust}");
@@ -3307,8 +3307,9 @@ fn the_clarification_section_asks_one_specific_question_per_decision() {
 fn verification_rule_keeps_default_task_work_bytes() {
     use sha2::{Digest, Sha256};
 
-    // SHA-256 of the rendered # Task work section after removing the duplicate
-    // simplicity/cleanup bullet already carried by # Default coding harness.
+    // SHA-256 of the rendered # Task work section from post-1.1.201 (t-169958),
+    // after removing the duplicate simplicity/cleanup bullet already carried by
+    // # Default coding harness.
     for (finish_rule, expected) in [
         (api::FinishRule::Off, "6f411b8baaca4962842d33ff7269f7a8383de71c5d87d718a42160344de84500"),
         (api::FinishRule::On, "1846cd97fcb9c850c409f5ced5b2e0fa163f7cff24e8bb6347f3ef7012a9b936"),

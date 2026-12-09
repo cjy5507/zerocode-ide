@@ -225,7 +225,10 @@ impl ToolExecutor for SubagentToolExecutor {
         // Accept PascalCase aliases on the sub-agent boundary as well; the
         // allow-list stores canonical handler names, so resolve first.
         let canonical = crate::canonical_tool_name(tool_name);
-        if !self.allowed_tools.contains(canonical.as_str()) {
+        let allowed = self.allowed_tools.contains(canonical.as_str())
+            || (crate::is_hidden_legacy_alias(canonical.as_str())
+                && self.allowed_tools.contains("send_to_user"));
+        if !allowed {
             return Err(RuntimeToolError::new(format!(
                 "tool `{tool_name}` is not enabled for this sub-agent"
             )));
@@ -1202,5 +1205,45 @@ mod tests {
 
         job.manifest.route_source = Some("fallback".to_string());
         assert!(subagent_model_pinned(&job));
+    }
+
+    #[test]
+    fn subagent_boundary_allows_legacy_send_user_message_only_when_send_to_user_enabled() {
+        use runtime::ToolExecutor as _;
+
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let job = job_with_parent_session(Some("session"));
+        let mut plan = build_subagent_tool_executor(
+            &job,
+            super::allowed_tools_for_subagent("Plan"),
+            &permission_policy,
+        );
+        for alias in ["SendUserMessage", "Brief"] {
+            let output = plan
+                .execute(alias, r#"{"message":"subagent compat"}"#)
+                .unwrap_or_else(|error| {
+                    panic!("Plan sub-agent must still accept legacy alias `{alias}`: {error}")
+                });
+            let parsed: serde_json::Value =
+                serde_json::from_str(&output).expect("valid json output");
+            assert_eq!(parsed["message"], "subagent compat");
+        }
+
+        for denied_role in ["Explore", "classifier"] {
+            let mut subagent = build_subagent_tool_executor(
+                &job,
+                super::allowed_tools_for_subagent(denied_role),
+                &permission_policy,
+            );
+            for alias in ["SendUserMessage", "Brief"] {
+                let error = subagent
+                    .execute(alias, r#"{"message":"blocked"}"#)
+                    .expect_err("sub-agent without send_to_user must still reject legacy aliases");
+                assert!(
+                    error.to_string().contains("is not enabled for this sub-agent"),
+                    "unexpected error for `{denied_role}`/`{alias}`: {error}"
+                );
+            }
+        }
     }
 }
