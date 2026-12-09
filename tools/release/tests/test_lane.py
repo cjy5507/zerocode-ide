@@ -31,6 +31,7 @@ and, from t-47516:
 Run: python3 tools/release/tests/test_lane.py   (stdlib only)
 """
 
+import argparse
 import base64
 import hashlib
 import importlib.util
@@ -43,6 +44,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -876,6 +878,26 @@ class Syntax(LaneCase):
             # A cargo test path under its gate, or a browser check by the start of its name.
             self.assertRegex(n, r"^((root|zo):[A-Za-z0-9_:]+|ui:\S.*)$", n)
         self.assertIn(f"root:{FLAKE_ROOT}", names)
+
+    def test_shard_partition_covers_every_test_once(self):
+        all_tests = _discover_tests()
+        expected_ids = [t.id() for t in all_tests]
+        self.assertEqual(len(expected_ids), len(set(expected_ids)), "test ids must be unique")
+        shards = [[t.id() for t in _select_shard(all_tests, i, 4)] for i in range(1, 5)]
+        for idx, shard in enumerate(shards, start=1):
+            self.assertTrue(shard, f"shard {idx}/4 is empty")
+        combined = [tid for shard in shards for tid in shard]
+        self.assertEqual(len(combined), len(expected_ids), "sharding dropped or duplicated tests")
+        self.assertEqual(set(combined), set(expected_ids), "shard union differs from discovered tests")
+        for a in range(4):
+            for b in range(a + 1, 4):
+                self.assertEqual(set(shards[a]) & set(shards[b]), set(), f"shards {a + 1} and {b + 1} overlap")
+
+    def test_invalid_shard_is_refused(self):
+        for bad in ("0/4", "5/4", "bad"):
+            with self.subTest(bad=bad):
+                r = subprocess.run([sys.executable, __file__, "--shard", bad], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
 
 
 class Floor(LaneCase):
@@ -4594,5 +4616,170 @@ class LaneEnv(unittest.TestCase):
         self.assertEqual((work / "said.txt").read_text(), "<two words><x>")
 
 
+def _iter_tests(suite) -> list[unittest.TestCase]:
+    tests = []
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            tests.extend(_iter_tests(item))
+        else:
+            tests.append(item)
+    return tests
+
+
+def _discover_tests() -> list[unittest.TestCase]:
+    loader = unittest.defaultTestLoader
+    saved_patterns = loader.testNamePatterns
+    loader.testNamePatterns = None
+    try:
+        suite = loader.loadTestsFromModule(sys.modules[__name__])
+    finally:
+        loader.testNamePatterns = saved_patterns
+    return sorted(_iter_tests(suite), key=lambda test: test.id())
+
+
+def _parse_shard(spec: str) -> tuple[int, int]:
+    parts = spec.split("/")
+    if len(parts) != 2 or not (parts[0].isascii() and parts[0].isdigit() and parts[1].isascii() and parts[1].isdigit()):
+        raise ValueError(f"invalid --shard {spec!r}: expected I/N with positive integers")
+    index, total = int(parts[0]), int(parts[1])
+    if not (1 <= index <= total):
+        raise ValueError(f"invalid --shard {spec!r}: expected 1 <= I <= N")
+    return index, total
+
+
+def _select_shard(tests: list[unittest.TestCase], index: int, total: int) -> list[unittest.TestCase]:
+    return [t for pos, t in enumerate(tests) if pos % total == index - 1]
+
+
+def _main(argv=None) -> int:
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+
+    shard_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    shard_parser.add_argument("--shard", default=None)
+    shard_parser.add_argument("--jobs", type=int, default=None)
+    try:
+        shard_ns, unittest_args = shard_parser.parse_known_args(raw_args)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
+
+    shard = None
+    if shard_ns.shard is not None:
+        try:
+            shard = _parse_shard(shard_ns.shard)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+    if shard_ns.jobs is not None and shard_ns.jobs < 1:
+        print(f"error: --jobs must be >= 1, got {shard_ns.jobs}", file=sys.stderr)
+        return 2
+
+    ut_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    ut_parser.add_argument("-v", "--verbose", dest="verbosity", action="store_const", const=2)
+    ut_parser.add_argument("-q", "--quiet", dest="verbosity", action="store_const", const=0)
+    ut_parser.add_argument("-f", "--failfast", action="store_true")
+    ut_parser.add_argument("-b", "--buffer", action="store_true")
+    ut_parser.add_argument("-c", "--catch", action="store_true")
+    ut_parser.add_argument("--locals", action="store_true")
+    ut_parser.add_argument("--durations", type=int, default=None)
+    ut_parser.add_argument("-k", dest="patterns", action="append", default=[])
+    ut_parser.add_argument("-h", "--help", dest="help", action="store_true")
+    ut_parser.add_argument("tests", nargs="*")
+    ut_parser.set_defaults(verbosity=1)
+
+    ut_parse_failed = False
+    try:
+        ut_ns, unknown = ut_parser.parse_known_args(unittest_args)
+    except argparse.ArgumentError:
+        ut_ns = argparse.Namespace(verbosity=1, failfast=False, buffer=False, patterns=[], help=False, tests=[])
+        unknown = []
+        ut_parse_failed = True
+
+    if shard is not None:
+        index, total = shard
+        selected = _select_shard(_discover_tests(), index, total)
+        runner = unittest.TextTestRunner(verbosity=ut_ns.verbosity, failfast=ut_ns.failfast, buffer=ut_ns.buffer)
+        result = runner.run(unittest.TestSuite(selected))
+        return 0 if result.wasSuccessful() else 1
+
+    cpu_count = os.cpu_count() or 1
+    jobs = shard_ns.jobs if shard_ns.jobs is not None else min(4, cpu_count)
+    if ut_parse_failed or ut_ns.help or unknown or ut_ns.patterns or ut_ns.tests or jobs <= 1 or cpu_count <= 1:
+        unittest.main(argv=[sys.argv[0], *unittest_args], verbosity=1)
+        return 0
+
+    all_tests = _discover_tests()
+    expected = len(all_tests)
+    procs: list[tuple[int, subprocess.Popen[str]]] = []
+    outputs: dict[int, str] = {}
+    threads: list[threading.Thread] = []
+
+    def _drain(shard_index: int, proc: subprocess.Popen[str]) -> None:
+        out, _ = proc.communicate()
+        outputs[shard_index] = out
+
+    start = time.monotonic()
+    try:
+        for i in range(1, jobs + 1):
+            proc = subprocess.Popen(
+                [sys.executable, "-B", __file__, "--shard", f"{i}/{jobs}", *unittest_args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            procs.append((i, proc))
+            t = threading.Thread(target=_drain, args=(i, proc), daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join()
+    except KeyboardInterrupt:
+        for _, proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+        for _, proc in procs:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        for t in threads:
+            t.join(timeout=1)
+        return 130
+
+    elapsed = time.monotonic() - start
+    results = [(i, proc.returncode, outputs.get(i, "")) for i, proc in procs]
+    ran_total = 0
+    all_shards_ok = True
+    verbose = ut_ns.verbosity >= 2
+
+    for shard_index, rc, output in results:
+        matches = re.findall(r"^Ran (\d+) tests? in\b", output, re.MULTILINE)
+        shard_ran = int(matches[-1]) if matches else None
+        shard_expected = len(_select_shard(all_tests, shard_index, jobs))
+        if shard_ran is not None:
+            ran_total += shard_ran
+        shard_bad = (rc != 0) or (shard_ran is None) or (shard_ran != shard_expected)
+        if shard_bad:
+            all_shards_ok = False
+        if verbose or shard_bad:
+            sys.stderr.write(f"=== shard {shard_index}/{jobs} (rc={rc}) ===\n")
+            sys.stderr.write(output if output.endswith("\n") else output + "\n")
+
+    ok = all_shards_ok and ran_total == expected
+    if ran_total != expected:
+        print(
+            f"shard count mismatch: ran {ran_total} tests across {jobs} shards, expected {expected}",
+            file=sys.stderr,
+        )
+    status = "OK" if ok else "FAILED"
+    print(
+        f"----------------------------------------------------------------------\n"
+        f"Ran {ran_total} tests in {elapsed:.3f}s ({jobs} shards)\n\n{status}",
+        file=sys.stderr,
+    )
+    return 0 if ok else 1
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=1)
+    sys.exit(_main())
