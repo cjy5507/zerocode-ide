@@ -697,6 +697,40 @@ class Corpus(unittest.TestCase):
         if os.name == "posix" and (os.cpu_count() or 1) > 1 and threading.active_count() == 1:
             get_ctx.assert_called_once_with("fork")
 
+    def test_abrupt_worker_exit_fails_promptly_instead_of_hanging(self):
+        """If a forked worker exits abruptly (e.g. via os._exit or signal),
+        parallel scan fails promptly with BrokenProcessPool instead of hanging."""
+        if os.name != "posix" or (os.cpu_count() or 1) <= 1:
+            self.skipTest("forked parallel scan only runs on POSIX with >1 CPU")
+        checkout = Checkout()
+        self.addCleanup(checkout.close)
+        for i in range(20):
+            (checkout.root / f"f{i:02d}.txt").write_text(f"clean line {i}\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-f", "."], cwd=checkout.root, check=True)
+
+        harness = (
+            "import concurrent.futures.process, importlib.util, os, sys\n"
+            "from pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('pii_scan', sys.argv[1])\n"
+            "pii_scan = importlib.util.module_from_spec(spec)\n"
+            "sys.modules[spec.name] = pii_scan\n"
+            "spec.loader.exec_module(pii_scan)\n"
+            "pii_scan.PARALLEL_THRESHOLD = 4\n"
+            "pii_scan.banished_reader = lambda: os._exit(9)\n"
+            "try:\n"
+            "    pii_scan.scan(Path(sys.argv[2]))\n"
+            "except concurrent.futures.process.BrokenProcessPool:\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", harness, str(SCAN), str(checkout.root)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 # Small patterns over a four-letter alphabet, one for each thing `needles` must
 # read right, with what each exercises. Two of them can be read for nothing.

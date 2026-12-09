@@ -27,6 +27,7 @@ Run: python3 tools/release/pii-scan.py   (stdlib only)
 """
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import multiprocessing
@@ -206,7 +207,7 @@ def banished_reader():
 # scan reads those strings off each row's own `find` — off the parse the regex
 # engine itself compiles, so `pii-rules.json` stays the one place a shape is
 # written — and does not search a text that holds none of them (t-115140). A
-# part the reading cannot be sure of — a class, a part read without case, an
+# part the reading cannot be sure of — a negated or wide class, a part read without case, an
 # operator it does not know — counts as any text at all, which only ever loosens
 # a set, never makes it wrong; a row it cannot read at all is searched in every
 # file, as before.
@@ -491,10 +492,11 @@ def scan(root: Path):
         chunks = [[(i, names[i]) for i in range(w, len(names), workers)] for w in range(workers)]
         _FORK_CTX = (root, table, account)
         try:
-            with multiprocessing.get_context("fork").Pool(workers) as pool:
-                chunk_results = pool.map(_scan_chunk, chunks)
-                pool.close()
-                pool.join()
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=multiprocessing.get_context("fork"),
+            ) as executor:
+                chunk_results = list(executor.map(_scan_chunk, chunks))
         finally:
             _FORK_CTX = None
         merged = [entry for chunk_hits in chunk_results for entry in chunk_hits]
