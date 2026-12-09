@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Shared JSONL reading and Jev ledger discovery helpers for `tools/*-replay/`."""
 
 from __future__ import annotations
@@ -43,18 +42,13 @@ def read_jsonl_rows(path: Path, *, ignore_missing: bool = True) -> list[dict]:
     return [row for _, row in iter_jsonl_rows(path, ignore_missing=ignore_missing)]
 
 
-def find_ledgers(
-    root: Path,
-    filename: str,
-    *,
-    ledger_dir: tuple[str, ...] = ("state", "smart-router"),
-) -> list[Path]:
-    """Return sorted ledger files named `filename` under `<root>/*/<ledger_dir>/`."""
+def find_ledgers(root: Path, filename: str) -> list[Path]:
+    """Return sorted ledger files named `filename` under `<root>/*/state/smart-router/`."""
     if not root.is_dir():
         return []
     found: list[Path] = []
     for project in sorted(root.iterdir()):
-        path = project.joinpath(*ledger_dir, filename)
+        path = project / "state" / "smart-router" / filename
         if path.is_file():
             found.append(path)
     return found

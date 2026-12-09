@@ -54,7 +54,7 @@ def ledgers(roots: list[Path]) -> list[Path]:
     """Every challenger ledger under `<root>/*/state/<LEDGER_DIR>/`."""
     found: list[Path] = []
     for root in roots:
-        found.extend(find_ledgers(root, LEDGER_FILE, ledger_dir=("state", LEDGER_DIR)))
+        found.extend(find_ledgers(root, LEDGER_FILE))
     return found
 
 

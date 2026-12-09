@@ -132,6 +132,13 @@ class ConstantsMatchTheirSource(unittest.TestCase):
         self.assertIsNotNone(found, "the emulator row names no ledger")
         self.assertEqual(seed.EMULATOR_LEDGER, found.group(1))
 
+    def test_jsonl_row_containing_unicode_line_separator_is_read_as_one_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "branching.jsonl"
+            path.write_text('{"note":"before\u2028after","k":1}\n', encoding="utf-8")
+            rows = seed.read_rows(path)
+            self.assertEqual(rows, [{"note": "before\u2028after", "k": 1}])
+
 
 if __name__ == "__main__":
     unittest.main()

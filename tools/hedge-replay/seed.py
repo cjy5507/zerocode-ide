@@ -94,22 +94,15 @@ def nearest_rank(sorted_samples: list[int], q: float) -> int:
 
 
 def ledgers(roots: list[Path]) -> list[tuple[str, Path]]:
-    found: list[tuple[str, Path]] = []
-    seen: set[Path] = set()
+    found = []
+    seen = set()
     for root in roots:
-        if not root.is_dir():
-            continue
-        for project in sorted(root.iterdir()):
-            folder = project / "state" / "smart-router"
-            if not folder.is_dir():
-                continue
+        for project in sorted(root.glob("*/state/smart-router")):
             for name, seat in LEDGERS.items():
-                path = folder / name
-                if path.is_file():
-                    resolved = path.resolve()
-                    if resolved not in seen:
-                        seen.add(resolved)
-                        found.append((seat, path))
+                path = project / name
+                if path.is_file() and path.resolve() not in seen:
+                    seen.add(path.resolve())
+                    found.append((seat, path))
     return found
 
 
