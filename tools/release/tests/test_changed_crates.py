@@ -188,6 +188,12 @@ class Gate(unittest.TestCase):
         commands = [("test", [], ["--workspace"], [])]
         self.assertEqual(self.mod.gate_checks(self.tested, commands, ["one", "two"]), [])
 
+    def test_a_target_the_gate_names_for_the_whole_workspace_is_owed_only_by_the_crate_that_has_it(self):
+        commands = [("test", [], ["--workspace", "--test", "two"], [])]
+        self.assertEqual(self.mod.gate_checks(self.tested, commands), [("tests", "cargo test -p tested --test two")])
+        self.assertEqual(self.mod.gate_checks(self.lib, commands), [], "cargo ends 101 on a `--test` the package does not have")
+        self.assertEqual(self.mod.integration_tests(["--test", "absent", "--test", "two"], self.tested), ["--test", "two"])
+
     def test_the_checks_a_crate_owes_are_the_commands_that_select_it_in_the_order_of_the_gate(self):
         commands = [
             ("clippy", [], ["-p", "tested", "--lib"], ["-D", "warnings"]),

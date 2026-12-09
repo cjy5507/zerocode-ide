@@ -381,10 +381,13 @@ def narrow(arguments, package):
 def integration_tests(rest, package, ran=()):
     """A `cargo test` command's arguments cut to the crate's integration tests, or None when it has none to run.
 
-    `--test NAME` stays as named; `--tests`, `--all-targets` or no target flag at
-    all means every target in the crate's `tests/`. `--lib`, `--bins`, `--bin`,
-    `--doc` and the like are the unit tests', which the `crate` line runs. A
-    target in `ran` was run before the recipe asked: it is left out.
+    `--test NAME` stays as named when the crate has that target, and is left out
+    when it does not: the gate names one for the whole workspace (`--workspace
+    --test NAME`), and cargo ends 101 on a package without it. `--tests`,
+    `--all-targets` or no target flag at all means every target in the crate's
+    `tests/`. `--lib`, `--bins`, `--bin`, `--doc` and the like are the unit
+    tests', which the `crate` line runs. A target in `ran` was run before the
+    recipe asked: it is left out.
     """
     named, everything, named_any, kept = [], False, False, []
     words = iter(rest)
@@ -401,7 +404,7 @@ def integration_tests(rest, package, ran=()):
         else:
             kept.append(word)
     available = [name for kinds, name in package["targets"] if "test" in kinds]
-    wanted = [name for name in (available if everything or not named_any else named) if name not in ran]
+    wanted = [name for name in (available if everything or not named_any else named) if name in available and name not in ran]
     if not wanted:
         return None
     return [flag for name in wanted for flag in ("--test", name)] + kept
