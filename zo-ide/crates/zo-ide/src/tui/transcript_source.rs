@@ -274,6 +274,40 @@ mod tests {
         assert_eq!(kinds, [ToolOutcomeKind::NotRun, ToolOutcomeKind::Failed, ToolOutcomeKind::NotRun, ToolOutcomeKind::Failed]);
     }
 
+    /// Ctrl+T's pages read from disk draw a saved step by the judgment the
+    /// screen drew it by (t-169195): a search that found nothing is no
+    /// error, and a 1 that may be another program's still is — on a page
+    /// that holds the step's call and on one that starts at its result.
+    #[test]
+    fn a_saved_search_that_found_nothing_is_not_an_error() {
+        use crate::tui::tools::ToolOutcomeKind;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let call = |index: u64, id: &str, command: &str| serde_json::json!({"type":"message","turn_index":index,"message":{"role":"assistant","blocks":[
+            {"type":"tool_use","id":id,"name":"bash","input":serde_json::json!({"command":command}).to_string()}]}}).to_string();
+        let result = |index: u64, id: &str| serde_json::json!({"type":"message","turn_index":index,"message":{"role":"tool","blocks":[
+            {"type":"tool_result","tool_use_id":id,"tool_name":"bash","is_error":false,
+             "output":serde_json::json!({"stdout":"761:  turnEnd(row);\n","stderr":"","returnCodeInterpretation":"exit_code:1"}).to_string()}]}}).to_string();
+        std::fs::write(&path, [
+            call(0, "search", "cd tree && grep -n \"turnEnd\" ui/tests/window.mjs | head -20; sed -n 760,830p ui/tests/window.mjs; grep -n \"turnEnd\" ui/shell.js"),
+            result(1, "search"),
+            call(2, "guarded", "test -d build && grep foo build/log"),
+            result(3, "guarded"),
+        ].map(|record| record + "\n").concat()).unwrap();
+        let stop = AtomicBool::new(false);
+        let index = scan(&path, "", &stop).unwrap();
+        let outcomes = |start| {
+            let Reply::Page { entries, .. } = read_page(&index, start, "", &stop).unwrap() else { panic!("page") };
+            entries.into_iter().filter_map(|item| match item {
+                Entry::Replay(ReplayItem::ToolCall { outcome: Some(kind), is_error, .. }) => Some((kind, is_error)), _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let found_nothing = (ToolOutcomeKind::Succeeded, false);
+        let failed = (ToolOutcomeKind::Failed, true);
+        assert_eq!(outcomes(0), [found_nothing, failed]);
+        assert_eq!(outcomes(1), [found_nothing, failed]);
+    }
+
     #[test]
     fn excerpts_preserve_a_match_beyond_the_display_budget() {
         let text = format!("{}needle{}", "한글".repeat(50_000), "끝".repeat(50_000));

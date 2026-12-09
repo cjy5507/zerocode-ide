@@ -14863,29 +14863,106 @@ mod tests {
         });
     }
 
+    /// The person's step (t-168942): the last `grep` matched nothing, so the
+    /// shell ended 1 with nothing on stderr.
+    const SEARCHED: &str = "cd tree && grep -n \"turnEnd\" ui/tests/window.mjs | head -20; sed -n 760,830p ui/tests/window.mjs; grep -n \"turnEnd\" ui/shell.js";
+
+    /// What the person's step brought back: one line, then the 1.
+    fn found_nothing() -> Value {
+        json!({ "stdout": "761:  turnEnd(row);\n", "stderr": "", "returnCodeInterpretation": "exit_code:1" })
+    }
+
+    /// The committed row that holds `needle`, as drawn.
+    fn history_row<'a>(ui: &'a super::Ui, needle: &str) -> &'a Line {
+        ui.pending_history.iter().find(|row| row.plain().contains(needle))
+            .unwrap_or_else(|| panic!("no row with {needle}: {:#?}", history(ui)))
+    }
+
     /// A search that found nothing ends 1 (t-168942): `grep`, `rg` and `git
     /// grep` say so when no line matched. The person's turn ended on `· 1
     /// failed` for one, the last piece of a command that only read, though
-    /// nothing in it failed. It is a step that passed: the turn's end row
-    /// does not count it among the failed ones, and its row ends as a
-    /// finished command's does.
+    /// nothing in it failed. The turn's end row does not count it among the
+    /// failed ones. Its row does not say it passed either (t-169195): no
+    /// `✓`, which is a 0's, no `✗` and nothing red — the `exit 1` stays,
+    /// quiet, after the lines it printed.
     #[test]
     fn a_search_that_found_nothing_is_not_a_failed_step() {
         use super::TurnEndKind;
+        use crate::tui::{palette, strings};
         let ids = BlockIdGen::default();
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
-        // The person's step: the last `grep` matched nothing, so the shell ended 1 with nothing on stderr.
-        let searched = "cd tree && grep -n \"turnEnd\" ui/tests/window.mjs | head -20; sed -n 760,830p ui/tests/window.mjs; grep -n \"turnEnd\" ui/shell.js";
-        let result = json!({ "stdout": "761:  turnEnd(row);\n", "stderr": "", "returnCodeInterpretation": "exit_code:1" });
-        shell_step(&mut ui, &ids, "search", searched, &result);
+        shell_step(&mut ui, &ids, "search", SEARCHED, &found_nothing());
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]).plain();
         let clock = super::local_clock(0);
         assert!(end.starts_with(&format!("✓ Worked for 4s · done {clock} · 1 step")) && !end.contains("failed"), "{end}");
         ui.retire_tool_cell();
-        let rows = history(&ui);
-        let row = rows.iter().find(|row| row.contains("Run(cd tree")).unwrap_or_else(|| panic!("no search row: {rows:#?}"));
-        assert!(row.contains(crate::tui::strings::TOOL_DONE) && !row.contains("exit 1"), "{row}");
+        let row = history_row(&ui, "Run(cd tree");
+        let text = row.plain();
+        assert!(text.contains("1 line · exit 1") && !text.contains(strings::TOOL_DONE) && !text.contains(strings::TOOL_FAILED), "{text}");
+        assert!(row.spans.iter().all(|span| span.style.fg != Some(palette::TOOL_FAIL)), "{row:?}");
+    }
+
+    /// The full view draws that step by the same judgment (t-169195): its
+    /// mark is neither a pass's green nor a failure's red, and its result
+    /// keeps the `exit 1`.
+    #[test]
+    fn a_search_that_found_nothing_keeps_its_code_in_the_full_view() {
+        use crate::tui::{palette, style};
+        let ids = BlockIdGen::default();
+        let mut ui = test_ui();
+        ui.view = style::ConversationView::Full;
+        shell_step(&mut ui, &ids, "search", SEARCHED, &found_nothing());
+        ui.retire_tool_cell();
+        let row = history_row(&ui, "Run(cd tree");
+        assert!(row.plain().contains("exit 1"), "{:?}", row.plain());
+        assert!(row.spans.iter().all(|span| span.style.fg != Some(palette::TOOL_FAIL)), "{row:?}");
+        let mark = row.spans.iter().find(|span| span.text == style::glyphs().tool_done).unwrap_or_else(|| panic!("no mark: {row:?}"));
+        assert_ne!(mark.style.fg, Some(palette::TOOL_OK), "{row:?}");
+    }
+
+    /// A 1 that may be another program's stays a failed step (t-169195): a
+    /// pipe under `pipefail`, a search after `&&` behind a command other than
+    /// `cd`, a line that goes on after `\`, a search cut out of `$(…)` or
+    /// backticks, and a comment. Each ends the turn on `· 1 failed`, and its
+    /// row on `✗ exit 1`.
+    #[test]
+    fn a_1_that_may_be_another_programs_stays_a_failed_step() {
+        use super::TurnEndKind;
+        for command in [
+            "set -o pipefail; pytest -q | grep passed",
+            "test -d build && grep foo build/log",
+            "python3 s.py 2>/dev/null && grep foo out.txt",
+            "test -f \\\n  grep",
+            "test -d $(echo /missing | grep missing)",
+            "test -f `find . | grep foo`",
+            "python3 check.py # fail; grep ok",
+            "false # fallback | rg foo",
+        ] {
+            let ids = BlockIdGen::default();
+            let mut ui = test_ui();
+            ui.view = super::super::style::ConversationView::Turns;
+            shell_step(&mut ui, &ids, "step", command, &json!({ "stdout": "", "stderr": "", "returnCodeInterpretation": "exit_code:1" }));
+            let end = ui.turn_summary(4, TurnEndKind::Completed, &[]).plain();
+            assert!(end.contains(crate::tui::strings::TURN_ENDED_IN) && end.contains("· 1 failed"), "{command}: {end}");
+            ui.retire_tool_cell();
+            let row = history_row(&ui, "Run(").plain();
+            assert!(row.contains("✗ exit 1"), "{command}: {row}");
+        }
+    }
+
+    /// Ctrl+T draws the record it keeps as the step happens by the same
+    /// judgment (t-169195): the step the turn did not count as failed is no
+    /// `error` there.
+    #[test]
+    fn the_transcript_does_not_call_a_search_that_found_nothing_an_error() {
+        let ids = BlockIdGen::default();
+        let mut ui = test_ui();
+        shell_step(&mut ui, &ids, "search", SEARCHED, &found_nothing());
+        let mut view = transcript::Transcript::from_shared_entries(std::sync::Arc::clone(&ui.transcript_items), 80);
+        let rows: Vec<String> = view.lines(80, 40).iter().map(Line::plain).collect();
+        assert!(rows.iter().any(|row| row.contains("turnEnd(row);")), "{rows:#?}");
+        assert!(!rows.iter().any(|row| row.contains("⎿ error")), "{rows:#?}");
     }
 
     /// Every other ending stays a failed step (t-168942): a search's 2, a

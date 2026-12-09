@@ -6512,7 +6512,8 @@ async fn e2e_a_background_bash_completes_as_the_foreground_ran_cell() {
 /// line matched. The person's turn ended on `· 1 failed` for one though
 /// nothing in it failed. Three steps in the turns view, zo's default, the
 /// middle one a `grep` that finds nothing: the turn ends as one that ran to
-/// its end with nothing failed, and the search's row as a finished command's.
+/// its end with nothing failed, and the search's row keeps its `exit 1` with
+/// neither mark (t-169195).
 /// With `ZO_E2E_DUMP` the screen is kept for a look before and after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_search_that_found_nothing_ends_the_turn_without_a_failed_step() {
@@ -6552,10 +6553,69 @@ async fn e2e_a_search_that_found_nothing_ends_the_turn_without_a_failed_step() {
         .find(|row| row.contains(&search))
         .unwrap_or_else(|| panic!("no search row: {transcript:#?}"));
     assert!(
-        row.contains(strings::TOOL_DONE) && !row.contains("exit 1"),
-        "the search's row says it failed: {transcript:#?}"
+        row.contains("exit 1") && !row.contains(strings::TOOL_DONE) && !row.contains(strings::TOOL_FAILED),
+        "the search's row: {transcript:#?}"
     );
     let _ = run.finish();
+}
+
+/// The person's step itself (t-169195): one read whose last `grep` finds
+/// nothing, in the turns view. The turn ends with nothing failed, the step's
+/// row keeps its `exit 1` with neither mark, and Ctrl+T does not call the
+/// step an error. With `ZO_E2E_DUMP` both screens are kept before anything
+/// is asserted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_the_persons_read_that_ended_on_a_search_that_found_nothing() {
+    const READ: &str = "cd tree && grep -n \"turnEnd\" ui/tests/window.mjs | head -20; sed -n 760,830p ui/tests/window.mjs; grep -n \"turnEnd\" ui/shell.js";
+    const CLOSES: &str = "ctrl+t/esc close";
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("turns"));
+    let ui = layout.cwd.join("tree/ui");
+    fs::create_dir_all(ui.join("tests")).expect("the read's folders");
+    fs::write(ui.join("tests/window.mjs"), "turnEnd(row);\n").expect("a file the first search finds in");
+    fs::write(ui.join("shell.js"), "paint(row);\n").expect("a file the last search finds nothing in");
+    let service = ScriptedAnthropicService::tool_calls(&[("bash", serde_json::json!({ "command": READ }))], "### Done\n\n- read\n")
+        .await
+        .expect("start the one-step script");
+    let args = interactive_args();
+    let mut run = pty(&layout, service.base_url(), &args);
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Read where turnEnd is\r").expect("send prompt");
+    run.wait_for_history_row("1 step", TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let turn = run.snapshot_output();
+    dump_capture(&turn, "persons-read");
+    let pager_open = |bytes: &[u8]| settled_screen(bytes, 40).visible().iter().any(|row| row.contains(CLOSES));
+    run.send(&[0x14]).expect("open Ctrl+T");
+    run.wait_until(0, TEST_TIMEOUT, |bytes| {
+        pager_open(bytes) && !settled_screen(bytes, 40).visible().iter().any(|row| row.contains("reading saved history"))
+    });
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let pager = run.snapshot_output();
+    dump_capture(&pager, "persons-read-transcript");
+    run.send(&[0x14]).expect("close Ctrl+T");
+    run.wait_until(0, TEST_TIMEOUT, |bytes| !pager_open(bytes));
+    let _ = run.finish();
+    let transcript = settled_screen(&turn, 40).transcript();
+    let end = transcript
+        .iter()
+        .find(|row| row.contains("1 step") && [strings::TURN_DONE_IN, strings::TURN_ENDED_IN].iter().any(|lead| row.contains(lead)))
+        .unwrap_or_else(|| panic!("no end row: {transcript:#?}"));
+    assert!(
+        end.contains(strings::TURN_DONE_IN) && !end.contains(strings::TOOL_FAILED_RESULT),
+        "the turn ended on a failed step: {transcript:#?}"
+    );
+    let row = transcript
+        .iter()
+        .find(|row| row.contains("Run(cd tree"))
+        .unwrap_or_else(|| panic!("no read row: {transcript:#?}"));
+    assert!(
+        row.contains("exit 1") && !row.contains(strings::TOOL_DONE) && !row.contains(strings::TOOL_FAILED),
+        "the read's row: {transcript:#?}"
+    );
+    let shown = settled_screen(&pager, 40).visible();
+    assert!(shown.iter().any(|row| row.contains("turnEnd(row);")), "Ctrl+T without the step: {shown:#?}");
+    assert!(!shown.iter().any(|row| row.contains("⎿ error")), "Ctrl+T calls the step an error: {shown:#?}");
 }
 
 /// The visible rows of a `rows`-row pane once `ready` holds for them — what a

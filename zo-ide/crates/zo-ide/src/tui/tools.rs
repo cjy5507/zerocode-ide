@@ -4843,7 +4843,8 @@ mod tests {
 
     /// What reads as a search that found nothing (t-168942) — a 1 with
     /// nothing on stderr, where the command's last program is `grep`,
-    /// `egrep`, `fgrep`, `rg` or `git grep` — and what stays a failed step.
+    /// `egrep`, `fgrep`, `rg` or `git grep` — and what stays a failed step,
+    /// among it every command whose 1 may be another program's (t-169195).
     #[test]
     fn only_a_search_that_ends_the_command_reads_as_one_that_found_nothing() {
         use super::search_found_nothing;
@@ -4855,8 +4856,15 @@ mod tests {
             "git grep -n turnEnd",
             "echo alpha | grep beta",
             "cd tree && grep -n \"a;b\" ui/a.js | head -20; sed -n 1,5p ui/b.js; grep -n end ui/c.js",
+            // Without `pipefail` a pipe ends with its last program's code: the 1 is the search's either way.
             "cargo test 2>&1 | grep FAILED",
             "ls ui\nrg turnEnd ui",
+            "cd tree && grep -n \"turnEnd\" ui/tests/window.mjs | head -20; sed -n 760,830p ui/tests/window.mjs; grep -n \"turnEnd\" ui/shell.js",
+            "grep -rn foo src",
+            "cd x && rg foo",
+            "git grep -n foo -- '*.rs'",
+            "cd a && cd b && grep -n end ui/c.js",
+            "grep -n end ui/a.js || rg end ui",
         ] {
             assert!(search_found_nothing(command, 1, ""), "{command}");
         }
@@ -4870,6 +4878,15 @@ mod tests {
             "sh -c 'grep end ui/a.js'",
             "git log --grep end",
             "cat <<'EOF'\ngrep end\nEOF",
+            "set -o pipefail; pytest -q | grep passed",
+            "test -d build && grep foo build/log",
+            "python3 s.py 2>/dev/null && grep foo out.txt",
+            "make && cd build && grep -n end log",
+            "test -f \\\n  grep",
+            "test -d $(echo /missing | grep missing)",
+            "test -f `find . | grep foo`",
+            "python3 check.py # fail; grep ok",
+            "false # fallback | rg foo",
         ] {
             assert!(!search_found_nothing(command, 1, ""), "{command}");
         }
