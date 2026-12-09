@@ -2294,14 +2294,9 @@ fn open_chromium_browser_pane(
     })
     .map_err(|failure| {
         // The window shows the bare error; the log line also says how far
-        // the birth got (t-169015).
-        note_window_event(
-            state.local_data_root(),
-            &format!(
-                "Chromium pane {label} creation failed: {} ({})",
-                failure.error, failure.steps
-            ),
-        );
+        // the birth got (t-169015) and what the window and the machine were
+        // (t-169218).
+        note_window_event(state.local_data_root(), &failure.line(&label));
         failure.error
     })?;
 
