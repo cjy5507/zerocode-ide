@@ -1229,3 +1229,83 @@ fn ledger_reporting_verbs_are_denied_by_shape_not_by_name() {
         );
     }
 }
+
+// --- quotes read as the shell reads them (t-169208) ---
+
+/// Every mode judges `shape` with the command it catches in it as it judges
+/// that command after a plain `echo x;`, or the test fails naming each mode
+/// that judged the two apart, with both verdicts. A read-only session reads
+/// the whole line with its own reader, whose reason names the first thing it
+/// refuses — the here-document's `>` in one shape — so there the pair
+/// compares allow, warn or block.
+fn every_mode_judges_it_like_the_plain_form(shape: &str) {
+    let workspace = PathBuf::from("/workspace");
+    let mut apart = Vec::new();
+    for (mode, after) in [
+        (PermissionMode::ReadOnly, "rm -rf build"),
+        (PermissionMode::ReadOnly, "touch /etc/zc-standin"),
+        (PermissionMode::WorkspaceWrite, "rm -rf build"),
+        (PermissionMode::WorkspaceWrite, "touch /etc/zc-standin"),
+        (PermissionMode::DangerFullAccess, "rm -rf build"),
+        (PermissionMode::Prompt, "rm -rf build"),
+        (PermissionMode::Allow, "rm -rf build"),
+    ] {
+        let judged = |command: &str| match (mode, validate_command(command, mode, &workspace)) {
+            (PermissionMode::ReadOnly, ValidationResult::Allow) => "Allow".to_string(),
+            (PermissionMode::ReadOnly, ValidationResult::Warn { .. }) => "Warn".to_string(),
+            (PermissionMode::ReadOnly, ValidationResult::Block { .. }) => "Block".to_string(),
+            (_, result) => format!("{result:?}"),
+        };
+        let in_shape = judged(&shape.replace("{after}", after));
+        let plain = judged(&format!("echo x; {after}"));
+        eprintln!("{mode:?} · {after}: plain {plain} · in the shape {in_shape}");
+        if in_shape != plain {
+            apart.push(format!("{mode:?} · `{after}`: plain {plain} · in the shape {in_shape}"));
+        }
+    }
+    assert!(
+        apart.is_empty(),
+        "{shape:?} is judged apart from the plain form in:\n{}",
+        apart.join("\n")
+    );
+}
+
+/// `'it'\''s'` is `it's`: the backslash keeps the apostrophe between two
+/// single-quoted spans, and the second span ends at its next quote.
+#[test]
+fn a_spliced_apostrophe_ends_its_quotes_in_every_mode() {
+    every_mode_judges_it_like_the_plain_form(r"echo 'it'\''s'; {after}");
+}
+
+/// Nothing escapes inside single quotes: `'a\'` is `a\`, closed.
+#[test]
+fn single_quotes_end_at_the_next_quote_after_a_backslash_in_every_mode() {
+    every_mode_judges_it_like_the_plain_form(r"grep 'a\' f; {after}");
+}
+
+/// Inside double quotes a backslash keeps the letter after it, so `"end\\"`
+/// is `end\` and its last quote closes it.
+#[test]
+fn an_escaped_backslash_leaves_the_closing_double_quote_closing_in_every_mode() {
+    every_mode_judges_it_like_the_plain_form(r#"echo "end\\"; {after}"#);
+}
+
+/// Outside quotes `\"` is a letter, not a quote.
+#[test]
+fn an_escaped_double_quote_opens_no_quote_in_every_mode() {
+    every_mode_judges_it_like_the_plain_form(r#"echo \"; {after}"#);
+}
+
+/// A comment runs from a word's first `#` to the end of its line, and an
+/// apostrophe in it is a letter.
+#[test]
+fn an_apostrophe_in_a_comment_opens_no_quote_in_every_mode() {
+    every_mode_judges_it_like_the_plain_form("ls # don't\n{after}");
+}
+
+/// A here-document's body runs from the line after its `<<` to the line that
+/// is its end word, and an apostrophe in it is a letter.
+#[test]
+fn an_apostrophe_in_a_here_document_body_opens_no_quote_in_every_mode() {
+    every_mode_judges_it_like_the_plain_form("cat > n.md <<'EOF'\nIt's done.\nEOF\n{after}");
+}

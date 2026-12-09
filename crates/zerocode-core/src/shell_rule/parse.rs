@@ -14,49 +14,31 @@ pub(super) const WRAPPER_COMMANDS: &[&str] = &[
 
 /// Split a shell command line into the individual commands joined by
 /// control operators (`&&`, `||`, `;`, `|`, `&`, newline), respecting
-/// single and double quotes so operators inside string literals are not
-/// treated as separators.
+/// quotes so operators inside string literals are not treated as separators.
+///
+/// Two readings mark the operators, and the line is cut at every operator
+/// either one marks (t-169208). The first is this function's reading from
+/// before (`operators_first_read`): a quote ends at its next quote letter
+/// not right after a backslash, so it reads `'it'\''s'`, `'a\'` and `"a\\"`
+/// as still open, and a `\"` or an apostrophe in a comment or in a
+/// here-document's body as opening a quote. The second reads quotes,
+/// comments and here-document bodies as the shell does
+/// (`add_operators_the_shell_reads`). It only adds cuts: a rule that judges
+/// the pieces gets every piece it got before, cut finer where the two
+/// readings part.
 ///
 /// Empty segments are dropped and each result is trimmed. A command with
 /// no operators yields a single segment (the whole command), so callers
 /// stay backward-compatible.
 #[must_use]
 pub fn split_command_segments(command: &str) -> Vec<&str> {
-    let bytes = command.as_bytes();
+    let mut cut = operators_first_read(command);
+    add_operators_the_shell_reads(command, &mut cut);
     let mut segments = Vec::new();
     let mut start = 0usize;
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            // Inside a quoted span: only the matching unescaped quote ends it.
-            if b == q && bytes[i - 1] != b'\\' {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => {
-                quote = Some(b);
-                i += 1;
-            }
-            // `&&`/`||` (two chars) and `&`/`|` (one char) all separate.
-            b'&' | b'|' => {
-                segments.push(&command[start..i]);
-                let double = i + 1 < bytes.len() && bytes[i + 1] == b;
-                i += if double { 2 } else { 1 };
-                start = i;
-            }
-            b';' | b'\n' => {
-                segments.push(&command[start..i]);
-                i += 1;
-                start = i;
-            }
-            _ => i += 1,
-        }
+    for (at, _) in cut.iter().enumerate().filter(|(_, is_cut)| **is_cut) {
+        segments.push(&command[start..at]);
+        start = at + 1;
     }
     segments.push(&command[start..]);
 
@@ -65,6 +47,155 @@ pub fn split_command_segments(command: &str) -> Vec<&str> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// The operators the first reading marks: `&`, `|`, `;` and newline outside
+/// a quote, where a quote ends at its next quote letter not right after a
+/// backslash.
+fn operators_first_read(command: &str) -> Vec<bool> {
+    let bytes = command.as_bytes();
+    let mut cut = vec![false; bytes.len()];
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            // Inside a quoted span: only the matching unescaped quote ends it.
+            Some(q) if b == q && bytes[i - 1] != b'\\' => quote = None,
+            Some(_) => {}
+            None if b == b'\'' || b == b'"' => quote = Some(b),
+            None if matches!(b, b'&' | b'|' | b';' | b'\n') => cut[i] = true,
+            None => {}
+        }
+    }
+    cut
+}
+
+/// Marks in `cut` the operators the shell reads in `command`, and clears
+/// none: `&`, `|`, `;` and newline outside quotes, comments and
+/// here-document bodies. Nothing escapes inside single quotes; a backslash
+/// keeps the letter after it inside `$'…'`, inside double quotes and outside
+/// quotes. A comment runs from a word's first `#` to the end of its line, and
+/// a here-document's body from the line after its `<<` to the line that is
+/// its end word.
+fn add_operators_the_shell_reads(command: &str, cut: &mut [bool]) {
+    let bytes = command.as_bytes();
+    // The end words of the here-documents opened on the line being read.
+    let mut ends: Vec<(Vec<u8>, bool)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\'' => i = quote_end(bytes, i + 1, b'\'', false),
+            b'"' => i = quote_end(bytes, i + 1, b'"', true),
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => i = quote_end(bytes, i + 2, b'\'', true),
+            // `$$` is the shell's process id; a quote after it is a plain one.
+            b'$' if bytes.get(i + 1) == Some(&b'$') => i += 2,
+            b'#' if i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')'
+                ) =>
+            {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') => i = here_document(bytes, i + 2, &mut ends),
+            b'&' | b'|' | b';' => {
+                cut[i] = true;
+                i += 1;
+            }
+            b'\n' => {
+                cut[i] = true;
+                i += 1;
+                for (end, tabs) in ends.drain(..) {
+                    i = body_end(bytes, i, &end, tabs);
+                    if i < bytes.len() {
+                        cut[i] = true;
+                        i += 1;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// Where a quoted span whose letters start at `at` ends: just past its
+/// closing `quote`, or at the command's end. With `escapes`, a backslash
+/// keeps the letter after it.
+fn quote_end(bytes: &[u8], mut at: usize, quote: u8, escapes: bool) -> usize {
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if escapes => at += 2,
+            b if b == quote => return at + 1,
+            _ => at += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Reads the end word of the here-document whose `<<` ends before `at` into
+/// `ends`, and returns where the word ends. The word is its letters with
+/// quotes and backslashes taken off, and `<<-` takes the leading tabs off the
+/// body's lines. A here-string (`<<<`) has no body.
+fn here_document(bytes: &[u8], mut at: usize, ends: &mut Vec<(Vec<u8>, bool)>) -> usize {
+    if bytes.get(at) == Some(&b'<') {
+        return at + 1;
+    }
+    let tabs = bytes.get(at) == Some(&b'-');
+    if tabs {
+        at += 1;
+    }
+    while matches!(bytes.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    let start = at;
+    while at < bytes.len()
+        && !matches!(
+            bytes[at],
+            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')'
+        )
+    {
+        at = match bytes[at] {
+            b'\\' => at + 2,
+            b'\'' => quote_end(bytes, at + 1, b'\'', false),
+            b'"' => quote_end(bytes, at + 1, b'"', true),
+            _ => at + 1,
+        };
+    }
+    let at = at.min(bytes.len());
+    let end: Vec<u8> = bytes[start..at]
+        .iter()
+        .copied()
+        .filter(|b| !matches!(b, b'\'' | b'"' | b'\\'))
+        .collect();
+    if !end.is_empty() {
+        ends.push((end, tabs));
+    }
+    at
+}
+
+/// Where the body of a here-document that starts at `at` ends: at the
+/// newline after its line that is its `end` word (with the line's leading
+/// tabs taken off first when `tabs`), or at the command's end.
+fn body_end(bytes: &[u8], mut at: usize, end: &[u8], tabs: bool) -> usize {
+    while at < bytes.len() {
+        let line_end = bytes[at..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |n| at + n);
+        let line = &bytes[at..line_end];
+        let lead = if tabs {
+            line.iter().take_while(|&&b| b == b'\t').count()
+        } else {
+            0
+        };
+        if line[lead..] == *end {
+            return line_end;
+        }
+        at = line_end + 1;
+    }
+    bytes.len()
 }
 
 /// Strip leading command wrappers (`timeout 5`, `nice -n 10`, `env A=b`,
@@ -264,3 +395,56 @@ fn find_end_of_value(s: &str) -> Option<usize> {
         s.find(char::is_whitespace).map(|at| lead + at)
     }
 }
+
+/// The splitter as it read quotes before t-169208: a quote ended at its next
+/// quote letter not right after a backslash. Kept, word for word, as the
+/// measure the splitter is held to: every place this one cut stays cut.
+#[cfg(test)]
+fn old_split_command_segments(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            // Inside a quoted span: only the matching unescaped quote ends it.
+            if b == q && bytes[i - 1] != b'\\' {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            // `&&`/`||` (two chars) and `&`/`|` (one char) all separate.
+            b'&' | b'|' => {
+                segments.push(&command[start..i]);
+                let double = i + 1 < bytes.len() && bytes[i + 1] == b;
+                i += if double { 2 } else { 1 };
+                start = i;
+            }
+            b';' | b'\n' => {
+                segments.push(&command[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    segments.push(&command[start..]);
+
+    segments
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;
