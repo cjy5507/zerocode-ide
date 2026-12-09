@@ -657,67 +657,6 @@ fn new_channel_id(name: &str, now_ms: i64, taken: &BTreeSet<String>) -> String {
     id
 }
 
-/// Makes a room of a name a person typed, or finds the room that already has it.
-///
-/// A name that is itself a valid id — lowercase ASCII, digits, `-`, `_` — is
-/// the room's id and its name. Any other name (Korean, spaces, capitals) keeps
-/// its words as the display name, and the room is kept under a new ASCII id, so
-/// no file name is ever made of what a person typed. The same name twice is the
-/// same room.
-pub(crate) fn create_channel(
-    config_root: &Path,
-    raw_name: &str,
-    now_ms: i64,
-) -> Result<BotChannelInfo, String> {
-    let name = clean_channel_name(raw_name)?;
-    let _writer = CHANNELS_META_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut file = load_channels_meta_file_strict(config_root)?;
-    let existing: BTreeSet<String> =
-        list_channels_locked(config_root, &file.channels, &file.retired_ids)
-            .into_iter()
-            .collect();
-    let mut taken = existing.clone();
-    taken.extend(file.retired_ids.iter().cloned());
-    taken.insert(MAIN_CHANNEL.to_string());
-    if validate_bot_id(&name).is_ok() {
-        if existing.contains(&name) {
-            let kept = file.channels.remove(&name);
-            return Ok(BotChannelInfo::of(name, kept));
-        }
-        let id = if taken.contains(&name) {
-            new_channel_id(&name, now_ms, &taken)
-        } else {
-            name.clone()
-        };
-        let made = ChannelMeta {
-            display_name: Some(name),
-            created_ms: Some(now_ms),
-            ..ChannelMeta::default()
-        };
-        file.channels.insert(id.clone(), made.clone());
-        save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
-        return Ok(BotChannelInfo::of(id, Some(made)));
-    }
-    if let Some((id, kept)) = file
-        .channels
-        .iter()
-        .find(|(_, kept)| kept.display_name.as_deref() == Some(name.as_str()))
-    {
-        return Ok(BotChannelInfo::of(id.clone(), Some(kept.clone())));
-    }
-    let id = new_channel_id(&name, now_ms, &taken);
-    let made = ChannelMeta {
-        display_name: Some(name),
-        created_ms: Some(now_ms),
-        ..ChannelMeta::default()
-    };
-    file.channels.insert(id.clone(), made.clone());
-    save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
-    Ok(BotChannelInfo::of(id, Some(made)))
-}
-
 /// Atomically creates a new room with name, topic, and members under
 /// `CHANNELS_META_LOCK`. Refuses duplicate names/ids without modifying
 /// existing rooms, never reuses a retired room id, and fails closed if
@@ -1283,8 +1222,26 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(list_channels(dir.path()), vec!["ch-main"]);
 
-        create_channel(dir.path(), "alpha-room", 1_000).expect("create alpha");
-        create_channel(dir.path(), "design-room", 2_000).expect("create design");
+        create_room(
+            dir.path(),
+            TurnHand::Person,
+            "alpha-room",
+            "",
+            &[],
+            &[],
+            1_000,
+        )
+        .expect("create alpha");
+        create_room(
+            dir.path(),
+            TurnHand::Person,
+            "design-room",
+            "",
+            &[],
+            &[],
+            2_000,
+        )
+        .expect("create design");
         for room in ["design-room", "alpha-room", "ch-main"] {
             let msg = ChannelMessage {
                 seq: 1,
@@ -1373,7 +1330,16 @@ mod tests {
     #[test]
     fn a_room_named_in_korean_is_kept_under_an_ascii_id_and_its_name_survives_a_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let made = create_channel(dir.path(), "  기획   회의방 ", 5_000).expect("create");
+        let made = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "  기획   회의방 ",
+            "",
+            &[],
+            &[],
+            5_000,
+        )
+        .expect("create");
         assert_eq!(
             made.display_name.as_deref(),
             Some("기획 회의방"),
@@ -1412,10 +1378,18 @@ mod tests {
             "naming a room starts no log"
         );
 
-        // The same words are the same room; a fresh read still has the name.
+        // The same words are refused as a duplicate; a fresh read still has the name.
         assert_eq!(
-            create_channel(dir.path(), "기획 회의방", 9_000).expect("again"),
-            made
+            create_room(
+                dir.path(),
+                TurnHand::Person,
+                "기획 회의방",
+                "",
+                &[],
+                &[],
+                9_000
+            ),
+            Err(format!("channel_already_exists:{}", made.id))
         );
         say_in(dir.path(), &made.id);
         assert!(
@@ -1442,29 +1416,64 @@ mod tests {
     #[test]
     fn a_name_that_is_a_valid_id_is_the_id_and_other_names_borrow_only_their_ascii() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let plain = create_channel(dir.path(), "design-room", 1_000).expect("create");
+        let plain = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "design-room",
+            "",
+            &[],
+            &[],
+            1_000,
+        )
+        .expect("create");
         assert_eq!(
             (plain.id.as_str(), plain.display_name.as_deref()),
             ("design-room", Some("design-room"))
         );
         assert_eq!(
-            create_channel(dir.path(), "design-room", 2_000).expect("again"),
-            plain,
-            "a valid id typed twice is the same room"
+            create_room(
+                dir.path(),
+                TurnHand::Person,
+                "design-room",
+                "",
+                &[],
+                &[],
+                2_000,
+            ),
+            Err("channel_already_exists:design-room".to_string()),
+            "a valid id typed twice is refused as duplicate"
         );
 
-        let spaced = create_channel(dir.path(), "Design Room 2", 3_000).expect("create");
+        let spaced = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "Design Room 2",
+            "",
+            &[],
+            &[],
+            3_000,
+        )
+        .expect("create");
         assert_eq!(spaced.id, "ch-design-room-2");
         assert_eq!(spaced.display_name.as_deref(), Some("Design Room 2"));
 
         // Another room already holds that id, with a log and no name: this one is numbered.
         seed_legacy_channel(dir.path(), "ch-sprint");
-        let sprint = create_channel(dir.path(), "Sprint!", 4_000).expect("create");
+        let sprint = create_room(dir.path(), TurnHand::Person, "Sprint!", "", &[], &[], 4_000)
+            .expect("create");
         assert_eq!(sprint.id, "ch-sprint-2");
 
         // A long name borrows a bounded slice of its letters, and keeps all its words.
-        let long = create_channel(dir.path(), "Quarterly Planning Review Q4 Board Sync", 5_000)
-            .expect("create");
+        let long = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "Quarterly Planning Review Q4 Board Sync",
+            "",
+            &[],
+            &[],
+            5_000,
+        )
+        .expect("create");
         assert_eq!(long.id, "ch-quarterly-planning-revie");
         assert_eq!(
             long.display_name.as_deref(),
@@ -1472,9 +1481,11 @@ mod tests {
         );
         assert!(validate_bot_id(&long.id).is_ok(), "{}", long.id);
 
-        // The room every install has is found, never remade or renamed.
-        let main = create_channel(dir.path(), "ch-main", 6_000).expect("find");
-        assert_eq!((main.id.as_str(), main.display_name), ("ch-main", None));
+        // The room every install has is never remade or renamed.
+        assert_eq!(
+            create_room(dir.path(), TurnHand::Person, "ch-main", "", &[], &[], 6_000),
+            Err("channel_already_exists:ch-main".to_string())
+        );
         assert!(!load_channels_meta(dir.path()).contains_key("ch-main"));
     }
 
@@ -1491,7 +1502,8 @@ mod tests {
             "x\u{202e}y",
             too_long.as_str(),
         ] {
-            let refused = create_channel(dir.path(), bad, 1_000).expect_err(bad);
+            let refused =
+                create_room(dir.path(), TurnHand::Person, bad, "", &[], &[], 1_000).expect_err(bad);
             assert!(
                 refused.starts_with("invalid channel name"),
                 "{bad:?}: {refused}"
@@ -1502,7 +1514,7 @@ mod tests {
             "a refused name leaves nothing behind"
         );
         let edge = "가".repeat(MAX_CHANNEL_NAME_CHARS);
-        assert!(create_channel(dir.path(), &edge, 1_000).is_ok());
+        assert!(create_room(dir.path(), TurnHand::Person, &edge, "", &[], &[], 1_000).is_ok());
     }
 
     #[test]
@@ -1542,8 +1554,8 @@ mod tests {
     #[test]
     fn new_rooms_are_listed_in_the_order_they_were_made() {
         let dir = tempfile::tempdir().expect("tempdir");
-        create_channel(dir.path(), "second", 2_000).expect("create");
-        create_channel(dir.path(), "first", 1_000).expect("create");
+        create_room(dir.path(), TurnHand::Person, "second", "", &[], &[], 2_000).expect("create");
+        create_room(dir.path(), TurnHand::Person, "first", "", &[], &[], 1_000).expect("create");
         seed_legacy_channel(dir.path(), "zzz-old");
         assert_eq!(
             list_channels(dir.path()),
@@ -1559,7 +1571,16 @@ mod tests {
             for n in 0..8 {
                 let root = dir.path();
                 scope.spawn(move || {
-                    create_channel(root, &format!("방 {n}"), 1_000 + n).expect("create");
+                    create_room(
+                        root,
+                        TurnHand::Person,
+                        &format!("방 {n}"),
+                        "",
+                        &[],
+                        &[],
+                        1_000 + n,
+                    )
+                    .expect("create");
                 });
             }
         });
@@ -1582,7 +1603,16 @@ mod tests {
     #[test]
     fn a_room_keeps_its_members_in_order_and_its_topic_and_nothing_else_changes() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let room = create_channel(dir.path(), "기획 회의방", 1_000).expect("create");
+        let room = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "기획 회의방",
+            "",
+            &[],
+            &[],
+            1_000,
+        )
+        .expect("create");
         let known = ids(&["planner", "critic", "writer"]);
         let members = ids(&["critic", "planner", "writer"]);
 
@@ -1663,7 +1693,8 @@ mod tests {
     #[test]
     fn a_member_bot_that_was_deleted_drops_out_of_the_room_and_never_blocks_its_settings() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let room = create_channel(dir.path(), "review", 1_000).expect("create");
+        let room = create_room(dir.path(), TurnHand::Person, "review", "", &[], &[], 1_000)
+            .expect("create");
         let three = ids(&["planner", "critic", "writer"]);
         update_channel_meta(
             dir.path(),
@@ -1728,7 +1759,8 @@ mod tests {
     #[test]
     fn a_room_update_from_any_hand_but_the_persons_or_with_a_bad_part_writes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let room = create_channel(dir.path(), "review", 1_000).expect("create");
+        let room = create_room(dir.path(), TurnHand::Person, "review", "", &[], &[], 1_000)
+            .expect("create");
         let known = ids(&["planner", "critic"]);
         let good = ids(&["planner", "critic"]);
         for hand in [TurnHand::Bot, TurnHand::Routine] {

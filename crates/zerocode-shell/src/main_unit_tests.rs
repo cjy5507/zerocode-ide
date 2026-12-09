@@ -38152,7 +38152,16 @@ mod bot_turns {
 
     fn assert_full_peer_history(reply_to_seq: Option<u64>) {
         let root = tempfile::tempdir().unwrap();
-        crate::bots_store::create_channel(root.path(), "ch-review", 1_000).unwrap();
+        crate::bots_store::create_room(
+            root.path(),
+            zerocode_core::bots::TurnHand::Person,
+            "ch-review",
+            "",
+            &[],
+            &[],
+            1_000,
+        )
+        .unwrap();
         let reply = "é".repeat(2_600);
         let message = append_peer_reply(
             root.path(),
@@ -38944,7 +38953,7 @@ mod bot_turns {
     fn delete_channel_refuses_main_busy_queued_routine_and_corrupt_meta() {
         use crate::bots_runtime::BotsRuntime;
         use crate::bots_store::{
-            create_channel, create_room, delete_channel, load_channels_meta_strict, save_routines,
+            create_room, delete_channel, load_channels_meta_strict, save_routines,
             update_channel_meta,
         };
         use crate::cmd::bots::{channel_delete_preview, delete_channel_for_app_state};
@@ -39039,10 +39048,6 @@ mod bot_turns {
         std::fs::write(&meta_path, b"{ corrupt json").expect("corrupt meta");
         assert_eq!(
             load_channels_meta_strict(root),
-            Err("channels_meta_unreadable".to_string())
-        );
-        assert_eq!(
-            create_channel(root, "새방", 4_000),
             Err("channels_meta_unreadable".to_string())
         );
         assert_eq!(
@@ -39157,6 +39162,188 @@ mod bot_turns {
             );
         }
         assert!(list_channels(root).contains(&created.id));
+    }
+
+    #[test]
+    fn legacy_jsonl_only_room_appends_deletes_retires_and_refuses_subsequent_append() {
+        use crate::bots_store::{append_channel_message, delete_channel, list_channels};
+        use zerocode_core::bots::{ChannelMessage, TurnHand};
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let channels_dir = root.join("bots/channels");
+        std::fs::create_dir_all(&channels_dir).expect("create channels dir");
+        let legacy_jsonl = channels_dir.join("legacy-room.jsonl");
+        std::fs::write(&legacy_jsonl, "").expect("seed legacy jsonl without channels_meta.json");
+        assert!(!root.join("bots/channels_meta.json").exists());
+
+        let first = ChannelMessage {
+            seq: 1,
+            channel_id: "legacy-room".to_string(),
+            sender_id: "person".to_string(),
+            kind: ChannelMessageKind::Human,
+            text: "legacy hello".to_string(),
+            reply_to_seq: None,
+            created_at_ms: 1_000,
+        };
+        append_channel_message(root, &first).expect("append to legacy jsonl-only room");
+        assert!(list_channels(root).contains(&"legacy-room".to_string()));
+
+        delete_channel(root, TurnHand::Person, "legacy-room", || Ok(()))
+            .expect("delete legacy room");
+        assert!(!legacy_jsonl.exists(), "legacy jsonl file must be removed");
+        assert_eq!(list_channels(root), vec!["ch-main".to_string()]);
+
+        let meta_raw =
+            std::fs::read_to_string(root.join("bots/channels_meta.json")).expect("read meta");
+        let meta_json: serde_json::Value = serde_json::from_str(&meta_raw).expect("parse meta");
+        let retired = meta_json["retired_ids"]
+            .as_array()
+            .expect("retired_ids array");
+        assert!(
+            retired.iter().any(|v| v == "legacy-room"),
+            "legacy-room must be recorded in retired_ids: {meta_raw}"
+        );
+
+        let after_delete = ChannelMessage {
+            seq: 2,
+            channel_id: "legacy-room".to_string(),
+            sender_id: "bot-alpha".to_string(),
+            kind: ChannelMessageKind::Bot,
+            text: "after delete".to_string(),
+            reply_to_seq: Some(1),
+            created_at_ms: 2_000,
+        };
+        assert!(
+            append_channel_message(root, &after_delete).is_err(),
+            "subsequent append to deleted legacy room must fail"
+        );
+        assert!(
+            !legacy_jsonl.exists(),
+            "failed append must not recreate legacy-room.jsonl"
+        );
+    }
+
+    #[test]
+    fn ch_main_without_meta_row_allows_append_and_refuses_delete() {
+        use crate::bots_store::{append_channel_message, create_room, delete_channel};
+        use zerocode_core::bots::{ChannelMessage, TurnHand};
+
+        // Case 1: channels_meta.json does not exist at all.
+        let config_no_meta = tempfile::tempdir().expect("temp config");
+        let root_no_meta = config_no_meta.path();
+        assert!(!root_no_meta.join("bots/channels_meta.json").exists());
+        let main_msg = ChannelMessage {
+            seq: 1,
+            channel_id: "ch-main".to_string(),
+            sender_id: "person".to_string(),
+            kind: ChannelMessageKind::Human,
+            text: "main message".to_string(),
+            reply_to_seq: None,
+            created_at_ms: 1_000,
+        };
+        append_channel_message(root_no_meta, &main_msg).expect("append to ch-main without meta");
+        assert_eq!(
+            delete_channel(root_no_meta, TurnHand::Person, "ch-main", || Ok(())),
+            Err("cannot_delete_main_channel".to_string())
+        );
+
+        // Case 2: channels_meta.json exists for another room, with no ch-main row.
+        let config_other_meta = tempfile::tempdir().expect("temp config");
+        let root_other_meta = config_other_meta.path();
+        create_room(
+            root_other_meta,
+            TurnHand::Person,
+            "side-room",
+            "",
+            &[],
+            &[],
+            1_000,
+        )
+        .expect("create side room");
+        let meta_raw = std::fs::read_to_string(root_other_meta.join("bots/channels_meta.json"))
+            .expect("read meta");
+        let meta_json: serde_json::Value = serde_json::from_str(&meta_raw).expect("parse meta");
+        assert!(meta_json["channels"].get("ch-main").is_none());
+        append_channel_message(root_other_meta, &main_msg)
+            .expect("append to ch-main when meta has no ch-main row");
+        assert_eq!(
+            delete_channel(root_other_meta, TurnHand::Person, "ch-main", || Ok(())),
+            Err("cannot_delete_main_channel".to_string())
+        );
+    }
+
+    #[test]
+    fn ascii_room_recreate_never_reuses_retired_id_and_rejects_late_append() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::{append_channel_message, count_channel_messages, create_room};
+        use crate::cmd::bots::delete_channel_for_app_state;
+        use zerocode_core::bots::{ChannelMessage, TurnHand};
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let runtime = BotsRuntime::default();
+
+        for (idx, name) in ["plan", "Plan A"].into_iter().enumerate() {
+            let ts = 10_000 + (idx as i64) * 100;
+            let old_room = create_room(root, TurnHand::Person, name, "", &[], &[], ts)
+                .expect("create ascii room");
+            let old_jsonl = root
+                .join("bots/channels")
+                .join(format!("{}.jsonl", old_room.id));
+            append_channel_message(
+                root,
+                &ChannelMessage {
+                    seq: 1,
+                    channel_id: old_room.id.clone(),
+                    sender_id: "person".to_string(),
+                    kind: ChannelMessageKind::Human,
+                    text: "initial".to_string(),
+                    reply_to_seq: None,
+                    created_at_ms: ts + 1,
+                },
+            )
+            .expect("append before delete");
+            assert!(old_jsonl.exists());
+
+            delete_channel_for_app_state(root, &runtime, TurnHand::Person, &old_room.id)
+                .expect("delete ascii room");
+            assert!(!old_jsonl.exists());
+
+            let new_room = create_room(root, TurnHand::Person, name, "", &[], &[], ts + 2)
+                .expect("recreate ascii room with exact same name");
+            assert_ne!(
+                new_room.id, old_room.id,
+                "recreating `{name}` must not reuse retired id `{}`",
+                old_room.id
+            );
+
+            let late_msg = ChannelMessage {
+                seq: 2,
+                channel_id: old_room.id.clone(),
+                sender_id: "bot-alpha".to_string(),
+                kind: ChannelMessageKind::Bot,
+                text: "late message".to_string(),
+                reply_to_seq: Some(1),
+                created_at_ms: ts + 3,
+            };
+            assert!(
+                append_channel_message(root, &late_msg).is_err(),
+                "late append with retired id `{}` must fail",
+                old_room.id
+            );
+            assert!(
+                !old_jsonl.exists(),
+                "late append must not recreate `{}`",
+                old_jsonl.display()
+            );
+            assert_eq!(
+                count_channel_messages(root, &new_room.id).expect("count new room"),
+                0,
+                "late append must add 0 lines to recreated room `{}`",
+                new_room.id
+            );
+        }
     }
 
     /// A bot whose folder was left empty, or cleared, never runs in the

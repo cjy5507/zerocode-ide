@@ -47,7 +47,6 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_queue_clear",
     "bots_resolve_approval",
     "bots_cancel_turn",
-    "bots_create_channel",
     "bots_create_room",
     "bots_update_channel_meta",
     "bots_delete_channel",
@@ -1954,7 +1953,6 @@ fn room_crud_zero_resurrection_and_person_only_contracts() {
         "delete_channel must hold CHANNELS_META_LOCK, require Person hand, and retire the deleted id"
     );
     for fn_name in [
-        "pub(crate) fn create_channel(",
         "pub(crate) fn create_room(",
         "pub(crate) fn update_channel_meta(",
         "pub(crate) fn delete_channel(",

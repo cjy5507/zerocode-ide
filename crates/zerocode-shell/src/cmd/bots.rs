@@ -34,10 +34,10 @@ use crate::bots_runtime::{
 };
 use crate::bots_store::{
     BotChannelInfo, BotDocsPayload, ChannelPage, QueueLoadWarning, append_channel_message,
-    bot_workspace_dir, count_channel_messages, create_channel, create_room, delete_channel,
-    ensure_bot_docs, list_channel_infos, list_channels, load_registry, load_routines,
-    member_roster, read_bot_docs, read_channel_page, remove_bot_dir, room_discussion,
-    save_bot_docs, save_cursor, save_registry, save_routines, update_channel_meta,
+    bot_workspace_dir, count_channel_messages, create_room, delete_channel, ensure_bot_docs,
+    list_channel_infos, list_channels, load_registry, load_routines, member_roster, read_bot_docs,
+    read_channel_page, remove_bot_dir, room_discussion, save_bot_docs, save_cursor, save_registry,
+    save_routines, update_channel_meta,
 };
 use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
@@ -1012,22 +1012,6 @@ pub(crate) fn delete_channel_for_app_state(
     })?;
     runtime.clear_channel_runtime(channel_id);
     Ok(())
-}
-
-/// The person makes a room — or opens the one that already has the name they
-/// typed. The room is kept under an ASCII id chosen here, and the words they
-/// typed are its name, so no file is ever named after them
-/// (`bots_store::create_channel`).
-#[tauri::command(async, rename_all = "snake_case")]
-pub(crate) fn bots_create_channel(
-    state: State<'_, AppState>,
-    hand: Hand<'_>,
-    name: String,
-) -> Result<BotChannelInfo, String> {
-    if turn_hand_of(hand) != TurnHand::Person {
-        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
-    }
-    create_channel(state.config_root(), &name, epoch_ms_now())
 }
 
 /// Creates a new room with name, topic, and members in one atomic write,

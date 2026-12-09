@@ -1992,6 +1992,7 @@
   }
 
   function openRoomModal(channelId = null, opener = null) {
+    if (modalCtrl.active) modalCtrl.forceClose(false);
     editingRoomId = channelId;
     const creating = !channelId;
     const room = creating ? null : state.rooms.get(channelId);
@@ -3331,6 +3332,7 @@
     const opener = arguments[1] instanceof HTMLElement
       ? arguments[1]
       : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    if (modalCtrl.active) modalCtrl.forceClose(false);
     modalRevision += 1;
     const rev = modalRevision;
     state.editingBotId = bot ? bot.id : null;
@@ -3724,11 +3726,10 @@
     dom.btnModalDeleteBot.addEventListener("click", () => {
       const bot = state.registry.bots.find((b) => b.id === state.editingBotId);
       if (!bot) return;
-      dom.botDeleteTitle.textContent = t(
-        "bots.deleteBotConfirmTitle",
-        "{{name}} ({{id}}) 영구 삭제",
-        { name: bot.name, id: bot.id },
-      );
+      dom.botDeleteTitle.textContent = t("bots.deleteBotConfirmTitle", "{{name}} ({{id}}) 영구 삭제", {
+        name: bot.name,
+        id: bot.id,
+      });
       dom.botDeleteDesc.textContent = t(
         "bots.deleteBotConfirmDesc",
         "역할(ROLE.md) · 기억(MEMORY.md) · 대기 메시지 · 저장된 API 키가 영구 삭제됩니다. 되돌릴 수 없습니다.",
@@ -4177,11 +4178,10 @@
         if (preview?.can_delete) {
           dom.roomDeletePanel.dataset.tone = "danger";
           dom.roomDeleteTitle.textContent = t("bots.roomDeleteConfirmTitle", "방 삭제 확인");
-          dom.roomDeleteDesc.textContent = t(
-            "bots.roomDeleteConfirmDesc",
-            "'{{name}}' 방과 대화 기록 {{count}}건을 영구 삭제합니다. 되돌릴 수 없습니다.",
-            { name: displayLabel, count: preview.message_count ?? 0 },
-          );
+          dom.roomDeleteDesc.textContent = t("bots.roomDeleteConfirmDesc", "'{{name}}' 방과 대화 기록 {{count}}건을 영구 삭제합니다. 되돌릴 수 없습니다.", {
+            name: displayLabel,
+            count: preview.message_count ?? 0,
+          });
           dom.btnRoomConfirmDelete.disabled = false;
         } else {
           const reasons = [];

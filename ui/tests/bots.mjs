@@ -788,10 +788,10 @@ async function checkAuditChat(page, baseUrl) {
  * person decides on them (3 and 9): what the window's chrome says, in the five languages. */
 const CHROME_WORDS = {
   ko: { roleMemory: "역할 · 기억", save: "저장", role: "역할", memory: "기억", edit: "봇 편집 · 삭제", every: "반복 간격", unit: "분마다", limits: "최소 15분 · 1/20개", saved: "저장했습니다", help: "자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다" },
-  en: { roleMemory: "Role · Memory", save: "Save", role: "Role", memory: "Memory", edit: "Change model · account", every: "Repeat every", unit: "minutes", limits: "At least 15 min · 1/20 routines", saved: "Saved", help: "Pauses automatic runs (routines, relays) and the queue for a moment so you can talk to the bot yourself" },
-  es: { roleMemory: "Rol · Memoria", save: "Guardar", role: "Rol", memory: "Memoria", edit: "Cambiar modelo · cuenta", every: "Repetir cada", unit: "minutos", limits: "Mínimo 15 min · 1/20 rutinas", saved: "Guardado", help: "Pausa un momento las ejecuciones automáticas (rutinas, relevos) y la cola para que hables tú con el bot" },
-  ja: { roleMemory: "役割 · 記憶", save: "保存", role: "役割", memory: "記憶", edit: "モデル · アカウントを変更", every: "繰り返し間隔", unit: "分ごと", limits: "最短 15 分 · 1/20 件", saved: "保存しました", help: "自動実行（ルーチン・リレー）と待機列を一時停止して、直接会話します" },
-  zh: { roleMemory: "角色 · 记忆", save: "保存", role: "角色", memory: "记忆", edit: "更换模型 · 账号", every: "重复间隔", unit: "分钟一次", limits: "最短 15 分钟 · 1/20 个", saved: "已保存", help: "暂停自动运行（例行任务、接力）和等待队列，由你直接与机器人对话" },
+  en: { roleMemory: "Role · Memory", save: "Save", role: "Role", memory: "Memory", edit: "Edit / delete bot", every: "Repeat every", unit: "minutes", limits: "At least 15 min · 1/20 routines", saved: "Saved", help: "Pauses automatic runs (routines, relays) and the queue for a moment so you can talk to the bot yourself" },
+  es: { roleMemory: "Rol · Memoria", save: "Guardar", role: "Rol", memory: "Memoria", edit: "Editar / eliminar bot", every: "Repetir cada", unit: "minutos", limits: "Mínimo 15 min · 1/20 rutinas", saved: "Guardado", help: "Pausa un momento las ejecuciones automáticas (rutinas, relevos) y la cola para que hables tú con el bot" },
+  ja: { roleMemory: "役割 · 記憶", save: "保存", role: "役割", memory: "記憶", edit: "ボット編集 · 削除", every: "繰り返し間隔", unit: "分ごと", limits: "最短 15 分 · 1/20 件", saved: "保存しました", help: "自動実行（ルーチン・リレー）と待機列を一時停止して、直接会話します" },
+  zh: { roleMemory: "角色 · 记忆", save: "保存", role: "角色", memory: "记忆", edit: "编辑 · 删除机器人", every: "重复间隔", unit: "分钟一次", limits: "最短 15 分钟 · 1/20 个", saved: "已保存", help: "暂停自动运行（例行任务、接力）和等待队列，由你直接与机器人对话" },
 };
 
 async function checkAuditChrome(page, baseUrl) {
@@ -1595,6 +1595,7 @@ async function checkLinksAndFieldRefusals(page, baseUrl) {
       }
       expect(await modal.isVisible() && await page.evaluate(() => window.__TEST_STATE__.createdPayloads.length) === 0, `1.1.202 refusals (${locale}): the form stays open and saves nothing`);
       await page.keyboard.press("Escape");
+      await page.click("#btn-bot-discard-close");
       await modal.waitFor({ state: "hidden" });
     }
     await setLocale("ko");
@@ -3194,6 +3195,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
     assert(call.cmd === "bots_clear_endpoint_api_key" && call.bot_id === "bot-local" && call.hand === "person", `the person's press removes the key: ${JSON.stringify(call)}`);
     assert(await page.locator("#endpoint-key-saved").isHidden() && await page.locator("#btn-clear-endpoint-key").isHidden(), "a removed key shows no badge and no button");
     await page.keyboard.press("Escape");
+    await page.click("#btn-bot-discard-close");
     await page.click("#inspector-tab-shared");
     await card.locator("li").nth(1).getByText("없음", { exact: true }).waitFor();
   });
@@ -4062,12 +4064,18 @@ async function checkCrudModals(page, baseUrl) {
     await page.locator("#bot-modal").waitFor({ state: "hidden" });
     expect((await page.locator("#doc-role-md").inputValue()).includes("Updated soul in modal."), "editing ROLE.md in modal updates inspector");
 
+    // Edit ROLE.md in inspector, save via bots_save_docs, reopen modal, and verify two-way sync.
+    await page.locator("#doc-role-md").fill("# Research Bot\nUpdated soul in inspector.");
+    await page.locator("#btn-save-docs").click();
+    await page.waitForFunction(() => Boolean(document.getElementById("inspector-feedback")?.textContent?.trim()));
+
     // Dirty-form guard: edit summary -> Escape shows inline strip -> Keep editing -> Escape -> Discard closes & returns focus!
     const editBtn = page.locator("#btn-edit-bot");
     await editBtn.focus();
     await editBtn.click();
     await page.locator("#bot-modal").waitFor();
-    await page.waitForFunction(() => document.getElementById("form-role-md").value.includes("Updated soul in modal."));
+    await page.waitForFunction(() => document.getElementById("form-role-md").value.includes("Updated soul in inspector."));
+    expect(await page.locator("#form-role-md").inputValue() === "# Research Bot\nUpdated soul in inspector.", "editing ROLE.md in inspector updates reopened modal");
     await page.locator("#form-bot-summary").fill("Dirty change");
     await page.keyboard.press("Escape");
     await page.locator("#bot-dirty-confirm").waitFor();
@@ -4473,7 +4481,7 @@ async function main() {
         if (hand) state.personHeadersSeen.push({ cmd, hand });
         const queueAction = cmd.startsWith("bots_queue_");
         if (queueAction) state.queueCalls.push({ cmd, args, hand });
-        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay" || cmd === "bots_save_docs" || cmd === "bots_cancel_turn" || cmd === "bots_resolve_approval" || cmd === "bots_create_channel" || cmd === "bots_update_channel_meta" || cmd === "bots_discussion_round") {
+        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay" || cmd === "bots_save_docs" || cmd === "bots_cancel_turn" || cmd === "bots_resolve_approval" || cmd === "bots_create_room" || cmd === "bots_update_channel_meta" || cmd === "bots_discussion_round") {
           if (hand !== "person") throw { code: "human_hand_required" };
         }
         switch (cmd) {
@@ -4752,22 +4760,6 @@ async function main() {
           case "bots_delete":
             state.bootstrap.registry.bots = state.bootstrap.registry.bots.filter((bot) => bot.id !== args.bot_id);
             return null;
-          // The backend keeps a room under an id of its own and the typed words as its name; the same words are the same room.
-          case "bots_create_channel": {
-            (state.createChannelCalls ??= []).push({ ...args, hand });
-            if (/[\u0000-\u001f\u007f]/.test(args.name)) throw "invalid channel name: it holds a control character";
-            const name = args.name.trim().replace(/\s+/g, " ");
-            const names = (state.roomNames ??= new Map());
-            const same = [...names].find(([, shown]) => shown === name);
-            const retired = (state.retiredRoomIds ??= new Set());
-            const id = /^[a-z0-9][a-z0-9_-]{0,47}$/.test(name) && !retired.has(name)
-              ? name
-              : same
-              ? same[0]
-              : `ch-${(names.size + retired.size + 1).toString(16).padStart(8, "0")}`;
-            names.set(id, name);
-            return { id, display_name: name };
-          }
           case "bots_create_room": {
             (state.createRoomCalls ??= []).push({ ...args, hand });
             if (hand !== "person") throw "human_hand_required";
@@ -5280,6 +5272,7 @@ async function main() {
   assert(await wears("dark", "ko"), "the Claude panel login screenshot must be dark Korean");
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-delta2-claude-panel-login-dark-ko.png"), animations: "disabled" });
   await page.click("#btn-cancel-modal");
+  await page.click("#btn-bot-discard-close");
 
   // The shared inspector must agree with the modal when both providers have no account rows.
   await page.click("#inspector-tab-shared");
@@ -5963,6 +5956,7 @@ async function main() {
     mock.contextRefreshGate = null;
   });
   await page.keyboard.press("Escape");
+  await page.click("#btn-bot-discard-close");
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.click("#btn-onboard-autogen");
