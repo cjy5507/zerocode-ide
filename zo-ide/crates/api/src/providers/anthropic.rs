@@ -1632,19 +1632,19 @@ impl AnthropicClient {
     }
 
     /// Whether the rendered wire body has full thinking enabled (either
-    /// explicitly via `thinking.type` in `{"adaptive", "enabled"}`, or
-    /// implicitly because the model always thinks). Enforces the API
-    /// precondition (`thinking` on, rejecting omitted / `"disabled"` /
-    /// `"between_tools"`) in one place before sending
-    /// `mid-conversation-output-config`.
-    fn body_has_thinking_on(model: &str, body: &Value) -> bool {
+    /// omitted — every `per_message_effort` model in the catalog thinks when
+    /// `thinking` is omitted — or explicitly `thinking.type` in
+    /// `{"adaptive", "enabled"}`). Enforces the API precondition (`thinking`
+    /// on, rejecting explicit `"disabled"` / `"between_tools"`) in one place
+    /// before sending `mid-conversation-output-config`.
+    fn body_has_thinking_on(body: &Value) -> bool {
         match body
             .get("thinking")
             .and_then(|thinking| thinking.get("type"))
             .and_then(Value::as_str)
         {
             Some(kind) => matches!(kind, "adaptive" | "enabled"),
-            None => super::thinking_always_on(model),
+            None => true,
         }
     }
 
@@ -1655,7 +1655,7 @@ impl AnthropicClient {
         !PER_MESSAGE_EFFORT_REFUSED.load(Ordering::Relaxed)
             && !through_gateway
             && super::model_has_capability(model, PER_MESSAGE_EFFORT_CAPABILITY)
-            && Self::body_has_thinking_on(model, body)
+            && Self::body_has_thinking_on(body)
             && self
                 .effort_marks
                 .lock()

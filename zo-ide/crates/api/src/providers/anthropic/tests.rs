@@ -2815,39 +2815,26 @@ async fn sonnet_5_5_escalates_effort_via_per_message_system_mark_even_with_disco
 }
 
 #[test]
-fn body_has_thinking_on_rejects_omitted_disabled_and_between_tools() {
-    // Opus 5 supports per_message_effort without thinking_always_on: omitting
-    // `thinking` means thinking is off.
-    assert!(!AnthropicClient::body_has_thinking_on(
-        "claude-opus-5",
-        &serde_json::json!({ "output_config": { "effort": "high" } })
-    ));
-    // Sonnet 5.5 and Opus 5.5 default to adaptive thinking when `thinking` is
-    // omitted, yet explicit `disabled` or `between_tools` must still return false.
-    assert!(AnthropicClient::body_has_thinking_on(
-        "claude-sonnet-5-5",
-        &serde_json::json!({ "output_config": { "effort": "high" } })
-    ));
-    assert!(!AnthropicClient::body_has_thinking_on(
-        "claude-sonnet-5-5",
-        &serde_json::json!({ "thinking": { "type": "disabled" } })
-    ));
-    assert!(!AnthropicClient::body_has_thinking_on(
-        "claude-sonnet-5-5",
-        &serde_json::json!({ "thinking": { "type": "between_tools" } })
-    ));
-    assert!(AnthropicClient::body_has_thinking_on(
-        "claude-sonnet-5-5",
-        &serde_json::json!({ "thinking": { "type": "adaptive" } })
-    ));
-    assert!(AnthropicClient::body_has_thinking_on(
-        "claude-sonnet-5-5",
-        &serde_json::json!({ "thinking": { "type": "enabled", "budget_tokens": 1024 } })
-    ));
-    assert!(AnthropicClient::body_has_thinking_on(
-        "claude-opus-5-5",
-        &serde_json::json!({})
-    ));
+fn body_has_thinking_on_rejects_disabled_and_between_tools_and_allows_omitted() {
+    // Every per_message_effort model in the catalog (Fable 5.1, Opus 5.5,
+    // Opus 5, Sonnet 5.5) thinks when `thinking` is omitted; only explicit
+    // `disabled` or `between_tools` turns thinking off.
+    assert!(AnthropicClient::body_has_thinking_on(&serde_json::json!({
+        "output_config": { "effort": "high" }
+    })));
+    assert!(AnthropicClient::body_has_thinking_on(&serde_json::json!({})));
+    assert!(!AnthropicClient::body_has_thinking_on(&serde_json::json!({
+        "thinking": { "type": "disabled" }
+    })));
+    assert!(!AnthropicClient::body_has_thinking_on(&serde_json::json!({
+        "thinking": { "type": "between_tools" }
+    })));
+    assert!(AnthropicClient::body_has_thinking_on(&serde_json::json!({
+        "thinking": { "type": "adaptive" }
+    })));
+    assert!(AnthropicClient::body_has_thinking_on(&serde_json::json!({
+        "thinking": { "type": "enabled", "budget_tokens": 1024 }
+    })));
 }
 
 #[tokio::test]
@@ -2867,8 +2854,18 @@ async fn per_message_effort_is_never_sent_when_thinking_is_off() {
         .with_base_url(format!("http://{addr}"))
         .with_prompt_cache(crate::PromptCache::new(session));
 
-    // Opus 5 declares per_message_effort without thinking_always_on, so
-    // omitting `thinking` genuinely represents a thinking-off request.
+    let disabled_thinking = || {
+        Some(crate::types::ThinkingConfig {
+            kind: "disabled".to_string(),
+            budget_tokens: None,
+            display: None,
+            block_binding: None,
+        })
+    };
+
+    // Opus 5 declares per_message_effort and accepts explicit `thinking: disabled`
+    // at effort high or below; when thinking is explicitly disabled, EffortMarks
+    // must not attach per-message effort beta or an effort-only system message.
     let model = "claude-opus-5";
     {
         let req1 = MessageRequest {
@@ -2879,7 +2876,7 @@ async fn per_message_effort_is_never_sent_when_thinking_is_off() {
             tools: None,
             tool_choice: None,
             stream: false,
-            thinking: None,
+            thinking: disabled_thinking(),
             output_config: Some(crate::types::OutputConfig::new(crate::types::EffortLevel::Low)),
             effort: None,
             effort_band_ceiling: None,
@@ -2907,7 +2904,7 @@ async fn per_message_effort_is_never_sent_when_thinking_is_off() {
             tools: None,
             tool_choice: None,
             stream: false,
-            thinking: None,
+            thinking: disabled_thinking(),
             output_config: Some(crate::types::OutputConfig::new(crate::types::EffortLevel::High)),
             effort: None,
             effort_band_ceiling: None,
