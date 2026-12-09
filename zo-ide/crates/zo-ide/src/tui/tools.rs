@@ -4941,6 +4941,39 @@ mod tests {
         assert!(!search_found_nothing("grep -n end ui/a.js", 1, "grep: ui/a.js: Permission denied"));
     }
 
+    /// A 1 that reads as the search's and may be another program's
+    /// (t-169435). The permission rules cut the `&` of `2>&1` and `&>file`
+    /// like the one that sends a command to the background, so the walk back
+    /// from the search goes on through an `&` to what stands before it; and
+    /// under `set -e` the shell ends at the first command that fails. Every
+    /// row read wrong is listed, each on a line of its own.
+    #[test]
+    fn a_1_behind_a_redirection_or_under_errexit_stays_a_failed_step() {
+        use super::search_found_nothing;
+        let failed = [
+            "test -d build && cargo test 2>&1 | grep FAILED",
+            "make -s && pytest 2>&1 | grep FAIL",
+            "test -d build && make &>build.log | grep error",
+            "set -e; test -d build; grep foo build/log",
+            "set -eu\npytest -q\nrg WARN out.txt",
+            "set -o errexit; diff -q a b; grep foo a",
+        ];
+        let found_nothing = [
+            "cd tree && cargo test 2>&1 | grep FAILED",
+            "sleep 1 & grep -n ready serve.log",
+            "git reset --hard; git grep -n foo",
+            "set -u; grep -n end ui/a.js",
+        ];
+        let misread: Vec<String> = failed
+            .iter()
+            .map(|command| (command, false))
+            .chain(found_nothing.iter().map(|command| (command, true)))
+            .filter(|(command, expected)| search_found_nothing(command, 1, "") != *expected)
+            .map(|(command, _)| format!("misread: {command:?}"))
+            .collect();
+        assert!(misread.is_empty(), "\n{}", misread.join("\n"));
+    }
+
     #[test]
     fn a_source_truncated_preview_uses_one_codex_elision_row() {
         let body = ToolResultBody::Bash(BashResult {

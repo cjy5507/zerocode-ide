@@ -14923,9 +14923,10 @@ mod tests {
 
     /// A 1 that may be another program's stays a failed step (t-169195): a
     /// pipe under `pipefail`, a search after `&&` behind a command other than
-    /// `cd`, a line that goes on after `\`, a search cut out of `$(…)` or
-    /// backticks, and a comment. Each ends the turn on `· 1 failed`, and its
-    /// row on `✗ exit 1`.
+    /// `cd` — a `2>&1` between them changes nothing (t-169435) — a command
+    /// under `set -e`, a line that goes on after `\`, a search cut out of
+    /// `$(…)` or backticks, and a comment. Each ends the turn on `· 1 failed`,
+    /// and its row on `✗ exit 1`.
     #[test]
     fn a_1_that_may_be_another_programs_stays_a_failed_step() {
         use super::TurnEndKind;
@@ -14933,6 +14934,8 @@ mod tests {
             "set -o pipefail; pytest -q | grep passed",
             "test -d build && grep foo build/log",
             "python3 s.py 2>/dev/null && grep foo out.txt",
+            "test -d build && cargo test 2>&1 | grep FAILED",
+            "set -e; test -d build; grep foo build/log",
             "test -f \\\n  grep",
             "test -d $(echo /missing | grep missing)",
             "test -f `find . | grep foo`",
