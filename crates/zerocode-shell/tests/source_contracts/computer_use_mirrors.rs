@@ -392,7 +392,9 @@ fn the_helper_counts_by_the_windows_guard_table() {
 /// modifier words, and presses with the core's pressing characters.
 #[test]
 fn the_helpers_key_words_are_the_cores() {
-    use zerocode_core::computer_use_protocol::keys::{Modifier, PASTE_KEY, Platform};
+    use zerocode_core::computer_use_protocol::keys::{
+        MODIFIER_NAMES, Modifier, PASTE_KEY, Platform,
+    };
     use zerocode_core::computer_use_protocol::validate::PRESSING_CHARS;
     let names = |declared: &str| {
         let mut names = swift_array(KEYBOARD, declared);
@@ -418,20 +420,7 @@ fn the_helpers_key_words_are_the_cores() {
             assert!(kind(modifier), "`{name}` is filed under the wrong kind");
         }
     }
-    for name in [
-        "cmdorctrl",
-        "commandorcontrol",
-        "cmd",
-        "command",
-        "meta",
-        "super",
-        "win",
-        "ctrl",
-        "control",
-        "alt",
-        "option",
-        "shift",
-    ] {
+    for &name in MODIFIER_NAMES {
         assert!(Modifier::parse(name).is_some(), "{name}");
         assert!(
             primary
@@ -442,6 +431,19 @@ fn the_helpers_key_words_are_the_cores() {
             "the helper does not know the core's modifier `{name}`"
         );
     }
+    let key_map_modifier = HELPER
+        .split("private static func modifier(_ part: String)")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }").next())
+        .expect("KeyMap.modifier is gone from the helper");
+    assert!(
+        key_map_modifier.contains("KeyboardInputSafety.modifierKind("),
+        "KeyMap.modifier must delegate modifier classification to KeyboardInputSafety.modifierKind"
+    );
+    assert!(
+        !HELPER.contains("\"commandorcontrol\""),
+        "main.swift must not duplicate modifier aliases"
+    );
     assert!(KEYBOARD.contains(&format!("static let pasteKey = \"{PASTE_KEY}\"")));
     let pressing: Vec<char> = swift_array(KEYBOARD, "static let pressingScalars:")
         .iter()

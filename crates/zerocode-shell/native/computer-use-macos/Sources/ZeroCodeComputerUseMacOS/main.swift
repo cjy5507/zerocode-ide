@@ -6593,16 +6593,16 @@ enum KeyMap {
     }
 
     private static func modifier(_ part: String) -> KeyModifier? {
-        switch part {
-        case "cmd", "command", "meta", "super", "win", "cmdorctrl", "commandorcontrol":
+        switch KeyboardInputSafety.modifierKind(part) {
+        case .command:
             return KeyModifier(keyCode: 55, flag: .maskCommand)
-        case "ctrl", "control":
+        case .control:
             return KeyModifier(keyCode: 59, flag: .maskControl)
-        case "alt", "option", "opt":
+        case .alternate:
             return KeyModifier(keyCode: 58, flag: .maskAlternate)
-        case "shift":
+        case .shift:
             return KeyModifier(keyCode: 56, flag: .maskShift)
-        default:
+        case nil:
             return nil
         }
     }

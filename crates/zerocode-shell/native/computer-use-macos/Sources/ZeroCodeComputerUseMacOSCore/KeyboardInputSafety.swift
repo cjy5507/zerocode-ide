@@ -67,8 +67,33 @@ public enum KeyboardInputSafety {
     /// they are on macOS: ⌘ (the primary one), the ones a character is typed
     /// with, and the rest. A source contract holds them to the core's names.
     public static let primaryModifierNames: Set<String> = ["cmd", "command", "meta", "super", "win", "cmdorctrl", "commandorcontrol"]
-    public static let textModifierNames: Set<String> = ["shift", "alt", "option"]
+    public static let textModifierNames: Set<String> = ["shift", "alt", "option", "opt"]
     public static let otherModifierNames: Set<String> = ["ctrl", "control"]
+
+    public enum ModifierKind: Equatable, Sendable {
+        case command
+        case control
+        case alternate
+        case shift
+    }
+
+    /// Classifies a lowercased modifier name using the single core-mirrored
+    /// vocabulary so KeyMap and safety checks never drift apart.
+    public static func modifierKind(_ part: String) -> ModifierKind? {
+        if primaryModifierNames.contains(part) {
+            return .command
+        }
+        if otherModifierNames.contains(part) {
+            return .control
+        }
+        if part == "shift" {
+            return .shift
+        }
+        if textModifierNames.contains(part) {
+            return .alternate
+        }
+        return nil
+    }
     /// The letter the paste chord presses with ⌘.
     public static let pasteKey = "v"
 

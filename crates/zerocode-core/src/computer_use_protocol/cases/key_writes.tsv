@@ -8,6 +8,7 @@ a	macos	character
 A	macos	character
 shift+a	macos	character
 option+e	macos	character
+opt+e	macos	character
 alt+shift+9	macos	character
 space	macos	character
 1	macos	character
@@ -22,6 +23,7 @@ meta+v	macos	clipboard
 cmdorctrl+v	macos	clipboard
 cmd+shift+v	macos	clipboard
 cmd+option+shift+v	macos	clipboard
+cmd+opt+v	macos	clipboard
 ctrl+v	macos	nothing
 return	macos	nothing
 tab	macos	nothing

@@ -26,6 +26,23 @@ pub enum Modifier {
     Shift,
 }
 
+/// Every modifier spelling `Modifier::parse` accepts, in one canonical list.
+pub const MODIFIER_NAMES: &[&str] = &[
+    "cmdorctrl",
+    "commandorcontrol",
+    "cmd",
+    "command",
+    "meta",
+    "super",
+    "win",
+    "ctrl",
+    "control",
+    "alt",
+    "option",
+    "opt",
+    "shift",
+];
+
 /// The platform a key chord is interpreted on. Only the modifier meanings
 /// differ: what the primary editing modifier IS, and what `Cmd` names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,5 +621,32 @@ mod tests {
         assert!(KEY_NAMES.contains(&"\\"));
         assert!(KEY_NAMES.contains(&"f1") && KEY_NAMES.contains(&"f12"));
         assert!(!KEY_NAMES.contains(&"f13"));
+    }
+
+    #[test]
+    fn modifier_names_are_canonical_and_cover_aliases_and_unknowns() {
+        let unique: HashSet<&str> = MODIFIER_NAMES.iter().copied().collect();
+        assert_eq!(unique.len(), MODIFIER_NAMES.len());
+        for &name in MODIFIER_NAMES {
+            assert!(Modifier::parse(name).is_some(), "{name}");
+        }
+
+        let opt_e = parse_key_spec("opt+e").unwrap();
+        assert_eq!(opt_e.modifiers, vec![Modifier::Alt]);
+        assert_eq!(opt_e.key, "e");
+
+        let cmd_opt_v = parse_key_spec("cmd+opt+v").unwrap();
+        assert_eq!(cmd_opt_v.modifiers, vec![Modifier::Command, Modifier::Alt]);
+        assert_eq!(cmd_opt_v.key, "v");
+
+        let cmdorctrl_v = parse_key_spec("cmdorctrl+v").unwrap();
+        assert_eq!(cmdorctrl_v.modifiers, vec![Modifier::Primary]);
+        assert_eq!(cmdorctrl_v.key, "v");
+
+        let bad_mod = parse_click_modifiers(Some("bogusmod+a")).unwrap_err();
+        assert_eq!(bad_mod.code, "invalid_argument");
+
+        let bad_key = parse_key_spec("boguskey").unwrap_err();
+        assert_eq!(bad_key.code, "invalid_argument");
     }
 }
