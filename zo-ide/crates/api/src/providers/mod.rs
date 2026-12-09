@@ -5820,8 +5820,13 @@ mod tests {
             let expected: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/harness-v155-edit-shapes.json")).expect("frozen v155 edit shapes");
             let models = expected["models"].as_array().expect("model rows");
             let aliases = expected["aliases"].as_array().expect("alias rows");
+            // The fixture freezes the 20 model rows and 40 aliases shipped in
+            // v1.1.155; the catalog may add newer model rows (currently 22), so
+            // check every frozen row by id and every shipped row against the
+            // v155 edit-tool rule, while keeping the alias count exact.
             assert_eq!(models.len(), 20);
             assert_eq!(aliases.len(), 40);
+            assert_eq!(catalog.aliases.len(), aliases.len());
             for expected in models {
                 let row = catalog
                     .models

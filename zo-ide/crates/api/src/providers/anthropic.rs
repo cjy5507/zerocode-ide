@@ -1631,6 +1631,20 @@ impl AnthropicClient {
         }
     }
 
+    /// Whether the rendered wire body has thinking enabled (either explicitly
+    /// via `thinking` with a non-`"disabled"` type, or implicitly because the
+    /// model always thinks). Anthropic documents `mid-conversation-output-config`
+    /// for thinking-on requests only; sending it when thinking is off risks a
+    /// 400 that trips process-wide [`PER_MESSAGE_EFFORT_REFUSED`].
+    fn body_has_thinking_on(model: &str, body: &Value) -> bool {
+        super::thinking_always_on(model)
+            || body
+                .get("thinking")
+                .and_then(|thinking| thinking.get("type"))
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind != "disabled")
+    }
+
     /// Carry an effort change in the conversation, when the model takes
     /// per-message effort on this surface ([`EffortMarks`]). Returns whether
     /// the body now carries one.
@@ -1638,6 +1652,7 @@ impl AnthropicClient {
         !PER_MESSAGE_EFFORT_REFUSED.load(Ordering::Relaxed)
             && !through_gateway
             && super::model_has_capability(model, PER_MESSAGE_EFFORT_CAPABILITY)
+            && Self::body_has_thinking_on(model, body)
             && self
                 .effort_marks
                 .lock()
