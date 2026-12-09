@@ -505,15 +505,19 @@ fn collect_lineup() -> HashMap<String, Vec<BotLineupModel>> {
 
 /// Whether the Bots window may stand on `url`: its own bundled page and nothing else. The bundle is served from
 /// `tauri://localhost`, or from `http(s)://tauri.localhost` where the engine has no custom scheme; any other
-/// address — the web, a file, a script, a port of that host — would put a bot's link in the window that holds the
-/// person's backend.
+/// address — the web, a file, a script, a port of that host, or one that names a user — would put a bot's link in the
+/// window that holds the person's backend.
 pub(crate) fn bots_window_allows_navigation(url: &tauri::Url) -> bool {
     let app_host = match url.scheme() {
         "tauri" => "localhost",
         "http" | "https" => "tauri.localhost",
         _ => return false,
     };
-    url.host_str() == Some(app_host) && url.port().is_none() && url.path().starts_with("/bots/")
+    url.host_str() == Some(app_host)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path().starts_with("/bots/")
 }
 
 /// Opens or focuses the warm `"bots"` secondary window (`< 16ms` switch when warm).

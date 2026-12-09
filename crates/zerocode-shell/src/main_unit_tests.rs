@@ -39428,6 +39428,9 @@ mod bot_turns {
             "vscode://open",
             "tauri://localhost/index.html",
             "tauri://localhost/bots/../index.html",
+            "tauri://localhost/bots/%2e%2e/index.html",
+            "https://user@tauri.localhost/bots/index.html",
+            "https://user:secret@tauri.localhost/bots/index.html",
             "tauri://example.com/bots/index.html",
         ] {
             assert!(!allowed(foreign), "never the window's page: {foreign}");

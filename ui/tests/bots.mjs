@@ -15,7 +15,9 @@
  *    whole, a turn being written as a bubble its reply replaces, a reader who scrolled up left where they are), the
  *    person's Stop, question cards, rooms named in Korean and their unread dots, the relay button's new name
  * 11. Slice-1 review: the next bot's reply stopped without a red failure, a wide-allow-only refusal told in plain words, Stop
- *    kept after a card is refused, a turn told once at its start and its end, one streaming tick of a 20,000-character reply
+ *    kept after a card is refused, a turn told once at its start and its end (also when the bot rests before its reply, as the
+ *    runtime sends them, in a relay of two bots, and when the send ends before the frame of its events), one streaming tick of
+ *    a 20,000-character reply
  *
  *   node ui/tests/bots.mjs
  *   BOTS_SHOTS_ONLY=<name> node ui/tests/bots.mjs   (only the two pictures of the conversation scene, <name>-{dark,light}-ko.png)
@@ -2036,6 +2038,20 @@ async function checkSliceOneReview(page, baseUrl) {
     await page.waitForFunction((words) => document.getElementById("btn-toggle-inspector").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
   };
   const pillNow = () => pill.evaluate((el) => ({ text: el.textContent.trim(), state: el.dataset.state ?? null }));
+  // What the status region is told, one entry for each change of its words, however many come in one frame.
+  const watchTold = () => page.evaluate(() => {
+    const region = document.getElementById("live-stream-status");
+    window.__told = [];
+    new MutationObserver((records) => {
+      for (const record of records) window.__told.push(record.addedNodes[0]?.data ?? "");
+    }).observe(region, { childList: true, characterData: true, subtree: true });
+  });
+  const toldSince = () => page.evaluate(() => window.__told.splice(0));
+  const toldAs = (got, want, what) => expect(JSON.stringify(got) === JSON.stringify(want),
+    `slice-1 review 5 (${what}): told ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`);
+  const startOf = (name) => `${name} 쓰는 중…`;
+  const doneOf = (name) => `${name}의 응답이 도착했습니다`;
+  const stoppedOf = (name) => `${name}의 응답을 중지했습니다`;
 
   await stageB2Case(page, baseUrl, "Stop on the next bot's reply ends it without a red failure", async () => {
     await page.evaluate(() => { window.__TEST_STATE__.holdPeerReply = true; });
@@ -2166,6 +2182,119 @@ async function checkSliceOneReview(page, baseUrl) {
     }
     await setLocale("ko");
   }, "&bubbles");
+
+  /* The runtime sets a bot at rest (`bot_mood`, no words) before it sends the reply (`turn_completed`, `peer_reply`,
+   * `routine_completed`) or the stop (`turn_cancelled`), so the rest must neither wipe the region nor stand for the end. */
+  await stageB2Case(page, baseUrl, "a turn is told at its end when the bot rests before its reply, as the runtime sends them", async () => {
+    await watchTold();
+    const rests = (bot_id, mood = "responded") => ({ kind: "bot_mood", bot_id, channel_id: "ch-main", mood, live_text: null, message: null });
+    const stops = (bot_id) => ({ kind: "turn_cancelled", bot_id, channel_id: "ch-main", mood: "idle", live_text: null, message: null });
+    const replies = (kind, bot_id, seq) => ({
+      kind, bot_id, channel_id: "ch-main", mood: "responded", live_text: null,
+      message: { seq, channel_id: "ch-main", sender_id: bot_id, kind: kind === "peer_reply" ? "peer_relay" : "bot", text: `답 ${seq}`, reply_to_seq: null, created_at_ms: Date.now() },
+    });
+
+    for (const [kind, seq] of [["turn_completed", 601], ["peer_reply", 602], ["routine_completed", 603]]) {
+      await tell(writing());
+      await frames(2);
+      await tell(rests("bot-research"));
+      await frames(3);
+      toldAs(await toldSince(), [startOf("기획봇")], `${kind}: the bot at rest says nothing and leaves its start standing`);
+      expect(await streamIsGone(live), `slice-1 review 5 (${kind}): the bubble leaves when the bot rests`);
+      await tell(replies(kind, "bot-research", seq));
+      await frames(3);
+      toldAs(await toldSince(), [doneOf("기획봇")], `${kind}: the reply that follows the rest is told once`);
+    }
+
+    const relay = [
+      writing("", "bot-research"), rests("bot-research"), replies("turn_completed", "bot-research", 611),
+      writing("", "bot-reviewer"), rests("bot-reviewer"), replies("peer_reply", "bot-reviewer", 612),
+    ];
+    const relayed = [startOf("기획봇"), doneOf("기획봇"), startOf("디자이너"), doneOf("디자이너")];
+    for (const event of relay) {
+      await tell(event);
+      await frames(2);
+    }
+    toldAs(await toldSince(), relayed, "two bots one after the other, a frame between events");
+    await page.evaluate((events) => events.forEach((event) => window.__TEST_STATE__.deltaListener(event)), relay.map((event) => (
+      event.message ? { ...event, message: { ...event.message, seq: event.message.seq + 10 } } : event)));
+    await frames(3);
+    toldAs(await toldSince(), relayed, "two bots one after the other, every event in one frame");
+
+    for (const [order, events] of [
+      ["the stop and then the rest", [stops("bot-research"), rests("bot-research", "idle")]],
+      ["the rest and then the stop", [rests("bot-research", "idle"), stops("bot-research")]],
+    ]) {
+      await tell(writing());
+      await frames(2);
+      for (const event of events) {
+        await tell(event);
+        await frames(2);
+      }
+      toldAs(await toldSince(), [startOf("기획봇"), stoppedOf("기획봇")], `${order}: a stopped turn is told as a stop, and the idle after it wipes nothing`);
+      expect(await streamIsGone(live), `slice-1 review 5 (${order}): the stopped turn's bubble is gone`);
+    }
+  }, "&bubbles");
+
+  /* The person's call can end before the frame that draws the reply's events: it must not wipe what they are about to say. */
+  await stageB2Case(page, baseUrl, "a send that ends before the frame of its reply's events leaves the end to be told", async () => {
+    await page.evaluate(() => { Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "working" }); });
+    await watchTold();
+    await composer.fill("답이 프레임보다 먼저 끝나는 차례");
+    await send.click();
+    await live.getByText("응답을 쓰는 중", { exact: true }).waitFor();
+    const ended = await page.evaluate(async () => {
+      const state = window.__TEST_STATE__;
+      const real = window.requestAnimationFrame;
+      const held = [];
+      window.requestAnimationFrame = (run) => held.push(run);
+      try {
+        const at = Date.now();
+        state.deltaListener({ kind: "bot_mood", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", live_text: null, message: null });
+        state.deltaListener({
+          kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", live_text: null,
+          message: { seq: at, channel_id: "ch-main", sender_id: "bot-research", kind: "bot", text: "마쳤습니다.", reply_to_seq: null, created_at_ms: at },
+        });
+        state.pendingSend.resolve();
+        // The room's send lock lifts when the call ends; Send itself waits on the mood, which is drawn with the frame.
+        for (let n = 0; n < 200 && document.getElementById("btn-peer-relay").disabled; n += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+        return !document.getElementById("btn-peer-relay").disabled && held.length > 0;
+      } finally {
+        window.requestAnimationFrame = real;
+        for (const run of held) real(run);
+      }
+    });
+    expect(ended, "slice-1 review 5: the send ended while the frame of its reply's events was still to come");
+    await frames(3);
+    toldAs(await toldSince(), [startOf("기획봇"), doneOf("기획봇")], "a send that ends first still lets its reply be told");
+    expect(await streamIsGone(live), "slice-1 review 5: and the bubble is gone");
+  });
+
+  /* The person's Stop ends the held send as an error (`turn_cancelled`); the stop is told once, whichever call ends first. */
+  await stageB2Case(page, baseUrl, "the person's Stop on a send is told as a stop whichever call ends first", async () => {
+    await page.evaluate(() => { Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "working" }); });
+    await watchTold();
+    await composer.fill("멈출 차례");
+    await send.click();
+    await stop.waitFor();
+    await stop.click();
+    await info.filter({ hasText: "응답을 중지했습니다" }).waitFor();
+    await stop.waitFor({ state: "hidden" });
+    await frames(3);
+    toldAs(await toldSince(), [startOf("기획봇"), stoppedOf("기획봇")], "the Stop button on a send is told as a start and a stop");
+    expect(await streamIsGone(live), "slice-1 review 5: and the stopped turn's bubble is gone");
+
+    // A send that ends as a stop with no event sent for it, before any Stop of this window answers: the call tells it.
+    await page.evaluate(() => { Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "working" }); });
+    await composer.fill("다른 곳에서 멈춘 차례");
+    await send.click();
+    await live.getByText("응답을 쓰는 중", { exact: true }).waitFor();
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject("turn_cancelled"));
+    await page.locator("#btn-peer-relay:not([disabled])").waitFor();
+    await frames(3);
+    toldAs(await toldSince(), [startOf("기획봇"), stoppedOf("기획봇")], "a send that ends as a stop is told as a stop, not wiped");
+    expect(await streamIsGone(live), "slice-1 review 5: and that bubble is gone too");
+  });
 
   await stageB2Case(page, baseUrl, "one streaming tick of a 20,000-character reply", async () => {
     const reply = longMarkdownReply(20_000);

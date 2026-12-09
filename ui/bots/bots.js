@@ -1790,6 +1790,22 @@
     syncLiveStreamBanner();
   }
 
+  /* A call of the person's ends. Its bubble goes at once; what the region says waits for the events it was sent that no
+   * frame has drawn yet, for one of them may be the reply it is about to tell. */
+  function endChannelStream(channelId) {
+    const stream = state.liveStream;
+    if (stream?.channelId !== channelId) return;
+    if (!pendingDeltaRaf) {
+      clearChannelStream(channelId);
+      return;
+    }
+    stream.rested = true;
+    syncLiveStreamBanner();
+    afterDraws.push(() => {
+      if (state.liveStream === stream) clearChannelStream(channelId);
+    });
+  }
+
   async function actOnRelay(cmd, ev) {
     const channel_id = state.activeChannelId;
     const pending = state.pendingRelays.get(channel_id);
@@ -1818,7 +1834,7 @@
         dom.compileInfo.textContent = t("bots.relayActionFailed", "릴레이 상태를 바꾸지 못했습니다. 다시 시도하세요.");
       }
     } finally {
-      if (continuing) clearChannelStream(channel_id);
+      if (continuing) endChannelStream(channel_id);
       state.relayActions.delete(channel_id);
       syncSendButtonState();
     }
@@ -2386,7 +2402,7 @@
     const live = dom.liveStreamBanner;
     if (!live) return;
     const stream = state.liveStream;
-    if (!stream) {
+    if (!stream || stream.rested) {
       liveShell = "";
       live.hidden = true;
       live.replaceChildren();
@@ -2408,6 +2424,7 @@
 
   let pendingDeltaRaf = false;
   const queuedDeltas = [];
+  const afterDraws = [];
   function handleDelta(delta) {
     // Track ownership at receipt, even if the failed invoke settles before the next frame.
     if (delta.bot_id && delta.mood) {
@@ -2471,7 +2488,8 @@
         if (ev.kind === "turn_streaming" && ev.bot_id && ev.channel_id === state.activeChannelId
           && (ev.live_text || isBusyMood(ev.mood))) {
           // A turn that is on has its bubble in the room at once: dots until its first words, then the words so far.
-          const same = state.liveStream?.botId === ev.bot_id && state.liveStream?.channelId === ev.channel_id;
+          const same = state.liveStream?.botId === ev.bot_id && state.liveStream?.channelId === ev.channel_id
+            && !state.liveStream.rested;
           if (!same) tellTurn(t("bots.writingNamed", "{{name}} 쓰는 중…", { name: botName(ev.bot_id) }));
           state.liveStream = {
             channelId: ev.channel_id,
@@ -2479,14 +2497,22 @@
             text: ev.live_text || (same ? state.liveStream.text : ""),
           };
         }
-        if ((ev.kind === "bot_mood" && ev.mood && !isBusyMood(ev.mood)) || ev.kind === "turn_completed" || ev.kind === "turn_cancelled" || ev.kind === "peer_reply" || ev.kind === "routine_completed" || ev.kind === "take_control") {
+        const atRest = ev.kind === "bot_mood" && ev.mood && !isBusyMood(ev.mood);
+        if (atRest || ev.kind === "turn_completed" || ev.kind === "turn_cancelled" || ev.kind === "peer_reply" || ev.kind === "routine_completed" || ev.kind === "take_control") {
           const botId = ev.message?.sender_id ?? ev.bot_id;
           const channelId = ev.message?.channel_id ?? ev.channel_id ?? state.activeChannelId;
-          if (state.liveStream?.botId === botId && state.liveStream?.channelId === channelId) {
-            state.liveStream = null;
-            if (ev.kind === "turn_cancelled") tellTurn(turnStoppedNote({ name: botName(botId) }));
-            else if (ev.message) tellTurn(t("bots.turnDoneNamed", "{{bot}}의 응답이 도착했습니다", { bot: botName(botId) }));
-            else tellTurn("");
+          const stream = state.liveStream;
+          if (stream?.botId === botId && stream?.channelId === channelId) {
+            if (atRest && (ev.mood === "responded" || ev.mood === "idle")) {
+              // The runtime sets the bot at rest before it sends the reply or the stop. The bubble goes at once; the
+              // region keeps what it said until that end comes, which is the one to tell it.
+              stream.rested = true;
+            } else {
+              state.liveStream = null;
+              if (ev.kind === "turn_cancelled") tellTurn(turnStoppedNote({ name: botName(botId) }));
+              else if (ev.message) tellTurn(t("bots.turnDoneNamed", "{{bot}}의 응답이 도착했습니다", { bot: botName(botId) }));
+              else tellTurn("");
+            }
           }
         }
         if (ev.message && ev.message.channel_id === state.activeChannelId) {
@@ -2495,6 +2521,7 @@
           unreadChanged = true;
         }
       }
+      while (afterDraws.length) afterDraws.shift()();
       if (document.hidden) {
         state.dirtyWhileHidden = true;
         return;
@@ -2677,13 +2704,14 @@
         }
         if (isTurnCancelled(err)) {
           dom.compileInfo.textContent = turnStoppedNote(bot);
+          clearChannelStream(targetChannelId, turnStoppedNote(bot));
         } else {
           dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? plainError(err)}`;
           state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
           if (isActiveTarget()) restoreFailedDraft();
         }
       } finally {
-        clearChannelStream(targetChannelId);
+        endChannelStream(targetChannelId);
         if (state.composerMoodOwners.get(bot.id) === turn) state.composerMoodOwners.delete(bot.id);
         state.sendingTurns.delete(targetChannelId);
         syncSendButtonState();
