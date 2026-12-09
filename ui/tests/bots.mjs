@@ -14,6 +14,8 @@
  * 10. 1.1.202 slice 1: the conversation as bubbles (sides, runs, days, who a message answers, notes, a long reply kept
  *    whole, a turn being written as a bubble its reply replaces, a reader who scrolled up left where they are), the
  *    person's Stop, question cards, rooms named in Korean and their unread dots, the relay button's new name
+ * 11. Slice-1 review: the next bot's reply stopped without a red failure, a wide-allow-only refusal told in plain words, Stop
+ *    kept after a card is refused, a turn told once at its start and its end, one streaming tick of a 20,000-character reply
  *
  *   node ui/tests/bots.mjs
  *   BOTS_SHOTS_ONLY=<name> node ui/tests/bots.mjs   (only the two pictures of the conversation scene, <name>-{dark,light}-ko.png)
@@ -1439,6 +1441,8 @@ async function checkLinksAndFieldRefusals(page, baseUrl) {
     await link.first().waitFor();
     expect(await link.count() === 1 && await link.getAttribute("href") === "https://example.com/docs",
       "1.1.202 links: only the https address is a link; javascript: and file: stay words");
+    expect(await link.evaluate((anchor) => anchor.draggable === false),
+      "slice-1 review 1: a link in a bot's reply cannot be dragged, so it never lands on the window as an address");
 
     const heads = await reply.evaluate((node) => ({
       h1: node.querySelectorAll("h1").length,
@@ -1744,7 +1748,8 @@ async function checkBubbles(page, baseUrl) {
 
   await stageB2Case(page, baseUrl, "bubbles: a turn being written is a bubble that its reply replaces", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
-    expect(await live.getAttribute("aria-live") === "polite" && await live.isHidden(), "1.1.202 live: the bubble of a turn is a polite live region, and hidden while no turn is on");
+    expect(!await live.evaluate((node) => node.closest("[aria-live], [role=status], [role=log]") !== null) && await live.isHidden(),
+      "1.1.202 live: the bubble of a turn is no live region (it changes every tick), and hidden while no turn is on");
 
     // The turn starts: the bot's own bubble, with dots until it has said something.
     await tell(writing());
@@ -1957,6 +1962,239 @@ async function shootConversation(page, baseUrl, name) {
       await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), fullPage: false });
     }
     await page.setViewportSize({ width: 1440, height: 900 });
+  }, "&bubbles");
+}
+
+/* What the backend says of a turn that offered the person only a wider allow than once: nothing was allowed. */
+const NO_ONE_TIME_ALLOW = "bot `bot-research` could not be allowed: the request offers no one-time allow";
+const NO_ONE_TIME_ALLOW_KO = "이 도구가 한 번만 허용하는 선택지를 주지 않아, 안전을 위해 아무것도 허용하지 않고 이 차례를 멈췄습니다.";
+
+/* A reply of `size` characters in Markdown, as a long answer is: headings, a numbered and a bulleted list, a table,
+ * a link, a code fence and Korean sentences, cut at `size`. */
+function longMarkdownReply(size) {
+  const section = (n) => [
+    `## ${n}단계 점검 결과`,
+    "",
+    `이 단계에서는 **${n}번째 모듈**의 *동작*을 확인했고 \`cfg_${n}\` 값은 [문서](https://example.com/docs/${n})에 적었습니다. 한국어 문장이 길게 이어져도 줄바꿈과 단락이 자연스럽게 읽혀야 하므로, 이 문단은 일부러 여러 문장으로 씁니다. 두 번째 문장은 원인을 설명하고, 세 번째 문장은 다음 할 일을 정리합니다.`,
+    "",
+    `1. 입력을 읽고 검증합니다 (${n}-1)`,
+    `2. 결과를 계산하고 기록합니다 (${n}-2)`,
+    `3. 실패하면 이유를 사람의 말로 알립니다 (${n}-3)`,
+    "",
+    `- 확인한 파일: \`src/module_${n}.rs\``,
+    "- 남은 위험: 낮음, 다음 단계에서 다시 봅니다",
+    `- 담당: 봇 ${n}`,
+    "",
+    "| 항목 | 값 | 비고 |",
+    "| --- | --- | --- |",
+    `| 지연 시간 | ${n * 3} ms | 허용 범위 |`,
+    `| 메모리 | ${n * 7} MB | 기준 이하 |`,
+    "| 오류 | 0 | 없음 |",
+    "",
+    "```rust",
+    `fn step_${n}(input: &str) -> Result<usize, String> {`,
+    "    let words = input.split_whitespace().count();",
+    '    if words == 0 { return Err("빈 입력".to_string()); }',
+    `    Ok(words * ${n})`,
+    "}",
+    "```",
+    "",
+  ].join("\n");
+  let out = "# 점검 보고서\n\n";
+  for (let n = 1; out.length < size; n += 1) out += section(n);
+  return out.slice(0, size);
+}
+
+/* Slice-1 review (1.1.202): the next bot's reply is stopped without a red failure, a turn refused for a wide allow says
+ * why, a card refused mid-turn leaves the Stop button, and a turn being written is told once when it starts and once
+ * when it ends instead of on every tick, however long its reply grows. */
+async function checkSliceOneReview(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const stop = page.locator("#btn-stop-turn");
+  const info = page.locator("#last-compile-info");
+  const pill = page.locator("#relay-status-pill");
+  const live = page.locator("#live-stream-banner");
+  const status = page.locator("#live-stream-status");
+  const frames = (count = 2) => page.evaluate((count) => new Promise((resolve) => {
+    const next = (left) => (left === 0 ? resolve() : requestAnimationFrame(() => next(left - 1)));
+    next(count);
+  }), count);
+  const tell = (event) => page.evaluate((event) => window.__TEST_STATE__.deltaListener(event), event);
+  const writing = (live_text, bot_id = "bot-research") => ({ kind: "turn_streaming", bot_id, channel_id: "ch-main", mood: "working", ...(live_text ? { live_text } : {}) });
+  const request = (id, kind, extra = {}) => ({
+    kind: "approval_requested", bot_id: "bot-research", channel_id: "ch-main", mood: "waiting",
+    approval: { id, bot_id: "bot-research", channel_id: "ch-main", tool: "Bash", summary: "테스트를 실행합니다", created_at_ms: Date.now(), status: "pending", kind, questions: [], ...extra },
+  });
+  const catalogs = Object.fromEntries(await Promise.all(["en", "es", "ja", "zh"].map(async (locale) => [locale, await catalogWords(locale)])));
+  const setLocale = async (locale) => {
+    await page.evaluate((locale) => {
+      window.__TEST_STATE__.settings.locale = locale;
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+    }, locale);
+    await page.locator(`html[lang="${locale}"]`).waitFor();
+    await page.waitForFunction((words) => document.getElementById("btn-toggle-inspector").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
+  };
+  const pillNow = () => pill.evaluate((el) => ({ text: el.textContent.trim(), state: el.dataset.state ?? null }));
+
+  await stageB2Case(page, baseUrl, "Stop on the next bot's reply ends it without a red failure", async () => {
+    await page.evaluate(() => { window.__TEST_STATE__.holdPeerReply = true; });
+    await page.locator("#btn-peer-relay").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.pendingPeer);
+    const peer = await page.evaluate(() => window.__TEST_STATE__.lastPeerArgs.speaker_bot_id);
+    await tell(writing("이어서 쓰는 중", peer));
+    await stop.waitFor();
+    await stop.click();
+    await info.filter({ hasText: "응답을 중지했습니다" }).waitFor().catch(() => {});
+    await frames(3);
+    const after = await pillNow();
+    expect(after.state === null && after.text === "봇 간 연쇄 응답 최대 2회 제한",
+      `slice-1 review 3: stopping the next bot's reply must leave the relay rule on the pill, not a failure: ${JSON.stringify(after)}`);
+    expect(/응답을 중지했습니다/.test(await info.textContent()) && !(await info.textContent()).includes(GENERIC_FAILURE),
+      `slice-1 review 3: the stop is said as a stop: ${JSON.stringify(await info.textContent())}`);
+    const calls = await page.evaluate(() => window.__TEST_STATE__.cancelCalls ?? []);
+    expect(calls.length === 1 && calls[0].bot_id === peer && calls[0].hand === "person", `slice-1 review 3: one person-only stop naming the peer: ${JSON.stringify(calls)}`);
+    expect(await stop.isHidden(), "slice-1 review 3: the stop button leaves with the turn");
+  });
+
+  await stageB2Case(page, baseUrl, "a turn refused for a wide allow says why, in every language", async () => {
+    for (const locale of ["ko", "en", "es", "ja", "zh"]) {
+      await setLocale(locale);
+      const want = locale === "ko" ? NO_ONE_TIME_ALLOW_KO : catalogs[locale]["bots.errNoOneTimeAllow"];
+      const generic = locale === "ko" ? GENERIC_FAILURE : catalogs[locale]["bots.errGeneric"];
+      expect(Boolean(want?.trim()), `slice-1 review 4 (${locale}): the catalog has a sentence for it`);
+      await page.evaluate((words) => { window.__TEST_STATE__.nextSendError = words; }, NO_ONE_TIME_ALLOW);
+      await composer.fill("권한이 필요한 일을 해 주세요");
+      await send.click();
+      await page.waitForFunction((words) => document.getElementById("last-compile-info").textContent.includes(words), want).catch(() => {});
+      const shown = (await info.textContent()).trim();
+      expect(shown.endsWith(want) && !shown.includes(generic) && !/could not be allowed/.test(shown),
+        `slice-1 review 4 (${locale}): the refusal is told as ${JSON.stringify(want)}, not the generic retry: ${JSON.stringify(shown)}`);
+      expect(await composer.inputValue() === "권한이 필요한 일을 해 주세요", `slice-1 review 4 (${locale}): the person's words are given back`);
+    }
+    await setLocale("ko");
+    await page.evaluate((words) => { window.__TEST_STATE__.peerReplyFailure = words; }, NO_ONE_TIME_ALLOW);
+    await page.locator("#btn-peer-relay").click();
+    await page.waitForFunction((words) => document.getElementById("relay-status-pill").textContent.trim() === words, NO_ONE_TIME_ALLOW_KO).catch(() => {});
+    expect((await pillNow()).text === NO_ONE_TIME_ALLOW_KO, `slice-1 review 4: the relay pill says it too: ${JSON.stringify(await pillNow())}`);
+  });
+
+  await stageB2Case(page, baseUrl, "Stop stays when a card is refused while the turn goes on", async () => {
+    await page.evaluate(() => { Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "working" }); });
+    await composer.fill("승인이 필요한 일을 해 주세요");
+    await send.click();
+    await stop.waitFor();
+    const resolved = () => page.evaluate(() => window.__TEST_STATE__.resolveCalls ?? []);
+
+    await tell(request("a-1", "approval"));
+    const card = page.locator(".bots-approval-card:not(.bots-question-card)").filter({ hasText: "테스트를 실행합니다" });
+    await card.waitFor();
+    expect(await stop.isVisible(), "slice-1 review 7: a turn waiting on a card can be stopped");
+    await card.getByRole("button", { name: "거절", exact: true }).click();
+    await card.waitFor({ state: "detached" });
+    await frames(3);
+    expect(await stop.isVisible() && await stop.isEnabled() && (await resolved()).at(-1)?.decision === "deny",
+      "slice-1 review 7: after 거절 the turn goes on and 중지 stays");
+
+    await tell(writing("거절을 받고 이어서 씁니다"));
+    await tell(request("q-7", "question", {
+      tool: "request_user_input", summary: "request_user_input",
+      questions: [{ id: "ok", header: "", question: "계속할까요?", options: [{ label: "네", description: "" }], other: false }],
+    }));
+    const question = page.locator(".bots-question-card");
+    await question.waitFor();
+    await question.getByRole("button", { name: "답하지 않기", exact: true }).click();
+    await question.waitFor({ state: "detached" });
+    await frames(3);
+    expect(await stop.isVisible() && await stop.isEnabled() && (await resolved()).at(-1)?.decision === "deny",
+      "slice-1 review 7: after 답하지 않기 the turn goes on and 중지 stays");
+
+    await tell(writing("답을 받지 못해도 마무리합니다"));
+    await stop.click();
+    await info.filter({ hasText: "응답을 중지했습니다" }).waitFor();
+    await stop.waitFor({ state: "hidden" });
+  });
+
+  await stageB2Case(page, baseUrl, "a turn is told when it starts and when it ends, never on each tick", async () => {
+    expect(await status.count() === 1 && await status.getAttribute("role") === "status" && await status.getAttribute("aria-live") === "polite"
+      && await status.evaluate((node) => node.classList.contains("sr-only") && node.textContent === ""),
+      "slice-1 review 5: one polite status region, out of sight, says nothing until a turn is on");
+    await page.evaluate(() => {
+      const region = document.getElementById("live-stream-status");
+      window.__told = [];
+      new MutationObserver(() => window.__told.push(region.textContent)).observe(region, { childList: true, characterData: true, subtree: true });
+    });
+    const told = () => page.evaluate(() => window.__told.slice());
+
+    await tell(writing());
+    await live.waitFor();
+    await frames(3);
+    for (let n = 1; n <= 12; n += 1) {
+      await tell(writing(`쓰는 중 ${"단어 ".repeat(n * 4)}`));
+      await frames(1);
+    }
+    expect(JSON.stringify(await told()) === JSON.stringify(["기획봇 쓰는 중…"]),
+      `slice-1 review 5: thirteen ticks are told once, as the start: ${JSON.stringify(await told())}`);
+    expect(await live.evaluate((node) => node.closest("[aria-live], [role=status], [role=log]") === null && !node.hasAttribute("aria-live")),
+      "slice-1 review 5: the bubble that changes on every tick is not a live region");
+
+    await tell({
+      kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded",
+      message: { seq: 501, channel_id: "ch-main", sender_id: "bot-research", kind: "bot", text: "끝났습니다.", reply_to_seq: null, created_at_ms: Date.now() },
+    });
+    await frames(3);
+    expect(JSON.stringify(await told()) === JSON.stringify(["기획봇 쓰는 중…", "기획봇의 응답이 도착했습니다"]),
+      `slice-1 review 5: the reply is told once: ${JSON.stringify(await told())}`);
+
+    await tell(writing("멈출 말"));
+    await frames(2);
+    await tell({ kind: "turn_cancelled", bot_id: "bot-research", channel_id: "ch-main", mood: "idle" });
+    await frames(3);
+    expect(JSON.stringify((await told()).slice(2)) === JSON.stringify(["기획봇 쓰는 중…", "기획봇의 응답을 중지했습니다"]),
+      `slice-1 review 5: a stopped turn is told as a start and a stop: ${JSON.stringify(await told())}`);
+
+    for (const locale of ["en", "es", "ja", "zh"]) {
+      await setLocale(locale);
+      await tell(writing());
+      await frames(2);
+      const want = catalogs[locale]["bots.writingNamed"].replace("{{name}}", "기획봇");
+      expect(await status.textContent() === want, `slice-1 review 5 (${locale}): the start is told in the window's language: ${JSON.stringify(await status.textContent())}`);
+      await tell({ kind: "turn_cancelled", bot_id: "bot-research", channel_id: "ch-main", mood: "idle" });
+      await frames(2);
+      expect(await status.textContent() === catalogs[locale]["bots.turnStopped"].replace("{{bot}}", "기획봇"),
+        `slice-1 review 5 (${locale}): the stop is told in the window's language: ${JSON.stringify(await status.textContent())}`);
+    }
+    await setLocale("ko");
+  }, "&bubbles");
+
+  await stageB2Case(page, baseUrl, "one streaming tick of a 20,000-character reply", async () => {
+    const reply = longMarkdownReply(20_000);
+    expect(reply.length === 20_000, "slice-1 review 5: the measured reply is 20,000 characters");
+    await tell(writing(reply.slice(0, 19_000)));
+    await frames(3);
+    // A tick is the frame that draws one `turn_streaming`: the window's own work for it, then the page's layout.
+    const costs = await page.evaluate(async ({ reply, count, step }) => {
+      const next = () => new Promise((resolve) => requestAnimationFrame(resolve));
+      const out = [];
+      for (let n = 1; n <= count; n += 1) {
+        let start = 0;
+        const began = new Promise((resolve) => requestAnimationFrame(() => { start = performance.now(); resolve(); }));
+        window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working", live_text: reply.slice(0, 19_000 + n * step) });
+        const ended = new Promise((resolve) => requestAnimationFrame(() => {
+          void document.body.offsetHeight;
+          out.push(performance.now() - start);
+          resolve();
+        }));
+        await Promise.all([began, ended]);
+        await next();
+      }
+      return out;
+    }, { reply, count: 40, step: 25 });
+    const sorted = costs.slice().sort((a, b) => a - b);
+    const median = (sorted[19] + sorted[20]) / 2;
+    const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
+    console.log(`BOTS_TICK_20K ticks=${costs.length} chars=20000 median=${median.toFixed(2)}ms p95=${p95.toFixed(2)}ms max=${sorted.at(-1).toFixed(2)}ms`);
+    expect(await live.locator("h3").count() > 5 && await live.locator("table").count() > 0, "slice-1 review 5: the measured bubble shows the Markdown, drawn as it is");
   }, "&bubbles");
 }
 
@@ -2837,6 +3075,15 @@ async function main() {
           case "bots_peer_reply": {
             state.lastPeerArgs = args;
             if (state.peerReplyGate) await state.peerReplyGate;
+            // A relay turn that is still being written until the person's Stop ends it (`turn_cancelled`).
+            if (state.holdPeerReply) {
+              state.holdPeerReply = false;
+              try {
+                await new Promise((resolve, reject) => { state.pendingPeer = { resolve, reject }; });
+              } finally {
+                state.pendingPeer = null;
+              }
+            }
             if (state.peerReplyFailure) throw state.peerReplyFailure;
             if (state.peerDeny) return { allowed: false, reply_index: null, is_winding_down: false, message: null, deny_reason: state.peerDeny };
             if (state.relayCount >= 2) {
@@ -2869,12 +3116,12 @@ async function main() {
           // carried it ends as an error the window reads as a stop (`turn_cancelled`).
           case "bots_cancel_turn": {
             (state.cancelCalls ??= []).push({ ...args, hand });
-            const held = state.pendingSend;
+            const held = state.pendingSend ?? state.pendingPeer;
             if (!held) return false;
             const at = Date.now();
             state.deltaListener({
               kind: "turn_cancelled", bot_id: args.bot_id, channel_id: args.channel_id, mood: "idle",
-              message: { seq: at, channel_id: args.channel_id, sender_id: "person", kind: "human", text: state.lastSendArgs.text, reply_to_seq: null, created_at_ms: at },
+              ...(state.pendingSend ? { message: { seq: at, channel_id: args.channel_id, sender_id: "person", kind: "human", text: state.lastSendArgs.text, reply_to_seq: null, created_at_ms: at } } : {}),
               runtime_budget: state.bootstrap.runtime_budget,
             });
             queueMicrotask(() => held.reject("turn_cancelled"));
@@ -3993,6 +4240,7 @@ async function main() {
   await checkStopAndQuestions(page, baseUrl);
   await checkLinksAndFieldRefusals(page, baseUrl);
   await checkBubbles(page, baseUrl);
+  await checkSliceOneReview(page, baseUrl);
   await shootConversation(page, baseUrl, "bots-bubbles");
   await checkStageC2Endpoint(page, baseUrl);
   await checkMobileQueue(page, baseUrl);

@@ -503,6 +503,19 @@ fn collect_lineup() -> HashMap<String, Vec<BotLineupModel>> {
         .collect()
 }
 
+/// Whether the Bots window may stand on `url`: its own bundled page and nothing else. The bundle is served from
+/// `tauri://localhost`, or from `http(s)://tauri.localhost` where the engine has no custom scheme; any other
+/// address — the web, a file, a script, a port of that host — would put a bot's link in the window that holds the
+/// person's backend.
+pub(crate) fn bots_window_allows_navigation(url: &tauri::Url) -> bool {
+    let app_host = match url.scheme() {
+        "tauri" => "localhost",
+        "http" | "https" => "tauri.localhost",
+        _ => return false,
+    };
+    url.host_str() == Some(app_host) && url.port().is_none() && url.path().starts_with("/bots/")
+}
+
 /// Opens or focuses the warm `"bots"` secondary window (`< 16ms` switch when warm).
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn open_bots_window(
@@ -546,6 +559,9 @@ pub(crate) fn open_bots_window(
         tauri::WebviewUrl::App("bots/index.html".into()),
     )
     .devtools(false)
+    // What a bot wrote can reach the window by a dragged link or a context menu, past the page's own click guard.
+    .on_navigation(bots_window_allows_navigation)
+    .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
     .title(title)
     .inner_size(
         restored.map_or(default_width, |bounds| bounds.width),

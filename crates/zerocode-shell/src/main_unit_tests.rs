@@ -39395,6 +39395,45 @@ mod bot_turns {
         );
     }
 
+    /// The Bots window stands on its own bundled page and nowhere else: a bot's link — dragged in, opened from a
+    /// context menu, or redirected to — never moves it to the web, a file, a script or a port of the app's host.
+    #[test]
+    fn the_bots_window_navigates_only_to_its_own_page() {
+        use crate::cmd::bots::bots_window_allows_navigation;
+
+        let allowed = |address: &str| {
+            bots_window_allows_navigation(&address.parse().expect("a well-formed address"))
+        };
+        for own in [
+            "tauri://localhost/bots/index.html",
+            "tauri://localhost/bots/index.html#room",
+            "http://tauri.localhost/bots/index.html",
+            "https://tauri.localhost/bots/index.html",
+        ] {
+            assert!(allowed(own), "the window's own page: {own}");
+        }
+        for foreign in [
+            "https://example.com",
+            "http://example.com/bots/index.html",
+            "https://example.com/?next=https://tauri.localhost/bots/index.html",
+            "https://tauri.localhost.example.com/bots/index.html",
+            "https://example.com@tauri.localhost.example.net/bots/index.html",
+            "http://tauri.localhost:8080/bots/index.html",
+            "http://localhost:3000/bots/index.html",
+            "http://127.0.0.1:1420/bots/index.html",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "about:blank",
+            "vscode://open",
+            "tauri://localhost/index.html",
+            "tauri://localhost/bots/../index.html",
+            "tauri://example.com/bots/index.html",
+        ] {
+            assert!(!allowed(foreign), "never the window's page: {foreign}");
+        }
+    }
+
     /// An endpoint bot has no account and no login, so no account environment
     /// is built for it: the launch refuses it before any account is read.
     #[test]

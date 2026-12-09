@@ -174,6 +174,7 @@
     itemsHost: document.getElementById("transcript-items"),
     empty: document.getElementById("transcript-empty"),
     liveStreamBanner: document.getElementById("live-stream-banner"),
+    liveStreamStatus: document.getElementById("live-stream-status"),
     composerForm: document.getElementById("composer-form"),
     composerInput: document.getElementById("composer-input"),
     btnSend: document.getElementById("btn-send"),
@@ -645,6 +646,7 @@
     const words = errorWords(err);
     const known = [
       [/already has a turn in progress/i, () => t("bots.errBusy", "이 봇이 아직 다른 차례에 응답 중입니다. 끝난 뒤에 다시 시도하세요.")],
+      [/offers no one-time allow/i, () => t("bots.errNoOneTimeAllow", "이 도구가 한 번만 허용하는 선택지를 주지 않아, 안전을 위해 아무것도 허용하지 않고 이 차례를 멈췄습니다.")],
       [/person-only action|requires direct human input|human_hand_required/i, () => t("bots.errNeedsPerson", "이 동작은 사람이 직접 눌러야 합니다.")],
       [/duplicate bot id/i, () => t("bots.errDuplicateBot", "같은 ID의 봇이 이미 있습니다. 다른 ID를 쓰세요.")],
       [/bot not found/i, () => t("bots.errBotMissing", "이 봇을 찾지 못했습니다. 목록이 바뀌었을 수 있습니다.")],
@@ -1700,7 +1702,7 @@
     syncStopButton();
     try {
       if (await invokePerson("bots_cancel_turn", { channel_id: channelId, bot_id: bot.id }, ev)) {
-        clearChannelStream(channelId);
+        clearChannelStream(channelId, turnStoppedNote(bot));
         state.moods[bot.id] = "idle";
         state.turnChannels.delete(bot.id);
         if (state.activeChannelId === channelId) dom.compileInfo.textContent = turnStoppedNote(bot);
@@ -1781,9 +1783,10 @@
     dom.compileInfo.textContent = t("bots.relayPeersBusy", "{{peers}}는 다른 차례에 응답 중입니다", { peers: peerNames(ids) });
   }
 
-  function clearChannelStream(channelId) {
+  function clearChannelStream(channelId, told = "") {
     if (state.liveStream?.channelId !== channelId) return;
     state.liveStream = null;
+    tellTurn(told);
     syncLiveStreamBanner();
   }
 
@@ -2368,6 +2371,17 @@
    * the message that ends the turn takes its place without a jump. Its face and name are drawn once; after that only
    * its words are drawn again. */
   let liveShell = "";
+
+  /* A turn is told in a region of its own, once when it starts and once when it ends. The bubble changes on every tick,
+   * so it is no live region: a screen reader would be sent the whole reply again with each of them. */
+  function tellTurn(words) {
+    if (dom.liveStreamStatus.textContent !== words) dom.liveStreamStatus.textContent = words;
+  }
+
+  function botName(botId) {
+    return state.registry.bots.find((b) => b.id === botId)?.name || botId;
+  }
+
   function syncLiveStreamBanner() {
     const live = dom.liveStreamBanner;
     if (!live) return;
@@ -2458,6 +2472,7 @@
           && (ev.live_text || isBusyMood(ev.mood))) {
           // A turn that is on has its bubble in the room at once: dots until its first words, then the words so far.
           const same = state.liveStream?.botId === ev.bot_id && state.liveStream?.channelId === ev.channel_id;
+          if (!same) tellTurn(t("bots.writingNamed", "{{name}} 쓰는 중…", { name: botName(ev.bot_id) }));
           state.liveStream = {
             channelId: ev.channel_id,
             botId: ev.bot_id,
@@ -2469,6 +2484,9 @@
           const channelId = ev.message?.channel_id ?? ev.channel_id ?? state.activeChannelId;
           if (state.liveStream?.botId === botId && state.liveStream?.channelId === channelId) {
             state.liveStream = null;
+            if (ev.kind === "turn_cancelled") tellTurn(turnStoppedNote({ name: botName(botId) }));
+            else if (ev.message) tellTurn(t("bots.turnDoneNamed", "{{bot}}의 응답이 도착했습니다", { bot: botName(botId) }));
+            else tellTurn("");
           }
         }
         if (ev.message && ev.message.channel_id === state.activeChannelId) {
@@ -2850,6 +2868,11 @@
           ev,
         );
       } catch (err) {
+        if (isTurnCancelled(err)) {
+          // The person's own Stop: the relay rule stays on the pill, and the stop is said as one.
+          if (state.activeChannelId === targetChannelId) dom.compileInfo.textContent = turnStoppedNote(peer);
+          return;
+        }
         if (state.activeChannelId === targetChannelId) {
           if (errorWords(err).includes("already has a turn in progress")) showBusyPeers([peer.id]);
           else {

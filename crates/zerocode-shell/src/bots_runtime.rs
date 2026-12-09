@@ -1038,6 +1038,9 @@ impl BotsRuntime {
         let next_mood = match status {
             "allowed" => BotMood::Working,
             "take_control" => BotMood::Waiting,
+            // A refusal goes back to the bot, which goes on and ends the turn itself; until it does the turn is
+            // still on, and the person's Stop with it.
+            _ if state.active_turns.contains_key(&updated.bot_id) => BotMood::Working,
             _ => BotMood::Idle,
         };
         state.moods.insert(updated.bot_id.clone(), next_mood);
@@ -3538,6 +3541,47 @@ mod tests {
         )
         .expect("a refusal is a refusal whatever rides with it");
         assert_eq!(refused.try_recv(), Ok(ApprovalReply::status("denied")));
+    }
+
+    #[test]
+    fn a_refused_card_leaves_the_turn_on_so_its_stop_stays() {
+        let rt = BotsRuntime::default();
+        let bot = make_bot("bot-a", BotProvider::Claude, "profile-a");
+        let mood = || rt.moods_snapshot(std::slice::from_ref(&bot))["bot-a"];
+
+        rt.begin_human_turn(TurnHand::Person, "ch-main", &bot, 1_000)
+            .expect("the turn starts");
+        for (id, tool) in [("appr-1", "shell"), ("appr-2", "request_user_input")] {
+            let waiting =
+                rt.register_approval_waiter(approval_card(id, "bot-a", "ch-main", tool, 2_000));
+            assert_eq!(mood(), BotMood::Waiting, "the turn waits on the card");
+            rt.resolve_approval(TurnHand::Person, id, "deny", None)
+                .expect("the person refuses");
+            assert_eq!(waiting.try_recv(), Ok(ApprovalReply::status("denied")));
+            assert_eq!(
+                mood(),
+                BotMood::Working,
+                "the bot goes on with the refusal, so the turn is still on"
+            );
+        }
+        assert!(
+            !rt.turn_cancel("ch-main", "bot-a").is_cancelled(),
+            "the refusal is not a stop"
+        );
+        assert!(
+            rt.cancel_turn(TurnHand::Person, "ch-main", "bot-a")
+                .expect("the person's press")
+                .is_some(),
+            "the turn can still be stopped after its cards were refused"
+        );
+        assert_eq!(mood(), BotMood::Idle, "a stop is what rests the bot");
+
+        // With no turn on, a refusal has nothing running to keep.
+        rt.finish_turn("bot-a", BotMood::Idle);
+        rt.register_approval_waiter(approval_card("appr-3", "bot-a", "ch-main", "shell", 3_000));
+        rt.resolve_approval(TurnHand::Person, "appr-3", "deny", None)
+            .expect("the person refuses");
+        assert_eq!(mood(), BotMood::Idle);
     }
 
     impl BotsRuntime {

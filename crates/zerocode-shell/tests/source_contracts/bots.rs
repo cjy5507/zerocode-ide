@@ -1126,6 +1126,11 @@ fn bots_window_is_warm_and_disables_devtools() {
         "open_bots_window must disable devtools and hide instead of destroying on CloseRequested"
     );
     assert!(
+        opening.contains(".on_navigation(bots_window_allows_navigation)")
+            && opening.contains(".on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)"),
+        "open_bots_window must keep the window on its own page and refuse every popup"
+    );
+    assert!(
         BOTS_RUNTIME.contains("boot_conversation_budget()")
             && BOTS_RUNTIME.contains("antigravity_slot_lock"),
         "bots_runtime must enforce low_memory budget and Antigravity slot serialization"

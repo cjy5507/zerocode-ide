@@ -127,6 +127,8 @@ window.BOTS_MARKDOWN = (function () {
           link.target = "_blank";
           link.rel = "noopener noreferrer";
           link.title = href;
+          // A link pulled onto the window would take it to the address; only a press opens it (`openBotLink`).
+          link.draggable = false;
           enter(link);
           break;
         }
