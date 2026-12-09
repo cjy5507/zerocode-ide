@@ -787,7 +787,7 @@ async function checkAuditChat(page, baseUrl) {
 /* Audit items 5, 6, 12, 13, 14 and 15 (12-09), the one-line help for 직접 제어, and the two controls that stay until the
  * person decides on them (3 and 9): what the window's chrome says, in the five languages. */
 const CHROME_WORDS = {
-  ko: { roleMemory: "역할 · 기억", save: "저장", role: "역할", memory: "기억", edit: "모델 · 계정 바꾸기", every: "반복 간격", unit: "분마다", limits: "최소 15분 · 1/20개", saved: "저장했습니다", help: "자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다" },
+  ko: { roleMemory: "역할 · 기억", save: "저장", role: "역할", memory: "기억", edit: "봇 편집 · 삭제", every: "반복 간격", unit: "분마다", limits: "최소 15분 · 1/20개", saved: "저장했습니다", help: "자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다" },
   en: { roleMemory: "Role · Memory", save: "Save", role: "Role", memory: "Memory", edit: "Change model · account", every: "Repeat every", unit: "minutes", limits: "At least 15 min · 1/20 routines", saved: "Saved", help: "Pauses automatic runs (routines, relays) and the queue for a moment so you can talk to the bot yourself" },
   es: { roleMemory: "Rol · Memoria", save: "Guardar", role: "Rol", memory: "Memoria", edit: "Cambiar modelo · cuenta", every: "Repetir cada", unit: "minutos", limits: "Mínimo 15 min · 1/20 rutinas", saved: "Guardado", help: "Pausa un momento las ejecuciones automáticas (rutinas, relevos) y la cola para que hables tú con el bot" },
   ja: { roleMemory: "役割 · 記憶", save: "保存", role: "役割", memory: "記憶", edit: "モデル · アカウントを変更", every: "繰り返し間隔", unit: "分ごと", limits: "最短 15 分 · 1/20 件", saved: "保存しました", help: "自動実行（ルーチン・リレー）と待機列を一時停止して、直接会話します" },
@@ -1164,40 +1164,58 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
 /* 1.1.202: a room is named in the person's own words, kept under an ASCII id the backend chooses, and a bot's message
  * in a room the person is not looking at is unread there until they open it. */
 async function checkRoomNamesAndUnread(page, baseUrl) {
-  const input = page.locator("#channel-name-input");
-  const note = page.locator("#channel-hint");
-  const add = page.locator("#btn-add-channel");
+  const openCreate = () => page.locator("#btn-new-room").click();
+  const modal = page.locator("#room-modal");
+  const nameInput = page.locator("#room-modal-name");
+  const topicInput = page.locator("#room-modal-topic");
+  const note = page.locator("#room-modal-hint");
+  const dupBanner = page.locator("#room-dup-banner");
+  const save = page.locator("#btn-room-modal-save");
   const rooms = () => page.locator(".bots-channel-btn");
   const named = (label) => page.locator(".bots-channel-btn").filter({ has: page.locator(".bots-channel-name", { hasText: new RegExp(`^#${label}$`) }) });
 
   await stageB2Case(page, baseUrl, "a room is made of the words the person types, under an id of its own", async () => {
     const before = await rooms().count();
-    await input.fill("기획 회의방");
-    await add.click();
+    await openCreate();
+    await modal.waitFor();
+    await nameInput.fill("기획 회의방");
+    await topicInput.fill("출시 순서");
+    await save.click();
+    await modal.waitFor({ state: "hidden" });
     const room = named("기획 회의방");
     await room.waitFor();
     const id = await room.getAttribute("data-channel-id");
     expect(/^ch-[0-9a-f]{8}$/.test(id) && await room.getAttribute("aria-selected") === "true" && await rooms().count() === before + 1,
       `1.1.202 rooms: the Korean name is listed and opened, kept under an ASCII id: ${id}`);
-    expect(await input.inputValue() === "" && await note.isHidden(), "1.1.202 rooms: the field is cleared and nothing is refused");
     const pill = page.locator("#active-room-name");
     expect(await pill.isVisible() && await pill.textContent() === "#기획 회의방", "1.1.202 rooms: the header names the room in the person's words");
-    const calls = await page.evaluate(() => window.__TEST_STATE__.createChannelCalls);
-    expect(calls.length === 1 && calls[0].name === "기획 회의방" && calls[0].hand === "person", `1.1.202 rooms: one person-only call with the typed words: ${JSON.stringify(calls)}`);
+    const calls = await page.evaluate(() => window.__TEST_STATE__.createRoomCalls);
+    expect(calls.length === 1 && calls[0].name === "기획 회의방" && calls[0].topic === "출시 순서" && calls[0].hand === "person",
+      `1.1.202 rooms: one person-only call with the typed words: ${JSON.stringify(calls)}`);
 
-    // The same words are the same room: it is opened, not made again.
+    // The same words show duplicate notice + Open existing room without overwriting!
     await page.locator(".bots-channel-btn", { hasText: "#ch-main" }).first().click();
-    await input.fill("기획   회의방");
-    await add.click();
+    await openCreate();
+    await nameInput.fill("기획   회의방");
+    await topicInput.fill("덮어쓰면 안됨");
+    await save.click();
+    await dupBanner.waitFor();
+    expect((await dupBanner.textContent()).includes("이미 있는 방입니다"), "duplicate name shows inline notice");
+    await page.locator("#btn-open-existing-room").click();
+    await modal.waitFor({ state: "hidden" });
     await page.waitForFunction((id) => document.querySelector(`.bots-channel-btn[data-channel-id="${id}"]`)?.getAttribute("aria-selected") === "true", id);
-    expect(await rooms().count() === before + 1, "1.1.202 rooms: the same words open the same room");
+    expect(await rooms().count() === before + 1 && (await page.locator("#room-topic").textContent()) === "출시 순서", "1.1.202 rooms: opening existing room preserves original topic");
 
     // A name that is a valid id is the room's id as well; capitals and spaces are only words.
-    await input.fill("design-2");
-    await add.click();
+    await openCreate();
+    await nameInput.fill("design-2");
+    await save.click();
+    await modal.waitFor({ state: "hidden" });
     await page.locator('.bots-channel-btn[data-channel-id="design-2"]').waitFor();
-    await input.fill("Design Room");
-    await add.click();
+    await openCreate();
+    await nameInput.fill("Design Room");
+    await save.click();
+    await modal.waitFor({ state: "hidden" });
     const spaced = named("Design Room");
     await spaced.waitFor();
     expect(/^ch-/.test(await spaced.getAttribute("data-channel-id")), "1.1.202 rooms: words with capitals or spaces are kept under an ASCII id");
@@ -1207,10 +1225,11 @@ async function checkRoomNamesAndUnread(page, baseUrl) {
 
   await stageB2Case(page, baseUrl, "a refused room name says why in the person's language and stays typed", async () => {
     const before = await rooms().count();
-    await input.fill("나쁜\u0007이름");
-    await add.click();
+    await openCreate();
+    await nameInput.fill("나쁜\u0007이름");
+    await save.click();
     await note.waitFor();
-    expect(await note.getAttribute("role") === "alert" && await input.inputValue() === "나쁜\u0007이름" && await input.getAttribute("aria-invalid") === "true" && await rooms().count() === before,
+    expect(await note.getAttribute("role") === "alert" && await nameInput.inputValue() === "나쁜\u0007이름" && await nameInput.getAttribute("aria-invalid") === "true" && await rooms().count() === before,
       "1.1.202 rooms: a refused name is told, stays typed, and makes no room");
     expect(await note.textContent() === "방 이름을 확인하세요. 1~40자로 적고, 줄바꿈이나 제어 문자는 쓸 수 없습니다.", `1.1.202 rooms: the sentence says what to fix: ${await note.textContent()}`);
     for (const locale of ["en", "es", "ja", "zh"]) {
@@ -1220,12 +1239,15 @@ async function checkRoomNamesAndUnread(page, baseUrl) {
         window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
       }, locale);
       await page.locator(`html[lang="${locale}"]`).waitFor();
-      await page.waitForFunction((words) => document.getElementById("channel-hint").textContent === words, want);
+      await page.waitForFunction((words) => document.getElementById("room-modal-hint").textContent === words, want);
     }
-    await input.fill("좋은 이름");
+    await nameInput.fill("좋은 이름");
     await note.waitFor({ state: "hidden" });
-    expect(await input.getAttribute("aria-invalid") === "false", "1.1.202 rooms: typing on clears the line");
-    expect(await input.getAttribute("maxlength") === "40", "1.1.202 rooms: the field holds the 40 characters a name may have");
+    expect(await nameInput.getAttribute("aria-invalid") === "false", "1.1.202 rooms: typing on clears the line");
+    expect(await nameInput.getAttribute("maxlength") === "40", "1.1.202 rooms: the field holds the 40 characters a name may have");
+    await page.keyboard.press("Escape");
+    await page.locator("#btn-room-discard-close").click();
+    await modal.waitFor({ state: "hidden" });
   });
 
   await stageB2Case(page, baseUrl, "a bot's message in a room not being looked at is unread there until it is opened", async () => {
@@ -2496,29 +2518,30 @@ async function checkDiscussion(page, baseUrl) {
 
     // The settings: a topic of one line, the bots in the order they were picked.
     await page.locator("#btn-room-settings").click();
-    await page.locator("#room-settings").waitFor();
+    await page.locator("#room-modal").waitFor();
     expect(await page.locator("#btn-room-settings").getAttribute("aria-expanded") === "true", "discussion: the settings button says it opened the dialog");
-    await page.locator("#room-topic-input").fill("  출시   일정  ");
-    const picks = page.locator("#room-picks .bots-room-chip");
+    await page.locator("#room-modal-topic").fill("  출시   일정  ");
+    const picks = page.locator("#room-modal-picks .bots-room-chip");
     await picks.nth(1).click();
     expect((await picks.allTextContents()).join("|") === "2 · 기획봇|디자이너|Studio Bot|1 · 문서봇", `discussion: picks show their order: ${(await picks.allTextContents()).join("|")}`);
-    await page.locator("#btn-room-save").click();
+    await page.locator("#btn-room-modal-save").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_update_channel_meta === 2);
     const saved = await page.evaluate(() => window.__TEST_STATE__.metaCalls[1]);
     expect(saved.hand === "person" && saved.topic === "  출시   일정  " && saved.member_bot_ids.join() === "bot-writer,bot-research", `discussion: the settings are the person's press: ${JSON.stringify(saved)}`);
-    await page.locator("#room-settings").waitFor({ state: "hidden" });
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
     expect((await page.locator("#room-topic").textContent()) === "출시 일정", "discussion: the saved topic is the one the backend kept");
     expect((await cost.textContent()).startsWith("분담 1 + 봇 2 + 결과 1 = 최대 4턴"), `discussion: the cost follows the members: ${await cost.textContent()}`);
 
     // A refusal is told in words, and a room of one bot discusses nothing.
     await page.locator("#btn-room-settings").click();
-    await page.locator("#room-topic-input").evaluate((node) => { node.removeAttribute("maxlength"); });
-    await page.locator("#room-topic-input").fill("가".repeat(121));
-    await page.locator("#btn-room-save").click();
-    await page.locator("#room-settings-hint").waitFor();
-    expect((await page.locator("#room-settings-hint").textContent()).includes("120자"), "discussion: a refused topic is told in the person's words");
+    await page.locator("#room-modal-topic").evaluate((node) => { node.removeAttribute("maxlength"); });
+    await page.locator("#room-modal-topic").fill("가".repeat(121));
+    await page.locator("#btn-room-modal-save").click();
+    await page.locator("#room-modal-hint").waitFor();
+    expect((await page.locator("#room-modal-hint").textContent()).includes("120자"), "discussion: a refused topic is told in the person's words");
     await page.keyboard.press("Escape");
-    await page.locator("#room-settings").waitFor({ state: "hidden" });
+    await page.locator("#btn-room-discard-close").click();
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
     await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
     await frames();
     expect(await cost.isHidden() && await more.isHidden() && await page.locator("#room-members .bots-room-chip").count() === 1, "discussion: a room of one bot never discusses");
@@ -2557,24 +2580,27 @@ async function checkDiscussion(page, baseUrl) {
   await stageB2Case(page, baseUrl, "discussion: a deleted member does not block saving the room's settings", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     await page.locator(".bots-item", { hasText: "문서봇" }).click();
-    await page.locator("#btn-delete-bot").click();
-    await page.locator("#btn-delete-bot").click();
+    await page.locator("#btn-edit-bot").click();
+    await page.locator("#bot-modal").waitFor();
+    await page.locator("#btn-modal-delete-bot").click();
+    await page.locator("#btn-modal-confirm-delete-bot").click();
     await page.waitForFunction(() => (window.__TEST_STATE__.counts.bots_delete || 0) === 1);
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
     await page.waitForFunction(() => document.querySelectorAll("#room-members .bots-room-chip").length === 2);
     await page.locator("#btn-room-settings").click();
-    await page.locator("#room-settings").waitFor();
-    const picks = page.locator("#room-picks .bots-room-chip");
+    await page.locator("#room-modal").waitFor();
+    const picks = page.locator("#room-modal-picks .bots-room-chip");
     expect((await picks.allTextContents()).join("|") === "1 · 기획봇|2 · 디자이너|Studio Bot", `discussion: the form shows the members that exist: ${(await picks.allTextContents()).join("|")}`);
     await picks.nth(2).click();
     expect((await picks.nth(2).textContent()) === "3 · Studio Bot", `discussion: the next pick is the third, with no number skipped: ${await picks.nth(2).textContent()}`);
     await picks.nth(2).click();
-    await page.locator("#room-topic-input").fill("출시 일정");
-    await page.locator("#btn-room-save").click();
+    await page.locator("#room-modal-topic").fill("출시 일정");
+    await page.locator("#btn-room-modal-save").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_update_channel_meta === 1);
     const saved = await page.evaluate(() => window.__TEST_STATE__.metaCalls[0]);
     expect(saved.member_bot_ids.join() === "bot-research,bot-reviewer" && saved.topic === "출시 일정", `discussion: the save carries only the bots that exist: ${JSON.stringify(saved)}`);
-    await page.locator("#room-settings").waitFor({ state: "hidden" });
-    expect(await page.locator("#room-settings-hint").isHidden() && (await page.locator("#room-topic").textContent()) === "출시 일정", "discussion: the settings were saved, with no refusal");
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+    expect(await page.locator("#room-modal-hint").isHidden() && (await page.locator("#room-topic").textContent()) === "출시 일정", "discussion: the settings were saved, with no refusal");
     // Pressing a chip saves the room too, and it too carries only the bots that exist.
     await page.locator("#room-members .bots-room-chip").nth(1).click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_update_channel_meta === 2);
@@ -2628,7 +2654,7 @@ async function checkDiscussion(page, baseUrl) {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     const standing = () => page.evaluate(() => {
       const node = document.activeElement;
-      return { bot: node?.dataset?.botId ?? null, chip: Boolean(node?.closest?.("#room-members")), pick: Boolean(node?.closest?.("#room-picks")), pressed: node?.getAttribute?.("aria-pressed") ?? null, chair: Boolean(node?.classList?.contains("is-chair")), tag: node?.tagName ?? null };
+      return { bot: node?.dataset?.botId ?? null, chip: Boolean(node?.closest?.("#room-members")), pick: Boolean(node?.closest?.("#room-modal-picks")), pressed: node?.getAttribute?.("aria-pressed") ?? null, chair: Boolean(node?.classList?.contains("is-chair")), tag: node?.tagName ?? null };
     });
     await chips.nth(2).focus();
     await page.keyboard.press("Enter");
@@ -2639,8 +2665,8 @@ async function checkDiscussion(page, baseUrl) {
     expect(promoted.tag === "BUTTON" && promoted.bot === "bot-writer" && promoted.chip && promoted.chair, `discussion: the keyboard stays on the chip it promoted: ${JSON.stringify(promoted)}`);
 
     await page.locator("#btn-room-settings").click();
-    await page.locator("#room-settings").waitFor();
-    const picks = page.locator("#room-picks .bots-room-chip");
+    await page.locator("#room-modal").waitFor();
+    const picks = page.locator("#room-modal-picks .bots-room-chip");
     await picks.nth(1).focus();
     await page.keyboard.press("Space");
     await frames();
@@ -2703,7 +2729,7 @@ async function shootDelegation(page, baseUrl, name) {
       await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), fullPage: false });
     }
     await page.locator("#btn-room-settings").click();
-    await page.locator("#room-settings").waitFor();
+    await page.locator("#room-modal").waitFor();
     for (const theme of ["dark", "light"]) {
       await wear(theme);
       await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-settings-${theme}-ko.png`), fullPage: false });
@@ -2990,15 +3016,15 @@ async function checkDelegation(page, baseUrl) {
     expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-writer", "delegation: a tagged send goes to the tagged bot");
     await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
 
-    const note = page.locator("#room-share-note");
+    const note = page.locator("#room-modal-share-note");
     expect(await note.isHidden(), "delegation: the line on what the chair is told stays out of the way until the settings are open");
     await page.locator("#btn-room-settings").click();
-    await page.locator("#room-settings").waitFor();
+    await page.locator("#room-modal").waitFor();
     const said = (await note.textContent()).trim();
     expect(await note.isVisible() && said.includes("2개 이상") && !said.includes("서로 다른 제공자") && said.includes("ROLE.md") && said.includes("MEMORY.md") && said.includes("바이트 상한") && said.includes("진행자의 모델"), `delegation: one quiet line in the settings says rooms with 2+ bots send bounded summaries of every member's role and memory to the chair's model: ${said}`);
     expect(await note.evaluate((node) => node.tagName === "P" && node.getAttribute("role") === null), "delegation: it is a plain paragraph, not an alert");
     // With one member left there is no split, and nothing is sent.
-    const picks = page.locator("#room-picks .bots-room-chip");
+    const picks = page.locator("#room-modal-picks .bots-room-chip");
     for (const at of [1, 2, 3, 4]) await picks.nth(at).click();
     await frames();
     expect(await picks.evaluateAll((nodes) => nodes.filter((node) => node.getAttribute("aria-pressed") === "true").length) === 1 && await note.isHidden(), "delegation: with one bot picked the line goes");
@@ -3011,7 +3037,7 @@ async function checkDelegation(page, baseUrl) {
     await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
     await tell({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working", live_text: "" });
     await page.locator("#btn-room-settings").click();
-    await page.locator("#room-settings").waitFor();
+    await page.locator("#room-modal").waitFor();
     for (const locale of ["en", "es", "ja", "zh", "ko"]) {
       await setLocale(locale);
       const live = await card(7);
@@ -3027,7 +3053,7 @@ async function checkDelegation(page, baseUrl) {
       expect(live.caption === want("bots.delegationProgress", { total: 3, done: 1 }) && closedCard.caption === want("bots.delegationProgressDone", { total: 2, done: 2 }), `delegation: the bar's words in ${locale}: ${live.caption} / ${closedCard.caption}`);
       expect(live.rows.map((row) => row.word).join("|") === [catalog["bots.delegationDone"], catalog["bots.delegationWorking"], catalog["bots.delegationWaitingPerson"], catalog["bots.delegationSkipped"]].join("|"), `delegation: the four standings in ${locale}: ${live.rows.map((row) => row.word)}`);
       expect(done?.titles.join("|") === [catalog["bots.resultCellResult"], catalog["bots.resultCellWho"], catalog["bots.resultCellRemaining"], catalog["bots.conclusionNext"]].join("|"), `delegation: the result card's cells in ${locale}: ${done?.titles}`);
-      expect((await page.locator("#room-share-note").textContent()).trim() === catalog["bots.roomShareNote"].trim(), `delegation: what the chair is told, said in ${locale}`);
+      expect((await page.locator("#room-modal-share-note").textContent()).trim() === catalog["bots.roomShareNote"].trim(), `delegation: what the chair is told, said in ${locale}`);
       expect((await page.locator("#discussion-cost").textContent()).trim().startsWith(want("bots.costDelegation", { n: 5, turns: 7, accounts: "" }).split("(")[0].split("（")[0].trim()), `delegation: the cost line in ${locale}: ${await page.locator("#discussion-cost").textContent()}`);
       expect((await stop.getAttribute("aria-label")) === catalog["bots.stopDelegation"], `delegation: Stop in ${locale}: ${await stop.getAttribute("aria-label")}`);
       await composer.fill("@문서봇 ");
@@ -3247,6 +3273,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
     await refused.waitFor();
     assert(await count("bots_create") === 0, "a script's submit makes no bot, whatever its provider");
     await page.keyboard.press("Escape");
+    await page.click("#btn-bot-discard-close");
     await modal.waitFor({ state: "hidden" });
 
     await page.getByRole("option", { name: /^기획봇/ }).click();
@@ -3256,6 +3283,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
     await refused.waitFor();
     assert(await count("bots_update") === 0, "a script's submit changes no bot, whatever its provider");
     await page.keyboard.press("Escape");
+    await page.click("#btn-bot-discard-close");
     await modal.waitFor({ state: "hidden" });
 
     await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = true; });
@@ -3664,6 +3692,7 @@ async function checkAutogenChoices(page, baseUrl) {
 
     // A name typed and then emptied leaves nothing to lose, and the ID it suggested is the window's own, not the person's.
     await page.keyboard.press("Escape");
+    await page.click("#btn-bot-discard-close");
     await page.click("#btn-new-bot");
     await page.fill("#form-bot-name", "x");
     await page.fill("#form-bot-name", "");
@@ -3878,6 +3907,198 @@ async function shootCreateBot(page, baseUrl, name, view) {
     }
     await page.setViewportSize({ width: 1440, height: 900 });
   }, "&stage-c2&ide-tools&no-mailbox");
+}
+
+async function checkCrudModals(page, baseUrl) {
+  const scene = "&discussion&no-mailbox";
+  const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const wear = async (theme) => {
+    await page.evaluate((theme) => {
+      window.__TEST_STATE__.settings.theme = theme;
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
+    }, theme);
+    await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme && document.documentElement.lang === "ko", theme);
+    await pause(page, 200);
+  };
+
+  await stageB2Case(page, baseUrl, "crud modals: room create, duplicate jump, edit, delete preview, and channel_deleted delta", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.locator("#btn-new-room").click();
+    await page.locator("#room-modal").waitFor();
+    expect(await page.locator("#btn-room-modal-delete").isHidden(), "create room modal hides delete button");
+    expect(await page.evaluate(() => document.activeElement?.id) === "room-modal-name", "create room focuses name input");
+
+    await page.locator("#room-modal-name").fill("디자인 리뷰방");
+    await page.locator("#room-modal-topic").fill("UI 일관성 점검");
+    const picks = page.locator("#room-modal-picks .bots-room-chip");
+    await picks.nth(0).click();
+    await picks.nth(2).click();
+    await frames();
+    expect(await page.locator("#room-modal-share-note").isVisible(), "cross-provider note shows when picked bots span providers");
+    await page.locator("#btn-room-modal-save").click();
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+
+    const createdId = await page.evaluate(() => window.__TEST_STATE__.bootstrap.channels.at(-1));
+    expect(Boolean(createdId) && (await page.locator("#room-topic").textContent()) === "UI 일관성 점검", "created room is selected with topic");
+
+    // Duplicate room name shows inline notice + Open existing room without overwriting topic.
+    await page.locator("#btn-new-room").click();
+    await page.locator("#room-modal-name").fill("디자인   리뷰방");
+    await page.locator("#room-modal-topic").fill("덮어쓰면 안됨");
+    await page.locator("#btn-room-modal-save").click();
+    await page.locator("#room-dup-banner").waitFor();
+    expect((await page.locator("#room-dup-text").textContent()).includes("이미 있는 방입니다"), "duplicate room banner shows Korean warning");
+    await page.locator("#btn-open-existing-room").click();
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+    expect((await page.locator("#room-topic").textContent()) === "UI 일관성 점검", "existing room topic stays intact");
+
+    // ch-main has no delete button in Edit modal.
+    await page.locator('.bots-row-edit[data-channel-edit="ch-main"]').click();
+    await page.locator("#room-modal").waitFor();
+    expect(await page.locator("#btn-room-modal-delete").isHidden(), "ch-main must not expose delete button");
+    await page.keyboard.press("Escape");
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+
+    // Blocked room shows exact counts & disables confirm delete.
+    await page.evaluate((id) => {
+      window.__TEST_STATE__.previewOverrides = {
+        [id]: {
+          channel_id: id,
+          display_name: "디자인 리뷰방",
+          is_main: false,
+          message_count: 5,
+          active_turn_count: 1,
+          pending_approval_count: 0,
+          relay_active: false,
+          queued_count: 2,
+          routine_count: 1,
+          can_delete: false,
+        },
+      };
+    }, createdId);
+    await page.locator(`.bots-row-edit[data-channel-edit="${createdId}"]`).click();
+    await page.locator("#room-modal").waitFor();
+    await page.locator("#btn-room-modal-delete").click();
+    await page.locator("#room-delete-panel").waitFor();
+    const blockedText = await page.locator("#room-delete-desc").textContent();
+    expect(blockedText.includes("진행 중인 대화") && blockedText.includes("대기 메시지 2건") && blockedText.includes("연결된 루틴 1개"), `blocked delete preview shows counts: ${blockedText}`);
+    expect(await page.locator("#btn-room-confirm-delete").isDisabled(), "confirm delete is disabled when blocked");
+    await page.locator("#btn-room-cancel-delete").click();
+
+    // Deletable room shows name + message count, captures dark/light Korean screenshots, and deletes cleanly.
+    await page.evaluate((id) => {
+      window.__TEST_STATE__.previewOverrides = null;
+      window.__TEST_STATE__.roomMessageCounts = { [id]: 5 };
+    }, createdId);
+    await page.locator("#btn-room-modal-delete").click();
+    await page.locator("#room-delete-panel").waitFor();
+    const confirmText = await page.locator("#room-delete-desc").textContent();
+    expect(confirmText.includes("디자인 리뷰방") && confirmText.includes("5건"), `deletable preview shows name and count: ${confirmText}`);
+    expect(await page.locator("#btn-room-confirm-delete").isEnabled(), "confirm delete is enabled when deletable");
+
+    for (const theme of ["dark", "light"]) {
+      await wear(theme);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, `room-modal-${theme}-ko.png`), fullPage: false });
+    }
+    await wear("dark");
+
+    await page.locator("#btn-room-confirm-delete").click();
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+    await page.waitForFunction((id) => !document.querySelector(`.bots-channel-btn[data-channel-id="${id}"]`), createdId);
+    expect(await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').getAttribute("aria-selected") === "true", "deleting active room returns to ch-main");
+
+    // External channel_deleted delta switches away from deleted room & clears unread.
+    await page.locator("#btn-new-room").click();
+    await page.locator("#room-modal-name").fill("임시방");
+    await page.locator("#btn-room-modal-save").click();
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+    const tempId = await page.evaluate(() => window.__TEST_STATE__.bootstrap.channels.at(-1));
+    await page.evaluate((id) => {
+      window.__TEST_STATE__.deltaListener({ kind: "channel_deleted", bot_id: null, channel_id: id });
+    }, tempId);
+    await page.waitForFunction((id) => !document.querySelector(`.bots-channel-btn[data-channel-id="${id}"]`), tempId);
+    expect(await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').getAttribute("aria-selected") === "true", "external channel_deleted switches active room to ch-main");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "crud modals: bot 3-section modal, sticky header/footer, edit ROLE.md, dirty guard, focus trap/return, and dark/light shots", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const rowEdit = page.locator('.bots-row-edit[data-bot-edit="bot-research"]');
+    await rowEdit.click();
+    await page.locator("#bot-modal").waitFor();
+
+    // 3 sections + Edit ROLE.md visible & populated.
+    for (const id of ["#bot-section-basic", "#bot-section-connection", "#bot-section-soul"]) {
+      expect(await page.locator(id).isVisible(), `bot modal section ${id} is visible`);
+    }
+    await page.waitForFunction(() => document.getElementById("form-role-md").value.includes("Research Bot"));
+    for (const theme of ["dark", "light"]) {
+      await wear(theme);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, `bot-modal-${theme}-ko.png`), fullPage: false });
+    }
+    await wear("dark");
+
+    // Sticky header & footer while .bots-modal-body scrolls in short viewport.
+    await page.setViewportSize({ width: 1440, height: 560 });
+    await frames();
+    const sticky = await page.evaluate(() => {
+      const head = document.querySelector("#bot-modal .bots-modal-head");
+      const body = document.querySelector("#bot-modal .bots-modal-body");
+      const foot = document.querySelector("#bot-modal .bots-modal-foot");
+      const beforeHead = head.getBoundingClientRect().top;
+      const beforeFoot = foot.getBoundingClientRect().bottom;
+      body.scrollTop = 260;
+      return {
+        scrollTop: body.scrollTop,
+        headDelta: Math.abs(head.getBoundingClientRect().top - beforeHead),
+        footDelta: Math.abs(foot.getBoundingClientRect().bottom - beforeFoot),
+      };
+    });
+    expect(sticky.scrollTop > 0 && sticky.headDelta <= 1 && sticky.footDelta <= 1, `sticky modal header/footer failed: ${JSON.stringify(sticky)}`);
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // Edit ROLE.md inside modal and verify inspector syncs.
+    await page.locator("#form-role-md").fill("# Research Bot\nUpdated soul in modal.");
+    await page.locator("#btn-submit-bot").click();
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    expect((await page.locator("#doc-role-md").inputValue()).includes("Updated soul in modal."), "editing ROLE.md in modal updates inspector");
+
+    // Dirty-form guard: edit summary -> Escape shows inline strip -> Keep editing -> Escape -> Discard closes & returns focus!
+    const editBtn = page.locator("#btn-edit-bot");
+    await editBtn.focus();
+    await editBtn.click();
+    await page.locator("#bot-modal").waitFor();
+    await page.waitForFunction(() => document.getElementById("form-role-md").value.includes("Updated soul in modal."));
+    await page.locator("#form-bot-summary").fill("Dirty change");
+    await page.keyboard.press("Escape");
+    await page.locator("#bot-dirty-confirm").waitFor();
+    expect(await page.locator("#bot-modal").isVisible(), "dirty guard keeps modal open on Escape");
+    await page.locator("#btn-bot-keep-editing").click();
+    expect(await page.locator("#bot-dirty-confirm").isHidden(), "keep editing hides confirm strip");
+
+    // Focus trap inside modal: Tab from last wraps to first; Shift+Tab from first wraps to last.
+    await page.locator("#btn-submit-bot").focus();
+    await page.keyboard.press("Tab");
+    const wrappedFirst = await page.evaluate(() => Boolean(document.activeElement?.closest("#bot-form")) && document.activeElement.id === "btn-close-modal");
+    expect(wrappedFirst, "Tab from last modal control wraps to first");
+    await page.keyboard.press("Shift+Tab");
+    const wrappedLast = await page.evaluate(() => document.activeElement?.id === "btn-submit-bot");
+    expect(wrappedLast, "Shift+Tab from first modal control wraps to last");
+
+    await page.keyboard.press("Escape");
+    await page.locator("#bot-dirty-confirm").waitFor();
+    await page.locator("#btn-bot-discard-close").click();
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    expect(await page.evaluate(() => document.activeElement?.id) === "btn-edit-bot", "discarding modal restores focus to opener");
+
+    // Clean modal closes immediately on Escape & restores focus.
+    const newBtn = page.locator("#btn-new-bot");
+    await newBtn.focus();
+    await newBtn.click();
+    await page.locator("#bot-modal").waitFor();
+    await page.keyboard.press("Escape");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    expect(await page.evaluate(() => document.activeElement?.id) === "btn-new-bot", "clean Escape closes immediately and restores focus");
+  }, scene);
 }
 
 async function main() {
@@ -4538,9 +4759,86 @@ async function main() {
             const name = args.name.trim().replace(/\s+/g, " ");
             const names = (state.roomNames ??= new Map());
             const same = [...names].find(([, shown]) => shown === name);
-            const id = /^[a-z0-9][a-z0-9_-]{0,47}$/.test(name) ? name : same ? same[0] : `ch-${(names.size + 1).toString(16).padStart(8, "0")}`;
+            const retired = (state.retiredRoomIds ??= new Set());
+            const id = /^[a-z0-9][a-z0-9_-]{0,47}$/.test(name) && !retired.has(name)
+              ? name
+              : same
+              ? same[0]
+              : `ch-${(names.size + retired.size + 1).toString(16).padStart(8, "0")}`;
             names.set(id, name);
             return { id, display_name: name };
+          }
+          case "bots_create_room": {
+            (state.createRoomCalls ??= []).push({ ...args, hand });
+            if (hand !== "person") throw "human_hand_required";
+            if (!args.name || !args.name.trim() || /[\u0000-\u001f\u007f]/.test(args.name) || args.name.trim().length > 40) {
+              throw "invalid channel name: it holds a control character";
+            }
+            if (/[\u0000-\u001f\u007f]/.test(args.topic || "") || (args.topic || "").length > 120) {
+              throw "invalid room topic: it must be one line of at most 120 characters";
+            }
+            const name = args.name.trim().replace(/\s+/g, " ");
+            const topic = (args.topic || "").trim().replace(/\s+/g, " ") || null;
+            const known = state.bootstrap.registry.bots.map((bot) => bot.id);
+            const members = (args.member_bot_ids || []).filter((id) => known.includes(id));
+            if (members.length > 6 || new Set(members).size !== members.length) {
+              throw "invalid room members: a bot is listed twice or there are too many";
+            }
+            const names = (state.roomNames ??= new Map());
+            const infos = (state.bootstrap.channel_infos ??= []);
+            const channels = (state.bootstrap.channels ??= ["ch-main"]);
+            if (name === "ch-main" || channels.includes(name)) throw `channel_already_exists:${name}`;
+            const dup = [...names].find(([, shown]) => shown === name) || infos.find((r) => r.display_name === name);
+            if (dup) throw `channel_already_exists:${Array.isArray(dup) ? dup[0] : dup.id}`;
+            const retired = (state.retiredRoomIds ??= new Set());
+            const id = /^[a-z0-9][a-z0-9_-]{0,47}$/.test(name) && !retired.has(name) && !channels.includes(name)
+              ? name
+              : `ch-${(names.size + retired.size + 1).toString(16).padStart(8, "0")}`;
+            names.set(id, name);
+            if (!channels.includes(id)) channels.push(id);
+            const info = { id, display_name: name, topic, member_bot_ids: members };
+            infos.push(info);
+            return structuredClone(info);
+          }
+          case "bots_channel_delete_preview": {
+            const override = state.previewOverrides?.[args.channel_id];
+            if (override) return structuredClone(override);
+            const infos = (state.bootstrap.channel_infos ??= []);
+            const info = infos.find((r) => r.id === args.channel_id);
+            const display_name = state.roomNames?.get(args.channel_id) ?? info?.display_name ?? null;
+            const queued_count = (state.bootstrap.queued_messages || []).filter((q) => q.channel_id === args.channel_id).length;
+            const routine_count = (state.bootstrap.routines || []).filter((r) => r.spec.channel_id === args.channel_id).length;
+            const is_main = args.channel_id === "ch-main";
+            return {
+              channel_id: args.channel_id,
+              display_name,
+              is_main,
+              message_count: state.roomMessageCounts?.[args.channel_id] ?? 0,
+              active_turn_count: 0,
+              pending_approval_count: 0,
+              relay_active: false,
+              queued_count,
+              routine_count,
+              can_delete: !is_main && queued_count === 0 && routine_count === 0,
+            };
+          }
+          case "bots_delete_channel": {
+            (state.deleteChannelCalls ??= []).push({ ...args, hand });
+            if (hand !== "person") throw "human_hand_required";
+            if (args.channel_id === "ch-main") throw "cannot_delete_main_channel";
+            const override = state.previewOverrides?.[args.channel_id];
+            if (override && !override.can_delete) {
+              if (override.active_turn_count > 0 || override.pending_approval_count > 0 || override.relay_active) throw "channel_busy";
+              if (override.queued_count > 0) throw `channel_has_queued_messages:${override.queued_count}`;
+              if (override.routine_count > 0) throw `channel_has_routines:${override.routine_count}`;
+            }
+            const retired = (state.retiredRoomIds ??= new Set());
+            retired.add(args.channel_id);
+            state.roomNames?.delete(args.channel_id);
+            state.bootstrap.channels = (state.bootstrap.channels || []).filter((c) => c !== args.channel_id);
+            state.bootstrap.channel_infos = (state.bootstrap.channel_infos || []).filter((c) => c.id !== args.channel_id);
+            state.deltaListener?.({ kind: "channel_deleted", bot_id: null, channel_id: args.channel_id });
+            return null;
           }
           // What a room carries: its name when one is given, its topic and the bots that talk in it, the chair first.
           case "bots_update_channel_meta": {
@@ -4720,7 +5018,9 @@ async function main() {
   });
 
   if (process.env.BOTS_SHOTS_ONLY) {
-    if (process.env.BOTS_SHOTS_VIEW === "discussion") {
+    if (process.env.BOTS_SHOTS_VIEW === "crud-modals") {
+      await checkCrudModals(page, baseUrl);
+    } else if (process.env.BOTS_SHOTS_VIEW === "discussion") {
       await shootDiscussion(page, baseUrl, process.env.BOTS_SHOTS_ONLY);
     } else if (process.env.BOTS_SHOTS_VIEW) {
       await shootCreateBot(page, baseUrl, process.env.BOTS_SHOTS_ONLY, process.env.BOTS_SHOTS_VIEW);
@@ -5110,10 +5410,12 @@ async function main() {
   await pause(page, 100);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-modal-1440.png"), fullPage: false });
 
-  // Test Escape closes modal cleanly, then re-open & submit
+  // Test Escape opens dirty guard when fields were changed, then discard closes modal cleanly
   await page.keyboard.press("Escape");
+  await page.locator("#bot-dirty-confirm").waitFor({ state: "visible" });
+  await page.click("#btn-bot-discard-close");
   const modalHiddenAfterEsc = await page.evaluate(() => document.getElementById("bot-modal").hidden);
-  assert(modalHiddenAfterEsc === true, "Escape should close bot modal");
+  assert(modalHiddenAfterEsc === true, "Escape + discard should close bot modal");
 
   await page.click("#btn-new-bot");
   await page.fill("#form-bot-id", "dup-bot");
@@ -5569,15 +5871,27 @@ async function main() {
     `1440px horizontal overflow: ${JSON.stringify(desktopOverflow)}`,
   );
 
-  // Two-step inline delete confirmation test
-  await page.click("#btn-delete-bot");
+  // In-modal delete confirmation test (no 4s timer; names bot & what disappears)
+  await page.click("#btn-edit-bot");
+  await page.locator("#bot-modal").waitFor({ state: "visible" });
+  await page.click("#btn-modal-delete-bot");
   const armed = await page.evaluate(() => ({
-    armedAttr: document.getElementById("btn-delete-bot").dataset.armed,
+    panelVisible: !document.getElementById("bot-delete-panel").hidden,
+    title: document.getElementById("bot-delete-title").textContent,
+    desc: document.getElementById("bot-delete-desc").textContent,
     deleteCalls: window.__TEST_STATE__.counts.bots_delete || 0,
   }));
-  assert(armed.armedAttr === "true" && armed.deleteCalls === 0, `expected armed without deleting: ${JSON.stringify(armed)}`);
-  await page.click("#btn-delete-bot");
+  assert(
+    armed.panelVisible &&
+      armed.title.includes("Architect Bot") &&
+      armed.desc.includes("ROLE.md") &&
+      armed.desc.includes("MEMORY.md") &&
+      armed.deleteCalls === 0,
+    `expected in-modal delete confirmation without deleting yet: ${JSON.stringify(armed)}`,
+  );
+  await page.click("#btn-modal-confirm-delete-bot");
   await page.waitForFunction(() => (window.__TEST_STATE__.counts.bots_delete || 0) === 1);
+  await page.locator("#bot-modal").waitFor({ state: "hidden" });
 
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
@@ -5749,8 +6063,9 @@ async function main() {
 
   await page.click("#inspector-tab-memory");
   await page.click("#btn-edit-bot");
-  assert(await page.locator("#autogen-panel").isHidden() && await page.locator("#form-role-field").isHidden(), "editing a saved bot must not show generation or the new-bot Soul editor");
+  assert(await page.locator("#autogen-panel").isHidden() && await page.locator("#form-role-field").isVisible(), "editing a saved bot must hide generation and show the Soul editor");
   await page.keyboard.press("Escape");
+  await page.locator("#bot-modal").waitFor({ state: "hidden" });
   assert(await page.locator("#btn-peer-relay").isVisible() && await page.locator("#btn-take-control").isVisible(), "the stage must show bot controls after creation");
 
   await page.click("#btn-new-bot");
@@ -5765,18 +6080,21 @@ async function main() {
   await page.fill("#form-bot-name", "성능 리뷰어");
   assert(await page.inputValue("#form-bot-id") === "bot-2", "fallback IDs must skip existing bots");
   await page.keyboard.press("Escape");
+  await page.click("#btn-bot-discard-close");
 
   await page.fill("#routine-prompt", "Check the nightly build");
   await page.press("#routine-prompt", "Enter");
   await page.waitForFunction(() => document.querySelectorAll("#routines-list > li").length === 1);
-  await page.click("#btn-delete-bot");
-  await page.click("#btn-delete-bot");
+  await page.click("#btn-edit-bot");
+  await page.click("#btn-modal-delete-bot");
+  await page.click("#btn-modal-confirm-delete-bot");
   await page.getByRole("option", { name: /성능 리뷰어/ }).waitFor({ state: "hidden" });
   assert(await page.evaluate(() => window.__TEST_STATE__.bootstrap.routines.some(({ spec }) => spec.bot_id === "bot-1")), "the deleted bot's routine must still reference bot-1 in this fixture");
   await page.click("#btn-new-bot");
   await page.fill("#form-bot-name", "테스트 리뷰어");
   assert(await page.inputValue("#form-bot-id") === "bot-2", "fallback IDs must skip bot-1 while a routine still references it");
   await page.keyboard.press("Escape");
+  await page.click("#btn-bot-discard-close");
   await page.setViewportSize({ width: 1440, height: 900 });
   page.setDefaultTimeout(slow(3500));
   await checkStageB2MentionsAndRelay(page, baseUrl);
@@ -5799,6 +6117,7 @@ async function main() {
   await checkAutogenChoices(page, baseUrl);
   await checkIdeTools(page, baseUrl);
   await checkMobileQueue(page, baseUrl);
+  await checkCrudModals(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();
