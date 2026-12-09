@@ -11,9 +11,12 @@
  *    display names, one Send button, a room name's refusal, a header with no transport name, plain labels, one name for
  *    the role and memory, a top bar that speaks of logins only when there is none, a routine's interval with its unit,
  *    and one window title - each in the five languages where it speaks
- *
+ * 10. 1.1.202 slice 1: the conversation as bubbles (sides, runs, days, who a message answers, notes, a long reply kept
+ *    whole, a turn being written as a bubble its reply replaces, a reader who scrolled up left where they are), the
+ *    person's Stop, question cards, rooms named in Korean and their unread dots, the relay button's new name
  *
  *   node ui/tests/bots.mjs
+ *   BOTS_SHOTS_ONLY=<name> node ui/tests/bots.mjs   (only the two pictures of the conversation scene, <name>-{dark,light}-ko.png)
  */
 
 import { createRequire } from "node:module";
@@ -1540,6 +1543,423 @@ async function checkLinksAndFieldRefusals(page, baseUrl) {
   }, "&stage-c2");
 }
 
+/* 1.1.202: the conversation reads as bubbles — the person's on the right, each bot's on the left beside its face — a run
+ * of one voice shares one face, name and time, the day is said once, who a message answers is said when it helps, and a
+ * long reply is kept whole. A turn still being written is a bubble of its own that its reply then replaces, and a reader
+ * who scrolled up is left where they are. */
+async function checkBubbles(page, baseUrl) {
+  const live = page.locator("#live-stream-banner");
+  const frames = (count = 2) => page.evaluate((count) => new Promise((resolve) => {
+    const next = (left) => (left === 0 ? resolve() : requestAnimationFrame(() => next(left - 1)));
+    next(count);
+  }), count);
+  const tell = (event) => page.evaluate((event) => window.__TEST_STATE__.deltaListener(event), event);
+  const writing = (live_text) => ({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working", ...(live_text ? { live_text } : {}) });
+  const said = (seq, text, extra = {}) => ({
+    kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded",
+    message: { seq, channel_id: "ch-main", sender_id: "bot-research", kind: "bot", text, reply_to_seq: null, created_at_ms: Date.now(), ...extra },
+  });
+  const setLocale = async (locale) => {
+    await page.evaluate((locale) => {
+      window.__TEST_STATE__.settings.locale = locale;
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+    }, locale);
+    await page.locator(`html[lang="${locale}"]`).waitFor();
+  };
+  const setTheme = async (theme) => {
+    await page.evaluate((theme) => {
+      window.__TEST_STATE__.settings.theme = theme;
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
+    }, theme);
+    await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme, theme);
+  };
+  const scene = "&bubbles";
+
+  await stageB2Case(page, baseUrl, "bubbles: sides, runs, days, answers and notes", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    const readRows = () => page.evaluate(() => {
+      const view = document.getElementById("transcript-viewport").getBoundingClientRect();
+      const day = (ms) => {
+        const at = new Date(ms);
+        return `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
+      };
+      const first = Date.UTC(2026, 2, 3, 12, 10, 0);
+      const words = new Intl.DateTimeFormat(document.documentElement.lang, { year: "numeric", month: "long", day: "numeric", weekday: "long" });
+      const rows = Object.fromEntries([...document.querySelectorAll("#transcript-items .bots-msg")].map((node) => {
+        const box = (node.querySelector(".bots-bubble") ?? node.querySelector(".bots-note")).getBoundingClientRect();
+        const text = (selector) => node.querySelector(selector)?.textContent ?? null;
+        return [node.dataset.seq, {
+          me: node.classList.contains("bots-msg-me"),
+          note: node.classList.contains("bots-msg-note"),
+          peer: node.classList.contains("bots-msg-peer"),
+          first: node.classList.contains("is-first"),
+          last: node.classList.contains("is-last"),
+          label: node.getAttribute("aria-label"),
+          who: text(".bots-msg-who strong"),
+          pill: text(".bots-msg-who .bots-pill"),
+          noteWho: text(".bots-note strong"),
+          noteWords: text(".bots-note .bots-msg-text"),
+          face: node.querySelector(".bots-msg-avatar .bot-avatar") !== null,
+          ref: text(".bots-reply-ref"),
+          time: text("time.bots-msg-time"),
+          stamp: node.querySelector("time.bots-msg-time")?.getAttribute("datetime") ?? null,
+          date: node.querySelector(".bots-date time")?.getAttribute("datetime") ?? null,
+          dateWords: text(".bots-date time"),
+          markdown: node.querySelector(".bots-md") !== null,
+          items: node.querySelectorAll(".bots-md li").length,
+          strong: text(".bots-md strong"),
+          code: text(".bots-md code"),
+          left: Math.round(box.left - view.left),
+          right: Math.round(view.right - box.right),
+          centre: Math.round((box.left + box.right) / 2 - (view.left + view.right) / 2),
+        }];
+      }));
+      return { rows, day1: day(first), day2: day(first + 86_400_000), words1: words.format(first), words2: words.format(first + 86_400_000) };
+    });
+    const { rows: r, day1, day2, words1, words2 } = await readRows();
+    expect(Object.keys(r).join() === "1,2,3,4,5,6,7,8", `1.1.202 bubbles: every message is a row: ${Object.keys(r)}`);
+    expect(r[1].me && r[1].first && r[1].last && r[1].who === null && !r[1].face && r[1].time !== null && !r[1].markdown && r[1].label === "나",
+      `1.1.202 bubbles: the person's words are one bubble with no name and no face, drawn as typed: ${JSON.stringify(r[1])}`);
+    expect(r[1].right <= 40 && r[1].left >= 200, `1.1.202 bubbles: the person's bubble stands on the right: ${JSON.stringify(r[1])}`);
+    expect(!r[2].me && r[2].first && !r[2].last && r[2].who === "기획봇" && r[2].face && r[2].time === null && r[2].ref === null && r[2].label === "기획봇",
+      `1.1.202 bubbles: a bot's first bubble of a run carries its face and name and no time: ${JSON.stringify(r[2])}`);
+    expect(r[2].left >= 50 && r[2].left <= 80 && r[2].right >= 100, `1.1.202 bubbles: a bot's bubble stands on the left beside its face: ${JSON.stringify(r[2])}`);
+    expect(!r[3].first && r[3].last && r[3].who === null && !r[3].face && r[3].time !== null && r[3].stamp !== null && r[3].ref === null && r[3].left === r[2].left,
+      `1.1.202 bubbles: the next bubble of the run keeps the face and name once, shows the time once and lines up under the first: ${JSON.stringify(r[3])}`);
+    expect(r[4].peer && r[4].first && r[4].last && r[4].who === "디자이너" && r[4].face && r[4].pill === "릴레이 1/2" && r[4].ref === "↩ 기획봇에게",
+      `1.1.202 bubbles: a relay starts its own bubble, counts itself and says whom it follows: ${JSON.stringify(r[4])}`);
+    expect(r[5].me && r[5].first && r[5].last && r[5].time !== null, `1.1.202 bubbles: the person's second line stands alone after a bot spoke: ${JSON.stringify(r[5])}`);
+    expect(r[6].first && r[6].who === "기획봇" && r[6].ref === "↩ 나에게", `1.1.202 bubbles: a late reply says whom it answers: ${JSON.stringify(r[6])}`);
+    expect(r[2].ref === null && r[3].ref === null, "1.1.202 bubbles: a reply to the line right above it does not repeat whom it answers");
+    expect(r[1].date === day1 && r[7].date === day2 && r[1].dateWords === words1 && r[7].dateWords === words2
+      && Object.entries(r).filter(([, row]) => row.date).map(([seq]) => seq).join() === "1,7",
+      `1.1.202 bubbles: each day is said once, before its first row: ${JSON.stringify({ day1, day2, words1, words2, dates: Object.entries(r).map(([seq, row]) => [seq, row.date]) })}`);
+    expect(r[7].me && r[7].first && r[7].last, "1.1.202 bubbles: a new day starts a new run");
+    expect(r[8].note && r[8].noteWho === "기획봇" && r[8].noteWords === "이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다."
+      && Math.abs(r[8].centre) <= 24 && r[8].label === "기획봇",
+      `1.1.202 bubbles: a turn that did not run is a note in the middle of the room, naming its bot: ${JSON.stringify(r[8])}`);
+    expect(r[2].markdown && r[2].items === 2 && r[2].strong === "두 단계" && r[2].code === "최대 2번",
+      `1.1.202 bubbles: a bot's words are read as markdown inside the bubble: ${JSON.stringify(r[2])}`);
+
+    // The words around a row follow the person's language: the answer, the day, the time.
+    await setLocale("en");
+    await page.locator('#transcript-items .bots-msg[data-seq="4"] .bots-reply-ref').waitFor();
+    const en = await catalogWords("en");
+    const inEnglish = (await readRows()).rows;
+    const answers = (name) => en["bots.replyTo"].replace("{{name}}", name);
+    expect(inEnglish[4].ref === answers("기획봇") && inEnglish[6].ref === answers(en["bots.youLabel"]),
+      `1.1.202 bubbles: the answer line follows the language: ${inEnglish[4].ref} / ${inEnglish[6].ref}`);
+    expect(inEnglish[1].dateWords !== words1 && /March/.test(inEnglish[1].dateWords), `1.1.202 bubbles: the day follows the language: ${inEnglish[1].dateWords}`);
+    await setLocale("ko");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "bubbles: bubbles are drawn by tokens and read in both themes", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    const readColours = () => page.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const paint = canvas.getContext("2d", { willReadFrequently: true });
+      const flatten = (layers) => {
+        paint.clearRect(0, 0, 1, 1);
+        paint.fillStyle = "#808080";
+        paint.fillRect(0, 0, 1, 1);
+        for (const layer of layers) {
+          paint.fillStyle = layer;
+          paint.fillRect(0, 0, 1, 1);
+        }
+        return [...paint.getImageData(0, 0, 1, 1).data].slice(0, 3);
+      };
+      const ground = (node) => {
+        const layers = [];
+        for (let at = node; at; at = at.parentElement) layers.unshift(getComputedStyle(at).backgroundColor);
+        return layers;
+      };
+      const luminance = ([r, g, b]) => {
+        const lin = (c) => ((c / 255) <= 0.03928 ? (c / 255) / 12.92 : (((c / 255) + 0.055) / 1.055) ** 2.4);
+        return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+      };
+      const ratio = (a, b) => {
+        const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+        return (hi + 0.05) / (lo + 0.05);
+      };
+      const measure = (selector) => {
+        const bubble = document.querySelector(selector);
+        const words = bubble.querySelector(".bots-msg-text");
+        const back = flatten(ground(bubble));
+        const ink = flatten([...ground(bubble), getComputedStyle(words).color]);
+        return { own: getComputedStyle(bubble).backgroundColor, ratio: Math.round(ratio(ink, back) * 10) / 10 };
+      };
+      const token = (name) => {
+        const probe = document.createElement("i");
+        probe.style.background = `var(${name})`;
+        document.body.appendChild(probe);
+        const colour = getComputedStyle(probe).backgroundColor;
+        probe.remove();
+        return colour;
+      };
+      return {
+        mine: measure('#transcript-items .bots-msg[data-seq="1"] .bots-bubble'),
+        theirs: measure('#transcript-items .bots-msg[data-seq="2"] .bots-bubble'),
+        solid: token("--signal-you-solid"),
+        raised: token("--surface-raised"),
+      };
+    });
+    for (const theme of ["dark", "light"]) {
+      await setTheme(theme);
+      await frames(2);
+      const c = await readColours();
+      expect(c.mine.ratio >= 4.5 && c.theirs.ratio >= 4.5, `1.1.202 bubbles: the words read at 4.5:1 or better on both bubbles in the ${theme} theme: ${JSON.stringify(c)}`);
+      expect(c.mine.own === c.solid && c.theirs.own === c.raised,
+        `1.1.202 bubbles: the person's bubble is the you-solid token and a bot's the raised-surface token in the ${theme} theme: ${JSON.stringify(c)}`);
+    }
+    await setTheme("dark");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "bubbles: a long reply is kept whole, with no folding", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    const lines = Array.from({ length: 14 }, (_, n) => `${n + 1}번째 줄입니다.`);
+    await tell(said(30, lines.join("\n\n")));
+    const row = page.locator('#transcript-items .bots-msg[data-seq="30"]');
+    await row.waitFor();
+    await frames(3);
+    const long = await row.evaluate((node) => {
+      const bubble = node.querySelector(".bots-bubble");
+      const words = node.querySelector(".bots-msg-text");
+      const style = getComputedStyle(words);
+      return {
+        height: Math.round(bubble.getBoundingClientRect().height),
+        paragraphs: words.querySelectorAll("p").length,
+        maxHeight: style.maxHeight,
+        overflowY: style.overflowY,
+        clamp: style.webkitLineClamp,
+        clipped: words.scrollHeight > words.clientHeight + 1,
+        folds: node.querySelectorAll("button, summary, details, [aria-expanded]").length,
+        last: words.querySelector("p:last-child")?.textContent,
+      };
+    });
+    expect(long.paragraphs === 14 && long.last === "14번째 줄입니다." && long.height >= 14 * 18 && long.maxHeight === "none" && long.overflowY === "visible"
+      && long.clamp === "none" && !long.clipped && long.folds === 0,
+      `1.1.202 bubbles: fourteen lines are all there, none folded or clipped: ${JSON.stringify(long)}`);
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "bubbles: a turn being written is a bubble that its reply replaces", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    expect(await live.getAttribute("aria-live") === "polite" && await live.isHidden(), "1.1.202 live: the bubble of a turn is a polite live region, and hidden while no turn is on");
+
+    // The turn starts: the bot's own bubble, with dots until it has said something.
+    await tell(writing());
+    await live.waitFor();
+    const waiting = await live.evaluate((node) => ({
+      dots: node.querySelectorAll(".bots-bubble.is-waiting .bots-typing-dot").length,
+      name: node.querySelector("#live-stream-sender")?.textContent ?? null,
+      face: node.querySelector(".bot-avatar") !== null,
+      label: node.querySelector(".sr-only")?.textContent ?? null,
+      hiddenDots: [...node.querySelectorAll(".bots-typing-dot")].every((dot) => dot.getAttribute("aria-hidden") === "true"),
+      spokenAs: node.getAttribute("aria-label"),
+    }));
+    expect(waiting.dots === 3 && waiting.name === "기획봇" && waiting.face && waiting.label === "기획봇 쓰는 중…" && waiting.hiddenDots && waiting.spokenAs === "기획봇",
+      `1.1.202 live: a turn with nothing said yet is a bubble of dots that says who is writing: ${JSON.stringify(waiting)}`);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    expect(await live.locator(".bots-typing-dot").first().evaluate((dot) => getComputedStyle(dot).animationName) === "none", "1.1.202 live: the dots stand still for a person who asks for less motion");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    for (const locale of ["ja", "es", "zh", "en"]) {
+      await setLocale(locale);
+      const want = (await catalogWords(locale))["bots.writingNamed"].replace("{{name}}", "기획봇");
+      await page.waitForFunction((words) => document.querySelector("#live-stream-banner .sr-only")?.textContent === words, want);
+    }
+    await setLocale("ko");
+    await live.locator(".bots-typing-dot").first().waitFor();
+
+    // Its first words: the dots go and the words are drawn as markdown, in the same bubble.
+    await tell(writing("첫 번째 **줄**을 쓰는 중"));
+    await live.locator("strong", { hasText: "줄" }).waitFor();
+    expect(await live.locator(".is-waiting").count() === 0 && await live.locator("#live-stream-text").textContent() === "첫 번째 줄을 쓰는 중"
+      && await live.locator("#live-stream-sender").textContent() === "기획봇" && await live.locator(".bots-msg-time").count() === 0,
+      "1.1.202 live: the first words replace the dots in the same bubble, with the bot's name and no time yet");
+
+    // More words: it grows below the last row and stays in view for a reader at the end.
+    const grown = "첫 번째 **줄**을 쓰는 중입니다.\n\n" + Array.from({ length: 8 }, (_, n) => `- 항목 ${n + 1}`).join("\n");
+    await tell(writing(grown));
+    await live.locator("li").nth(7).waitFor();
+    await frames(3);
+    const place = await page.evaluate(() => {
+      const view = document.getElementById("transcript-viewport").getBoundingClientRect();
+      const bubble = document.getElementById("live-stream-banner").getBoundingClientRect();
+      const lastRow = [...document.querySelectorAll("#transcript-items .bots-msg")].at(-1).getBoundingClientRect();
+      const box = document.getElementById("transcript-viewport");
+      return {
+        below: bubble.top >= lastRow.bottom - 1,
+        inView: bubble.top >= view.top && bubble.bottom <= view.bottom + 1,
+        gap: Math.round(box.scrollHeight - box.scrollTop - box.clientHeight),
+      };
+    });
+    expect(place.below && place.inView && place.gap <= 2, `1.1.202 live: the growing bubble stands below the last row and the reader at the end is carried with it: ${JSON.stringify(place)}`);
+
+    // The reply is the message that ends the turn: it replaces the bubble in one frame, and is there once.
+    const frameLog = await page.evaluate(async (event) => {
+      const bubble = document.getElementById("live-stream-banner");
+      const seen = [];
+      let stop = false;
+      const look = () => {
+        seen.push([!bubble.hidden, document.querySelector('#transcript-items .bots-msg[data-seq="31"]') !== null]);
+        if (!stop) requestAnimationFrame(look);
+      };
+      requestAnimationFrame(look);
+      window.__TEST_STATE__.deltaListener(event);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      stop = true;
+      return seen;
+    }, said(31, "첫 번째 **줄**을 쓰는 중입니다.\n\n" + Array.from({ length: 8 }, (_, n) => `- 항목 ${n + 1}`).join("\n") + "\n\n이상입니다."));
+    expect(frameLog.every(([bubble, row]) => bubble !== row) && frameLog.at(-1)[1] === true && frameLog.some(([bubble, row]) => !bubble && row),
+      `1.1.202 live: the reply and the end of its bubble go out in one frame, never neither and never both: ${JSON.stringify(frameLog)}`);
+    expect(await streamIsGone(live), "1.1.202 live: the bubble is hidden and empty once its reply is there");
+    expect(await page.locator("#transcript-items .bots-msg-text", { hasText: "이상입니다." }).count() === 1, "1.1.202 live: the reply is on the page once");
+    const swapped = await page.locator('#transcript-items .bots-msg[data-seq="31"]').evaluate((node) => ({
+      mine: node.classList.contains("bots-msg-bot"), first: node.classList.contains("is-first"), face: node.querySelector(".bot-avatar") !== null,
+      name: node.querySelector(".bots-msg-who strong")?.textContent,
+    }));
+    expect(swapped.mine && swapped.first && swapped.face && swapped.name === "기획봇", `1.1.202 live: the reply is a bubble like any other: ${JSON.stringify(swapped)}`);
+
+    // A turn the person stopped leaves nothing at all: the bubble goes, no message comes.
+    await tell(writing("지우게 될 말"));
+    await live.locator("#live-stream-text").getByText("지우게 될 말").waitFor();
+    const before = await page.locator("#transcript-items .bots-msg").count();
+    await tell({ kind: "turn_cancelled", bot_id: "bot-research", channel_id: "ch-main", mood: "idle" });
+    await frames(3);
+    expect(await streamIsGone(live) && await page.locator("#transcript-items .bots-msg").count() === before && await page.getByText("지우게 될 말").count() === 0,
+      "1.1.202 live: a stopped turn's bubble leaves, and none of its words stay");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "bubbles: a reader who scrolled up is left where they are, one at the end is carried", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    await page.evaluate(() => {
+      const base = Date.now();
+      for (let n = 0; n < 40; n += 1) {
+        window.__TEST_STATE__.deltaListener({
+          kind: "turn_completed", bot_id: n % 2 ? "bot-research" : "bot-reviewer", channel_id: "ch-main", mood: "responded",
+          message: {
+            seq: 100 + n, channel_id: "ch-main", sender_id: n % 2 ? "bot-research" : "bot-reviewer", kind: "bot",
+            text: `채움 ${n}번\n${"긴 줄 ".repeat(n % 5 * 6)}`, reply_to_seq: null, created_at_ms: base + n * 1000,
+          },
+        });
+      }
+    });
+    await page.locator('#transcript-items .bots-msg[data-seq="139"]').waitFor();
+    await frames(4);
+    const gap = () => page.evaluate(() => {
+      const box = document.getElementById("transcript-viewport");
+      return Math.round(box.scrollHeight - box.scrollTop - box.clientHeight);
+    });
+    const topRow = () => page.evaluate(() => {
+      const view = document.getElementById("transcript-viewport").getBoundingClientRect();
+      const row = [...document.querySelectorAll("#transcript-items .bots-msg")].find((node) => node.getBoundingClientRect().bottom > view.top + 1);
+      return { seq: row.dataset.seq, top: Math.round(row.getBoundingClientRect().top - view.top), scroll: Math.round(document.getElementById("transcript-viewport").scrollTop) };
+    });
+    const where = (seq) => page.evaluate((seq) => {
+      const view = document.getElementById("transcript-viewport").getBoundingClientRect();
+      return Math.round(document.querySelector(`#transcript-items .bots-msg[data-seq="${seq}"]`).getBoundingClientRect().top - view.top);
+    }, seq);
+    expect(await gap() <= 2, `1.1.202 scroll: a window opened on a room starts at its end: ${await gap()}`);
+
+    // The reader goes up to the middle and reads.
+    await page.evaluate(() => {
+      const box = document.getElementById("transcript-viewport");
+      box.scrollTop = (box.scrollHeight - box.clientHeight) / 2;
+    });
+    await frames(4);
+    await page.waitForTimeout(80);
+    const reading = await topRow();
+
+    // A row wholly above them grows (an image arrives, a font loads): they keep their line.
+    const grew = await page.evaluate(() => {
+      const view = document.getElementById("transcript-viewport").getBoundingClientRect();
+      const above = [...document.querySelectorAll("#transcript-items .bots-msg")].reverse().find((node) => node.getBoundingClientRect().bottom <= view.top - 1);
+      if (!above) return null;
+      const filler = document.createElement("div");
+      filler.style.height = "120px";
+      above.appendChild(filler);
+      return above.dataset.seq;
+    });
+    expect(grew !== null, "1.1.202 scroll: a row stands wholly above the reader to grow");
+    await frames(4);
+    await page.waitForTimeout(80);
+    const afterGrowth = await where(reading.seq);
+    expect(Math.abs(afterGrowth - reading.top) <= 2, `1.1.202 scroll: a row growing above the reader does not move what they read: ${reading.top} -> ${afterGrowth}`);
+
+    // Words arrive and a reply is kept while they read: they stay exactly where they are.
+    const scrollBefore = (await topRow()).scroll;
+    await tell(writing("읽는 동안 흐르는 말"));
+    await live.locator("#live-stream-text").getByText("읽는 동안 흐르는 말").waitFor();
+    await tell(writing("읽는 동안 흐르는 말\n\n" + "더 긴 말 ".repeat(40)));
+    await frames(3);
+    const kept = await page.evaluate(() => window.__BOTS_DEBUG__.getMessageCount());
+    await tell(said(200, "읽는 동안 도착한 답"));
+    await page.waitForFunction((count) => window.__BOTS_DEBUG__.getMessageCount() === count + 1, kept);
+    await frames(4);
+    await page.waitForTimeout(80);
+    const staying = await topRow();
+    const stayed = await where(reading.seq);
+    expect(Math.abs(stayed - reading.top) <= 2 && Math.abs(staying.scroll - scrollBefore) <= 2 && await gap() > 100,
+      `1.1.202 scroll: new words and a new reply do not pull a reader who scrolled up: ${JSON.stringify({ reading, stayed, scrollBefore, now: staying.scroll, gap: await gap() })}`);
+
+    // At the end, the reader is carried by every word that comes.
+    await page.evaluate(() => {
+      const box = document.getElementById("transcript-viewport");
+      box.scrollTop = box.scrollHeight;
+    });
+    await frames(4);
+    await page.waitForTimeout(80);
+    expect(await gap() <= 2, `1.1.202 scroll: the reader is at the end: ${await gap()}`);
+    await tell(writing("끝에서 읽는 말"));
+    await live.locator("#live-stream-text").getByText("끝에서 읽는 말").waitFor();
+    for (const lines of [3, 9, 20]) {
+      await tell(writing("끝에서 읽는 말\n\n" + Array.from({ length: lines }, (_, n) => `- 줄 ${n + 1}`).join("\n")));
+      await live.locator("li").nth(lines - 1).waitFor();
+      await frames(3);
+      expect(await gap() <= 2, `1.1.202 scroll: a bubble growing to ${lines} lines carries the reader at the end with it: ${await gap()}`);
+    }
+    await tell(said(201, "끝에서 받은 답"));
+    await page.locator('#transcript-items .bots-msg[data-seq="201"]').waitFor();
+    await frames(4);
+    await page.waitForTimeout(80);
+    expect(await gap() <= 2 && await streamIsGone(live), `1.1.202 scroll: and the reply that ends it is at the end too: ${await gap()}`);
+  }, scene);
+}
+
+/* The conversation scene as two pictures, dark and light, in Korean: two days of talk in bubbles, a turn being written,
+ * rooms named in Korean with one unread. `BOTS_SHOTS_ONLY=<name>` takes only these, as <name>-dark-ko.png and
+ * <name>-light-ko.png, so one build's window can be set beside another's. */
+async function shootConversation(page, baseUrl, name) {
+  await stageB2Case(page, baseUrl, "the conversation scene, in pictures", async () => {
+    // Tall enough for the whole scene to be seen at once.
+    await page.setViewportSize({ width: 1440, height: 1120 });
+    await page.locator('#transcript-items .bots-msg-text').last().waitFor();
+    await page.evaluate(() => {
+      const tell = window.__TEST_STATE__.deltaListener;
+      tell({
+        kind: "peer_reply", bot_id: "bot-reviewer", channel_id: "ch-3f9a7c10",
+        message: { seq: 7001, channel_id: "ch-3f9a7c10", sender_id: "bot-reviewer", kind: "bot", text: "시안을 올렸어요.", reply_to_seq: null, created_at_ms: Date.now() },
+      });
+      tell({
+        kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working",
+        live_text: "다시 정리해 볼게요.\n\n1. **요구 사항**을 읽고\n2. 화면 구성을 비교해요",
+      });
+    });
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.waitForTimeout(300);
+    for (const theme of ["dark", "light"]) {
+      await page.evaluate((theme) => {
+        window.__TEST_STATE__.settings.theme = theme;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
+      }, theme);
+      await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme && document.documentElement.lang === "ko", theme);
+      await page.waitForTimeout(250);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), fullPage: false });
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }, "&bubbles");
+}
+
 async function checkStageC2Endpoint(page, baseUrl) {
   const modal = page.locator("#bot-modal");
   const local = page.getByRole("option", { name: /^로컬 봇/ });
@@ -1851,7 +2271,7 @@ async function checkMobileQueue(page, baseUrl) {
 }
 
 async function main() {
-  await checkBotsCatalogs();
+  if (!process.env.BOTS_SHOTS_ONLY) await checkBotsCatalogs();
   await mkdir(SCREENSHOT_DIR, { recursive: true });
   const chromium = await loadChromium();
 
@@ -2051,6 +2471,30 @@ async function main() {
       const [, reviewer] = state.bootstrap.registry.bots;
       state.bootstrap.registry.bots.push({ ...reviewer, id: "agy-bot", name: "슬롯 봇", summary: "로그인 하나를 나눠 씁니다.", binding: { provider: "antigravity", account_id: null, model: "gemini-3", effort: null } });
       state.bootstrap.moods["agy-bot"] = "idle";
+    }
+    if (stageB2 && query.has("bubbles")) {
+      // The bubbles scene (1.1.202): two days of talk - a question and its answer in two parts, a relay, a late reply,
+      // a turn that did not run - in rooms the person named in Korean.
+      const at = Date.UTC(2026, 2, 3, 12, 10, 0);
+      const say = (seq, sender_id, kind, text, created_at_ms, reply_to_seq = null) =>
+        ({ seq, channel_id: "ch-main", sender_id, kind, text, reply_to_seq, created_at_ms });
+      state.bootstrap.recent_page.messages = [
+        say(1, "person", "human", "릴레이는 어떻게 이어지나요?", at),
+        say(2, "bot-research", "bot", "**두 단계**로 이어져요:\n\n- 먼저 제가 답하고\n- 다음 봇이 이어 말해요\n\n`최대 2번`까지만요.", at + 30_000, 1),
+        say(3, "bot-research", "bot", "멈추고 싶으면 언제든 누르세요.", at + 90_000),
+        say(4, "bot-reviewer", "peer_relay", "이어서 말할게요. 화면에서는 버튼 하나로 보입니다.", at + 180_000, 3),
+        say(5, "person", "human", "고마워요!", at + 240_000),
+        say(6, "bot-research", "bot", "천만에요.", at + 20 * 60_000, 1),
+        say(7, "person", "human", "내일 이어서 해요", at + 86_400_000),
+        say(8, "bot-research", "turn_failed", "run", at + 86_400_000 + 20_000, 7),
+      ];
+      state.bootstrap.queued_messages = [];
+      state.bootstrap.pending_relays = [];
+      state.bootstrap.channels = ["ch-main", "ch-3f9a7c10", "ch-design"];
+      state.bootstrap.channel_infos = [
+        { id: "ch-3f9a7c10", display_name: "기획 회의방" },
+        { id: "ch-design", display_name: "디자인 리뷰" },
+      ];
     }
     state.endpointKeys = new Set();
     state.keyCalls = [];
@@ -2500,6 +2944,15 @@ async function main() {
       },
     };
   });
+
+  if (process.env.BOTS_SHOTS_ONLY) {
+    await shootConversation(page, baseUrl, process.env.BOTS_SHOTS_ONLY);
+    await browser.close();
+    server.close();
+    if (failed.length > 0) throw new Error(`ASSERTION FAILED (${failed.length}):\n  ${failed.join("\n  ")}`);
+    console.log(`BOTS_SHOTS_OK ${join(SCREENSHOT_DIR, process.env.BOTS_SHOTS_ONLY)}-{dark,light}-ko.png`);
+    return;
+  }
 
   await page.goto(baseUrl, { waitUntil: "networkidle" });
 
@@ -3539,6 +3992,8 @@ async function main() {
   await checkRoomNamesAndUnread(page, baseUrl);
   await checkStopAndQuestions(page, baseUrl);
   await checkLinksAndFieldRefusals(page, baseUrl);
+  await checkBubbles(page, baseUrl);
+  await shootConversation(page, baseUrl, "bots-bubbles");
   await checkStageC2Endpoint(page, baseUrl);
   await checkMobileQueue(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
