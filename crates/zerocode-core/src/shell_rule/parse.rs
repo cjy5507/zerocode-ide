@@ -14,49 +14,30 @@ pub(super) const WRAPPER_COMMANDS: &[&str] = &[
 
 /// Split a shell command line into the individual commands joined by
 /// control operators (`&&`, `||`, `;`, `|`, `&`, newline), respecting
-/// single and double quotes so operators inside string literals are not
-/// treated as separators.
+/// quotes so operators inside string literals are not treated as separators.
+///
+/// Two readings mark the operators, and the line is cut at every operator
+/// either one marks (t-169208). The first is this function's reading from
+/// before (`operators_first_read`): a quote ends at its next quote letter
+/// not right after a backslash, so it reads `'it'\''s'`, `'a\'` and `"a\\"`
+/// as still open, and a `\"` or an apostrophe in a comment as opening a
+/// quote. The second reads quotes and comments as the shell does
+/// (`add_operators_the_shell_reads`). It only adds cuts: a rule that judges
+/// the pieces gets every piece it got before, cut finer where the two
+/// readings part.
 ///
 /// Empty segments are dropped and each result is trimmed. A command with
 /// no operators yields a single segment (the whole command), so callers
 /// stay backward-compatible.
 #[must_use]
 pub fn split_command_segments(command: &str) -> Vec<&str> {
-    let bytes = command.as_bytes();
+    let mut cut = operators_first_read(command);
+    add_operators_the_shell_reads(command, &mut cut);
     let mut segments = Vec::new();
     let mut start = 0usize;
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            // Inside a quoted span: only the matching unescaped quote ends it.
-            if b == q && bytes[i - 1] != b'\\' {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => {
-                quote = Some(b);
-                i += 1;
-            }
-            // `&&`/`||` (two chars) and `&`/`|` (one char) all separate.
-            b'&' | b'|' => {
-                segments.push(&command[start..i]);
-                let double = i + 1 < bytes.len() && bytes[i + 1] == b;
-                i += if double { 2 } else { 1 };
-                start = i;
-            }
-            b';' | b'\n' => {
-                segments.push(&command[start..i]);
-                i += 1;
-                start = i;
-            }
-            _ => i += 1,
-        }
+    for (at, _) in cut.iter().enumerate().filter(|(_, is_cut)| **is_cut) {
+        segments.push(&command[start..at]);
+        start = at + 1;
     }
     segments.push(&command[start..]);
 
@@ -65,6 +46,75 @@ pub fn split_command_segments(command: &str) -> Vec<&str> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// The operators the first reading marks: `&`, `|`, `;` and newline outside
+/// a quote, where a quote ends at its next quote letter not right after a
+/// backslash.
+fn operators_first_read(command: &str) -> Vec<bool> {
+    let bytes = command.as_bytes();
+    let mut cut = vec![false; bytes.len()];
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            // Inside a quoted span: only the matching unescaped quote ends it.
+            Some(q) if b == q && bytes[i - 1] != b'\\' => quote = None,
+            Some(_) => {}
+            None if b == b'\'' || b == b'"' => quote = Some(b),
+            None if matches!(b, b'&' | b'|' | b';' | b'\n') => cut[i] = true,
+            None => {}
+        }
+    }
+    cut
+}
+
+/// Marks in `cut` the operators the shell reads in `command`, and clears
+/// none: `&`, `|`, `;` and newline outside quotes and comments. Nothing
+/// escapes inside single quotes; a backslash keeps the letter after it inside
+/// `$'…'`, inside double quotes and outside quotes. A comment runs from a
+/// word's first `#` to the end of its line.
+fn add_operators_the_shell_reads(command: &str, cut: &mut [bool]) {
+    let bytes = command.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\'' => i = quote_end(bytes, i + 1, b'\'', false),
+            b'"' => i = quote_end(bytes, i + 1, b'"', true),
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => i = quote_end(bytes, i + 2, b'\'', true),
+            // `$$` is the shell's process id; a quote after it is a plain one.
+            b'$' if bytes.get(i + 1) == Some(&b'$') => i += 2,
+            b'#' if i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')'
+                ) =>
+            {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'&' | b'|' | b';' | b'\n' => {
+                cut[i] = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// Where a quoted span whose letters start at `at` ends: just past its
+/// closing `quote`, or at the command's end. With `escapes`, a backslash
+/// keeps the letter after it.
+fn quote_end(bytes: &[u8], mut at: usize, quote: u8, escapes: bool) -> usize {
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if escapes => at += 2,
+            b if b == quote => return at + 1,
+            _ => at += 1,
+        }
+    }
+    bytes.len()
 }
 
 /// Strip leading command wrappers (`timeout 5`, `nice -n 10`, `env A=b`,
