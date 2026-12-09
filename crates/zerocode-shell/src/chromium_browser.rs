@@ -825,6 +825,15 @@ impl BrowserPane {
     }
 
     pub(crate) fn close(&self) -> Result<(), String> {
+        self.close_after(|_| ())
+    }
+
+    /// [`Self::close`], handing back what `look` read of the pane on the main
+    /// thread just before it went: a failed birth's last sight (t-169218).
+    fn close_after<T: Send + 'static>(
+        &self,
+        look: impl FnOnce(&NativePane) -> T + Send + 'static,
+    ) -> Result<T, String> {
         let label = self.label.clone();
         run_ui(&self.app, move || {
             let mut pane = PANES.with(|panes| panes.borrow_mut().remove(&label));
@@ -832,12 +841,13 @@ impl BrowserPane {
             let Some(mut pane) = pane.take() else {
                 return Err("브라우저 판이 이미 닫혔습니다".to_string());
             };
+            let seen = look(&pane);
             pane.fail_pending("Chromium pane was closed");
             pane.browser
                 .host()
                 .ok_or_else(|| "Chromium browser host is unavailable".to_string())?
                 .close_browser(1);
-            Ok(())
+            Ok(seen)
         })
     }
 
@@ -1084,7 +1094,8 @@ enum Pending {
     Eval(EvalCallback),
     Json(EvalCallback),
     Snapshot(SnapshotCallback),
-    Ready(std::sync::mpsc::Sender<Result<(), String>>),
+    /// A birth's initialization answer, with what the pane was as it came.
+    Ready(std::sync::mpsc::Sender<Result<Option<Sight>, String>>),
 }
 
 impl Pending {
@@ -1373,34 +1384,262 @@ fn initialization_commands(
     commands
 }
 
-pub(crate) fn create_pane(options: CreatePane) -> Result<BrowserPane, String> {
-    // Renderer initialization acknowledgements need the main loop to remain free.
-    if crate::crumbs::is_main_thread() {
-        return Err("Chromium pane creation must be requested off the UI thread".to_string());
+/// What Chromium reads of a pane to rank its renderer (Chromium 152
+/// `web_contents_view_cocoa.mm:525-528`): whether the pane's view counts as
+/// hidden (marked hidden, under a hidden view, or in no window), whether its
+/// window is occluded, and whether the app is in front (t-169218).
+#[derive(Clone, Copy, Debug)]
+struct Sight {
+    hidden: bool,
+    occluded: bool,
+    active: bool,
+}
+
+impl Sight {
+    /// What the main thread sees of `view`, a pane's own view or the one it
+    /// is about to be born into marked `hidden`.
+    ///
+    /// # Safety
+    /// `view` is a live `NSView` and this runs on the main thread.
+    unsafe fn of(view: *mut objc2::runtime::AnyObject, hidden: bool) -> Self {
+        use objc2_app_kit::NSWindowOcclusionState;
+        let window: *mut objc2::runtime::AnyObject = unsafe { objc2::msg_send![view, window] };
+        let under_hidden: bool = unsafe { objc2::msg_send![view, isHiddenOrHasHiddenAncestor] };
+        let occluded = window.is_null() || {
+            let state: NSWindowOcclusionState = unsafe { objc2::msg_send![window, occlusionState] };
+            !state.contains(NSWindowOcclusionState::Visible)
+        };
+        Self {
+            hidden: hidden || under_hidden || window.is_null(),
+            occluded,
+            active: crate::pick_runtime::current_app_is_active(),
+        }
     }
-    let app = options.app.clone();
-    let count = initialization_commands(
-        &options.initialization_scripts,
-        options.user_agent.as_deref(),
+
+    /// What the main thread sees of `browser`'s pane, while it has a view.
+    fn of_browser(browser: &Browser) -> Option<Self> {
+        let view = browser.host()?.window_handle();
+        // SAFETY: CEF calls and runs pane operations on its UI thread, which is
+        // the main thread, and a live browser's view is live.
+        (!view.is_null()).then(|| unsafe { Self::of(view.cast(), false) })
+    }
+}
+
+/// One value the kernel names, read without a subprocess.
+fn sysctl<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    let mut size = std::mem::size_of::<T>();
+    // SAFETY: the kernel writes at most `size` bytes into `value`.
+    let answered = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // SAFETY: read only when the kernel wrote the whole value.
+    (answered == 0 && size == std::mem::size_of::<T>()).then(|| unsafe { value.assume_init() })
+}
+
+/// The machine as a birth ends (t-169218): the one-minute load average, the
+/// kernel's memory pressure level (1 normal, 2 warn, 4 critical) and the swap
+/// in use. A value the machine does not give reads `-`.
+fn machine() -> String {
+    let load =
+        crate::orchestration::desk::load_average().map(|load| format!("{:.1}", load.one_minute));
+    let pressure = sysctl::<libc::c_int>(c"kern.memorystatus_vm_pressure_level")
+        .map(|level| level.to_string());
+    let swap = sysctl::<libc::xsw_usage>(c"vm.swapusage")
+        .map(|swap| format!("{} MB", swap.xsu_used / (1024 * 1024)));
+    format!(
+        "load {} pressure {} swap {}",
+        load.as_deref().unwrap_or("-"),
+        pressure.as_deref().unwrap_or("-"),
+        swap.as_deref().unwrap_or("-"),
     )
-    .len();
-    let (ready, acknowledgements) = std::sync::mpsc::channel();
-    let (created, creation) = std::sync::mpsc::channel();
-    run_ui(&app, move || begin_create_pane(options, ready, created))?;
-    let pane = creation
-        .recv_timeout(UI_WAIT)
-        .map_err(|_| "Chromium profile initialization timed out".to_string())??;
-    let deadline = Instant::now() + UI_WAIT;
-    for _ in 0..count {
-        let result = acknowledgements
+}
+
+/// One pane's birth, timed step by step (t-169015). A birth that fails says
+/// its steps on the window's log line, so the next failure names the step it
+/// stood in: `ui` (the main thread ran the create call), `profile` (CEF built
+/// the browser), each initialization answer in turn, and `close` after a
+/// failure. Beside them it says what the main thread saw as the birth began
+/// and as it ended — at its last answer, or at the close of a birth that
+/// failed (t-169218).
+struct BirthClock {
+    born: Instant,
+    mark: Instant,
+    asked: usize,
+    answered: usize,
+    steps: Vec<String>,
+    began: Option<Sight>,
+    ended: Option<Sight>,
+}
+
+impl BirthClock {
+    fn new(asked: usize) -> Self {
+        Self::since(Instant::now(), asked)
+    }
+
+    /// A clock whose birth began at `born`.
+    fn since(born: Instant, asked: usize) -> Self {
+        Self {
+            born,
+            mark: born,
+            asked,
+            answered: 0,
+            steps: Vec::new(),
+            began: None,
+            ended: None,
+        }
+    }
+
+    /// The step that just ended, with the ms since the one before it.
+    fn step(&mut self, name: impl std::fmt::Display) {
+        let ms = self.mark.elapsed().as_millis();
+        self.steps.push(format!("{name} {ms} ms"));
+        self.mark = Instant::now();
+    }
+
+    /// The answers that came and the ms of each step.
+    fn account(&self) -> String {
+        format!(
+            "answers {}/{}; {}",
+            self.answered,
+            self.asked,
+            self.steps.join(", ")
+        )
+    }
+
+    /// What the window and the machine were: each of the pane's three as the
+    /// birth began → as it ended (`0`, `1`, or `-` where the main thread did
+    /// not get to read it), then the machine now.
+    fn seen(&self) -> String {
+        let bit = |sight: Option<Sight>, pick: fn(Sight) -> bool| match sight.map(pick) {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "-",
+        };
+        let pair = |pick: fn(Sight) -> bool| {
+            format!("{}→{}", bit(self.began, pick), bit(self.ended, pick))
+        };
+        format!(
+            "hidden {} occluded {} active {} {}",
+            pair(|sight| sight.hidden),
+            pair(|sight| sight.occluded),
+            pair(|sight| sight.active),
+            machine()
+        )
+    }
+
+    fn fail(&self, error: String) -> BirthFailure {
+        BirthFailure {
+            error,
+            steps: self.account(),
+            seen: self.seen(),
+        }
+    }
+}
+
+/// A pane that was not born: the error the window shows, and the timed steps
+/// and what was seen, which only the window's log line says.
+pub(crate) struct BirthFailure {
+    pub(crate) error: String,
+    pub(crate) steps: String,
+    seen: String,
+}
+
+impl BirthFailure {
+    /// The window's log line for this failure.
+    pub(crate) fn line(&self, label: &str) -> String {
+        format!(
+            "Chromium pane {label} creation failed: {} ({}; {})",
+            self.error, self.steps, self.seen
+        )
+    }
+}
+
+/// Past this a birth that stood is written down too (t-169218): failures are
+/// rare, and a birth slowed by the same cause is likelier.
+const SLOW_BIRTH: Duration = Duration::from_secs(2);
+
+/// One line on the window's log, in the failure line's shape, for a birth that
+/// stood but took longer than [`SLOW_BIRTH`]; a quicker one writes nothing.
+fn note_slow_birth(local_data_root: &Path, label: &str, clock: &BirthClock) {
+    if clock.mark.duration_since(clock.born) > SLOW_BIRTH {
+        crate::note_window_event(
+            local_data_root,
+            &format!(
+                "Chromium pane {label} slow birth: ({}; {})",
+                clock.account(),
+                clock.seen()
+            ),
+        );
+    }
+}
+
+/// The initialization answers a birth asked for, all within `wait`, each one
+/// a step on `clock`; the last answer's word comes back.
+fn await_answers<T>(
+    clock: &mut BirthClock,
+    answers: &std::sync::mpsc::Receiver<Result<T, String>>,
+    wait: Duration,
+) -> Result<Option<T>, String> {
+    let deadline = Instant::now() + wait;
+    let mut last = None;
+    while clock.answered < clock.asked {
+        let answer = answers
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| "Chromium document initialization timed out".to_string())
             .and_then(|answer| answer);
-        if let Err(error) = result {
-            let _ = pane.close();
-            return Err(error);
+        clock.step(format_args!("answer {}", clock.answered + 1));
+        last = Some(answer?);
+        clock.answered += 1;
+    }
+    Ok(last)
+}
+
+pub(crate) fn create_pane(options: CreatePane) -> Result<BrowserPane, BirthFailure> {
+    let mut clock = BirthClock::new(
+        initialization_commands(
+            &options.initialization_scripts,
+            options.user_agent.as_deref(),
+        )
+        .len(),
+    );
+    // Renderer initialization acknowledgements need the main loop to remain free.
+    if crate::crumbs::is_main_thread() {
+        return Err(
+            clock.fail("Chromium pane creation must be requested off the UI thread".to_string())
+        );
+    }
+    let app = options.app.clone();
+    let label = options.label.clone();
+    let (ready, acknowledgements) = std::sync::mpsc::channel();
+    let (created, creation) = std::sync::mpsc::channel();
+    let begun = run_ui(&app, move || begin_create_pane(options, ready, created));
+    clock.step("ui");
+    clock.began = Some(begun.map_err(|error| clock.fail(error))?);
+    let born = creation
+        .recv_timeout(UI_WAIT)
+        .map_err(|_| "Chromium profile initialization timed out".to_string())
+        .and_then(|pane| pane);
+    clock.step("profile");
+    let pane = born.map_err(|error| clock.fail(error))?;
+    match await_answers(&mut clock, &acknowledgements, UI_WAIT) {
+        Ok(last) => clock.ended = last.flatten(),
+        Err(error) => {
+            clock.ended = pane
+                .close_after(|pane| Sight::of_browser(&pane.browser))
+                .ok()
+                .flatten();
+            clock.step("close");
+            return Err(clock.fail(error));
         }
     }
+    note_slow_birth(app.state::<AppState>().local_data_root(), &label, &clock);
     Ok(pane)
 }
 
@@ -1536,15 +1775,17 @@ fn download_rows(own: &str, opener: Option<&str>, blank: bool) -> (String, Optio
 
 struct PendingPaneCreation {
     options: CreatePane,
-    ready: std::sync::mpsc::Sender<Result<(), String>>,
+    ready: std::sync::mpsc::Sender<Result<Option<Sight>, String>>,
     created: std::sync::mpsc::Sender<Result<BrowserPane, String>>,
 }
 
+/// Starts a pane's birth, and says what Chromium will see of the pane as it is
+/// born (t-169218).
 fn begin_create_pane(
     options: CreatePane,
-    ready: std::sync::mpsc::Sender<Result<(), String>>,
+    ready: std::sync::mpsc::Sender<Result<Option<Sight>, String>>,
     created: std::sync::mpsc::Sender<Result<BrowserPane, String>>,
-) -> Result<(), String> {
+) -> Result<Sight, String> {
     // `begin_create_pane` runs on the main thread: the first pane starts the
     // engine right here, and nothing else does (low-spec 3).
     if !INITIALIZED.load(Ordering::Acquire) {
@@ -1558,6 +1799,8 @@ fn begin_create_pane(
         .get_window("main")
         .ok_or_else(|| "창이 없습니다".to_string())?;
     let parent_view = window.ns_view().map_err(|error| error.to_string())?;
+    // SAFETY: the main window's own view, on the main thread.
+    let seen = unsafe { Sight::of(parent_view.cast(), options.hidden) };
 
     let profile_cache = options
         .profile_cache
@@ -1617,7 +1860,7 @@ fn begin_create_pane(
     if let Some(pump) = PUMP.get() {
         pump.schedule(0);
     }
-    Ok(())
+    Ok(seen)
 }
 
 fn native_pane(
@@ -1715,7 +1958,7 @@ fn finish_popup(birth: PopupBirth, browser: &mut Browser, first_request: Arc<Fir
 
 fn finish_create_pane(
     options: CreatePane,
-    ready: std::sync::mpsc::Sender<Result<(), String>>,
+    ready: std::sync::mpsc::Sender<Result<Option<Sight>, String>>,
     browser: Browser,
 ) -> Result<BrowserPane, String> {
     let mut pane = native_pane(
@@ -2432,7 +2675,7 @@ wrap_dev_tools_message_observer! {
     impl DevToolsMessageObserver {
         fn on_dev_tools_method_result(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             message_id: i32,
             success: i32,
             result: Option<&[u8]>,
@@ -2449,7 +2692,9 @@ wrap_dev_tools_message_observer! {
             match pending.action {
                 Pending::Ready(callback) => {
                     let answer = if success == 1 {
-                        Ok(())
+                        // What the pane is as its answer comes: the last one
+                        // is where a birth that stands ends (t-169218).
+                        Ok(browser.as_deref().and_then(Sight::of_browser))
                     } else {
                         Err("Chromium document initialization was rejected".to_string())
                     };
@@ -2572,6 +2817,168 @@ mod tests {
         assert_eq!(commands[2].1["source"], "second()");
         assert_eq!(commands[3].1["userAgent"], "fixture-agent");
         assert_eq!(initialization_commands(&[], None).len(), 1);
+    }
+
+    /// A birth that runs out of time says on the window's log how many of its
+    /// answers came and the ms of every step (t-169015), while the error the
+    /// window shows stays the bare one.
+    #[test]
+    fn a_birth_that_runs_out_of_time_says_its_answers_and_the_ms_of_each_step() {
+        let (ready, answers) = std::sync::mpsc::channel();
+        let mut clock = BirthClock::new(3);
+        clock.step("ui");
+        clock.step("profile");
+        ready.send(Ok(())).unwrap();
+        let error = await_answers(&mut clock, &answers, Duration::from_millis(50)).unwrap_err();
+        clock.step("close");
+        let failure = clock.fail(error);
+        assert_eq!(failure.error, "Chromium document initialization timed out");
+        let steps = failure
+            .steps
+            .strip_prefix("answers 1/3; ")
+            .unwrap_or_else(|| panic!("no answer count: {:?}", failure.steps));
+        let timed: Vec<(&str, u128)> = steps
+            .split(", ")
+            .map(|step| {
+                let (name, ms) = step
+                    .strip_suffix(" ms")
+                    .and_then(|step| step.rsplit_once(' '))
+                    .unwrap_or_else(|| panic!("a step without its ms: {step:?}"));
+                (name, ms.parse().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            timed.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            ["ui", "profile", "answer 1", "answer 2", "close"]
+        );
+        assert!(
+            timed[3].1 >= 50,
+            "the step that ran out of time took it all: {timed:?}"
+        );
+    }
+
+    /// A birth that runs out of time also says what the window and the machine
+    /// were (t-169218): whether the pane counted as hidden, its window as
+    /// occluded and the app as in front, as the birth began and as it failed,
+    /// then the one-minute load, the memory pressure level and the swap in use.
+    #[test]
+    fn a_birth_that_runs_out_of_time_says_what_the_window_and_the_machine_were() {
+        let (ready, answers) = std::sync::mpsc::channel();
+        let mut clock = BirthClock::new(2);
+        clock.began = Some(Sight {
+            hidden: false,
+            occluded: true,
+            active: false,
+        });
+        clock.step("ui");
+        clock.step("profile");
+        ready
+            .send(Ok(Some(Sight {
+                hidden: false,
+                occluded: true,
+                active: false,
+            })))
+            .unwrap();
+        let error = await_answers(&mut clock, &answers, Duration::from_millis(50)).unwrap_err();
+        // As the close of a birth that failed reads it on the main thread.
+        clock.ended = Some(Sight {
+            hidden: true,
+            occluded: false,
+            active: true,
+        });
+        clock.step("close");
+        let line = clock.fail(error).line("browser-6");
+        println!("{line}");
+        assert!(
+            line.starts_with(
+                "Chromium pane browser-6 creation failed: \
+                 Chromium document initialization timed out (answers 1/2; ui "
+            ),
+            "{line}"
+        );
+        let seen = line
+            .strip_suffix(')')
+            .and_then(|line| line.rsplit_once("; "))
+            .map_or("", |(_, seen)| seen);
+        let words: Vec<&str> = seen.split(' ').collect();
+        assert_eq!(
+            words.get(..7),
+            Some(&["hidden", "0→1", "occluded", "1→0", "active", "0→1", "load"][..]),
+            "no window values on the line: {line}"
+        );
+        assert!(
+            words
+                .get(7)
+                .and_then(|load| load.split_once('.'))
+                .is_some_and(|(whole, tenth)| {
+                    whole.parse::<u32>().is_ok() && tenth.len() == 1 && tenth.parse::<u8>().is_ok()
+                }),
+            "the load is not one decimal: {line}"
+        );
+        assert_eq!(words.get(8), Some(&"pressure"), "{line}");
+        assert!(
+            matches!(words.get(9), Some(&("1" | "2" | "4"))),
+            "the pressure is not a kernel level: {line}"
+        );
+        assert_eq!(words.get(10), Some(&"swap"), "{line}");
+        assert!(
+            words.get(11).is_some_and(|mb| mb.parse::<u64>().is_ok())
+                && words.get(12..) == Some(&["MB"][..]),
+            "the swap is not whole MB: {line}"
+        );
+    }
+
+    /// A birth that stood but took longer than two seconds writes one line on
+    /// the window's log in the failure line's shape (t-169218); a quicker one
+    /// writes nothing.
+    #[test]
+    fn a_birth_slower_than_two_seconds_writes_one_slow_birth_line_and_a_quicker_one_none() {
+        let stand = |clock: &mut BirthClock| {
+            let (ready, answers) = std::sync::mpsc::channel();
+            clock.began = Some(Sight {
+                hidden: false,
+                occluded: true,
+                active: false,
+            });
+            clock.step("ui");
+            clock.step("profile");
+            ready
+                .send(Ok(Some(Sight {
+                    hidden: false,
+                    occluded: false,
+                    active: true,
+                })))
+                .unwrap();
+            clock.ended = await_answers(clock, &answers, Duration::from_secs(1))
+                .unwrap()
+                .flatten();
+        };
+        let root = tempfile::tempdir().unwrap();
+        let log = root.path().join(crate::system_runtime::WINDOW_LOG);
+        let mut quick = BirthClock::new(1);
+        stand(&mut quick);
+        note_slow_birth(root.path(), "browser-1", &quick);
+        assert!(!log.exists(), "a birth under two seconds wrote a line");
+        // A fake clock: this birth began 2.5 s before its first step.
+        let began = Instant::now()
+            .checked_sub(Duration::from_millis(2500))
+            .expect("a clock 2.5 s back");
+        let mut slow = BirthClock::since(began, 1);
+        stand(&mut slow);
+        note_slow_birth(root.path(), "browser-2", &slow);
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 1, "one slow birth, one line: {written:?}");
+        let line = lines[0].split_once(' ').map_or("", |(_, line)| line);
+        println!("{line}");
+        assert!(
+            line.starts_with("Chromium pane browser-2 slow birth: (answers 1/1; ui "),
+            "{line}"
+        );
+        assert!(
+            line.contains(" ms; hidden 0→0 occluded 1→0 active 0→1 load "),
+            "{line}"
+        );
     }
 
     #[test]
