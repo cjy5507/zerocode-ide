@@ -26,10 +26,14 @@
   Report folder. Created if missing; refused if it already holds a report.
 .PARAMETER SkipBuild
   Reuse an existing target directory without a separate build step.
+.PARAMETER PerfOnly
+  Skip the four functional test suites (already run by cargo verify) and
+  run only the two measurement gates (windows.perf and doors.launch).
 #>
 param(
   [string]$Out,
-  [switch]$SkipBuild
+  [switch]$SkipBuild,
+  [switch]$PerfOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -95,28 +99,37 @@ if (-not $SkipBuild) {
   }
 }
 
-# The platform-neutral halves and the core contract, on this host.
-$Core = Invoke-Logged "core contract tests" "cargo" @("test", "-p", "zerocode-core", "computer_use", "--", "--nocapture") $Log
-$Gates["core.contract"] = @{ passed = ($Core.ExitCode -eq 0); exitCode = $Core.ExitCode }
+if (-not $PerfOnly) {
+  # The platform-neutral halves and the core contract, on this host.
+  $Core = Invoke-Logged "core contract tests" "cargo" @("test", "-p", "zerocode-core", "computer_use", "--", "--nocapture") $Log
+  $Gates["core.contract"] = @{ passed = ($Core.ExitCode -eq 0); exitCode = $Core.ExitCode }
 
-$Neutral = Invoke-Logged "shell platform-neutral tests" "cargo" @("test", "-p", "zerocode-shell", "computer_use::", "--", "--skip", "computer_use::windows::tests", "--nocapture") $Log
-$Gates["shell.neutral"] = @{ passed = ($Neutral.ExitCode -eq 0); exitCode = $Neutral.ExitCode }
+  $Neutral = Invoke-Logged "shell platform-neutral tests" "cargo" @("test", "-p", "zerocode-shell", "computer_use::", "--", "--skip", "computer_use::windows::tests", "--nocapture") $Log
+  $Gates["shell.neutral"] = @{ passed = ($Neutral.ExitCode -eq 0); exitCode = $Neutral.ExitCode }
 
-# The agent doors as a PowerShell host really invokes them: the bare name
-# under the default (Restricted) execution policy must resolve to the .cmd
-# wrapper, never to a .ps1 the policy refuses. This is the M5 gate.
-$Doors = Invoke-Logged "door scripts under Restricted policy" "cargo" @("test", "-p", "zerocode-shell", "hooks::tests::the_bare_door_names_run_under_a_restricted_execution_policy", "--", "--nocapture") $Log
-$Gates["doors.restricted"] = @{ passed = ($Doors.ExitCode -eq 0); exitCode = $Doors.ExitCode }
+  # The agent doors as a PowerShell host really invokes them: the bare name
+  # under the default (Restricted) execution policy must resolve to the .cmd
+  # wrapper, never to a .ps1 the policy refuses. This is the M5 gate.
+  $Doors = Invoke-Logged "door scripts under Restricted policy" "cargo" @("test", "-p", "zerocode-shell", "hooks::tests::the_bare_door_names_run_under_a_restricted_execution_policy", "--", "--nocapture") $Log
+  $Gates["doors.restricted"] = @{ passed = ($Doors.ExitCode -eq 0); exitCode = $Doors.ExitCode }
 
-# The functional gate against the fixture window — serial, one thread.
-$Functional = Invoke-Logged "windows fixture tests" "cargo" @("test", "-p", "zerocode-shell", "computer_use::windows::tests", "--", "--test-threads=1", "--nocapture") $Log
-$Skipped = @([regex]::Matches($Functional.Text, "skipping ([^:]+):") | ForEach-Object { $_.Groups[1].Value })
-$Gates["windows.functional"] = @{
-  passed   = ($Functional.ExitCode -eq 0)
-  exitCode = $Functional.ExitCode
-  skipped  = $Skipped
-  partial  = ($Skipped.Count -gt 0)
-  note     = if ($Skipped.Count -gt 0) { "tests needing the fixture in the foreground stepped aside; foreground-dependent axes are not proved by this run" } else { "" }
+  # The functional gate against the fixture window — serial, one thread.
+  $Functional = Invoke-Logged "windows fixture tests" "cargo" @("test", "-p", "zerocode-shell", "computer_use::windows::tests", "--", "--test-threads=1", "--nocapture") $Log
+  $Skipped = @([regex]::Matches($Functional.Text, "skipping ([^:]+):") | ForEach-Object { $_.Groups[1].Value })
+  $Gates["windows.functional"] = @{
+    passed   = ($Functional.ExitCode -eq 0)
+    exitCode = $Functional.ExitCode
+    skipped  = $Skipped
+    partial  = ($Skipped.Count -gt 0)
+    note     = if ($Skipped.Count -gt 0) { "tests needing the fixture in the foreground stepped aside; foreground-dependent axes are not proved by this run" } else { "" }
+  }
+} else {
+  $Skipped = @()
+  $Gates["functional.reused"] = @{
+    passed                     = $true
+    functionalReusedFromVerify = $true
+    note                       = "core.contract, shell.neutral, doors.restricted, and windows.functional skipped via -PerfOnly (already run by cargo verify)"
+  }
 }
 
 # The measured baseline.

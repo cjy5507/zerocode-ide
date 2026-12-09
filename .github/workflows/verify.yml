@@ -84,7 +84,14 @@ jobs:
 
       - if: matrix.shard == 'browser'
         run: npm ci
-      - if: matrix.shard == 'browser'
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        if: matrix.shard == 'browser'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ matrix.os == 'macos-latest' && '~/Library/Caches/ms-playwright' || '~/AppData/Local/ms-playwright' }}
+          key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json') }}
+      - if: matrix.shard == 'browser' && steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install chromium
 
       # The same gate a developer runs: the recipes the justfile's `verify`
@@ -175,17 +182,16 @@ jobs:
           if-no-files-found: warn
           path: ${{ runner.temp }}/window-suite-times.json
 
-      # The Windows Computer Use provider, proved against its own disposable
-      # fixture window and measured (N=20, p50/p95 per axis). The report
-      # names every test that stepped aside because the runner's desktop
-      # would not foreground the fixture, so a green here is only ever as
-      # wide as the JSON says. `just verify` above already ran the same
-      # tests once; this pass keeps the measured numbers as an artifact. It
-      # runs with the cargo shard, whose shell tests built what it measures.
+      # The Windows Computer Use provider, measured against its own disposable
+      # fixture window (N=20, p50/p95 per axis) and CLI door launch overhead.
+      # `just verify` above already ran the four functional test suites, so
+      # `-PerfOnly` skips re-running them and records only the measured
+      # baseline and any foreground skips as an artifact. It runs with the
+      # cargo shard, whose shell tests built what it measures.
       - name: Windows Computer Use acceptance
-        if: matrix.os == 'windows-latest' && matrix.shard == 'cargo'
+        if: matrix.os == 'windows-latest' && matrix.shard == 'cargo' && (steps.verify.outcome == 'success' || steps.judge.outcome == 'success')
         shell: pwsh
-        run: ./scripts/computer-use-windows-acceptance.ps1 -Out "$env:RUNNER_TEMP/computer-use-acceptance" -SkipBuild
+        run: ./scripts/computer-use-windows-acceptance.ps1 -Out "$env:RUNNER_TEMP/computer-use-acceptance" -SkipBuild -PerfOnly
 
       - name: Upload Windows Computer Use acceptance report
         if: always() && matrix.os == 'windows-latest' && matrix.shard == 'cargo'
@@ -295,6 +301,12 @@ jobs:
   # The six deterministic workflow judges are required before packaging.
   # Timing and heap samples remain observations; no timing threshold is used.
   quality-baseline:
+    # quality-baseline requires macOS `/usr/bin/heap`. Starting it after
+    # zo-ide-verify caps initial concurrent macos-latest jobs per run at 3
+    # (avoiding the 4th-job queue stall while still finishing before
+    # `verify (macos-latest, cargo)`) and skips burning 15 min when
+    # zo-ide-verify fails.
+    needs: [zo-ide-verify]
     # 2026-10-01..10-10 finished jobs peaked at 15.97 min; allow 50% headroom.
     timeout-minutes: 25
     runs-on: macos-latest
@@ -315,7 +327,14 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx playwright install chromium
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('package-lock.json') }}
+      - if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install chromium
       - run: python3 fixtures/quality-baseline/tests/judges.py
       - run: just baseline --lane a --repeat 2
       - name: Upload workflow quality release evidence
