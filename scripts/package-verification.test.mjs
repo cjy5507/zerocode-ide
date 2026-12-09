@@ -66,19 +66,12 @@ test("the browser legs keep each window suite's time", { skip: workflowLeftOut }
   assert.equal(upload.with["retention-days"], 14);
 });
 
-test("quality-baseline waits for zo-ide-verify to cap concurrent macos-latest jobs at 3", { skip: workflowLeftOut }, async () => {
-  const { jobs } = parse(await readFile(WORKFLOW, "utf8"));
-  const needs = [jobs["quality-baseline"].needs ?? []].flat();
-  assert(needs.includes("zo-ide-verify"), "quality-baseline must wait for zo-ide-verify");
-  assert.equal(jobs["zo-ide-verify"].needs, undefined, "zo-ide-verify still starts immediately");
-});
-
-test("the Windows Computer Use acceptance step passes -SkipBuild -PerfOnly", { skip: workflowLeftOut }, async () => {
+test("the Windows Computer Use acceptance step passes -SkipBuild -SkipVerifiedUnits", { skip: workflowLeftOut }, async () => {
   const { steps } = parse(await readFile(WORKFLOW, "utf8")).jobs.verify;
   const acceptance = steps.find(step => String(step.run ?? "").includes("computer-use-windows-acceptance.ps1"));
   assert(acceptance, "verify must run computer-use-windows-acceptance.ps1");
   assert.match(acceptance.run, /-SkipBuild\b/);
-  assert.match(acceptance.run, /-PerfOnly\b/);
+  assert.match(acceptance.run, /-SkipVerifiedUnits\b/);
   assert.equal(
     acceptance.if,
     "matrix.os == 'windows-latest' && matrix.shard == 'cargo' && (steps.verify.outcome == 'success' || steps.judge.outcome == 'success')",

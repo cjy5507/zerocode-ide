@@ -184,14 +184,14 @@ jobs:
 
       # The Windows Computer Use provider, measured against its own disposable
       # fixture window (N=20, p50/p95 per axis) and CLI door launch overhead.
-      # `just verify` above already ran the four functional test suites, so
-      # `-PerfOnly` skips re-running them and records only the measured
-      # baseline and any foreground skips as an artifact. It runs with the
-      # cargo shard, whose shell tests built what it measures.
+      # `-SkipVerifiedUnits` skips the three unit suites already run by
+      # `just verify` above, while keeping `windows.functional` (so any
+      # foreground-axis skips stay recorded honestly in the JSON) plus the
+      # perf baseline and door-launch measurements as an artifact.
       - name: Windows Computer Use acceptance
         if: matrix.os == 'windows-latest' && matrix.shard == 'cargo' && (steps.verify.outcome == 'success' || steps.judge.outcome == 'success')
         shell: pwsh
-        run: ./scripts/computer-use-windows-acceptance.ps1 -Out "$env:RUNNER_TEMP/computer-use-acceptance" -SkipBuild -PerfOnly
+        run: ./scripts/computer-use-windows-acceptance.ps1 -Out "$env:RUNNER_TEMP/computer-use-acceptance" -SkipBuild -SkipVerifiedUnits
 
       - name: Upload Windows Computer Use acceptance report
         if: always() && matrix.os == 'windows-latest' && matrix.shard == 'cargo'
@@ -301,12 +301,6 @@ jobs:
   # The six deterministic workflow judges are required before packaging.
   # Timing and heap samples remain observations; no timing threshold is used.
   quality-baseline:
-    # quality-baseline requires macOS `/usr/bin/heap`. Starting it after
-    # zo-ide-verify caps initial concurrent macos-latest jobs per run at 3
-    # (avoiding the 4th-job queue stall while still finishing before
-    # `verify (macos-latest, cargo)`) and skips burning 15 min when
-    # zo-ide-verify fails.
-    needs: [zo-ide-verify]
     # 2026-10-01..10-10 finished jobs peaked at 15.97 min; allow 50% headroom.
     timeout-minutes: 25
     runs-on: macos-latest
