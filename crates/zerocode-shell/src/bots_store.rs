@@ -658,9 +658,11 @@ pub(crate) fn create_channel(
 
 /// The person changes what a room carries: its name when they give one, its
 /// topic, and which bots talk in it and in what order (the first is the chair).
-/// Only the person's hand does it; every member must be a bot in `known_bot_ids`,
-/// each once, at most [`MAX_ROOM_MEMBERS`]; the room must already exist. Nothing is
-/// written unless every part is accepted.
+/// Only the person's hand does it; the members are each listed once, at most
+/// [`MAX_ROOM_MEMBERS`], and one that is not in `known_bot_ids` — a bot deleted
+/// since the room was set up — drops out, so a deleted member never keeps the
+/// rest from being saved; the room must already exist. Nothing is written
+/// unless every part is accepted.
 ///
 /// # Errors
 /// [`zerocode_core::bots::BotsError::HumanHandRequired`] for any other hand, or
@@ -685,13 +687,11 @@ pub(crate) fn update_channel_meta(
             "invalid room members: at most {MAX_ROOM_MEMBERS} bots may talk in one room"
         ));
     }
-    let members = clean_members(member_bot_ids.to_vec());
+    let mut members = clean_members(member_bot_ids.to_vec());
     if members.len() != member_bot_ids.len() {
         return Err("invalid room members: a bot id is malformed or listed twice".to_string());
     }
-    if let Some(unknown) = members.iter().find(|id| !known_bot_ids.contains(id)) {
-        return Err(format!("invalid room members: bot `{unknown}` not found"));
-    }
+    members.retain(|id| known_bot_ids.contains(id));
     let _writer = CHANNELS_META_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1409,6 +1409,71 @@ mod tests {
     }
 
     #[test]
+    fn a_member_bot_that_was_deleted_drops_out_of_the_room_and_never_blocks_its_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let room = create_channel(dir.path(), "review", 1_000).expect("create");
+        let three = ids(&["planner", "critic", "writer"]);
+        update_channel_meta(
+            dir.path(),
+            TurnHand::Person,
+            &room.id,
+            None,
+            "launch order",
+            &three,
+            &three,
+        )
+        .expect("a room of three");
+
+        // `critic` is deleted: the room still lists it, and the person's next save carries it back.
+        let alive = ids(&["planner", "writer"]);
+        let saved = update_channel_meta(
+            dir.path(),
+            TurnHand::Person,
+            &room.id,
+            None,
+            "launch order, second try",
+            &three,
+            &alive,
+        )
+        .expect("a deleted member must not wedge the room's settings");
+        assert_eq!(
+            saved.member_bot_ids, alive,
+            "the deleted bot is dropped, the order kept"
+        );
+        assert_eq!(saved.topic.as_deref(), Some("launch order, second try"));
+        assert_eq!(
+            room_discussion(dir.path(), &room.id),
+            (saved.topic.clone(), alive.clone()),
+            "and it is dropped from what the file keeps"
+        );
+
+        // Every member gone leaves a room of no bots, and a bot listed twice is still refused.
+        let emptied = update_channel_meta(
+            dir.path(),
+            TurnHand::Person,
+            &room.id,
+            None,
+            "",
+            &three,
+            &[],
+        )
+        .expect("no member left");
+        assert!(emptied.member_bot_ids.is_empty());
+        assert!(
+            update_channel_meta(
+                dir.path(),
+                TurnHand::Person,
+                &room.id,
+                None,
+                "",
+                &ids(&["planner", "planner"]),
+                &alive
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn a_room_update_from_any_hand_but_the_persons_or_with_a_bad_part_writes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let room = create_channel(dir.path(), "review", 1_000).expect("create");
@@ -1425,14 +1490,6 @@ mod tests {
         let too_many: Vec<String> = (0..=MAX_ROOM_MEMBERS).map(|n| format!("bot-{n}")).collect();
         let everyone: Vec<String> = too_many.clone();
         for (what, name, topic, members, known_ids, room_id) in [
-            (
-                "a bot that does not exist",
-                None,
-                "t",
-                ids(&["planner", "ghost"]),
-                known.clone(),
-                room.id.as_str(),
-            ),
             (
                 "a bot listed twice",
                 None,

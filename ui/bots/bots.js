@@ -1368,10 +1368,18 @@
     } catch (err) {
       if (state.activeChannelId === channel_id) dom.compileInfo.textContent = plainError(err);
     } finally {
-      clearChannelStream(channel_id);
+      endChannelStream(channel_id);
       state.roundActions.delete(channel_id);
       syncSendButtonState();
     }
+  }
+
+  /* Draws the buttons of `host` anew and puts the keyboard back on the one it stood on, so a press that redraws its own
+   * button does not drop the person's place to the page. */
+  function replaceKeepingFocus(host, buttons) {
+    const stood = host.contains(document.activeElement) ? document.activeElement.dataset.botId : null;
+    host.replaceChildren(buttons);
+    if (stood) host.querySelector(`[data-bot-id="${CSS.escape(stood)}"]`)?.focus();
   }
 
   /* The room's header: its topic in a line, and its bots as chips — the first is the chair, and pressing another
@@ -1414,7 +1422,7 @@
       }
       chips.appendChild(chip);
     });
-    dom.roomMembers.replaceChildren(chips);
+    replaceKeepingFocus(dom.roomMembers, chips);
   }
 
   /* Saves what a room carries; what the change leaves out stays as it was. */
@@ -1425,7 +1433,7 @@
       channel_id,
       display_name: change.display_name ?? null,
       topic: change.topic ?? room?.topic ?? "",
-      member_bot_ids: change.member_bot_ids ?? room?.member_bot_ids ?? [],
+      member_bot_ids: change.member_bot_ids ?? roomMembers(channel_id).map((bot) => bot.id),
     }, ev);
     rememberChannel(saved);
     renderChannels();
@@ -1465,7 +1473,7 @@
       });
       picks.appendChild(pick);
     }
-    dom.roomPicks.replaceChildren(picks);
+    replaceKeepingFocus(dom.roomPicks, picks);
   }
 
   function setRoomSettingsOpen(open) {
@@ -1475,7 +1483,7 @@
     const room = state.rooms.get(state.activeChannelId);
     dom.roomNameInput.value = state.channelNames.get(state.activeChannelId) ?? "";
     dom.roomTopicInput.value = room?.topic ?? "";
-    state.roomDraft = [...(room?.member_bot_ids ?? [])];
+    state.roomDraft = roomMembers().map((bot) => bot.id);
     renderRoomPicks();
     showRoomHint("");
     dom.roomTopicInput.focus();

@@ -19,7 +19,8 @@
  *    runtime sends them, in a relay of two bots, and when the send ends before the frame of its events), one streaming tick of
  *    a 20,000-character reply
  * 12. 1.1.202 slice 2: a room's topic and member chips (the first is the chair), what a send costs said before it is sent,
- *    a tag answering alone, the conclusion card, a bot standing aside, `+1 round`, and the person-only room commands
+ *    a tag answering alone, the conclusion card, a bot standing aside, `+1 round` (its conclusion told when it arrives), a
+ *    deleted member that does not block the room's settings, the keyboard kept on a pressed chip, and the person-only room commands
  *
  *   node ui/tests/bots.mjs
  *   BOTS_SHOTS_ONLY=<name> node ui/tests/bots.mjs   (only the two pictures of the discussion scene, <name>-{dark,light}-ko.png)
@@ -2510,6 +2511,120 @@ async function checkDiscussion(page, baseUrl) {
     expect(refused.bots_update_channel_meta === "human_hand_required" && refused.bots_discussion_round === "human_hand_required", `discussion: both room commands are person-only: ${JSON.stringify(refused)}`);
   }, scene);
 
+  /* A tag in a room that discusses is one bot's to answer: what the line says is what runs, however many are tagged. */
+  await stageB2Case(page, baseUrl, "discussion: a tag runs one bot alone and the cost line says so", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await enter(composer, "@문서봇 @디자이너 한마디씩 해 주세요");
+    await composer.press("Escape");
+    const said = (await cost.textContent()).trim();
+    expect(said === "@문서봇 단독 1턴 (방 토론 미실행)" && !said.includes("디자이너") && !said.includes("최대"), `discussion: two tags run the first alone, and the line says it: ${said}`);
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
+    const sent = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs);
+    expect(sent.bot_id === "bot-writer" && sent.channel_id === "ch-main", `discussion: two tags send to the first tagged bot only: ${JSON.stringify(sent)}`);
+    expect(await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message) === 1, "discussion: one send, one turn");
+  }, scene);
+
+  /* A member bot deleted from the room must not wedge the room's settings: the form shows the bots that exist, and what
+   * it saves is only those. */
+  await stageB2Case(page, baseUrl, "discussion: a deleted member does not block saving the room's settings", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.locator(".bots-item", { hasText: "문서봇" }).click();
+    await page.locator("#btn-delete-bot").click();
+    await page.locator("#btn-delete-bot").click();
+    await page.waitForFunction(() => (window.__TEST_STATE__.counts.bots_delete || 0) === 1);
+    await page.waitForFunction(() => document.querySelectorAll("#room-members .bots-room-chip").length === 2);
+    await page.locator("#btn-room-settings").click();
+    await page.locator("#room-settings").waitFor();
+    const picks = page.locator("#room-picks .bots-room-chip");
+    expect((await picks.allTextContents()).join("|") === "1 · 기획봇|2 · 디자이너|Studio Bot", `discussion: the form shows the members that exist: ${(await picks.allTextContents()).join("|")}`);
+    await picks.nth(2).click();
+    expect((await picks.nth(2).textContent()) === "3 · Studio Bot", `discussion: the next pick is the third, with no number skipped: ${await picks.nth(2).textContent()}`);
+    await picks.nth(2).click();
+    await page.locator("#room-topic-input").fill("출시 일정");
+    await page.locator("#btn-room-save").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_update_channel_meta === 1);
+    const saved = await page.evaluate(() => window.__TEST_STATE__.metaCalls[0]);
+    expect(saved.member_bot_ids.join() === "bot-research,bot-reviewer" && saved.topic === "출시 일정", `discussion: the save carries only the bots that exist: ${JSON.stringify(saved)}`);
+    await page.locator("#room-settings").waitFor({ state: "hidden" });
+    expect(await page.locator("#room-settings-hint").isHidden() && (await page.locator("#room-topic").textContent()) === "출시 일정", "discussion: the settings were saved, with no refusal");
+    // Pressing a chip saves the room too, and it too carries only the bots that exist.
+    await page.locator("#room-members .bots-room-chip").nth(1).click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_update_channel_meta === 2);
+    const promoted = await page.evaluate(() => window.__TEST_STATE__.metaCalls[1]);
+    expect(promoted.member_bot_ids.join() === "bot-reviewer,bot-research", `discussion: promoting after a deletion saves only the bots that exist: ${JSON.stringify(promoted)}`);
+  }, scene);
+
+  /* The round's call can end before the frame that draws the chair's conclusion: the end is still told, once. */
+  await stageB2Case(page, baseUrl, "discussion: +1 round leaves the conclusion's arrival to be told", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.holdRound = true;
+      const region = document.getElementById("live-stream-status");
+      window.__told = [];
+      new MutationObserver(() => window.__told.push(region.textContent)).observe(region, { childList: true, characterData: true, subtree: true });
+    });
+    await more.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_discussion_round === 1);
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working" }));
+    await frames();
+    const ended = await page.evaluate(async () => {
+      const state = window.__TEST_STATE__;
+      const real = window.requestAnimationFrame;
+      const held = [];
+      window.requestAnimationFrame = (run) => held.push(run);
+      try {
+        const at = Date.now();
+        state.deltaListener({ kind: "bot_mood", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", live_text: null, message: null });
+        state.deltaListener({
+          kind: "peer_reply", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", live_text: null,
+          message: { seq: at, channel_id: "ch-main", sender_id: "bot-research", kind: "discussion_conclusion", text: "CONCLUSION: 끝냈어요.", reply_to_seq: 1, created_at_ms: at },
+        });
+        state.releaseRound();
+        const button = document.getElementById("btn-more-round");
+        for (let n = 0; n < 200 && button.getAttribute("aria-busy") === "true"; n += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+        return button.getAttribute("aria-busy") !== "true" && held.length > 0;
+      } finally {
+        window.requestAnimationFrame = real;
+        for (const run of held) real(run);
+      }
+    });
+    expect(ended, "discussion: the round's call ended while the frame of the conclusion's event was still to come");
+    await frames(); await frames();
+    const told = await page.evaluate(() => window.__told.slice());
+    expect(JSON.stringify(told) === JSON.stringify(["기획봇 쓰는 중…", "기획봇의 응답이 도착했습니다"]), `discussion: +1 round tells the conclusion arrived, and wipes nothing: ${JSON.stringify(told)}`);
+    expect(await streamIsGone(page.locator("#live-stream-banner")), "discussion: and the bubble is gone");
+  }, scene);
+
+  /* A press on a chip or a pick redraws its button: the keyboard must still be on it afterwards. */
+  await stageB2Case(page, baseUrl, "discussion: the keyboard stays on a chip or a pick after it is pressed", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    const standing = () => page.evaluate(() => {
+      const node = document.activeElement;
+      return { bot: node?.dataset?.botId ?? null, chip: Boolean(node?.closest?.("#room-members")), pick: Boolean(node?.closest?.("#room-picks")), pressed: node?.getAttribute?.("aria-pressed") ?? null, chair: Boolean(node?.classList?.contains("is-chair")), tag: node?.tagName ?? null };
+    });
+    await chips.nth(2).focus();
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_update_channel_meta === 1);
+    await page.waitForFunction(() => document.querySelector("#room-members .bots-room-chip")?.textContent.includes("문서봇"));
+    await frames();
+    const promoted = await standing();
+    expect(promoted.tag === "BUTTON" && promoted.bot === "bot-writer" && promoted.chip && promoted.chair, `discussion: the keyboard stays on the chip it promoted: ${JSON.stringify(promoted)}`);
+
+    await page.locator("#btn-room-settings").click();
+    await page.locator("#room-settings").waitFor();
+    const picks = page.locator("#room-picks .bots-room-chip");
+    await picks.nth(1).focus();
+    await page.keyboard.press("Space");
+    await frames();
+    const off = await standing();
+    expect(off.tag === "BUTTON" && off.bot === "bot-reviewer" && off.pick && off.pressed === "false", `discussion: the keyboard stays on a pick it took out: ${JSON.stringify(off)}`);
+    await page.keyboard.press("Space");
+    await frames();
+    const on = await standing();
+    expect(on.tag === "BUTTON" && on.bot === "bot-reviewer" && on.pick && on.pressed === "true", `discussion: and on the pick it put back: ${JSON.stringify(on)}`);
+  }, scene);
+
   await stageB2Case(page, baseUrl, "discussion: five languages", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     for (const locale of ["en", "es", "ja", "zh", "ko"]) {
@@ -3423,8 +3538,9 @@ async function main() {
             (state.metaCalls ??= []).push({ ...args, hand });
             if (/[\u0000-\u001f\u007f]/.test(args.topic) || args.topic.length > 120) throw "invalid room topic: it must be one line of at most 120 characters";
             const known = state.bootstrap.registry.bots.map((bot) => bot.id);
-            const ids = args.member_bot_ids;
-            if (ids.length > 6 || new Set(ids).size !== ids.length || ids.some((id) => !known.includes(id))) throw "invalid room members: a bot was not found";
+            // A member that was deleted drops out of the room; the rest is kept in its order.
+            const ids = args.member_bot_ids.filter((id) => known.includes(id));
+            if (ids.length > 6 || new Set(ids).size !== ids.length) throw "invalid room members: a bot is listed twice or there are too many";
             const rooms = (state.bootstrap.channel_infos ??= []);
             let room = rooms.find((kept) => kept.id === args.channel_id);
             if (!room) rooms.push((room = { id: args.channel_id, display_name: null, topic: null, member_bot_ids: [] }));

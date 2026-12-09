@@ -1597,6 +1597,14 @@ fn a_rooms_discussion_widens_the_one_relay_guard_and_starts_nothing_on_its_own()
             .contains("hand != TurnHand::Person"),
         "an extra round starts by the person's hand alone"
     );
+    assert!(
+        block_after(&runtime, "pub(crate) fn cancel_turn(").contains("chain_waits_after("),
+        "a Stop between two turns of a chain ends the chain, so the next turn never begins"
+    );
+    assert!(
+        block_after(&runtime, "fn run_relay_window(").contains("let_chair_conclude("),
+        "the chair's conclusion is no bot answering itself when every other member stood aside"
+    );
 
     let code = shipped_bots_cmd();
     assert!(
@@ -1629,6 +1637,10 @@ fn a_rooms_discussion_widens_the_one_relay_guard_and_starts_nothing_on_its_own()
     assert!(
         human.contains("start_discussion_after_turn(") && human.contains("start_relay_after_turn("),
         "the first turn opens the discussion's window, or the relay's when a bot was tagged"
+    );
+    assert!(
+        human.contains("peer_hops_after_reply(") && !human.contains("relay_hops_from_mentions("),
+        "a tag in a room that discusses asks no peer: the relay's hops come through the one helper that knows it"
     );
 
     let store = shipped_source(BOTS_STORE);
