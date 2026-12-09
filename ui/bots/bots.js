@@ -501,6 +501,13 @@
       [/ROLE\.md size .* exceeds limit/i, () => t("bots.errRoleLong", "역할이 너무 깁니다. 줄인 뒤 저장하세요.")],
       [/routine interval .* below minimum/i, () => t("bots.errRoutineShort", "반복 간격은 15분 이상이어야 합니다.")],
       [/routine capacity exceeded/i, () => t("bots.errRoutineLimit", "루틴을 더 만들 수 없습니다. 쓰지 않는 루틴을 지운 뒤 다시 시도하세요.")],
+      // What the form's own fields can be refused for (core `BotsError`): each says which field to fix and how.
+      [/invalid bot endpoint.*too long/i, () => t("bots.errEndpointLong", "끝점 주소나 모델 이름이 너무 깁니다. 줄여서 다시 입력하세요.")],
+      [/invalid bot endpoint.*model/i, () => t("bots.errEndpointModel", "끝점의 모델 이름을 확인하세요. 비워 둘 수 없고, 공백이나 주소(://)가 들어 있으면 안 됩니다.")],
+      [/invalid bot endpoint/i, () => t("bots.errEndpointAddress", "끝점 주소를 확인하세요. http:// 또는 https://로 시작하는 전체 주소여야 합니다 (예: http://127.0.0.1:11434/v1).")],
+      [/invalid bot id/i, () => t("bots.errBotId", "봇 ID는 영문 소문자나 숫자로 시작하고, 소문자·숫자·-·_만 써서 48자까지 쓸 수 있습니다.")],
+      [/invalid bot name/i, () => t("bots.errBotName", "봇 이름이 비어 있거나 너무 깁니다. 64바이트(영문 64자, 한글 약 21자) 안으로 줄여 주세요.")],
+      [/invalid binding model/i, () => t("bots.errBindingModel", "모델을 확인하세요. 비워 둘 수 없고, 끝점 봇은 끝점에 적은 모델 이름과 같아야 합니다.")],
     ].find(([pattern]) => pattern.test(words));
     return known ? known[1]() : t("bots.errGeneric", "처리하지 못했습니다. 잠시 뒤에 다시 시도하세요.");
   }
@@ -2070,7 +2077,27 @@
     });
   }
 
+  /* A link in a bot's reply opens in the person's own browser, and only by the person's own press: what a bot writes
+   * never opens an address by itself. The window never navigates away whatever was pressed, and an address that is not
+   * http or https opens nowhere. */
+  function openBotLink(ev) {
+    const link = ev.target instanceof Element ? ev.target.closest("a.bots-md-link") : null;
+    if (!link || !dom.viewport.contains(link)) return;
+    ev.preventDefault();
+    if (!ev.isTrusted || ev.type !== "click") return;
+    let url;
+    try {
+      url = new URL(link.getAttribute("href") ?? "");
+    } catch {
+      return;
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") return;
+    invokeCmd("open_url", { url: url.href }).catch((err) => console.warn("open_url failed:", errorWords(err)));
+  }
+
   function wireEvents() {
+    dom.viewport.addEventListener("click", openBotLink);
+    dom.viewport.addEventListener("auxclick", openBotLink);
     document.addEventListener("visibilitychange", () => {
       document.documentElement.dataset.windowHidden = String(document.hidden);
       if (document.hidden) return;

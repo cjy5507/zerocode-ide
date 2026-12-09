@@ -444,7 +444,7 @@ async function checkBotMarkdown(page, baseUrl) {
       const table = node.querySelector("table");
       const strong = all("strong").find((el) => el.textContent === "\"고치지 않았다\"");
       return {
-        heading: node.querySelector("h2")?.textContent,
+        heading: node.querySelector("h3")?.textContent,
         tableInScroller: Boolean(table && table.parentElement === wrap),
         headCells: texts("thead th").slice(0, 2),
         bodyRows: table.querySelectorAll("tbody tr").length,
@@ -473,7 +473,7 @@ async function checkBotMarkdown(page, baseUrl) {
         xss: window.__xss,
       };
     });
-    expect(facts.heading === "정리 결과", `audit item 1: a heading must be an h2, got ${JSON.stringify(facts.heading)}`);
+    expect(facts.heading === "정리 결과", `audit item 1: a ## heading must be an h3, one level below the window's h1 and h2, got ${JSON.stringify(facts.heading)}`);
     expect(facts.tableInScroller && facts.headCells.join("|") === "항목|내용" && facts.bodyRows === 2, `audit item 1: a GFM table must be a table inside its own scroll box: ${JSON.stringify(facts)}`);
     expect(facts.centered === "center", `audit item 1: a table column's alignment must follow its separator row, got ${facts.centered}`);
     expect(facts.strongTexts.filter((words) => words === "\"고치지 않았다\"").length === 2 && facts.cjkTail && facts.strongTexts.includes("정상"), `audit item 1: bold before a Korean particle must close as <strong>: ${JSON.stringify(facts.strongTexts)}`);
@@ -1177,6 +1177,153 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
 /* The isolated `zo_endpoint` provider (Stage C-2): a bot that names its own endpoint takes an address, a model name
  * and an optional key, and no account; its key is kept and removed only by the person's own press; and an endpoint
  * that did not answer is told by its host in the person's language. The fixture bot is `bot-local`, with a key kept. */
+/* 1.1.202: a link in a bot's reply opens outside the window by the person's own press alone, a bot's headings stay
+ * below the window's one h1, and a form field the backend refused is told in plain words, in every language. */
+const LINK_REPLY = [
+  "# 하나",
+  "",
+  "###### 여섯",
+  "",
+  "[문서](https://example.com/docs) 와 [위험](javascript:alert(1)) 와 [파일](file:///etc/hosts)",
+].join("\n");
+
+/* What each refusal of the backend is told as in Korean (the source words the window keeps beside its markup); the
+ * other four languages are read from their catalogs. */
+const FIELD_REFUSALS = [
+  { key: "bots.errEndpointAddress", backend: "invalid bot endpoint: bot base URL must be HTTP(S) with an explicit host and no credentials, query, or fragment", ko: "끝점 주소를 확인하세요. http:// 또는 https://로 시작하는 전체 주소여야 합니다 (예: http://127.0.0.1:11434/v1)." },
+  { key: "bots.errEndpointModel", backend: "invalid bot endpoint: invalid bot model ID", ko: "끝점의 모델 이름을 확인하세요. 비워 둘 수 없고, 공백이나 주소(://)가 들어 있으면 안 됩니다." },
+  { key: "bots.errEndpointLong", backend: "invalid bot endpoint: the endpoint address is too long", ko: "끝점 주소나 모델 이름이 너무 깁니다. 줄여서 다시 입력하세요." },
+  { key: "bots.errBotId", backend: "invalid bot id `Bad Id`", ko: "봇 ID는 영문 소문자나 숫자로 시작하고, 소문자·숫자·-·_만 써서 48자까지 쓸 수 있습니다." },
+  { key: "bots.errBotName", backend: "invalid bot name ``", ko: "봇 이름이 비어 있거나 너무 깁니다. 64바이트(영문 64자, 한글 약 21자) 안으로 줄여 주세요." },
+  { key: "bots.errBindingModel", backend: "invalid binding model ``", ko: "모델을 확인하세요. 비워 둘 수 없고, 끝점 봇은 끝점에 적은 모델 이름과 같아야 합니다." },
+];
+
+async function catalogWords(locale) {
+  const source = await readFile(join(UI_ROOT, `shell-i18n-${locale}.js`), "utf8");
+  let words = {};
+  runInNewContext(source, { registerI18nCatalog: (_code, table) => { words = table; } });
+  return words;
+}
+
+async function checkLinksAndFieldRefusals(page, baseUrl) {
+  const modal = page.locator("#bot-modal");
+  const composer = page.locator("#composer-input");
+  const opened = () => page.evaluate(() => window.__TEST_STATE__.openedUrls ?? []);
+
+  await stageB2Case(page, baseUrl, "a link opens outside the window by a trusted press alone; a bot's headings stay below the h1", async () => {
+    await page.evaluate((text) => { window.__TEST_STATE__.nextBotReply = text; }, LINK_REPLY);
+    await composer.fill("링크가 든 답을 주세요");
+    await page.locator("#btn-send").click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    const reply = page.locator(".bots-msg-text.bots-md").last();
+    const link = reply.locator("a.bots-md-link");
+    await link.first().waitFor();
+    expect(await link.count() === 1 && await link.getAttribute("href") === "https://example.com/docs",
+      "1.1.202 links: only the https address is a link; javascript: and file: stay words");
+
+    const heads = await reply.evaluate((node) => ({
+      h1: node.querySelectorAll("h1").length,
+      h2: node.querySelector("h2")?.textContent,
+      h6: node.querySelector("h6")?.textContent,
+      page: document.querySelectorAll("h1").length,
+    }));
+    expect(heads.h1 === 0 && heads.h2 === "하나" && heads.h6 === "여섯" && heads.page === 1,
+      `1.1.202 links: # is an h2 and ###### an h6, so the window keeps its one h1: ${JSON.stringify(heads)}`);
+
+    // A press a script makes opens nothing, and the window does not navigate.
+    const synthetic = await link.evaluate((anchor) => {
+      const press = new MouseEvent("click", { bubbles: true, cancelable: true });
+      anchor.dispatchEvent(press);
+      return { trusted: press.isTrusted, prevented: press.defaultPrevented };
+    });
+    expect(!synthetic.trusted && synthetic.prevented && (await opened()).length === 0,
+      `1.1.202 links: a click a script makes must open nothing and be refused its default: ${JSON.stringify(synthetic)}`);
+
+    // The person's own press opens the address, once, in their browser: no window of this one's.
+    const windows = [];
+    const onPage = (opened) => windows.push(opened.url());
+    page.context().on("page", onPage);
+    const before = page.url();
+    await link.click();
+    await page.waitForFunction(() => (window.__TEST_STATE__.openedUrls ?? []).length === 1);
+    page.context().off("page", onPage);
+    expect(JSON.stringify(await opened()) === JSON.stringify(["https://example.com/docs"]) && page.url() === before && !windows.length,
+      `1.1.202 links: a trusted press opens https://example.com/docs once through open_url: ${JSON.stringify(await opened())}`);
+    const args = await page.evaluate(() => window.__TEST_STATE__.counts.open_url);
+    expect(args === 1, `1.1.202 links: open_url was asked once, got ${args}`);
+
+    // Keyboard: Enter on the focused link is a trusted click, and the focus ring shows.
+    await page.keyboard.press("Tab");
+    await link.focus();
+    const ring = await link.evaluate((anchor) => {
+      const style = getComputedStyle(anchor);
+      return { style: style.outlineStyle, width: style.outlineWidth, offset: style.outlineOffset };
+    });
+    expect(ring.style === "solid" && ring.width === "2px" && ring.offset === "2px",
+      `1.1.202 links: a focused link shows a 2px ring: ${JSON.stringify(ring)}`);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => (window.__TEST_STATE__.openedUrls ?? []).length === 2);
+
+    // An address that is not http or https opens nowhere, whatever stands in the reply.
+    await reply.evaluate((node) => {
+      for (const href of ["file:///etc/hosts", "javascript:void(0)", "ftp://example.com/x"]) {
+        const anchor = document.createElement("a");
+        anchor.className = "bots-md-link";
+        anchor.href = href;
+        anchor.textContent = `odd ${href}`;
+        node.append(anchor, " ");
+      }
+    });
+    for (const href of ["file:///etc/hosts", "javascript:void(0)", "ftp://example.com/x"]) {
+      await reply.locator(`a.bots-md-link[href="${href}"]`).click();
+    }
+    expect((await opened()).length === 2 && page.url() === before,
+      `1.1.202 links: file:, javascript: and ftp: addresses open nowhere: ${JSON.stringify(await opened())}`);
+  });
+
+  await stageB2Case(page, baseUrl, "a field the backend refused is told in plain words, in every language", async () => {
+    const error = page.locator("#modal-error");
+    const catalogs = Object.fromEntries(await Promise.all(["en", "es", "ja", "zh"].map(async (locale) => [locale, await catalogWords(locale)])));
+    const setLocale = async (locale) => {
+      await page.evaluate((locale) => {
+        window.__TEST_STATE__.settings.locale = locale;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+      }, locale);
+      await page.locator(`html[lang="${locale}"]`).waitFor();
+      await page.waitForFunction((words) => document.getElementById("btn-toggle-inspector").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
+    };
+    const submitAndRead = async () => {
+      await page.click("#btn-submit-bot");
+      return page.waitForFunction(() => {
+        const node = document.getElementById("modal-error");
+        return !node.hidden && node.textContent.trim() ? node.textContent.trim() : null;
+      }, null, { timeout: 4000 }).then((seen) => seen.jsonValue()).catch(() => "(nothing shown)");
+    };
+
+    for (const locale of ["ko", "en", "es", "ja", "zh"]) {
+      await setLocale(locale);
+      await page.click("#btn-new-bot");
+      await page.selectOption("#form-provider", "zo_endpoint");
+      await page.fill("#form-bot-name", "Local Bad");
+      await page.fill("#form-bot-summary", "An address with no scheme.");
+      await page.fill("#form-endpoint-url", "127.0.0.1:11434/v1");
+      await page.fill("#form-endpoint-model", "qwen2.5-coder:14b");
+      for (const refusal of FIELD_REFUSALS) {
+        // The first is what the form's own address earns; the others are what a backend can say of any save.
+        if (refusal.key !== "bots.errEndpointAddress") await page.evaluate((words) => { window.__TEST_STATE__.nextCreateError = words; }, refusal.backend);
+        const shown = await submitAndRead();
+        const expected = locale === "ko" ? refusal.ko : catalogs[locale][refusal.key];
+        expect(shown === expected, `1.1.202 refusals (${locale}) ${refusal.key}: shown ${JSON.stringify(shown)}, wanted ${JSON.stringify(expected)}`);
+        expect(!/잠시 뒤에 다시 시도|try again in a moment|invalid bot|base URL/i.test(shown), `1.1.202 refusals (${locale}) ${refusal.key}: neither the generic retry nor the backend's words may stand: ${JSON.stringify(shown)}`);
+      }
+      expect(await modal.isVisible() && await page.evaluate(() => window.__TEST_STATE__.createdPayloads.length) === 0, `1.1.202 refusals (${locale}): the form stays open and saves nothing`);
+      await page.keyboard.press("Escape");
+      await modal.waitFor({ state: "hidden" });
+    }
+    await setLocale("ko");
+  }, "&stage-c2");
+}
+
 async function checkStageC2Endpoint(page, baseUrl) {
   const modal = page.locator("#bot-modal");
   const local = page.getByRole("option", { name: /^로컬 봇/ });
@@ -1803,6 +1950,15 @@ async function main() {
             if (args.draft.id === "dup-bot") {
               throw new Error("duplicate bot id `dup-bot`");
             }
+            if (state.nextCreateError) {
+              const failure = state.nextCreateError;
+              state.nextCreateError = null;
+              throw failure;
+            }
+            // What the backend says of an address that is not a full http(s) one (`zo_isolation::validate_base_url`).
+            if (args.draft.custom_endpoint && !/^https?:\/\/[^\s/?#@]+/i.test(args.draft.custom_endpoint.base_url.trim())) {
+              throw "invalid bot endpoint: bot base URL must be HTTP(S) with an explicit host and no credentials, query, or fragment";
+            }
             state.createdPayloads.push(args.draft);
             const created = { ...args.draft, created_at_ms: Date.now(), updated_at_ms: Date.now() };
             state.bootstrap.registry.bots.push(created);
@@ -2087,6 +2243,9 @@ async function main() {
               r(null);
             }
             return true;
+          case "open_url":
+            (state.openedUrls ??= []).push(args.url);
+            return null;
           case "open_ide_accounts_settings":
           case "focus_ide_window":
             return null;
@@ -3135,6 +3294,7 @@ async function main() {
   await checkAuditChrome(page, baseUrl);
   await checkStageB2QueueAndRoutines(page, baseUrl);
   await checkStageBDelta(page, baseUrl);
+  await checkLinksAndFieldRefusals(page, baseUrl);
   await checkStageC2Endpoint(page, baseUrl);
   await checkMobileQueue(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);

@@ -168,9 +168,13 @@ window.BOTS_MARKDOWN = (function () {
           if (token.hidden) open.push(here);
           else enter("p", "bots-md-p");
           break;
-        case "heading_open":
-          enter(token.tag, "bots-md-h");
+        case "heading_open": {
+          // The window keeps one top-level heading of its own (`h1`, for a screen reader): a bot's `#` is the second
+          // level, and none goes past the sixth.
+          const level = Math.min(6, Number(token.tag.slice(1)) + 1);
+          enter(`h${level}`, "bots-md-h");
           break;
+        }
         case "blockquote_open":
           enter("blockquote", "bots-md-quote");
           break;

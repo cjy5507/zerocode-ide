@@ -840,8 +840,8 @@ body {
   line-height: 1.35;
 }
 
-h1.bots-md-h,
-h2.bots-md-h {
+h2.bots-md-h,
+h3.bots-md-h {
   font-size: var(--text-md);
 }
 
@@ -893,6 +893,12 @@ h2.bots-md-h {
   color: var(--ink-chalk);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.bots-md-link:focus-visible {
+  outline: 2px solid var(--ink-chalk);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
 }
 
 /* A table is its own scroll box: one wider than the bubble scrolls inside it, and a narrow one is only as wide as it
