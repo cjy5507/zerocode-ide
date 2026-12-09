@@ -18,6 +18,7 @@ const PAGE_RECORDS: usize = 32;
 const PAGE_CHARS: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools, reason = "each flag is one thing the scan read of a record, not a state")]
 struct Record {
     path: PathBuf,
     offset: u64,
@@ -29,6 +30,10 @@ struct Record {
     /// The record's own mark that the call never ran (a policy verdict or
     /// a refusal), never a guess from the result's words.
     not_run: bool,
+    /// A shell result that reads as a search that found nothing, with the
+    /// command its call ran — which the result's own record does not name,
+    /// and a page may start after it (t-169195).
+    found_nothing: bool,
 }
 
 #[derive(Debug)]
@@ -121,6 +126,9 @@ fn scan(path: &Path, query: &str, stop: &AtomicBool) -> Result<Index, String> {
     let mut floor = 0_u64;
     let needle = query.to_lowercase();
     let mut limited = false;
+    // What each shell call that may end in a search ran, until its result is
+    // read: only those results are read a second time.
+    let mut commands = std::collections::HashMap::new();
     for (source, vault) in [(path.to_path_buf(), false), (core_types::session::vault_path_for(path), true)] {
         let file = match File::open(&source) {
             Ok(file) => file,
@@ -147,12 +155,23 @@ fn scan(path: &Path, query: &str, stop: &AtomicBool) -> Result<Index, String> {
             for (part, turn) in zerocode_core::transcript::turns_in_with(&text, Detail::Whole).into_iter().enumerate() {
                 let matched = !needle.is_empty() && [turn.text.as_str(), turn.tool.as_ref().map_or("", |tool| tool.input.as_str())]
                     .iter().any(|text| text.to_lowercase().contains(&needle));
+                let found_nothing = match (turn.role.as_str(), &turn.tool) {
+                    ("tool", Some(tool)) if tool.kind == "bash" && super::tools::search_found_nothing(&tool.input, 1, "") => {
+                        commands.insert(tool.call_id.clone(), tool.input.clone());
+                        false
+                    }
+                    ("tool_result", Some(tool)) => commands.remove(&tool.call_id).is_some_and(|command| super::tools::shell_found_nothing(
+                        &command, &runtime::message_stream::anthropic::tools::format_tool_result_from_raw(&tool.name, &turn.text, tool.is_error),
+                    )),
+                    _ => false,
+                };
                 records.insert((sequence, part), Record {
                     path: source.clone(), offset: start, bytes: consumed, part,
                     hash: fingerprint(&bytes), user: turn.role == "user", matched,
                     not_run: turn.role == "tool_result" && value.get("decline").and_then(serde_json::Value::as_str)
                         .and_then(core_types::session::DeclineKind::parse)
                         .is_some_and(core_types::session::DeclineKind::is_tool_verdict),
+                    found_nothing,
                 });
                 if records.len() > INDEX_RECORDS { records.pop_first(); limited = true; }
             }
@@ -174,7 +193,8 @@ fn excerpt(text: &str, query: &str, budget: usize) -> String {
     format!("[stored record excerpt; original text remains in the saved record]\n{body}\n[…]")
 }
 
-fn entry(turn: TranscriptTurn, query: &str, not_run: bool) -> Option<Entry> {
+fn entry(turn: TranscriptTurn, query: &str, not_run: bool, found_nothing: bool) -> Option<Entry> {
+    use super::tools::ToolOutcomeKind;
     let text = excerpt(&turn.text, query, PAGE_CHARS / 2);
     match turn.role.as_str() {
         "user" => Some(Entry::Replay(ReplayItem::User(text))),
@@ -182,9 +202,11 @@ fn entry(turn: TranscriptTurn, query: &str, not_run: bool) -> Option<Entry> {
         "thinking" => Some(Entry::Reasoning(text)),
         "tool" | "tool_result" => {
             let tool = turn.tool?;
-            let outcome = (turn.role == "tool_result").then(|| super::tools::ToolOutcomeKind::from_stored(
-                &tool.name, &turn.text, tool.is_error, not_run,
-            ));
+            let outcome = (turn.role == "tool_result").then(|| if found_nothing {
+                ToolOutcomeKind::Succeeded
+            } else {
+                ToolOutcomeKind::from_stored(&tool.name, &turn.text, tool.is_error, not_run)
+            });
             Some(Entry::Replay(ReplayItem::ToolCall {
                 name: tool.name,
                 input: if turn.role == "tool" { excerpt(&tool.input, query, PAGE_CHARS / 2) } else { String::new() },
@@ -209,7 +231,7 @@ fn read_page(index: &Index, start: usize, query: &str, stop: &AtomicBool) -> Res
         if fingerprint(&bytes) != record.hash { return Err("saved history changed; search again".into()); }
         let text = String::from_utf8_lossy(&bytes);
         if let Some(turn) = zerocode_core::transcript::turns_in_with(&text, Detail::Whole).into_iter().nth(record.part) {
-            if let Some(item) = entry(turn, query, record.not_run) {
+            if let Some(item) = entry(turn, query, record.not_run, record.found_nothing) {
                 chars += item.retained_bytes();
                 entries.push(item);
             }

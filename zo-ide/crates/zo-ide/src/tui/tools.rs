@@ -1047,28 +1047,64 @@ impl ToolOutcomeKind {
 /// ([`runtime::bash_validation::split_command_segments`]: `;`, `&&`, `||`,
 /// `|`, `&` and newlines outside quotes). A command whose end does not read
 /// as one of the five — `2>&1` after it, a heredoc, a wrapper such as
-/// `timeout`, a `!` — stays a failed step.
+/// `timeout`, a `!` — stays a failed step. So does one whose 1 may be another
+/// program's, since a step zo is unsure of stays failed (t-169195): one with
+/// `pipefail`, a line that goes on after `\`, or a `#` that may start a
+/// comment; a last piece cut out of `$(…)` or backticks; and a search behind
+/// `&&` and a command other than `cd` — that command may have ended 1 in
+/// silence, and the search never ran (a `cd` that fails says so on stderr).
 #[must_use]
 pub(super) fn search_found_nothing(command: &str, exit_code: i32, stderr: &str) -> bool {
-    if exit_code != 1 || !stderr.is_empty() {
+    let comment = command.match_indices('#').any(|(at, _)| at == 0 || command.as_bytes()[at - 1].is_ascii_whitespace());
+    if exit_code != 1 || !stderr.is_empty() || command.contains("pipefail") || command.contains("\\\n") || comment {
         return false;
     }
-    let Some(last) = runtime::bash_validation::split_command_segments(command).pop() else {
+    let pieces = runtime::bash_validation::split_command_segments(command);
+    let Some((&last, before)) = pieces.split_last() else {
         return false;
     };
+    if last.contains('`') || last.matches(')').count() > last.matches('(').count() {
+        return false;
+    }
     let mut words = last.split_whitespace();
     match words.next() {
-        Some("grep" | "egrep" | "fgrep" | "rg") => true,
-        Some("git") => words.next() == Some("grep"),
-        _ => false,
+        Some("grep" | "egrep" | "fgrep" | "rg") => {}
+        Some("git") if words.next() == Some("grep") => {}
+        _ => return false,
     }
+    // Back from the search, by what stands between the pieces of the
+    // command: a pipe goes on, and so does `&&` behind a `cd`; `;`, a
+    // newline, `||` and `&` end the list the search ended.
+    let at = |piece: &str| piece.as_ptr().addr() - command.as_ptr().addr();
+    let mut next = last;
+    for &piece in before.iter().rev() {
+        match command[at(piece) + piece.len()..at(next)].trim() {
+            "|" => {}
+            "&&" if piece.split_whitespace().next() == Some("cd") => {}
+            ";" | "" | "||" | "&" => break,
+            _ => return false,
+        }
+        next = piece;
+    }
+    true
+}
+
+/// [`search_found_nothing`] for a shell result as the screen reads it, and
+/// the command its call ran: the one judgment the step's row, the turn's
+/// count and Ctrl+T share (t-169195).
+#[must_use]
+pub(super) fn shell_found_nothing(command: &str, body: &ToolResultBody) -> bool {
+    matches!(body, ToolResultBody::Bash(result)
+        if search_found_nothing(command, result.exit_code, result.stderr.trim_end_matches('\n')))
 }
 
 impl Outcome {
     /// Factual outcome class shared by the live cell, pager and turn tally.
+    /// A step that is not a failure though its code is not 0 — a search that
+    /// found nothing — keeps the code for its row only (t-169195).
     #[must_use]
     pub fn kind(&self) -> ToolOutcomeKind {
-        ToolOutcomeKind::from_evidence(!self.ok, self.declined || self.not_run, &self.output, self.exit_code)
+        ToolOutcomeKind::from_evidence(!self.ok, self.declined || self.not_run, &self.output, self.exit_code.filter(|_| !self.ok))
     }
 
     /// `RenderBlock::ToolResult` 를 결과로 옮긴다.
@@ -2061,6 +2097,8 @@ impl ToolGroup {
                 Span::new(SPINNER_FRAMES[frame], Style::new().fg(palette::TOOL_LABEL))
             }
             Some(done) => match done.kind() {
+                // Not a failure, and not a 0 either: a search that found nothing (t-169195).
+                ToolOutcomeKind::Succeeded if done.exit_code.is_some_and(|code| code != 0) => Span::dim(glyphs.tool_done),
                 ToolOutcomeKind::Succeeded => {
                     Span::new(glyphs.tool_done, Style::new().fg(palette::TOOL_OK).bold())
                 }
@@ -2702,15 +2740,24 @@ fn web_result(done: &Outcome) -> Vec<Span> {
 }
 
 /// How many lines a command printed — nothing when it printed nothing, since
-/// the `(no output)` row under it already says so.
+/// the `(no output)` row under it already says so — and, quietly, the code
+/// of one that is not a failure though it did not end 0: a search that found
+/// nothing keeps its `exit 1` (t-169195).
 fn command_result(done: &Outcome) -> Vec<Span> {
     if !done.ok {
         return failure_result(done);
     }
-    if done.output.trim().is_empty() {
+    let mut said = Vec::new();
+    if !done.output.trim().is_empty() {
+        said.push(kept_lines(&done.output));
+    }
+    if let Some(code) = done.exit_code.filter(|code| *code != 0) {
+        said.push(super::strings::exit_code(code));
+    }
+    if said.is_empty() {
         return Vec::new();
     }
-    vec![Span::dim(kept_lines(&done.output))]
+    vec![Span::dim(said.join(" · "))]
 }
 
 /// How many lines an output holds; one cut at its source had more than it kept.

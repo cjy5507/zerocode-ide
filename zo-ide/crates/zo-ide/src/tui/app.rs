@@ -6140,7 +6140,12 @@ impl Ui {
                         self.turn_tally.roles.push(role);
                     }
                 }
-                let verdict = ToolOutcomeKind::from_body(is_error, &body, &raw);
+                // A search that found nothing (t-168942) is no failure in the
+                // turn's count, on its row or in Ctrl+T's record (t-169195).
+                // The model's result keeps its 1.
+                let found_nothing = matches!(announced.as_ref().map(|pending| &pending.kind),
+                    Some(ToolKind::Command { command, .. }) if super::tools::shell_found_nothing(command, &body));
+                let verdict = if found_nothing { ToolOutcomeKind::Succeeded } else { ToolOutcomeKind::from_body(is_error, &body, &raw) };
                 self.record_transcript(ReplayItem::ToolCall {
                     name: announced
                         .as_ref()
@@ -6220,14 +6225,9 @@ impl Ui {
                 let effective_kind = result_kind
                     .as_ref()
                     .or_else(|| announced.as_ref().map(|pending| &pending.kind));
-                // A search that found nothing ends 1 (t-168942): the turn
-                // counts and draws it as a step that passed. The model's
-                // result keeps its 1, and so does the pager's record.
-                if let Some(ToolKind::Command { command, .. }) = effective_kind {
-                    if outcome.exit_code.is_some_and(|code| super::tools::search_found_nothing(command, code, &outcome.stderr)) {
-                        outcome.ok = true;
-                        outcome.exit_code = Some(0);
-                    }
+                // Not counted as failed; its row keeps the code, quietly.
+                if found_nothing {
+                    outcome.ok = true;
                 }
                 let retried = self.turn_tally
                     .note_outcome_for_kind(effective_kind, &outcome);
