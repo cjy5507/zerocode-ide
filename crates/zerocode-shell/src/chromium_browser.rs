@@ -1379,29 +1379,44 @@ fn initialization_commands(
 /// the browser), each initialization answer in turn, and `close` after a
 /// failure.
 struct BirthClock {
+    mark: Instant,
     asked: usize,
     answered: usize,
+    steps: Vec<String>,
 }
 
 impl BirthClock {
     fn new(asked: usize) -> Self {
-        Self { asked, answered: 0 }
+        Self {
+            mark: Instant::now(),
+            asked,
+            answered: 0,
+            steps: Vec::new(),
+        }
     }
 
     /// The step that just ended, with the ms since the one before it.
-    fn step(&mut self, _name: impl std::fmt::Display) {}
+    fn step(&mut self, name: impl std::fmt::Display) {
+        let ms = self.mark.elapsed().as_millis();
+        self.steps.push(format!("{name} {ms} ms"));
+        self.mark = Instant::now();
+    }
 
     fn fail(&self, error: String) -> BirthFailure {
         BirthFailure {
             error,
-            steps: String::new(),
+            steps: format!(
+                "answers {}/{}; {}",
+                self.answered,
+                self.asked,
+                self.steps.join(", ")
+            ),
         }
     }
 }
 
 /// A pane that was not born: the error the window shows, and the timed steps
 /// that only the window's log line says.
-#[derive(Debug)]
 pub(crate) struct BirthFailure {
     pub(crate) error: String,
     pub(crate) steps: String,
@@ -1427,33 +1442,36 @@ fn await_answers(
     Ok(())
 }
 
-pub(crate) fn create_pane(options: CreatePane) -> Result<BrowserPane, String> {
+pub(crate) fn create_pane(options: CreatePane) -> Result<BrowserPane, BirthFailure> {
+    let mut clock = BirthClock::new(
+        initialization_commands(
+            &options.initialization_scripts,
+            options.user_agent.as_deref(),
+        )
+        .len(),
+    );
     // Renderer initialization acknowledgements need the main loop to remain free.
     if crate::crumbs::is_main_thread() {
-        return Err("Chromium pane creation must be requested off the UI thread".to_string());
+        return Err(
+            clock.fail("Chromium pane creation must be requested off the UI thread".to_string())
+        );
     }
     let app = options.app.clone();
-    let count = initialization_commands(
-        &options.initialization_scripts,
-        options.user_agent.as_deref(),
-    )
-    .len();
     let (ready, acknowledgements) = std::sync::mpsc::channel();
     let (created, creation) = std::sync::mpsc::channel();
-    run_ui(&app, move || begin_create_pane(options, ready, created))?;
-    let pane = creation
+    let begun = run_ui(&app, move || begin_create_pane(options, ready, created));
+    clock.step("ui");
+    begun.map_err(|error| clock.fail(error))?;
+    let born = creation
         .recv_timeout(UI_WAIT)
-        .map_err(|_| "Chromium profile initialization timed out".to_string())??;
-    let deadline = Instant::now() + UI_WAIT;
-    for _ in 0..count {
-        let result = acknowledgements
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| "Chromium document initialization timed out".to_string())
-            .and_then(|answer| answer);
-        if let Err(error) = result {
-            let _ = pane.close();
-            return Err(error);
-        }
+        .map_err(|_| "Chromium profile initialization timed out".to_string())
+        .and_then(|pane| pane);
+    clock.step("profile");
+    let pane = born.map_err(|error| clock.fail(error))?;
+    if let Err(error) = await_answers(&mut clock, &acknowledgements, UI_WAIT) {
+        let _ = pane.close();
+        clock.step("close");
+        return Err(clock.fail(error));
     }
     Ok(pane)
 }

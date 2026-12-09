@@ -2292,11 +2292,17 @@ fn open_chromium_browser_pane(
         initialization_scripts: scripts,
         hidden: managed,
     })
-    .inspect_err(|error| {
+    .map_err(|failure| {
+        // The window shows the bare error; the log line also says how far
+        // the birth got (t-169015).
         note_window_event(
             state.local_data_root(),
-            &format!("Chromium pane {label} creation failed: {error}"),
+            &format!(
+                "Chromium pane {label} creation failed: {} ({})",
+                failure.error, failure.steps
+            ),
         );
+        failure.error
     })?;
 
     if managed {
