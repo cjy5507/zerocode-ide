@@ -91,13 +91,22 @@
     liveStream: null,
   };
 
+  const deletedChannelIds = new Set();
   let editingRoomId = null;
   let roomInitialSnapshot = "";
   let roomDuplicateTargetId = "";
+  let roomPreviewRevision = 0;
+  let pendingDeleteRoomId = null;
   let modalInitialSnapshot = "";
   let modalInitialRoleMd = "";
   let modalLoadedDocs = null;
   let modalRoleDirty = false;
+  let modalDocsState = "loaded";
+  let inspectorDocsBotId = null;
+  let inspectorSavedRoleMd = "";
+  let inspectorSavedMemoryMd = "";
+  let inspectorRoleDirty = false;
+  let inspectorMemoryDirty = false;
   let lastSharedSig = "";
   let lastRailSig = "";
   let lastMentionSig = "";
@@ -254,6 +263,7 @@
     btnRoomModalSave: document.getElementById("btn-room-modal-save"),
     btnRoomModalCancel: document.getElementById("btn-room-modal-cancel"),
     btnRoomModalClose: document.getElementById("btn-room-modal-close"),
+    roomModalFoot: document.querySelector("#room-modal-form .bots-modal-foot"),
     roomDirtyConfirm: document.getElementById("room-dirty-confirm"),
     btnRoomKeepEditing: document.getElementById("btn-room-keep-editing"),
     btnRoomDiscardClose: document.getElementById("btn-room-discard-close"),
@@ -321,6 +331,7 @@
     btnCloseModal: document.getElementById("btn-close-modal"),
     btnCancelModal: document.getElementById("btn-cancel-modal"),
     btnModalDeleteBot: document.getElementById("btn-modal-delete-bot"),
+    botModalFoot: document.querySelector("#bot-form .bots-modal-foot"),
     botDirtyConfirm: document.getElementById("bot-dirty-confirm"),
     btnBotKeepEditing: document.getElementById("btn-bot-keep-editing"),
     btnBotDiscardClose: document.getElementById("btn-bot-discard-close"),
@@ -366,6 +377,7 @@
     formRoleField: document.getElementById("form-role-field"),
     formRoleMd: document.getElementById("form-role-md"),
     formRoleBytes: document.getElementById("form-role-bytes"),
+    formRoleStatus: document.getElementById("form-role-status"),
     formWorkspacePath: document.getElementById("form-workspace-path"),
     btnFolderDisplay: document.getElementById("btn-folder-display"),
     btnPickWorkspace: document.getElementById("btn-pick-workspace"),
@@ -1977,12 +1989,23 @@
       picks.appendChild(pick);
     }
     replaceKeepingFocus(dom.roomModalPicks, picks);
-    const pickedProviders = new Set(
-      state.roomDraft
-        .map((id) => state.registry.bots.find((b) => b.id === id)?.binding?.provider)
-        .filter(Boolean),
-    );
-    dom.roomModalShareNote.hidden = state.roomDraft.length < 2 || pickedProviders.size < 2;
+    dom.roomModalShareNote.hidden = state.roomDraft.length < 2;
+  }
+
+  function setRoomDeleteConfirming(open) {
+    dom.roomDeletePanel.hidden = !open;
+    if (!open) pendingDeleteRoomId = null;
+    dom.roomModalFoot?.classList.toggle("is-confirming-delete", open);
+    dom.btnRoomModalDelete.disabled = open;
+    dom.btnRoomModalCancel.disabled = open;
+    dom.btnRoomModalSave.disabled = open;
+  }
+
+  function closeRoomDeleteStrip(restoreFocus = false) {
+    setRoomDeleteConfirming(false);
+    if (restoreFocus && !dom.btnRoomModalDelete.hidden) {
+      dom.btnRoomModalDelete.focus();
+    }
   }
 
   function syncRoomTriggersExpanded(open) {
@@ -1993,6 +2016,7 @@
 
   function openRoomModal(channelId = null, opener = null) {
     if (modalCtrl.active) modalCtrl.forceClose(false);
+    roomPreviewRevision += 1;
     editingRoomId = channelId;
     const creating = !channelId;
     const room = creating ? null : state.rooms.get(channelId);
@@ -2006,7 +2030,7 @@
     dom.roomModalTopic.value = creating ? "" : (room?.topic ?? "");
     state.roomDraft = creating ? [] : roomMembers(channelId).map((bot) => bot.id);
     dom.btnRoomModalDelete.hidden = creating || channelId === "ch-main";
-    dom.roomDeletePanel.hidden = true;
+    setRoomDeleteConfirming(false);
     showRoomDuplicate("");
     showRoomHint("");
     renderRoomPicks();
@@ -2021,10 +2045,18 @@
       confirmStrip: dom.roomDirtyConfirm,
       btnKeep: dom.btnRoomKeepEditing,
       btnDiscard: dom.btnRoomDiscardClose,
+      onEscape: () => {
+        if (!dom.roomDeletePanel.hidden) {
+          closeRoomDeleteStrip(true);
+          return true;
+        }
+        return false;
+      },
       onForceClose: () => {
+        roomPreviewRevision += 1;
         editingRoomId = null;
         roomDuplicateTargetId = "";
-        dom.roomDeletePanel.hidden = true;
+        setRoomDeleteConfirming(false);
         showRoomDuplicate("");
         showRoomHint("");
         syncRoomTriggersExpanded(false);
@@ -2040,6 +2072,7 @@
 
   function removeChannelLocally(channelId) {
     if (!channelId) return false;
+    deletedChannelIds.add(channelId);
     const wasActive = state.activeChannelId === channelId;
     state.channels = state.channels.filter((ch) => ch !== channelId);
     state.channelNames.delete(channelId);
@@ -2070,7 +2103,7 @@
    * message, so the same one told twice (the delta, then the answer to the send) counts once. */
   function markUnread(msg) {
     const channelId = msg?.channel_id;
-    if (!channelId || channelId === state.activeChannelId || msg.kind === "human" || msg.sender_id === "person") return false;
+    if (!channelId || deletedChannelIds.has(channelId) || channelId === state.activeChannelId || msg.kind === "human" || msg.sender_id === "person") return false;
     let seen = state.unread.get(channelId);
     if (!seen) state.unread.set(channelId, (seen = new Set()));
     const key = msg.seq ?? `${msg.created_at_ms}:${seen.size}`;
@@ -2857,6 +2890,14 @@
   }
 
   async function selectBot(botId) {
+    const sameBot = inspectorDocsBotId === botId;
+    if (!sameBot) {
+      inspectorDocsBotId = botId;
+      inspectorSavedRoleMd = "";
+      inspectorSavedMemoryMd = "";
+      inspectorRoleDirty = false;
+      inspectorMemoryDirty = false;
+    }
     state.activeBotId = botId;
     restoreFailedDraft();
     syncSendButtonState();
@@ -2866,8 +2907,17 @@
     try {
       const docs = await invokeCmd("bots_read_docs", { bot_id: botId });
       if (state.activeBotId !== botId) return;
-      dom.roleDoc.value = docs.role_md || "";
-      dom.memoryDoc.value = docs.memory_md || "";
+      inspectorDocsBotId = botId;
+      inspectorSavedRoleMd = docs.role_md || "";
+      inspectorSavedMemoryMd = docs.memory_md || "";
+      if (!sameBot || !inspectorRoleDirty) {
+        dom.roleDoc.value = inspectorSavedRoleMd;
+        inspectorRoleDirty = false;
+      }
+      if (!sameBot || !inspectorMemoryDirty) {
+        dom.memoryDoc.value = inspectorSavedMemoryMd;
+        inspectorMemoryDirty = false;
+      }
       dom.inspectorFeedback.textContent = "";
       updateDocByteLabels();
     } catch (err) {
@@ -2895,7 +2945,7 @@
     }
     dom.formProvider.replaceChildren(...options);
     if (options.some((opt) => opt.value === preferred)) dom.formProvider.value = preferred;
-    dom.btnSubmitBot.disabled = state.isAutoGenerating || options.length === 0;
+    syncBotModalFooter();
   }
 
   function modelsForProvider(provider) {
@@ -3126,13 +3176,39 @@
     }
   }
 
+  function syncBotModalFooter() {
+    const confirmingDelete = !dom.botDeletePanel.hidden;
+    dom.botModalFoot?.classList.toggle("is-confirming-delete", confirmingDelete);
+    dom.btnModalDeleteBot.disabled = confirmingDelete;
+    dom.btnCancelModal.disabled = confirmingDelete;
+    dom.btnSubmitBot.disabled = confirmingDelete
+      || state.isAutoGenerating
+      || !dom.formProvider.value
+      || (Boolean(state.editingBotId) && modalDocsState === "loading");
+  }
+
+  function setFormRoleStatus(mode, text = "") {
+    if (!dom.formRoleStatus) return;
+    dom.formRoleStatus.textContent = text;
+    dom.formRoleStatus.hidden = !text;
+    dom.formRoleStatus.classList.toggle("bots-error-text", mode === "error");
+  }
+
+  function closeBotDeleteStrip(restoreFocus = false) {
+    dom.botDeletePanel.hidden = true;
+    syncBotModalFooter();
+    if (restoreFocus && !dom.btnModalDeleteBot.hidden) {
+      dom.btnModalDeleteBot.focus();
+    }
+  }
+
   /* The draft's line under the idea: how long it may take while it runs, the warning that waits for a second press,
    * or what the last draft said. */
   function renderAutogenStatus() {
     const working = state.isAutoGenerating;
     const asking = !working && autogenOverwrite === "asked";
     dom.btnAutogenBot.disabled = working;
-    dom.btnSubmitBot.disabled = working || !dom.formProvider.value;
+    syncBotModalFooter();
     dom.btnAutogenBot.textContent = working
       ? t("bots.autogenWorking", "생성 중…")
       : asking
@@ -3347,6 +3423,7 @@
     modalLoadedDocs = null;
     modalInitialRoleMd = "";
     modalRoleDirty = false;
+    modalDocsState = bot ? "loading" : "loaded";
     dom.formExternal.open = false;
     setModalError("");
     dom.botDeletePanel.hidden = true;
@@ -3357,6 +3434,11 @@
     dom.formRoleField.hidden = false;
     dom.formAutogenIdea.value = "";
     dom.formRoleMd.value = "";
+    dom.formRoleMd.disabled = Boolean(bot);
+    setFormRoleStatus(
+      bot ? "loading" : "",
+      bot ? t("bots.formRoleLoading", "소울을 불러오는 중…") : "",
+    );
     updateFormRoleBytes();
     renderAutogenStatus();
     dom.formId.value = bot ? bot.id : "";
@@ -3381,6 +3463,13 @@
       confirmStrip: dom.botDirtyConfirm,
       btnKeep: dom.btnBotKeepEditing,
       btnDiscard: dom.btnBotDiscardClose,
+      onEscape: () => {
+        if (!dom.botDeletePanel.hidden) {
+          closeBotDeleteStrip(true);
+          return true;
+        }
+        return false;
+      },
       onForceClose: () => {
         modalRevision += 1;
         if (state.isPickingFolder) {
@@ -3392,8 +3481,12 @@
         modalLoadedDocs = null;
         modalInitialRoleMd = "";
         modalRoleDirty = false;
+        modalDocsState = "loaded";
+        dom.formRoleMd.disabled = false;
+        setFormRoleStatus("", "");
         dom.botDeletePanel.hidden = true;
         state.editingBotId = null;
+        syncBotModalFooter();
         setModalError("");
       },
     });
@@ -3401,14 +3494,33 @@
       void invokeCmd("bots_read_docs", { bot_id: bot.id }).then((docs) => {
         if (modalRevision !== rev || state.editingBotId !== bot.id || dom.modal.hidden) return;
         modalLoadedDocs = docs;
+        modalDocsState = "loaded";
+        dom.formRoleMd.disabled = false;
+        setFormRoleStatus("", "");
+        syncBotModalFooter();
         if (!modalRoleDirty) {
           const loadedRole = docs?.role_md || "";
           dom.formRoleMd.value = loadedRole;
           modalInitialRoleMd = loadedRole;
           updateFormRoleBytes();
-          modalInitialSnapshot = botModalSnapshot();
+          try {
+            const baseline = JSON.parse(modalInitialSnapshot);
+            baseline.roleMd = loadedRole;
+            modalInitialSnapshot = JSON.stringify(baseline);
+          } catch {
+            modalInitialSnapshot = botModalSnapshot();
+          }
         }
-      }).catch(() => {});
+      }).catch(() => {
+        if (modalRevision !== rev || state.editingBotId !== bot.id || dom.modal.hidden) return;
+        modalDocsState = "error";
+        dom.formRoleMd.disabled = true;
+        setFormRoleStatus(
+          "error",
+          t("bots.formRoleLoadFailed", "기존 소울을 읽지 못해 저장된 파일을 보호하려고 소울 편집을 잠갔습니다."),
+        );
+        syncBotModalFooter();
+      });
     }
     void refreshSharedContext();
   }
@@ -3542,7 +3654,7 @@
             state.turnChannels.delete(ev.bot_id);
           }
         }
-        if (ev.channel_id && !state.channels.includes(ev.channel_id)) {
+        if (ev.channel_id && !deletedChannelIds.has(ev.channel_id) && !state.channels.includes(ev.channel_id)) {
           state.channels.push(ev.channel_id);
           channelsChanged = true;
         }
@@ -3595,10 +3707,12 @@
             }
           }
         }
-        if (ev.message && ev.message.channel_id === state.activeChannelId) {
-          if (appendMessageIfNew(ev.message)) appended = true;
-        } else if (markUnread(ev.message)) {
-          unreadChanged = true;
+        if (ev.message && !deletedChannelIds.has(ev.message.channel_id)) {
+          if (ev.message.channel_id === state.activeChannelId) {
+            if (appendMessageIfNew(ev.message)) appended = true;
+          } else if (markUnread(ev.message)) {
+            unreadChanged = true;
+          }
         }
       }
       while (afterDraws.length) afterDraws.shift()();
@@ -3735,11 +3849,11 @@
         "역할(ROLE.md) · 기억(MEMORY.md) · 대기 메시지 · 저장된 API 키가 영구 삭제됩니다. 되돌릴 수 없습니다.",
       );
       dom.botDeletePanel.hidden = false;
+      syncBotModalFooter();
       dom.btnModalCancelDeleteBot.focus();
     });
     dom.btnModalCancelDeleteBot.addEventListener("click", () => {
-      dom.botDeletePanel.hidden = true;
-      dom.btnModalDeleteBot.focus();
+      closeBotDeleteStrip(true);
     });
     dom.btnModalConfirmDeleteBot.addEventListener("click", async (ev) => {
       const botId = state.editingBotId;
@@ -3784,6 +3898,7 @@
       if (!cur) return;
       if (ev.key === "Escape") {
         ev.preventDefault();
+        if (cur.onEscape?.()) return;
         modalCtrl.requestClose();
         return;
       }
@@ -3967,7 +4082,7 @@
 
     dom.form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      if (!dom.formProvider.value || state.isAutoGenerating) return;
+      if (!dom.formProvider.value || state.isAutoGenerating || (state.editingBotId && modalDocsState === "loading")) return;
       setModalError("");
       const name = dom.formName.value.trim();
       const summary = dom.formSummary.value.trim();
@@ -4012,7 +4127,7 @@
         ? modalSavedApiId
         : "";
       const creating = !state.editingBotId;
-      const roleChangedInEdit = !creating && dom.formRoleMd.value !== modalInitialRoleMd;
+      const roleChangedInEdit = !creating && modalDocsState === "loaded" && dom.formRoleMd.value !== modalInitialRoleMd;
       if (roleChangedInEdit && utf8Len(dom.formRoleMd.value) > MAX_ROLE_BYTES) {
         setModalError(t("bots.formRoleTooLarge", "소울이 너무 깁니다. 바이트 한도에 맞게 줄이세요."));
         return;
@@ -4029,11 +4144,14 @@
           const docsSaved = await invokePerson("bots_save_docs", {
             bot_id: saved.id,
             role_md: dom.formRoleMd.value,
-            memory_md: modalLoadedDocs?.memory_md ?? (state.activeBotId === saved.id ? dom.memoryDoc.value : ""),
+            memory_md: null,
           }, ev);
           if (state.activeBotId === saved.id) {
-            dom.roleDoc.value = docsSaved.role_md;
-            dom.memoryDoc.value = docsSaved.memory_md;
+            inspectorDocsBotId = saved.id;
+            inspectorSavedRoleMd = docsSaved.role_md;
+            inspectorSavedMemoryMd = docsSaved.memory_md;
+            if (!inspectorRoleDirty) dom.roleDoc.value = docsSaved.role_md;
+            if (!inspectorMemoryDirty) dom.memoryDoc.value = docsSaved.memory_md;
             updateDocByteLabels();
           }
         }
@@ -4050,8 +4168,17 @@
             return;
           }
         }
+        const keepActiveInspector = !creating && state.activeBotId && state.activeBotId !== saved.id
+          && (inspectorRoleDirty || inspectorMemoryDirty);
         closeModal(true);
-        await selectBot(saved.id);
+        if (keepActiveInspector) {
+          renderBotsRail();
+          syncSendButtonState();
+          renderQueueTray();
+          renderStageBanner();
+        } else {
+          await selectBot(saved.id);
+        }
       } catch (err) {
         setModalError(endpointKeyErrorNote(err));
       } finally {
@@ -4171,9 +4298,13 @@
     dom.btnRoomModalDelete.addEventListener("click", async () => {
       const targetId = editingRoomId;
       if (!targetId || targetId === "ch-main") return;
+      roomPreviewRevision += 1;
+      const reqRev = roomPreviewRevision;
+      pendingDeleteRoomId = null;
       showRoomHint("");
       try {
         const preview = await invokeCmd("bots_channel_delete_preview", { channel_id: targetId });
+        if (reqRev !== roomPreviewRevision || dom.roomModal.hidden || editingRoomId !== targetId) return;
         const displayLabel = preview?.display_name || `#${channelLabel(targetId)}`;
         if (preview?.can_delete) {
           dom.roomDeletePanel.dataset.tone = "danger";
@@ -4183,6 +4314,7 @@
             count: preview.message_count ?? 0,
           });
           dom.btnRoomConfirmDelete.disabled = false;
+          pendingDeleteRoomId = targetId;
         } else {
           const reasons = [];
           if ((preview?.active_turn_count ?? 0) > 0 || (preview?.pending_approval_count ?? 0) > 0 || preview?.relay_active) {
@@ -4198,22 +4330,24 @@
           dom.roomDeleteTitle.textContent = t("bots.roomDeleteBlockedTitle", "지금은 이 방을 삭제할 수 없습니다");
           dom.roomDeleteDesc.textContent = reasons.join(" · ");
           dom.btnRoomConfirmDelete.disabled = true;
+          pendingDeleteRoomId = null;
         }
-        dom.roomDeletePanel.hidden = false;
+        setRoomDeleteConfirming(true);
         dom.btnRoomCancelDelete.focus();
       } catch (err) {
+        if (reqRev !== roomPreviewRevision || dom.roomModal.hidden || editingRoomId !== targetId) return;
         showRoomHint(errorWords(err) || "channel_not_found");
       }
     });
     dom.btnRoomCancelDelete.addEventListener("click", () => {
-      dom.roomDeletePanel.hidden = true;
-      dom.btnRoomModalDelete.focus();
+      closeRoomDeleteStrip(true);
     });
     dom.btnRoomConfirmDelete.addEventListener("click", async (ev) => {
-      const targetId = editingRoomId;
-      if (!targetId || targetId === "ch-main") return;
+      const targetId = pendingDeleteRoomId;
+      if (!targetId || targetId === "ch-main" || targetId !== editingRoomId) return;
       try {
         await invokePerson("bots_delete_channel", { channel_id: targetId }, ev);
+        pendingDeleteRoomId = null;
         const wasActive = removeChannelLocally(targetId);
         closeRoomModal(true);
         renderChannels();
@@ -4294,8 +4428,18 @@
       }
     });
 
-    dom.roleDoc.addEventListener("input", updateDocByteLabels);
-    dom.memoryDoc.addEventListener("input", updateDocByteLabels);
+    dom.roleDoc.addEventListener("input", () => {
+      if (state.activeBotId && state.activeBotId === inspectorDocsBotId) {
+        inspectorRoleDirty = dom.roleDoc.value !== inspectorSavedRoleMd;
+      }
+      updateDocByteLabels();
+    });
+    dom.memoryDoc.addEventListener("input", () => {
+      if (state.activeBotId && state.activeBotId === inspectorDocsBotId) {
+        inspectorMemoryDirty = dom.memoryDoc.value !== inspectorSavedMemoryMd;
+      }
+      updateDocByteLabels();
+    });
 
     document.getElementById("btn-save-docs").addEventListener("click", async (event) => {
       const bot = activeBot();
@@ -4306,6 +4450,11 @@
           role_md: dom.roleDoc.value,
           memory_md: dom.memoryDoc.value,
         }, event);
+        inspectorDocsBotId = bot.id;
+        inspectorSavedRoleMd = saved.role_md;
+        inspectorSavedMemoryMd = saved.memory_md;
+        inspectorRoleDirty = false;
+        inspectorMemoryDirty = false;
         dom.roleDoc.value = saved.role_md;
         dom.memoryDoc.value = saved.memory_md;
         updateDocByteLabels();
@@ -4374,6 +4523,11 @@
       setModalWorkspacePath(dom.formWorkspacePath.value);
       updateFormRoleBytes();
       renderAutogenStatus();
+      if (state.editingBotId && modalDocsState === "loading") {
+        setFormRoleStatus("loading", t("bots.formRoleLoading", "소울을 불러오는 중…"));
+      } else if (state.editingBotId && modalDocsState === "error") {
+        setFormRoleStatus("error", t("bots.formRoleLoadFailed", "기존 소울을 읽지 못해 저장된 파일을 보호하려고 소울 편집을 잠갔습니다."));
+      }
     }
     vlist.clearCache();
     vlist.refreshNow();
@@ -4414,6 +4568,7 @@
       followPersonSettings().catch(() => false),
     ]);
     applyDom();
+    deletedChannelIds.clear();
     state.registry = snap.registry || { schema_version: 1, bots: [] };
     applySharedContext(snap);
     state.activeChannelId = snap.active_channel_id || "ch-main";

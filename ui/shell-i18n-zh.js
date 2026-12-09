@@ -8821,4 +8821,6 @@ registerI18nCatalog("zh", {
     "bots.errChannelHasRoutines": "请先删除或移走 {{count}} 个关联例行任务后再删除房间。",
     "bots.errChannelsMetaUnreadable": "无法读取房间配置文件，已取消更改。",
     "bots.errChannelNotFound": "找不到该房间，或该房间已被删除。",
+    "bots.formRoleLoading": "正在加载灵魂…",
+    "bots.formRoleLoadFailed": "无法读取现有灵魂，已锁定灵魂编辑以保护已保存的文件。",
   });

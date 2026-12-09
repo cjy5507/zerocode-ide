@@ -38214,7 +38214,7 @@ mod bot_turns {
                 root.path(),
                 &bots[0].id,
                 "# Lead\nKeep answers short.",
-                "## Confirmed Facts\n- The project has tests.\n",
+                Some("## Confirmed Facts\n- The project has tests.\n"),
             )
             .expect("write role and memory");
             let compile = || {
@@ -38308,7 +38308,7 @@ mod bot_turns {
             root.path(),
             "bot-lead",
             "# Lead\nKeep answers short.\n",
-            "## Confirmed Facts\n- The project has tests.\n",
+            Some("## Confirmed Facts\n- The project has tests.\n"),
         )
         .expect("write role and memory");
         let input = "안녕하세요";
@@ -38372,7 +38372,7 @@ mod bot_turns {
                     root.path(),
                     &bot.id,
                     &format!("# {}\nKeep answers short.\n", bot.id),
-                    "## Confirmed Facts\n- The project has tests.\n",
+                    Some("## Confirmed Facts\n- The project has tests.\n"),
                 )
                 .expect("write role and memory")
                 .role_md
@@ -38476,7 +38476,7 @@ mod bot_turns {
                     root.path(),
                     &bot.id,
                     &format!("# {}\nOwns the {} work.\nKeep answers short.\n", bot.id, bot.id),
-                    "## Confirmed Facts\n- The project has tests.\n\n## Open Threads\n- Review the patch.\n",
+                    Some("## Confirmed Facts\n- The project has tests.\n\n## Open Threads\n- Review the patch.\n"),
                 )
                 .expect("write role and memory")
                 .role_md
@@ -39002,8 +39002,9 @@ mod bot_turns {
                     channel_id: queued_room.id.clone(),
                     bot_id: "bot-alpha".to_string(),
                     text: "waiting".to_string(),
-                    status: QueuedMessageStatus::Queued,
-                    created_at_ms: 2_100,
+                    force_reanchor: false,
+                    status: QueuedMessageStatus::Pending,
+                    created_ms: 2_100,
                 },
             )
             .expect("enqueue");
@@ -39344,6 +39345,91 @@ mod bot_turns {
                 new_room.id
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_channel_keeps_meta_when_jsonl_unlink_fails_and_retries_cleanly() {
+        use crate::bots_store::{
+            append_channel_message, create_room, delete_channel, list_channels,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use zerocode_core::bots::{ChannelMessage, TurnHand};
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let room = create_room(root, TurnHand::Person, "잠긴 방", "", &[], &[], 1_000)
+            .expect("create room");
+        append_channel_message(
+            root,
+            &ChannelMessage {
+                seq: 1,
+                channel_id: room.id.clone(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "keep until deleted".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 1_001,
+            },
+        )
+        .expect("append");
+
+        let channels_dir = root.join("bots/channels");
+        let jsonl_path = channels_dir.join(format!("{}.jsonl", room.id));
+        assert!(jsonl_path.exists());
+
+        // Make bots/channels read+exec only (0o555) so unlinking the .jsonl file fails.
+        std::fs::set_permissions(&channels_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("set 0555");
+        let first_attempt = delete_channel(root, TurnHand::Person, &room.id, || Ok(()));
+        // Always restore permissions before asserting so tempdir cleanup never leaks.
+        std::fs::set_permissions(&channels_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore 0755");
+
+        assert!(
+            first_attempt.is_err(),
+            "delete_channel must fail when jsonl unlink fails"
+        );
+        assert!(
+            list_channels(root).contains(&room.id),
+            "room must remain in channels_meta.json when jsonl unlink fails"
+        );
+        assert!(jsonl_path.exists(), "jsonl file still exists after failure");
+
+        // Retry once permissions are restored: must succeed cleanly and remove both meta & jsonl.
+        delete_channel(root, TurnHand::Person, &room.id, || Ok(()))
+            .expect("retry delete_channel must succeed");
+        assert!(!list_channels(root).contains(&room.id));
+        assert!(!jsonl_path.exists());
+    }
+
+    #[test]
+    fn save_bot_docs_with_none_memory_updates_only_role_and_leaves_memory_byte_identical() {
+        use crate::bots_store::save_bot_docs;
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let bot_dir = root.join("bots/bots/bot-alpha");
+        std::fs::create_dir_all(&bot_dir).expect("create bot dir");
+        let mem_path = bot_dir.join("MEMORY.md");
+        // Non-canonical bytes that MemoryDocument::parse().render() would normalize if rewritten.
+        let original_mem =
+            b"## Confirmed Facts\n- Keep byte-for-byte  \n\n# custom trailing note\n";
+        std::fs::write(&mem_path, original_mem).expect("seed memory");
+
+        let saved = save_bot_docs(root, "bot-alpha", "# Alpha\nUpdated role only.\n", None)
+            .expect("save role only");
+        assert_eq!(saved.role_md, "# Alpha\nUpdated role only.\n");
+        assert_eq!(saved.memory_md.as_bytes(), original_mem);
+        assert_eq!(
+            std::fs::read(&mem_path).expect("read MEMORY.md"),
+            original_mem,
+            "MEMORY.md on disk must stay byte-identical when memory_md is None"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bot_dir.join("ROLE.md")).expect("read ROLE.md"),
+            "# Alpha\nUpdated role only.\n"
+        );
     }
 
     /// A bot whose folder was left empty, or cleared, never runs in the

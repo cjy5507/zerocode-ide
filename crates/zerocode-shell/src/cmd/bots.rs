@@ -1891,12 +1891,12 @@ pub(crate) fn bots_save_docs(
     hand: Hand<'_>,
     bot_id: String,
     role_md: String,
-    memory_md: String,
+    memory_md: Option<String>,
 ) -> Result<BotDocsPayload, String> {
     if turn_hand_of(hand) != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
-    save_bot_docs(state.config_root(), &bot_id, &role_md, &memory_md)
+    save_bot_docs(state.config_root(), &bot_id, &role_md, memory_md.as_deref())
 }
 
 #[tauri::command(async, rename_all = "snake_case")]

@@ -1565,6 +1565,11 @@ h3.bots-md-h {
   resize: vertical;
 }
 
+.bots-code-area:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .bots-doc-block {
   display: flex;
   flex-direction: column;
@@ -1649,6 +1654,12 @@ h3.bots-md-h {
   border-bottom: none;
   border-top: 1px solid var(--edge-rule);
   gap: 8px;
+  transition: opacity var(--motion-fast) var(--ease-standard);
+}
+
+.bots-modal-foot.is-confirming-delete {
+  opacity: 0.45;
+  pointer-events: none;
 }
 
 .bots-modal-foot-left,

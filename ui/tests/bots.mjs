@@ -4107,6 +4107,176 @@ async function checkCrudModals(page, baseUrl) {
     await page.locator("#bot-modal").waitFor({ state: "hidden" });
     expect(await page.evaluate(() => document.activeElement?.id) === "btn-new-bot", "clean Escape closes immediately and restores focus");
   }, scene);
+
+  await stageB2Case(page, baseUrl, "crud modals: review guards (docs load/fail/memory_md=null/inspector, late channel delta, preview race, same-provider note, Esc delete strip)", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // #1 Part A: delayed bots_read_docs disables #form-role-md & Save, preserves summary edit made while loading, and sends memory_md: null.
+    await page.evaluate(() => {
+      window.__TEST_STATE__.docs["bot-reviewer"].memory_md = "## Confirmed Facts\n- Keep this memory byte-for-byte.";
+      window.__TEST_STATE__.readDocsGate = {
+        "bot-reviewer": new Promise((resolve) => { window.__TEST_STATE__.resolveReviewerDocs = resolve; }),
+      };
+    });
+    await page.locator('.bots-row-edit[data-bot-edit="bot-reviewer"]').click();
+    await page.locator("#bot-modal").waitFor();
+    expect(await page.locator("#form-role-md").isDisabled(), "#1 loading: #form-role-md must be disabled while bots_read_docs is pending");
+    expect(await page.locator("#btn-submit-bot").isDisabled(), "#1 loading: Save must be disabled while bots_read_docs is pending");
+    await page.locator("#form-bot-summary").fill("Edited while docs loading");
+    await page.evaluate(() => window.__TEST_STATE__.resolveReviewerDocs());
+    await page.waitForFunction(() => !document.getElementById("form-role-md").disabled && document.getElementById("form-role-md").value.includes("Check security"));
+    expect(await page.locator("#btn-submit-bot").isEnabled(), "#1 loaded: Save becomes enabled");
+
+    // Bonus dirty-snapshot check: summary edit made before docs resolved still triggers dirty guard.
+    await page.keyboard.press("Escape");
+    await page.locator("#bot-dirty-confirm").waitFor();
+    expect(await page.locator("#bot-modal").isVisible(), "#1 bonus: dirty guard triggers after async docs load");
+    await page.locator("#btn-bot-keep-editing").click();
+
+    await page.locator("#form-role-md").fill("# Reviewer Bot\nSafely updated soul.");
+    await page.locator("#btn-submit-bot").click();
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    const reviewerSaved = await page.evaluate(() => ({
+      call: window.__TEST_STATE__.saveDocsCalls?.at(-1) ?? null,
+      memory: window.__TEST_STATE__.docs["bot-reviewer"].memory_md,
+    }));
+    expect(reviewerSaved.call && reviewerSaved.call.memory_md === null, `#1: modal soul save must send memory_md: null, got ${JSON.stringify(reviewerSaved.call)}`);
+    expect(reviewerSaved.memory === "## Confirmed Facts\n- Keep this memory byte-for-byte.", "#1: MEMORY.md must stay 100% untouched");
+
+    // #1 Part B: failing bots_read_docs keeps #form-role-md disabled, shows inline status, and skips bots_save_docs on save.
+    await page.evaluate(() => {
+      window.__TEST_STATE__.readDocsGate = null;
+      window.__TEST_STATE__.readDocsError = { "bot-reviewer": "disk read error" };
+    });
+    const saveCallsBeforeError = await page.evaluate(() => window.__TEST_STATE__.saveDocsCalls?.length ?? 0);
+    await page.locator('.bots-row-edit[data-bot-edit="bot-reviewer"]').click();
+    await page.locator("#bot-modal").waitFor();
+    await page.locator("#form-role-status").waitFor();
+    expect(await page.locator("#form-role-md").isDisabled(), "#1 error: #form-role-md stays disabled when bots_read_docs fails");
+    expect((await page.locator("#form-role-status").textContent()).trim().length > 0, "#1 error: inline status shows error message");
+    await page.locator("#btn-submit-bot").click();
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    const afterErrorSave = await page.evaluate(() => ({
+      calls: window.__TEST_STATE__.saveDocsCalls?.length ?? 0,
+      role: window.__TEST_STATE__.docs["bot-reviewer"].role_md,
+      memory: window.__TEST_STATE__.docs["bot-reviewer"].memory_md,
+    }));
+    expect(afterErrorSave.calls === saveCallsBeforeError, "#1 error: failed read must not invoke bots_save_docs");
+    expect(afterErrorSave.role === "# Reviewer Bot\nSafely updated soul.", "#1 error: ROLE.md stays intact");
+    expect(afterErrorSave.memory === "## Confirmed Facts\n- Keep this memory byte-for-byte.", "#1 error: MEMORY.md stays intact");
+
+    // #1 Part C: preserve unsaved inspector #doc-role-md and #doc-memory-md across modal save.
+    await page.evaluate(() => { window.__TEST_STATE__.readDocsError = null; });
+    await page.locator('.bots-rail-row', { has: page.locator('.bots-row-edit[data-bot-edit="bot-research"]') }).locator('.bots-item').click();
+    await page.waitForFunction(() => document.getElementById("doc-role-md").value.includes("Research Bot"));
+    await page.locator("#doc-role-md").fill("# Unsaved inspector role");
+    await page.locator("#doc-memory-md").fill("## Unsaved inspector memory");
+    await page.locator("#btn-edit-bot").click();
+    await page.locator("#bot-modal").waitFor();
+    await page.waitForFunction(() => !document.getElementById("form-role-md").disabled && document.getElementById("form-role-md").value.includes("Research Bot"));
+    await page.locator("#form-role-md").fill("# Research Bot\nUpdated in modal while inspector dirty.");
+    await page.locator("#btn-submit-bot").click();
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    await frames();
+    expect((await page.locator("#doc-role-md").inputValue()) === "# Unsaved inspector role", "#1 inspector: unsaved #doc-role-md must not be overwritten");
+    expect((await page.locator("#doc-memory-md").inputValue()) === "## Unsaved inspector memory", "#1 inspector: unsaved #doc-memory-md must not be overwritten");
+
+    // #2: late deltas referencing a deleted channel must never resurrect it in #channels-list.
+    await page.locator("#btn-new-room").click();
+    await page.locator("#room-modal-name").fill("지울방");
+    await page.locator("#btn-room-modal-save").click();
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+    const deletedRoomId = await page.evaluate(() => window.__TEST_STATE__.bootstrap.channels.at(-1));
+    await page.evaluate((id) => {
+      window.__TEST_STATE__.deltaListener({ kind: "channel_deleted", bot_id: null, channel_id: id });
+    }, deletedRoomId);
+    await page.waitForFunction((id) => !document.querySelector(`.bots-channel-btn[data-channel-id="${id}"]`), deletedRoomId);
+    await page.evaluate((id) => {
+      window.__TEST_STATE__.deltaListener({ kind: "bot_mood", bot_id: "bot-research", channel_id: id, mood: "idle" });
+      window.__TEST_STATE__.deltaListener({
+        kind: "turn_completed",
+        bot_id: "bot-research",
+        channel_id: id,
+        mood: "responded",
+        message: { seq: 99991, channel_id: id, sender_id: "bot-research", kind: "bot", text: "late", created_at_ms: Date.now() },
+      });
+      window.__TEST_STATE__.deltaListener({ kind: "routine_completed", bot_id: "bot-research", channel_id: id, mood: "idle" });
+    }, deletedRoomId);
+    await frames();
+    expect(await page.locator(`.bots-channel-btn[data-channel-id="${deletedRoomId}"]`).count() === 0, "#2: late deltas must not resurrect deleted channel");
+
+    // #4: stale delete preview response from Room A must not show delete strip in Room B modal.
+    await page.locator("#btn-new-room").click();
+    await page.locator("#room-modal-name").fill("경쟁방 A");
+    await page.locator("#btn-room-modal-save").click();
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+    const roomAId = await page.evaluate(() => window.__TEST_STATE__.bootstrap.channels.at(-1));
+    await page.locator("#btn-new-room").click();
+    await page.locator("#room-modal-name").fill("경쟁방 B");
+    await page.locator("#btn-room-modal-save").click();
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+    const roomBId = await page.evaluate(() => window.__TEST_STATE__.bootstrap.channels.at(-1));
+
+    await page.evaluate((id) => {
+      window.__TEST_STATE__.previewGate = {
+        [id]: new Promise((resolve) => { window.__TEST_STATE__.resolveRoomAPreview = resolve; }),
+      };
+    }, roomAId);
+    await page.locator(`.bots-row-edit[data-channel-edit="${roomAId}"]`).click();
+    await page.locator("#room-modal").waitFor();
+    await page.locator("#btn-room-modal-delete").click();
+    await page.locator("#btn-room-modal-close").click();
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+    await page.locator(`.bots-row-edit[data-channel-edit="${roomBId}"]`).click();
+    await page.locator("#room-modal").waitFor();
+    await page.evaluate(() => window.__TEST_STATE__.resolveRoomAPreview());
+    await frames();
+    expect(await page.locator("#room-delete-panel").isHidden(), "#4: stale Room A preview must not open delete strip in Room B modal");
+
+    // #5: picking two bots with the SAME provider (codex: bot-reviewer + studio) still shows #room-modal-share-note.
+    const picks = page.locator("#room-modal-picks .bots-room-chip");
+    await picks.nth(1).click();
+    await picks.nth(2).click();
+    await frames();
+    expect(await page.locator("#room-modal-share-note").isVisible(), "#5: share note must be visible for 2+ bots even with same provider");
+
+    // #6 Room modal: Esc closes ONLY delete strip (never dirty strip or modal) and footer is disabled/dimmed while open.
+    await page.locator("#room-modal-topic").fill("Unsaved topic");
+    await page.locator("#btn-room-modal-delete").click();
+    await page.locator("#room-delete-panel").waitFor();
+    expect(await page.locator("#room-modal-form .bots-modal-foot.is-confirming-delete").count() === 1, "#6 room: footer has is-confirming-delete class");
+    expect(await page.locator("#btn-room-modal-cancel").isDisabled() && await page.locator("#btn-room-modal-save").isDisabled(), "#6 room: footer buttons are disabled while confirming delete");
+    await page.keyboard.press("Escape");
+    await page.locator("#room-delete-panel").waitFor({ state: "hidden" });
+    expect(await page.locator("#room-modal").isVisible(), "#6 room: Escape closes only delete strip, keeping modal open");
+    expect(await page.locator("#room-dirty-confirm").isHidden(), "#6 room: Escape on delete strip must not open dirty-close strip");
+    expect(await page.evaluate(() => document.activeElement?.id) === "btn-room-modal-delete", "#6 room: Escape returns focus to delete button");
+    expect(await page.locator("#btn-room-modal-cancel").isEnabled() && await page.locator("#btn-room-modal-save").isEnabled(), "#6 room: footer buttons re-enabled after strip closes");
+    await page.locator("#btn-room-modal-close").click();
+    await page.locator("#room-dirty-confirm").waitFor();
+    await page.locator("#btn-room-discard-close").click();
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+
+    // #6 Bot modal: Esc closes ONLY delete strip (never dirty strip or modal) and footer is disabled/dimmed while open.
+    await page.locator("#btn-edit-bot").click();
+    await page.locator("#bot-modal").waitFor();
+    await page.waitForFunction(() => !document.getElementById("form-role-md").disabled);
+    await page.locator("#form-bot-summary").fill("Unsaved summary");
+    await page.locator("#btn-modal-delete-bot").click();
+    await page.locator("#bot-delete-panel").waitFor();
+    expect(await page.locator("#bot-form .bots-modal-foot.is-confirming-delete").count() === 1, "#6 bot: footer has is-confirming-delete class");
+    expect(await page.locator("#btn-cancel-modal").isDisabled() && await page.locator("#btn-submit-bot").isDisabled(), "#6 bot: footer buttons are disabled while confirming delete");
+    await page.keyboard.press("Escape");
+    await page.locator("#bot-delete-panel").waitFor({ state: "hidden" });
+    expect(await page.locator("#bot-modal").isVisible(), "#6 bot: Escape closes only delete strip, keeping modal open");
+    expect(await page.locator("#bot-dirty-confirm").isHidden(), "#6 bot: Escape on delete strip must not open dirty-close strip");
+    expect(await page.evaluate(() => document.activeElement?.id) === "btn-modal-delete-bot", "#6 bot: Escape returns focus to delete button");
+    expect(await page.locator("#btn-cancel-modal").isEnabled() && await page.locator("#btn-submit-bot").isEnabled(), "#6 bot: footer buttons re-enabled after strip closes");
+    await page.locator("#btn-close-modal").click();
+    await page.locator("#bot-dirty-confirm").waitFor();
+    await page.locator("#btn-bot-discard-close").click();
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+  }, scene);
 }
 
 async function main() {
@@ -4495,6 +4665,8 @@ async function main() {
           case "settings_snapshot":
             return structuredClone(state.settings);
           case "bots_read_docs":
+            if (state.readDocsGate?.[args.bot_id]) await state.readDocsGate[args.bot_id];
+            if (state.readDocsError?.[args.bot_id]) throw state.readDocsError[args.bot_id];
             return state.docs[args.bot_id] || {
               bot_id: args.bot_id,
               role_md: `# ${args.bot_id}\nRole anchor`,
@@ -4504,12 +4676,19 @@ async function main() {
               cursor: { last_role_hash: null, last_memory_hash: null, compaction_epoch: 0 },
             };
           case "bots_save_docs": {
+            (state.saveDocsCalls ??= []).push({ ...args });
+            const existing = state.docs[args.bot_id] || {
+              bot_id: args.bot_id,
+              role_md: `# ${args.bot_id}\nRole anchor`,
+              memory_md: "## Confirmed Facts\n\n## Active Decisions\n\n## Open Threads\n",
+            };
+            const memory_md = args.memory_md == null ? existing.memory_md : args.memory_md;
             const payload = {
               bot_id: args.bot_id,
               role_md: args.role_md,
-              memory_md: args.memory_md,
+              memory_md,
               role_bytes: new TextEncoder().encode(args.role_md).length,
-              memory_bytes: new TextEncoder().encode(args.memory_md).length,
+              memory_bytes: new TextEncoder().encode(memory_md).length,
               cursor: { last_role_hash: 1, last_memory_hash: 2, compaction_epoch: 0 },
             };
             state.docs[args.bot_id] = payload;
@@ -4793,6 +4972,7 @@ async function main() {
             return structuredClone(info);
           }
           case "bots_channel_delete_preview": {
+            if (state.previewGate?.[args.channel_id]) await state.previewGate[args.channel_id];
             const override = state.previewOverrides?.[args.channel_id];
             if (override) return structuredClone(override);
             const infos = (state.bootstrap.channel_infos ??= []);

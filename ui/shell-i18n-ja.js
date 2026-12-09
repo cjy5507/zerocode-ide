@@ -8822,4 +8822,6 @@ registerI18nCatalog("ja", {
     "bots.errChannelHasRoutines": "連携中のルーチン {{count}} 件を削除または移動してからルームを削除してください。",
     "bots.errChannelsMetaUnreadable": "ルーム設定ファイルを読み込めないため、変更を中止しました。",
     "bots.errChannelNotFound": "このルームは見つからないか、すでに削除されています。",
+    "bots.formRoleLoading": "ソウルを読み込み中…",
+    "bots.formRoleLoadFailed": "現在のソウルを読み込めなかったため、保存済みファイルを保護するため編集をロックしました。",
   });

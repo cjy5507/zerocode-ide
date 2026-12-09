@@ -8822,4 +8822,6 @@ registerI18nCatalog("en", {
     "bots.errChannelHasRoutines": "Remove or move the {{count}} linked routine(s) before deleting this room.",
     "bots.errChannelsMetaUnreadable": "Could not read the rooms metadata file, so no changes were saved.",
     "bots.errChannelNotFound": "This room could not be found or was already deleted.",
+    "bots.formRoleLoading": "Loading soul…",
+    "bots.formRoleLoadFailed": "Could not read the existing soul, so soul editing is locked to protect saved files.",
   });

@@ -335,24 +335,35 @@ pub(crate) fn read_bot_docs(config_root: &Path, bot_id: &str) -> Result<BotDocsP
     })
 }
 
-/// Validates and atomically writes `ROLE.md` (0600) and bounded `MEMORY.md`.
+/// Validates and atomically writes `ROLE.md` (0600) and, when `memory_md` is
+/// `Some`, bounded `MEMORY.md`. When `memory_md` is `None`, `MEMORY.md` on disk
+/// is never modified and is read only to populate the returned payload.
 pub(crate) fn save_bot_docs(
     config_root: &Path,
     bot_id: &str,
     role_md: &str,
-    memory_md: &str,
+    memory_md: Option<&str>,
 ) -> Result<BotDocsPayload, String> {
     let dir = bot_dir(config_root, bot_id)?;
     ensure_dir(&dir)?;
 
     let validated_role = RoleDocument::parse(role_md).map_err(|err| err.to_string())?;
-    let mut mem_doc = MemoryDocument::parse(memory_md);
-    mem_doc.compact_to_budget(MAX_MEMORY_BYTES);
-    let rendered_mem = mem_doc.render();
-
     write_private_file(&dir.join(ROLE_FILE), validated_role.as_str().as_bytes())?;
-    write_atomically(&dir.join(MEMORY_FILE), rendered_mem.as_bytes())
-        .map_err(|err| format!("failed writing MEMORY.md: {err}"))?;
+
+    let mem_path = dir.join(MEMORY_FILE);
+    let rendered_mem = if let Some(raw_mem) = memory_md {
+        let mut mem_doc = MemoryDocument::parse(raw_mem);
+        mem_doc.compact_to_budget(MAX_MEMORY_BYTES);
+        let rendered = mem_doc.render();
+        write_atomically(&mem_path, rendered.as_bytes())
+            .map_err(|err| format!("failed writing MEMORY.md: {err}"))?;
+        rendered
+    } else if mem_path.exists() {
+        fs::read_to_string(&mem_path)
+            .map_err(|err| format!("failed reading {}: {err}", mem_path.display()))?
+    } else {
+        MemoryDocument::default().render()
+    };
 
     let cursor_path = dir.join(CURSOR_FILE);
     let cursor = if cursor_path.exists() {
@@ -836,15 +847,16 @@ pub(crate) fn delete_channel(
     {
         return Err("channel_not_found".to_string());
     }
+    let path = channel_path(config_root, channel_id)?;
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("failed removing {}: {err}", path.display())),
+    }
     file.channels.remove(channel_id);
     file.retired_ids.insert(channel_id.to_string());
     save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
-    let path = channel_path(config_root, channel_id)?;
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("failed removing {}: {err}", path.display())),
-    }
+    Ok(())
 }
 
 /// What a room carries beyond its id, as the discussion reads it: its topic and

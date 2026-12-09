@@ -8828,4 +8828,6 @@ registerI18nCatalog("es", {
     "bots.errChannelHasRoutines": "Elimina o mueve las {{count}} rutina(s) vinculada(s) antes de eliminar esta sala.",
     "bots.errChannelsMetaUnreadable": "No se pudo leer el archivo de configuración de salas; no se guardaron cambios.",
     "bots.errChannelNotFound": "Esta sala no existe o ya fue eliminada.",
+    "bots.formRoleLoading": "Cargando alma…",
+    "bots.formRoleLoadFailed": "No se pudo leer el alma existente; la edición del alma está bloqueada para proteger los archivos guardados.",
   });
