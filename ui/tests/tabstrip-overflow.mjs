@@ -118,10 +118,49 @@ function measure() {
   };
 }
 
+/* One tab with a long name, alone in the strip. `.tab-list` is as wide as its tabs' max-content, and a percentage
+ * inside `.tab`'s max-width is indefinite while it is measured that way, so the cap was ignored there: the list took
+ * the whole untruncated name (451 px at this name) while the tab itself stopped at its 200 px cap, and the ＋ stood
+ * 251 px past the tab (2026-12-09). */
+const LONG_NAME = "긴 대화 제목이 있을 때 탭과 플러스 버튼 사이 간격 확인용 테스트 문장입니다";
+
+async function longTitledTab(browser, origin, ok, theme) {
+  for (const width of [1280, 1440]) {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    try {
+      await page.setViewportSize({ width, height: 900 });
+      const m = await page.evaluate(async ([theme, name]) => {
+        const frames = () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+        window.__ANSWER__.read_text_file = () => ({ text: "x\n", mtime: 1, size: 2 });
+        setTheme(theme);
+        for (const tab of [...tabs]) closeTab(tab.id);
+        await frames();
+        await openFile(`/work/${name}.md`);
+        await frames();
+        const strip = el("tabstrip");
+        const nodes = [...strip.querySelectorAll(".tab")];
+        const label = nodes.at(-1).querySelector(".tab-label");
+        const tab = nodes.at(-1).getBoundingClientRect();
+        const list = strip.querySelector(".tab-list").getBoundingClientRect();
+        const add = strip.querySelector(".tab-new").getBoundingClientRect();
+        return { tabs: nodes.length, cut: label.scrollWidth > label.clientWidth + 1, tabWidth: tab.width, listWidth: list.width, gap: add.left - tab.right };
+      }, [theme, LONG_NAME]);
+      const tag = `${theme}, one long-titled tab, ${width}px`;
+      ok(`a lone long-titled tab is cut to its cap, not shown whole (${tag})`, m.tabs === 1 && m.cut, JSON.stringify(m));
+      ok(`the ＋ stands flush beside a lone long-titled tab (${tag})`, m.gap <= 2, JSON.stringify(m));
+      ok(`the tab list is no wider than a lone long-titled tab (${tag})`, Math.abs(m.listWidth - m.tabWidth) <= 2, JSON.stringify(m));
+      ok(`the lone long-titled tab raises no browser errors (${tag})`, faults.length === 0, faults.join("\n"));
+    } finally {
+      await page.close();
+    }
+  }
+}
+
 export async function testTabstripOverflow(browser, origin, ok) {
   const shots = "output/playwright/tabstrip";
   await mkdir(shots, { recursive: true });
   for (const theme of ["dark", "light"]) {
+    await longTitledTab(browser, origin, ok, theme);
     const { page, faults } = await openWindowTestPage(browser, origin);
     try {
       await page.evaluate((theme) => {
