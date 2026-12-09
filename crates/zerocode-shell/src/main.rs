@@ -3383,6 +3383,7 @@ fn main() -> ExitCode {
             bots_delete,
             cmd::bots::bots_set_endpoint_api_key,
             cmd::bots::bots_clear_endpoint_api_key,
+            cmd::bots::bots_saved_api_key_present,
             cmd::bots::bots_copy_saved_api_key,
             bots_read_docs,
             bots_save_docs,

@@ -19,8 +19,8 @@ use zerocode_core::atomic_file::{write_atomically, write_atomically_sealed};
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
     BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MAX_ROOM_MEMBERS, MAX_ROOM_TOPIC_CHARS,
-    MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoutineScheduler,
-    TurnContextCursor, TurnHand,
+    MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RosterMember,
+    RoutineScheduler, TurnContextCursor, TurnHand, build_member_roster,
 };
 
 const BOTS_DIR: &str = "bots";
@@ -719,6 +719,37 @@ pub(crate) fn room_discussion(
     load_channels_meta(config_root)
         .remove(channel_id)
         .map_or((None, Vec::new()), |meta| (meta.topic, meta.member_bot_ids))
+}
+
+/// The roster the chair of a room splits work by: the soul (`ROLE.md`) and the
+/// memory (`MEMORY.md`) of each of `member_ids` that still exists, in the room's
+/// order, shortened by [`build_member_roster`]. A bot the room does not list is
+/// never read, and nothing of a bot but those two documents and its name goes in.
+pub(crate) fn member_roster(
+    config_root: &Path,
+    registry: &BotRegistry,
+    member_ids: &[String],
+) -> String {
+    let docs: Vec<(&BotSpec, String, String)> = member_ids
+        .iter()
+        .filter_map(|id| registry.get(id))
+        .map(|bot| {
+            let docs = read_bot_docs(config_root, &bot.id).ok();
+            let (role, memory) =
+                docs.map_or_else(Default::default, |docs| (docs.role_md, docs.memory_md));
+            (bot, role, memory)
+        })
+        .collect();
+    let members: Vec<RosterMember<'_>> = docs
+        .iter()
+        .map(|(bot, role, memory)| RosterMember {
+            id: &bot.id,
+            name: &bot.name,
+            role_md: role,
+            memory_md: memory,
+        })
+        .collect();
+    build_member_roster(&members)
 }
 
 /// Appends one `ChannelMessage` line to `channels/<channel_id>.jsonl`.

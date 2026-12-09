@@ -16,7 +16,9 @@ use zerocode_core::bots::{
     BotSpec, ChannelMessage, ChannelMessageKind, DiscussionRole, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
     MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, QueuedHumanMessage, QueuedMessageStatus,
     RelayDecision, RoleDocument, RoutineRecord, RoutineSpec, TurnFailure, TurnHand,
-    compile_turn_context_for_session, discussion_input, discussion_reply,
+    compile_turn_context_for_session, delegation_input, delegation_ledger, delegation_member_kind,
+    delegation_outcomes, delegation_split_input, discussion_input, discussion_reply,
+    parse_delegation_plan,
 };
 use zerocode_core::capabilities::OneShotRoad;
 use zerocode_core::explain::{self, OneShotPrompt};
@@ -25,15 +27,15 @@ use zeroize::Zeroizing;
 
 use crate::bots_runtime::{
     APPROVAL_CARD, ApprovalReply, BotApproval, BotQuestionOption, BotQuestionPrompt,
-    BotsRelayContinueResponse, BotsRuntime, HumanQueueError, HumanRelayAdmission,
+    BotsRelayContinueResponse, BotsRuntime, HumanQueueError, HumanRelayAdmission, PendingRelayHop,
     PendingRelaySummary, QUESTION_CARD, QueuedHumanTurn, RelayWindow, RuntimeBudgetSnapshot,
-    TurnCancel, binding_mode_summary, clamp_bounds_to_primary_monitor, discussion_hops,
-    format_channel_history, opens_discussion, peer_hops_after_reply, room_members,
+    TurnCancel, binding_mode_summary, clamp_bounds_to_primary_monitor, delegation_hops,
+    discussion_hops, format_channel_history, opens_discussion, peer_hops_after_reply, room_members,
 };
 use crate::bots_store::{
     BotChannelInfo, BotDocsPayload, ChannelPage, QueueLoadWarning, append_channel_message,
     bot_workspace_dir, create_channel, ensure_bot_docs, list_channel_infos, list_channels,
-    load_registry, load_routines, read_bot_docs, read_channel_page, remove_bot_dir,
+    load_registry, load_routines, member_roster, read_bot_docs, read_channel_page, remove_bot_dir,
     room_discussion, save_bot_docs, save_cursor, save_registry, save_routines, update_channel_meta,
 };
 use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
@@ -95,8 +97,6 @@ pub(crate) struct BotProviderMeta {
     pub(crate) runnable: bool,
     /// Absence of an active account row also rules out a system login.
     pub(crate) reports_system_login: bool,
-    /// Which provider drafts a bot when this provider is the form's preference.
-    pub(crate) autogen_provider: Option<BotProvider>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -477,12 +477,7 @@ pub(crate) fn ensure_runnable_provider(provider: BotProvider) -> Result<(), Stri
     }
 }
 
-pub(crate) fn collect_providers(
-    default_agent: Option<&str>,
-    accounts: &[BotAccountOption],
-    lineup: &HashMap<String, Vec<BotLineupModel>>,
-    installed: impl Fn(&str) -> Option<String>,
-) -> Vec<BotProviderMeta> {
+pub(crate) fn collect_providers() -> Vec<BotProviderMeta> {
     RUNNABLE_PROVIDERS
         .into_iter()
         .map(|provider| BotProviderMeta {
@@ -493,14 +488,6 @@ pub(crate) fn collect_providers(
             requires_slot_serialization: provider.requires_slot_serialization(),
             runnable: true,
             reports_system_login: provider_reports_system_login(provider),
-            autogen_provider: resolve_autogen_main_route(
-                default_agent,
-                Some(provider),
-                accounts,
-                lineup,
-                &installed,
-            )
-            .map(|route| route.provider),
         })
         .collect()
 }
@@ -574,9 +561,14 @@ fn saved_api_rows(root: &serde_json::Value) -> Vec<SavedApiRow> {
             if requires_key && entry.auth_env.trim().is_empty() {
                 return None;
             }
+            let has_user_agent = row
+                .get("user_agent")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|agent| !agent.trim().is_empty());
             let plain = metadata.auth.header == "Authorization"
                 && metadata.auth.scheme.as_deref() == Some("Bearer")
                 && entry.client_fingerprint.is_none()
+                && !has_user_agent
                 && entry
                     .headers
                     .as_ref()
@@ -634,6 +626,43 @@ pub(crate) fn collect_saved_api_connections(
                 .collect(),
         })
         .collect()
+}
+
+/// Reads only process environment variables (`!is_router_env`); skips OS keychain
+/// probes so initial bootstrap and context refreshes never stall on a locked keychain.
+pub(crate) struct EnvOnlyRouterKeys;
+
+impl api_routers::RouterKeys for EnvOnlyRouterKeys {
+    fn read(&self, _service: &str) -> Result<Option<String>, api_routers::RouterRefusal> {
+        Ok(None)
+    }
+
+    fn write(&self, _service: &str, _secret: &str) -> Result<(), api_routers::RouterRefusal> {
+        Err(api_routers::RouterRefusal::from(
+            "keychain skipped".to_string(),
+        ))
+    }
+
+    fn delete(&self, _service: &str) -> Result<(), api_routers::RouterRefusal> {
+        Ok(())
+    }
+}
+
+/// Probes whether a single chosen saved API connection has a key stored. Never returns the key,
+/// and skips connections whose `api_style` a bot endpoint cannot talk to (`"other"`).
+pub(crate) fn saved_api_key_present(
+    saved_api_id: &str,
+    root: &serde_json::Value,
+    keys: &dyn api_routers::RouterKeys,
+) -> bool {
+    saved_api_rows(root)
+        .into_iter()
+        .find(|row| {
+            row.id == saved_api_id
+                && row.requires_key
+                && row.api_style == API_STYLE_OPENAI_COMPATIBLE
+        })
+        .is_some_and(|row| saved_key_of(&row.entry, keys).is_some())
 }
 
 /// zo's settings as the IDE's connections are read from them; nothing when there is no file to read.
@@ -832,26 +861,14 @@ fn collect_shared_context(state: &AppState, registry: &BotRegistry) -> BotsShare
     let accounts = collect_accounts(state.config_root(), state.local_data_root(), &settings);
     let lineup = collect_lineup();
     let agents = scm_runtime::detected_agents_past_shims();
-    let providers = collect_providers(
-        settings.default_agent.agent_id(),
-        &accounts,
-        &lineup,
-        |agent| {
-            agents
-                .iter()
-                .find(|row| row.id == agent && row.installed)
-                .and_then(|row| row.found_as.clone())
-        },
-    );
+    let providers = collect_providers();
     BotsSharedContext {
         reserved_bot_ids,
         accounts,
         providers,
         external_providers: collect_external_providers(&agents),
         saved_api_connections: saved_connections_root()
-            .map(|root| {
-                collect_saved_api_connections(&root, &api_routers::Keychain::of_this_machine())
-            })
+            .map(|root| collect_saved_api_connections(&root, &EnvOnlyRouterKeys))
             .unwrap_or_default(),
         oauth_connections: collect_oauth_connections(settings.google_account_email),
         lineup,
@@ -1627,7 +1644,11 @@ pub(crate) fn copy_saved_api_key(
 ) -> Result<(), String> {
     let row = saved_api_rows(root)
         .into_iter()
-        .find(|row| row.id == saved_api_id && row.requires_key)
+        .find(|row| {
+            row.id == saved_api_id
+                && row.requires_key
+                && row.api_style == API_STYLE_OPENAI_COMPATIBLE
+        })
         .ok_or_else(|| "saved_connection_missing".to_string())?;
     let registry = load_registry(config_root)?;
     let endpoint = registry
@@ -1641,6 +1662,44 @@ pub(crate) fn copy_saved_api_key(
     let key =
         saved_key_of(&row.entry, keys).ok_or_else(|| "saved_connection_key_missing".to_string())?;
     save_endpoint_api_key(config_root, bot_id, key.to_string())
+}
+
+/// Probes whether a single chosen saved API connection has a key stored for `hand`.
+pub(crate) fn saved_api_key_present_for_hand(
+    hand: TurnHand,
+    saved_api_id: &str,
+    root: &serde_json::Value,
+    keys: &dyn api_routers::RouterKeys,
+) -> Result<bool, String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    Ok(saved_api_key_present(saved_api_id, root, keys))
+}
+
+/// Probes whether one chosen saved API connection has a key stored. Never returns the key.
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) async fn bots_saved_api_key_present(
+    hand: Hand<'_>,
+    saved_api_id: String,
+) -> Result<bool, String> {
+    let verified_hand = turn_hand_of(hand);
+    if verified_hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(root) = saved_connections_root() else {
+            return Ok(false);
+        };
+        saved_api_key_present_for_hand(
+            verified_hand,
+            &saved_api_id,
+            &root,
+            &api_routers::Keychain::of_this_machine(),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Keeps for an endpoint bot the key the IDE saved with one of its API connections. Only the person's own press
@@ -2702,6 +2761,22 @@ fn reply_kind(reply: &str, said: ChannelMessageKind) -> ChannelMessageKind {
     }
 }
 
+/// Persists a finished turn's reply only if this turn itself has not been
+/// cancelled (`turn_cancel.is_cancelled()`). Never discards on room relay
+/// generation changes alone, because another turn entering the room bumps
+/// generation without any Stop having been pressed.
+pub(crate) fn try_append_if_not_cancelled(
+    runtime: &BotsRuntime,
+    channel_id: &str,
+    bot_id: &str,
+    persist: impl FnOnce() -> Result<ChannelMessage, String>,
+) -> Result<Option<ChannelMessage>, String> {
+    if runtime.turn_cancel(channel_id, bot_id).is_cancelled() {
+        return Ok(None);
+    }
+    persist().map(Some)
+}
+
 pub(crate) fn append_peer_reply(
     config_root: &Path,
     channel_id: &str,
@@ -3210,15 +3285,14 @@ fn run_human_message_turn(
         );
     }
 
+    // The chair of a room takes the person's message first: a question is the discussion's first turn, work
+    // is split by what its members' souls and memories say they can do.
     let asked = discussion.as_ref().map_or_else(
         || text.to_string(),
         |run| {
-            let first = DiscussionRole::Speak {
-                index: 1,
-                of: u8::try_from(run.members.len()).unwrap_or(u8::MAX),
-                may_pass: false,
-            };
-            discussion_input(first, run.topic.as_deref(), text)
+            let roster = member_roster(state.config_root(), registry, &run.members);
+            let members = u8::try_from(run.members.len()).unwrap_or(u8::MAX);
+            delegation_split_input(run.topic.as_deref(), &roster, members, text)
         },
     );
     let (prompt_text, reanchored, dynamic_memory_sent) = compile_prompt_for_bot(
@@ -3264,16 +3338,50 @@ fn run_human_message_turn(
         };
     let binding_mode = binding_mode_summary(&bot.binding);
     let reply_now = epoch_ms_now();
+    // A reply that reads cleanly as a plan hands the work out; any other — a plan with a line that is no
+    // member's, or none at all — is kept whole as the chair's turn in the room's discussion.
+    let plan = discussion
+        .as_ref()
+        .and_then(|run| parse_delegation_plan(&reply_text, &run.members));
     let bot_msg = ChannelMessage {
         seq: next_message_seq(reply_now),
         channel_id: channel_id.to_string(),
         sender_id: bot.id.clone(),
-        kind: reply_kind(&reply_text, ChannelMessageKind::Bot),
+        kind: if plan.is_some() {
+            ChannelMessageKind::DelegationPlan
+        } else {
+            reply_kind(&reply_text, ChannelMessageKind::Bot)
+        },
         text: reply_text,
         reply_to_seq: Some(human_msg.seq),
         created_at_ms: reply_now,
     };
-    append_channel_message(state.config_root(), &bot_msg)?;
+    let Some(bot_msg) = try_append_if_not_cancelled(state.bots(), channel_id, &bot.id, || {
+        append_channel_message(state.config_root(), &bot_msg)?;
+        Ok(bot_msg)
+    })?
+    else {
+        finish_guard.final_mood = BotMood::Idle;
+        state
+            .bots()
+            .finish_relay_window(channel_id, relay.generation);
+        emit_bots_delta(
+            app,
+            state,
+            BotDeltaEvent {
+                kind: "turn_cancelled",
+                bot_id: Some(bot.id.clone()),
+                channel_id: Some(channel_id.to_string()),
+                mood: Some(BotMood::Idle),
+                live_text: None,
+                message: Some(human_msg),
+                approval: None,
+                runtime_budget: state.bots().budget_snapshot(),
+            },
+            true,
+        );
+        return Err(TurnError::cancelled());
+    };
     finish_guard.final_mood = BotMood::Responded;
     drop(finish_guard);
     emit_bots_delta(
@@ -3293,16 +3401,30 @@ fn run_human_message_turn(
     );
 
     let window = if let Some(run) = &discussion {
-        // The round's other members, then the chair's conclusion. What the replies
-        // mention asks no one: the room's order is the only order.
-        let hops = discussion_hops(&run.members, text, human_msg.seq, false);
-        state.bots().start_discussion_after_turn(
-            channel_id,
-            relay.generation,
-            epoch_ms_now(),
-            hops,
-            run.members.len(),
-        )
+        if let Some(plan) = &plan {
+            // The members the plan gave work, in its order, then the chair's result. What the replies
+            // mention asks no one: the plan is the only order.
+            let hops = delegation_hops(&run.members[0], plan, text, bot_msg.seq);
+            state.bots().start_delegation_after_turn(
+                channel_id,
+                relay.generation,
+                epoch_ms_now(),
+                hops,
+                run.members.len(),
+                plan.assigned().count(),
+            )
+        } else {
+            // The round's other members, then the chair's conclusion. What the replies
+            // mention asks no one: the room's order is the only order.
+            let hops = discussion_hops(&run.members, text, human_msg.seq, false);
+            state.bots().start_discussion_after_turn(
+                channel_id,
+                relay.generation,
+                epoch_ms_now(),
+                hops,
+                run.members.len(),
+            )
+        }
     } else {
         let hops = peer_hops_after_reply(
             room_discusses,
@@ -3348,6 +3470,100 @@ fn run_human_message_turn(
     })
 }
 
+/// What a turn of the room's chain is asked: a discussion turn by its place in the
+/// round, a member by its share of the person's request, the chair's result by
+/// how each member stands.
+fn hop_input(
+    state: &AppState,
+    channel_id: &str,
+    saved: &BotRegistry,
+    hop: &PendingRelayHop,
+    role: DiscussionRole,
+) -> String {
+    let (topic, _) = room_discussion(state.config_root(), channel_id);
+    match role {
+        DiscussionRole::Assigned { .. } => delegation_input(
+            role,
+            topic.as_deref(),
+            hop.share.as_deref().unwrap_or_default(),
+            &hop.source_text,
+        ),
+        DiscussionRole::Report => {
+            let standing = delegation_standing(state, channel_id, saved, hop.reply_to_seq);
+            delegation_input(role, topic.as_deref(), &standing, &hop.source_text)
+        }
+        DiscussionRole::Speak { .. } | DiscussionRole::Conclude { .. } => {
+            discussion_input(role, topic.as_deref(), &hop.source_text)
+        }
+    }
+}
+
+/// How each member of the plan at `plan_seq` stands, as the room's own lines say
+/// it: the answers that replied to the plan, and the members it left out.
+fn delegation_standing(
+    state: &AppState,
+    channel_id: &str,
+    saved: &BotRegistry,
+    plan_seq: u64,
+) -> String {
+    let Ok(page) = read_channel_page(state.config_root(), channel_id, None, 200) else {
+        return String::new();
+    };
+    let ids: Vec<String> = saved.bots.iter().map(|bot| bot.id.clone()).collect();
+    let Some(plan) = page
+        .messages
+        .iter()
+        .find(|line| line.seq == plan_seq && line.kind == ChannelMessageKind::DelegationPlan)
+        .and_then(|line| parse_delegation_plan(&line.text, &ids))
+    else {
+        return String::new();
+    };
+    let replies: Vec<(&str, ChannelMessageKind)> = page
+        .messages
+        .iter()
+        .filter(|line| line.reply_to_seq == Some(plan_seq) && line.seq != plan_seq)
+        .map(|line| (line.sender_id.as_str(), line.kind))
+        .collect();
+    delegation_ledger(&delegation_outcomes(&plan, &replies))
+}
+
+/// The line a share leaves in the room when its member could not begin — busy in
+/// another room, or gone from the pool of turns — so the share is told as failed
+/// and the chair closes with it counted, never with the member missing.
+fn unrun_share_line(
+    app: &AppHandle,
+    state: &AppState,
+    channel_id: &str,
+    peer_bot: &BotSpec,
+    hop: &PendingRelayHop,
+) -> Option<ChannelMessage> {
+    let message = append_peer_reply(
+        state.config_root(),
+        channel_id,
+        &peer_bot.id,
+        ChannelMessageKind::TurnFailed,
+        TurnFailure::Run.word().to_string(),
+        Some(hop.reply_to_seq),
+    )
+    .ok()?;
+    emit_bots_delta(
+        app,
+        state,
+        BotDeltaEvent {
+            kind: "peer_turn_failed",
+            bot_id: Some(peer_bot.id.clone()),
+            channel_id: Some(channel_id.to_string()),
+            mood: None,
+            live_text: None,
+            message: Some(message.clone()),
+            approval: None,
+            runtime_budget: state.bots().budget_snapshot(),
+        },
+        true,
+    );
+    Some(message)
+}
+
 fn run_relay_hops(
     app: &AppHandle,
     state: &AppState,
@@ -3361,6 +3577,10 @@ fn run_relay_hops(
         // An earlier answer may have taken minutes. Read the current bot and account each time.
         || load_registry(state.config_root()),
         |saved, peer_bot, hop, grant| {
+            if !grant.admitted {
+                return unrun_share_line(app, state, channel_id, peer_bot, hop);
+            }
+            let began_ms = epoch_ms_now();
             let mut finish_guard = TurnFinishGuard {
                 app,
                 state,
@@ -3370,10 +3590,7 @@ fn run_relay_hops(
                 primary_relay_generation: None,
             };
             let mut input = match hop.role {
-                Some(role) => {
-                    let (topic, _) = room_discussion(state.config_root(), channel_id);
-                    discussion_input(role, topic.as_deref(), &hop.source_text)
-                }
+                Some(role) => hop_input(state, channel_id, saved, hop, role),
                 None => format!(
                     "[COLLABORATION FROM @{}]\n{}",
                     hop.triggered_by_bot_id, hop.source_text,
@@ -3415,16 +3632,32 @@ fn run_relay_hops(
                 }
                 Err(error) => failed_turn_line(state.local_data_root(), &peer_bot.id, error),
             };
+            // A share whose turn went on to ask the person for something that was not granted is kept
+            // as waiting on the person, its words as they were.
+            let waits = matches!(hop.role, Some(DiscussionRole::Assigned { .. }))
+                && state
+                    .bots()
+                    .turn_waits_on_person(channel_id, &peer_bot.id, began_ms);
+            let kind = delegation_member_kind(kind, waits);
             let ran = kind != ChannelMessageKind::TurnFailed;
-            let message = append_peer_reply(
-                state.config_root(),
-                channel_id,
-                &peer_bot.id,
-                kind,
-                text,
-                Some(hop.reply_to_seq),
-            )
-            .ok()?;
+            let message =
+                match try_append_if_not_cancelled(state.bots(), channel_id, &peer_bot.id, || {
+                    append_peer_reply(
+                        state.config_root(),
+                        channel_id,
+                        &peer_bot.id,
+                        kind,
+                        text,
+                        Some(hop.reply_to_seq),
+                    )
+                }) {
+                    Ok(Some(message)) => message,
+                    Ok(None) => {
+                        finish_guard.final_mood = BotMood::Idle;
+                        return None;
+                    }
+                    Err(_) => return None,
+                };
             if ran {
                 finish_guard.final_mood = BotMood::Responded;
             }
@@ -4033,7 +4266,7 @@ pub(crate) fn bots_cancel_turn(
     let antigravity = load_registry(state.config_root())?
         .get(&bot_id)
         .is_some_and(|bot| matches!(bot.binding.provider, BotProvider::Antigravity));
-    if antigravity {
+    if antigravity && !state.bots().has_active_delegation(&channel_id) {
         return Ok(false);
     }
     let Some(stopped) = state
@@ -4049,7 +4282,7 @@ pub(crate) fn bots_cancel_turn(
             &state,
             BotDeltaEvent {
                 kind: "approval_resolved",
-                bot_id: Some(bot_id.clone()),
+                bot_id: Some(card.bot_id.clone()),
                 channel_id: Some(channel_id.clone()),
                 mood: None,
                 live_text: None,
@@ -4060,21 +4293,24 @@ pub(crate) fn bots_cancel_turn(
             true,
         );
     }
-    emit_bots_delta(
-        &app,
-        &state,
-        BotDeltaEvent {
-            kind: "turn_cancelled",
-            bot_id: Some(bot_id.clone()),
-            channel_id: Some(channel_id),
-            mood: Some(BotMood::Idle),
-            live_text: None,
-            message: None,
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
-        },
-        true,
-    );
+    // A delegation's Stop ends every turn of the room's chain, so each bot it ended is told as stopped.
+    for stopped_bot in stopped.bots {
+        emit_bots_delta(
+            &app,
+            &state,
+            BotDeltaEvent {
+                kind: "turn_cancelled",
+                bot_id: Some(stopped_bot),
+                channel_id: Some(channel_id.clone()),
+                mood: Some(BotMood::Idle),
+                live_text: None,
+                message: None,
+                approval: None,
+                runtime_budget: state.bots().budget_snapshot(),
+            },
+            true,
+        );
+    }
     if stopped.queue_changed {
         emit_queue_updated(&app, &state, Some(&bot_id));
     }

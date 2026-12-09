@@ -105,6 +105,7 @@
   let modalAccountId = "";
   /* The saved API connection the form was filled from, while the form still holds its address. */
   let modalSavedApiId = "";
+  let savedApiKeyProbes = new Map();
   let modalRevision = 0;
   let autogenResult = null;
   /* What the person changed by hand since the form opened. Generation leaves a changed run setting as chosen and asks
@@ -170,6 +171,7 @@
     roomTopicInput: document.getElementById("room-topic-input"),
     roomPicks: document.getElementById("room-picks"),
     roomSettingsHint: document.getElementById("room-settings-hint"),
+    roomShareNote: document.getElementById("room-share-note"),
     btnRoomClose: document.getElementById("btn-room-close"),
     discussionCost: document.getElementById("discussion-cost"),
     btnMoreRound: document.getElementById("btn-more-round"),
@@ -429,7 +431,7 @@
   /* Who a message answers, when saying so helps: a relay always names the bot it answers, any other reply only when
    * what it answers is not the message right above it. */
   function replyReference(msg, before) {
-    if (msg.reply_to_seq == null) return "";
+    if (msg.reply_to_seq == null || msg.kind === "delegation_result") return "";
     const target = state.messages[state.indexBySeq.get(msg.reply_to_seq)];
     if (!target) return "";
     if (msg.kind !== "peer_relay" && before && before.seq === target.seq) return "";
@@ -490,7 +492,8 @@
     if (msg.kind === "human") return [...shape, msg.text?.length || 0].join("|");
     const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
     const mood = facts.first ? state.moods[msg.sender_id] || sender?.appearance?.mood || "idle" : "";
-    return [...shape, sender?.name || msg.sender_id, sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood].join("|");
+    const standing = msg.kind === "delegation_plan" ? delegationSignature(msg) : "";
+    return [...shape, sender?.name || msg.sender_id, sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood, standing].join("|");
   }
 
   function renderMessageRow(node, msg) {
@@ -498,6 +501,9 @@
     const mine = msg.kind === "human";
     const note = msg.kind === "system_handoff" || msg.kind === "turn_failed" || msg.kind === "discussion_skip";
     const conclusion = msg.kind === "discussion_conclusion" && !msg._live;
+    // A plan the window can read is a card; any other is the chair's words, drawn as a bot's reply is.
+    const plan = msg.kind === "delegation_plan" && !msg._live ? delegationView(msg) : null;
+    const resultCard = msg.kind === "delegation_result" && !msg._live;
     const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
     node.className = [
       "bots-msg",
@@ -565,6 +571,12 @@
         badge.textContent = t("bots.relayCountFmt", "릴레이 {{n}}/2", { n: msg._relay_index || state.peerRepliesUsed || 1 });
         who.appendChild(badge);
       }
+      if (msg.kind === "delegation_waiting") {
+        const badge = document.createElement("span");
+        badge.className = "bots-pill bots-pill-you";
+        badge.textContent = t("bots.delegationWaitingPerson", "사람을 기다림");
+        who.appendChild(badge);
+      }
       col.appendChild(who);
     }
     if (facts.replyTo) {
@@ -579,6 +591,8 @@
     const bubble = document.createElement("div");
     bubble.className = mine ? "bots-bubble bots-bubble-me" : "bots-bubble bots-bubble-bot";
     if (conclusion) bubble.classList.add("bots-conclusion");
+    if (plan) bubble.classList.add("bots-delegation");
+    if (resultCard) bubble.classList.add("bots-result");
     const words = document.createElement("div");
     words.className = "bots-msg-text";
     if (msg._live) words.id = "live-stream-text";
@@ -599,6 +613,10 @@
       words.appendChild(label);
     } else if (conclusion) {
       renderConclusionCells(words, msg.text);
+    } else if (plan) {
+      renderDelegationCard(words, plan);
+    } else if (resultCard) {
+      renderResultCells(words, msg);
     } else {
       // What a bot wrote is read as markdown. The person's own words stand as typed.
       words.classList.add("bots-md");
@@ -665,6 +683,256 @@
     host.className = "bots-conclusion-cells";
     host.replaceChildren(
       cell(t("bots.conclusionLabel", "결론"), parts.conclusion, dissent),
+      cell(t("bots.conclusionNext", "다음에 할 일"), parts.next),
+    );
+  }
+
+  /* ---- A room's delegation: the chair's plan, how each member stands, and the result card ---- */
+
+  /* The chair's first turn, when the work is to be split, holds a line `DELEGATE:` and under it one line per member:
+   * `<id>: <share>` or `<id>: SKIP <reason>`. This reads those lines for display (the backend decided that the reply
+   * was a plan, by the same grammar); the words around them are the chair's own and are shown with the card. */
+  function parseDelegationPlan(text) {
+    const lines = String(text ?? "").split("\n");
+    const head = lines.findIndex((line) => /^[\s\-*#>_`]*(?:\*\*|__)?DELEGATE(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?\s*$/i.test(line));
+    if (head < 0) return null;
+    const shares = [];
+    let end = lines.length;
+    for (let at = head + 1; at < lines.length; at += 1) {
+      const line = lines[at].trim();
+      if (!line) {
+        if (!shares.length) continue;
+        end = at;
+        break;
+      }
+      const entry = /^[\s\-*•]*(?:\d+[.)]\s*)?[@`*_]*([A-Za-z0-9_-]+)[`*_]*\s*[:：]\s*(.*)$/.exec(line);
+      if (!entry) return null;
+      const body = entry[2].replace(/^[*_`]+|[*_`]+$/g, "").trim();
+      const skip = /^skip(?![\p{L}\p{N}])[\s:：\-—()]*(.*?)[\s()]*$/iu.exec(body);
+      shares.push({ id: entry[1], skipped: Boolean(skip), text: skip ? skip[1] : body });
+    }
+    if (!shares.some((share) => !share.skipped)) return null;
+    return {
+      lead: lines.slice(0, head).join("\n").trim(),
+      tail: lines.slice(end).join("\n").trim(),
+      shares,
+    };
+  }
+
+  /* The plan at the end of the room that has no result card yet and no message of the person's after it: the
+   * delegation that is open, if any. */
+  function openDelegationPlan() {
+    for (let at = state.messages.length - 1; at >= 0; at -= 1) {
+      const line = state.messages[at];
+      if (line.kind === "human" || line.kind === "delegation_result") return null;
+      if (line.kind === "delegation_plan") return line;
+    }
+    return null;
+  }
+
+  /* How a delegation stands, read from what the room holds: each member's reply to the plan says whether it is done,
+   * waiting on the person or did not run; a member with no reply is working (its turn is on), waiting on a card of the
+   * person's, still to come, or — when nothing runs any more — stopped. Nothing here is kept: it is read again from the
+   * room's lines whenever a row is drawn. */
+  function delegationView(planMsg) {
+    const plan = parseDelegationPlan(planMsg.text);
+    if (!plan) return null;
+    const channelId = planMsg.channel_id ?? state.activeChannelId;
+    const replies = [];
+    let result = null;
+    for (let at = indexOfMessage(planMsg) + 1; at > 0 && at < state.messages.length; at += 1) {
+      const line = state.messages[at];
+      if (line.kind === "human") break;
+      if (line.reply_to_seq !== planMsg.seq) continue;
+      if (line.kind === "delegation_result") result = line;
+      else replies.push(line);
+    }
+    const bots = plan.shares.map((share) => state.registry.bots.find((bot) => bot.id.toLowerCase() === share.id.toLowerCase()));
+    const turnOn = (bot) => Boolean(bot) && isTurnMood(botMood(bot)) && (state.turnChannels.get(bot.id) ?? channelId) === channelId;
+    const live = !result && (isChannelLocked(channelId) || bots.some(turnOn));
+    const members = plan.shares.map((share, at) => {
+      const bot = bots[at];
+      const base = { ...share, bot, name: bot?.name ?? share.id };
+      if (share.skipped) return { ...base, state: "skipped" };
+      const reply = replies.find((line) => line.sender_id === bot?.id);
+      if (reply) {
+        return { ...base, state: reply.kind === "turn_failed" ? "failed" : reply.kind === "bot" ? "done" : "waiting_person" };
+      }
+      if (bot && state.approvals.some((card) => card.status === "pending" && card.bot_id === bot.id && card.channel_id === channelId)) {
+        return { ...base, state: "waiting_person" };
+      }
+      if (bot && isBusyMood(botMood(bot)) && turnOn(bot)) return { ...base, state: "working" };
+      // The chair closed without hearing from it: that share did not run. With nothing running any more, it never will.
+      if (result) return { ...base, state: "failed" };
+      return { ...base, state: live ? "waiting" : "stopped" };
+    });
+    const total = members.filter((member) => !member.skipped).length;
+    const done = members.filter((member) => member.state === "done").length;
+    const phase = result ? "closed" : live ? "live" : "stopped";
+    return {
+      lead: plan.lead,
+      tail: plan.tail,
+      members,
+      total,
+      done,
+      phase,
+      signature: [phase, ...members.map((member) => `${member.id}:${member.state}`), document.documentElement.lang].join(","),
+    };
+  }
+
+  function delegationSignature(planMsg) {
+    return delegationView(planMsg)?.signature ?? "";
+  }
+
+  /* A standing is a word and a shape, never a colour alone. */
+  function delegationWords(standing) {
+    switch (standing) {
+      case "working": return { glyph: "◐", word: t("bots.delegationWorking", "하는 중") };
+      case "done": return { glyph: "✓", word: t("bots.delegationDone", "끝") };
+      case "waiting_person": return { glyph: "●", word: t("bots.delegationWaitingPerson", "사람을 기다림") };
+      case "skipped": return { glyph: "–", word: t("bots.delegationSkipped", "빠짐") };
+      case "failed": return { glyph: "✕", word: t("bots.delegationFailed", "실패") };
+      case "stopped": return { glyph: "■", word: t("bots.delegationStopped", "멈춤") };
+      default: return { glyph: "○", word: t("bots.delegationWaiting", "기다림") };
+    }
+  }
+
+  function delegationBadge(member) {
+    const { glyph, word } = delegationWords(member.state);
+    const badge = document.createElement("span");
+    badge.className = "bots-delegation-badge";
+    badge.dataset.state = member.state;
+    const shape = document.createElement("span");
+    shape.className = "bots-delegation-glyph";
+    shape.setAttribute("aria-hidden", "true");
+    shape.textContent = glyph;
+    const name = document.createElement("span");
+    name.textContent = word;
+    badge.append(shape, name);
+    return badge;
+  }
+
+  /* The delegation card, in the stream: the chair's words, each member with its one line and where it stands, and how
+   * far the work has come. It has no control of its own, so a redraw takes nothing the keyboard stood on. */
+  function renderDelegationCard(host, view) {
+    const words = (text) => {
+      const box = document.createElement("div");
+      box.className = "bots-msg-text bots-md bots-delegation-words";
+      window.BOTS_MARKDOWN.render(box, text, markdownWords());
+      return box;
+    };
+    const title = document.createElement("strong");
+    title.className = "bots-delegation-title";
+    title.textContent = t("bots.delegationTitle", "업무 분담");
+    const list = document.createElement("ul");
+    list.className = "bots-delegation-list";
+    list.setAttribute("aria-label", t("bots.delegationListLabel", "분담 명단"));
+    for (const member of view.members) {
+      const row = document.createElement("li");
+      row.className = "bots-delegation-row";
+      row.dataset.state = member.state;
+      const who = document.createElement("span");
+      who.className = "bots-delegation-who";
+      who.textContent = member.name;
+      const share = document.createElement("span");
+      share.className = "bots-delegation-share";
+      share.textContent = member.text || "—";
+      row.append(who, share, delegationBadge(member));
+      list.appendChild(row);
+    }
+    const label = view.phase === "closed"
+      ? t("bots.delegationProgressDone", "{{total}} 가운데 {{done}} 끝남 · 결과 카드 나옴", { total: view.total, done: view.done })
+      : view.phase === "stopped"
+        ? t("bots.delegationProgressStopped", "{{total}} 가운데 {{done}} 끝남 · 멈춤", { total: view.total, done: view.done })
+        : t("bots.delegationProgress", "{{total}} 가운데 {{done}} 끝남 → 결과 카드", { total: view.total, done: view.done });
+    const bar = document.createElement("div");
+    bar.className = "bots-delegation-bar";
+    bar.dataset.phase = view.phase;
+    bar.setAttribute("role", "progressbar");
+    bar.setAttribute("aria-valuemin", "0");
+    bar.setAttribute("aria-valuemax", String(view.total));
+    bar.setAttribute("aria-valuenow", String(view.done));
+    bar.setAttribute("aria-valuetext", label);
+    bar.setAttribute("aria-label", t("bots.delegationTitle", "업무 분담"));
+    const fill = document.createElement("span");
+    fill.className = "bots-delegation-fill";
+    fill.style.inlineSize = `${view.total ? Math.round((100 * view.done) / view.total) : 0}%`;
+    bar.appendChild(fill);
+    const caption = document.createElement("p");
+    caption.className = "bots-delegation-caption";
+    caption.dataset.phase = view.phase;
+    caption.textContent = label;
+    host.className = "bots-delegation-card";
+    host.replaceChildren(...[view.lead && words(view.lead), title, list, bar, caption, view.tail && words(view.tail)].filter(Boolean));
+  }
+
+  /* The chair's last turn of a delegation is written as four labelled lines (`RESULT:`, `WHO:`, `REMAINING:`, `NEXT:`),
+   * in the person's language after the label. As with the conclusion, words before any label belong to the result, and
+   * a reply that kept none of the labels is shown whole as the result rather than dropped. */
+  function parseResult(text) {
+    const parts = { result: "", who: "", remaining: "", next: "" };
+    const keys = { RESULT: "result", WHO: "who", REMAINING: "remaining", NEXT: "next" };
+    let at = "result";
+    for (const line of String(text ?? "").split("\n")) {
+      const label = /^\s*(?:[-*#>\s]*)(?:\*\*|__)?(RESULT|WHO|REMAINING|NEXT)(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?(.*)$/i.exec(line);
+      if (label) {
+        at = keys[label[1].toUpperCase()];
+        parts[at] = parts[at] ? `${parts[at]}\n${label[2]}` : label[2];
+      } else {
+        parts[at] = parts[at] || line.trim() ? `${parts[at]}\n${line}` : parts[at];
+      }
+    }
+    for (const key of Object.keys(parts)) parts[key] = parts[key].trim();
+    return parts;
+  }
+
+  /* The result card: four cells — what came of it, who did what, what is left (any member still waiting on the
+   * person, or that did not run, is named there) and what to do next. The third cell does not rest on the chair's words
+   * alone: each member of the plan that waits on the person or failed is listed from how the room stands, so none
+   * vanishes from the card whatever the chair wrote. */
+  function renderResultCells(host, msg) {
+    const parts = parseResult(msg.text);
+    const nothingLeft = /^(?:none|없음|nada|ninguno|ninguna|なし|无|無|-|—|–)\.?$/i.test(parts.remaining);
+    const plan = state.messages[state.indexBySeq.get(msg.reply_to_seq)];
+    const view = plan?.kind === "delegation_plan" ? delegationView(plan) : null;
+    const open = (view?.members ?? []).filter((member) => member.state === "waiting_person" || member.state === "failed");
+    const cell = (heading, body, { marked = false, standing = [] } = {}) => {
+      const box = document.createElement("section");
+      box.className = "bots-result-cell";
+      box.dataset.open = String(marked);
+      const title = document.createElement("h3");
+      title.className = "bots-result-title";
+      title.textContent = heading;
+      box.appendChild(title);
+      // `null` leaves the words out, for a cell that has only its list; an empty body is a dash.
+      if (body !== null) {
+        const words = document.createElement("div");
+        words.className = "bots-msg-text bots-md";
+        window.BOTS_MARKDOWN.render(words, body || "—", markdownWords());
+        box.appendChild(words);
+      }
+      if (standing.length) {
+        const list = document.createElement("ul");
+        list.className = "bots-result-open";
+        for (const member of standing) {
+          const item = document.createElement("li");
+          item.dataset.state = member.state;
+          const { glyph, word } = delegationWords(member.state);
+          item.textContent = `${glyph} ${member.name} · ${word}`;
+          list.appendChild(item);
+        }
+        box.appendChild(list);
+      }
+      return box;
+    };
+    host.className = "bots-result-cells";
+    host.setAttribute("role", "group");
+    host.setAttribute("aria-label", t("bots.resultTitle", "결과 카드"));
+    const said = nothingLeft ? "" : parts.remaining;
+    host.replaceChildren(
+      cell(t("bots.resultCellResult", "결과"), parts.result),
+      cell(t("bots.resultCellWho", "누가 무엇을 했나"), parts.who),
+      cell(t("bots.resultCellRemaining", "남은 것"), said || (open.length ? null : ""), { marked: Boolean(said) || open.length > 0, standing: open }),
       cell(t("bots.conclusionNext", "다음에 할 일"), parts.next),
     );
   }
@@ -927,7 +1195,6 @@
   function externalRow(row) {
     const item = document.createElement("li");
     item.className = "bots-shared-row bots-external-row";
-    item.setAttribute("aria-disabled", "true");
     item.dataset.installed = String(Boolean(row.installed));
     const head = document.createElement("div");
     head.className = "bots-external-head";
@@ -1133,6 +1400,7 @@
   }
 
   function applySharedContext(snap) {
+    savedApiKeyProbes = new Map();
     state.reservedBotIds = snap.reserved_bot_ids ?? [];
     state.accounts = snap.accounts ?? [];
     state.lineup = snap.lineup ?? {};
@@ -1430,16 +1698,17 @@
     return acc ? accountLabel(acc, { withId: false }) : bot.binding.account_id || t("bots.followIdeAccount", "IDE 선택을 따름");
   }
 
-  /* What a send costs, said before it is sent: a tag runs one bot alone; otherwise each member speaks once and the
-   * chair concludes, so a room of N bots takes at most N + 1 turns on these accounts. */
+  /* What a send costs, said before it is sent: a tag runs one bot alone; otherwise the chair takes the message first and
+   * splits the work — each member once and the chair's result, so a room of N bots takes at most N + 2 turns on these
+   * accounts. A question the chair answers as the room's discussion takes N + 1, which is within that. */
   function renderDiscussionCost() {
     const members = roomMembers();
     const tagged = members.length >= 2 ? mentionedBots(dom.composerInput.value)[0] : null;
     const words = members.length < 2 ? ""
-      : tagged ? t("bots.costTagged", "@{{name}} 단독 1턴 (방 토론 미실행)", { name: tagged.name })
-        : t("bots.costDiscussion", "봇 {{n}} × 1바퀴 + 결론 1 = 최대 {{turns}}턴 · 계정({{accounts}})", {
+      : tagged ? t("bots.costTagged", "@{{name}} 단독 1턴 (분담·토론 없음)", { name: tagged.name })
+        : t("bots.costDelegation", "분담 1 + 봇 {{n}} + 결과 1 = 최대 {{turns}}턴 · 계정({{accounts}})", {
           n: members.length,
-          turns: members.length + 1,
+          turns: members.length + 2,
           accounts: [...new Set(members.map(accountNote))].join(", "),
         });
     dom.discussionCost.hidden = !words;
@@ -1581,6 +1850,8 @@
       picks.appendChild(pick);
     }
     replaceKeepingFocus(dom.roomPicks, picks);
+    // What the chair is told of its members is said where the members are picked, once a room has two or more.
+    dom.roomShareNote.hidden = state.roomDraft.length < 2;
   }
 
   function setRoomSettingsOpen(open) {
@@ -2059,11 +2330,17 @@
    * and the backend says whether anything was running there. */
   function stoppableTurn() {
     const channelId = state.activeChannelId;
-    // An Antigravity turn is one blocking call to its CLI that nothing can end early, so no Stop is offered for it.
+    // An Antigravity turn is one blocking call to its CLI that nothing can end early on its own; during an open
+    // delegation, Stop stays offered to end all remaining turns and the closing result regardless of provider.
     const bot = [activeBot(), ...state.registry.bots].find((candidate) => candidate
       && candidate.binding?.provider !== "antigravity"
       && isTurnMood(botMood(candidate)) && (state.turnChannels.get(candidate.id) ?? channelId) === channelId);
-    return bot ? { bot, channelId } : null;
+    if (bot) return { bot, channelId };
+    // Between two turns of a delegation nothing runs, yet the chain is open: the person's Stop is still there, naming
+    // the chair, and ends the whole of it even when the chair uses Antigravity.
+    const plan = isChannelLocked(channelId) ? openDelegationPlan() : null;
+    const chair = plan && state.registry.bots.find((candidate) => candidate.id === plan.sender_id);
+    return chair ? { bot: chair, channelId } : null;
   }
 
   function syncStopButton() {
@@ -2073,7 +2350,14 @@
     const stopping = state.stopActions.has(turn.bot.id);
     dom.btnStopTurn.disabled = stopping;
     dom.btnStopTurn.setAttribute("aria-busy", String(stopping));
-    dom.btnStopTurn.setAttribute("aria-label", t("bots.stopTurnNamed", "{{bot}}의 응답 중지", { bot: turn.bot.name }));
+    // In a delegation the one Stop ends all of it, whichever bot is at work, and its words say so.
+    const delegating = Boolean(openDelegationPlan());
+    dom.btnStopTurn.setAttribute("aria-label", delegating
+      ? t("bots.stopDelegation", "분담 전체 중지")
+      : t("bots.stopTurnNamed", "{{bot}}의 응답 중지", { bot: turn.bot.name }));
+    dom.btnStopTurn.title = delegating
+      ? t("bots.stopDelegationHelp", "분담 전체를 지금 멈춥니다. 남은 봇과 결과 카드는 실행하지 않고, 하던 말은 남기지 않습니다")
+      : t("bots.stopTurnHelp", "이 봇의 응답을 지금 멈춥니다. 하던 말은 남기지 않습니다");
   }
 
   /* The person's Stop. What the bot had said so far is not kept: its stream leaves the page, the bot rests, and the
@@ -2082,14 +2366,25 @@
     const turn = stoppableTurn();
     if (!turn || state.stopActions.has(turn.bot.id)) return;
     const { bot, channelId } = turn;
+    const delegating = Boolean(openDelegationPlan());
+    const runningAgy = delegating
+      ? state.registry.bots.find((candidate) => candidate.binding?.provider === "antigravity"
+        && isTurnMood(botMood(candidate))
+        && (state.turnChannels.get(candidate.id) ?? channelId) === channelId)
+      : null;
     state.stopActions.add(bot.id);
     syncStopButton();
     try {
       if (await invokePerson("bots_cancel_turn", { channel_id: channelId, bot_id: bot.id }, ev)) {
-        clearChannelStream(channelId, turnStoppedNote(bot));
-        state.moods[bot.id] = "idle";
-        state.turnChannels.delete(bot.id);
-        if (state.activeChannelId === channelId) dom.compileInfo.textContent = turnStoppedNote(bot);
+        const note = runningAgy
+          ? t("bots.delegationStopQueuedAntigravity", "남은 분담 턴을 취소했습니다. 실행 중인 {{bot}} 호출은 끝날 때까지 유지되며 응답은 저장하지 않습니다", { bot: runningAgy.name })
+          : turnStoppedNote(bot);
+        clearChannelStream(channelId, note);
+        if (bot.id !== runningAgy?.id) {
+          state.moods[bot.id] = "idle";
+          state.turnChannels.delete(bot.id);
+        }
+        if (state.activeChannelId === channelId) dom.compileInfo.textContent = note;
       }
     } catch (err) {
       dom.compileInfo.textContent = plainError(err);
@@ -2492,9 +2787,33 @@
       && connection.base_url.trim().replace(/\/+$/, "") === dom.formEndpointUrl.value.trim().replace(/\/+$/, "");
   }
 
+  function probeSavedApiKey(savedApiId, event = null) {
+    if (!event) return Promise.resolve(false);
+    const connection = savedApiById(savedApiId);
+    if (!connection || connection.api_style !== "openai_compatible" || connection.has_api_key) {
+      return Promise.resolve(Boolean(connection?.api_style === "openai_compatible" && connection?.has_api_key));
+    }
+    if (savedApiKeyProbes.has(savedApiId)) return savedApiKeyProbes.get(savedApiId);
+    const pending = invokePerson("bots_saved_api_key_present", { saved_api_id: savedApiId }, event)
+      .then((present) => {
+        const current = savedApiById(savedApiId);
+        if (current === connection && present === true) {
+          current.has_api_key = true;
+          if (!dom.modal.hidden && modalSavedApiId === savedApiId) paintSavedApiNote();
+          renderSharedLists();
+        }
+        return Boolean(present);
+      })
+      .catch(() => false);
+    savedApiKeyProbes.set(savedApiId, pending);
+    return pending;
+  }
+
   /* One line when the form will copy the IDE's saved key for this connection; nothing while a key is typed. */
   function paintSavedApiNote() {
-    const copies = Boolean(savedApiById(modalSavedApiId)?.has_api_key)
+    const selected = savedApiById(modalSavedApiId);
+    const copies = selected?.api_style === "openai_compatible"
+      && Boolean(selected?.has_api_key)
       && savedApiApplies()
       && !dom.formEndpointKey.value.trim();
     dom.savedApiNote.hidden = !copies;
@@ -2503,12 +2822,15 @@
       : "";
   }
 
-  function pickSavedApi() {
+  function pickSavedApi(ev) {
     const connection = savedApiById(dom.formSavedApi.value);
     modalSavedApiId = connection ? connection.id : "";
     if (connection) {
       dom.formEndpointUrl.value = connection.base_url;
       dom.formEndpointModel.value = connection.models[0] ?? "";
+      if (connection.api_style === "openai_compatible" && !connection.has_api_key) {
+        void probeSavedApiKey(connection.id, ev);
+      }
     }
     paintSavedApiModels();
     paintSavedApiNote();
@@ -2639,7 +2961,9 @@
       return;
     }
     // Words that stand here now are given up with this press. Words typed from now on, while the draft is written, are
-    // the person's again and the draft leaves them.
+    // the person's again and the draft leaves them. If the request fails, restore the written markers so a later click
+    // asks before overwriting again.
+    const clearedWritten = AUTOGEN_WRITTEN_FIELDS.filter((field) => modalTouched.has(field));
     autogenOverwrite = "none";
     for (const field of AUTOGEN_WRITTEN_FIELDS) modalTouched.delete(field);
     const revision = modalRevision;
@@ -2679,6 +3003,7 @@
       autogenResult = { kind: "ready", source, kept };
     } catch (err) {
       if (revision !== modalRevision) return;
+      for (const field of clearedWritten) modalTouched.add(field);
       autogenResult = { kind: "error", error: err };
     } finally {
       if (revision === modalRevision) {
@@ -2785,6 +3110,7 @@
     modalTouched = new Set();
     modalAccountId = bot?.binding.account_id ?? "";
     modalSavedApiId = "";
+    savedApiKeyProbes = new Map();
     dom.formExternal.open = false;
     setModalError("");
     populateModalProviders(bot?.binding.provider);
@@ -2927,8 +3253,13 @@
       let unreadChanged = false;
       let queueChanged = false;
       let appended = false;
+      let standingChanged = false;
       while (queuedDeltas.length) {
         const ev = queuedDeltas.shift();
+        if ((ev.channel_id ?? ev.message?.channel_id) === state.activeChannelId
+          && (ev.mood || ev.approval || ev.kind === "turn_cancelled")) {
+          standingChanged = true;
+        }
         if (ev.bot_id && ev.mood) {
           state.moods[ev.bot_id] = ev.mood;
           if (isTurnMood(ev.mood)) {
@@ -3001,8 +3332,9 @@
         state.dirtyWhileHidden = true;
         return;
       }
-      // The reply is drawn before its bubble goes, in this same frame: no look at the page sees neither of them.
-      if (appended) vlist.refreshNow();
+      // The reply is drawn before its bubble goes, in this same frame: no look at the page sees neither of them. A
+      // delegation's card is drawn again when a member's standing changes, though no line was added.
+      if (appended || (standingChanged && openDelegationPlan())) vlist.refreshNow();
       syncLiveStreamBanner();
       renderBotsRail();
       if (channelsChanged || unreadChanged) renderChannels();
@@ -3189,6 +3521,8 @@
         if (state.composerMoodOwners.get(bot.id) === turn) state.composerMoodOwners.delete(bot.id);
         state.sendingTurns.delete(targetChannelId);
         syncSendButtonState();
+        // A delegation the send left unfinished — stopped — is no longer running: its card says so.
+        if (state.activeChannelId === targetChannelId && openDelegationPlan()) vlist.refreshNow();
       }
     }
 
@@ -3240,20 +3574,27 @@
       modalTouched.add("palette");
       updateModalAvatar();
     });
+    const touchWrittenField = (field) => {
+      modalTouched.add(field);
+      if (autogenOverwrite === "asked") {
+        autogenOverwrite = "none";
+        renderAutogenStatus();
+      }
+    };
     dom.formRoleMd.addEventListener("input", () => {
-      modalTouched.add("roleMd");
+      touchWrittenField("roleMd");
       updateFormRoleBytes();
     });
     dom.formId.addEventListener("input", () => {
       state.idManuallyEdited = true;
-      modalTouched.add("id");
+      touchWrittenField("id");
     });
     dom.formName.addEventListener("input", (ev) => {
-      modalTouched.add("name");
+      touchWrittenField("name");
       if (!ev.isComposing) suggestBotId();
     });
     dom.formName.addEventListener("compositionend", suggestBotId);
-    dom.formSummary.addEventListener("input", () => modalTouched.add("summary"));
+    dom.formSummary.addEventListener("input", () => touchWrittenField("summary"));
     dom.btnAutogenBot.addEventListener("click", autoGenerateDraft);
     dom.formAutogenIdea.addEventListener("keydown", (ev) => {
       if (ev.key !== "Enter" || ev.isComposing) return;
@@ -3311,7 +3652,15 @@
         role_md: roleMd,
       };
       const apiKey = endpoint ? dom.formEndpointKey.value.trim() : "";
-      const copyFrom = endpoint && !apiKey && savedApiApplies() && savedApiById(modalSavedApiId)?.has_api_key
+      if (endpoint && !apiKey && savedApiApplies()) {
+        const chosen = savedApiById(modalSavedApiId);
+        if (chosen && chosen.api_style === "openai_compatible" && !chosen.has_api_key) {
+          await probeSavedApiKey(chosen.id, ev);
+        }
+      }
+      const selectedSavedApi = savedApiById(modalSavedApiId);
+      const copyFrom = endpoint && !apiKey && savedApiApplies()
+        && selectedSavedApi?.api_style === "openai_compatible" && selectedSavedApi?.has_api_key
         ? modalSavedApiId
         : "";
       const creating = !state.editingBotId;

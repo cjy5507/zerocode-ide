@@ -10,7 +10,7 @@ set windows-shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 # 않도록 zerocode-shell을 제외하고, 창은 shell-lint/shell-test 단계가 따로
 # 게이트한다.
 # The small source/runner checks answer before the Rust builds start.
-verify: pii-check fmt-check package-runner-test quality-runner-test window-runner-test lint doc test shell-lint shell-test tools-test swift-test settings-browser-test window-browser-test profile-browser-test browser-observation-test browser-door-test knowledge-browser-test win-check-if-available
+verify: pii-check fmt-check package-runner-test quality-runner-test window-runner-test lint doc test shell-lint shell-test tools-test swift-test settings-browser-test window-browser-test bots-browser-test profile-browser-test browser-observation-test browser-door-test knowledge-browser-test win-check-if-available
 
 # The re-entry gate for private values (1.1 s over 3,493 tracked files,
 # median of 3, down from 5.1 s sequential): a home directory, an office address, a
@@ -182,6 +182,13 @@ window-runner-test:
 # lane judges is one script under one `<harness>-browser-test`.
 window-browser-test:
     node ui/tests/window.mjs
+
+# The Bots window in a real layout engine: a room, its cards and cost line, the composer, the approvals and the queue, in
+# five languages, dark and light. One script a recipe, as above. Its waits are stretched by the machine's load, so a gate
+# that runs beside worker builds does not flake it; what it measures (a streaming tick, a 10,000-message scroll) is
+# printed with that load and never judged.
+bots-browser-test:
+    node ui/tests/bots.mjs
 
 # A browser profile's imported Chrome data in the window (t-79331).
 profile-browser-test:

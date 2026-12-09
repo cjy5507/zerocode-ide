@@ -994,7 +994,10 @@ pub(crate) fn without_shim_dirs(path: &std::ffi::OsStr) -> std::ffi::OsString {
                 folder
                     .file_name()
                     .and_then(std::ffi::OsStr::to_str)
-                    .is_some_and(|name| name.starts_with(SHIM_DIR_PREFIX))
+                    .is_some_and(|name| {
+                        name.get(..SHIM_DIR_PREFIX.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(SHIM_DIR_PREFIX))
+                    })
             })
         })
         .collect();
@@ -3154,6 +3157,19 @@ pub(crate) mod tests {
             at("zerocode-mirror-44").symlink_metadata().is_ok() && at("other-41").is_dir(),
             "a link was followed or removed"
         );
+    }
+
+    #[test]
+    fn without_shim_dirs_drops_case_varied_shim_folders() {
+        let joined = std::env::join_paths([
+            PathBuf::from("/tmp/ZEROCODE-SHIMS-4242"),
+            PathBuf::from("/tmp/ZeroCode-Shims-7/bin"),
+            PathBuf::from("/tmp/real-tools/bin"),
+        ])
+        .expect("join paths");
+        let cleaned = super::without_shim_dirs(&joined);
+        let kept: Vec<PathBuf> = std::env::split_paths(&cleaned).collect();
+        assert_eq!(kept, [PathBuf::from("/tmp/real-tools/bin")]);
     }
 
     use super::*;

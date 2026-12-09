@@ -271,6 +271,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_set_endpoint_api_key",
     "bots_clear_endpoint_api_key",
     "bots_copy_saved_api_key",
+    "bots_saved_api_key_present",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a

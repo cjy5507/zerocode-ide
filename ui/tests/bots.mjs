@@ -26,25 +26,43 @@
  * 14. 1.1.202 providers: the IDE's other tools as quiet lines nobody can pick, the API connection filled from the IDE's saved ones
  *    (its key copied in the backend, never through the page) and typed by hand, in the five languages
  *
+ * 15. 1.1.203: a room's work split — the chair's plan drawn as a card with each member's one line and a standing that follows the
+ *    chain by its deltas (waiting, at work, done, waiting for the person, left out, failed, stopped), a progress bar and its words,
+ *    the chair's four-cell result card, a reply with no labels kept whole, one Stop for the whole of it (also between two turns),
+ *    what a send costs said as N + 2, a tag still running one bot alone, and the room settings' line on what the chair is told
+ *    of its members' soul and memory, the keyboard kept where it stood - each in the five languages where it speaks
+ *
  *   node ui/tests/bots.mjs
- *   BOTS_SHOTS_ONLY=<name> node ui/tests/bots.mjs   (only the two pictures of the discussion scene, <name>-{dark,light}-ko.png)
- *   BOTS_SHOTS_ONLY=<name> BOTS_SHOTS_VIEW=<providers|inspector|autogen|autogen-working|autogen-asking> node ui/tests/bots.mjs
- *                                                      (only the two pictures of that view of the new-bot form or the shared tab)
+ *   BOTS_SHOTS_ONLY=<name> node ui/tests/bots.mjs   (only the pictures of the delegation scene: <name>-{dark,light}-ko.png, and the room's
+ *   settings open, <name>-settings-{dark,light}-ko.png)
+ *   BOTS_SHOTS_ONLY=<name> BOTS_SHOTS_VIEW=<discussion|providers|inspector|autogen|autogen-working|autogen-asking> node ui/tests/bots.mjs
+ *                                                      (only the two pictures of that view of the discussion, new-bot form, or shared tab)
  */
 
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdir, readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { cpus, tmpdir } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
+import { loadNote, loadNow } from "./machine-load.mjs";
 import { createWindowServer, openWindowTestPage } from "./window-boot.mjs";
 
 const UI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 /* The help under the idea: one sentence for every account and every provider (A6, 1.1.202). */
 const AUTOGEN_HINT = "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울을 만들어 줍니다 (모델 사용량이 듭니다)";
+
+/* A wait for the page to settle (a 150 ms transition, a debounce, a frame) is wall-clock, and a machine under build load
+ * stretches the page's frames but not the wait. The release gate runs this beside worker builds at a one-minute load of
+ * 30 to 50, so every fixed wait and every short timeout here is stretched by how far that load stands past the core
+ * count: never shorter than written, at most eight times, read when the wait is asked for (machine-load.mjs reads it the
+ * same way for a frame budget). Windows cannot read its load (loadavg is zero there), so it waits as written. Nothing in
+ * this suite judges a wall-clock number: what it measures is printed with the load it was measured under. */
+const stretch = () => Math.min(8, Math.max(1, loadNow() / cpus().length));
+const slow = (ms) => Math.round(ms * stretch());
+const pause = (page, ms) => page.waitForTimeout(slow(ms));
 const SCREENSHOT_DIR = process.env.BOTS_SCREENSHOT_DIR || join(tmpdir(), "zerocode-bots-screenshots");
 
 const MIME = {
@@ -113,8 +131,9 @@ const streamIsGone = (stream) => stream.evaluate((banner) => banner.hidden && ba
 
 async function stageB2Case(page, baseUrl, name, run, extraQuery = "") {
   try {
+    page.setDefaultTimeout(slow(3500));
     await page.goto(`${baseUrl}?stage-b2${extraQuery}`);
-    await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: 3000 });
+    await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
     await run();
   } catch (err) {
     expect(false, `Stage B-2 ${name}: ${err.message}`);
@@ -929,7 +948,7 @@ async function checkAuditChrome(page, baseUrl) {
       window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
     });
     await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
-    await page.waitForTimeout(260);
+    await pause(page, 260);
     const light = await ink();
     expect(dark !== light && light !== "rgba(0, 0, 0, 0)", `직접 제어: the line must follow both themes' tokens: ${dark} / ${light}`);
 
@@ -1533,7 +1552,7 @@ async function checkLinksAndFieldRefusals(page, baseUrl) {
       return page.waitForFunction(() => {
         const node = document.getElementById("modal-error");
         return !node.hidden && node.textContent.trim() ? node.textContent.trim() : null;
-      }, null, { timeout: 4000 }).then((seen) => seen.jsonValue()).catch(() => "(nothing shown)");
+      }, null, { timeout: slow(4000) }).then((seen) => seen.jsonValue()).catch(() => "(nothing shown)");
     };
 
     for (const locale of ["ko", "en", "es", "ja", "zh"]) {
@@ -1885,7 +1904,7 @@ async function checkBubbles(page, baseUrl) {
       box.scrollTop = (box.scrollHeight - box.clientHeight) / 2;
     });
     await frames(4);
-    await page.waitForTimeout(80);
+    await pause(page, 80);
     const reading = await topRow();
 
     // A row wholly above them grows (an image arrives, a font loads): they keep their line.
@@ -1900,7 +1919,7 @@ async function checkBubbles(page, baseUrl) {
     });
     expect(grew !== null, "1.1.202 scroll: a row stands wholly above the reader to grow");
     await frames(4);
-    await page.waitForTimeout(80);
+    await pause(page, 80);
     const afterGrowth = await where(reading.seq);
     expect(Math.abs(afterGrowth - reading.top) <= 2, `1.1.202 scroll: a row growing above the reader does not move what they read: ${reading.top} -> ${afterGrowth}`);
 
@@ -1914,7 +1933,7 @@ async function checkBubbles(page, baseUrl) {
     await tell(said(200, "읽는 동안 도착한 답"));
     await page.waitForFunction((count) => window.__BOTS_DEBUG__.getMessageCount() === count + 1, kept);
     await frames(4);
-    await page.waitForTimeout(80);
+    await pause(page, 80);
     const staying = await topRow();
     const stayed = await where(reading.seq);
     expect(Math.abs(stayed - reading.top) <= 2 && Math.abs(staying.scroll - scrollBefore) <= 2 && await gap() > 100,
@@ -1926,7 +1945,7 @@ async function checkBubbles(page, baseUrl) {
       box.scrollTop = box.scrollHeight;
     });
     await frames(4);
-    await page.waitForTimeout(80);
+    await pause(page, 80);
     expect(await gap() <= 2, `1.1.202 scroll: the reader is at the end: ${await gap()}`);
     await tell(writing("끝에서 읽는 말"));
     await live.locator("#live-stream-text").getByText("끝에서 읽는 말").waitFor();
@@ -1939,7 +1958,7 @@ async function checkBubbles(page, baseUrl) {
     await tell(said(201, "끝에서 받은 답"));
     await page.locator('#transcript-items .bots-msg[data-seq="201"]').waitFor();
     await frames(4);
-    await page.waitForTimeout(80);
+    await pause(page, 80);
     expect(await gap() <= 2 && await streamIsGone(live), `1.1.202 scroll: and the reply that ends it is at the end too: ${await gap()}`);
   }, scene);
 }
@@ -1964,14 +1983,14 @@ async function shootConversation(page, baseUrl, name) {
       });
     });
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await page.waitForTimeout(300);
+    await pause(page, 300);
     for (const theme of ["dark", "light"]) {
       await page.evaluate((theme) => {
         window.__TEST_STATE__.settings.theme = theme;
         window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
       }, theme);
       await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme && document.documentElement.lang === "ko", theme);
-      await page.waitForTimeout(250);
+      await pause(page, 250);
       await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), fullPage: false });
     }
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -2333,7 +2352,7 @@ async function checkSliceOneReview(page, baseUrl) {
     const sorted = costs.slice().sort((a, b) => a - b);
     const median = (sorted[19] + sorted[20]) / 2;
     const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
-    console.log(`BOTS_TICK_20K ticks=${costs.length} chars=20000 median=${median.toFixed(2)}ms p95=${p95.toFixed(2)}ms max=${sorted.at(-1).toFixed(2)}ms`);
+    console.log(`BOTS_TICK_20K ticks=${costs.length} chars=20000 median=${median.toFixed(2)}ms p95=${p95.toFixed(2)}ms max=${sorted.at(-1).toFixed(2)}ms (${loadNote()}; recorded, never judged)`);
     expect(await live.locator("h3").count() > 5 && await live.locator("table").count() > 0, "slice-1 review 5: the measured bubble shows the Markdown, drawn as it is");
   }, "&bubbles");
 }
@@ -2353,7 +2372,7 @@ async function shootDiscussion(page, baseUrl, name) {
         window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
       }, theme);
       await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme && document.documentElement.lang === "ko", theme);
-      await page.waitForTimeout(250);
+      await pause(page, 250);
       await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), fullPage: false });
     }
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -2387,13 +2406,13 @@ async function checkDiscussion(page, baseUrl) {
     expect(labels.length === 3 && labels[0].chair && labels[0].text.includes("기획봇") && labels[0].text.includes("진행자 · 맺는 이") && labels[0].pressed === "true" && !labels[1].chair && !labels[2].text.includes("진행자"), `discussion: three chips, the first the chair: ${JSON.stringify(labels)}`);
 
     const line = (await cost.textContent()).trim();
-    expect(/^봇 3 × 1바퀴 \+ 결론 1 = 최대 4턴 · 계정\(.+\)$/.test(line), `discussion: the cost is said before the send: ${line}`);
+    expect(/^분담 1 \+ 봇 3 \+ 결과 1 = 최대 5턴 · 계정\(.+\)$/.test(line), `discussion: the cost is said before the send: ${line}`);
     expect(!line.includes("@") || line.includes("dev@example.com"), `discussion: no address but the fixture's own in the cost line: ${line}`);
     await enter(composer, "@문서봇 한마디만 해 주세요");
-    expect((await cost.textContent()).trim() === "@문서봇 단독 1턴 (방 토론 미실행)", "discussion: a tag says it runs alone, without the room's discussion");
+    expect((await cost.textContent()).trim() === "@문서봇 단독 1턴 (분담·토론 없음)", "discussion: a tag says it runs alone, without a split or the room's discussion");
     await composer.press("Escape");
     await enter(composer, "");
-    expect((await cost.textContent()).startsWith("봇 3 × 1바퀴"), "discussion: the cost line comes back when no one is tagged");
+    expect((await cost.textContent()).startsWith("분담 1 + 봇 3 + 결과 1"), "discussion: the cost line comes back when no one is tagged");
 
     // The extra round sits under the conclusion and says its cost first; a newer line takes it away.
     expect((await more.textContent()).trim() === "+1바퀴 더 (최대 4턴)" && await more.isVisible(), `discussion: +1 round says its cost: ${JSON.stringify(await more.textContent())} visible=${await more.isVisible()}`);
@@ -2489,7 +2508,7 @@ async function checkDiscussion(page, baseUrl) {
     expect(saved.hand === "person" && saved.topic === "  출시   일정  " && saved.member_bot_ids.join() === "bot-writer,bot-research", `discussion: the settings are the person's press: ${JSON.stringify(saved)}`);
     await page.locator("#room-settings").waitFor({ state: "hidden" });
     expect((await page.locator("#room-topic").textContent()) === "출시 일정", "discussion: the saved topic is the one the backend kept");
-    expect((await cost.textContent()).startsWith("봇 2 × 1바퀴 + 결론 1 = 최대 3턴"), `discussion: the cost follows the members: ${await cost.textContent()}`);
+    expect((await cost.textContent()).startsWith("분담 1 + 봇 2 + 결과 1 = 최대 4턴"), `discussion: the cost follows the members: ${await cost.textContent()}`);
 
     // A refusal is told in words, and a room of one bot discusses nothing.
     await page.locator("#btn-room-settings").click();
@@ -2525,7 +2544,7 @@ async function checkDiscussion(page, baseUrl) {
     await enter(composer, "@문서봇 @디자이너 한마디씩 해 주세요");
     await composer.press("Escape");
     const said = (await cost.textContent()).trim();
-    expect(said === "@문서봇 단독 1턴 (방 토론 미실행)" && !said.includes("디자이너") && !said.includes("최대"), `discussion: two tags run the first alone, and the line says it: ${said}`);
+    expect(said === "@문서봇 단독 1턴 (분담·토론 없음)" && !said.includes("디자이너") && !said.includes("최대"), `discussion: two tags run the first alone, and the line says it: ${said}`);
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     const sent = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs);
@@ -2640,18 +2659,380 @@ async function checkDiscussion(page, baseUrl) {
       const words = locale === "ko" ? null : await catalogWords(locale);
       const want = (key, args = {}) => Object.entries(args).reduce((out, [name, value]) => out.replace(`{{${name}}}`, value), words[key]);
       if (locale === "ko") {
-        expect((await cost.textContent()).startsWith("봇 3 × 1바퀴 + 결론 1 = 최대 4턴 · 계정("), "discussion: the cost line in Korean");
+        expect((await cost.textContent()).startsWith("분담 1 + 봇 3 + 결과 1 = 최대 5턴 · 계정("), "discussion: the cost line in Korean");
         continue;
       }
       const shown = (await cost.textContent()).trim();
       const accounts = shown.slice(shown.lastIndexOf("(") === -1 ? shown.lastIndexOf("（") + 1 : shown.lastIndexOf("(") + 1, -1);
-      expect(shown === want("bots.costDiscussion", { n: 3, turns: 4, accounts }), `discussion: the cost line in ${locale}: ${shown}`);
+      expect(shown === want("bots.costDelegation", { n: 3, turns: 5, accounts }), `discussion: the cost line in ${locale}: ${shown}`);
       expect((await more.textContent()).trim() === want("bots.moreRound", { turns: 4 }), `discussion: +1 round in ${locale}`);
       expect((await page.locator(".bots-conclusion-title").first().textContent()) === words["bots.conclusionLabel"], `discussion: the card's first cell in ${locale}`);
       expect((await page.locator("#btn-room-settings").textContent()).trim() === words["bots.roomSettings"], `discussion: the settings button in ${locale}`);
       await composer.fill("@문서봇 ");
       await frames();
       expect((await cost.textContent()).trim() === want("bots.costTagged", { name: "문서봇" }), `discussion: a tag's cost line in ${locale}`);
+      await composer.fill("");
+    }
+  }, scene);
+}
+
+/* The delegation scene as pictures, dark and light, in Korean (1.1.203): a room of five bots, the chair's finished split
+ * closed by its four-cell result card, and a second split under way — one member done, one at work, one waiting on the
+ * person, one left out — with what a send costs under it; then the room's settings, open, with the line on what the chair
+ * is told of its members. `BOTS_SHOTS_ONLY=<name>` takes only these, as <name>-{dark,light}-ko.png and
+ * <name>-settings-{dark,light}-ko.png, so one build's window can be set beside another's: a window from before the
+ * delegation draws the same fixtures as plain bubbles, with no card and no badge. */
+async function shootDelegation(page, baseUrl, name) {
+  await stageB2Case(page, baseUrl, "the delegation scene, in pictures", async () => {
+    await page.setViewportSize({ width: 1440, height: 1120 });
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    // The designer is at work on its share, as the runtime tells the page: the bot's mood, with nothing said yet.
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "bot_mood", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working" }));
+    await frames();
+    const wear = async (theme) => {
+      await page.evaluate((theme) => {
+        window.__TEST_STATE__.settings.theme = theme;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
+      }, theme);
+      await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme && document.documentElement.lang === "ko", theme);
+      await pause(page, 250);
+    };
+    for (const theme of ["dark", "light"]) {
+      await wear(theme);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), fullPage: false });
+    }
+    await page.locator("#btn-room-settings").click();
+    await page.locator("#room-settings").waitFor();
+    for (const theme of ["dark", "light"]) {
+      await wear(theme);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-settings-${theme}-ko.png`), fullPage: false });
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }, "&delegation");
+}
+
+async function checkDelegation(page, baseUrl) {
+  const scene = "&delegation";
+  const past = "&delegation&past";
+  const composer = page.locator("#composer-input");
+  const cost = page.locator("#discussion-cost");
+  const stop = page.locator("#btn-stop-turn");
+  const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const tell = async (delta) => {
+    await page.evaluate((delta) => window.__TEST_STATE__.deltaListener(delta), delta);
+    await frames();
+  };
+  const setLocale = async (locale) => {
+    await page.evaluate((locale) => {
+      window.__TEST_STATE__.settings.locale = locale;
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+    }, locale);
+    await page.locator(`html[lang="${locale}"]`).waitFor({ timeout: slow(15_000) });
+    await frames();
+  };
+  /* A plan's card as the page draws it: each member's line and standing, the bar, and the words around it. */
+  const card = (seq) => page.evaluate((seq) => {
+    const box = document.querySelector(`#transcript-items .bots-msg[data-seq="${seq}"] .bots-delegation-card`);
+    if (!box) return null;
+    const bar = box.querySelector(".bots-delegation-bar");
+    return {
+      title: box.querySelector(".bots-delegation-title")?.textContent ?? null,
+      list: box.querySelector(".bots-delegation-list")?.getAttribute("aria-label") ?? null,
+      lead: box.querySelector(".bots-delegation-words")?.textContent.trim() ?? null,
+      rows: [...box.querySelectorAll(".bots-delegation-row")].map((row) => ({
+        who: row.querySelector(".bots-delegation-who").textContent,
+        share: row.querySelector(".bots-delegation-share").textContent,
+        state: row.dataset.state,
+        word: row.querySelector(".bots-delegation-badge").lastElementChild.textContent,
+        glyph: row.querySelector(".bots-delegation-glyph").textContent,
+        glyphHidden: row.querySelector(".bots-delegation-glyph").getAttribute("aria-hidden"),
+      })),
+      caption: box.querySelector(".bots-delegation-caption")?.textContent ?? null,
+      phase: bar?.dataset.phase ?? null,
+      role: bar?.getAttribute("role") ?? null,
+      now: bar?.getAttribute("aria-valuenow") ?? null,
+      max: bar?.getAttribute("aria-valuemax") ?? null,
+      valueText: bar?.getAttribute("aria-valuetext") ?? null,
+      fill: box.querySelector(".bots-delegation-fill")?.style.inlineSize ?? null,
+      raw: /DELEGATE:|SKIP/.test(box.textContent),
+    };
+  }, seq);
+  const words = (rows) => rows.map((row) => `${row.who}:${row.word}`).join("|");
+  /* A result card as the page draws it, and the colours it and its neighbour wear. */
+  const result = (seq) => page.evaluate((seq) => {
+    const bubble = document.querySelector(`#transcript-items .bots-msg[data-seq="${seq}"] .bots-result`);
+    if (!bubble) return null;
+    const colour = (token) => {
+      const probe = document.createElement("i");
+      probe.style.color = `var(${token})`;
+      document.body.appendChild(probe);
+      const out = getComputedStyle(probe).color;
+      probe.remove();
+      return out;
+    };
+    const cells = [...bubble.querySelectorAll(".bots-result-cell")];
+    const plain = document.querySelector('#transcript-items .bots-msg-bot .bots-bubble:not(.bots-result):not(.bots-delegation)');
+    return {
+      group: bubble.querySelector(".bots-result-cells")?.getAttribute("role") ?? null,
+      titles: cells.map((cell) => cell.querySelector(".bots-result-title").textContent),
+      bodies: cells.map((cell) => cell.querySelector(".bots-msg-text")?.textContent.trim() ?? null),
+      items: cells.map((cell) => cell.querySelectorAll(".bots-md li").length),
+      standing: [...(cells[2]?.querySelectorAll(".bots-result-open li") ?? [])].map((item) => item.textContent),
+      open: cells.map((cell) => cell.dataset.open),
+      border: getComputedStyle(bubble).borderTopColor,
+      plainBorder: plain ? getComputedStyle(plain).borderTopColor : null,
+      ready: colour("--signal-ready"),
+      titleInk: getComputedStyle(cells[0]?.querySelector(".bots-result-title") ?? bubble).color,
+      readyInk: colour("--signal-ready-ink"),
+      openInk: cells[2] ? getComputedStyle(cells[2].querySelector(".bots-result-title")).color : null,
+      waitInk: colour("--signal-wait-ink"),
+      raw: /RESULT:|WHO:|REMAINING:|NEXT:/.test(bubble.textContent),
+    };
+  }, seq);
+  const person = (seq, text) => ({ seq, channel_id: "ch-main", sender_id: "person", kind: "human", text, reply_to_seq: null, created_at_ms: Date.now() + seq });
+  const bot = (seq, sender_id, kind, text, reply_to_seq) => ({ seq, channel_id: "ch-main", sender_id, kind, text, reply_to_seq, created_at_ms: Date.now() + seq });
+  const PLAN = "이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 안내 글을 쓴다\nbot-reviewer: 시안을 고친다\nstudio: 시안을 비교한다\nbot-qa: SKIP 나중에 부탁할게요";
+
+  await stageB2Case(page, baseUrl, "delegation: the plan as a card, each member's standing, the result as four cells", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    await tell({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working", live_text: "" });
+    const live = await card(7);
+    expect(live !== null, "delegation: the chair's plan is drawn as a card, not as bubble text");
+    expect(
+      JSON.stringify(live?.rows.map((row) => [row.who, row.share, row.word])) === JSON.stringify([
+        ["문서봇", "공개 안내 글을 쓴다", "끝"],
+        ["디자이너", "첫 화면 시안을 고친다", "하는 중"],
+        ["Studio Bot", "시안 두 가지를 비교한다", "사람을 기다림"],
+        ["검수봇", "기준이 정해진 뒤에 부탁할게요", "빠짐"],
+      ]),
+      `delegation: each member's one line and where it stands: ${JSON.stringify(live?.rows)}`,
+    );
+    expect(live.rows.map((row) => row.state).join() === "done,working,waiting_person,skipped", `delegation: the four standings: ${live.rows.map((row) => row.state)}`);
+    expect(live.caption === "3 가운데 1 끝남 → 결과 카드" && live.phase === "live", `delegation: the bar says how far it has come: ${live.caption} ${live.phase}`);
+    expect(live.role === "progressbar" && live.now === "1" && live.max === "3" && live.valueText === live.caption && live.fill === "33%", `delegation: the bar is a labelled progress bar: ${JSON.stringify(live)}`);
+    expect(live.title === "업무 분담" && live.list === "분담 명단" && live.lead === "베타 공개 준비를 이렇게 나눴어요." && !live.raw, `delegation: the chair's own words stay and the plan's lines do not: ${JSON.stringify(live)}`);
+    // A standing is a shape and a word, never a colour alone.
+    expect(new Set(live.rows.map((row) => row.glyph)).size === 4 && live.rows.every((row) => row.glyphHidden === "true"), `delegation: each standing has a shape of its own that a screen reader skips: ${live.rows.map((row) => row.glyph)}`);
+
+    // The first split is closed: every share done or left out, and the result card follows it.
+    const closed = await card(2);
+    expect(words(closed?.rows ?? []) === "문서봇:끝|디자이너:끝|Studio Bot:빠짐" && closed.caption === "2 가운데 2 끝남 · 결과 카드 나옴" && closed.phase === "closed" && closed.fill === "100%", `delegation: a split the chair closed: ${JSON.stringify(closed)}`);
+
+    const done = await result(5);
+    expect(done !== null && !done.raw, `delegation: the chair's last turn is drawn as a card, not as its labelled lines: ${JSON.stringify(done)}`);
+    expect(done?.titles.join("|") === "결과|누가 무엇을 했나|남은 것|다음에 할 일" && done.group === "group", `delegation: four cells in the person's words: ${JSON.stringify(done)}`);
+    expect(done.bodies[0].includes("품질 기준 3가지가 준비됐어요") && done.bodies[1].includes("문서봇은") && done.bodies[2] === "—" && done.items[3] === 2, `delegation: what each cell holds, and a dash where nothing is left: ${JSON.stringify(done.bodies)} ${done.items}`);
+    expect(done.open.join() === "false,false,false,false", `delegation: nothing left marks no cell open: ${done.open}`);
+    expect(done.border === done.ready && done.border !== done.plainBorder && done.titleInk === done.readyInk, `delegation: the result card is the green one, set apart from a plain bubble: ${done.border} / ${done.plainBorder} / ${done.ready}`);
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "delegation: a result that leaves something says so, and a reply with no labels is not lost", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    await tell({ kind: "peer_reply", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(9, "bot-research", "delegation_result", "RESULT: 반만 끝났어요.\nWHO: 문서봇만 끝냈어요.\nREMAINING: Studio Bot은 승인을 기다리고, 디자이너는 답하지 못했어요.\nNEXT: 승인한 뒤에 이어가기", 7) });
+    const left = await result(9);
+    expect(left?.open.join() === "false,false,true,false" && left.bodies[2].includes("Studio Bot은 승인을 기다리고"), `delegation: what is left is named in the third cell and that cell is marked: ${JSON.stringify(left)}`);
+    expect(left.openInk === left.waitInk, `delegation: a cell that holds something open takes the waiting ink: ${left.openInk} / ${left.waitInk}`);
+    expect(JSON.stringify(left.standing) === JSON.stringify(["✕ 디자이너 · 실패", "● Studio Bot · 사람을 기다림"]), `delegation: the third cell lists each member that waits on the person or failed, from how the room stands: ${JSON.stringify(left.standing)}`);
+    const closed = await card(7);
+    expect(closed?.phase === "closed" && closed.rows.map((row) => row.state).join() === "done,failed,waiting_person,skipped" && closed.caption === "3 가운데 1 끝남 · 결과 카드 나옴", `delegation: after the result, a share that never answered reads as failed and a waiting one still waits: ${JSON.stringify(closed)}`);
+    await tell({ kind: "peer_reply", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(10, "bot-research", "delegation_result", "그냥 한 줄로 끝냈어요.", 7) });
+    const bare = await result(10);
+    expect(bare?.bodies[0] === "그냥 한 줄로 끝냈어요." && bare.bodies[1] === "—" && bare.bodies[3] === "—" && bare.bodies[2] === null && bare.standing.length === 2, `delegation: a result with none of the labels is kept whole in its first cell, and the card still lists who waits or failed: ${JSON.stringify(bare)}`);
+    // The chair says nothing is left, and two members are: the card still lists them, and says no more than that.
+    await tell({ kind: "peer_reply", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(12, "bot-research", "delegation_result", "RESULT: 다 끝났어요.\nWHO: 모두요.\nREMAINING: 없음\nNEXT: 없음", 7) });
+    const claimed = await result(12);
+    expect(claimed?.bodies[2] === null && claimed.open[2] === "true" && claimed.standing.length === 2, `delegation: a result that claims nothing is left does not hide a member that waits or failed: ${JSON.stringify(claimed)}`);
+    // A plan the page cannot read as one is the chair's words, shown whole.
+    await tell({ kind: "peer_reply", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(11, "bot-research", "delegation_plan", "나누기 전에 먼저 이야기해 봐요.", 6) });
+    expect(await card(11) === null && (await page.locator('#transcript-items .bots-msg[data-seq="11"] .bots-bubble').textContent()).includes("나누기 전에 먼저 이야기해 봐요."), "delegation: a plan with no lines to read is shown as the chair's words");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "delegation: the card follows the chain by its deltas and ends with the result", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.evaluate(() => { window.__TEST_STATE__.sendStreamOnly = true; });
+    await composer.fill("베타 공개 준비도 나눠서 진행해 주세요.");
+    await frames();
+    expect((await cost.textContent()).startsWith("분담 1 + 봇 5 + 결과 1 = 최대 7턴 · 계정("), `delegation: the cost is said before the send: ${await cost.textContent()}`);
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-research", "delegation: an untagged send goes to the chair, who splits");
+    await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "베타 공개 준비도 나눠서 진행해 주세요.") });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    const states = async () => (await card(7))?.rows.map((row) => row.state).join();
+    expect(await states() === "waiting,waiting,waiting,skipped" && (await card(7)).caption === "3 가운데 0 끝남 → 결과 카드", `delegation: the plan arrives with every share waiting: ${await states()}`);
+    // The keyboard stands on Stop through all that follows: a redraw of the card takes nothing from it.
+    await stop.focus();
+    const told = () => page.locator("#live-stream-status").textContent();
+    await tell({ kind: "turn_streaming", bot_id: "bot-writer", channel_id: "ch-main", mood: "working", live_text: "" });
+    expect(await states() === "working,waiting,waiting,skipped", `delegation: the member at work reads working: ${await states()}`);
+    expect(await told() === "문서봇 쓰는 중…", `delegation: each member's turn is told when it starts, as any turn is: ${await told()}`);
+    await tell({ kind: "peer_reply", bot_id: "bot-writer", channel_id: "ch-main", mood: "responded", message: bot(8, "bot-writer", "bot", "안내 글을 썼어요.", 7) });
+    expect(await states() === "done,waiting,waiting,skipped" && (await card(7)).caption === "3 가운데 1 끝남 → 결과 카드" && (await card(7)).fill === "33%", `delegation: a reply flips its member to done and moves the bar: ${JSON.stringify(await card(7))}`);
+    expect(await told() === "문서봇의 응답이 도착했습니다", `delegation: and its reply is told when it arrives: ${await told()}`);
+    await tell({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working", live_text: "" });
+    await tell({ kind: "peer_reply", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "responded", message: bot(9, "bot-reviewer", "bot", "시안을 고쳤어요.", 7) });
+    await tell({ kind: "turn_streaming", bot_id: "studio", channel_id: "ch-main", mood: "working", live_text: "" });
+    // The third member's turn raises a card, and the turn waits at it: the member waits on the person.
+    await tell({ kind: "turn_streaming", bot_id: "studio", channel_id: "ch-main", mood: "waiting", approval: { id: "appr-live", bot_id: "studio", channel_id: "ch-main", tool: "browser", summary: "예제 화면을 열어도 되는지 확인이 필요합니다.", created_at_ms: Date.now(), status: "pending", kind: "approval", questions: [] } });
+    expect(await states() === "done,done,waiting_person,skipped" && (await card(7)).caption === "3 가운데 2 끝남 → 결과 카드", `delegation: a member that waits at a card of the person's reads as waiting for them: ${JSON.stringify(await card(7))}`);
+    expect(await page.evaluate(() => document.activeElement?.id) === "btn-stop-turn", "delegation: the keyboard stays on Stop while the card is redrawn");
+    // A member whose turn ended at that card is kept as waiting, its words as they were.
+    await tell({ kind: "peer_reply", bot_id: "studio", channel_id: "ch-main", mood: "responded", message: bot(10, "studio", "delegation_waiting", "브라우저를 열어야 해서 승인을 기다려요.", 7) });
+    expect(await states() === "done,done,waiting_person,skipped", `delegation: its line says it waits on the person: ${await states()}`);
+    expect(await page.locator('#transcript-items .bots-msg[data-seq="10"] .bots-pill-you').count() === 1, "delegation: the waiting member's own line wears the waiting mark");
+    // The chair closes: the card ends and the result card follows it.
+    await tell({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working", live_text: "" });
+    await tell({ kind: "peer_reply", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(11, "bot-research", "delegation_result", "RESULT: 둘은 끝났고 하나는 승인을 기다려요.\nWHO: 문서봇과 디자이너가 끝냈어요.\nREMAINING: Studio Bot은 사람의 승인을 기다려요.\nNEXT: 승인하면 이어서 해요", 7) });
+    const closed = await card(7);
+    expect(closed?.phase === "closed" && closed.caption === "3 가운데 2 끝남 · 결과 카드 나옴" && closed.rows.map((row) => row.state).join() === "done,done,waiting_person,skipped", `delegation: the chair's result closes the card: ${JSON.stringify(closed)}`);
+    expect(await told() === "기획봇의 응답이 도착했습니다", `delegation: the chair's result is told when it arrives: ${await told()}`);
+    const last = await result(11);
+    expect(last?.open.join() === "false,false,true,false" && last.bodies[2].includes("Studio Bot") && JSON.stringify(last.standing) === JSON.stringify(["● Studio Bot · 사람을 기다림"]), `delegation: the third cell names who waits: ${JSON.stringify(last)}`);
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
+    expect(await stop.isHidden(), "delegation: Stop goes when the chain has ended");
+  }, past);
+
+  await stageB2Case(page, baseUrl, "delegation: one Stop ends the whole of it, between two turns too", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.evaluate(() => { window.__TEST_STATE__.sendStreamOnly = true; window.__TEST_STATE__.cancelResolvesSend = true; });
+    await composer.fill("베타 공개 준비도 나눠서 진행해 주세요.");
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
+    await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "베타 공개 준비도 나눠서 진행해 주세요.") });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    await tell({ kind: "turn_streaming", bot_id: "bot-writer", channel_id: "ch-main", mood: "working", live_text: "" });
+    await tell({ kind: "peer_reply", bot_id: "bot-writer", channel_id: "ch-main", mood: "responded", message: bot(8, "bot-writer", "bot", "안내 글을 썼어요.", 7) });
+    await tell({ kind: "bot_mood", bot_id: "bot-writer", channel_id: "ch-main", mood: "idle" });
+    // Nobody is at work in the gap before the next member begins, and Stop is still there, for all of it.
+    expect(await stop.isVisible(), "delegation: Stop is offered in the gap between two turns of a split");
+    expect(await stop.getAttribute("aria-label") === "분담 전체 중지" && (await stop.getAttribute("title")).startsWith("분담 전체를 지금 멈춥니다"), `delegation: Stop says it ends the whole split: ${await stop.getAttribute("aria-label")}`);
+    await stop.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.cancelCalls?.length === 1);
+    const press = await page.evaluate(() => window.__TEST_STATE__.cancelCalls[0]);
+    expect(press.hand === "person" && press.channel_id === "ch-main" && press.bot_id === "bot-research", `delegation: Stop is the person's press, in this room, naming the chair when no one is at work: ${JSON.stringify(press)}`);
+    await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
+    await frames();
+    const stopped = await card(7);
+    expect(stopped?.phase === "stopped" && stopped.rows.map((row) => row.state).join() === "done,stopped,stopped,skipped" && stopped.caption === "3 가운데 1 끝남 · 멈춤", `delegation: the shares that did not run read as stopped: ${JSON.stringify(stopped)}`);
+    expect(words(stopped.rows) === "문서봇:끝|디자이너:멈춤|Studio Bot:멈춤|검수봇:빠짐", `delegation: and say so: ${words(stopped.rows)}`);
+    expect(await stop.isHidden() && await page.locator('#transcript-items .bots-result').count() === 1, "delegation: Stop is gone and no result card of this split was drawn");
+    expect(await page.evaluate(() => window.__TEST_STATE__.counts.bots_cancel_turn) === 1, "delegation: one press was enough");
+  }, past);
+
+  await stageB2Case(page, baseUrl, "delegation: Stop stays available between turns when the chair uses Antigravity", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.sendStreamOnly = true;
+      window.__TEST_STATE__.cancelResolvesSend = true;
+    });
+    await composer.fill("Antigravity 진행자 분담을 시작해 주세요.");
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
+    await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "Antigravity 진행자 분담을 시작해 주세요.") });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    await tell({ kind: "turn_streaming", bot_id: "bot-writer", channel_id: "ch-main", mood: "working", live_text: "" });
+    await tell({ kind: "peer_reply", bot_id: "bot-writer", channel_id: "ch-main", mood: "responded", message: bot(8, "bot-writer", "bot", "안내 글을 썼어요.", 7) });
+    await tell({ kind: "bot_mood", bot_id: "bot-writer", channel_id: "ch-main", mood: "idle" });
+    expect(await stop.isVisible(), "delegation: Stop stays visible between turns even when the chair uses Antigravity");
+    await stop.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.cancelCalls?.length === 1);
+    const press = await page.evaluate(() => window.__TEST_STATE__.cancelCalls[0]);
+    expect(press.hand === "person" && press.channel_id === "ch-main" && press.bot_id === "bot-research", `delegation: Antigravity chair Stop sends person hand in channel: ${JSON.stringify(press)}`);
+    await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
+    await frames();
+    const stopped = await card(7);
+    expect(stopped?.phase === "stopped" && await stop.isHidden(), "delegation: Stop ends the Antigravity-chair delegation cleanly");
+  }, `${past}&antigravity-chair`);
+
+  await stageB2Case(page, baseUrl, "delegation: Stop while an Antigravity turn is running keeps it working and says only remaining turns cancelled", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.sendStreamOnly = true;
+      window.__TEST_STATE__.cancelResolvesSend = true;
+      window.__TEST_STATE__.antigravityStillRunning = true;
+    });
+    await composer.fill("Antigravity 호출 실행 중 중지 시험입니다.");
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
+    await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "Antigravity 호출 실행 중 중지 시험입니다.") });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    // Chair (Antigravity) is actively running its own closing/share turn when Stop is clicked.
+    await tell({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working", live_text: "" });
+    expect(await stop.isVisible(), "delegation: Stop is offered during a running Antigravity delegation turn");
+    await stop.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.cancelCalls?.length === 1);
+    await page.locator("#last-compile-info").filter({ hasText: "남은 분담 턴을 취소했습니다" }).waitFor();
+    const info = (await page.locator("#last-compile-info").textContent()).trim();
+    const chairMoodWhileRunning = await page.locator('.bots-item[aria-selected="true"] [data-mood]').getAttribute("data-mood");
+    expect(
+      info.includes("남은 분담 턴을 취소했습니다") && !info.includes("중지했습니다") && chairMoodWhileRunning === "working",
+      `delegation: running Antigravity bot stays working and notice is honest: info="${info}", mood=${chairMoodWhileRunning}`,
+    );
+    await tell({ kind: "bot_mood", bot_id: "bot-research", channel_id: "ch-main", mood: "idle" });
+    await page.evaluate(() => {
+      window.__TEST_STATE__.pendingSend?.resolve({ binding_mode: "direct", dynamic_memory_sent: false });
+    });
+    await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
+    const chairMoodAfterFinish = await page.locator('.bots-item[aria-selected="true"] [data-mood]').getAttribute("data-mood");
+    expect(chairMoodAfterFinish === "idle", `delegation: Antigravity bot returns to idle only after backend finish_turn: ${chairMoodAfterFinish}`);
+  }, `${past}&antigravity-chair`);
+
+  await stageB2Case(page, baseUrl, "delegation: a tag runs one bot alone and a room's settings say what the chair is told", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    await composer.fill("@문서봇 한마디만 해 주세요");
+    await frames();
+    await composer.press("Escape");
+    expect((await cost.textContent()).trim() === "@문서봇 단독 1턴 (분담·토론 없음)", `delegation: a tag says it runs alone, with no split: ${await cost.textContent()}`);
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-writer", "delegation: a tagged send goes to the tagged bot");
+    await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
+
+    const note = page.locator("#room-share-note");
+    expect(await note.isHidden(), "delegation: the line on what the chair is told stays out of the way until the settings are open");
+    await page.locator("#btn-room-settings").click();
+    await page.locator("#room-settings").waitFor();
+    const said = (await note.textContent()).trim();
+    expect(await note.isVisible() && said.includes("2개 이상") && !said.includes("서로 다른 제공자") && said.includes("ROLE.md") && said.includes("MEMORY.md") && said.includes("바이트 상한") && said.includes("진행자의 모델"), `delegation: one quiet line in the settings says rooms with 2+ bots send bounded summaries of every member's role and memory to the chair's model: ${said}`);
+    expect(await note.evaluate((node) => node.tagName === "P" && node.getAttribute("role") === null), "delegation: it is a plain paragraph, not an alert");
+    // With one member left there is no split, and nothing is sent.
+    const picks = page.locator("#room-picks .bots-room-chip");
+    for (const at of [1, 2, 3, 4]) await picks.nth(at).click();
+    await frames();
+    expect(await picks.evaluateAll((nodes) => nodes.filter((node) => node.getAttribute("aria-pressed") === "true").length) === 1 && await note.isHidden(), "delegation: with one bot picked the line goes");
+    await picks.nth(1).click();
+    await frames();
+    expect(await note.isVisible(), "delegation: and comes back with a second");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "delegation: five languages", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    await tell({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working", live_text: "" });
+    await page.locator("#btn-room-settings").click();
+    await page.locator("#room-settings").waitFor();
+    for (const locale of ["en", "es", "ja", "zh", "ko"]) {
+      await setLocale(locale);
+      const live = await card(7);
+      const closedCard = await card(2);
+      const done = await result(5);
+      if (locale === "ko") {
+        expect(live?.title === "업무 분담" && live.caption === "3 가운데 1 끝남 → 결과 카드" && done?.titles.join("|") === "결과|누가 무엇을 했나|남은 것|다음에 할 일", "delegation: the card in Korean");
+        continue;
+      }
+      const catalog = await catalogWords(locale);
+      const want = (key, args = {}) => Object.entries(args).reduce((out, [name, value]) => out.replace(`{{${name}}}`, value), catalog[key]);
+      expect(live?.title === catalog["bots.delegationTitle"] && live.list === catalog["bots.delegationListLabel"], `delegation: the card's title in ${locale}: ${live?.title}`);
+      expect(live.caption === want("bots.delegationProgress", { total: 3, done: 1 }) && closedCard.caption === want("bots.delegationProgressDone", { total: 2, done: 2 }), `delegation: the bar's words in ${locale}: ${live.caption} / ${closedCard.caption}`);
+      expect(live.rows.map((row) => row.word).join("|") === [catalog["bots.delegationDone"], catalog["bots.delegationWorking"], catalog["bots.delegationWaitingPerson"], catalog["bots.delegationSkipped"]].join("|"), `delegation: the four standings in ${locale}: ${live.rows.map((row) => row.word)}`);
+      expect(done?.titles.join("|") === [catalog["bots.resultCellResult"], catalog["bots.resultCellWho"], catalog["bots.resultCellRemaining"], catalog["bots.conclusionNext"]].join("|"), `delegation: the result card's cells in ${locale}: ${done?.titles}`);
+      expect((await page.locator("#room-share-note").textContent()).trim() === catalog["bots.roomShareNote"].trim(), `delegation: what the chair is told, said in ${locale}`);
+      expect((await page.locator("#discussion-cost").textContent()).trim().startsWith(want("bots.costDelegation", { n: 5, turns: 7, accounts: "" }).split("(")[0].split("（")[0].trim()), `delegation: the cost line in ${locale}: ${await page.locator("#discussion-cost").textContent()}`);
+      expect((await stop.getAttribute("aria-label")) === catalog["bots.stopDelegation"], `delegation: Stop in ${locale}: ${await stop.getAttribute("aria-label")}`);
+      await composer.fill("@문서봇 ");
+      await frames();
+      expect((await page.locator("#discussion-cost").textContent()).trim() === want("bots.costTagged", { name: "문서봇" }), `delegation: a tag's cost line in ${locale}`);
       await composer.fill("");
     }
   }, scene);
@@ -2692,7 +3073,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
     await page.fill("#form-endpoint-model", "qwen2.5-coder:14b");
     await page.fill("#form-endpoint-key", "sk-local-fixture-key");
     await darkKorean("the endpoint form screenshot");
-    await page.waitForTimeout(100);
+    await pause(page, 100);
     await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-c2-modal-zo-endpoint.png"), animations: "disabled" });
 
     await page.click("#btn-submit-bot");
@@ -2727,7 +3108,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
     assert((await rows.nth(1).textContent()).includes("저장됨") && await rows.nth(1).getByRole("button", { name: "지우기", exact: true }).isVisible(), "the kept key shows as saved, with its clear button");
     assert(!(await card.textContent()).includes("sk-"), "the key itself is never on screen");
     await darkKorean("the endpoint inspector screenshot");
-    await page.waitForTimeout(100);
+    await pause(page, 100);
     await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-c2-inspector-zo-endpoint.png"), animations: "disabled" });
     await page.getByRole("option", { name: /^기획봇/ }).click();
     assert(await card.isHidden(), "an account bot has no endpoint card");
@@ -2939,6 +3320,8 @@ async function checkStageC2Endpoint(page, baseUrl) {
 async function checkIdeTools(page, baseUrl) {
   const toolsCase = (name, run) => stageB2Case(page, baseUrl, `ide tools ${name}`, run, "&stage-c2&ide-tools");
   const keyCalls = () => page.evaluate(() => window.__TEST_STATE__.keyCalls);
+  const count = (cmd) => page.evaluate((cmd) => window.__TEST_STATE__.counts[cmd] || 0, cmd);
+  const handOf = (cmd) => page.evaluate((cmd) => window.__TEST_STATE__.personHeadersSeen.filter((seen) => seen.cmd === cmd).map((seen) => seen.hand), cmd);
   const picker = page.locator("#form-saved-api");
   const note = page.locator("#saved-api-note");
   const speak = async (language) => {
@@ -2986,7 +3369,7 @@ async function checkIdeTools(page, baseUrl) {
     const values = await page.locator("#form-provider option").evaluateAll((options) => options.map((option) => option.value));
     assert(JSON.stringify(values) === JSON.stringify(["codex", "claude", "antigravity", "zo_endpoint"]), `the provider list holds only what a bot runs on: ${values}`);
     assert(await page.locator("#form-external-list").locator("button, input, select, a, [tabindex]").count() === 0, "a line of the other tools holds no control");
-    assert(await rows.evaluateAll((list) => list.every((row) => row.getAttribute("aria-disabled") === "true")), "every line says it is not available");
+    assert(await rows.evaluateAll((list) => list.every((row) => row.getAttribute("aria-disabled") === null)), "plain list items do not carry invalid aria-disabled");
     assert(await rows.evaluateAll((list) => list.map((row) => row.dataset.installed).join()) === "true,false,true", "the lines know which tool is installed");
     await rows.first().click();
     await rows.nth(1).click();
@@ -3085,6 +3468,38 @@ async function checkIdeTools(page, baseUrl) {
     await fillIdentity("Local Bot");
     await save();
     assert((await keyCalls()).length === 0, "nothing is copied for a connection without a key");
+  });
+
+  await toolsCase("a connection unprobed on bootstrap probes its key lazily only when picked", async () => {
+    await page.evaluate(() => {
+      window.__TEST_STATE__.lazySavedKeys = new Set(["connection-lazy"]);
+      window.__TEST_STATE__.bootstrap.saved_api_connections.push({
+        id: "connection-lazy",
+        label: "지연 확인 연결",
+        base_url: "https://lazy.example.com/v1",
+        api_style: "openai_compatible",
+        models: ["lazy-model"],
+        has_api_key: false,
+      });
+    });
+    await openEndpointForm();
+    assert((await count("bots_saved_api_key_present")) === 0, "bootstrap and modal refresh do not probe saved connection keys upfront");
+    const nonPersonProbe = await page.evaluate(async () => {
+      try {
+        await window.__BOTS_BRIDGE__.invoke("bots_saved_api_key_present", { saved_api_id: "connection-lazy" });
+        return "allowed";
+      } catch (err) {
+        return err?.code ?? String(err);
+      }
+    });
+    assert(nonPersonProbe === "human_hand_required", `bots_saved_api_key_present refuses non-person calls: ${nonPersonProbe}`);
+    await picker.selectOption("connection-lazy");
+    await note.waitFor();
+    assert((await count("bots_saved_api_key_present")) === 2 && (await handOf("bots_saved_api_key_present")).join() === "person", "picking the connection probes that one connection lazily with the person's hand");
+    await fillIdentity("Lazy Bot");
+    const lazy = await save();
+    const calls = await keyCalls();
+    assert(calls.some((call) => call.cmd === "bots_copy_saved_api_key" && call.bot_id === lazy.id && call.saved_api_id === "connection-lazy"), "the lazily probed key is copied on save");
   });
 
   await toolsCase("a refused copy keeps the bot and says why", async () => {
@@ -3275,38 +3690,29 @@ async function checkAutogenChoices(page, baseUrl) {
     assert(await count("bots_auto_generate_draft") === 1, "the word typed in flight is asked about by the next press");
   });
 
-  await autogenCase("a confirmed press that failed is not asked again, but a later edit is", async () => {
+  await autogenCase("editing after the warning or a failed generation re-arms the overwrite warning", async () => {
     await page.click("#btn-new-bot");
     await page.fill("#form-bot-name", "Sofie");
     await idea.fill("A study buddy");
     await button.click();
     await warning.waitFor();
+    await page.fill("#form-bot-summary", "Quick and kind.");
+    assert((await status.getAttribute("data-state")) !== "warn", "editing after the warning re-arms the overwrite check");
+    await idea.press("Enter");
+    await warning.waitFor();
+    assert(await count("bots_auto_generate_draft") === 0, "pressing Enter after editing while warned warns again instead of overwriting");
+
     await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = "budget"; });
     await button.click();
     await page.locator('#autogen-status[data-state="error"]').waitFor();
     assert(await page.inputValue("#form-bot-name") === "Sofie", "a failed draft leaves the words alone");
     await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = null; });
-    await page.fill("#form-bot-summary", "Quick and kind.");
     await button.click();
     await warning.waitFor();
-    assert(await page.inputValue("#form-bot-summary") === "Quick and kind.", "an edit made after the answered warning is asked about again");
+    assert(await count("bots_auto_generate_draft") === 1, "a later click after a failed draft warns again instead of silently overwriting");
     await button.click();
     await started();
-    assert(await status.getAttribute("data-state") === "working", "the second press runs the draft");
-    await finish();
-    await ready.waitFor();
-
-    // After a failure with no new edit, the person's earlier answer still stands.
-    await page.fill("#form-bot-name", "Sofie");
-    await button.click();
-    await warning.waitFor();
-    await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = "budget"; });
-    await button.click();
-    await page.locator('#autogen-status[data-state="error"]').waitFor();
-    await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = null; });
-    await button.click();
-    await started();
-    assert(await status.getAttribute("data-state") === "working", "a retry with nothing new typed runs at once");
+    assert(await status.getAttribute("data-state") === "working", "the confirmed second press runs the draft");
     await finish();
     await ready.waitFor();
   });
@@ -3398,7 +3804,7 @@ async function checkMobileQueue(page, baseUrl) {
       assert(seen.tray && seen.usage, `the tray's head and its usage notice must both be on screen: ${JSON.stringify(seen)}`);
       assert(seen.overflow <= 0 && seen.stage <= 0, `the tray must not widen the page at 390 px: ${JSON.stringify(seen)}`);
       assert(await page.locator('html[lang="ko"][data-theme="dark"]').count() === 1, "the 390 px queue screenshot must be dark Korean");
-      await page.waitForTimeout(100);
+      await pause(page, 100);
       await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-b-mobile-390-queue.png"), animations: "disabled" });
     } finally {
       await page.setViewportSize({ width: 1440, height: 900 });
@@ -3566,9 +3972,9 @@ async function main() {
           { provider: "antigravity", id: "profile-g1", short_id: "p…g1", label: "Agy Slot", signed_in: true, active: true },
         ],
         providers: [
-          { provider: "codex", wire_kind: "app_server", supports_effort: false, supports_multiplexing: true, requires_slot_serialization: false, runnable: true, reports_system_login: true, autogen_provider: "codex" },
-          { provider: "claude", wire_kind: "claude_stream", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, reports_system_login: false, autogen_provider: "claude" },
-          { provider: "antigravity", wire_kind: "pending", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: true, runnable: true, reports_system_login: false, autogen_provider: "claude" },
+          { provider: "codex", wire_kind: "app_server", supports_effort: false, supports_multiplexing: true, requires_slot_serialization: false, runnable: true, reports_system_login: true },
+          { provider: "claude", wire_kind: "claude_stream", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, reports_system_login: false },
+          { provider: "antigravity", wire_kind: "pending", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: true, runnable: true, reports_system_login: false },
         ],
         oauth_connections: [
           { id: "google", label: "Google", source: "google", signed_in: true, account_hint: "dev@example.com", runnable_in_bots: true },
@@ -3729,6 +4135,52 @@ async function main() {
         { id: "ch-design", display_name: "디자인 리뷰", topic: null, member_bot_ids: ["bot-reviewer"] },
       ];
     }
+    if (stageB2 && query.has("delegation")) {
+      // The delegation scene (1.1.203): a room of five bots, the chair first, in which the chair split two requests of the
+      // person's. The first is finished and closed by its result card. In the second one member has finished, one is at work
+      // (the page is told so), one waits on a card the person has not answered, and one was left out. `past` keeps only the
+      // first, for the cases that run the second by hand.
+      const [, reviewer] = state.bootstrap.registry.bots;
+      state.bootstrap.registry.bots.push(
+        { ...reviewer, id: "bot-writer", name: "문서봇", summary: "결과를 문서로 정리합니다.", appearance: { shape: "sprout", palette: "amber", mood: "idle" } },
+        { ...reviewer, id: "bot-qa", name: "검수봇", summary: "빠진 곳을 찾아 알려 줍니다.", appearance: { shape: "pebble", palette: "sky", mood: "idle" } },
+      );
+      state.bootstrap.moods["bot-writer"] = "idle";
+      state.bootstrap.moods["bot-qa"] = "idle";
+      const at = Date.UTC(2026, 2, 3, 12, 10, 0);
+      const say = (seq, sender_id, kind, text, created_at_ms, reply_to_seq = null) =>
+        ({ seq, channel_id: "ch-main", sender_id, kind, text, reply_to_seq, created_at_ms });
+      state.bootstrap.recent_page.messages = [
+        say(1, "person", "human", "출시 전에 해야 할 일을 나눠서 끝내 주세요.", at),
+        say(2, "bot-research", "delegation_plan",
+          "출시 준비를 이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 안내 문서 초안을 쓴다\nbot-reviewer: 품질 기준 3가지를 정한다\nstudio: SKIP 이번에는 시안이 필요 없다", at + 20_000, 1),
+        say(3, "bot-writer", "bot", "안내 문서 초안을 썼어요. 설치와 첫 실행, 두 부분으로 나눴습니다.", at + 50_000, 2),
+        say(4, "bot-reviewer", "bot", "품질 기준 3가지를 정했어요: 첫 실행 성공, 오류 문구, 반응 속도.", at + 80_000, 2),
+        say(5, "bot-research", "delegation_result",
+          "RESULT: 안내 문서 초안과 품질 기준 3가지가 준비됐어요.\nWHO: 문서봇은 안내 문서 초안을 썼고, 디자이너는 품질 기준을 정했어요.\nREMAINING: 없음\nNEXT:\n- 베타 공개 일정 정하기\n- 검수봇에게 품질 기준 검사 맡기기", at + 110_000, 2),
+        say(6, "person", "human", "이어서 베타 공개 준비도 나눠서 진행해 주세요.", at + 300_000),
+        say(7, "bot-research", "delegation_plan",
+          "베타 공개 준비를 이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 공개 안내 글을 쓴다\nbot-reviewer: 첫 화면 시안을 고친다\nstudio: 시안 두 가지를 비교한다\nbot-qa: SKIP 기준이 정해진 뒤에 부탁할게요", at + 320_000, 6),
+        say(8, "bot-writer", "bot", "공개 안내 글을 올렸어요. 날짜만 정해지면 바로 쓸 수 있어요.", at + 350_000, 7),
+      ];
+      state.bootstrap.approvals = [{ id: "appr-delegation", bot_id: "studio", channel_id: "ch-main", tool: "browser", summary: "예제 로그인 화면을 열어도 되는지 확인이 필요합니다.", created_at_ms: at + 400_000, status: "pending" }];
+      if (query.has("past")) {
+        state.bootstrap.recent_page.messages = state.bootstrap.recent_page.messages.slice(0, 5);
+        state.bootstrap.approvals = [];
+      }
+      if (query.has("antigravity-chair")) {
+        const chair = state.bootstrap.registry.bots.find((bot) => bot.id === "bot-research");
+        if (chair) chair.binding.provider = "antigravity";
+      }
+      state.bootstrap.queued_messages = [];
+      state.bootstrap.pending_relays = [];
+      state.bootstrap.channels = ["ch-main", "ch-3f9a7c10", "ch-design"];
+      state.bootstrap.channel_infos = [
+        { id: "ch-main", display_name: null, topic: "베타 공개 준비", member_bot_ids: ["bot-research", "bot-writer", "bot-reviewer", "studio", "bot-qa"] },
+        { id: "ch-3f9a7c10", display_name: "기획 회의방", topic: null, member_bot_ids: [] },
+        { id: "ch-design", display_name: "디자인 리뷰", topic: null, member_bot_ids: ["bot-reviewer"] },
+      ];
+    }
     state.endpointKeys = new Set();
     state.keyCalls = [];
     if (query.has("no-mailbox")) {
@@ -3736,7 +4188,7 @@ async function main() {
       for (const connection of state.bootstrap.oauth_connections) connection.account_hint = "";
     }
     if (query.has("stage-c2")) {
-      state.bootstrap.providers.push({ provider: "zo_endpoint", wire_kind: "zo_endpoint", supports_effort: false, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, reports_system_login: false, autogen_provider: "claude" });
+      state.bootstrap.providers.push({ provider: "zo_endpoint", wire_kind: "zo_endpoint", supports_effort: false, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, reports_system_login: false });
       state.bootstrap.registry.bots.push({
         id: "bot-local",
         name: "로컬 봇",
@@ -3773,7 +4225,6 @@ async function main() {
       state.bootstrap.recent_page.messages = [];
       state.bootstrap.approvals = [];
       state.bootstrap.routines = [];
-      state.bootstrap.providers.forEach((provider) => { provider.autogen_provider = "claude"; });
     }
     window.__TEST_STATE__ = state;
     const reservedBotIds = () => [...new Set([
@@ -3908,6 +4359,13 @@ async function main() {
             state.endpointKeys.add(args.bot_id);
             return null;
           }
+          case "bots_saved_api_key_present": {
+            if (hand !== "person") throw "human_hand_required";
+            const connection = (state.bootstrap.saved_api_connections ?? []).find(
+              (row) => row.id === args.saved_api_id && row.api_style === "openai_compatible",
+            );
+            return Boolean(connection && (connection.has_api_key || state.lazySavedKeys?.has(args.saved_api_id)));
+          }
           case "bots_copy_saved_api_key": {
             if (hand !== "person") throw "human_hand_required";
             state.keyCalls.push({ cmd, bot_id: args.bot_id, saved_api_id: args.saved_api_id, hand, names: Object.keys(args) });
@@ -3916,7 +4374,9 @@ async function main() {
               state.nextCopyError = null;
               throw failure;
             }
-            const connection = (state.bootstrap.saved_api_connections ?? []).find((row) => row.id === args.saved_api_id && row.has_api_key);
+            const connection = (state.bootstrap.saved_api_connections ?? []).find(
+              (row) => row.id === args.saved_api_id && (row.has_api_key || state.lazySavedKeys?.has(args.saved_api_id)) && row.api_style === "openai_compatible",
+            );
             if (!connection) throw "saved_connection_missing";
             const url = state.bootstrap.registry.bots.find((bot) => bot.id === args.bot_id)?.custom_endpoint?.base_url ?? "";
             if (url.trim().replace(/\/+$/, "") !== connection.base_url.replace(/\/+$/, "")) throw "saved_key_other_address";
@@ -4181,12 +4641,17 @@ async function main() {
             const held = state.pendingSend ?? state.pendingPeer;
             if (!held) return false;
             const at = Date.now();
-            state.deltaListener({
-              kind: "turn_cancelled", bot_id: args.bot_id, channel_id: args.channel_id, mood: "idle",
-              ...(state.pendingSend ? { message: { seq: at, channel_id: args.channel_id, sender_id: "person", kind: "human", text: state.lastSendArgs.text, reply_to_seq: null, created_at_ms: at } } : {}),
-              runtime_budget: state.bootstrap.runtime_budget,
-            });
-            queueMicrotask(() => held.reject("turn_cancelled"));
+            if (!state.antigravityStillRunning) {
+              state.deltaListener({
+                kind: "turn_cancelled", bot_id: args.bot_id, channel_id: args.channel_id, mood: "idle",
+                ...(state.pendingSend && !state.cancelResolvesSend ? { message: { seq: at, channel_id: args.channel_id, sender_id: "person", kind: "human", text: state.lastSendArgs.text, reply_to_seq: null, created_at_ms: at } } : {}),
+                runtime_budget: state.bootstrap.runtime_budget,
+              });
+            }
+            // A turn the person stops ends its send as an error; a delegation's Stop ends the chain, and the send as it was.
+            if (!state.antigravityStillRunning) {
+              queueMicrotask(() => (state.cancelResolvesSend ? held.resolve() : held.reject("turn_cancelled")));
+            }
             return true;
           }
           case "bots_routine_save": {
@@ -4255,13 +4720,17 @@ async function main() {
   });
 
   if (process.env.BOTS_SHOTS_ONLY) {
-    await (process.env.BOTS_SHOTS_VIEW
-      ? shootCreateBot(page, baseUrl, process.env.BOTS_SHOTS_ONLY, process.env.BOTS_SHOTS_VIEW)
-      : shootDiscussion(page, baseUrl, process.env.BOTS_SHOTS_ONLY));
+    if (process.env.BOTS_SHOTS_VIEW === "discussion") {
+      await shootDiscussion(page, baseUrl, process.env.BOTS_SHOTS_ONLY);
+    } else if (process.env.BOTS_SHOTS_VIEW) {
+      await shootCreateBot(page, baseUrl, process.env.BOTS_SHOTS_ONLY, process.env.BOTS_SHOTS_VIEW);
+    } else {
+      await shootDelegation(page, baseUrl, process.env.BOTS_SHOTS_ONLY);
+    }
     await browser.close();
     server.close();
     if (failed.length > 0) throw new Error(`ASSERTION FAILED (${failed.length}):\n  ${failed.join("\n  ")}`);
-    console.log(`BOTS_SHOTS_OK ${join(SCREENSHOT_DIR, process.env.BOTS_SHOTS_ONLY)}-{dark,light}-ko.png`);
+    console.log(`BOTS_SHOTS_OK ${join(SCREENSHOT_DIR, process.env.BOTS_SHOTS_ONLY)}-{dark,light}-ko.png and -settings-{dark,light}-ko.png`);
     return;
   }
 
@@ -4310,7 +4779,7 @@ async function main() {
           );
         },
         [theme, language],
-        { timeout: 3000 },
+        { timeout: slow(3000) },
       )
       .then(
         () => true,
@@ -4638,7 +5107,7 @@ async function main() {
       folderDisplayState.clearHidden === false,
     `folder picker display mismatch: ${JSON.stringify(folderDisplayState)}`,
   );
-  await page.waitForTimeout(100);
+  await pause(page, 100);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-modal-1440.png"), fullPage: false });
 
   // Test Escape closes modal cleanly, then re-open & submit
@@ -4710,7 +5179,7 @@ async function main() {
   await page.fill("#composer-input", "Inspect memory budget");
   await page.press("#composer-input", "Enter");
   await page.waitForFunction((prev) => window.__BOTS_DEBUG__.getMessageCount() === prev + 2, beforeSendCount);
-  await page.waitForTimeout(60);
+  await pause(page, 60);
   const afterSendCount = await page.evaluate(() => window.__BOTS_DEBUG__.getMessageCount());
   assert(
     afterSendCount === beforeSendCount + 2,
@@ -4767,7 +5236,7 @@ async function main() {
       },
     });
   });
-  await page.waitForTimeout(80);
+  await pause(page, 80);
   const leakCheck = await page.evaluate(() => ({
     msgCount: window.__BOTS_DEBUG__.getMessageCount(),
     bannerHidden: document.getElementById("live-stream-banner").hidden,
@@ -4842,7 +5311,7 @@ async function main() {
     bot_id: "bot-reviewer",
     live_text: "Reviewer partial without a completion event",
   }));
-  await liveBanner.waitFor({ timeout: 3000 });
+  await liveBanner.waitFor({ timeout: slow(3000) });
   await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
   await waitForSendEnabled();
   expect(await streamIsCleared(), "A4 #1: finishing a send must clear a remaining peer stream in that room");
@@ -4859,7 +5328,7 @@ async function main() {
     deltaListener({ kind: "turn_streaming", channel_id: "ch-design", bot_id: "bot-reviewer", live_text: "Reviewer is still working" });
     deltaListener({ kind: "take_control", bot_id: "bot-research", mood: "waiting" });
   });
-  await liveBanner.waitFor({ timeout: 3000 });
+  await liveBanner.waitFor({ timeout: slow(3000) });
   await page.evaluate(async () => {
     window.__TEST_STATE__.pendingSend.reject(new Error("Send failed"));
     await new Promise(requestAnimationFrame);
@@ -4959,7 +5428,7 @@ async function main() {
           (node) => node.textContent === "사용자가 직접 제어를 넘겨받았습니다.",
         ),
       null,
-      { timeout: 3000 },
+      { timeout: slow(3000) },
     )
     .then(
       () => true,
@@ -5001,7 +5470,7 @@ async function main() {
         );
       },
       null,
-      { timeout: 3000 },
+      { timeout: slow(3000) },
     )
     .then(
       () => true,
@@ -5016,17 +5485,17 @@ async function main() {
   await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
   expect(await wears("dark", "ko"), "bots-dark screenshot must be dark theme");
   await page.mouse.move(0, 0);
-  await page.waitForTimeout(240);
+  await pause(page, 240);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-dark-1440.png"), fullPage: false });
 
   // Light (wait past the 150ms --motion-fast transition so the settled theme renders)
   await personSets({ theme: "light", locale: "ko", system_locale: "ko" });
   expect(await wears("light", "ko"), "bots-light screenshot must be light theme");
   await page.mouse.move(0, 0);
-  await page.waitForTimeout(250);
+  await pause(page, 250);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-light-1440.png"), fullPage: false });
   await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
-  await page.waitForTimeout(220);
+  await pause(page, 220);
 
   // Test 3: 10,000-Message Virtualization DOM Cap & Scroll Smoothness
   const virtStats = await page.evaluate(async () => {
@@ -5071,7 +5540,7 @@ async function main() {
 
   // Test 5: Responsive 390px mobile overflow check + main & rail drawer screenshots
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.waitForTimeout(100);
+  await pause(page, 100);
   const mobileOverflow = await page.evaluate(() => ({
     scrollWidth: document.documentElement.scrollWidth,
     innerWidth: window.innerWidth,
@@ -5082,14 +5551,14 @@ async function main() {
   );
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-mobile-390.png"), fullPage: false });
   await page.click("#btn-toggle-rail");
-  await page.waitForTimeout(180);
+  await pause(page, 180);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-mobile-rail-390.png"), fullPage: false });
   await page.click("#btn-toggle-rail");
-  await page.waitForTimeout(120);
+  await pause(page, 120);
 
   const desktopOverflow = await (async () => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.waitForTimeout(50);
+    await pause(page, 50);
     return page.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,
       innerWidth: window.innerWidth,
@@ -5136,7 +5605,7 @@ async function main() {
   }, refusal);
   await idePage.click("#nav-bots");
   const reasonShown = await idePage
-    .waitForFunction((reason) => document.body.innerText.includes(reason), refusal, { timeout: 3000 })
+    .waitForFunction((reason) => document.body.innerText.includes(reason), refusal, { timeout: slow(3000) })
     .then(
       () => true,
       () => false,
@@ -5232,9 +5701,14 @@ async function main() {
   ]) {
     await page.evaluate((reason) => { window.__TEST_STATE__.autogenRefusal = reason; }, reason);
     await page.click("#btn-autogen-bot");
+    await askingStatus.waitFor();
+    await page.click("#btn-autogen-bot");
+    await failedStatus.waitFor();
     assert((await failedStatus.textContent()).includes(words), `${reason} must have its own localized explanation`);
   }
   await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = null; });
+  await page.click("#btn-autogen-bot");
+  await askingStatus.waitFor();
   await page.click("#btn-autogen-bot");
   await page.waitForFunction(() => Boolean(window.__TEST_STATE__.finishAutogen));
   assert(await page.locator("#btn-autogen-bot").isDisabled(), "generation must disable the button while the model is running");
@@ -5304,7 +5778,7 @@ async function main() {
   assert(await page.inputValue("#form-bot-id") === "bot-2", "fallback IDs must skip bot-1 while a routine still references it");
   await page.keyboard.press("Escape");
   await page.setViewportSize({ width: 1440, height: 900 });
-  page.setDefaultTimeout(3500);
+  page.setDefaultTimeout(slow(3500));
   await checkStageB2MentionsAndRelay(page, baseUrl);
   await checkBotMarkdown(page, baseUrl);
   await checkAuditChat(page, baseUrl);
@@ -5319,6 +5793,8 @@ async function main() {
   await shootConversation(page, baseUrl, "bots-bubbles");
   await checkDiscussion(page, baseUrl);
   await shootDiscussion(page, baseUrl, "bots-discussion");
+  await checkDelegation(page, baseUrl);
+  await shootDelegation(page, baseUrl, "bots-delegation");
   await checkStageC2Endpoint(page, baseUrl);
   await checkAutogenChoices(page, baseUrl);
   await checkIdeTools(page, baseUrl);
@@ -5333,7 +5809,7 @@ async function main() {
   }
 
   console.log(
-    `BOTS_E2E_OK bootstrap=${bootCounts.bots_bootstrap} dom_10k=${JSON.stringify(virtStats)} mobile=${mobileOverflow.scrollWidth}/${mobileOverflow.innerWidth} desktop=${desktopOverflow.scrollWidth}/${desktopOverflow.innerWidth} screenshots=${SCREENSHOT_DIR}`,
+    `BOTS_E2E_OK bootstrap=${bootCounts.bots_bootstrap} dom_10k=${JSON.stringify(virtStats)} mobile=${mobileOverflow.scrollWidth}/${mobileOverflow.innerWidth} desktop=${desktopOverflow.scrollWidth}/${desktopOverflow.innerWidth} screenshots=${SCREENSHOT_DIR} (${loadNote()})`,
   );
 }
 
