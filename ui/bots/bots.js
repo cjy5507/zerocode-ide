@@ -48,15 +48,18 @@
     inspectorTab: "memory",
     activeChannelId: "ch-main",
     channels: ["ch-main"],
+    channelNames: new Map(),
+    unread: new Map(),
+    creatingChannel: false,
     activeBotId: null,
     messages: [],
+    indexBySeq: new Map(),
     seenSeqs: new Set(),
     nextBeforeOffset: null,
     hasMore: false,
     moods: {},
     approvals: [],
     routines: [],
-    runtimeBudget: { active_processes: 0, max_processes: 3, idle_processes: 0, active_turns: 0 },
     editingBotId: null,
     takeoverByBot: new Set(),
     peerRepliesUsed: 0,
@@ -68,6 +71,8 @@
     queueLoadWarning: null,
     queueActions: new Set(),
     sendingTurns: new Map(),
+    turnChannels: new Map(),
+    stopActions: new Set(),
     composerMoodOwners: new Map(),
     failedDrafts: new Map(),
     isPickingFolder: false,
@@ -136,15 +141,15 @@
     mentionChips: document.getElementById("mention-chips"),
     mentionPopup: document.getElementById("mention-popup"),
     routinesList: document.getElementById("routines-list"),
-    routinesCount: document.getElementById("routines-count"),
+    routineLimits: document.getElementById("routine-limits"),
     routineSubscriptionNote: document.getElementById("routine-subscription-note"),
-    budgetPill: document.getElementById("budget-pill"),
     oauthPill: document.getElementById("oauth-sync-pill"),
     onboard: document.getElementById("bots-onboard"),
     btnOnboardAutogen: document.getElementById("btn-onboard-autogen"),
     onboardOAuthSummary: document.getElementById("onboard-oauth-summary"),
     activeAvatar: document.getElementById("active-bot-avatar"),
     activeName: document.getElementById("active-bot-name"),
+    activeRoom: document.getElementById("active-room-name"),
     activeWire: document.getElementById("active-bot-wire"),
     activeAccount: document.getElementById("active-bot-account"),
     activeSummary: document.getElementById("active-bot-summary"),
@@ -169,13 +174,13 @@
     itemsHost: document.getElementById("transcript-items"),
     empty: document.getElementById("transcript-empty"),
     liveStreamBanner: document.getElementById("live-stream-banner"),
-    liveStreamSender: document.getElementById("live-stream-sender"),
-    liveStreamText: document.getElementById("live-stream-text"),
+    liveStreamStatus: document.getElementById("live-stream-status"),
     composerForm: document.getElementById("composer-form"),
     composerInput: document.getElementById("composer-input"),
     btnSend: document.getElementById("btn-send"),
-    btnEnqueue: document.getElementById("btn-enqueue"),
-    enqueueUsage: document.getElementById("enqueue-usage"),
+    btnStopTurn: document.getElementById("btn-stop-turn"),
+    queueUsage: document.getElementById("queue-usage"),
+    channelHint: document.getElementById("channel-hint"),
     reanchorCheck: document.getElementById("chk-force-reanchor"),
     compileInfo: document.getElementById("last-compile-info"),
     roleDoc: document.getElementById("doc-role-md"),
@@ -185,6 +190,7 @@
     inspectorFeedback: document.getElementById("inspector-feedback"),
     routineFeedback: document.getElementById("routine-feedback"),
     btnTakeControl: document.getElementById("btn-take-control"),
+    takeControlHelp: document.getElementById("take-control-help"),
     btnPeerRelay: document.getElementById("btn-peer-relay"),
     modal: document.getElementById("bot-modal"),
     modalTitle: document.getElementById("modal-title"),
@@ -292,8 +298,16 @@
       deduped.push(msg);
     }
     state.messages = deduped;
+    reindexMessages();
     renderTranscriptEmpty();
     vlist.setItems(deduped, { scrollToBottom: true });
+  }
+
+  function reindexMessages() {
+    state.indexBySeq = new Map();
+    state.messages.forEach((msg, index) => {
+      if (msg.seq != null) state.indexBySeq.set(msg.seq, index);
+    });
   }
 
   function appendMessageIfNew(msg) {
@@ -302,12 +316,12 @@
       if (state.seenSeqs.has(msg.seq)) return false;
       state.seenSeqs.add(msg.seq);
     }
+    state.messages.push(msg);
+    if (msg.seq != null) state.indexBySeq.set(msg.seq, state.messages.length - 1);
     if (document.hidden) {
-      state.messages.push(msg);
       state.dirtyWhileHidden = true;
       return true;
     }
-    state.messages.push(msg);
     vlist.appendItem(msg);
     renderTranscriptEmpty();
     return true;
@@ -325,9 +339,19 @@
     }
     if (!fresh.length) return false;
     state.messages = fresh.concat(state.messages);
+    reindexMessages();
     renderTranscriptEmpty();
     vlist.prependItems(fresh);
     return true;
+  }
+
+  /* What the markdown drawing says of itself, in the person's language (`markdown.js`). */
+  function markdownWords() {
+    return {
+      copy: t("bots.mdCopy", "복사"),
+      copied: t("bots.mdCopied", "복사됨"),
+      image: t("bots.mdImage", "이미지"),
+    };
   }
 
   function disarmDeleteButton() {
@@ -343,74 +367,217 @@
     }
   }
 
-  const vlist = window.createBotsVirtualList({
-    viewport: dom.viewport,
-    spacer: dom.spacer,
-    itemsHost: dom.itemsHost,
-    getRowKey(msg) {
-      if (msg.kind === "human") return `${msg.seq}:human:${msg.text?.length || 0}`;
-      const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
-      const mood = state.moods[msg.sender_id] || sender?.appearance?.mood || "idle";
-      return `${msg.seq}:${sender?.name || msg.sender_id}:${sender?.appearance?.shape || "bloub"}:${sender?.appearance?.palette || "emerald"}:${mood}:${msg._relay_index || ""}`;
-    },
-    renderRow(node, msg) {
-      const kindClass =
-        msg.kind === "human"
-          ? "bots-msg bots-msg-human"
-          : msg.kind === "peer_relay"
-            ? "bots-msg bots-msg-peer"
-            : "bots-msg";
-      node.className = kindClass;
-      node.innerHTML = "";
+  /* The conversation reads as bubbles: the person's on the right, each bot's on the left beside its face. How a row
+   * looks depends on its neighbours — who spoke just before and just after, and which day it is — so its key says so. */
+  const GROUP_GAP_MS = 5 * 60 * 1000;
 
-      const avatarBox = document.createElement("div");
-      if (msg.kind === "human") {
-        renderAvatar(avatarBox, { shape: "pebble", palette: "sky", mood: "responded" });
-      } else {
-        const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
-        renderAvatar(avatarBox, {
+  function sameDay(a, b) {
+    const x = new Date(a);
+    const y = new Date(b);
+    return x.getFullYear() === y.getFullYear() && x.getMonth() === y.getMonth() && x.getDate() === y.getDate();
+  }
+
+  function indexOfMessage(msg) {
+    return (msg.seq == null ? state.messages.indexOf(msg) : state.indexBySeq.get(msg.seq)) ?? -1;
+  }
+
+  function senderName(msg) {
+    return msg.kind === "human"
+      ? t("bots.youLabel", "나")
+      : state.registry.bots.find((b) => b.id === msg.sender_id)?.name || msg.sender_id;
+  }
+
+  /* Who a message answers, when saying so helps: a relay always names the bot it answers, any other reply only when
+   * what it answers is not the message right above it. */
+  function replyReference(msg, before) {
+    if (msg.reply_to_seq == null) return "";
+    const target = state.messages[state.indexBySeq.get(msg.reply_to_seq)];
+    if (!target) return "";
+    if (msg.kind !== "peer_relay" && before && before.seq === target.seq) return "";
+    return senderName(target);
+  }
+
+  /* Words in a row by one sender read as one speech while each follows the last within five minutes of the same day:
+   * the face and the name come once, the time once. A relay, a hand-off and a failure line stand alone, and so does
+   * a reply that points at something other than the line above it. */
+  function continuesVoice(before, after) {
+    if (!before || !after || before.kind !== after.kind || before.sender_id !== after.sender_id) return false;
+    if (before.kind !== "human" && before.kind !== "bot") return false;
+    const gap = after.created_at_ms - before.created_at_ms;
+    return gap >= 0 && gap <= GROUP_GAP_MS && sameDay(before.created_at_ms, after.created_at_ms) && !replyReference(after, before);
+  }
+
+  function rowFacts(msg) {
+    const at = msg._live ? state.messages.length : indexOfMessage(msg);
+    const before = at > 0 ? state.messages[at - 1] : null;
+    const after = msg._live || at < 0 ? null : (state.messages[at + 1] ?? null);
+    return {
+      first: !continuesVoice(before, msg),
+      last: !continuesVoice(msg, after),
+      divider: !before || !sameDay(before.created_at_ms, msg.created_at_ms),
+      replyTo: replyReference(msg, before),
+    };
+  }
+
+  const timeFormats = new Map();
+  function formatTime(kind, ms) {
+    if (!Number.isFinite(ms)) return "";
+    const lang = document.documentElement.lang || undefined;
+    const key = `${kind}:${lang}`;
+    if (!timeFormats.has(key)) {
+      timeFormats.set(key, new Intl.DateTimeFormat(lang, kind === "clock"
+        ? { hour: "numeric", minute: "2-digit" }
+        : { year: "numeric", month: "long", day: "numeric", weekday: "long" }));
+    }
+    return timeFormats.get(key).format(ms);
+  }
+
+  function dayDivider(ms) {
+    const divider = document.createElement("div");
+    divider.className = "bots-date";
+    const day = document.createElement("time");
+    const at = new Date(ms);
+    if (!Number.isNaN(at.getTime())) {
+      day.dateTime = `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
+    }
+    day.textContent = formatTime("day", ms);
+    divider.appendChild(day);
+    return divider;
+  }
+
+  function messageRowKey(msg) {
+    const facts = rowFacts(msg);
+    const shape = [msg.seq, msg.kind, facts.first ? 1 : 0, facts.last ? 1 : 0, facts.divider ? 1 : 0, facts.replyTo, msg._relay_index || ""];
+    if (msg.kind === "human") return [...shape, msg.text?.length || 0].join("|");
+    const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
+    const mood = facts.first ? state.moods[msg.sender_id] || sender?.appearance?.mood || "idle" : "";
+    return [...shape, sender?.name || msg.sender_id, sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood].join("|");
+  }
+
+  function renderMessageRow(node, msg) {
+    const facts = rowFacts(msg);
+    const mine = msg.kind === "human";
+    const note = msg.kind === "system_handoff" || msg.kind === "turn_failed";
+    const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
+    node.className = [
+      "bots-msg",
+      note ? "bots-msg-note" : mine ? "bots-msg-me" : "bots-msg-bot",
+      msg.kind === "peer_relay" ? "bots-msg-peer" : "",
+      msg._live ? "bots-msg-live" : "",
+      facts.first ? "is-first" : "",
+      facts.last ? "is-last" : "",
+    ].filter(Boolean).join(" ");
+    node.setAttribute("aria-label", senderName(msg));
+    node.replaceChildren();
+    if (facts.divider) node.appendChild(dayDivider(msg.created_at_ms));
+
+    const line = document.createElement("div");
+    line.className = "bots-msg-line";
+    node.appendChild(line);
+
+    if (note) {
+      // A hand-off and a failure are the window's own sentences about a bot, said in the middle of the room.
+      const pill = document.createElement("div");
+      pill.className = msg.kind === "turn_failed" ? "bots-note bots-note-failed" : "bots-note";
+      const name = document.createElement("strong");
+      name.textContent = senderName(msg);
+      const words = document.createElement("div");
+      words.className = "bots-msg-text";
+      words.textContent = msg.kind === "system_handoff"
+        ? t("bots.handoffNote", "사용자가 직접 제어를 넘겨받았습니다.")
+        : turnFailedNote(msg.text);
+      pill.append(name, words);
+      line.appendChild(pill);
+      return;
+    }
+
+    if (!mine) {
+      const face = document.createElement("div");
+      face.className = "bots-msg-avatar";
+      if (facts.first) {
+        const avatar = document.createElement("div");
+        renderAvatar(avatar, {
           shape: sender?.appearance?.shape || "bloub",
           palette: sender?.appearance?.palette || "emerald",
           mood: state.moods[msg.sender_id] || sender?.appearance?.mood || "idle",
         });
+        face.appendChild(avatar);
       }
+      line.appendChild(face);
+    }
 
-      const body = document.createElement("div");
-      body.className = "bots-msg-body";
+    const col = document.createElement("div");
+    col.className = "bots-msg-col";
+    line.appendChild(col);
 
-      const head = document.createElement("div");
-      head.className = "bots-msg-head";
-      const senderStrong = document.createElement("strong");
-      senderStrong.textContent =
-        msg.kind === "human"
-          ? t("bots.youLabel", "나")
-          : state.registry.bots.find((b) => b.id === msg.sender_id)?.name || msg.sender_id;
-      const timeSpan = document.createElement("span");
-      timeSpan.className = "bots-msg-time";
-      timeSpan.textContent = new Date(msg.created_at_ms).toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-      head.append(senderStrong, timeSpan);
-
+    if (!mine && facts.first) {
+      const who = document.createElement("div");
+      who.className = "bots-msg-who";
+      const name = document.createElement("strong");
+      name.textContent = senderName(msg);
+      if (msg._live) name.id = "live-stream-sender";
+      who.appendChild(name);
       if (msg.kind === "peer_relay") {
         const badge = document.createElement("span");
         badge.className = "bots-pill";
         badge.textContent = t("bots.relayCountFmt", "릴레이 {{n}}/2", { n: msg._relay_index || state.peerRepliesUsed || 1 });
-        head.append(badge);
+        who.appendChild(badge);
       }
+      col.appendChild(who);
+    }
+    if (facts.replyTo) {
+      const ref = document.createElement("div");
+      ref.className = "bots-reply-ref";
+      ref.textContent = t("bots.replyTo", "↩ {{name}}에게", { name: facts.replyTo });
+      col.appendChild(ref);
+    }
 
-      const textDiv = document.createElement("div");
-      textDiv.className = "bots-msg-text";
-      textDiv.textContent =
-        msg.kind === "system_handoff"
-          ? t("bots.handoffNote", "사용자가 직접 제어를 넘겨받았습니다.")
-          : msg.kind === "turn_failed"
-            ? turnFailedNote(msg.text)
-            : msg.text;
-      body.append(head, textDiv);
-      node.append(avatarBox, body);
-    },
+    const row = document.createElement("div");
+    row.className = "bots-msg-row";
+    const bubble = document.createElement("div");
+    bubble.className = mine ? "bots-bubble bots-bubble-me" : "bots-bubble bots-bubble-bot";
+    const words = document.createElement("div");
+    words.className = "bots-msg-text";
+    if (msg._live) words.id = "live-stream-text";
+    if (mine) {
+      words.textContent = msg.text;
+    } else if (msg._live && !msg.text) {
+      // The turn is on and has said nothing yet.
+      bubble.classList.add("is-waiting");
+      for (let n = 0; n < 3; n += 1) {
+        const dot = document.createElement("i");
+        dot.className = "bots-typing-dot";
+        dot.setAttribute("aria-hidden", "true");
+        words.appendChild(dot);
+      }
+      const label = document.createElement("span");
+      label.className = "sr-only";
+      label.textContent = t("bots.writingNamed", "{{name}} 쓰는 중…", { name: senderName(msg) });
+      words.appendChild(label);
+    } else {
+      // What a bot wrote is read as markdown. The person's own words stand as typed.
+      words.classList.add("bots-md");
+      window.BOTS_MARKDOWN.render(words, msg.text, markdownWords());
+    }
+    bubble.appendChild(words);
+    row.appendChild(bubble);
+    if (facts.last && !msg._live) {
+      const time = document.createElement("time");
+      time.className = "bots-msg-time";
+      const at = new Date(msg.created_at_ms);
+      if (!Number.isNaN(at.getTime())) time.dateTime = at.toISOString();
+      time.textContent = formatTime("clock", msg.created_at_ms);
+      row.appendChild(time);
+    }
+    col.appendChild(row);
+  }
+
+  const vlist = window.createBotsVirtualList({
+    viewport: dom.viewport,
+    spacer: dom.spacer,
+    itemsHost: dom.itemsHost,
+    getRowKey: messageRowKey,
+    renderRow: renderMessageRow,
     async onReachTop() {
       if (!state.hasMore || state.nextBeforeOffset == null) return;
       const page = await invokeCmd("bots_channel_page", {
@@ -467,6 +634,59 @@
       : t("bots.turnFailedRun", "이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다.");
   }
 
+  /* The words a failed call came back with, whatever their shape: a string, an Error, or a `{ code }`. */
+  function errorWords(err) {
+    return typeof err === "string" ? err : String(err?.message ?? err?.code ?? "");
+  }
+
+  /* What a failed call says to the person: one sentence in their language, never the words the backend failed with —
+   * a Rust error's text, an enum's name or `Error: …`. A refusal the window knows has its own sentence; any other
+   * failure is told as one that did not go through (audit item 2). */
+  function plainError(err) {
+    const words = errorWords(err);
+    const known = [
+      [/already has a turn in progress/i, () => t("bots.errBusy", "이 봇이 아직 다른 차례에 응답 중입니다. 끝난 뒤에 다시 시도하세요.")],
+      [/offers no one-time allow/i, () => t("bots.errNoOneTimeAllow", "이 도구가 한 번만 허용하는 선택지를 주지 않아, 안전을 위해 아무것도 허용하지 않고 이 차례를 멈췄습니다.")],
+      [/person-only action|requires direct human input|human_hand_required/i, () => t("bots.errNeedsPerson", "이 동작은 사람이 직접 눌러야 합니다.")],
+      [/duplicate bot id/i, () => t("bots.errDuplicateBot", "같은 ID의 봇이 이미 있습니다. 다른 ID를 쓰세요.")],
+      [/bot not found/i, () => t("bots.errBotMissing", "이 봇을 찾지 못했습니다. 목록이 바뀌었을 수 있습니다.")],
+      [/bot registry capacity exceeded/i, () => t("bots.errBotLimit", "봇을 더 만들 수 없습니다. 쓰지 않는 봇을 지운 뒤 다시 시도하세요.")],
+      [/ROLE\.md cannot be empty/i, () => t("bots.errRoleEmpty", "역할을 비워 둘 수 없습니다.")],
+      [/ROLE\.md size .* exceeds limit/i, () => t("bots.errRoleLong", "역할이 너무 깁니다. 줄인 뒤 저장하세요.")],
+      [/routine interval .* below minimum/i, () => t("bots.errRoutineShort", "반복 간격은 15분 이상이어야 합니다.")],
+      [/routine capacity exceeded/i, () => t("bots.errRoutineLimit", "루틴을 더 만들 수 없습니다. 쓰지 않는 루틴을 지운 뒤 다시 시도하세요.")],
+      [/invalid channel name/i, () => t("bots.channelNameInvalid", "방 이름을 확인하세요. 1~40자로 적고, 줄바꿈이나 제어 문자는 쓸 수 없습니다.")],
+      // What the form's own fields can be refused for (core `BotsError`): each says which field to fix and how.
+      [/invalid bot endpoint.*too long/i, () => t("bots.errEndpointLong", "끝점 주소나 모델 이름이 너무 깁니다. 줄여서 다시 입력하세요.")],
+      [/invalid bot endpoint.*model/i, () => t("bots.errEndpointModel", "끝점의 모델 이름을 확인하세요. 비워 둘 수 없고, 공백이나 주소(://)가 들어 있으면 안 됩니다.")],
+      [/invalid bot endpoint/i, () => t("bots.errEndpointAddress", "끝점 주소를 확인하세요. http:// 또는 https://로 시작하는 전체 주소여야 합니다 (예: http://127.0.0.1:11434/v1).")],
+      [/invalid bot id/i, () => t("bots.errBotId", "봇 ID는 영문 소문자나 숫자로 시작하고, 소문자·숫자·-·_만 써서 48자까지 쓸 수 있습니다.")],
+      [/invalid bot name/i, () => t("bots.errBotName", "봇 이름이 비어 있거나 너무 깁니다. 64바이트(영문 64자, 한글 약 21자) 안으로 줄여 주세요.")],
+      [/invalid binding model/i, () => t("bots.errBindingModel", "모델을 확인하세요. 비워 둘 수 없고, 끝점 봇은 끝점에 적은 모델 이름과 같아야 합니다.")],
+    ].find(([pattern]) => pattern.test(words));
+    return known ? known[1]() : t("bots.errGeneric", "처리하지 못했습니다. 잠시 뒤에 다시 시도하세요.");
+  }
+
+  /* A relay the backend refused, in the person's words: one sentence for each reason it names (core
+   * `RelayDenyReason`, sent as the variant's name), never the name itself. */
+  function relayDenyNote(reason) {
+    switch (String(reason ?? "").replaceAll("_", "").toLowerCase()) {
+      case "budgetexhausted": return t("bots.relayDenyBudget", "봇끼리 이어 답하는 횟수를 다 썼습니다. 직접 말을 걸면 다시 시작합니다.");
+      case "deadlineexpired": return t("bots.relayDenyDeadline", "릴레이 시간이 지나 봇끼리의 답을 멈췄습니다. 직접 말을 걸면 다시 시작합니다.");
+      case "selfreply": return t("bots.relayDenySelf", "한 봇이 자기 말에 이어 답할 수는 없습니다. 다른 봇을 골라 주세요.");
+      case "messagetoolong": return t("bots.relayDenyLong", "답이 너무 길어 다른 봇에게 넘기지 못했습니다.");
+      case "nonbotspeaker": return t("bots.relayDenyNotBot", "봇의 답만 다른 봇에게 이어 줄 수 있습니다.");
+      case "chainnotstarted": return t("bots.relayDenyNotStarted", "먼저 직접 말을 걸어 대화를 시작해야 봇끼리 이어 답할 수 있습니다.");
+      default: return t("bots.relayDenyOther", "지금은 봇끼리 이어 답하게 할 수 없습니다.");
+    }
+  }
+
+  /* The pill says the rule until a relay is refused, and says why only until the next relay, send or room. */
+  function resetRelayPill() {
+    dom.relayPill.textContent = t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한");
+    delete dom.relayPill.dataset.state;
+  }
+
   function providerMeta(provider) {
     return state.providers?.find((meta) => meta.provider === provider);
   }
@@ -476,25 +696,45 @@
     return provider.charAt(0).toUpperCase() + provider.slice(1);
   }
 
-  function wireLabel(meta) {
+  /* What the stage's header says of a bot's wire: the two facts a person can act on, never the transport's own name. */
+  function wireBadge(meta) {
     if (isEndpointProvider(meta?.provider)) return t("bots.endpointIsolated", "전용 격리");
     if (meta?.requires_slot_serialization) return t("bots.singleSlot", "단일 로그인 슬롯");
-    return meta?.wire_kind?.replaceAll("_", "-") || "";
+    return "";
+  }
+
+  function wireLabel(meta) {
+    return wireBadge(meta) || meta?.wire_kind?.replaceAll("_", "-") || "";
   }
 
   function activeIdeAccount(accounts) {
     return accounts.find((account) => account.active && account.signed_in) ?? accounts.find((account) => account.active);
   }
 
-  function accountLabel(account) {
+  /* A row's name is `address · organization` (core `label()`), and a personal organization is named after its owner, so
+   * the address stood twice. A part that only repeats an address already said adds nothing (audit item 4). */
+  function accountWords(account) {
+    const kept = [];
+    for (const part of String(account.label ?? "").split(" · ")) {
+      const words = part.trim();
+      const repeats = kept.some((said) => said.includes("@") && words.toLowerCase().includes(said.toLowerCase()));
+      if (words && !repeats) kept.push(words);
+    }
+    return kept.join(" · ");
+  }
+
+  /* The account in full — with its short ID where one tells two accounts apart — for the lists; the stage's header
+   * asks without the ID. */
+  function accountLabel(account, { withId = true } = {}) {
+    const words = accountWords(account);
     if (account.home_label) {
-      return account.label && account.label !== "system"
-        ? t("bots.systemAccountFmt", "{{home}}: {{account}}", { home: account.home_label, account: account.label })
+      return words && words !== "system"
+        ? t("bots.systemAccountFmt", "{{home}}: {{account}}", { home: account.home_label, account: words })
         : account.home_label;
     }
-    return account.short_id && account.short_id !== account.label
-      ? `${account.label} (${account.short_id})`
-      : account.label;
+    return withId && account.short_id && account.short_id !== account.label
+      ? `${words} (${account.short_id})`
+      : words;
   }
 
   function followIdeAccountState(provider, matchingAccounts) {
@@ -588,10 +828,9 @@
     const summary = count
       ? t("bots.oauthCount", "IDE OAuth · 로그인 {{count}}개", { count })
       : t("bots.oauthNone", "IDE OAuth 로그인 미확인");
-    dom.oauthPill.hidden = false;
-    dom.oauthPill.classList.toggle("bots-pill-ready", count > 0);
-    dom.oauthPill.classList.toggle("bots-pill-warn", count === 0);
-    if (dom.oauthPill.textContent !== summary) dom.oauthPill.textContent = summary;
+    // A working login is said in the header and the shared settings; the top bar speaks only when there is none.
+    dom.oauthPill.hidden = count > 0;
+    dom.oauthPill.textContent = count > 0 ? "" : summary;
     dom.onboardOAuthSummary.textContent = summary;
 
     const oauthRows = state.oauthConnections.map((entry) => {
@@ -654,9 +893,9 @@
   }
 
   /* What the person is told when a key could not be kept or removed, or when an edit would send a kept key to a
-   * public HTTP address: the fixed refusals in their own words. Any other words are shown as they came. */
+   * public HTTP address: the fixed refusals in their own words. Any other failure is told in plain words. */
   function endpointKeyErrorNote(err) {
-    const words = typeof err === "string" ? err : (err?.message ?? String(err));
+    const words = errorWords(err);
     if (words.includes("endpoint_saved_key_needs_https")) {
       return t("bots.endpointSavedKeyNeedsHttps", "저장된 키가 있어 공개 주소(HTTP)로 바꿀 수 없어요. HTTPS 주소를 쓰거나 먼저 키를 지우세요");
     }
@@ -666,7 +905,7 @@
     if (words.includes("endpoint_key_invalid")) {
       return t("bots.endpointKeyInvalid", "키에 공백이나 읽을 수 없는 글자가 들어 있어요");
     }
-    return words;
+    return plainError(words);
   }
 
   /* The form's saved-key badge and clear button: shown for the bot being edited when its key is kept. */
@@ -798,9 +1037,22 @@
     renderMentionChips();
   }
 
+  /* Two bots with one display name cannot be told apart by it, so only then is the ID shown beside the name. */
+  function nameIsShared(bot) {
+    const key = bot.name.trim().toLowerCase();
+    return state.registry.bots.some((other) => other !== bot && other.name.trim().toLowerCase() === key);
+  }
+
+  /* What a mention of this bot says: its display name, which is the name the person knows. The ID stands in only for
+   * a name that would point at another bot — one two bots share, or one that is another bot's ID. */
+  function mentionAlias(bot) {
+    const name = bot.name.trim();
+    return name && !nameIsShared(bot) && mentionedBots(`@${name}`)[0] === bot ? name : bot.id;
+  }
+
   function renderMentionChips() {
     if (!dom.mentionChips) return;
-    const mentionSig = state.registry.bots.map((b) => b.id).join(",");
+    const mentionSig = state.registry.bots.map((b) => `${b.id}:${b.name}`).join(",");
     if (mentionSig === lastMentionSig) return;
     lastMentionSig = mentionSig;
     const frag = document.createDocumentFragment();
@@ -808,10 +1060,11 @@
       const chip = document.createElement("button");
       chip.type = "button";
       chip.className = "bots-mention-chip";
-      chip.textContent = `@${bot.id}`;
+      chip.dataset.botId = bot.id;
+      chip.textContent = nameIsShared(bot) ? `@${bot.name} (${bot.id})` : `@${bot.name}`;
       chip.addEventListener("click", () => {
         const prefix = dom.composerInput.value && !dom.composerInput.value.endsWith(" ") ? " " : "";
-        dom.composerInput.value += `${prefix}@${bot.id} `;
+        dom.composerInput.value += `${prefix}@${mentionAlias(bot)} `;
         dom.composerInput.focus();
         closeMentionPopup();
         syncSendButtonState();
@@ -883,10 +1136,8 @@
   function insertMention(bot) {
     const range = mentionRange();
     if (!range || !bot) return;
-    const name = bot.name.trim();
-    const alias = name && !/\s/u.test(name) && mentionedBots(`@${name}`)[0] === bot ? name : bot.id;
     const end = range.end + Number(dom.composerInput.value[range.end] === " ");
-    dom.composerInput.setRangeText(`@${alias} `, range.start, end, "end");
+    dom.composerInput.setRangeText(`@${mentionAlias(bot)} `, range.start, end, "end");
     dom.composerInput.focus();
     closeMentionPopup();
     syncSendButtonState();
@@ -933,11 +1184,15 @@
         renderAvatar(avatar, { ...bot.appearance, mood });
         const identity = document.createElement("div");
         identity.className = "bots-mention-identity";
+        option.dataset.botId = bot.id;
         const name = document.createElement("strong");
         name.textContent = bot.name;
-        const id = document.createElement("span");
-        id.textContent = `@${bot.id}`;
-        identity.append(name, id);
+        identity.append(name);
+        if (nameIsShared(bot)) {
+          const id = document.createElement("span");
+          id.textContent = `@${bot.id}`;
+          identity.append(id);
+        }
         const status = document.createElement("span");
         status.className = "bots-mention-mood";
         status.dataset.mood = mood;
@@ -949,6 +1204,38 @@
     dom.mentionPopup.hidden = false;
     dom.composerInput.parentElement.setAttribute("aria-expanded", "true");
     selectMention(Math.max(0, matches.findIndex((bot) => bot.id === selected)));
+  }
+
+  /* A room is kept under an ASCII id the backend chooses; what the person typed is its name, and the window says the
+   * name wherever it would say the id. */
+  function channelLabel(channelId) {
+    return state.channelNames.get(channelId) || channelId;
+  }
+
+  function rememberChannel(room) {
+    if (!room?.id) return;
+    if (!state.channels.includes(room.id)) state.channels.push(room.id);
+    if (room.display_name) state.channelNames.set(room.id, room.display_name);
+  }
+
+  /* A message from a bot in a room the person is not looking at is unread there until they open it. Counted by
+   * message, so the same one told twice (the delta, then the answer to the send) counts once. */
+  function markUnread(msg) {
+    const channelId = msg?.channel_id;
+    if (!channelId || channelId === state.activeChannelId || msg.kind === "human" || msg.sender_id === "person") return false;
+    let seen = state.unread.get(channelId);
+    if (!seen) state.unread.set(channelId, (seen = new Set()));
+    const key = msg.seq ?? `${msg.created_at_ms}:${seen.size}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }
+
+  function renderRoomName() {
+    const label = `#${channelLabel(state.activeChannelId)}`;
+    dom.activeRoom.hidden = false;
+    dom.activeRoom.textContent = label;
+    dom.activeRoom.title = t("bots.currentRoomNamed", "현재 대화방: {{room}}", { room: label });
   }
 
   function renderChannels() {
@@ -963,12 +1250,36 @@
       btn.setAttribute("role", "option");
       btn.dataset.channelId = ch;
       btn.setAttribute("aria-selected", String(ch === state.activeChannelId));
-      btn.textContent = `#${ch}`;
+      const name = document.createElement("span");
+      name.className = "bots-channel-name";
+      name.textContent = `#${channelLabel(ch)}`;
+      if (state.channelNames.has(ch) && state.channelNames.get(ch) !== ch) name.classList.add("is-named");
+      btn.appendChild(name);
+      const unread = ch === state.activeChannelId ? 0 : state.unread.get(ch)?.size ?? 0;
+      if (unread) {
+        const badge = document.createElement("span");
+        badge.className = "bots-unread";
+        badge.setAttribute("aria-hidden", "true");
+        badge.textContent = unread > 99 ? "99+" : String(unread);
+        btn.appendChild(badge);
+        btn.setAttribute("aria-label", `${name.textContent}, ${t("bots.unreadCount", "읽지 않은 메시지 {{count}}개", { count: unread })}`);
+      }
       btn.addEventListener("click", () => void switchChannel(ch));
       li.appendChild(btn);
       frag.appendChild(li);
     }
     dom.channelsList.replaceChildren(frag);
+  }
+
+  /* Says why a typed room name was refused, in the person's language, or — given nothing — clears the line. What is
+   * kept to say it again after a change of language is the backend's words, not a sentence. */
+  function showChannelHint(words) {
+    dom.channelHint.dataset.refused = words;
+    dom.channelHint.hidden = !words;
+    dom.channelHint.textContent = words ? plainError(words) : "";
+    dom.channelNameInput?.setAttribute("aria-invalid", String(Boolean(words)));
+    if (words) dom.channelNameInput?.setAttribute("aria-describedby", "channel-hint");
+    else dom.channelNameInput?.removeAttribute("aria-describedby");
   }
 
   async function switchChannel(channelId) {
@@ -981,11 +1292,13 @@
     if (!state.channels.includes(channelId)) {
       state.channels.push(channelId);
     }
+    state.unread.delete(channelId);
     state.peerRepliesUsed = 0;
     state.liveStream = null;
-    dom.relayPill.textContent = t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한");
+    resetRelayPill();
     syncLiveStreamBanner();
     renderChannels();
+    renderRoomName();
     if (!activeBot()) renderStageBanner();
     try {
       const page = await invokeCmd("bots_channel_page", {
@@ -998,27 +1311,23 @@
       state.hasMore = Boolean(page?.has_more);
       resetMessages(page?.messages || []);
     } catch (err) {
-      dom.compileInfo.textContent = String(err);
+      dom.compileInfo.textContent = plainError(err);
     }
   }
 
   function renderStageBanner() {
     const bot = activeBot();
     renderTranscriptEmpty();
+    renderRoomName();
     dom.inspectorNoBot.hidden = Boolean(bot);
     dom.inspectorDocs.hidden = !bot;
-    dom.budgetPill.textContent = t("bots.budgetFmt", "{{active}}/{{max}} 활성 · 유휴 {{idle}} 프로세스", {
-      active: state.runtimeBudget.active_processes,
-      max: state.runtimeBudget.max_processes,
-      idle: state.runtimeBudget.idle_processes,
-    });
-
     dom.btnPeerRelay.hidden = !bot;
     dom.btnTakeControl.hidden = !bot;
+    dom.takeControlHelp.hidden = !bot;
     if (!bot) {
       renderEndpointCard();
       dom.routineSubscriptionNote.hidden = true;
-      dom.activeName.textContent = `#${state.activeChannelId}`;
+      dom.activeName.textContent = `#${channelLabel(state.activeChannelId)}`;
       dom.activeWire.hidden = true;
       dom.activeAccount.hidden = true;
       dom.activeSummary.textContent = "";
@@ -1029,7 +1338,7 @@
     const mood = state.moods[bot.id] || bot.appearance?.mood || "idle";
     renderAvatar(dom.activeAvatar, { ...bot.appearance, mood }, true);
     dom.activeName.textContent = bot.name;
-    dom.activeWire.textContent = wireLabel(providerMeta(bot.binding.provider));
+    dom.activeWire.textContent = wireBadge(providerMeta(bot.binding.provider));
     dom.activeWire.hidden = !dom.activeWire.textContent;
     const accounts = state.accounts.filter((account) => account.provider === bot.binding.provider);
     const acc = isEndpointProvider(bot.binding.provider)
@@ -1041,8 +1350,9 @@
     dom.activeAccount.textContent = isEndpointProvider(bot.binding.provider)
       ? endpointHost(bot)
       : acc
-        ? accountLabel(acc)
+        ? accountLabel(acc, { withId: false })
         : bot.binding.account_id || t("bots.followIdeAccount", "IDE 선택을 따름");
+    dom.activeAccount.title = acc ? accountLabel(acc) : "";
     // The same resolved account drives both displays. Only the backend's
     // subscription OAuth kind counts, not an API key or generic Google OAuth.
     const usesSubscription = acc?.active && acc.signed_in && acc.auth_kind === "oauth";
@@ -1059,54 +1369,179 @@
     renderEndpointCard();
   }
 
+  /* One card for each request a bot waits on. A card stays where it is while it is pending, so what the person has
+   * chosen or typed into a question survives the redraws a streaming turn causes. */
   function renderApprovals() {
     const pending = state.approvals.filter((a) => a.status === "pending");
     dom.approvalsStrip.hidden = pending.length === 0;
-    if (!pending.length) {
-      dom.approvalsStrip.innerHTML = "";
-      return;
-    }
-    const frag = document.createDocumentFragment();
-    for (const appr of pending) {
-      const card = document.createElement("div");
-      card.className = "bots-approval-card";
-      const text = document.createElement("span");
-      text.textContent = `[${appr.bot_id}] ${appr.tool}: ${appr.summary}`;
-      const actions = document.createElement("div");
-      actions.className = "bots-approval-actions";
-
-      for (const [decision, label, cls] of [
-        ["allow", t("bots.allow", "허용"), "bots-btn bots-btn-primary"],
-        ["deny", t("bots.deny", "거절"), "bots-btn bots-btn-danger"],
-        ["take_control", t("bots.takeControl", "직접 제어"), "bots-btn bots-btn-you"],
-      ]) {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = cls;
-        b.textContent = label;
-        b.addEventListener("click", async (ev) => {
-          try {
-            const updated = await invokePerson(
-              "bots_resolve_approval",
-              { approval_id: appr.id, decision },
-              ev,
-            );
-            const idx = state.approvals.findIndex((x) => x.id === appr.id);
-            if (idx >= 0) state.approvals[idx] = updated;
-            if (decision === "take_control") state.takeoverByBot.add(appr.bot_id);
-            renderApprovals();
-            renderBotsRail();
-            renderStageBanner();
-          } catch (err) {
-            dom.compileInfo.textContent = String(err);
-          }
-        });
-        actions.appendChild(b);
+    const lang = document.documentElement.lang;
+    const kept = new Map([...dom.approvalsStrip.children].map((node) => [node.dataset.approvalId, node]));
+    for (const [id, node] of kept) {
+      if (!pending.some((appr) => appr.id === id) || node.dataset.lang !== lang) {
+        node.remove();
+        kept.delete(id);
       }
-      card.append(text, actions);
-      frag.appendChild(card);
     }
-    dom.approvalsStrip.replaceChildren(frag);
+    let cursor = dom.approvalsStrip.firstElementChild;
+    for (const appr of pending) {
+      let card = kept.get(appr.id);
+      if (!card) {
+        card = appr.kind === "question" ? buildQuestionCard(appr) : buildApprovalCard(appr);
+        card.dataset.approvalId = appr.id;
+        card.dataset.lang = lang;
+      }
+      if (card === cursor) cursor = cursor.nextElementSibling;
+      else dom.approvalsStrip.insertBefore(card, cursor);
+    }
+  }
+
+  async function resolveApproval(appr, decision, answers, ev) {
+    try {
+      const args = { approval_id: appr.id, decision };
+      if (answers) args.answers = answers;
+      const updated = await invokePerson("bots_resolve_approval", args, ev);
+      const idx = state.approvals.findIndex((x) => x.id === appr.id);
+      if (idx >= 0) state.approvals[idx] = updated;
+      if (decision === "take_control") state.takeoverByBot.add(appr.bot_id);
+      renderApprovals();
+      renderBotsRail();
+      renderStageBanner();
+    } catch (err) {
+      dom.compileInfo.textContent = plainError(err);
+    }
+  }
+
+  function buildApprovalCard(appr) {
+    const card = document.createElement("div");
+    card.className = "bots-approval-card";
+    const text = document.createElement("span");
+    text.textContent = `[${appr.bot_id}] ${appr.tool}: ${appr.summary}`;
+    const actions = document.createElement("div");
+    actions.className = "bots-approval-actions";
+
+    for (const [decision, label, cls] of [
+      ["allow", t("bots.allow", "허용"), "bots-btn bots-btn-primary"],
+      ["deny", t("bots.deny", "거절"), "bots-btn bots-btn-danger"],
+      ["take_control", t("bots.takeControl", "직접 제어"), "bots-btn bots-btn-you"],
+    ]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = cls;
+      b.textContent = label;
+      if (decision === "take_control") b.title = t("bots.takeControlHelp", "자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다");
+      b.addEventListener("click", (ev) => void resolveApproval(appr, decision, undefined, ev));
+      actions.appendChild(b);
+    }
+    card.append(text, actions);
+    return card;
+  }
+
+  /* What a bot asks the person, not a request to allow a tool: the question, its choices, and a line for the
+   * person's own words where the question takes them. Nothing is allowed or refused here; the answers go back to the
+   * bot, and declining to answer says so. */
+  function buildQuestionCard(appr) {
+    const card = document.createElement("div");
+    card.className = "bots-approval-card bots-question-card";
+    card.setAttribute("role", "group");
+    const botName = state.registry.bots.find((bot) => bot.id === appr.bot_id)?.name || appr.bot_id;
+    const title = document.createElement("p");
+    title.className = "bots-question-title";
+    title.id = `question-title-${appr.id}`;
+    title.textContent = t("bots.questionTitle", "{{bot}}의 질문", { bot: botName });
+    card.setAttribute("aria-labelledby", title.id);
+    card.appendChild(title);
+
+    const answers = appr.questions.map(() => ({ choice: "", own: "" }));
+    const send = document.createElement("button");
+    const hint = document.createElement("span");
+    const sync = () => {
+      send.disabled = !answers.every((answer) => answer.choice || answer.own.trim());
+      hint.hidden = !send.disabled;
+    };
+
+    appr.questions.forEach((question, index) => {
+      const block = document.createElement("fieldset");
+      block.className = "bots-question";
+      const legend = document.createElement("legend");
+      legend.className = "bots-question-text";
+      if (question.header) {
+        const head = document.createElement("span");
+        head.className = "bots-question-header";
+        head.textContent = question.header;
+        legend.appendChild(head);
+      }
+      legend.append(question.question);
+      block.appendChild(legend);
+
+      let own = null;
+      const choices = question.options.map((option) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "bots-question-option";
+        button.setAttribute("aria-pressed", "false");
+        const label = document.createElement("strong");
+        label.textContent = option.label;
+        button.appendChild(label);
+        if (option.description) {
+          const note = document.createElement("span");
+          note.textContent = option.description;
+          button.appendChild(note);
+        }
+        button.addEventListener("click", () => {
+          const picked = answers[index].choice !== option.label;
+          answers[index].choice = picked ? option.label : "";
+          answers[index].own = "";
+          if (own) own.value = "";
+          for (const choice of choices) choice.button.setAttribute("aria-pressed", String(picked && choice.button === button));
+          sync();
+        });
+        return { option, button };
+      });
+      if (choices.length) {
+        const row = document.createElement("div");
+        row.className = "bots-question-options";
+        row.append(...choices.map((choice) => choice.button));
+        block.appendChild(row);
+      }
+      // A question with no choices can only be answered in the person's own words.
+      if (question.other || !choices.length) {
+        own = document.createElement("input");
+        own.type = "text";
+        own.className = "bots-input bots-question-own";
+        own.maxLength = 4000;
+        own.placeholder = t("bots.questionOwn", "직접 입력");
+        own.setAttribute("aria-label", `${question.header || question.question} — ${t("bots.questionOwn", "직접 입력")}`);
+        own.addEventListener("input", () => {
+          answers[index].own = own.value;
+          if (own.value.trim()) {
+            answers[index].choice = "";
+            for (const choice of choices) choice.button.setAttribute("aria-pressed", "false");
+          }
+          sync();
+        });
+        block.appendChild(own);
+      }
+      card.appendChild(block);
+    });
+
+    hint.className = "bots-field-hint bots-question-hint";
+    hint.textContent = t("bots.questionNeedAll", "모든 질문에 답하면 보낼 수 있습니다");
+    send.type = "button";
+    send.className = "bots-btn bots-btn-primary";
+    send.textContent = t("bots.questionSend", "답변 보내기");
+    send.addEventListener("click", (ev) => void resolveApproval(appr, "allow",
+      answers.map((answer) => [answer.own.trim() || answer.choice]), ev));
+    const skip = document.createElement("button");
+    skip.type = "button";
+    skip.className = "bots-btn bots-btn-ghost";
+    skip.textContent = t("bots.questionSkip", "답하지 않기");
+    skip.addEventListener("click", (ev) => void resolveApproval(appr, "deny", undefined, ev));
+    const actions = document.createElement("div");
+    actions.className = "bots-approval-actions";
+    actions.append(send, skip, hint);
+    card.appendChild(actions);
+    sync();
+    return card;
   }
 
   function setRoutineFeedback(message = "") {
@@ -1117,7 +1552,7 @@
 
   function renderRoutines() {
     const enabledCount = state.routines.filter((r) => r.spec.enabled).length;
-    dom.routinesCount.textContent = `${enabledCount}/20`;
+    dom.routineLimits.textContent = t("bots.routineLimits", "최소 15분 · {{count}}/{{max}}개", { count: enabledCount, max: 20 });
     const frag = document.createDocumentFragment();
     for (const r of state.routines) {
       const li = document.createElement("li");
@@ -1154,7 +1589,7 @@
             );
             renderRoutines();
           } catch (err) {
-            setRoutineFeedback(String(err));
+            setRoutineFeedback(plainError(err));
           }
         });
         actions.appendChild(resumeBtn);
@@ -1177,7 +1612,7 @@
           );
           renderRoutines();
         } catch (err) {
-          setRoutineFeedback(String(err));
+          setRoutineFeedback(plainError(err));
         }
       });
 
@@ -1195,7 +1630,7 @@
           );
           renderRoutines();
         } catch (err) {
-          setRoutineFeedback(String(err));
+          setRoutineFeedback(plainError(err));
         } finally {
           void refreshSharedContext();
         }
@@ -1208,20 +1643,93 @@
     dom.routinesList.replaceChildren(frag);
   }
 
+  /* The composer has one button. It sends while the bot is free and adds to the queue while the bot is busy; it says
+   * "Sending" and waits only while a relay holds the room. In the queue state it is held only while its own call is
+   * out (or while there is nothing to queue). Enter never queues: adding to the queue is the person's press. */
   function syncSendButtonState() {
     const text = dom.composerInput.value.trim();
     const bot = mentionedBots(text)[0] || activeBot();
-    const canQueue = canQueueFor(bot);
     const queueAction = state.queueActions.has(bot?.id);
-    const busy = isChannelLocked(state.activeChannelId) || canQueue || queueAction;
-    dom.btnSend.disabled = busy;
+    const mode = canQueueFor(bot) ? "queue" : isChannelLocked(state.activeChannelId) || queueAction ? "locked" : "send";
+    dom.btnSend.dataset.mode = mode;
+    dom.btnSend.type = mode === "queue" ? "button" : "submit";
+    dom.btnSend.disabled = mode === "queue" ? !text || queueAction : mode === "locked";
+    dom.btnSend.setAttribute("aria-busy", String(mode === "queue" && queueAction));
+    if (mode === "queue") dom.btnSend.setAttribute("aria-describedby", "queue-usage");
+    else dom.btnSend.removeAttribute("aria-describedby");
+    dom.btnSend.textContent = mode === "queue" ? t("bots.queueEnqueue", "대기 줄에 올리기")
+      : mode === "locked" ? t("bots.sendingLabel", "전송 중...") : t("bots.sendBtn", "전송");
     dom.btnPeerRelay.disabled = isChannelLocked(state.activeChannelId);
-    dom.btnSend.textContent = busy ? t("bots.sendingLabel", "전송 중...") : t("bots.sendBtn", "전송");
-    dom.btnEnqueue.hidden = !canQueue;
-    dom.enqueueUsage.hidden = !canQueue;
-    dom.btnEnqueue.disabled = !text || queueAction;
-    dom.btnEnqueue.textContent = t("bots.queueEnqueue", "대기 줄에 올리기");
+    paintQueueUsage();
     renderRelayCard();
+    syncStopButton();
+  }
+
+  /* A turn is on while its bot thinks, works or waits on the person for a card. */
+  function isTurnMood(mood) {
+    return isBusyMood(mood) || mood === "waiting";
+  }
+
+  /* The turn the Stop button ends: the active bot's when it runs in this room, else another bot's turn running here.
+   * A delta names the room its turn runs in; a bot already busy when the window opened is taken to run in this one,
+   * and the backend says whether anything was running there. */
+  function stoppableTurn() {
+    const channelId = state.activeChannelId;
+    // An Antigravity turn is one blocking call to its CLI that nothing can end early, so no Stop is offered for it.
+    const bot = [activeBot(), ...state.registry.bots].find((candidate) => candidate
+      && candidate.binding?.provider !== "antigravity"
+      && isTurnMood(botMood(candidate)) && (state.turnChannels.get(candidate.id) ?? channelId) === channelId);
+    return bot ? { bot, channelId } : null;
+  }
+
+  function syncStopButton() {
+    const turn = stoppableTurn();
+    dom.btnStopTurn.hidden = !turn;
+    if (!turn) return;
+    const stopping = state.stopActions.has(turn.bot.id);
+    dom.btnStopTurn.disabled = stopping;
+    dom.btnStopTurn.setAttribute("aria-busy", String(stopping));
+    dom.btnStopTurn.setAttribute("aria-label", t("bots.stopTurnNamed", "{{bot}}의 응답 중지", { bot: turn.bot.name }));
+  }
+
+  /* The person's Stop. What the bot had said so far is not kept: its stream leaves the page, the bot rests, and the
+   * backend answers whether a turn was running there at all. */
+  async function stopTurn(ev) {
+    const turn = stoppableTurn();
+    if (!turn || state.stopActions.has(turn.bot.id)) return;
+    const { bot, channelId } = turn;
+    state.stopActions.add(bot.id);
+    syncStopButton();
+    try {
+      if (await invokePerson("bots_cancel_turn", { channel_id: channelId, bot_id: bot.id }, ev)) {
+        clearChannelStream(channelId, turnStoppedNote(bot));
+        state.moods[bot.id] = "idle";
+        state.turnChannels.delete(bot.id);
+        if (state.activeChannelId === channelId) dom.compileInfo.textContent = turnStoppedNote(bot);
+      }
+    } catch (err) {
+      dom.compileInfo.textContent = plainError(err);
+    } finally {
+      state.stopActions.delete(bot.id);
+      renderBotsRail();
+      renderStageBanner();
+      syncSendButtonState();
+    }
+  }
+
+  function turnStoppedNote(bot) {
+    return t("bots.turnStopped", "{{bot}}의 응답을 중지했습니다", { bot: bot.name });
+  }
+
+  /* What the backend says of a turn the person stopped: not a failure, and the person's message stands. */
+  function isTurnCancelled(err) {
+    return errorWords(err) === "turn_cancelled";
+  }
+
+  /* What the queue costs is said once: under the tray while messages wait, or under the button that would add one. */
+  function paintQueueUsage() {
+    const waiting = state.queuedMessages.some((item) => item.bot_id === activeBot()?.id);
+    dom.queueUsage.hidden = !waiting && dom.btnSend.dataset.mode !== "queue";
   }
 
   function canQueueFor(bot) {
@@ -1275,10 +1783,27 @@
     dom.compileInfo.textContent = t("bots.relayPeersBusy", "{{peers}}는 다른 차례에 응답 중입니다", { peers: peerNames(ids) });
   }
 
-  function clearChannelStream(channelId) {
+  function clearChannelStream(channelId, told = "") {
     if (state.liveStream?.channelId !== channelId) return;
     state.liveStream = null;
+    tellTurn(told);
     syncLiveStreamBanner();
+  }
+
+  /* A call of the person's ends. Its bubble goes at once; what the region says waits for the events it was sent that no
+   * frame has drawn yet, for one of them may be the reply it is about to tell. */
+  function endChannelStream(channelId) {
+    const stream = state.liveStream;
+    if (stream?.channelId !== channelId) return;
+    if (!pendingDeltaRaf) {
+      clearChannelStream(channelId);
+      return;
+    }
+    stream.rested = true;
+    syncLiveStreamBanner();
+    afterDraws.push(() => {
+      if (state.liveStream === stream) clearChannelStream(channelId);
+    });
   }
 
   async function actOnRelay(cmd, ev) {
@@ -1290,6 +1815,7 @@
       pending.waiting_peer_ids.includes(bot.id) && isBotBusy(bot)).map((bot) => bot.id) : [];
     const deltaVersion = relayDeltaVersion(channel_id);
     state.relayActions.set(channel_id, cmd);
+    if (continuing) resetRelayPill();
     syncSendButtonState();
     try {
       const out = continuing
@@ -1308,7 +1834,7 @@
         dom.compileInfo.textContent = t("bots.relayActionFailed", "릴레이 상태를 바꾸지 못했습니다. 다시 시도하세요.");
       }
     } finally {
-      if (continuing) clearChannelStream(channel_id);
+      if (continuing) endChannelStream(channel_id);
       state.relayActions.delete(channel_id);
       syncSendButtonState();
     }
@@ -1331,11 +1857,13 @@
       case "stopped_on_restart": return t("bots.queueStoppedOnRestart", "재시작으로 멈춤 — 자동 실행 안 함");
       case "paused_takeover": return t("bots.queuePausedTakeover", "직접 제어로 일시정지");
       case "paused_turn_failed": return t("bots.queuePausedTurnFailed", "앞 턴 실패로 일시정지");
+      case "paused_stopped": return t("bots.queuePausedStopped", "중지해서 일시정지");
       default: return "";
     }
   }
 
   function renderQueueTray() {
+    paintQueueUsage();
     const bot = activeBot();
     const items = state.queuedMessages.filter((item) => item.bot_id === bot?.id);
     dom.queueTray.hidden = items.length === 0;
@@ -1363,7 +1891,7 @@
       if (item.channel_id !== state.activeChannelId) {
         const room = document.createElement("span");
         room.className = "bots-queue-room";
-        room.textContent = `#${item.channel_id}`;
+        room.textContent = `#${channelLabel(item.channel_id)}`;
         row.appendChild(room);
       }
       const preview = document.createElement("span");
@@ -1459,7 +1987,7 @@
       dom.inspectorFeedback.textContent = "";
       updateDocByteLabels();
     } catch (err) {
-      if (state.activeBotId === botId) dom.inspectorFeedback.textContent = String(err);
+      if (state.activeBotId === botId) dom.inspectorFeedback.textContent = plainError(err);
     }
   }
 
@@ -1747,7 +2275,7 @@
         setModalWorkspacePath(chosen.trim());
       }
     } catch (err) {
-      setModalError(String(err));
+      setModalError(plainError(err));
     } finally {
       state.isPickingFolder = false;
       dom.btnPickWorkspace?.removeAttribute("aria-busy");
@@ -1855,21 +2383,48 @@
     }
   }
 
+  /* The bubble of a turn still being written. It stands where the reply will, drawn by the same code as the reply, so
+   * the message that ends the turn takes its place without a jump. Its face and name are drawn once; after that only
+   * its words are drawn again. */
+  let liveShell = "";
+
+  /* A turn is told in a region of its own, once when it starts and once when it ends. The bubble changes on every tick,
+   * so it is no live region: a screen reader would be sent the whole reply again with each of them. */
+  function tellTurn(words) {
+    if (dom.liveStreamStatus.textContent !== words) dom.liveStreamStatus.textContent = words;
+  }
+
+  function botName(botId) {
+    return state.registry.bots.find((b) => b.id === botId)?.name || botId;
+  }
+
   function syncLiveStreamBanner() {
-    if (!dom.liveStreamBanner) return;
-    if (state.liveStream) {
-      dom.liveStreamSender.textContent = state.liveStream.sender;
-      dom.liveStreamText.textContent = state.liveStream.text;
-      dom.liveStreamBanner.hidden = false;
-    } else {
-      dom.liveStreamBanner.hidden = true;
-      dom.liveStreamSender.textContent = "";
-      dom.liveStreamText.textContent = "";
+    const live = dom.liveStreamBanner;
+    if (!live) return;
+    const stream = state.liveStream;
+    if (!stream || stream.rested) {
+      liveShell = "";
+      live.hidden = true;
+      live.replaceChildren();
+      return;
     }
+    const bot = state.registry.bots.find((b) => b.id === stream.botId);
+    const msg = { seq: "live", kind: "bot", sender_id: stream.botId, created_at_ms: Date.now(), text: stream.text, _live: true };
+    const facts = rowFacts(msg);
+    const shell = [stream.botId, bot?.name, bot?.appearance?.shape, bot?.appearance?.palette, state.moods[stream.botId],
+      facts.first, facts.divider, stream.text ? "words" : "waiting"].join("|");
+    if (shell !== liveShell || !live.firstChild) {
+      liveShell = shell;
+      renderMessageRow(live, msg);
+    } else {
+      window.BOTS_MARKDOWN.render(live.querySelector(".bots-msg-text"), stream.text, markdownWords());
+    }
+    live.hidden = false;
   }
 
   let pendingDeltaRaf = false;
   const queuedDeltas = [];
+  const afterDraws = [];
   function handleDelta(delta) {
     // Track ownership at receipt, even if the failed invoke settles before the next frame.
     if (delta.bot_id && delta.mood) {
@@ -1894,11 +2449,19 @@
     requestAnimationFrame(() => {
       pendingDeltaRaf = false;
       let channelsChanged = false;
+      let unreadChanged = false;
       let queueChanged = false;
+      let appended = false;
       while (queuedDeltas.length) {
         const ev = queuedDeltas.shift();
-        if (ev.runtime_budget) state.runtimeBudget = ev.runtime_budget;
-        if (ev.bot_id && ev.mood) state.moods[ev.bot_id] = ev.mood;
+        if (ev.bot_id && ev.mood) {
+          state.moods[ev.bot_id] = ev.mood;
+          if (isTurnMood(ev.mood)) {
+            if (ev.channel_id) state.turnChannels.set(ev.bot_id, ev.channel_id);
+          } else {
+            state.turnChannels.delete(ev.bot_id);
+          }
+        }
         if (ev.channel_id && !state.channels.includes(ev.channel_id)) {
           state.channels.push(ev.channel_id);
           channelsChanged = true;
@@ -1912,35 +2475,62 @@
           state.queuedMessages = ev.queued_messages;
           queueChanged = true;
         }
+        if (dom.relayPill.dataset.state && (ev.channel_id ?? ev.message?.channel_id) === state.activeChannelId
+          && ["peer_reply", "relay_paused", "relay_stopped", "relay_discarded"].includes(ev.kind)) {
+          resetRelayPill();
+        }
         if (ev.channel_id && ev.kind === "relay_paused") {
           setPendingRelay(ev.channel_id, ev.pending_relay);
         } else if (ev.channel_id && (ev.kind === "relay_stopped" || ev.kind === "relay_discarded")) {
           setPendingRelay(ev.channel_id, null);
           if (ev.kind === "relay_discarded") setDiscardedRelay(ev.channel_id, ev.discarded_relay_peers, ev.reason);
         }
-        if (ev.kind === "turn_streaming" && ev.live_text && ev.channel_id === state.activeChannelId) {
-          const senderName =
-            state.registry.bots.find((b) => b.id === ev.bot_id)?.name || ev.bot_id || "Bot";
-          state.liveStream = { channelId: ev.channel_id, botId: ev.bot_id, sender: senderName, text: ev.live_text };
+        if (ev.kind === "turn_streaming" && ev.bot_id && ev.channel_id === state.activeChannelId
+          && (ev.live_text || isBusyMood(ev.mood))) {
+          // A turn that is on has its bubble in the room at once: dots until its first words, then the words so far.
+          const same = state.liveStream?.botId === ev.bot_id && state.liveStream?.channelId === ev.channel_id
+            && !state.liveStream.rested;
+          if (!same) tellTurn(t("bots.writingNamed", "{{name}} 쓰는 중…", { name: botName(ev.bot_id) }));
+          state.liveStream = {
+            channelId: ev.channel_id,
+            botId: ev.bot_id,
+            text: ev.live_text || (same ? state.liveStream.text : ""),
+          };
         }
-        if ((ev.kind === "bot_mood" && ev.mood && !isBusyMood(ev.mood)) || ev.kind === "turn_completed" || ev.kind === "peer_reply" || ev.kind === "routine_completed" || ev.kind === "take_control") {
+        const atRest = ev.kind === "bot_mood" && ev.mood && !isBusyMood(ev.mood);
+        if (atRest || ev.kind === "turn_completed" || ev.kind === "turn_cancelled" || ev.kind === "peer_reply" || ev.kind === "routine_completed" || ev.kind === "take_control") {
           const botId = ev.message?.sender_id ?? ev.bot_id;
           const channelId = ev.message?.channel_id ?? ev.channel_id ?? state.activeChannelId;
-          if (state.liveStream?.botId === botId && state.liveStream?.channelId === channelId) {
-            state.liveStream = null;
+          const stream = state.liveStream;
+          if (stream?.botId === botId && stream?.channelId === channelId) {
+            if (atRest && (ev.mood === "responded" || ev.mood === "idle")) {
+              // The runtime sets the bot at rest before it sends the reply or the stop. The bubble goes at once; the
+              // region keeps what it said until that end comes, which is the one to tell it.
+              stream.rested = true;
+            } else {
+              state.liveStream = null;
+              if (ev.kind === "turn_cancelled") tellTurn(turnStoppedNote({ name: botName(botId) }));
+              else if (ev.message) tellTurn(t("bots.turnDoneNamed", "{{bot}}의 응답이 도착했습니다", { bot: botName(botId) }));
+              else tellTurn("");
+            }
           }
         }
         if (ev.message && ev.message.channel_id === state.activeChannelId) {
-          appendMessageIfNew(ev.message);
+          if (appendMessageIfNew(ev.message)) appended = true;
+        } else if (markUnread(ev.message)) {
+          unreadChanged = true;
         }
       }
+      while (afterDraws.length) afterDraws.shift()();
       if (document.hidden) {
         state.dirtyWhileHidden = true;
         return;
       }
+      // The reply is drawn before its bubble goes, in this same frame: no look at the page sees neither of them.
+      if (appended) vlist.refreshNow();
       syncLiveStreamBanner();
       renderBotsRail();
-      if (channelsChanged) renderChannels();
+      if (channelsChanged || unreadChanged) renderChannels();
       renderStageBanner();
       renderApprovals();
       syncSendButtonState();
@@ -1949,7 +2539,29 @@
     });
   }
 
+  /* A link in a bot's reply opens in the person's own browser, and only by the person's own press: what a bot writes
+   * never opens an address by itself. The window never navigates away whatever was pressed, and an address that is not
+   * http or https opens nowhere. */
+  function openBotLink(ev) {
+    const link = ev.target instanceof Element ? ev.target.closest("a.bots-md-link") : null;
+    if (!link || !dom.viewport.contains(link)) return;
+    ev.preventDefault();
+    if (!ev.isTrusted || ev.type !== "click") return;
+    let url;
+    try {
+      url = new URL(link.getAttribute("href") ?? "");
+    } catch {
+      return;
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") return;
+    invokeCmd("open_url", { url: url.href }).catch((err) => console.warn("open_url failed:", errorWords(err)));
+  }
+
   function wireEvents() {
+    dom.viewport.addEventListener("click", openBotLink);
+    dom.viewport.addEventListener("auxclick", openBotLink);
+    // The bubble of a turn still being written grows below the rows: a reader at the end is carried along with it.
+    if (typeof ResizeObserver === "function") new ResizeObserver(() => vlist.followEnd()).observe(dom.liveStreamBanner);
     document.addEventListener("visibilitychange", () => {
       document.documentElement.dataset.windowHidden = String(document.hidden);
       if (document.hidden) return;
@@ -1973,6 +2585,8 @@
     window.addEventListener("pagehide", () => {
       vlist.destroy();
     });
+
+    dom.btnStopTurn.addEventListener("click", (ev) => void stopTurn(ev));
 
     document.getElementById("btn-focus-ide").addEventListener("click", () => {
       void invokeCmd("focus_ide_window");
@@ -2053,6 +2667,7 @@
       dom.composerInput.value = "";
       closeMentionPopup();
       state.peerRepliesUsed = 0;
+      resetRelayPill();
       const forceReanchor = dom.reanchorCheck.checked;
       dom.reanchorCheck.checked = false;
       syncSendButtonState();
@@ -2075,7 +2690,7 @@
           if (out?.bot_message) appendMessageIfNew(out.bot_message);
         }
         if (isActiveTarget()) {
-          dom.relayPill.textContent = t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한");
+          resetRelayPill();
           dom.compileInfo.textContent = `${out.binding_mode} · ${
             out.dynamic_memory_sent ? "delta sent" : "cache-warm"
           }`;
@@ -2087,11 +2702,16 @@
         if (state.composerMoodOwners.get(bot.id) === turn) {
           handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: bot.id, mood: "idle" });
         }
-        dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? String(err)}`;
-        state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
-        if (isActiveTarget()) restoreFailedDraft();
+        if (isTurnCancelled(err)) {
+          dom.compileInfo.textContent = turnStoppedNote(bot);
+          clearChannelStream(targetChannelId, turnStoppedNote(bot));
+        } else {
+          dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? plainError(err)}`;
+          state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
+          if (isActiveTarget()) restoreFailedDraft();
+        }
       } finally {
-        clearChannelStream(targetChannelId);
+        endChannelStream(targetChannelId);
         if (state.composerMoodOwners.get(bot.id) === turn) state.composerMoodOwners.delete(bot.id);
         state.sendingTurns.delete(targetChannelId);
         syncSendButtonState();
@@ -2221,7 +2841,7 @@
         closeModal();
         await selectBot(saved.id);
       } catch (err) {
-        setModalError(endpointKeyErrorNote(String(err)));
+        setModalError(endpointKeyErrorNote(err));
       } finally {
         if (creating || endpoint) void refreshSharedContext();
       }
@@ -2238,7 +2858,9 @@
 
     dom.btnContinueRelay.addEventListener("click", (ev) => void actOnRelay("bots_continue_relay", ev));
     dom.btnStopRelay.addEventListener("click", (ev) => void actOnRelay("bots_stop_relay", ev));
-    dom.btnEnqueue.addEventListener("click", (ev) => void enqueueComposerMessage(ev));
+    dom.btnSend.addEventListener("click", (ev) => {
+      if (dom.btnSend.dataset.mode === "queue") void enqueueComposerMessage(ev);
+    });
     for (const [button, press] of [
       [dom.btnQueueResume, (args, ev) => invokePerson("bots_queue_resume", args, ev)],
       [dom.btnQueueClear, (args, ev) => invokePerson("bots_queue_clear", args, ev)],
@@ -2261,6 +2883,7 @@
         showBusyPeers([peer.id]);
         return;
       }
+      resetRelayPill();
       let res;
       try {
         res = await invokePerson(
@@ -2273,9 +2896,17 @@
           ev,
         );
       } catch (err) {
+        if (isTurnCancelled(err)) {
+          // The person's own Stop: the relay rule stays on the pill, and the stop is said as one.
+          if (state.activeChannelId === targetChannelId) dom.compileInfo.textContent = turnStoppedNote(peer);
+          return;
+        }
         if (state.activeChannelId === targetChannelId) {
-          if (String(err).includes("already has a turn in progress")) showBusyPeers([peer.id]);
-          else dom.relayPill.textContent = endpointFailureNote(err) ?? String(err);
+          if (errorWords(err).includes("already has a turn in progress")) showBusyPeers([peer.id]);
+          else {
+            dom.relayPill.textContent = endpointFailureNote(err) ?? plainError(err);
+            dom.relayPill.dataset.state = "refused";
+          }
         }
         return;
       }
@@ -2288,17 +2919,33 @@
           ? t("bots.windingDown", "마무리 2/2")
           : t("bots.relayCountFmt", "릴레이 {{n}}/2", { n: state.peerRepliesUsed });
       } else if (res.deny_reason) {
-        dom.relayPill.textContent = `${t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한")} (${res.deny_reason})`;
+        dom.relayPill.textContent = relayDenyNote(res.deny_reason);
+        dom.relayPill.dataset.state = "refused";
       }
     });
 
     if (dom.channelForm) {
       dom.channelForm.addEventListener("submit", async (ev) => {
         ev.preventDefault();
-        const raw = (dom.channelNameInput?.value || "").trim().toLowerCase();
-        if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(raw)) return;
-        dom.channelNameInput.value = "";
-        await switchChannel(raw);
+        const name = (dom.channelNameInput?.value || "").trim();
+        if (!name || state.creatingChannel) return;
+        state.creatingChannel = true;
+        try {
+          // The backend keeps the room under an id of its own and the typed words as its name.
+          const room = await invokePerson("bots_create_channel", { name }, ev);
+          showChannelHint("");
+          rememberChannel(room);
+          dom.channelNameInput.value = "";
+          renderChannels();
+          await switchChannel(room.id);
+        } catch (err) {
+          showChannelHint(errorWords(err) || "invalid channel name");
+        } finally {
+          state.creatingChannel = false;
+        }
+      });
+      dom.channelNameInput?.addEventListener("input", () => {
+        if (!dom.channelHint.hidden) showChannelHint("");
       });
     }
 
@@ -2314,7 +2961,7 @@
         renderBotsRail();
         renderStageBanner();
       } catch (err) {
-        dom.compileInfo.textContent = String(err);
+        dom.compileInfo.textContent = plainError(err);
       }
     });
 
@@ -2333,9 +2980,9 @@
         dom.roleDoc.value = saved.role_md;
         dom.memoryDoc.value = saved.memory_md;
         updateDocByteLabels();
-        dom.inspectorFeedback.textContent = t("bots.docsSaved", "ROLE.md · MEMORY.md 원자적 저장 완료");
+        dom.inspectorFeedback.textContent = t("bots.docsSaved", "저장했습니다");
       } catch (err) {
-        dom.inspectorFeedback.textContent = String(err);
+        dom.inspectorFeedback.textContent = plainError(err);
       }
     });
 
@@ -2364,7 +3011,7 @@
           renderStageBanner();
         }
       } catch (err) {
-        dom.inspectorFeedback.textContent = String(err);
+        dom.inspectorFeedback.textContent = plainError(err);
       } finally {
         void refreshSharedContext();
       }
@@ -2390,7 +3037,7 @@
         document.getElementById("routine-prompt").value = "";
         renderRoutines();
       } catch (err) {
-        setRoutineFeedback(String(err));
+        setRoutineFeedback(plainError(err));
       } finally {
         void refreshSharedContext();
       }
@@ -2400,11 +3047,16 @@
   /* The words drawn from data rather than markup, again in the language now in force. */
   function repaintWords() {
     applyDom();
+    // The markup's own words put the rule back on the relay pill, so a refusal's look goes with its words.
+    delete dom.relayPill.dataset.state;
+    if (!dom.channelHint.hidden) showChannelHint(dom.channelHint.dataset.refused);
     renderQueueLoadWarning();
     syncSendButtonState();
     if (!dom.mentionPopup.hidden) renderMentionPopup(true);
     if (state.providers) renderSharedContext();
     renderApprovals();
+    renderChannels();
+    renderRoomName();
     renderRoutines();
     renderQueueTray();
     if (!dom.modal.hidden) {
@@ -2417,6 +3069,8 @@
     }
     vlist.clearCache();
     vlist.refreshNow();
+    liveShell = "";
+    syncLiveStreamBanner();
   }
 
   function deferSharedContextWhileHidden() {
@@ -2456,6 +3110,7 @@
     applySharedContext(snap);
     state.activeChannelId = snap.active_channel_id || "ch-main";
     state.channels = Array.isArray(snap.channels) && snap.channels.length ? snap.channels : [state.activeChannelId];
+    state.channelNames = new Map((snap.channel_infos ?? []).filter((room) => room?.id && room.display_name).map((room) => [room.id, room.display_name]));
     state.moods = snap.moods || {};
     state.approvals = snap.approvals || [];
     for (const pending of snap.pending_relays ?? []) setPendingRelay(pending.channel_id, pending);
@@ -2463,7 +3118,6 @@
     state.queueLoadWarning = snap.queue_load_warning;
     renderQueueLoadWarning();
     state.routines = snap.routines || [];
-    state.runtimeBudget = snap.runtime_budget || state.runtimeBudget;
 
     const msgs = snap.recent_page?.messages || [];
     state.nextBeforeOffset = snap.recent_page?.next_before_offset ?? null;

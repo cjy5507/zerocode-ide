@@ -10,6 +10,8 @@
     <script defer src="./bots-i18n.js"></script>
     <script defer src="./characters.js"></script>
     <script defer src="./virtual-list.js"></script>
+    <script defer src="../vendor/markdown.js"></script>
+    <script defer src="./markdown.js"></script>
     <script defer src="./bots.js"></script>
   </head>
   <body>
@@ -44,6 +46,7 @@
     </svg>
 
     <div class="bots-app" id="bots-app">
+      <h1 class="sr-only" data-i18n="bots.windowTitle">ZeroCode 봇</h1>
       <header class="bots-topbar">
         <div class="bots-topbar-left">
           <button
@@ -55,12 +58,7 @@
           >
             ☰
           </button>
-          <div class="bots-brand">
-            <span class="bots-brand-mark" aria-hidden="true">●</span>
-            <h1 class="bots-brand-title" data-i18n="bots.windowTitle">ZeroCode 봇</h1>
-          </div>
-          <span class="bots-budget-pill" id="budget-pill">0/3 활성 · 유휴 0 프로세스</span>
-          <span class="bots-pill" id="oauth-sync-pill" role="status" hidden></span>
+          <span class="bots-pill bots-pill-warn" id="oauth-sync-pill" role="status" hidden></span>
         </div>
 
         <div class="bots-topbar-actions">
@@ -88,9 +86,9 @@
             id="btn-toggle-inspector"
             aria-expanded="true"
             aria-controls="bots-inspector"
-            data-i18n="bots.inspectorBtn"
+            data-i18n="bots.roleMemory"
           >
-            기억·설정
+            역할 · 기억
           </button>
         </div>
       </header>
@@ -114,16 +112,18 @@
                 type="text"
                 class="bots-input"
                 id="channel-name-input"
-                placeholder="새 방 이름 (예: design)"
+                placeholder="새 방 이름 (예: 기획 회의방)"
+                maxlength="40"
+                autocomplete="off"
                 data-i18n-placeholder="bots.newChannelPlaceholder"
               />
               <button type="submit" class="bots-btn bots-btn-secondary" id="btn-add-channel">+</button>
             </form>
+            <p class="bots-field-hint bots-error-text" id="channel-hint" role="alert" hidden></p>
           </div>
 
           <div class="bots-section-head">
             <span data-i18n="bots.routinesSection">루틴 자동화</span>
-            <span class="bots-count-badge" id="routines-count">0/20</span>
           </div>
           <div class="bots-routines-box">
             <ul class="bots-routines-list" id="routines-list"></ul>
@@ -136,19 +136,21 @@
                 data-i18n-placeholder="bots.routinePlaceholder"
               />
               <div class="bots-routine-row">
+                <label for="routine-minutes" data-i18n="bots.routineEvery">반복 간격</label>
                 <input
                   type="number"
                   class="bots-input"
                   id="routine-minutes"
                   min="15"
                   value="15"
-                  aria-label="루틴 실행 분 단위"
+                  aria-describedby="routine-limits"
                 />
+                <span data-i18n="bots.routineUnit">분마다</span>
                 <button type="submit" class="bots-btn bots-btn-secondary" data-i18n="bots.addRoutine">
                   추가
                 </button>
               </div>
-              <div class="bots-field-hint" data-i18n="bots.routineFloorHint">최소 15분 · 최대 20개</div>
+              <div class="bots-field-hint" id="routine-limits">최소 15분 · 0/20개</div>
               <p class="bots-field-hint bots-routine-subscription" id="routine-subscription-note" hidden></p>
               <div class="bots-field-hint bots-error-text" id="routine-feedback" role="alert" hidden></div>
             </form>
@@ -169,6 +171,7 @@
               </div>
             </div>
             <div class="bots-stage-controls">
+              <span class="bots-pill bots-pill-subtle" id="active-room-name" hidden></span>
               <span class="bots-pill" id="relay-status-pill" data-i18n="bots.relayHint">
                 봇 간 연쇄 응답 최대 2회 제한
               </span>
@@ -179,17 +182,23 @@
                 hidden
                 data-i18n="bots.simulatePeerRelay"
               >
-                @협업 릴레이
+                다음 봇이 이어 말하기
               </button>
               <button
                 type="button"
                 class="bots-btn bots-btn-you"
                 id="btn-take-control"
                 hidden
+                title="자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다"
+                aria-describedby="take-control-help"
                 data-i18n="bots.takeControl"
+                data-i18n-title="bots.takeControlHelp"
               >
                 직접 제어
               </button>
+              <span class="bots-stage-help" id="take-control-help" hidden data-i18n="bots.takeControlHelp">
+                자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다
+              </span>
             </div>
           </div>
 
@@ -200,7 +209,9 @@
               <div class="bots-transcript-spacer" id="transcript-spacer">
                 <div class="bots-transcript-items" id="transcript-items"></div>
               </div>
+              <article class="bots-msg bots-msg-bot bots-msg-live" id="live-stream-banner" hidden></article>
             </div>
+            <p class="sr-only" id="live-stream-status" role="status" aria-live="polite"></p>
             <div class="bots-empty" id="transcript-empty" hidden>
               <span data-i18n="bots.emptyTranscript">아직 대화가 없습니다. 첫 메시지를 보내 보세요.</span>
             </div>
@@ -220,12 +231,6 @@
                 </button>
               </div>
             </section>
-          </div>
-
-          <div class="bots-live-stream" id="live-stream-banner" hidden aria-live="polite">
-            <span class="bots-live-dot" aria-hidden="true"></span>
-            <strong id="live-stream-sender"></strong>
-            <span class="bots-live-text" id="live-stream-text"></span>
           </div>
 
           <p class="bots-relay-discarded" id="relay-discarded-note" role="status" hidden></p>
@@ -251,10 +256,11 @@
                 <button type="button" class="bots-btn bots-btn-secondary" id="btn-queue-resume"></button>
                 <button type="button" class="bots-btn bots-btn-ghost" id="btn-queue-clear"></button>
               </div>
-              <p class="bots-field-hint bots-queue-usage" data-i18n="bots.queueUsage">대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
             </div>
             <ol class="bots-queue-items" id="queue-items" role="list"></ol>
           </section>
+
+          <p class="bots-field-hint bots-queue-usage" id="queue-usage" data-i18n="bots.queueUsage" hidden>대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
 
           <form class="bots-composer" id="composer-form">
             <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션"></div>
@@ -286,19 +292,28 @@
                 <span class="bots-field-hint" id="last-compile-info" role="status"></span>
               </div>
               <div class="bots-inline-actions">
-                <button type="button" class="bots-btn bots-btn-primary" id="btn-enqueue" aria-describedby="enqueue-usage" hidden></button>
-                <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-i18n="bots.sendBtn">
+                <button
+                  type="button"
+                  class="bots-btn bots-btn-danger"
+                  id="btn-stop-turn"
+                  hidden
+                  title="이 봇의 응답을 지금 멈춥니다. 하던 말은 남기지 않습니다"
+                  data-i18n="bots.stopTurn"
+                  data-i18n-title="bots.stopTurnHelp"
+                >
+                  중지
+                </button>
+                <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-mode="send" data-i18n="bots.sendBtn">
                   전송
                 </button>
               </div>
-              <p class="bots-field-hint bots-queue-usage" id="enqueue-usage" data-i18n="bots.queueUsage" hidden>대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
             </div>
           </form>
         </main>
 
         <aside class="bots-inspector" id="bots-inspector" aria-labelledby="btn-toggle-inspector">
           <div class="bots-insp-tabs" role="tablist" aria-labelledby="btn-toggle-inspector">
-            <button type="button" class="bots-insp-tab" id="inspector-tab-memory" role="tab" aria-selected="true" aria-controls="inspector-memory" data-i18n="bots.memoryTab">
+            <button type="button" class="bots-insp-tab" id="inspector-tab-memory" role="tab" aria-selected="true" aria-controls="inspector-memory" data-i18n="bots.roleMemory">
               역할 · 기억
             </button>
             <button type="button" class="bots-insp-tab" id="inspector-tab-shared" role="tab" aria-selected="false" aria-controls="inspector-shared" tabindex="-1" data-i18n="bots.sharedTab">
@@ -312,15 +327,15 @@
             </p>
             <div class="bots-insp-panel" id="inspector-bot-docs" hidden>
               <div class="bots-section-head">
-                <span data-i18n="bots.inspectorTitle">절대 안 까먹는 역할 · 기억</span>
+                <span data-i18n="bots.roleMemory">역할 · 기억</span>
                 <button type="button" class="bots-btn bots-btn-ghost" id="btn-edit-bot" data-i18n="bots.editBot">
-                  바인딩 수정
+                  모델 · 계정 바꾸기
                 </button>
               </div>
 
               <div class="bots-doc-block">
                 <div class="bots-doc-label">
-                  <label for="doc-role-md" data-i18n="bots.roleDocLabel">ROLE.md (0600 고정 앵커)</label>
+                  <label for="doc-role-md" data-i18n="bots.roleDocLabel">역할</label>
                   <span class="bots-meter-text" id="role-bytes-label"></span>
                 </div>
                 <textarea id="doc-role-md" class="bots-code-area" rows="7"></textarea>
@@ -328,7 +343,7 @@
 
               <div class="bots-doc-block">
                 <div class="bots-doc-label">
-                  <label for="doc-memory-md" data-i18n="bots.memoryDocLabel">MEMORY.md (상한 자동 압축)</label>
+                  <label for="doc-memory-md" data-i18n="bots.memoryDocLabel">기억</label>
                   <span class="bots-meter-text" id="memory-bytes-label">0 / 8,192 B</span>
                 </div>
                 <textarea id="doc-memory-md" class="bots-code-area" rows="9"></textarea>
@@ -336,7 +351,7 @@
 
               <div class="bots-inspector-actions">
                 <button type="button" class="bots-btn bots-btn-primary" id="btn-save-docs" data-i18n="bots.saveDocs">
-                  역할·기억 저장
+                  저장
                 </button>
                 <button type="button" class="bots-btn bots-btn-danger" id="btn-delete-bot" data-i18n="bots.deleteBot">
                   봇 삭제

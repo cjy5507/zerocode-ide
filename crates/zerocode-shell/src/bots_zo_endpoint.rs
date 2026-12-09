@@ -8,6 +8,11 @@
 //! bundle carries; a build without it fails closed rather than looking for a
 //! `zo` on the `PATH` or in the person's home.
 //!
+//! While the turn writes, its words so far can be handed on (`on_live`): the
+//! text of each `assistant_delta` line `zo` has printed to its standard output,
+//! with the bot's key masked — nothing from its standard error, nothing it
+//! thought, and never a piece of the key, not even its beginning.
+//!
 //! Each turn gets a private home of its own under one parent folder
 //! (`zerocode-bot-zo` in the system temp folder). The home goes after the
 //! turn's process group has been waited for, however the turn ended, and a
@@ -17,6 +22,7 @@ use std::fs;
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,6 +48,14 @@ const REAP_LIMIT: Duration = Duration::from_secs(5);
 /// How long a finished turn's pipes get to reach their end.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(10);
+/// How often the words so far are handed on while a turn is writing: the page
+/// takes one update every 33 ms, so more would be dropped there.
+const LIVE_GAP: Duration = Duration::from_millis(33);
+/// The most of one turn's words that are handed on; the whole answer still
+/// comes at the end, whatever this is.
+const LIVE_LIMIT: usize = 1024 * 1024;
+/// The longest line of `zo`'s output looked at for words; a longer one is not words.
+const LIVE_LINE_LIMIT: usize = 4 * 1024 * 1024;
 /// What of a turn's output is kept; the rest is read and dropped.
 const STDOUT_LIMIT: usize = 16 * 1024 * 1024;
 const STDERR_TAIL: usize = 8 * 1024;
@@ -70,6 +84,9 @@ pub(crate) enum EndpointRunError {
     TurnFailed(String),
     /// `zo` finished and said nothing.
     NoAnswer,
+    /// The person stopped the turn: its processes are gone, and nothing it
+    /// had said so far is kept.
+    Cancelled,
 }
 
 impl EndpointRunError {
@@ -97,6 +114,7 @@ impl EndpointRunError {
             Self::Spawn(why) => format!("the bundled zo could not be started: {why}"),
             Self::TurnFailed(why) => why.clone(),
             Self::NoAnswer => "the endpoint gave no answer".to_string(),
+            Self::Cancelled => "the turn was stopped".to_string(),
             Self::EndpointUnreachable { .. } | Self::EndpointTimedOut { .. } => {
                 unreachable!("they have a token")
             }
@@ -116,6 +134,9 @@ pub(crate) struct EndpointTurn<'a> {
     pub(crate) prompt: &'a str,
     /// The turn's whole time, from the start of the process.
     pub(crate) timeout: Duration,
+    /// Set by the person's Stop: the turn's process group is ended and the
+    /// turn gives [`EndpointRunError::Cancelled`].
+    pub(crate) cancel: Option<&'a AtomicBool>,
 }
 
 /// The `zo` this build carries, or [`EndpointRunError::BundledZoMissing`].
@@ -263,9 +284,17 @@ pub(crate) fn build_endpoint_turn_command(
     Ok(command)
 }
 
-/// Runs one turn and gives its answer.
-pub(crate) fn run_endpoint_bot_turn(turn: &EndpointTurn<'_>) -> Result<String, EndpointRunError> {
+/// Runs one turn and gives its answer. `on_live`, when given, is called with
+/// the turn's words so far each time they have grown, at most every
+/// [`LIVE_GAP`], and once more when the turn has ended.
+pub(crate) fn run_endpoint_bot_turn(
+    turn: &EndpointTurn<'_>,
+    on_live: Option<&mut dyn FnMut(&str)>,
+) -> Result<String, EndpointRunError> {
     let host = endpoint_host_label(&turn.endpoint.base_url);
+    if stop_pressed(turn.cancel) {
+        return Err(EndpointRunError::Cancelled);
+    }
     if turn.timeout.is_zero() {
         return Err(EndpointRunError::EndpointTimedOut {
             host,
@@ -290,9 +319,23 @@ pub(crate) fn run_endpoint_bot_turn(turn: &EndpointTurn<'_>) -> Result<String, E
         .map_err(|error| EndpointRunError::Prepare(error.to_string()))?;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let finished = {
-        let mut running = RunningZo::start(command)?;
+        let (tap, chunks) = if on_live.is_some() {
+            let (sender, receiver) = mpsc::channel();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        let live = on_live.zip(chunks).map(|(on_live, chunks)| LiveText {
+            chunks,
+            said: String::new(),
+            dirty: false,
+            last_push: None,
+            api_key: turn.api_key,
+            on_live,
+        });
+        let mut running = RunningZo::start(command, tap)?;
         running.feed(turn.prompt);
-        running.drive(Instant::now() + turn.timeout)
+        running.drive(Instant::now() + turn.timeout, turn.cancel, live)
     };
     match finished {
         Finished::Exited(status, stdout, stderr) => {
@@ -308,12 +351,18 @@ pub(crate) fn run_endpoint_bot_turn(turn: &EndpointTurn<'_>) -> Result<String, E
                 .unwrap_or(u64::MAX),
         }),
         Finished::Lost(why) => Err(EndpointRunError::TurnFailed(why)),
+        Finished::Cancelled => Err(EndpointRunError::Cancelled),
     }
+}
+
+fn stop_pressed(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
 enum Finished {
     Exited(ExitStatus, Captured, Captured),
     TimedOut,
+    Cancelled,
     Lost(String),
 }
 
@@ -329,11 +378,16 @@ enum Keep {
     Tail(usize),
 }
 
-fn capture(mut source: impl Read + Send + 'static, keep: Keep) -> mpsc::Receiver<Captured> {
+fn capture(
+    mut source: impl Read + Send + 'static,
+    keep: Keep,
+    tap: Option<mpsc::Sender<String>>,
+) -> mpsc::Receiver<Captured> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut kept = Captured::default();
         let mut chunk = [0_u8; 8192];
+        let mut line = Vec::new();
         loop {
             let read = match source.read(&mut chunk) {
                 Ok(0) => break,
@@ -341,6 +395,9 @@ fn capture(mut source: impl Read + Send + 'static, keep: Keep) -> mpsc::Receiver
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             };
+            if let Some(tap) = &tap {
+                tap_words(&mut line, &chunk[..read], tap);
+            }
             match keep {
                 Keep::Head(limit) => {
                     let room = limit.saturating_sub(kept.bytes.len());
@@ -362,6 +419,72 @@ fn capture(mut source: impl Read + Send + 'static, keep: Keep) -> mpsc::Receiver
     receiver
 }
 
+/// Hands on the words of each `assistant_delta` line that `fresh` completes.
+/// A line that is not JSON, or says anything else, is left to [`judge`].
+fn tap_words(pending: &mut Vec<u8>, fresh: &[u8], tap: &mpsc::Sender<String>) {
+    pending.extend_from_slice(fresh);
+    while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+        let line: Vec<u8> = pending.drain(..=end).collect();
+        if let Ok(record) = serde_json::from_slice::<Value>(&line)
+            && record["type"].as_str() == Some("assistant_delta")
+            && let Some(words) = record["text"].as_str()
+        {
+            let _ = tap.send(words.to_string());
+        }
+    }
+    if pending.len() > LIVE_LINE_LIMIT {
+        pending.clear();
+    }
+}
+
+/// The words so far as the page may be told them: the key masked wherever it
+/// stands whole, and what could still turn into the key — its beginning, at the
+/// very end — held back until the next words say which.
+fn shown_live(said: &str, api_key: Option<&str>) -> String {
+    let Some(key) = api_key.filter(|key| !key.is_empty()) else {
+        return said.to_string();
+    };
+    let masked = said.replace(key, "[key]");
+    let held = (1..key.len())
+        .rev()
+        .filter(|len| key.is_char_boundary(*len))
+        .find(|len| masked.ends_with(&key[..*len]))
+        .unwrap_or(0);
+    masked[..masked.len() - held].to_string()
+}
+
+/// A turn's words so far, as the page is told them while the turn writes.
+struct LiveText<'a> {
+    chunks: mpsc::Receiver<String>,
+    said: String,
+    /// Words that have come and have not been handed on yet.
+    dirty: bool,
+    last_push: Option<Instant>,
+    api_key: Option<&'a str>,
+    on_live: &'a mut dyn FnMut(&str),
+}
+
+impl LiveText<'_> {
+    /// Takes what has been written since the last look and hands the whole on
+    /// when [`LIVE_GAP`] has passed — or at once when `flush`: words that are
+    /// not yet due wait for a later look and are never dropped.
+    fn pump(&mut self, flush: bool) {
+        while let Ok(words) = self.chunks.try_recv() {
+            if self.said.len() < LIVE_LIMIT {
+                self.said.push_str(&words);
+            }
+            self.dirty = true;
+        }
+        let due = self.last_push.is_none_or(|at| at.elapsed() >= LIVE_GAP);
+        if self.dirty && (due || flush) {
+            self.dirty = false;
+            self.last_push = Some(Instant::now());
+            let shown = shown_live(&self.said, self.api_key);
+            (self.on_live)(&shown);
+        }
+    }
+}
+
 /// The started `zo`. Dropping it stops the whole process group it leads and
 /// waits for it, so a panic cannot leave the turn running behind a home that
 /// is about to be removed.
@@ -375,7 +498,12 @@ struct RunningZo {
 }
 
 impl RunningZo {
-    fn start(mut command: Command) -> Result<Self, EndpointRunError> {
+    /// `tap`, when given, is sent the words of the standard output as they
+    /// are written. The standard error is never tapped.
+    fn start(
+        mut command: Command,
+        tap: Option<mpsc::Sender<String>>,
+    ) -> Result<Self, EndpointRunError> {
         let mut child = command
             .spawn()
             .map_err(|error| EndpointRunError::Spawn(error.to_string()))?;
@@ -391,11 +519,11 @@ impl RunningZo {
         let stdout = child
             .stdout
             .take()
-            .map(|pipe| capture(pipe, Keep::Head(STDOUT_LIMIT)));
+            .map(|pipe| capture(pipe, Keep::Head(STDOUT_LIMIT), tap));
         let stderr = child
             .stderr
             .take()
-            .map(|pipe| capture(pipe, Keep::Tail(STDERR_TAIL)));
+            .map(|pipe| capture(pipe, Keep::Tail(STDERR_TAIL), None));
         Ok(Self {
             child,
             reaped: false,
@@ -417,22 +545,35 @@ impl RunningZo {
         }
     }
 
-    fn drive(&mut self, deadline: Instant) -> Finished {
+    fn drive(
+        &mut self,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+        mut live: Option<LiveText<'_>>,
+    ) -> Finished {
         loop {
+            if let Some(live) = live.as_mut() {
+                live.pump(false);
+            }
             match self.child.try_wait() {
                 Ok(Some(status)) => {
                     self.reaped = true;
-                    return Finished::Exited(
-                        status,
-                        Self::collect(self.stdout.take()),
-                        Self::collect(self.stderr.take()),
-                    );
+                    let stdout = Self::collect(self.stdout.take());
+                    // The reader has finished: whatever it still had to say is in.
+                    if let Some(live) = live.as_mut() {
+                        live.pump(true);
+                    }
+                    return Finished::Exited(status, stdout, Self::collect(self.stderr.take()));
                 }
                 Ok(None) => {}
                 Err(error) => {
                     self.stop(TERM_GRACE);
                     return Finished::Lost(format!("the turn could not be waited for: {error}"));
                 }
+            }
+            if stop_pressed(cancel) {
+                self.stop(TERM_GRACE);
+                return Finished::Cancelled;
             }
             if Instant::now() >= deadline {
                 self.stop(TERM_GRACE);
@@ -775,14 +916,18 @@ mod tests {
             api_key: Option<&str>,
             timeout: Duration,
         ) -> Result<String, EndpointRunError> {
-            run_endpoint_bot_turn(&EndpointTurn {
-                zo_binary: zo,
-                parent,
-                endpoint: &endpoint(),
-                api_key,
-                prompt: PROMPT,
-                timeout,
-            })
+            run_endpoint_bot_turn(
+                &EndpointTurn {
+                    zo_binary: zo,
+                    parent,
+                    endpoint: &endpoint(),
+                    api_key,
+                    prompt: PROMPT,
+                    timeout,
+                    cancel: None,
+                },
+                None,
+            )
         }
 
         fn turn_homes(parent: &Path) -> Vec<String> {
@@ -850,7 +995,7 @@ mod tests {
         fn start(zo: &Path, prepared: &PreparedBotZo) -> RunningZo {
             let mut command = build_endpoint_turn_command(zo, prepared).expect("command");
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
-            RunningZo::start(command).expect("start")
+            RunningZo::start(command, None).expect("start")
         }
 
         #[test]
@@ -990,6 +1135,229 @@ exit 1"#
                 panic!("a failed turn");
             };
             assert_eq!(said, "api returned 401: bad key [key] for this route");
+        }
+
+        /// The words come out while the turn is still writing, with the key
+        /// masked — a key written in two pieces never shows, not even its
+        /// beginning — and nothing `zo` said on its standard error, in its
+        /// thinking, or as anything but a delta ever does.
+        #[test]
+        fn a_turn_hands_its_words_on_as_they_are_written_and_never_the_key_or_stderr() {
+            let dir = tempfile::tempdir().expect("scratch");
+            let finished = dir.path().join("finished");
+            let body = r#"IFS= read -r line
+printf '%s\n' '{"type":"assistant_delta","text":"Hel"}'
+/bin/sleep 1
+printf '%s\n' '{"type":"reasoning","text":"PRIVATE-THOUGHT"}'
+printf '%s\n' 'STDOUT-NOISE that is not json'
+printf '%s\n' 'SECRET-STDERR-LINE' >&2
+printf '%s\n' '{"type":"assistant_delta","text":"lo, the key is sk-fixt"}'
+/bin/sleep 1
+printf '%s\n' '{"type":"assistant_delta","text":"ure-endpoint-value ok"}'
+/bin/sleep 1
+printf '%s\n' '{"type":"assistant","text":"Hello, the key is sk-fixture-endpoint-value ok"}'
+@SUCCEEDED@
+echo done > '@FINISHED@'"#
+                .replace("@SUCCEEDED@", SUCCEEDED)
+                .replace("@FINISHED@", &finished.display().to_string());
+            let zo = fake_zo(dir.path(), "zo-live", &body);
+            let parent = dir.path().join("parent");
+            let mut seen: Vec<(String, bool)> = Vec::new();
+            let mut on_live = |live: &str| seen.push((live.to_string(), finished.exists()));
+            let answer = run_endpoint_bot_turn(
+                &EndpointTurn {
+                    zo_binary: &zo,
+                    parent: &parent,
+                    endpoint: &endpoint(),
+                    api_key: Some(KEY),
+                    prompt: PROMPT,
+                    timeout: Duration::from_secs(30),
+                    cancel: None,
+                },
+                Some(&mut on_live),
+            );
+            assert_eq!(
+                answer.as_deref(),
+                Ok("Hello, the key is sk-fixture-endpoint-value ok")
+            );
+
+            // The first words came while the turn was still going.
+            assert_eq!(seen[0], ("Hel".to_string(), false), "{seen:?}");
+            assert!(seen.len() >= 3, "{seen:?}");
+            let shown: Vec<&str> = seen.iter().map(|(text, _)| text.as_str()).collect();
+            assert_eq!(
+                shown.last().copied(),
+                Some("Hello, the key is [key] ok"),
+                "{shown:?}"
+            );
+            for text in &shown {
+                assert!(!text.contains(KEY), "the key was shown: {text}");
+                assert!(
+                    !text.contains("sk-"),
+                    "the key's beginning was shown: {text}"
+                );
+                for private in ["PRIVATE-THOUGHT", "SECRET-STDERR-LINE", "STDOUT-NOISE"] {
+                    assert!(!text.contains(private), "{private} was shown: {text}");
+                }
+            }
+            assert_eq!(turn_homes(&parent), Vec::<String>::new());
+
+            // Without a listener the turn runs as it always did.
+            let plain = run(&parent, &zo, Some(KEY), Duration::from_secs(30));
+            assert!(plain.is_ok());
+        }
+
+        #[test]
+        fn words_are_handed_on_no_faster_than_the_page_takes_them_and_none_are_dropped() {
+            let (sender, chunks) = mpsc::channel();
+            let mut calls: Vec<String> = Vec::new();
+            let mut sink = |live: &str| calls.push(live.to_string());
+            let mut live = LiveText {
+                chunks,
+                said: String::new(),
+                dirty: false,
+                last_push: None,
+                api_key: None,
+                on_live: &mut sink,
+            };
+            let began = Instant::now();
+            for n in 0..200 {
+                sender.send(format!("{n},")).expect("send");
+                live.pump(false);
+                thread::sleep(Duration::from_millis(1));
+            }
+            live.pump(true);
+            drop(live);
+            let elapsed_ms = usize::try_from(began.elapsed().as_millis()).expect("ms");
+            assert!(calls.len() >= 2, "{calls:?}");
+            assert!(
+                calls.len() <= elapsed_ms / 33 + 2,
+                "{} calls in {elapsed_ms} ms",
+                calls.len()
+            );
+            let all: String = (0..200).map(|n| format!("{n},")).collect();
+            assert_eq!(calls.last(), Some(&all), "the last call carries every word");
+            for pair in calls.windows(2) {
+                assert!(pair[1].starts_with(&pair[0]), "{pair:?}");
+            }
+        }
+
+        #[test]
+        fn the_key_is_masked_whole_and_its_beginning_is_held_back() {
+            assert_eq!(shown_live("no key here", Some(KEY)), "no key here");
+            assert_eq!(shown_live("any words", None), "any words");
+            assert_eq!(shown_live("any words", Some("")), "any words");
+            assert_eq!(
+                shown_live("is sk-fixture-endpoint-value.", Some(KEY)),
+                "is [key]."
+            );
+            assert_eq!(
+                shown_live(
+                    "is sk-fixture-endpoint-value and sk-fixture-endpoint-value",
+                    Some(KEY)
+                ),
+                "is [key] and [key]"
+            );
+            for cut in 1..KEY.len() {
+                assert_eq!(
+                    shown_live(&format!("is {}", &KEY[..cut]), Some(KEY)),
+                    "is ",
+                    "the first {cut} characters of the key"
+                );
+            }
+            // Only the key's own beginning is held; other words at the end stay.
+            assert_eq!(
+                shown_live("is sk-fixture-other", Some(KEY)),
+                "is sk-fixture-other"
+            );
+            // A key of wider characters is cut at character boundaries.
+            let wide = "열쇠값열쇠";
+            assert_eq!(shown_live("비밀: 열쇠값열", Some(wide)), "비밀: ");
+            assert_eq!(shown_live("비밀: 열쇠값열쇠.", Some(wide)), "비밀: [key].");
+        }
+
+        /// The person's Stop ends the turn they pressed it on, group and home
+        /// with it, long before its own limit — and gives no answer, though the
+        /// turn had already said part of one.
+        #[test]
+        fn a_stopped_turn_ends_its_whole_group_and_keeps_nothing_it_said() {
+            let dir = tempfile::tempdir().expect("scratch");
+            let leader_file = dir.path().join("leader.pid");
+            let child_file = dir.path().join("child.pid");
+            let body = r#"IFS= read -r line
+echo $$ > '@LEADER@'
+/bin/sleep 600 &
+echo $! > '@CHILD@'
+printf '%s\n' '{"type":"assistant_delta","text":"half an ans"}'
+wait"#
+                .replace("@LEADER@", &leader_file.display().to_string())
+                .replace("@CHILD@", &child_file.display().to_string());
+            let zo = fake_zo(dir.path(), "zo-stopped", &body);
+            let parent = dir.path().join("parent");
+            let stop = AtomicBool::new(false);
+            let started = Instant::now();
+            let outcome = thread::scope(|scope| {
+                let turn = scope.spawn(|| {
+                    run_endpoint_bot_turn(
+                        &EndpointTurn {
+                            zo_binary: &zo,
+                            parent: &parent,
+                            endpoint: &endpoint(),
+                            api_key: None,
+                            prompt: PROMPT,
+                            timeout: Duration::from_secs(300),
+                            cancel: Some(&stop),
+                        },
+                        None,
+                    )
+                });
+                // The turn is up and has said its half before the press.
+                written_number(&child_file);
+                stop.store(true, Ordering::Release);
+                turn.join().expect("the turn's thread")
+            });
+            assert_eq!(outcome, Err(EndpointRunError::Cancelled));
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{:?}",
+                started.elapsed()
+            );
+            let leader = written_number(&leader_file);
+            let child = written_number(&child_file);
+            assert!(
+                !process_group_exists(group_of(leader)),
+                "nothing of the turn is left"
+            );
+            assert!(gone(leader) && gone(child));
+            assert_eq!(turn_homes(&parent), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_stop_pressed_before_the_turn_starts_starts_nothing() {
+            let dir = tempfile::tempdir().expect("scratch");
+            let marker = dir.path().join("ran");
+            let zo = fake_zo(
+                dir.path(),
+                "zo-never",
+                &format!("echo ran > '{}'", marker.display()),
+            );
+            let parent = dir.path().join("parent");
+            let stop = AtomicBool::new(true);
+            let outcome = run_endpoint_bot_turn(
+                &EndpointTurn {
+                    zo_binary: &zo,
+                    parent: &parent,
+                    endpoint: &endpoint(),
+                    api_key: None,
+                    prompt: PROMPT,
+                    timeout: Duration::from_secs(10),
+                    cancel: Some(&stop),
+                },
+                None,
+            );
+            assert_eq!(outcome, Err(EndpointRunError::Cancelled));
+            assert!(!marker.exists(), "the turn's zo was never started");
+            assert_eq!(turn_homes(&parent), Vec::<String>::new());
         }
 
         #[test]
@@ -1238,6 +1606,10 @@ wait"#
             assert_eq!(
                 seen, expected,
                 "the child's environment is the prepared one"
+            );
+            assert!(
+                !seen.contains_key(zerocode_core::second_brain::VAULT_ENV),
+                "an endpoint bot's zo is never told where the second brain is"
             );
             assert_eq!(
                 seen.get("ZEROCODE_ROUTER_ISOLATED_BOT").map(String::as_str),

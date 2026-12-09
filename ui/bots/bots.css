@@ -47,25 +47,19 @@ body {
   flex-wrap: wrap;
 }
 
-.bots-brand {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+/* The window's one top-level heading, for a screen reader: the title bar already names the window to the eye. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 
-.bots-brand-mark {
-  color: var(--signal-ready);
-  font-size: 11px;
-}
-
-.bots-brand-title {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--ink-chalk);
-}
-
-.bots-budget-pill,
 .bots-pill,
 .bots-count-badge {
   display: inline-flex;
@@ -143,6 +137,9 @@ body {
 .bots-channel-btn:focus-visible,
 .bots-mention-chip:focus-visible,
 .bots-folder-display:focus-visible,
+.bots-md-table-wrap:focus-visible,
+.bots-md-code:focus-visible,
+.bots-md-copy:focus-visible,
 .bots-transcript-viewport:focus-visible {
   outline: 2px solid var(--ink-chalk);
   outline-offset: 2px;
@@ -204,6 +201,10 @@ body {
 .bots-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+.bots-btn[aria-busy="true"] {
+  cursor: progress;
 }
 
 .bots-workspace {
@@ -440,6 +441,32 @@ body {
   background: var(--row-hover);
 }
 
+.bots-channel-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A name the person gave is words, not an id: the interface font has the glyphs the id's mono face lacks. */
+.bots-channel-name.is-named {
+  font-family: var(--font-ui);
+}
+
+.bots-unread {
+  flex: none;
+  min-width: 18px;
+  height: 18px;
+  margin-left: var(--space-2);
+  padding: 0 var(--space-1);
+  border-radius: 9px;
+  background: var(--signal-you-solid);
+  color: var(--ink-on-solid);
+  font: var(--type-label-12);
+  line-height: 18px;
+  text-align: center;
+}
+
 .bots-channel-btn[aria-selected="true"] {
   background: var(--row-selected);
   border-color: var(--edge-mark);
@@ -453,6 +480,11 @@ body {
 .bots-channel-form .bots-input {
   flex: 1;
   min-width: 0;
+}
+
+.bots-channels-box .bots-error-text {
+  margin: 0;
+  overflow-wrap: break-word;
 }
 
 .bots-mention-bar {
@@ -469,7 +501,7 @@ body {
   background: var(--surface-raised);
   color: var(--ink-mist);
   font-size: 11px;
-  font-family: "Geist Mono", ui-monospace, monospace;
+  font-family: var(--font-ui);
   cursor: pointer;
   transition:
     border-color var(--motion-fast) var(--ease-standard),
@@ -605,11 +637,24 @@ body {
 
 .bots-routine-row {
   display: flex;
+  align-items: center;
   gap: 6px;
+  font-size: 12px;
+  color: var(--ink-mist);
+}
+
+.bots-routine-row .bots-input {
+  width: 64px;
+  flex: none;
+}
+
+.bots-routine-row .bots-btn {
+  margin-inline-start: auto;
 }
 
 .bots-routine-subscription {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .bots-stage {
@@ -663,6 +708,22 @@ body {
   flex-wrap: wrap;
 }
 
+/* A line of its own under the controls that adds nothing to their width: zero wide, as wide as them at least. */
+.bots-stage-help {
+  width: 0;
+  min-width: 100%;
+  text-align: end;
+  font-size: 11px;
+  color: var(--ink-label);
+}
+
+#relay-status-pill[data-state="refused"] {
+  max-width: 100%;
+  white-space: normal;
+  border-radius: var(--radius-md);
+  color: var(--signal-wait-ink);
+}
+
 .bots-approvals {
   display: flex;
   flex-direction: column;
@@ -688,6 +749,92 @@ body {
 .bots-approval-actions {
   display: flex;
   gap: 6px;
+}
+
+.bots-question-card {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: var(--space-2);
+}
+
+.bots-question-title {
+  margin: 0;
+  font: var(--type-label-13);
+  font-weight: 600;
+}
+
+.bots-question {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.bots-question-text {
+  padding: 0;
+  font: var(--type-copy-13);
+  overflow-wrap: anywhere;
+}
+
+.bots-question-header {
+  margin-right: var(--space-2);
+  padding: 0 var(--space-1);
+  border: 1px solid var(--signal-you);
+  border-radius: var(--radius-xs);
+  font: var(--type-label-12);
+}
+
+.bots-question-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.bots-question-option {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--edge-rule);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+  color: var(--ink-chalk);
+  font: var(--type-label-12);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-question-option span {
+  color: var(--ink-mist);
+  overflow-wrap: anywhere;
+}
+
+.bots-question-option:hover {
+  background: var(--row-hover);
+}
+
+.bots-question-option[aria-pressed="true"] {
+  border-color: var(--signal-you);
+  background: var(--row-selected);
+}
+
+.bots-question-option:focus-visible,
+.bots-question-own:focus-visible {
+  outline: 2px solid var(--ink-chalk);
+  outline-offset: 2px;
+}
+
+.bots-question-hint {
+  align-self: center;
 }
 
 .bots-transcript-wrap {
@@ -717,54 +864,371 @@ body {
   will-change: transform;
 }
 
+/* The conversation as bubbles: the person's on the right, each bot's on the left beside its face. A row carries its own
+ * spacing (the list measures its border box), and a run of one voice shares one face, one name and one time. */
 .bots-msg {
+  padding: 2px 0;
+  contain: layout style;
+}
+
+.bots-msg.is-first {
+  padding-top: var(--space-3);
+}
+
+.bots-msg-line {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  margin-bottom: 8px;
-  border-radius: 6px;
-  border: 1px solid var(--edge-rule);
-  background: var(--surface-deck);
-  contain: layout style;
-  transition: border-color var(--motion-fast) var(--ease-standard);
+  gap: var(--space-2);
 }
 
-.bots-msg:hover {
-  border-color: var(--edge-mark);
+.bots-msg-me .bots-msg-line {
+  justify-content: flex-end;
 }
 
-.bots-msg-human {
-  background: var(--surface-raised);
+.bots-msg-avatar {
+  flex: none;
+  width: 34px;
 }
 
-.bots-msg-peer {
-  border-color: var(--signal-wait);
-}
-
-.bots-msg-body {
+.bots-msg-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
   min-width: 0;
-  flex: 1;
+  max-width: min(78%, 720px);
 }
 
-.bots-msg-head {
+.bots-msg-me .bots-msg-col {
+  align-items: flex-end;
+}
+
+.bots-msg-who {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 4px;
-  font-size: 12px;
+  gap: var(--space-2);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.bots-reply-ref {
+  color: var(--ink-label);
+  font: var(--type-label-12);
+}
+
+.bots-msg-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-1);
+  max-width: 100%;
+}
+
+.bots-msg-me .bots-msg-row {
+  flex-direction: row-reverse;
 }
 
 .bots-msg-time {
+  flex: none;
   color: var(--ink-label);
-  font-size: 11px;
-  font-family: "Geist Mono", ui-monospace, monospace;
+  font: var(--type-label-12);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bots-bubble {
+  min-width: 0;
+  padding: 7px 12px;
+  border: 1px solid var(--edge-rule);
+  border-radius: 14px;
+  background: var(--surface-raised);
+  color: var(--ink-chalk);
+  font: var(--type-copy-13);
+}
+
+.bots-msg-bot.is-first .bots-bubble {
+  border-top-left-radius: 4px;
+}
+
+.bots-msg-me.is-first .bots-bubble {
+  border-top-right-radius: 4px;
+}
+
+.bots-bubble-me {
+  border-color: transparent;
+  background: var(--signal-you-solid);
+  color: var(--ink-on-solid);
+}
+
+.bots-msg-peer .bots-bubble {
+  border-color: var(--signal-wait);
 }
 
 .bots-msg-text {
   white-space: pre-wrap;
   overflow-wrap: break-word;
+}
+
+/* A bot's reply, drawn as markdown (ui/bots/markdown.js). The person's own words keep the plain rule above; a reply's
+ * lines and blocks are the drawing's own. */
+.bots-msg-text.bots-md {
+  white-space: normal;
+}
+
+/* The day a run of messages belongs to, said once in the middle of the room. */
+.bots-date {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3) 0 var(--space-2);
+}
+
+.bots-date time {
+  padding: 2px var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--surface-well);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+/* The window's own sentences about a bot (a hand-off, a turn that did not run), in the middle of the room. */
+.bots-msg-note .bots-msg-line {
+  justify-content: center;
+}
+
+.bots-note {
+  max-width: min(90%, 560px);
+  padding: var(--space-1) var(--space-3);
+  border-radius: 12px;
+  background: var(--surface-well);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  text-align: center;
+}
+
+.bots-note strong {
+  display: block;
+}
+
+.bots-note-failed {
+  color: var(--signal-halt-ink);
+}
+
+/* A turn that is on and has said nothing yet. */
+.bots-bubble.is-waiting {
+  padding-block: var(--space-3);
+}
+
+.bots-bubble.is-waiting .bots-msg-text {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.bots-typing-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-label);
+  animation: bots-typing 1.2s ease-in-out infinite;
+}
+
+.bots-typing-dot:nth-child(2) {
+  animation-delay: 150ms;
+}
+
+.bots-typing-dot:nth-child(3) {
+  animation-delay: 300ms;
+}
+
+@keyframes bots-typing {
+  0%,
+  60%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+
+  30% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
+}
+
+.bots-md > :first-child {
+  margin-top: 0;
+}
+
+.bots-md > :last-child {
+  margin-bottom: 0;
+}
+
+.bots-md-p,
+.bots-md-list,
+.bots-md-quote,
+.bots-md-table-wrap,
+.bots-md-codeblock {
+  margin: 0 0 var(--space-2);
+}
+
+.bots-md li > :last-child,
+.bots-md-quote > :last-child {
+  margin-bottom: 0;
+}
+
+.bots-md-raw {
+  white-space: pre-wrap;
+}
+
+.bots-md-h {
+  margin: var(--space-3) 0 var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+h2.bots-md-h,
+h3.bots-md-h {
+  font-size: var(--text-md);
+}
+
+.bots-md-list {
+  padding-inline-start: var(--space-5);
+}
+
+.bots-md-list > li + li {
+  margin-top: var(--space-1);
+}
+
+.bots-md-list .bots-md-list {
+  margin: var(--space-1) 0 0;
+}
+
+/* A task item's box stands where its bullet would, so the words keep the column the other items' words have. */
+.bots-md-has-task {
+  list-style: none;
+}
+
+.bots-md-task {
+  margin: 0 var(--space-3) 0 calc(-1 * var(--space-5));
+  vertical-align: baseline;
+  cursor: default;
+}
+
+.bots-md-quote {
+  padding-inline-start: var(--space-3);
+  border-inline-start: 2px solid var(--edge-mark);
+  color: var(--ink-mist);
+}
+
+.bots-md-hr {
+  margin: var(--space-3) 0;
+  border: 0;
+  border-top: var(--rule-width) solid var(--edge-rule);
+}
+
+.bots-md-inline {
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--surface-raised);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.bots-md-link {
   color: var(--ink-chalk);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.bots-md-link:focus-visible {
+  outline: 2px solid var(--ink-chalk);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+
+/* A table is its own scroll box: one wider than the bubble scrolls inside it, and a narrow one is only as wide as it
+ * is. The frame is the box's; the cells draw the rules between them. */
+.bots-md-table-wrap {
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-sm);
+}
+
+.bots-md-table {
+  border-collapse: collapse;
+}
+
+.bots-md-table th,
+.bots-md-table td {
+  padding: var(--space-1) var(--space-3);
+  border-block-start: var(--rule-width) solid var(--edge-rule);
+  border-inline-start: var(--rule-width) solid var(--edge-rule);
+  text-align: start;
+  vertical-align: top;
+}
+
+.bots-md-table tr:first-child > * {
+  border-block-start: 0;
+}
+
+.bots-md-table tr > :first-child {
+  border-inline-start: 0;
+}
+
+.bots-md-table th {
+  background: var(--surface-raised);
+  font-weight: 600;
+}
+
+.bots-md-codeblock {
+  overflow: hidden;
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-sm);
+  background: var(--surface-well);
+}
+
+.bots-md-codebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: var(--space-5);
+  padding: 0 var(--space-1) 0 var(--space-3);
+  border-block-end: var(--rule-width) solid var(--edge-rule);
+  background: var(--surface-raised);
+  color: var(--ink-label);
+  font: var(--type-label-12-mono);
+}
+
+.bots-md-copy {
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-md-copy:hover {
+  background: var(--row-hover);
+  color: var(--ink-chalk);
+}
+
+.bots-md-code {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  white-space: pre;
+  tab-size: 4;
 }
 
 .bots-empty {
@@ -869,8 +1333,7 @@ body {
 }
 
 .bots-queue-usage {
-  flex-basis: 100%;
-  margin: 0;
+  margin: 0 var(--space-4) var(--space-2);
   overflow-wrap: break-word;
 }
 
@@ -1031,38 +1494,8 @@ body {
 }
 
 .bots-modal-backdrop[hidden],
-.bots-live-stream[hidden] {
+.bots-msg-live[hidden] {
   display: none;
-}
-
-.bots-live-stream {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin: 0 16px 8px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--edge-rule);
-  background: var(--surface-raised);
-  color: var(--ink-chalk);
-  font-size: 13px;
-}
-
-.bots-live-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--signal-you);
-  animation: bot-pulse 1.2s ease-in-out infinite;
-}
-
-.bots-live-text {
-  color: var(--ink-mist);
-  white-space: pre-wrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-height: 72px;
 }
 
 .bots-modal {
@@ -1418,7 +1851,7 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .bot-avatar,
   .bot-avatar *,
-  .bots-live-dot,
+  .bots-typing-dot,
   .bots-btn,
   .bots-pill,
   .bots-insp-tab,
@@ -1436,7 +1869,8 @@ body {
   .bots-textarea,
   .bots-code-area,
   .bots-folder-display,
-  .bots-folder-name {
+  .bots-folder-name,
+  .bots-md-copy {
     animation: none !important;
     transition: none !important;
   }

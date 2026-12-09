@@ -375,6 +375,9 @@ pub enum QueuedMessageStatus {
     Pending,
     PausedTakeover,
     PausedTurnFailed,
+    /// The person pressed Stop on the bot's turn: what they queued behind it
+    /// waits for them to resume it.
+    PausedStopped,
     StoppedOnRestart,
 }
 

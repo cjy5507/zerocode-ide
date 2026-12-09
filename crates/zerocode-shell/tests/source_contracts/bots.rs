@@ -46,6 +46,8 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_queue_resume",
     "bots_queue_clear",
     "bots_resolve_approval",
+    "bots_cancel_turn",
+    "bots_create_channel",
     "bots_take_control",
     "bots_routine_save",
     "bots_routine_toggle",
@@ -417,6 +419,246 @@ fn a_bots_wire_turn_launches_as_every_pane_does() {
     assert!(
         launch.contains("codex_accounts::launch_env_holding(config_root)"),
         "a bot's Codex turn goes on without the chosen account's login in the runtime home (`launch_env_holding`)"
+    );
+}
+
+/// An account bot's wire turn is told where the second brain is the way a
+/// pane is: the one name the core keeps, from the one answer the settings
+/// layer publishes (`hooks::second_brain_vault`) — and no other variable of
+/// the pane's. The endpoint bot's isolated `zo` and an Antigravity turn hear
+/// nothing of it: neither road builds an account environment around the vault.
+#[test]
+fn a_wire_turn_is_told_where_the_second_brain_is_and_no_other_road_is() {
+    let code = shipped_bots_cmd();
+    let wire_turn = block_after(&code, "fn execute_bot_turn_on_wire(");
+    assert!(
+        wire_turn.contains("with_second_brain(")
+            && wire_turn.contains("crate::hooks::second_brain_vault()"),
+        "a bot's wire turn is no longer told where the second brain is, or asks somewhere other than the published answer"
+    );
+    let told = block_after(&code, "pub(crate) fn with_second_brain(");
+    assert!(
+        told.contains("zerocode_core::second_brain::VAULT_ENV")
+            && !told.contains("HOOK")
+            && !told.contains("PANE")
+            && !told.contains("TOKEN"),
+        "the wire's launch names the vault by the core's constant and no other pane variable"
+    );
+    assert_eq!(
+        code.matches("with_second_brain(").count(),
+        2,
+        "the vault reaches a launch from one place only: the wire turn"
+    );
+    assert!(
+        !code.contains("ZEROCODE_SECOND_BRAIN"),
+        "cmd/bots.rs spells the vault's variable by hand"
+    );
+    for road in [
+        "fn execute_endpoint_turn(",
+        "fn execute_antigravity_turn(",
+        "pub(crate) fn bot_launch_env(",
+    ] {
+        let body = block_after(&code, road);
+        assert!(
+            !body.contains("second_brain") && !body.contains("VAULT_ENV"),
+            "{road} hands the second brain to a launch that is not an account wire"
+        );
+    }
+    let runner = shipped_source(BOTS_ZO_ENDPOINT);
+    assert!(
+        !runner.contains("second_brain") && !runner.contains("VAULT_ENV"),
+        "the isolated zo's runner reaches for the second brain"
+    );
+}
+
+/// The person's Stop ends a turn and leaves nothing of it behind: no reply in
+/// the room, no failure line, no peer asked to carry on, no queued message
+/// run. Every path a turn runs on asks the one dispatch for it, and each path
+/// ends the stopped turn before it would keep or start anything.
+#[test]
+fn a_stopped_turn_keeps_nothing_asks_no_peer_and_starts_nothing_queued() {
+    // Read without its line breaks: rustfmt chooses where a long call is cut.
+    let squash = |text: &str| -> String { text.split_whitespace().collect() };
+    let code = shipped_bots_cmd();
+    let dispatch = squash(block_after(&code, "fn execute_bot_turn_for_spec("));
+    assert!(
+        dispatch.contains("state.bots().turn_cancel(channel_id,&bot.id)")
+            && dispatch.matches("cancel.is_cancelled()").count() == 2,
+        "a turn is checked for a Stop before it starts and again as it ends, so a Stop that reached it keeps nothing"
+    );
+
+    let human = block_after(&code, "fn run_human_message_turn(");
+    let branch = "Err(error) if error.is_cancelled() => {";
+    let stopped = squash(block_after(human, branch));
+    assert!(
+        stopped.contains("finish_guard.final_mood=BotMood::Idle;")
+            && stopped.contains("state.bots().finish_relay_window(channel_id,relay.generation);"),
+        "a stopped human turn leaves the bot at rest and frees the room"
+    );
+    for starts in [
+        "append_channel_message(",
+        "start_relay_after_turn(",
+        "run_relay_hops(",
+        "schedule_human_queue_drain(",
+        "finish_relay_and_wake_queue(",
+    ] {
+        assert!(
+            !stopped.contains(starts),
+            "a stopped human turn reaches `{starts}`"
+        );
+    }
+    assert!(
+        stopped.matches("emit_bots_delta(").count() == 1
+            && stopped.contains("kind:\"turn_cancelled\"")
+            && stopped.contains("message:Some(human_msg)")
+            && !stopped.contains("bot_msg"),
+        "a stopped human turn tells the page one thing: the person's own message stands and nothing of the bot's does"
+    );
+    let human = squash(human);
+    let at = |needle: &str| {
+        human
+            .find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` left run_human_message_turn"))
+    };
+    assert!(
+        at(&squash(branch)) < at("append_channel_message(state.config_root(),&bot_msg)")
+            && at(&squash(branch)) < at("start_relay_after_turn("),
+        "the stop is told apart before the reply is kept and before a chain starts"
+    );
+
+    for (body, what) in [
+        (block_after(&code, "fn drain_human_queue("), "a queued turn"),
+        (block_after(&code, "fn run_relay_hops("), "a relay hop"),
+    ] {
+        let stopped = body
+            .find("error.is_cancelled()")
+            .unwrap_or_else(|| panic!("{what} never tells a Stop from a failure"));
+        let failed = body
+            .find("failed_turn_line(")
+            .unwrap_or_else(|| panic!("{what} no longer says why a turn did not run"));
+        assert!(
+            stopped < failed,
+            "{what} says a stopped turn failed in the room"
+        );
+    }
+    let routines = squash(block_after(&code, "fn spawn_bots_routine_loop("));
+    assert!(
+        routines.contains("Some(Err(error))iferror.is_cancelled()=>{}"),
+        "a routine run the person stopped is recorded as a failure"
+    );
+    let peer = squash(block_after(&code, "fn peer_reply_turn("));
+    assert!(
+        peer.contains("error.is_cancelled()")
+            && peer.contains("finish_guard.final_mood=BotMood::Idle;"),
+        "a manual peer reply the person stopped is left as a failed turn"
+    );
+
+    // The command itself: the person's press, naming the room and the bot.
+    let command = squash(block_after(&code, "fn bots_cancel_turn("));
+    assert!(
+        command.contains("channel_id:String,")
+            && command.contains("bot_id:String,")
+            && command.contains(".cancel_turn(turn_hand_of(hand),&channel_id,&bot_id)"),
+        "the Stop does not name the turn it ends by its room and its bot"
+    );
+}
+
+/// The wire turn's clock and its answers are kept in one loop that a script
+/// can drive: the 120 s are the turn's own, the 300 s a card may wait are the
+/// person's, and the one-time allow is the only allow it answers.
+#[test]
+fn the_wire_loop_keeps_the_turn_clock_apart_from_the_person_and_answers_one_time_only() {
+    let code = shipped_bots_cmd();
+    let driver = block_after(&code, "pub(crate) fn drive_wire_turn(");
+    assert!(
+        driver.contains("let waiting_since = port.now();")
+            && driver.contains("deadline += port.now().saturating_duration_since(waiting_since);"),
+        "the person's wait is counted against the turn's own clock"
+    );
+    assert!(
+        code.contains("const WIRE_TURN_LIMIT: Duration = Duration::from_secs(120);"),
+        "the turn's own clock is no longer 120 s"
+    );
+    assert!(
+        code.contains("const APPROVAL_LIMIT: Duration = Duration::from_secs(300);"),
+        "a card's wait is no longer 300 s"
+    );
+    let pick = block_after(&code, "pub(crate) fn pick_wire_option(");
+    assert!(
+        !pick.contains("starts_with(")
+            && !pick.contains("or_else(")
+            && !pick.contains("Some(\"allow\""),
+        "an allow is picked by prefix or guessed again"
+    );
+    for answer in ["port.answer(", "session.answer("] {
+        assert!(
+            !block_after(&code, "fn execute_bot_turn_on_wire(").contains(answer),
+            "the wire turn answers an ask outside the loop (`{answer}`)"
+        );
+    }
+}
+
+/// A bubble fills as its bot writes. Only the words the bot says to the room
+/// are streamed — never its thinking — a telling the page missed is told
+/// again, and an endpoint bot's words come from its standard output alone, with
+/// the key masked on the way, so the same bubble fills for every kind of bot.
+#[test]
+fn only_the_bots_own_words_stream_and_none_are_lost_or_leaked() {
+    let squash = |text: &str| -> String { text.split_whitespace().collect() };
+    let code = shipped_bots_cmd();
+
+    let emit = squash(block_after(&code, "fn emit_bots_delta("));
+    assert!(
+        emit.contains(")->bool{"),
+        "emit_bots_delta no longer says whether the page was told"
+    );
+    let driver = squash(block_after(&code, "pub(crate) fn drive_wire_turn("));
+    assert!(
+        driver.contains(".filter(|seg|seg.role==\"assistant\")"),
+        "the stream is no longer only the assistant's own words"
+    );
+    assert!(
+        !driver.contains("last_live_text.clone_from")
+            && driver.contains("&&port.stream(&spoken){last_live_text=spoken;}"),
+        "the words count as told only once the page has them"
+    );
+
+    let runner = shipped_source(BOTS_ZO_ENDPOINT);
+    let runner = squash(&runner);
+    assert!(
+        runner.contains("capture(pipe,Keep::Head(STDOUT_LIMIT),tap)")
+            && runner.contains("capture(pipe,Keep::Tail(STDERR_TAIL),None)"),
+        "the live words must come from the standard output and never the standard error"
+    );
+    let tap = block_after(&shipped_source(BOTS_ZO_ENDPOINT), "fn tap_words(").to_string();
+    assert!(
+        tap.contains("\"assistant_delta\"")
+            && !tap.contains("reasoning")
+            && !tap.contains("\"assistant\")"),
+        "only assistant_delta lines carry live words"
+    );
+    assert!(
+        runner.contains("letshown=shown_live(&self.said,self.api_key);(self.on_live)(&shown);")
+            && runner.matches("(self.on_live)(").count() == 1,
+        "the live words reach the callback only through the key mask"
+    );
+    let endpoint = squash(block_after(&code, "fn execute_endpoint_turn("));
+    assert!(
+        endpoint.contains("Some(&muton_live)"),
+        "an endpoint bot's words no longer reach its bubble"
+    );
+
+    // A bot is on from the start of every road, so its Stop is there at once; an
+    // Antigravity turn cannot be ended early, so nothing is claimed stopped.
+    let dispatch = squash(block_after(&code, "fn execute_bot_turn_for_spec("));
+    assert!(
+        dispatch.contains("kind:\"turn_streaming\"") && dispatch.contains("live_text:None"),
+        "the page is no longer told a turn is on before it starts"
+    );
+    let stop = squash(block_after(&code, "fn bots_cancel_turn("));
+    assert!(
+        stop.contains("BotProvider::Antigravity") && stop.contains("returnOk(false);"),
+        "an Antigravity turn is claimed stopped though nothing can end it"
     );
 }
 
@@ -882,6 +1124,11 @@ fn bots_window_is_warm_and_disables_devtools() {
             && opening.contains("api.prevent_close()")
             && opening.contains("hide_target.hide()"),
         "open_bots_window must disable devtools and hide instead of destroying on CloseRequested"
+    );
+    assert!(
+        opening.contains(".on_navigation(bots_window_allows_navigation)")
+            && opening.contains(".on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)"),
+        "open_bots_window must keep the window on its own page and refuse every popup"
     );
     assert!(
         BOTS_RUNTIME.contains("boot_conversation_budget()")

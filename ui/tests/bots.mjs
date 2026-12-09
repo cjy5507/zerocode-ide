@@ -7,8 +7,20 @@
  * 6. The main window (`ui/index.html`) on the window suites' own backend: its Bots button, 0 page errors
  * 7. Room mentions, relay continuation, the human queue, and subscription routines in all five locales
  * 8. The isolated `zo_endpoint` provider: its form, its key (the person's own press), its failures told by host
+ * 9. The 12-09 audit: replies drawn as Markdown, plain words for a refused relay and a failed call, an account said once,
+ *    display names, one Send button, a room name's refusal, a header with no transport name, plain labels, one name for
+ *    the role and memory, a top bar that speaks of logins only when there is none, a routine's interval with its unit,
+ *    and one window title - each in the five languages where it speaks
+ * 10. 1.1.202 slice 1: the conversation as bubbles (sides, runs, days, who a message answers, notes, a long reply kept
+ *    whole, a turn being written as a bubble its reply replaces, a reader who scrolled up left where they are), the
+ *    person's Stop, question cards, rooms named in Korean and their unread dots, the relay button's new name
+ * 11. Slice-1 review: the next bot's reply stopped without a red failure, a wide-allow-only refusal told in plain words, Stop
+ *    kept after a card is refused, a turn told once at its start and its end (also when the bot rests before its reply, as the
+ *    runtime sends them, in a relay of two bots, and when the send ends before the frame of its events), one streaming tick of
+ *    a 20,000-character reply
  *
  *   node ui/tests/bots.mjs
+ *   BOTS_SHOTS_ONLY=<name> node ui/tests/bots.mjs   (only the two pictures of the conversation scene, <name>-{dark,light}-ko.png)
  */
 
 import { createRequire } from "node:module";
@@ -85,6 +97,9 @@ async function checkBotsCatalogs() {
   console.log(`BOTS_I18N_OK keys=${requested.size} catalogs=4 missing=0 unused=0 duplicates=0`);
 }
 
+/* The bubble of a turn still being written is gone: hidden, and holding neither name nor words. */
+const streamIsGone = (stream) => stream.evaluate((banner) => banner.hidden && banner.childElementCount === 0 && banner.textContent === "");
+
 async function stageB2Case(page, baseUrl, name, run, extraQuery = "") {
   try {
     await page.goto(`${baseUrl}?stage-b2${extraQuery}`);
@@ -110,7 +125,8 @@ async function checkStageBDelta(page, baseUrl) {
     await stream.waitFor();
     assert(await send.isDisabled(), "Send must wait while the bot streams");
     await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject(new Error("fixture stream failed")));
-    await info.filter({ hasText: "fixture stream failed" }).waitFor();
+    await info.filter({ hasText: GENERIC_FAILURE }).waitFor();
+    expect(!(await info.textContent()).includes("fixture stream failed"), "audit item 2: a failed send must not show the backend's words");
     await page.evaluate(() => new Promise(requestAnimationFrame));
     const ready = await send.isEnabled() && (await send.textContent()).trim() === "전송";
     expect(ready, "Stage B delta: failed streaming Send must be enabled and say 전송");
@@ -150,9 +166,9 @@ async function checkStageBDelta(page, baseUrl) {
       deltaListener({ kind: "turn_streaming", bot_id, channel_id: "ch-main", mood: "working" });
       pendingSend.reject(new Error("earlier send failed"));
     });
-    await info.filter({ hasText: "earlier send failed" }).waitFor();
+    await info.filter({ hasText: GENERIC_FAILURE }).waitFor();
     await page.locator('.bots-item[aria-selected="true"] [data-mood="working"]').waitFor();
-    assert(await send.isDisabled(), "an earlier failure must not reset a newer turn's working mood");
+    assert(await send.getAttribute("data-mode") === "queue" && (await send.textContent()).trim() === "대기 줄에 올리기", "an earlier failure must not reset a newer turn's working mood: the one button must still offer the queue, not Send");
   });
 
   await stageB2Case(page, baseUrl, "turn end delta clears a background stream", async () => {
@@ -238,7 +254,7 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
     await composer.fill("먼저 @STUD");
     assert(await options.count() === 1 && (await options.textContent()).includes("Studio Bot"), "ASCII filtering must ignore case");
     await composer.press("Tab");
-    assert(await composer.inputValue() === "먼저 @studio ", "Tab must use the ID for a display name with spaces");
+    assert(await composer.inputValue() === "먼저 @Studio Bot ", "audit item 7: Tab must insert the display name, spaces and all");
     await composer.fill("@REVIEWER");
     assert(await options.count() === 1, "filtering must also match bot IDs");
     await composer.press("Escape");
@@ -250,7 +266,7 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
     await composer.press("ArrowUp");
     assert(await options.first().getAttribute("aria-selected") === "true", "ArrowUp must highlight the previous option");
     await options.nth(2).click();
-    assert(await composer.inputValue() === "@studio ", "clicking an option must insert the mention without sending");
+    assert(await composer.inputValue() === "@Studio Bot ", "clicking an option must insert the display name without sending");
 
     await sendText("먼저 @STUDIO 확인, 뒤에 @디자이너");
     assert(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "studio", "the first valid explicit tag must win even mid-message");
@@ -332,8 +348,7 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
     expect(peerDisabled && await page.evaluate(() => !window.__TEST_STATE__.counts.bots_peer_reply), "Stage B-2: the relay button must be disabled and guarded under the room send lock");
     await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
     await page.locator("#btn-send:not([disabled])").waitFor();
-    assert(await stream.isHidden() && await stream.locator("#live-stream-text").textContent() === "" &&
-      await stream.locator("#live-stream-sender").textContent() === "", "send finally must hide and clear the stream without a turn_completed or peer_reply delta");
+    assert(await streamIsGone(stream), "send finally must hide and clear the stream without a turn_completed or peer_reply delta");
     await page.evaluate(async () => {
       window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-design", bot_id: "bot-reviewer", mood: "working" });
       await new Promise(requestAnimationFrame);
@@ -362,6 +377,603 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
   });
 }
 
+/* Audit item 1 (12-09): a bot's reply is drawn as markdown, node by node, and what a bot writes cannot run. */
+const GENERIC_FAILURE = "처리하지 못했습니다. 잠시 뒤에 다시 시도하세요.";
+const NEEDS_PERSON = "이 동작은 사람이 직접 눌러야 합니다.";
+const RELAY_DENY = {
+  BudgetExhausted: "봇끼리 이어 답하는 횟수를 다 썼습니다. 직접 말을 걸면 다시 시작합니다.",
+  DeadlineExpired: "릴레이 시간이 지나 봇끼리의 답을 멈췄습니다. 직접 말을 걸면 다시 시작합니다.",
+  SelfReply: "한 봇이 자기 말에 이어 답할 수는 없습니다. 다른 봇을 골라 주세요.",
+  MessageTooLong: "답이 너무 길어 다른 봇에게 넘기지 못했습니다.",
+  NonBotSpeaker: "봇의 답만 다른 봇에게 이어 줄 수 있습니다.",
+  ChainNotStarted: "먼저 직접 말을 걸어 대화를 시작해야 봇끼리 이어 답할 수 있습니다.",
+  SomethingNew: "지금은 봇끼리 이어 답하게 할 수 없습니다.",
+};
+
+const MARKDOWN_REPLY = [
+  "## 정리 결과",
+  "",
+  "볼트(`/Users/dev/vault`)는 **정상**입니다. **\"고치지 않았다\"**며 적어 둔 메모에 *기울임*과 ~~취소선~~이 있습니다. @디자이너 도 확인해 주세요.",
+  "",
+  "| 항목 | 내용 |",
+  "|---|:---:|",
+  "| 제목 | `rewind_turns`가 되감지 못함 |",
+  "| 원문 | **\"고치지 않았다\"**며 적어 둔 범위 밖 메모 |",
+  "",
+  "- 첫째 항목",
+  "- [ ] 아직 안 한 일",
+  "- [x] 끝낸 일",
+  "",
+  "1. 순서 하나",
+  "2. 순서 둘",
+  "",
+  "> 인용한 말입니다.",
+  "",
+  "```sh",
+  "git log --oneline -5",
+  "cargo test -p example rewind_turns",
+  "```",
+  "",
+  "---",
+  "",
+  "[문서](https://example.com/docs) [위험](javascript:alert(1)) [데이터](data:text/html,x) [메일](mailto:dev@example.com)",
+  "",
+  "![그림 설명](https://example.com/x.png)",
+  "",
+  "<img src=x onerror=\"window.__xss=1\">",
+  "",
+  "<script>window.__xss=2</script>",
+  "",
+  "문장 속 <b onmouseover=\"window.__xss=3\">태그</b> 도 글자입니다.",
+  "",
+  "| 하나 | 둘 | 셋 | 넷 | 다섯 | 여섯 | 일곱 | 여덟 |",
+  "|---|---|---|---|---|---|---|---|",
+  "| 가가가가 | 나나나나 | 다다다다 | 라라라라 | 마마마마 | 바바바바 | 사사사사 | 아아아아 |",
+].join("\n");
+
+async function checkBotMarkdown(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const reply = page.locator(".bots-msg-text.bots-md").last();
+  const sendText = async (text) => {
+    await composer.fill(text);
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+  };
+
+  await stageB2Case(page, baseUrl, "a bot's reply is markdown, and nothing in it runs", async () => {
+    await page.evaluate((text) => { window.__TEST_STATE__.nextBotReply = text; }, MARKDOWN_REPLY);
+    await sendText("마크다운으로 답해 주세요. **굵게** 그대로 `코드`");
+    await reply.locator("table").first().waitFor();
+
+    const facts = await reply.evaluate((node) => {
+      const all = (selector) => [...node.querySelectorAll(selector)];
+      const texts = (selector) => all(selector).map((el) => el.textContent);
+      const wrap = node.querySelector(".bots-md-table-wrap");
+      const table = node.querySelector("table");
+      const strong = all("strong").find((el) => el.textContent === "\"고치지 않았다\"");
+      return {
+        heading: node.querySelector("h3")?.textContent,
+        tableInScroller: Boolean(table && table.parentElement === wrap),
+        headCells: texts("thead th").slice(0, 2),
+        bodyRows: table.querySelectorAll("tbody tr").length,
+        centered: getComputedStyle(node.querySelector("tbody td:nth-child(2)")).textAlign,
+        strongTexts: texts("strong"),
+        cjkTail: strong?.nextSibling?.textContent.startsWith("며") ?? false,
+        em: texts("em"),
+        del: texts("s"),
+        inlineCode: texts("code.bots-md-inline"),
+        pre: node.querySelector("pre code")?.textContent,
+        lang: node.querySelector(".bots-md-lang")?.textContent,
+        copyButtons: all(".bots-md-copy").length,
+        bullets: all("ul > li").length,
+        numbered: all("ol > li").length,
+        tasks: all("input.bots-md-task").map((box) => ({ checked: box.checked, disabled: box.disabled })),
+        quote: node.querySelector("blockquote")?.textContent,
+        rule: all("hr").length,
+        mention: node.textContent.includes("@디자이너"),
+        stars: node.textContent.includes("**"),
+        links: all("a").map((a) => ({ href: a.getAttribute("href"), target: a.target, rel: a.rel, text: a.textContent })),
+        executable: all("script, img, iframe, object, embed, style, svg, form, link, meta, base").length,
+        handlers: all("*").filter((el) => [...el.attributes].some((attr) => /^on/i.test(attr.name))).length,
+        badHrefs: all("[href], [src]").filter((el) => !/^https?:\/\//.test(el.getAttribute("href") ?? el.getAttribute("src"))).length,
+        text: node.textContent,
+        bubbleFits: node.scrollWidth <= node.clientWidth,
+        xss: window.__xss,
+      };
+    });
+    expect(facts.heading === "정리 결과", `audit item 1: a ## heading must be an h3, one level below the window's h1 and h2, got ${JSON.stringify(facts.heading)}`);
+    expect(facts.tableInScroller && facts.headCells.join("|") === "항목|내용" && facts.bodyRows === 2, `audit item 1: a GFM table must be a table inside its own scroll box: ${JSON.stringify(facts)}`);
+    expect(facts.centered === "center", `audit item 1: a table column's alignment must follow its separator row, got ${facts.centered}`);
+    expect(facts.strongTexts.filter((words) => words === "\"고치지 않았다\"").length === 2 && facts.cjkTail && facts.strongTexts.includes("정상"), `audit item 1: bold before a Korean particle must close as <strong>: ${JSON.stringify(facts.strongTexts)}`);
+    expect(!facts.stars, "audit item 1: no literal ** may stand in a rendered reply");
+    expect(facts.em.join() === "기울임" && facts.del.join() === "취소선", "audit item 1: italics and strikethrough must render as em and s");
+    expect(facts.inlineCode.includes("rewind_turns") && facts.inlineCode.includes("/Users/dev/vault"), `audit item 1: inline code must render as code: ${JSON.stringify(facts.inlineCode)}`);
+    expect(facts.pre?.includes("cargo test -p example rewind_turns") && facts.lang === "sh" && facts.copyButtons === 1, "audit item 1: a fenced block must be pre > code with its language and one copy button");
+    expect(facts.bullets === 3 && facts.numbered === 2, `audit item 1: lists must be ul and ol: ${facts.bullets}/${facts.numbered}`);
+    expect(facts.tasks.length === 2 && facts.tasks.every((box) => box.disabled) && facts.tasks[0].checked === false && facts.tasks[1].checked === true, `audit item 1: task boxes must be drawn disabled: ${JSON.stringify(facts.tasks)}`);
+    expect(facts.quote === "인용한 말입니다." && facts.rule === 1, "audit item 1: a blockquote and a rule must render");
+    expect(facts.mention, "audit item 1: an @mention must stay readable in a reply");
+
+    expect(facts.xss === undefined, `audit item 1: nothing a bot wrote may run, window.__xss is ${facts.xss}`);
+    expect(facts.executable === 0 && facts.handlers === 0, `audit item 1: no script, img, iframe or event handler may exist in a reply: ${facts.executable}/${facts.handlers}`);
+    expect(facts.badHrefs === 0, "audit item 1: every href in a reply must be http or https");
+    expect(facts.links.length === 1 && facts.links[0].href === "https://example.com/docs" && facts.links[0].target === "_blank" && facts.links[0].rel === "noopener noreferrer", `audit item 1: only the https link may be a link, opened outside with noopener: ${JSON.stringify(facts.links)}`);
+    expect(facts.text.includes("javascript:alert(1)") && facts.text.includes("위험") && facts.text.includes("메일") && !facts.links.some((link) => /javascript|mailto|data:/.test(link.href)), "audit item 1: a refused link must stay as its words, never a link");
+    expect(facts.text.includes("[이미지: 그림 설명]"), "audit item 1: an image must stand as its description, never be fetched");
+    expect(facts.text.includes("<img src=x onerror=\"window.__xss=1\">") && facts.text.includes("<script>window.__xss=2</script>") && facts.text.includes("<b onmouseover=\"window.__xss=3\">태그</b>"), "audit item 1: a tag a bot wrote must be drawn as the characters it is");
+    expect(facts.bubbleFits, "audit item 1: a reply must not push its bubble wider than itself");
+
+    // The person's own words are not markdown.
+    const own = page.locator(".bots-msg-text", { hasText: "그대로" }).first();
+    expect(await own.locator("strong, code").count() === 0 && (await own.textContent()).includes("**굵게**"), "audit item 1: the person's own message must stay as typed");
+
+    // The same properties in both themes: each is drawn by a token, so each differs between dark and light.
+    const colors = () => reply.evaluate((node) => {
+      const cell = getComputedStyle(node.querySelector("th"));
+      return {
+        rule: cell.borderInlineStartColor,
+        head: cell.backgroundColor,
+        ink: getComputedStyle(node).color,
+        codeGround: getComputedStyle(node.querySelector(".bots-md-codeblock")).backgroundColor,
+        quote: getComputedStyle(node.querySelector("blockquote")).borderInlineStartColor,
+      };
+    });
+    await page.mouse.move(0, 0);
+    const dark = await colors();
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-markdown-dark.png"), animations: "disabled" });
+    await page.evaluate(() => {
+      const mock = window.__TEST_STATE__;
+      mock.settings = { theme: "light", locale: "ko", system_locale: "ko" };
+      mock.settingsListener?.({ payload: { keys: ["theme"] } });
+    });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+    const light = await colors();
+    expect(Object.keys(dark).every((part) => dark[part] !== light[part] && light[part] !== "rgba(0, 0, 0, 0)"), `audit item 1: the markdown must follow both themes' tokens: ${JSON.stringify({ dark, light })}`);
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-markdown-light.png"), animations: "disabled" });
+
+    // A wide table scrolls inside its own box on a phone's width; the page does not.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const narrow = await page.evaluate(() => {
+      const wrap = [...document.querySelectorAll(".bots-md-table-wrap")].pop();
+      return { page: document.documentElement.scrollWidth <= window.innerWidth, scrolls: wrap.scrollWidth > wrap.clientWidth, within: wrap.getBoundingClientRect().right <= window.innerWidth };
+    });
+    expect(narrow.page && narrow.scrolls && narrow.within, `audit item 1: at 390 px a wide table must scroll inside its box: ${JSON.stringify(narrow)}`);
+    await page.setViewportSize({ width: 1440, height: 900 });
+  });
+}
+
+/* Audit items 2, 4, 7, 8 and 11 (12-09): what the chat says of relays, accounts, names, its one button and its rooms. */
+async function checkAuditChat(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const hint = "봇 간 연쇄 응답 최대 2회 제한";
+  const usage = "대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.";
+
+  await stageB2Case(page, baseUrl, "a refused relay is told in words, and its pill clears (audit item 2)", async () => {
+    const pill = page.locator("#relay-status-pill");
+    const relay = page.locator("#btn-peer-relay");
+    const pillNow = () => pill.evaluate((el) => ({ text: el.textContent.trim(), state: el.dataset.state ?? null }));
+    const waitPill = (words) => page.waitForFunction((words) => document.getElementById("relay-status-pill").textContent.trim() === words, words);
+    const refuse = async (reason) => {
+      await page.evaluate((reason) => { window.__TEST_STATE__.peerDeny = reason; }, reason);
+      await relay.click();
+      await waitPill(RELAY_DENY[reason]);
+    };
+    expect((await pillNow()).text === hint, "audit item 2: the pill must start as the rule");
+
+    for (const reason of Object.keys(RELAY_DENY)) {
+      await refuse(reason);
+      const now = await pillNow();
+      expect(now.state === "refused" && !/[A-Z][a-z]+[A-Z][a-z]+/.test(now.text) && !now.text.includes("("), `audit item 2: ${reason} must be told in words, never by its name: ${JSON.stringify(now)}`);
+      expect(now.text.length > 8 && now.text !== hint, `audit item 2: ${reason} must have a sentence of its own`);
+    }
+
+    // A new relay starts: the old refusal must not stand while it runs.
+    await refuse("DeadlineExpired");
+    await page.evaluate(() => {
+      const mock = window.__TEST_STATE__;
+      mock.peerDeny = null;
+      mock.peerReplyGate = new Promise((release) => { mock.releasePeerReply = release; });
+    });
+    await relay.click();
+    const running = await pillNow();
+    expect(running.text === hint && running.state === null, `audit item 2: a refusal must clear when a new relay starts: ${JSON.stringify(running)}`);
+    await page.evaluate(() => window.__TEST_STATE__.releasePeerReply());
+    await waitPill("릴레이 1/2");
+    expect((await pillNow()).state === null, "audit item 2: a relay that went through must not look refused");
+    await page.evaluate(() => { window.__TEST_STATE__.peerReplyGate = null; });
+
+    // A turn of the person's own begins.
+    await refuse("SelfReply");
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+    await composer.fill("새로 말합니다");
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
+    const turn = await pillNow();
+    expect(turn.text === hint && turn.state === null, `audit item 2: a refusal must clear when the person speaks: ${JSON.stringify(turn)}`);
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    await page.locator("#btn-send:not([disabled])").waitFor();
+
+    // Another room.
+    await refuse("NonBotSpeaker");
+    await page.getByRole("option", { name: "#ch-design", exact: true }).click();
+    await waitPill(hint);
+    expect((await pillNow()).state === null, "audit item 2: a refusal must clear in another room");
+
+    // The relay the backend runs by itself goes on.
+    await page.getByRole("option", { name: "#ch-main", exact: true }).click();
+    await refuse("ChainNotStarted");
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "peer_reply", message: { seq: Date.now(), channel_id: "ch-main", sender_id: "bot-reviewer", kind: "peer_relay", text: "이어 답합니다", created_at_ms: Date.now() },
+    }));
+    await waitPill(hint);
+
+    // A call that fails tells plain words: not the error's.
+    await page.evaluate(() => {
+      const mock = window.__TEST_STATE__;
+      mock.peerDeny = null;
+      mock.peerReplyFailure = new Error("RelayInternal(Panic): boom");
+    });
+    await relay.click();
+    await waitPill(GENERIC_FAILURE);
+    const failed = await pillNow();
+    expect(failed.state === "refused" && !/boom|RelayInternal|Error/.test(failed.text), `audit item 2: a failed relay must not show the backend's words: ${JSON.stringify(failed)}`);
+
+    // The refusal's words follow the language.
+    await page.evaluate(() => { window.__TEST_STATE__.peerReplyFailure = null; window.__TEST_STATE__.peerDeny = "DeadlineExpired"; });
+    await relay.click();
+    await waitPill(RELAY_DENY.DeadlineExpired);
+    await page.evaluate(() => {
+      window.__TEST_STATE__.settings.locale = "en";
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+    });
+    await page.locator('html[lang="en"]').waitFor();
+    const english = await pillNow();
+    expect(english.text === "Up to 2 peer bot replies per prompt" && english.state === null, `audit item 2: a language change must not leave a refusal's look on the rule: ${JSON.stringify(english)}`);
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "the header says an account once (audit item 4)", async () => {
+    const badge = page.locator("#active-bot-account");
+    await page.waitForFunction(() => document.getElementById("active-bot-account").textContent.includes("dev@example.com"));
+    const words = (await badge.textContent()).trim();
+    expect(words === "dev@example.com", `audit item 4: the header must say the address once and nothing else, got ${JSON.stringify(words)}`);
+    expect(await badge.getAttribute("title") === "dev@example.com (a…27-0)", `audit item 4: the full words stay on hover, got ${await badge.getAttribute("title")}`);
+    const header = (await page.locator(".bots-stage-header").innerText()).replace(/\s+/g, " ");
+    expect((header.match(/dev@example\.com/g) ?? []).length === 1 && !header.includes("Organization"), `audit item 4: the stage's header must not repeat the address: ${header}`);
+
+    // The shared settings keep the account in full.
+    const shared = await page.locator("#shared-settings-list").textContent();
+    expect(shared.includes("dev@example.com (a…27-0)") && (shared.match(/dev@example\.com/g) ?? []).length === 1 && !shared.includes("Organization"), `audit item 4: the shared settings must keep the account in full, once: ${shared}`);
+
+    // An organization with a name of its own is told apart from the address, so it stays.
+    await page.evaluate(() => {
+      const mock = window.__TEST_STATE__;
+      mock.bootstrap.accounts[1].label = "dev@example.com · Acme";
+      mock.accountsListener({});
+    });
+    await page.waitForFunction(() => document.getElementById("active-bot-account").textContent.trim() === "dev@example.com · Acme");
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "a bot is its display name in the chips and the list (audit item 7)", async () => {
+    const chips = page.locator(".bots-mention-chip");
+    const popup = page.locator("#mention-popup");
+    expect((await chips.allTextContents()).join("|") === "@기획봇|@디자이너 (bot-reviewer)|@Studio Bot|@디자이너 (twin)", `audit item 7: the chips must be display names, with an ID only where two names are one: ${JSON.stringify(await chips.allTextContents())}`);
+    expect(await chips.evaluateAll((all) => all.map((chip) => chip.dataset.botId).join()) === "bot-research,bot-reviewer,studio,twin", "audit item 7: a chip keeps its bot's ID on the element, not on screen");
+
+    await chips.nth(0).click();
+    expect(await composer.inputValue() === "@기획봇 ", `audit item 7: a chip must insert the display name, got ${JSON.stringify(await composer.inputValue())}`);
+    await composer.fill("");
+    await chips.nth(2).click();
+    expect(await composer.inputValue() === "@Studio Bot ", "audit item 7: a display name with a space must be inserted as it is");
+    await composer.fill("");
+    await chips.nth(1).click();
+    expect(await composer.inputValue() === "@bot-reviewer ", "audit item 7: a name two bots share must be told apart by the ID");
+
+    // The words typed reach the bot they name.
+    await composer.fill("@기획봇 안녕하세요");
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.lastSendArgs?.text === "@기획봇 안녕하세요");
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-research", "audit item 7: a mention by display name must route to that bot");
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await composer.fill("@Studio Bot 확인해 주세요");
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.lastSendArgs?.text === "@Studio Bot 확인해 주세요");
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "studio", "audit item 7: a mention by a display name with a space must route to that bot");
+    await page.locator("#btn-send:not([disabled])").waitFor();
+
+    // The list shows the ID only where it tells two bots apart.
+    await composer.fill("@");
+    await popup.waitFor();
+    const rows = await popup.getByRole("option").evaluateAll((all) => all.map((row) => row.querySelector(".bots-mention-identity").textContent));
+    expect(rows.join("|") === "기획봇|디자이너@bot-reviewer|Studio Bot|디자이너@twin", `audit item 7: the list must show the ID only beside a shared name: ${JSON.stringify(rows)}`);
+    await composer.fill("@디자");
+    await popup.getByRole("option").nth(1).click();
+    expect(await composer.inputValue() === "@twin ", "audit item 7: choosing the second of two shared names must insert its own ID");
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "the composer has one button, and the queue's cost is said once (audit item 8)", async () => {
+    const bar = page.locator(".bots-composer-bar");
+    const tray = page.locator("#queue-tray");
+    const primary = () => bar.locator(".bots-btn-primary:visible").count();
+    const notices = () => page.locator(".bots-queue-usage:visible").count();
+    const button = () => page.evaluate(() => {
+      const el = document.getElementById("btn-send");
+      return { same: el === window.__firstSendButton, label: el.textContent.trim(), mode: el.dataset.mode, type: el.type, disabled: el.disabled, busy: el.getAttribute("aria-busy"), described: el.getAttribute("aria-describedby") };
+    });
+    await page.evaluate(() => { window.__firstSendButton = document.getElementById("btn-send"); });
+
+    const idle = await button();
+    expect(idle.label === "전송" && idle.mode === "send" && idle.type === "submit" && !idle.disabled && idle.described === null, `audit item 8: an idle composer has Send: ${JSON.stringify(idle)}`);
+    expect(await primary() === 1 && await notices() === 0, "audit item 8: an idle composer with no waiting message has one button and no usage notice");
+
+    // The bot is busy with the person's turn: the same button offers the queue.
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+    await composer.fill("첫 요청");
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
+    const busy = await button();
+    expect(busy.same && busy.label === "대기 줄에 올리기" && busy.mode === "queue" && busy.type === "button" && busy.described === "queue-usage", `audit item 8: a busy bot must turn the one button into Add to queue: ${JSON.stringify(busy)}`);
+    expect(busy.disabled, "audit item 8: with nothing typed there is nothing to queue");
+    expect(await primary() === 1 && await bar.getByRole("button").count() === 1 && await bar.getByText("전송 중...").count() === 0, "audit item 8: a busy composer must not show a second, disabled Sending button");
+    expect(await notices() === 1 && await page.getByText(usage, { exact: true }).isVisible(), "audit item 8: a busy composer says what the queue costs, once");
+    expect(await page.getByText(usage, { exact: true }).count() === 1, "audit item 8: the usage sentence must stand in the page once");
+
+    // A draft enables it; Enter still never queues.
+    await composer.fill("두 번째 요청");
+    expect(!(await button()).disabled, "audit item 8: a draft must enable Add to queue");
+    await composer.press("Enter");
+    expect(await page.evaluate(() => window.__TEST_STATE__.queueCalls.length) === 0, "audit item 8: Enter must not queue");
+
+    // The button is held only while its own call is out.
+    await page.evaluate(() => {
+      const mock = window.__TEST_STATE__;
+      mock.queueGate = new Promise((release) => { mock.releaseQueue = release; });
+    });
+    await send.click();
+    await page.waitForFunction(() => document.getElementById("btn-send").getAttribute("aria-busy") === "true");
+    const inFlight = await button();
+    expect(inFlight.disabled && inFlight.busy === "true" && inFlight.label === "대기 줄에 올리기", `audit item 8: the button must be held only while its own call is out: ${JSON.stringify(inFlight)}`);
+    await page.evaluate(() => window.__TEST_STATE__.releaseQueue());
+    await tray.waitFor();
+    await page.waitForFunction(() => document.getElementById("btn-send").getAttribute("aria-busy") === "false");
+
+    // A message waits: the notice stands below its tray, still once.
+    expect(await notices() === 1 && await page.evaluate(() => Boolean(document.getElementById("queue-tray").compareDocumentPosition(document.getElementById("queue-usage")) & Node.DOCUMENT_POSITION_FOLLOWING)), "audit item 8: with a message waiting the notice must stand once, below the tray");
+
+    // The bot is free again: Send is back, and the notice stays only for the message that waits.
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    await page.waitForFunction(() => document.getElementById("btn-send").dataset.mode === "send");
+    const free = await button();
+    expect(free.same && free.label === "전송" && free.type === "submit" && !free.disabled && free.described === null, `audit item 8: a free bot must give Send back on the same button: ${JSON.stringify(free)}`);
+    expect(await notices() === 1, "audit item 8: a waiting message keeps its cost said");
+    await tray.getByRole("button", { name: "취소", exact: true }).click();
+    await tray.waitFor({ state: "hidden" });
+    expect(await notices() === 0 && await primary() === 1, "audit item 8: with the queue empty and the bot free there is one button and no notice");
+  }, "&audit");
+
+}
+
+/* Audit items 5, 6, 12, 13, 14 and 15 (12-09), the one-line help for 직접 제어, and the two controls that stay until the
+ * person decides on them (3 and 9): what the window's chrome says, in the five languages. */
+const CHROME_WORDS = {
+  ko: { roleMemory: "역할 · 기억", save: "저장", role: "역할", memory: "기억", edit: "모델 · 계정 바꾸기", every: "반복 간격", unit: "분마다", limits: "최소 15분 · 1/20개", saved: "저장했습니다", help: "자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다" },
+  en: { roleMemory: "Role · Memory", save: "Save", role: "Role", memory: "Memory", edit: "Change model · account", every: "Repeat every", unit: "minutes", limits: "At least 15 min · 1/20 routines", saved: "Saved", help: "Pauses automatic runs (routines, relays) and the queue for a moment so you can talk to the bot yourself" },
+  es: { roleMemory: "Rol · Memoria", save: "Guardar", role: "Rol", memory: "Memoria", edit: "Cambiar modelo · cuenta", every: "Repetir cada", unit: "minutos", limits: "Mínimo 15 min · 1/20 rutinas", saved: "Guardado", help: "Pausa un momento las ejecuciones automáticas (rutinas, relevos) y la cola para que hables tú con el bot" },
+  ja: { roleMemory: "役割 · 記憶", save: "保存", role: "役割", memory: "記憶", edit: "モデル · アカウントを変更", every: "繰り返し間隔", unit: "分ごと", limits: "最短 15 分 · 1/20 件", saved: "保存しました", help: "自動実行（ルーチン・リレー）と待機列を一時停止して、直接会話します" },
+  zh: { roleMemory: "角色 · 记忆", save: "保存", role: "角色", memory: "记忆", edit: "更换模型 · 账号", every: "重复间隔", unit: "分钟一次", limits: "最短 15 分钟 · 1/20 个", saved: "已保存", help: "暂停自动运行（例行任务、接力）和等待队列，由你直接与机器人对话" },
+};
+
+async function checkAuditChrome(page, baseUrl) {
+  const pick = async (option, shown) => {
+    await page.getByRole("option", { name: option }).first().click();
+    await page.waitForFunction((shown) => document.getElementById("active-bot-name")?.textContent === shown, shown);
+  };
+  const setLocale = async (locale) => {
+    await page.evaluate((locale) => {
+      window.__TEST_STATE__.settings.locale = locale;
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+    }, locale);
+    await page.locator(`html[lang="${locale}"]`).waitFor();
+    await page.waitForFunction((words) => document.getElementById("btn-toggle-inspector").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
+  };
+  const KO = CHROME_WORDS.ko;
+
+  await stageB2Case(page, baseUrl, "the header names no transport, only what a person can use (audit item 5)", async () => {
+    const wire = page.locator("#active-bot-wire");
+    const stageText = () => page.locator(".bots-stage-header").innerText();
+    // Claude over its stream, Codex over its app server: a transport's own name is not a fact a person can use.
+    for (const [option, shown, label] of [[/^기획봇/, "기획봇", "Claude"], [/^디자이너/, "디자이너", "Codex"]]) {
+      await pick(option, shown);
+      const text = await stageText();
+      expect(await wire.isHidden() && !/stream|app[-_ ]?server|pending/i.test(text), `audit item 5: a ${label} bot's header must not name its transport: ${JSON.stringify(text)}`);
+    }
+    await pick(/^슬롯 봇/, "슬롯 봇");
+    expect(await wire.isVisible() && await wire.textContent() === "단일 로그인 슬롯", `audit item 5: a single-login bot keeps its badge, got ${JSON.stringify(await wire.textContent())}`);
+    await pick(/^로컬 봇/, "로컬 봇");
+    expect(await wire.isVisible() && await wire.textContent() === "전용 격리" && await page.locator("#active-bot-account").textContent() === "127.0.0.1:11434", "audit item 5: an isolated bot keeps its 전용 격리 badge beside its host");
+    // The new-bot form still names the wire where the person chooses one.
+    await page.click("#btn-new-bot");
+    const options = await page.locator("#form-provider option").allTextContents();
+    expect(options.some((words) => words.includes("claude-stream")), `audit item 5: the new-bot form must keep the wire in its provider choice: ${JSON.stringify(options)}`);
+    await page.keyboard.press("Escape");
+  }, "&audit&chrome&stage-c2");
+
+  await stageB2Case(page, baseUrl, "the top bar and the headings say a name once, in plain words (audit items 6, 12 and 15)", async () => {
+    // 15: the window's title is the title bar's; the top bar does not say it again.
+    expect(await page.title() === "ZeroCode 봇", "audit item 15: the window keeps its title for the title bar");
+    expect(await page.locator(".bots-brand, .bots-brand-title").count() === 0, "audit item 15: no visible heading may repeat the window's title");
+    const heading = page.locator("h1.sr-only");
+    const headingBox = await heading.boundingBox();
+    expect(await page.locator("h1").count() === 1 && await heading.textContent() === "ZeroCode 봇" && headingBox !== null && headingBox.width <= 1 && headingBox.height <= 1,
+      "1.1.202 item 15: one visually hidden h1 keeps the window's name for a screen reader");
+    expect(!(await page.locator(".bots-topbar").innerText()).includes("ZeroCode 봇"), `audit item 15: the top bar must not say the window's name: ${JSON.stringify(await page.locator(".bots-topbar").innerText())}`);
+
+    // 6: the process count is the machine's, not the person's.
+    expect(await page.locator("#budget-pill, .bots-budget-pill").count() === 0 && !/프로세스|\d+\/\d+ 활성/.test(await page.locator("body").innerText()), "audit item 6: the process-count pill must be gone");
+
+    // 6: plain names in the inspector.
+    const inspector = page.locator("#bots-inspector");
+    expect(await page.locator('label[for="doc-role-md"]').textContent() === KO.role && await page.locator('label[for="doc-memory-md"]').textContent() === KO.memory, "audit item 6: the two documents are named 역할 and 기억");
+    expect(await page.locator("#btn-edit-bot").textContent() === KO.edit, `audit item 6: the binding button says what it changes, got ${JSON.stringify(await page.locator("#btn-edit-bot").textContent())}`);
+    const inspectorText = await inspector.evaluate((node) => node.textContent);
+    expect(!/ROLE\.md|MEMORY\.md|0600|원자|바인딩|고정 앵커|상한 자동/.test(inspectorText), `audit item 6: no file name or storage word may stand in the inspector: ${JSON.stringify(inspectorText.replace(/\s+/g, " ").slice(0, 200))}`);
+    await page.fill("#doc-role-md", "# 역할\n오래 남길 말");
+    await page.click("#btn-save-docs");
+    await page.waitForFunction((words) => document.getElementById("inspector-feedback").textContent === words, KO.saved);
+    const fine = await page.locator("#inspector-feedback").textContent();
+    expect(fine === KO.saved, `audit item 6: a saved role says it plainly, got ${JSON.stringify(fine)}`);
+
+    // 12: one name for the role and the memory, spaced one way.
+    const names = {
+      toggle: (await page.locator("#btn-toggle-inspector").textContent()).trim(),
+      tab: (await page.locator("#inspector-tab-memory").textContent()).trim(),
+      heading: (await page.locator("#inspector-bot-docs .bots-section-head > span").textContent()).trim(),
+    };
+    expect(Object.values(names).every((words) => words === KO.roleMemory), `audit item 12: the toggle, the tab and the heading must be one name: ${JSON.stringify(names)}`);
+    expect((await page.locator("#btn-save-docs").textContent()).trim() === KO.save, "audit item 12: the save button is 저장, under the heading that names what it saves");
+    const page_text = await page.locator("body").evaluate((node) => node.textContent);
+    expect(!/기억·설정|역할·기억|절대 안 까먹는/.test(page_text), "audit item 12: no older name for the role and memory may stay in the page");
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "the top bar speaks of logins only when there is none (audit item 13)", async () => {
+    const pill = page.locator("#oauth-sync-pill");
+    const sign = async (connections) => {
+      await page.evaluate((connections) => {
+        const mock = window.__TEST_STATE__;
+        mock.bootstrap.oauth_connections = connections;
+        mock.accountsListener({});
+      }, connections);
+    };
+    const GOOGLE = { id: "google", label: "Google", source: "google", signed_in: true, account_hint: "dev@example.com", runnable_in_bots: true };
+    const STORED = { id: "openai_oauth", label: "OpenAI", source: "zo", signed_in: true, runnable_in_bots: false };
+    expect(await pill.isHidden() && !(await page.locator(".bots-topbar").innerText()).includes("OAuth"), "audit item 13: with a login the top bar must say nothing of OAuth");
+
+    await sign([STORED]);
+    await pill.waitFor();
+    expect(await pill.textContent() === "IDE OAuth 로그인 미확인" && await pill.getAttribute("role") === "status" && (await pill.getAttribute("class")).includes("bots-pill-warn"), `audit item 13: a key kept in zo is no login, so the top bar must say so quietly, got ${JSON.stringify(await pill.textContent())}`);
+    await sign([]);
+    expect(await pill.isVisible(), "audit item 13: with no connection at all the top bar must say so");
+
+    await sign([STORED, GOOGLE]);
+    await pill.waitFor({ state: "hidden" });
+    expect(await pill.textContent() === "", "audit item 13: a hidden notice must not keep its words");
+
+    // The login is still said where it matters.
+    await page.click("#inspector-tab-shared");
+    const shared = await page.locator("#shared-oauth-list").textContent();
+    expect(shared.includes("Google") && shared.includes("dev@example.com"), `audit item 13: the shared settings keep the login: ${shared}`);
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "the routine's interval has a name, a unit and one line of limits (audit item 14)", async () => {
+    const row = page.locator(".bots-routine-row");
+    const limits = page.locator("#routine-limits");
+    expect(await page.locator("#routine-minutes").evaluate((input) => input.labels[0]?.textContent.trim()) === KO.every, "audit item 14: the interval's number must have a label of its own");
+    expect((await row.innerText()).replace(/\s+/g, " ") === `${KO.every} ${KO.unit} 추가`, `audit item 14: the row must read 반복 간격 [15] 분마다 [추가]: ${JSON.stringify(await row.innerText())}`);
+    expect(await limits.textContent() === KO.limits && await page.locator("#routines-count").count() === 0, `audit item 14: the count and the floor are one line, got ${JSON.stringify(await limits.textContent())}`);
+    const rail = await page.locator("#bots-rail").innerText();
+    expect((rail.match(/\/20/g) ?? []).length === 1 && (rail.match(/최소 15분/g) ?? []).length === 1 && !rail.includes("최대 20개"), `audit item 14: the limits must be said once: ${JSON.stringify(rail)}`);
+    expect(await page.locator("#routine-minutes").getAttribute("aria-describedby") === "routine-limits", "audit item 14: the number is described by the limits line");
+
+    await page.fill("#routine-prompt", "매일 아침 정리");
+    await page.press("#routine-prompt", "Enter");
+    await page.waitForFunction(() => document.getElementById("routine-limits").textContent === "최소 15분 · 2/20개");
+    expect(await page.locator("#routines-list > li").count() === 2, "audit item 14: the count follows the routines");
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "직접 제어 says what it does, and the two undecided controls stay (audit items 3 and 9)", async () => {
+    const take = page.locator("#btn-take-control");
+    const help = page.locator("#take-control-help");
+    expect(await help.isVisible() && (await help.textContent()).trim() === KO.help, `직접 제어: a quiet line must say what it does, got ${JSON.stringify(await help.textContent())}`);
+    expect(await take.getAttribute("title") === KO.help && await take.getAttribute("aria-describedby") === "take-control-help", "직접 제어: the button carries the same words as its tooltip and its description");
+    const header = await page.locator(".bots-stage-header").evaluate((node) => {
+      const box = (el) => el.getBoundingClientRect();
+      const room = box(node);
+      const note = box(document.getElementById("take-control-help"));
+      const controls = box(node.querySelector(".bots-stage-controls"));
+      return {
+        below: note.top >= box(document.getElementById("btn-take-control")).bottom - 1,
+        inside: note.left >= room.left - 1 && note.right <= room.right + 1,
+        grouped: node.querySelector(".bots-stage-controls").contains(document.getElementById("take-control-help")),
+        beneath: note.left >= controls.left - 1 && note.right <= controls.right + 1,
+        overflow: node.scrollWidth - node.clientWidth,
+      };
+    });
+    expect(header.below && header.inside && header.grouped && header.beneath && header.overflow <= 0, `직접 제어: the line must sit under its button, inside the controls and the header: ${JSON.stringify(header)}`);
+
+    // The approval strip's own 직접 제어 says the same.
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "approval_requested", bot_id: "bot-research", channel_id: "ch-main",
+      approval: { id: "appr-chrome", bot_id: "bot-research", channel_id: "ch-main", tool: "browser", summary: "확인이 필요합니다.", created_at_ms: Date.now(), status: "pending" },
+    }));
+    const card = page.locator(".bots-approval-card").getByRole("button", { name: "직접 제어", exact: true });
+    await card.waitFor();
+    expect(await card.getAttribute("title") === KO.help, "직접 제어: the approval strip's button must carry the same tooltip");
+
+    // Both themes read the line from tokens.
+    const ink = () => help.evaluate((node) => getComputedStyle(node).color);
+    const dark = await ink();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.settings.theme = "light";
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
+    });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+    await page.waitForTimeout(260);
+    const light = await ink();
+    expect(dark !== light && light !== "rgba(0, 0, 0, 0)", `직접 제어: the line must follow both themes' tokens: ${dark} / ${light}`);
+
+    // Item 3 is renamed in 1.1.202 (the button stays, its words say what it does); item 9 is still the person's to decide.
+    expect(await page.locator("#btn-peer-relay").isVisible() && (await page.locator("#btn-peer-relay").textContent()).trim() === "다음 봇이 이어 말하기", "1.1.202 item 3: the relay button must say 다음 봇이 이어 말하기");
+    expect(!(await page.locator("#btn-peer-relay").textContent()).includes("@협업 릴레이"), "1.1.202 item 3: the old @협업 릴레이 words are gone");
+    expect(await page.locator("#chk-force-reanchor").count() === 1 && (await page.locator('label:has(#chk-force-reanchor)').textContent()).trim() === "압축 후 역할 재고정", "audit item 9: the 압축 후 역할 재고정 check must stay until the person decides");
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "an empty stage shows no line for a button it does not show", async () => {
+    expect(await page.locator("#btn-take-control").isHidden() && await page.locator("#take-control-help").isHidden(), "직접 제어: with no bot the help must hide with its button");
+  }, "&empty");
+
+  await stageB2Case(page, baseUrl, "the chrome's words are in each of the five languages (audit items 6, 12, 14)", async () => {
+    for (const locale of ["en", "es", "ja", "zh", "ko"]) {
+      await setLocale(locale);
+      const words = CHROME_WORDS[locale];
+      const seen = await page.evaluate(() => {
+        const text = (selector) => document.querySelector(selector)?.textContent.trim().replace(/\s+/g, " ");
+        return {
+          toggle: text("#btn-toggle-inspector"),
+          tab: text("#inspector-tab-memory"),
+          heading: text("#inspector-bot-docs .bots-section-head > span"),
+          save: text("#btn-save-docs"),
+          role: text('label[for="doc-role-md"]'),
+          memory: text('label[for="doc-memory-md"]'),
+          edit: text("#btn-edit-bot"),
+          every: text('label[for="routine-minutes"]'),
+          unit: text(".bots-routine-row > span"),
+          limits: text("#routine-limits"),
+          help: text("#take-control-help"),
+          title: document.getElementById("btn-take-control").title,
+          windowTitle: document.title,
+        };
+      });
+      const wanted = { toggle: words.roleMemory, tab: words.roleMemory, heading: words.roleMemory, save: words.save, role: words.role, memory: words.memory, edit: words.edit, every: words.every, unit: words.unit, limits: words.limits, help: words.help, title: words.help };
+      const wrong = Object.entries(wanted).filter(([part, said]) => seen[part] !== said).map(([part, said]) => `${part}: wanted ${JSON.stringify(said)}, got ${JSON.stringify(seen[part])}`);
+      expect(wrong.length === 0, `the ${locale} chrome must carry its own words: ${wrong.join("; ")}`);
+      // The longer words of a language must still fit the rail, the header and the inspector.
+      const spill = await page.evaluate(() => ["#bots-rail", ".bots-routine-row", ".bots-stage-header", "#inspector-bot-docs .bots-section-head", ".bots-topbar"]
+        .map((selector) => [selector, document.querySelector(selector).scrollWidth - document.querySelector(selector).clientWidth])
+        .filter(([, extra]) => extra > 0));
+      expect(spill.length === 0, `the ${locale} chrome must not overflow its boxes: ${JSON.stringify(spill)}`);
+      await page.mouse.move(0, 0);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, `bots-chrome-${locale}-1440.png`), animations: "disabled" });
+      if (locale !== "ko") {
+        const korean = Object.entries(seen).filter(([, said]) => /[가-힣]/.test(said ?? "")).map(([part]) => part);
+        expect(korean.length === 0, `the ${locale} chrome must not fall back to Korean: ${korean.join(", ")}`);
+        await page.click("#btn-save-docs");
+        await page.waitForFunction((words) => document.getElementById("inspector-feedback").textContent === words, words.saved);
+      }
+    }
+  }, "&audit");
+}
+
 async function checkStageB2QueueAndRoutines(page, baseUrl) {
   const composer = page.locator("#composer-input");
   const send = page.locator("#btn-send");
@@ -383,7 +995,8 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
   await stageB2Case(page, baseUrl, "manual queue controls and busy enqueue", async () => {
     assert(await tray.isVisible(), "bootstrap must show the selected bot's stopped queue");
     const usage = "대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.";
-    expect(await tray.getByText(usage, { exact: true }).isVisible(), "Stage B delta: the queue tray must disclose account usage");
+    const notice = page.getByText(usage, { exact: true });
+    expect(await notice.isVisible() && await page.locator(".bots-queue-usage:visible").count() === 1, "Stage B delta: the queue tray must disclose account usage, once");
     await waitForCount(2);
     const restarted = tray.getByText("재시작으로 멈춤 — 자동 실행 안 함", { exact: true });
     await restarted.waitFor();
@@ -423,8 +1036,8 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
     await composer.fill("첫 요청을 처리해 주세요.");
     await send.click();
     await page.waitForFunction(() => window.__TEST_STATE__.pendingSend);
-    assert(await send.isDisabled() && await enqueue.isVisible(), "a channel send lock must offer queueing instead of plain Send");
-    expect(await page.locator("#composer-form").getByText(usage, { exact: true }).isVisible(), "Stage B delta: the enqueue action must disclose account usage even with an empty queue");
+    assert(await send.isDisabled() && await enqueue.isVisible() && await send.getAttribute("data-mode") === "queue", "a channel send lock must offer queueing instead of plain Send");
+    expect(await notice.isVisible() && await page.locator(".bots-queue-usage:visible").count() === 1, "Stage B delta: the enqueue action must disclose account usage even with an empty queue, once");
     for (let n = 1; n <= 5; n += 1) {
       await composer.fill(`후속 요청 ${n}`);
       if (n === 1) await page.locator("#chk-force-reanchor").check();
@@ -453,7 +1066,7 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
     await enqueue.waitFor({ state: "hidden" });
     await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-design", bot_id: "bot-research", mood: "thinking" }));
     await enqueue.waitFor();
-    assert(await send.isDisabled(), "a busy bot in another room must offer queueing without a local send lock");
+    assert(await send.getAttribute("data-mode") === "queue" && await enqueue.isEnabled(), "a busy bot in another room must offer queueing without a local send lock");
     assert((await queueCommands()).every(({ hand }) => hand === "person"), "every queue command must carry the person header");
   });
 
@@ -518,6 +1131,1202 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
 /* The isolated `zo_endpoint` provider (Stage C-2): a bot that names its own endpoint takes an address, a model name
  * and an optional key, and no account; its key is kept and removed only by the person's own press; and an endpoint
  * that did not answer is told by its host in the person's language. The fixture bot is `bot-local`, with a key kept. */
+/* 1.1.202: a room is named in the person's own words, kept under an ASCII id the backend chooses, and a bot's message
+ * in a room the person is not looking at is unread there until they open it. */
+async function checkRoomNamesAndUnread(page, baseUrl) {
+  const input = page.locator("#channel-name-input");
+  const note = page.locator("#channel-hint");
+  const add = page.locator("#btn-add-channel");
+  const rooms = () => page.locator(".bots-channel-btn");
+  const named = (label) => page.locator(".bots-channel-btn").filter({ has: page.locator(".bots-channel-name", { hasText: new RegExp(`^#${label}$`) }) });
+
+  await stageB2Case(page, baseUrl, "a room is made of the words the person types, under an id of its own", async () => {
+    const before = await rooms().count();
+    await input.fill("기획 회의방");
+    await add.click();
+    const room = named("기획 회의방");
+    await room.waitFor();
+    const id = await room.getAttribute("data-channel-id");
+    expect(/^ch-[0-9a-f]{8}$/.test(id) && await room.getAttribute("aria-selected") === "true" && await rooms().count() === before + 1,
+      `1.1.202 rooms: the Korean name is listed and opened, kept under an ASCII id: ${id}`);
+    expect(await input.inputValue() === "" && await note.isHidden(), "1.1.202 rooms: the field is cleared and nothing is refused");
+    const pill = page.locator("#active-room-name");
+    expect(await pill.isVisible() && await pill.textContent() === "#기획 회의방", "1.1.202 rooms: the header names the room in the person's words");
+    const calls = await page.evaluate(() => window.__TEST_STATE__.createChannelCalls);
+    expect(calls.length === 1 && calls[0].name === "기획 회의방" && calls[0].hand === "person", `1.1.202 rooms: one person-only call with the typed words: ${JSON.stringify(calls)}`);
+
+    // The same words are the same room: it is opened, not made again.
+    await page.locator(".bots-channel-btn", { hasText: "#ch-main" }).first().click();
+    await input.fill("기획   회의방");
+    await add.click();
+    await page.waitForFunction((id) => document.querySelector(`.bots-channel-btn[data-channel-id="${id}"]`)?.getAttribute("aria-selected") === "true", id);
+    expect(await rooms().count() === before + 1, "1.1.202 rooms: the same words open the same room");
+
+    // A name that is a valid id is the room's id as well; capitals and spaces are only words.
+    await input.fill("design-2");
+    await add.click();
+    await page.locator('.bots-channel-btn[data-channel-id="design-2"]').waitFor();
+    await input.fill("Design Room");
+    await add.click();
+    const spaced = named("Design Room");
+    await spaced.waitFor();
+    expect(/^ch-/.test(await spaced.getAttribute("data-channel-id")), "1.1.202 rooms: words with capitals or spaces are kept under an ASCII id");
+    expect(await page.evaluate(() => [...document.querySelectorAll(".bots-channel-btn")].every((node) => /^[a-z0-9][a-z0-9_-]*$/.test(node.dataset.channelId))),
+      "1.1.202 rooms: every room is kept under an id of ASCII letters, digits, - and _");
+  });
+
+  await stageB2Case(page, baseUrl, "a refused room name says why in the person's language and stays typed", async () => {
+    const before = await rooms().count();
+    await input.fill("나쁜\u0007이름");
+    await add.click();
+    await note.waitFor();
+    expect(await note.getAttribute("role") === "alert" && await input.inputValue() === "나쁜\u0007이름" && await input.getAttribute("aria-invalid") === "true" && await rooms().count() === before,
+      "1.1.202 rooms: a refused name is told, stays typed, and makes no room");
+    expect(await note.textContent() === "방 이름을 확인하세요. 1~40자로 적고, 줄바꿈이나 제어 문자는 쓸 수 없습니다.", `1.1.202 rooms: the sentence says what to fix: ${await note.textContent()}`);
+    for (const locale of ["en", "es", "ja", "zh"]) {
+      const want = (await catalogWords(locale))["bots.channelNameInvalid"];
+      await page.evaluate((locale) => {
+        window.__TEST_STATE__.settings.locale = locale;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+      }, locale);
+      await page.locator(`html[lang="${locale}"]`).waitFor();
+      await page.waitForFunction((words) => document.getElementById("channel-hint").textContent === words, want);
+    }
+    await input.fill("좋은 이름");
+    await note.waitFor({ state: "hidden" });
+    expect(await input.getAttribute("aria-invalid") === "false", "1.1.202 rooms: typing on clears the line");
+    expect(await input.getAttribute("maxlength") === "40", "1.1.202 rooms: the field holds the 40 characters a name may have");
+  });
+
+  await stageB2Case(page, baseUrl, "a bot's message in a room not being looked at is unread there until it is opened", async () => {
+    const badge = (id) => page.locator(`.bots-channel-btn[data-channel-id="${id}"] .bots-unread`);
+    const speak = (channel, seq, extra = {}) => page.evaluate(({ channel, seq, extra }) => {
+      window.__TEST_STATE__.deltaListener({
+        kind: "peer_reply", bot_id: "bot-reviewer", channel_id: channel,
+        message: { seq, channel_id: channel, sender_id: "bot-reviewer", kind: "bot", text: `말 ${seq}`, reply_to_seq: null, created_at_ms: Date.now(), ...extra },
+      });
+    }, { channel, seq, extra });
+
+    expect(await page.locator(".bots-unread").count() === 0, "1.1.202 unread: a fresh window has nothing unread");
+    await speak("ch-design", 5001);
+    await badge("ch-design").waitFor();
+    expect(await badge("ch-design").textContent() === "1", "1.1.202 unread: one message makes a 1");
+    await speak("ch-design", 5002);
+    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-design"] .bots-unread')?.textContent === "2");
+    await speak("ch-design", 5002);
+    await speak("ch-design", 5003, { sender_id: "person", kind: "human" });
+    await speak("ch-main", 5004);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(await badge("ch-design").textContent() === "2" && await page.locator(".bots-unread").count() === 1,
+      "1.1.202 unread: the same message counts once, the person's own never counts, and the room being looked at never shows a badge");
+    const label = await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').getAttribute("aria-label");
+    expect(label === "#ch-design, 읽지 않은 메시지 2개", `1.1.202 unread: the badge is said in words too: ${label}`);
+    expect(await page.getByRole("option", { name: "#ch-main", exact: true }).count() === 1, "1.1.202 unread: the open room keeps its plain name");
+
+    // Opening the room clears it at once, before its messages have come.
+    const cleared = await page.evaluate(() => {
+      document.querySelector('.bots-channel-btn[data-channel-id="ch-design"]').click();
+      return document.querySelectorAll(".bots-unread").length;
+    });
+    expect(cleared === 0, `1.1.202 unread: opening a room clears its badge in the same moment: ${cleared}`);
+    // Messages in the room now being looked at are read as they come.
+    await speak("ch-design", 5005);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(await page.locator(".bots-unread").count() === 0, "1.1.202 unread: a message in the open room is not unread");
+    // And a room the person leaves starts counting again from nothing.
+    await page.getByRole("option", { name: "#ch-main", exact: true }).click();
+    await speak("ch-design", 5006);
+    await badge("ch-design").waitFor();
+    expect(await badge("ch-design").textContent() === "1", "1.1.202 unread: the count starts again from the messages that came after the person left");
+
+    const en = (await catalogWords("en"))["bots.unreadCount"].replace("{{count}}", "1");
+    await page.evaluate(() => {
+      window.__TEST_STATE__.settings.locale = "en";
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+    });
+    await page.locator('html[lang="en"]').waitFor();
+    await page.waitForFunction((words) => document.querySelector('.bots-channel-btn[data-channel-id="ch-design"]')?.getAttribute("aria-label") === words, `#ch-design, ${en}`);
+  });
+}
+
+/* 1.1.202: the person's Stop ends a running turn and keeps nothing of the bot's; a question a bot asks is a card of its
+ * own, with its choices and a line for the person's own words, and is never an allow or a refusal. */
+async function checkStopAndQuestions(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const stop = page.locator("#btn-stop-turn");
+  const info = page.locator("#last-compile-info");
+  const transcript = page.locator("#transcript-items");
+
+  await stageB2Case(page, baseUrl, "Stop ends the running turn, keeps the person's message and nothing of the bot's", async () => {
+    expect(await stop.isHidden(), "1.1.202 stop: no turn runs, so there is nothing to stop");
+    await page.evaluate(() => { Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "working" }); });
+    await composer.fill("이 일을 하다가 멈출 거예요");
+    await send.click();
+    await page.locator("#live-stream-banner").waitFor();
+    await stop.waitFor();
+    expect(await stop.isEnabled() && (await stop.textContent()).trim() === "중지" && /의 응답 중지$/.test(await stop.getAttribute("aria-label")),
+      "1.1.202 stop: a streaming turn shows 중지, named for its bot");
+    expect(await send.isDisabled(), "1.1.202 stop: Send still waits while the bot streams");
+
+    await stop.click();
+    await info.filter({ hasText: "응답을 중지했습니다" }).waitFor();
+    await stop.waitFor({ state: "hidden" });
+    await transcript.getByText("이 일을 하다가 멈출 거예요").waitFor();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const calls = await page.evaluate(() => window.__TEST_STATE__.cancelCalls);
+    expect(calls.length === 1 && calls[0].channel_id === "ch-main" && calls[0].bot_id === "bot-research" && calls[0].hand === "person",
+      `1.1.202 stop: one person-only call naming the room and the bot: ${JSON.stringify(calls)}`);
+    expect(await stop.isHidden() && await page.locator("#live-stream-banner").isHidden(),
+      "1.1.202 stop: the button and the bot's stream are gone");
+    expect(await send.isEnabled() && (await send.textContent()).trim() === "전송", "1.1.202 stop: the composer is ready again");
+    expect(await composer.inputValue() === "", "1.1.202 stop: nothing is put back to retry — the person's message was sent");
+    expect(!/실패|다시 시도/.test(await info.textContent()), "1.1.202 stop: a stop is not told as a failure");
+    const kept = await transcript.evaluate((node) => node.textContent);
+    expect(!kept.includes("응답을 쓰는 중") && !kept.includes("live wire reply"), "1.1.202 stop: nothing the bot had said so far stays");
+    expect(await page.locator('.bots-item[aria-selected="true"] [data-mood="idle"]').count() === 1, "1.1.202 stop: the bot rests");
+    // A second press has nothing to stop: the button is gone with the turn.
+    expect(await stop.isHidden(), "1.1.202 stop: no button is left to press twice");
+  });
+
+  await stageB2Case(page, baseUrl, "a question is a card of its own and never an allow or a refusal", async () => {
+    const asked = (questions) => page.evaluate((questions) => {
+      window.__TEST_STATE__.deltaListener({
+        kind: "approval_requested", bot_id: "bot-research", channel_id: "ch-main", mood: "waiting",
+        approval: { id: "q-1", bot_id: "bot-research", channel_id: "ch-main", tool: "request_user_input", summary: "request_user_input",
+          created_at_ms: Date.now(), status: "pending", kind: "question", questions },
+      });
+    }, questions);
+    await asked([
+      { id: "colour", header: "색", question: "어떤 색으로 할까요?", options: [{ label: "빨강", description: "따뜻한 느낌" }, { label: "파랑", description: "" }], other: true },
+      { id: "why", header: "이유", question: "이유를 알려 주세요", options: [], other: false },
+    ]);
+    const card = page.locator(".bots-question-card");
+    await card.waitFor();
+    const sendAnswers = card.getByRole("button", { name: "답변 보내기", exact: true });
+    expect(/의 질문$/.test(await card.locator(".bots-question-title").textContent()), "1.1.202 question: the card says whose question it is");
+    expect(await card.getByRole("button", { name: /^(허용|거절|직접 제어)$/ }).count() === 0, "1.1.202 question: no allow or refuse buttons");
+    expect(await card.getByText("어떤 색으로 할까요?").count() === 1 && await card.getByText("이유를 알려 주세요").count() === 1, "1.1.202 question: both questions are shown");
+    expect(await card.locator(".bots-question-option").count() === 2 && await card.locator("input.bots-question-own").count() === 2,
+      "1.1.202 question: choices for the first, and a line of the person's own words for both (the second has no choices)");
+    expect(await card.getByRole("button", { name: /^빨강/ }).textContent() === "빨강따뜻한 느낌", "1.1.202 question: a choice carries its description");
+    expect(await sendAnswers.isDisabled() && await card.locator(".bots-question-hint").isVisible(), "1.1.202 question: nothing is sent before every question has an answer");
+
+    const red = card.getByRole("button", { name: /^빨강/ });
+    const blue = card.getByRole("button", { name: /^파랑/ });
+    const ownColour = card.locator("input.bots-question-own").nth(0);
+    const ownWhy = card.locator("input.bots-question-own").nth(1);
+    await red.click();
+    expect(await red.getAttribute("aria-pressed") === "true" && await blue.getAttribute("aria-pressed") === "false" && await sendAnswers.isDisabled(),
+      "1.1.202 question: one choice is picked, and the second question still waits");
+    await ownColour.fill("보라");
+    expect(await red.getAttribute("aria-pressed") === "false", "1.1.202 question: the person's own words replace a choice");
+    await blue.click();
+    expect(await ownColour.inputValue() === "" && await blue.getAttribute("aria-pressed") === "true", "1.1.202 question: a choice replaces the person's own words");
+    await red.click();
+    await ownWhy.fill("마음에 들어서");
+
+    // A stream's redraws do not undo what the person has put in, or take their focus.
+    await ownWhy.focus();
+    await page.evaluate(() => {
+      window.__qcard = document.querySelector(".bots-question-card");
+      window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "waiting", live_text: "기다리는 중" });
+    });
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const same = await page.evaluate(() => ({
+      node: document.querySelector(".bots-question-card") === window.__qcard,
+      typed: document.querySelectorAll(".bots-question-own")[1].value,
+      focused: document.activeElement === document.querySelectorAll(".bots-question-own")[1],
+    }));
+    expect(same.node && same.typed === "마음에 들어서" && same.focused, `1.1.202 question: a redraw keeps the card, the words and the focus: ${JSON.stringify(same)}`);
+
+    expect(await sendAnswers.isEnabled() && await card.locator(".bots-question-hint").isHidden(), "1.1.202 question: every question answered, so it can be sent");
+    await sendAnswers.click();
+    await card.waitFor({ state: "detached" });
+    const resolved = await page.evaluate(() => window.__TEST_STATE__.resolveCalls);
+    expect(resolved.length === 1 && resolved[0].approval_id === "q-1" && resolved[0].decision === "allow" && resolved[0].hand === "person"
+      && JSON.stringify(resolved[0].answers) === JSON.stringify([["빨강"], ["마음에 들어서"]]),
+      `1.1.202 question: the answers go back as the person gave them, by the person's own press: ${JSON.stringify(resolved)}`);
+
+    // Not answering is told to the bot as a refusal to answer, with no answers.
+    await asked([{ id: "ok", header: "", question: "계속할까요?", options: [{ label: "네", description: "" }], other: false }]);
+    await card.waitFor();
+    await card.getByRole("button", { name: "답하지 않기", exact: true }).click();
+    await card.waitFor({ state: "detached" });
+    const skipped = (await page.evaluate(() => window.__TEST_STATE__.resolveCalls)).at(-1);
+    expect(skipped.decision === "deny" && !("answers" in skipped) && skipped.hand === "person", `1.1.202 question: declining answers nothing: ${JSON.stringify(skipped)}`);
+
+    // An ordinary request keeps its three buttons.
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "approval_requested", bot_id: "bot-research", channel_id: "ch-main", mood: "waiting",
+      approval: { id: "a-9", bot_id: "bot-research", channel_id: "ch-main", tool: "Bash", summary: "테스트를 실행합니다", created_at_ms: Date.now(), status: "pending", kind: "approval", questions: [] },
+    }));
+    const request = page.locator(".bots-approval-card:not(.bots-question-card)").filter({ hasText: "테스트를 실행합니다" });
+    await request.waitFor();
+    expect(await request.getByRole("button").count() === 3 && await request.getByRole("button", { name: "허용", exact: true }).count() === 1, "1.1.202 question: a request to allow a tool is still allow, refuse or take control");
+  });
+
+  await stageB2Case(page, baseUrl, "a question card speaks the window's language", async () => {
+    const catalogs = Object.fromEntries(await Promise.all(["en", "es", "ja", "zh"].map(async (locale) => [locale, await catalogWords(locale)])));
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "approval_requested", bot_id: "bot-research", channel_id: "ch-main", mood: "waiting",
+      approval: { id: "q-2", bot_id: "bot-research", channel_id: "ch-main", tool: "request_user_input", summary: "", created_at_ms: Date.now(), status: "pending", kind: "question",
+        questions: [{ id: "a", header: "", question: "Which?", options: [{ label: "A", description: "" }], other: true }] },
+    }));
+    const card = page.locator(".bots-question-card");
+    await card.waitFor();
+    const botName = await page.evaluate(() => window.__TEST_STATE__.bootstrap.registry.bots.find((bot) => bot.id === "bot-research").name);
+    for (const locale of ["en", "es", "ja", "zh"]) {
+      await page.evaluate((locale) => {
+        window.__TEST_STATE__.settings.locale = locale;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+      }, locale);
+      await page.locator(`html[lang="${locale}"]`).waitFor();
+      await page.waitForFunction((words) => document.querySelector(".bots-question-card .bots-btn-primary")?.textContent === words, catalogs[locale]["bots.questionSend"]);
+      const words = await card.evaluate((node) => ({
+        send: node.querySelector(".bots-btn-primary").textContent,
+        skip: node.querySelector(".bots-btn-ghost").textContent,
+        own: node.querySelector("input.bots-question-own").placeholder,
+        hint: node.querySelector(".bots-question-hint").textContent,
+        title: node.querySelector(".bots-question-title").textContent,
+        stop: document.getElementById("btn-stop-turn").getAttribute("aria-label"),
+      }));
+      const want = catalogs[locale];
+      expect(words.send === want["bots.questionSend"] && words.skip === want["bots.questionSkip"] && words.own === want["bots.questionOwn"] && words.hint === want["bots.questionNeedAll"],
+        `1.1.202 question (${locale}): the card's words come from the ${locale} catalog: ${JSON.stringify(words)}`);
+      expect(words.title === want["bots.questionTitle"].replace("{{bot}}", botName), `1.1.202 question (${locale}): the title names the bot in ${locale}: ${words.title}`);
+      expect(words.stop === want["bots.stopTurnNamed"].replace("{{bot}}", botName), `1.1.202 stop (${locale}): the button is named in ${locale}: ${words.stop}`);
+    }
+  });
+}
+
+/* 1.1.202: a link in a bot's reply opens outside the window by the person's own press alone, a bot's headings stay
+ * below the window's one h1, and a form field the backend refused is told in plain words, in every language. */
+const LINK_REPLY = [
+  "# 하나",
+  "",
+  "###### 여섯",
+  "",
+  "[문서](https://example.com/docs) 와 [위험](javascript:alert(1)) 와 [파일](file:///etc/hosts)",
+].join("\n");
+
+/* What each refusal of the backend is told as in Korean (the source words the window keeps beside its markup); the
+ * other four languages are read from their catalogs. */
+const FIELD_REFUSALS = [
+  { key: "bots.errEndpointAddress", backend: "invalid bot endpoint: bot base URL must be HTTP(S) with an explicit host and no credentials, query, or fragment", ko: "끝점 주소를 확인하세요. http:// 또는 https://로 시작하는 전체 주소여야 합니다 (예: http://127.0.0.1:11434/v1)." },
+  { key: "bots.errEndpointModel", backend: "invalid bot endpoint: invalid bot model ID", ko: "끝점의 모델 이름을 확인하세요. 비워 둘 수 없고, 공백이나 주소(://)가 들어 있으면 안 됩니다." },
+  { key: "bots.errEndpointLong", backend: "invalid bot endpoint: the endpoint address is too long", ko: "끝점 주소나 모델 이름이 너무 깁니다. 줄여서 다시 입력하세요." },
+  { key: "bots.errBotId", backend: "invalid bot id `Bad Id`", ko: "봇 ID는 영문 소문자나 숫자로 시작하고, 소문자·숫자·-·_만 써서 48자까지 쓸 수 있습니다." },
+  { key: "bots.errBotName", backend: "invalid bot name ``", ko: "봇 이름이 비어 있거나 너무 깁니다. 64바이트(영문 64자, 한글 약 21자) 안으로 줄여 주세요." },
+  { key: "bots.errBindingModel", backend: "invalid binding model ``", ko: "모델을 확인하세요. 비워 둘 수 없고, 끝점 봇은 끝점에 적은 모델 이름과 같아야 합니다." },
+];
+
+async function catalogWords(locale) {
+  const source = await readFile(join(UI_ROOT, `shell-i18n-${locale}.js`), "utf8");
+  let words = {};
+  runInNewContext(source, { registerI18nCatalog: (_code, table) => { words = table; } });
+  return words;
+}
+
+async function checkLinksAndFieldRefusals(page, baseUrl) {
+  const modal = page.locator("#bot-modal");
+  const composer = page.locator("#composer-input");
+  const opened = () => page.evaluate(() => window.__TEST_STATE__.openedUrls ?? []);
+
+  await stageB2Case(page, baseUrl, "a link opens outside the window by a trusted press alone; a bot's headings stay below the h1", async () => {
+    await page.evaluate((text) => { window.__TEST_STATE__.nextBotReply = text; }, LINK_REPLY);
+    await composer.fill("링크가 든 답을 주세요");
+    await page.locator("#btn-send").click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    const reply = page.locator(".bots-msg-text.bots-md").last();
+    const link = reply.locator("a.bots-md-link");
+    await link.first().waitFor();
+    expect(await link.count() === 1 && await link.getAttribute("href") === "https://example.com/docs",
+      "1.1.202 links: only the https address is a link; javascript: and file: stay words");
+    expect(await link.evaluate((anchor) => anchor.draggable === false),
+      "slice-1 review 1: a link in a bot's reply cannot be dragged, so it never lands on the window as an address");
+
+    const heads = await reply.evaluate((node) => ({
+      h1: node.querySelectorAll("h1").length,
+      h2: node.querySelector("h2")?.textContent,
+      h6: node.querySelector("h6")?.textContent,
+      page: document.querySelectorAll("h1").length,
+    }));
+    expect(heads.h1 === 0 && heads.h2 === "하나" && heads.h6 === "여섯" && heads.page === 1,
+      `1.1.202 links: # is an h2 and ###### an h6, so the window keeps its one h1: ${JSON.stringify(heads)}`);
+
+    // A press a script makes opens nothing, and the window does not navigate.
+    const synthetic = await link.evaluate((anchor) => {
+      const press = new MouseEvent("click", { bubbles: true, cancelable: true });
+      anchor.dispatchEvent(press);
+      return { trusted: press.isTrusted, prevented: press.defaultPrevented };
+    });
+    expect(!synthetic.trusted && synthetic.prevented && (await opened()).length === 0,
+      `1.1.202 links: a click a script makes must open nothing and be refused its default: ${JSON.stringify(synthetic)}`);
+
+    // The person's own press opens the address, once, in their browser: no window of this one's.
+    const windows = [];
+    const onPage = (opened) => windows.push(opened.url());
+    page.context().on("page", onPage);
+    const before = page.url();
+    await link.click();
+    await page.waitForFunction(() => (window.__TEST_STATE__.openedUrls ?? []).length === 1);
+    page.context().off("page", onPage);
+    expect(JSON.stringify(await opened()) === JSON.stringify(["https://example.com/docs"]) && page.url() === before && !windows.length,
+      `1.1.202 links: a trusted press opens https://example.com/docs once through open_url: ${JSON.stringify(await opened())}`);
+    const args = await page.evaluate(() => window.__TEST_STATE__.counts.open_url);
+    expect(args === 1, `1.1.202 links: open_url was asked once, got ${args}`);
+
+    // Keyboard: Enter on the focused link is a trusted click, and the focus ring shows.
+    await page.keyboard.press("Tab");
+    await link.focus();
+    const ring = await link.evaluate((anchor) => {
+      const style = getComputedStyle(anchor);
+      return { style: style.outlineStyle, width: style.outlineWidth, offset: style.outlineOffset };
+    });
+    expect(ring.style === "solid" && ring.width === "2px" && ring.offset === "2px",
+      `1.1.202 links: a focused link shows a 2px ring: ${JSON.stringify(ring)}`);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => (window.__TEST_STATE__.openedUrls ?? []).length === 2);
+
+    // An address that is not http or https opens nowhere, whatever stands in the reply.
+    await reply.evaluate((node) => {
+      for (const href of ["file:///etc/hosts", "javascript:void(0)", "ftp://example.com/x"]) {
+        const anchor = document.createElement("a");
+        anchor.className = "bots-md-link";
+        anchor.href = href;
+        anchor.textContent = `odd ${href}`;
+        node.append(anchor, " ");
+      }
+    });
+    for (const href of ["file:///etc/hosts", "javascript:void(0)", "ftp://example.com/x"]) {
+      await reply.locator(`a.bots-md-link[href="${href}"]`).click();
+    }
+    expect((await opened()).length === 2 && page.url() === before,
+      `1.1.202 links: file:, javascript: and ftp: addresses open nowhere: ${JSON.stringify(await opened())}`);
+  });
+
+  await stageB2Case(page, baseUrl, "a field the backend refused is told in plain words, in every language", async () => {
+    const error = page.locator("#modal-error");
+    const catalogs = Object.fromEntries(await Promise.all(["en", "es", "ja", "zh"].map(async (locale) => [locale, await catalogWords(locale)])));
+    const setLocale = async (locale) => {
+      await page.evaluate((locale) => {
+        window.__TEST_STATE__.settings.locale = locale;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+      }, locale);
+      await page.locator(`html[lang="${locale}"]`).waitFor();
+      await page.waitForFunction((words) => document.getElementById("btn-toggle-inspector").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
+    };
+    const submitAndRead = async () => {
+      await page.click("#btn-submit-bot");
+      return page.waitForFunction(() => {
+        const node = document.getElementById("modal-error");
+        return !node.hidden && node.textContent.trim() ? node.textContent.trim() : null;
+      }, null, { timeout: 4000 }).then((seen) => seen.jsonValue()).catch(() => "(nothing shown)");
+    };
+
+    for (const locale of ["ko", "en", "es", "ja", "zh"]) {
+      await setLocale(locale);
+      await page.click("#btn-new-bot");
+      await page.selectOption("#form-provider", "zo_endpoint");
+      await page.fill("#form-bot-name", "Local Bad");
+      await page.fill("#form-bot-summary", "An address with no scheme.");
+      await page.fill("#form-endpoint-url", "127.0.0.1:11434/v1");
+      await page.fill("#form-endpoint-model", "qwen2.5-coder:14b");
+      for (const refusal of FIELD_REFUSALS) {
+        // The first is what the form's own address earns; the others are what a backend can say of any save.
+        if (refusal.key !== "bots.errEndpointAddress") await page.evaluate((words) => { window.__TEST_STATE__.nextCreateError = words; }, refusal.backend);
+        const shown = await submitAndRead();
+        const expected = locale === "ko" ? refusal.ko : catalogs[locale][refusal.key];
+        expect(shown === expected, `1.1.202 refusals (${locale}) ${refusal.key}: shown ${JSON.stringify(shown)}, wanted ${JSON.stringify(expected)}`);
+        expect(!/잠시 뒤에 다시 시도|try again in a moment|invalid bot|base URL/i.test(shown), `1.1.202 refusals (${locale}) ${refusal.key}: neither the generic retry nor the backend's words may stand: ${JSON.stringify(shown)}`);
+      }
+      expect(await modal.isVisible() && await page.evaluate(() => window.__TEST_STATE__.createdPayloads.length) === 0, `1.1.202 refusals (${locale}): the form stays open and saves nothing`);
+      await page.keyboard.press("Escape");
+      await modal.waitFor({ state: "hidden" });
+    }
+    await setLocale("ko");
+  }, "&stage-c2");
+}
+
+/* 1.1.202: the conversation reads as bubbles — the person's on the right, each bot's on the left beside its face — a run
+ * of one voice shares one face, name and time, the day is said once, who a message answers is said when it helps, and a
+ * long reply is kept whole. A turn still being written is a bubble of its own that its reply then replaces, and a reader
+ * who scrolled up is left where they are. */
+async function checkBubbles(page, baseUrl) {
+  const live = page.locator("#live-stream-banner");
+  const frames = (count = 2) => page.evaluate((count) => new Promise((resolve) => {
+    const next = (left) => (left === 0 ? resolve() : requestAnimationFrame(() => next(left - 1)));
+    next(count);
+  }), count);
+  const tell = (event) => page.evaluate((event) => window.__TEST_STATE__.deltaListener(event), event);
+  const writing = (live_text) => ({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working", ...(live_text ? { live_text } : {}) });
+  const said = (seq, text, extra = {}) => ({
+    kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded",
+    message: { seq, channel_id: "ch-main", sender_id: "bot-research", kind: "bot", text, reply_to_seq: null, created_at_ms: Date.now(), ...extra },
+  });
+  const setLocale = async (locale) => {
+    await page.evaluate((locale) => {
+      window.__TEST_STATE__.settings.locale = locale;
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+    }, locale);
+    await page.locator(`html[lang="${locale}"]`).waitFor();
+  };
+  const setTheme = async (theme) => {
+    await page.evaluate((theme) => {
+      window.__TEST_STATE__.settings.theme = theme;
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
+    }, theme);
+    await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme, theme);
+  };
+  const scene = "&bubbles";
+
+  await stageB2Case(page, baseUrl, "bubbles: sides, runs, days, answers and notes", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    const readRows = () => page.evaluate(() => {
+      const view = document.getElementById("transcript-viewport").getBoundingClientRect();
+      const day = (ms) => {
+        const at = new Date(ms);
+        return `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
+      };
+      const first = Date.UTC(2026, 2, 3, 12, 10, 0);
+      const words = new Intl.DateTimeFormat(document.documentElement.lang, { year: "numeric", month: "long", day: "numeric", weekday: "long" });
+      const rows = Object.fromEntries([...document.querySelectorAll("#transcript-items .bots-msg")].map((node) => {
+        const box = (node.querySelector(".bots-bubble") ?? node.querySelector(".bots-note")).getBoundingClientRect();
+        const text = (selector) => node.querySelector(selector)?.textContent ?? null;
+        return [node.dataset.seq, {
+          me: node.classList.contains("bots-msg-me"),
+          note: node.classList.contains("bots-msg-note"),
+          peer: node.classList.contains("bots-msg-peer"),
+          first: node.classList.contains("is-first"),
+          last: node.classList.contains("is-last"),
+          label: node.getAttribute("aria-label"),
+          who: text(".bots-msg-who strong"),
+          pill: text(".bots-msg-who .bots-pill"),
+          noteWho: text(".bots-note strong"),
+          noteWords: text(".bots-note .bots-msg-text"),
+          face: node.querySelector(".bots-msg-avatar .bot-avatar") !== null,
+          ref: text(".bots-reply-ref"),
+          time: text("time.bots-msg-time"),
+          stamp: node.querySelector("time.bots-msg-time")?.getAttribute("datetime") ?? null,
+          date: node.querySelector(".bots-date time")?.getAttribute("datetime") ?? null,
+          dateWords: text(".bots-date time"),
+          markdown: node.querySelector(".bots-md") !== null,
+          items: node.querySelectorAll(".bots-md li").length,
+          strong: text(".bots-md strong"),
+          code: text(".bots-md code"),
+          left: Math.round(box.left - view.left),
+          right: Math.round(view.right - box.right),
+          centre: Math.round((box.left + box.right) / 2 - (view.left + view.right) / 2),
+        }];
+      }));
+      return { rows, day1: day(first), day2: day(first + 86_400_000), words1: words.format(first), words2: words.format(first + 86_400_000) };
+    });
+    const { rows: r, day1, day2, words1, words2 } = await readRows();
+    expect(Object.keys(r).join() === "1,2,3,4,5,6,7,8", `1.1.202 bubbles: every message is a row: ${Object.keys(r)}`);
+    expect(r[1].me && r[1].first && r[1].last && r[1].who === null && !r[1].face && r[1].time !== null && !r[1].markdown && r[1].label === "나",
+      `1.1.202 bubbles: the person's words are one bubble with no name and no face, drawn as typed: ${JSON.stringify(r[1])}`);
+    expect(r[1].right <= 40 && r[1].left >= 200, `1.1.202 bubbles: the person's bubble stands on the right: ${JSON.stringify(r[1])}`);
+    expect(!r[2].me && r[2].first && !r[2].last && r[2].who === "기획봇" && r[2].face && r[2].time === null && r[2].ref === null && r[2].label === "기획봇",
+      `1.1.202 bubbles: a bot's first bubble of a run carries its face and name and no time: ${JSON.stringify(r[2])}`);
+    expect(r[2].left >= 50 && r[2].left <= 80 && r[2].right >= 100, `1.1.202 bubbles: a bot's bubble stands on the left beside its face: ${JSON.stringify(r[2])}`);
+    expect(!r[3].first && r[3].last && r[3].who === null && !r[3].face && r[3].time !== null && r[3].stamp !== null && r[3].ref === null && r[3].left === r[2].left,
+      `1.1.202 bubbles: the next bubble of the run keeps the face and name once, shows the time once and lines up under the first: ${JSON.stringify(r[3])}`);
+    expect(r[4].peer && r[4].first && r[4].last && r[4].who === "디자이너" && r[4].face && r[4].pill === "릴레이 1/2" && r[4].ref === "↩ 기획봇에게",
+      `1.1.202 bubbles: a relay starts its own bubble, counts itself and says whom it follows: ${JSON.stringify(r[4])}`);
+    expect(r[5].me && r[5].first && r[5].last && r[5].time !== null, `1.1.202 bubbles: the person's second line stands alone after a bot spoke: ${JSON.stringify(r[5])}`);
+    expect(r[6].first && r[6].who === "기획봇" && r[6].ref === "↩ 나에게", `1.1.202 bubbles: a late reply says whom it answers: ${JSON.stringify(r[6])}`);
+    expect(r[2].ref === null && r[3].ref === null, "1.1.202 bubbles: a reply to the line right above it does not repeat whom it answers");
+    expect(r[1].date === day1 && r[7].date === day2 && r[1].dateWords === words1 && r[7].dateWords === words2
+      && Object.entries(r).filter(([, row]) => row.date).map(([seq]) => seq).join() === "1,7",
+      `1.1.202 bubbles: each day is said once, before its first row: ${JSON.stringify({ day1, day2, words1, words2, dates: Object.entries(r).map(([seq, row]) => [seq, row.date]) })}`);
+    expect(r[7].me && r[7].first && r[7].last, "1.1.202 bubbles: a new day starts a new run");
+    expect(r[8].note && r[8].noteWho === "기획봇" && r[8].noteWords === "이 차례는 돌지 않았습니다. 봇의 CLI가 시작하지 못했거나 답하지 않았습니다."
+      && Math.abs(r[8].centre) <= 24 && r[8].label === "기획봇",
+      `1.1.202 bubbles: a turn that did not run is a note in the middle of the room, naming its bot: ${JSON.stringify(r[8])}`);
+    expect(r[2].markdown && r[2].items === 2 && r[2].strong === "두 단계" && r[2].code === "최대 2번",
+      `1.1.202 bubbles: a bot's words are read as markdown inside the bubble: ${JSON.stringify(r[2])}`);
+
+    // The words around a row follow the person's language: the answer, the day, the time.
+    await setLocale("en");
+    await page.locator('#transcript-items .bots-msg[data-seq="4"] .bots-reply-ref').waitFor();
+    const en = await catalogWords("en");
+    const inEnglish = (await readRows()).rows;
+    const answers = (name) => en["bots.replyTo"].replace("{{name}}", name);
+    expect(inEnglish[4].ref === answers("기획봇") && inEnglish[6].ref === answers(en["bots.youLabel"]),
+      `1.1.202 bubbles: the answer line follows the language: ${inEnglish[4].ref} / ${inEnglish[6].ref}`);
+    expect(inEnglish[1].dateWords !== words1 && /March/.test(inEnglish[1].dateWords), `1.1.202 bubbles: the day follows the language: ${inEnglish[1].dateWords}`);
+    await setLocale("ko");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "bubbles: bubbles are drawn by tokens and read in both themes", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    const readColours = () => page.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 1;
+      const paint = canvas.getContext("2d", { willReadFrequently: true });
+      const flatten = (layers) => {
+        paint.clearRect(0, 0, 1, 1);
+        paint.fillStyle = "#808080";
+        paint.fillRect(0, 0, 1, 1);
+        for (const layer of layers) {
+          paint.fillStyle = layer;
+          paint.fillRect(0, 0, 1, 1);
+        }
+        return [...paint.getImageData(0, 0, 1, 1).data].slice(0, 3);
+      };
+      const ground = (node) => {
+        const layers = [];
+        for (let at = node; at; at = at.parentElement) layers.unshift(getComputedStyle(at).backgroundColor);
+        return layers;
+      };
+      const luminance = ([r, g, b]) => {
+        const lin = (c) => ((c / 255) <= 0.03928 ? (c / 255) / 12.92 : (((c / 255) + 0.055) / 1.055) ** 2.4);
+        return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+      };
+      const ratio = (a, b) => {
+        const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+        return (hi + 0.05) / (lo + 0.05);
+      };
+      const measure = (selector) => {
+        const bubble = document.querySelector(selector);
+        const words = bubble.querySelector(".bots-msg-text");
+        const back = flatten(ground(bubble));
+        const ink = flatten([...ground(bubble), getComputedStyle(words).color]);
+        return { own: getComputedStyle(bubble).backgroundColor, ratio: Math.round(ratio(ink, back) * 10) / 10 };
+      };
+      const token = (name) => {
+        const probe = document.createElement("i");
+        probe.style.background = `var(${name})`;
+        document.body.appendChild(probe);
+        const colour = getComputedStyle(probe).backgroundColor;
+        probe.remove();
+        return colour;
+      };
+      return {
+        mine: measure('#transcript-items .bots-msg[data-seq="1"] .bots-bubble'),
+        theirs: measure('#transcript-items .bots-msg[data-seq="2"] .bots-bubble'),
+        solid: token("--signal-you-solid"),
+        raised: token("--surface-raised"),
+      };
+    });
+    for (const theme of ["dark", "light"]) {
+      await setTheme(theme);
+      await frames(2);
+      const c = await readColours();
+      expect(c.mine.ratio >= 4.5 && c.theirs.ratio >= 4.5, `1.1.202 bubbles: the words read at 4.5:1 or better on both bubbles in the ${theme} theme: ${JSON.stringify(c)}`);
+      expect(c.mine.own === c.solid && c.theirs.own === c.raised,
+        `1.1.202 bubbles: the person's bubble is the you-solid token and a bot's the raised-surface token in the ${theme} theme: ${JSON.stringify(c)}`);
+    }
+    await setTheme("dark");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "bubbles: a long reply is kept whole, with no folding", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    const lines = Array.from({ length: 14 }, (_, n) => `${n + 1}번째 줄입니다.`);
+    await tell(said(30, lines.join("\n\n")));
+    const row = page.locator('#transcript-items .bots-msg[data-seq="30"]');
+    await row.waitFor();
+    await frames(3);
+    const long = await row.evaluate((node) => {
+      const bubble = node.querySelector(".bots-bubble");
+      const words = node.querySelector(".bots-msg-text");
+      const style = getComputedStyle(words);
+      return {
+        height: Math.round(bubble.getBoundingClientRect().height),
+        paragraphs: words.querySelectorAll("p").length,
+        maxHeight: style.maxHeight,
+        overflowY: style.overflowY,
+        clamp: style.webkitLineClamp,
+        clipped: words.scrollHeight > words.clientHeight + 1,
+        folds: node.querySelectorAll("button, summary, details, [aria-expanded]").length,
+        last: words.querySelector("p:last-child")?.textContent,
+      };
+    });
+    expect(long.paragraphs === 14 && long.last === "14번째 줄입니다." && long.height >= 14 * 18 && long.maxHeight === "none" && long.overflowY === "visible"
+      && long.clamp === "none" && !long.clipped && long.folds === 0,
+      `1.1.202 bubbles: fourteen lines are all there, none folded or clipped: ${JSON.stringify(long)}`);
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "bubbles: a turn being written is a bubble that its reply replaces", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    expect(!await live.evaluate((node) => node.closest("[aria-live], [role=status], [role=log]") !== null) && await live.isHidden(),
+      "1.1.202 live: the bubble of a turn is no live region (it changes every tick), and hidden while no turn is on");
+
+    // The turn starts: the bot's own bubble, with dots until it has said something.
+    await tell(writing());
+    await live.waitFor();
+    const waiting = await live.evaluate((node) => ({
+      dots: node.querySelectorAll(".bots-bubble.is-waiting .bots-typing-dot").length,
+      name: node.querySelector("#live-stream-sender")?.textContent ?? null,
+      face: node.querySelector(".bot-avatar") !== null,
+      label: node.querySelector(".sr-only")?.textContent ?? null,
+      hiddenDots: [...node.querySelectorAll(".bots-typing-dot")].every((dot) => dot.getAttribute("aria-hidden") === "true"),
+      spokenAs: node.getAttribute("aria-label"),
+    }));
+    expect(waiting.dots === 3 && waiting.name === "기획봇" && waiting.face && waiting.label === "기획봇 쓰는 중…" && waiting.hiddenDots && waiting.spokenAs === "기획봇",
+      `1.1.202 live: a turn with nothing said yet is a bubble of dots that says who is writing: ${JSON.stringify(waiting)}`);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    expect(await live.locator(".bots-typing-dot").first().evaluate((dot) => getComputedStyle(dot).animationName) === "none", "1.1.202 live: the dots stand still for a person who asks for less motion");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    for (const locale of ["ja", "es", "zh", "en"]) {
+      await setLocale(locale);
+      const want = (await catalogWords(locale))["bots.writingNamed"].replace("{{name}}", "기획봇");
+      await page.waitForFunction((words) => document.querySelector("#live-stream-banner .sr-only")?.textContent === words, want);
+    }
+    await setLocale("ko");
+    await live.locator(".bots-typing-dot").first().waitFor();
+
+    // Its first words: the dots go and the words are drawn as markdown, in the same bubble.
+    await tell(writing("첫 번째 **줄**을 쓰는 중"));
+    await live.locator("strong", { hasText: "줄" }).waitFor();
+    expect(await live.locator(".is-waiting").count() === 0 && await live.locator("#live-stream-text").textContent() === "첫 번째 줄을 쓰는 중"
+      && await live.locator("#live-stream-sender").textContent() === "기획봇" && await live.locator(".bots-msg-time").count() === 0,
+      "1.1.202 live: the first words replace the dots in the same bubble, with the bot's name and no time yet");
+
+    // More words: it grows below the last row and stays in view for a reader at the end.
+    const grown = "첫 번째 **줄**을 쓰는 중입니다.\n\n" + Array.from({ length: 8 }, (_, n) => `- 항목 ${n + 1}`).join("\n");
+    await tell(writing(grown));
+    await live.locator("li").nth(7).waitFor();
+    await frames(3);
+    const place = await page.evaluate(() => {
+      const view = document.getElementById("transcript-viewport").getBoundingClientRect();
+      const bubble = document.getElementById("live-stream-banner").getBoundingClientRect();
+      const lastRow = [...document.querySelectorAll("#transcript-items .bots-msg")].at(-1).getBoundingClientRect();
+      const box = document.getElementById("transcript-viewport");
+      return {
+        below: bubble.top >= lastRow.bottom - 1,
+        inView: bubble.top >= view.top && bubble.bottom <= view.bottom + 1,
+        gap: Math.round(box.scrollHeight - box.scrollTop - box.clientHeight),
+      };
+    });
+    expect(place.below && place.inView && place.gap <= 2, `1.1.202 live: the growing bubble stands below the last row and the reader at the end is carried with it: ${JSON.stringify(place)}`);
+
+    // The reply is the message that ends the turn: it replaces the bubble in one frame, and is there once.
+    const frameLog = await page.evaluate(async (event) => {
+      const bubble = document.getElementById("live-stream-banner");
+      const seen = [];
+      let stop = false;
+      const look = () => {
+        seen.push([!bubble.hidden, document.querySelector('#transcript-items .bots-msg[data-seq="31"]') !== null]);
+        if (!stop) requestAnimationFrame(look);
+      };
+      requestAnimationFrame(look);
+      window.__TEST_STATE__.deltaListener(event);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      stop = true;
+      return seen;
+    }, said(31, "첫 번째 **줄**을 쓰는 중입니다.\n\n" + Array.from({ length: 8 }, (_, n) => `- 항목 ${n + 1}`).join("\n") + "\n\n이상입니다."));
+    expect(frameLog.every(([bubble, row]) => bubble !== row) && frameLog.at(-1)[1] === true && frameLog.some(([bubble, row]) => !bubble && row),
+      `1.1.202 live: the reply and the end of its bubble go out in one frame, never neither and never both: ${JSON.stringify(frameLog)}`);
+    expect(await streamIsGone(live), "1.1.202 live: the bubble is hidden and empty once its reply is there");
+    expect(await page.locator("#transcript-items .bots-msg-text", { hasText: "이상입니다." }).count() === 1, "1.1.202 live: the reply is on the page once");
+    const swapped = await page.locator('#transcript-items .bots-msg[data-seq="31"]').evaluate((node) => ({
+      mine: node.classList.contains("bots-msg-bot"), first: node.classList.contains("is-first"), face: node.querySelector(".bot-avatar") !== null,
+      name: node.querySelector(".bots-msg-who strong")?.textContent,
+    }));
+    expect(swapped.mine && swapped.first && swapped.face && swapped.name === "기획봇", `1.1.202 live: the reply is a bubble like any other: ${JSON.stringify(swapped)}`);
+
+    // A turn the person stopped leaves nothing at all: the bubble goes, no message comes.
+    await tell(writing("지우게 될 말"));
+    await live.locator("#live-stream-text").getByText("지우게 될 말").waitFor();
+    const before = await page.locator("#transcript-items .bots-msg").count();
+    await tell({ kind: "turn_cancelled", bot_id: "bot-research", channel_id: "ch-main", mood: "idle" });
+    await frames(3);
+    expect(await streamIsGone(live) && await page.locator("#transcript-items .bots-msg").count() === before && await page.getByText("지우게 될 말").count() === 0,
+      "1.1.202 live: a stopped turn's bubble leaves, and none of its words stay");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "bubbles: a reader who scrolled up is left where they are, one at the end is carried", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    await page.evaluate(() => {
+      const base = Date.now();
+      for (let n = 0; n < 40; n += 1) {
+        window.__TEST_STATE__.deltaListener({
+          kind: "turn_completed", bot_id: n % 2 ? "bot-research" : "bot-reviewer", channel_id: "ch-main", mood: "responded",
+          message: {
+            seq: 100 + n, channel_id: "ch-main", sender_id: n % 2 ? "bot-research" : "bot-reviewer", kind: "bot",
+            text: `채움 ${n}번\n${"긴 줄 ".repeat(n % 5 * 6)}`, reply_to_seq: null, created_at_ms: base + n * 1000,
+          },
+        });
+      }
+    });
+    await page.locator('#transcript-items .bots-msg[data-seq="139"]').waitFor();
+    await frames(4);
+    const gap = () => page.evaluate(() => {
+      const box = document.getElementById("transcript-viewport");
+      return Math.round(box.scrollHeight - box.scrollTop - box.clientHeight);
+    });
+    const topRow = () => page.evaluate(() => {
+      const view = document.getElementById("transcript-viewport").getBoundingClientRect();
+      const row = [...document.querySelectorAll("#transcript-items .bots-msg")].find((node) => node.getBoundingClientRect().bottom > view.top + 1);
+      return { seq: row.dataset.seq, top: Math.round(row.getBoundingClientRect().top - view.top), scroll: Math.round(document.getElementById("transcript-viewport").scrollTop) };
+    });
+    const where = (seq) => page.evaluate((seq) => {
+      const view = document.getElementById("transcript-viewport").getBoundingClientRect();
+      return Math.round(document.querySelector(`#transcript-items .bots-msg[data-seq="${seq}"]`).getBoundingClientRect().top - view.top);
+    }, seq);
+    expect(await gap() <= 2, `1.1.202 scroll: a window opened on a room starts at its end: ${await gap()}`);
+
+    // The reader goes up to the middle and reads.
+    await page.evaluate(() => {
+      const box = document.getElementById("transcript-viewport");
+      box.scrollTop = (box.scrollHeight - box.clientHeight) / 2;
+    });
+    await frames(4);
+    await page.waitForTimeout(80);
+    const reading = await topRow();
+
+    // A row wholly above them grows (an image arrives, a font loads): they keep their line.
+    const grew = await page.evaluate(() => {
+      const view = document.getElementById("transcript-viewport").getBoundingClientRect();
+      const above = [...document.querySelectorAll("#transcript-items .bots-msg")].reverse().find((node) => node.getBoundingClientRect().bottom <= view.top - 1);
+      if (!above) return null;
+      const filler = document.createElement("div");
+      filler.style.height = "120px";
+      above.appendChild(filler);
+      return above.dataset.seq;
+    });
+    expect(grew !== null, "1.1.202 scroll: a row stands wholly above the reader to grow");
+    await frames(4);
+    await page.waitForTimeout(80);
+    const afterGrowth = await where(reading.seq);
+    expect(Math.abs(afterGrowth - reading.top) <= 2, `1.1.202 scroll: a row growing above the reader does not move what they read: ${reading.top} -> ${afterGrowth}`);
+
+    // Words arrive and a reply is kept while they read: they stay exactly where they are.
+    const scrollBefore = (await topRow()).scroll;
+    await tell(writing("읽는 동안 흐르는 말"));
+    await live.locator("#live-stream-text").getByText("읽는 동안 흐르는 말").waitFor();
+    await tell(writing("읽는 동안 흐르는 말\n\n" + "더 긴 말 ".repeat(40)));
+    await frames(3);
+    const kept = await page.evaluate(() => window.__BOTS_DEBUG__.getMessageCount());
+    await tell(said(200, "읽는 동안 도착한 답"));
+    await page.waitForFunction((count) => window.__BOTS_DEBUG__.getMessageCount() === count + 1, kept);
+    await frames(4);
+    await page.waitForTimeout(80);
+    const staying = await topRow();
+    const stayed = await where(reading.seq);
+    expect(Math.abs(stayed - reading.top) <= 2 && Math.abs(staying.scroll - scrollBefore) <= 2 && await gap() > 100,
+      `1.1.202 scroll: new words and a new reply do not pull a reader who scrolled up: ${JSON.stringify({ reading, stayed, scrollBefore, now: staying.scroll, gap: await gap() })}`);
+
+    // At the end, the reader is carried by every word that comes.
+    await page.evaluate(() => {
+      const box = document.getElementById("transcript-viewport");
+      box.scrollTop = box.scrollHeight;
+    });
+    await frames(4);
+    await page.waitForTimeout(80);
+    expect(await gap() <= 2, `1.1.202 scroll: the reader is at the end: ${await gap()}`);
+    await tell(writing("끝에서 읽는 말"));
+    await live.locator("#live-stream-text").getByText("끝에서 읽는 말").waitFor();
+    for (const lines of [3, 9, 20]) {
+      await tell(writing("끝에서 읽는 말\n\n" + Array.from({ length: lines }, (_, n) => `- 줄 ${n + 1}`).join("\n")));
+      await live.locator("li").nth(lines - 1).waitFor();
+      await frames(3);
+      expect(await gap() <= 2, `1.1.202 scroll: a bubble growing to ${lines} lines carries the reader at the end with it: ${await gap()}`);
+    }
+    await tell(said(201, "끝에서 받은 답"));
+    await page.locator('#transcript-items .bots-msg[data-seq="201"]').waitFor();
+    await frames(4);
+    await page.waitForTimeout(80);
+    expect(await gap() <= 2 && await streamIsGone(live), `1.1.202 scroll: and the reply that ends it is at the end too: ${await gap()}`);
+  }, scene);
+}
+
+/* The conversation scene as two pictures, dark and light, in Korean: two days of talk in bubbles, a turn being written,
+ * rooms named in Korean with one unread. `BOTS_SHOTS_ONLY=<name>` takes only these, as <name>-dark-ko.png and
+ * <name>-light-ko.png, so one build's window can be set beside another's. */
+async function shootConversation(page, baseUrl, name) {
+  await stageB2Case(page, baseUrl, "the conversation scene, in pictures", async () => {
+    // Tall enough for the whole scene to be seen at once.
+    await page.setViewportSize({ width: 1440, height: 1120 });
+    await page.locator('#transcript-items .bots-msg-text').last().waitFor();
+    await page.evaluate(() => {
+      const tell = window.__TEST_STATE__.deltaListener;
+      tell({
+        kind: "peer_reply", bot_id: "bot-reviewer", channel_id: "ch-3f9a7c10",
+        message: { seq: 7001, channel_id: "ch-3f9a7c10", sender_id: "bot-reviewer", kind: "bot", text: "시안을 올렸어요.", reply_to_seq: null, created_at_ms: Date.now() },
+      });
+      tell({
+        kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working",
+        live_text: "다시 정리해 볼게요.\n\n1. **요구 사항**을 읽고\n2. 화면 구성을 비교해요",
+      });
+    });
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.waitForTimeout(300);
+    for (const theme of ["dark", "light"]) {
+      await page.evaluate((theme) => {
+        window.__TEST_STATE__.settings.theme = theme;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
+      }, theme);
+      await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme && document.documentElement.lang === "ko", theme);
+      await page.waitForTimeout(250);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), fullPage: false });
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }, "&bubbles");
+}
+
+/* What the backend says of a turn that offered the person only a wider allow than once: nothing was allowed. */
+const NO_ONE_TIME_ALLOW = "bot `bot-research` could not be allowed: the request offers no one-time allow";
+const NO_ONE_TIME_ALLOW_KO = "이 도구가 한 번만 허용하는 선택지를 주지 않아, 안전을 위해 아무것도 허용하지 않고 이 차례를 멈췄습니다.";
+
+/* A reply of `size` characters in Markdown, as a long answer is: headings, a numbered and a bulleted list, a table,
+ * a link, a code fence and Korean sentences, cut at `size`. */
+function longMarkdownReply(size) {
+  const section = (n) => [
+    `## ${n}단계 점검 결과`,
+    "",
+    `이 단계에서는 **${n}번째 모듈**의 *동작*을 확인했고 \`cfg_${n}\` 값은 [문서](https://example.com/docs/${n})에 적었습니다. 한국어 문장이 길게 이어져도 줄바꿈과 단락이 자연스럽게 읽혀야 하므로, 이 문단은 일부러 여러 문장으로 씁니다. 두 번째 문장은 원인을 설명하고, 세 번째 문장은 다음 할 일을 정리합니다.`,
+    "",
+    `1. 입력을 읽고 검증합니다 (${n}-1)`,
+    `2. 결과를 계산하고 기록합니다 (${n}-2)`,
+    `3. 실패하면 이유를 사람의 말로 알립니다 (${n}-3)`,
+    "",
+    `- 확인한 파일: \`src/module_${n}.rs\``,
+    "- 남은 위험: 낮음, 다음 단계에서 다시 봅니다",
+    `- 담당: 봇 ${n}`,
+    "",
+    "| 항목 | 값 | 비고 |",
+    "| --- | --- | --- |",
+    `| 지연 시간 | ${n * 3} ms | 허용 범위 |`,
+    `| 메모리 | ${n * 7} MB | 기준 이하 |`,
+    "| 오류 | 0 | 없음 |",
+    "",
+    "```rust",
+    `fn step_${n}(input: &str) -> Result<usize, String> {`,
+    "    let words = input.split_whitespace().count();",
+    '    if words == 0 { return Err("빈 입력".to_string()); }',
+    `    Ok(words * ${n})`,
+    "}",
+    "```",
+    "",
+  ].join("\n");
+  let out = "# 점검 보고서\n\n";
+  for (let n = 1; out.length < size; n += 1) out += section(n);
+  return out.slice(0, size);
+}
+
+/* Slice-1 review (1.1.202): the next bot's reply is stopped without a red failure, a turn refused for a wide allow says
+ * why, a card refused mid-turn leaves the Stop button, and a turn being written is told once when it starts and once
+ * when it ends instead of on every tick, however long its reply grows. */
+async function checkSliceOneReview(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const stop = page.locator("#btn-stop-turn");
+  const info = page.locator("#last-compile-info");
+  const pill = page.locator("#relay-status-pill");
+  const live = page.locator("#live-stream-banner");
+  const status = page.locator("#live-stream-status");
+  const frames = (count = 2) => page.evaluate((count) => new Promise((resolve) => {
+    const next = (left) => (left === 0 ? resolve() : requestAnimationFrame(() => next(left - 1)));
+    next(count);
+  }), count);
+  const tell = (event) => page.evaluate((event) => window.__TEST_STATE__.deltaListener(event), event);
+  const writing = (live_text, bot_id = "bot-research") => ({ kind: "turn_streaming", bot_id, channel_id: "ch-main", mood: "working", ...(live_text ? { live_text } : {}) });
+  const request = (id, kind, extra = {}) => ({
+    kind: "approval_requested", bot_id: "bot-research", channel_id: "ch-main", mood: "waiting",
+    approval: { id, bot_id: "bot-research", channel_id: "ch-main", tool: "Bash", summary: "테스트를 실행합니다", created_at_ms: Date.now(), status: "pending", kind, questions: [], ...extra },
+  });
+  const catalogs = Object.fromEntries(await Promise.all(["en", "es", "ja", "zh"].map(async (locale) => [locale, await catalogWords(locale)])));
+  const setLocale = async (locale) => {
+    await page.evaluate((locale) => {
+      window.__TEST_STATE__.settings.locale = locale;
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+    }, locale);
+    await page.locator(`html[lang="${locale}"]`).waitFor();
+    await page.waitForFunction((words) => document.getElementById("btn-toggle-inspector").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
+  };
+  const pillNow = () => pill.evaluate((el) => ({ text: el.textContent.trim(), state: el.dataset.state ?? null }));
+  // What the status region is told, one entry for each change of its words, however many come in one frame.
+  const watchTold = () => page.evaluate(() => {
+    const region = document.getElementById("live-stream-status");
+    window.__told = [];
+    new MutationObserver((records) => {
+      for (const record of records) window.__told.push(record.addedNodes[0]?.data ?? "");
+    }).observe(region, { childList: true, characterData: true, subtree: true });
+  });
+  const toldSince = () => page.evaluate(() => window.__told.splice(0));
+  const toldAs = (got, want, what) => expect(JSON.stringify(got) === JSON.stringify(want),
+    `slice-1 review 5 (${what}): told ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`);
+  const startOf = (name) => `${name} 쓰는 중…`;
+  const doneOf = (name) => `${name}의 응답이 도착했습니다`;
+  const stoppedOf = (name) => `${name}의 응답을 중지했습니다`;
+
+  await stageB2Case(page, baseUrl, "Stop on the next bot's reply ends it without a red failure", async () => {
+    await page.evaluate(() => { window.__TEST_STATE__.holdPeerReply = true; });
+    await page.locator("#btn-peer-relay").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.pendingPeer);
+    const peer = await page.evaluate(() => window.__TEST_STATE__.lastPeerArgs.speaker_bot_id);
+    await tell(writing("이어서 쓰는 중", peer));
+    await stop.waitFor();
+    await stop.click();
+    await info.filter({ hasText: "응답을 중지했습니다" }).waitFor().catch(() => {});
+    await frames(3);
+    const after = await pillNow();
+    expect(after.state === null && after.text === "봇 간 연쇄 응답 최대 2회 제한",
+      `slice-1 review 3: stopping the next bot's reply must leave the relay rule on the pill, not a failure: ${JSON.stringify(after)}`);
+    expect(/응답을 중지했습니다/.test(await info.textContent()) && !(await info.textContent()).includes(GENERIC_FAILURE),
+      `slice-1 review 3: the stop is said as a stop: ${JSON.stringify(await info.textContent())}`);
+    const calls = await page.evaluate(() => window.__TEST_STATE__.cancelCalls ?? []);
+    expect(calls.length === 1 && calls[0].bot_id === peer && calls[0].hand === "person", `slice-1 review 3: one person-only stop naming the peer: ${JSON.stringify(calls)}`);
+    expect(await stop.isHidden(), "slice-1 review 3: the stop button leaves with the turn");
+  });
+
+  await stageB2Case(page, baseUrl, "a turn refused for a wide allow says why, in every language", async () => {
+    for (const locale of ["ko", "en", "es", "ja", "zh"]) {
+      await setLocale(locale);
+      const want = locale === "ko" ? NO_ONE_TIME_ALLOW_KO : catalogs[locale]["bots.errNoOneTimeAllow"];
+      const generic = locale === "ko" ? GENERIC_FAILURE : catalogs[locale]["bots.errGeneric"];
+      expect(Boolean(want?.trim()), `slice-1 review 4 (${locale}): the catalog has a sentence for it`);
+      await page.evaluate((words) => { window.__TEST_STATE__.nextSendError = words; }, NO_ONE_TIME_ALLOW);
+      await composer.fill("권한이 필요한 일을 해 주세요");
+      await send.click();
+      await page.waitForFunction((words) => document.getElementById("last-compile-info").textContent.includes(words), want).catch(() => {});
+      const shown = (await info.textContent()).trim();
+      expect(shown.endsWith(want) && !shown.includes(generic) && !/could not be allowed/.test(shown),
+        `slice-1 review 4 (${locale}): the refusal is told as ${JSON.stringify(want)}, not the generic retry: ${JSON.stringify(shown)}`);
+      expect(await composer.inputValue() === "권한이 필요한 일을 해 주세요", `slice-1 review 4 (${locale}): the person's words are given back`);
+    }
+    await setLocale("ko");
+    await page.evaluate((words) => { window.__TEST_STATE__.peerReplyFailure = words; }, NO_ONE_TIME_ALLOW);
+    await page.locator("#btn-peer-relay").click();
+    await page.waitForFunction((words) => document.getElementById("relay-status-pill").textContent.trim() === words, NO_ONE_TIME_ALLOW_KO).catch(() => {});
+    expect((await pillNow()).text === NO_ONE_TIME_ALLOW_KO, `slice-1 review 4: the relay pill says it too: ${JSON.stringify(await pillNow())}`);
+  });
+
+  await stageB2Case(page, baseUrl, "Stop stays when a card is refused while the turn goes on", async () => {
+    await page.evaluate(() => { Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "working" }); });
+    await composer.fill("승인이 필요한 일을 해 주세요");
+    await send.click();
+    await stop.waitFor();
+    const resolved = () => page.evaluate(() => window.__TEST_STATE__.resolveCalls ?? []);
+
+    await tell(request("a-1", "approval"));
+    const card = page.locator(".bots-approval-card:not(.bots-question-card)").filter({ hasText: "테스트를 실행합니다" });
+    await card.waitFor();
+    expect(await stop.isVisible(), "slice-1 review 7: a turn waiting on a card can be stopped");
+    await card.getByRole("button", { name: "거절", exact: true }).click();
+    await card.waitFor({ state: "detached" });
+    await frames(3);
+    expect(await stop.isVisible() && await stop.isEnabled() && (await resolved()).at(-1)?.decision === "deny",
+      "slice-1 review 7: after 거절 the turn goes on and 중지 stays");
+
+    await tell(writing("거절을 받고 이어서 씁니다"));
+    await tell(request("q-7", "question", {
+      tool: "request_user_input", summary: "request_user_input",
+      questions: [{ id: "ok", header: "", question: "계속할까요?", options: [{ label: "네", description: "" }], other: false }],
+    }));
+    const question = page.locator(".bots-question-card");
+    await question.waitFor();
+    await question.getByRole("button", { name: "답하지 않기", exact: true }).click();
+    await question.waitFor({ state: "detached" });
+    await frames(3);
+    expect(await stop.isVisible() && await stop.isEnabled() && (await resolved()).at(-1)?.decision === "deny",
+      "slice-1 review 7: after 답하지 않기 the turn goes on and 중지 stays");
+
+    await tell(writing("답을 받지 못해도 마무리합니다"));
+    await stop.click();
+    await info.filter({ hasText: "응답을 중지했습니다" }).waitFor();
+    await stop.waitFor({ state: "hidden" });
+  });
+
+  await stageB2Case(page, baseUrl, "a turn is told when it starts and when it ends, never on each tick", async () => {
+    expect(await status.count() === 1 && await status.getAttribute("role") === "status" && await status.getAttribute("aria-live") === "polite"
+      && await status.evaluate((node) => node.classList.contains("sr-only") && node.textContent === ""),
+      "slice-1 review 5: one polite status region, out of sight, says nothing until a turn is on");
+    await page.evaluate(() => {
+      const region = document.getElementById("live-stream-status");
+      window.__told = [];
+      new MutationObserver(() => window.__told.push(region.textContent)).observe(region, { childList: true, characterData: true, subtree: true });
+    });
+    const told = () => page.evaluate(() => window.__told.slice());
+
+    await tell(writing());
+    await live.waitFor();
+    await frames(3);
+    for (let n = 1; n <= 12; n += 1) {
+      await tell(writing(`쓰는 중 ${"단어 ".repeat(n * 4)}`));
+      await frames(1);
+    }
+    expect(JSON.stringify(await told()) === JSON.stringify(["기획봇 쓰는 중…"]),
+      `slice-1 review 5: thirteen ticks are told once, as the start: ${JSON.stringify(await told())}`);
+    expect(await live.evaluate((node) => node.closest("[aria-live], [role=status], [role=log]") === null && !node.hasAttribute("aria-live")),
+      "slice-1 review 5: the bubble that changes on every tick is not a live region");
+
+    await tell({
+      kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded",
+      message: { seq: 501, channel_id: "ch-main", sender_id: "bot-research", kind: "bot", text: "끝났습니다.", reply_to_seq: null, created_at_ms: Date.now() },
+    });
+    await frames(3);
+    expect(JSON.stringify(await told()) === JSON.stringify(["기획봇 쓰는 중…", "기획봇의 응답이 도착했습니다"]),
+      `slice-1 review 5: the reply is told once: ${JSON.stringify(await told())}`);
+
+    await tell(writing("멈출 말"));
+    await frames(2);
+    await tell({ kind: "turn_cancelled", bot_id: "bot-research", channel_id: "ch-main", mood: "idle" });
+    await frames(3);
+    expect(JSON.stringify((await told()).slice(2)) === JSON.stringify(["기획봇 쓰는 중…", "기획봇의 응답을 중지했습니다"]),
+      `slice-1 review 5: a stopped turn is told as a start and a stop: ${JSON.stringify(await told())}`);
+
+    for (const locale of ["en", "es", "ja", "zh"]) {
+      await setLocale(locale);
+      await tell(writing());
+      await frames(2);
+      const want = catalogs[locale]["bots.writingNamed"].replace("{{name}}", "기획봇");
+      expect(await status.textContent() === want, `slice-1 review 5 (${locale}): the start is told in the window's language: ${JSON.stringify(await status.textContent())}`);
+      await tell({ kind: "turn_cancelled", bot_id: "bot-research", channel_id: "ch-main", mood: "idle" });
+      await frames(2);
+      expect(await status.textContent() === catalogs[locale]["bots.turnStopped"].replace("{{bot}}", "기획봇"),
+        `slice-1 review 5 (${locale}): the stop is told in the window's language: ${JSON.stringify(await status.textContent())}`);
+    }
+    await setLocale("ko");
+  }, "&bubbles");
+
+  /* The runtime sets a bot at rest (`bot_mood`, no words) before it sends the reply (`turn_completed`, `peer_reply`,
+   * `routine_completed`) or the stop (`turn_cancelled`), so the rest must neither wipe the region nor stand for the end. */
+  await stageB2Case(page, baseUrl, "a turn is told at its end when the bot rests before its reply, as the runtime sends them", async () => {
+    await watchTold();
+    const rests = (bot_id, mood = "responded") => ({ kind: "bot_mood", bot_id, channel_id: "ch-main", mood, live_text: null, message: null });
+    const stops = (bot_id) => ({ kind: "turn_cancelled", bot_id, channel_id: "ch-main", mood: "idle", live_text: null, message: null });
+    const replies = (kind, bot_id, seq) => ({
+      kind, bot_id, channel_id: "ch-main", mood: "responded", live_text: null,
+      message: { seq, channel_id: "ch-main", sender_id: bot_id, kind: kind === "peer_reply" ? "peer_relay" : "bot", text: `답 ${seq}`, reply_to_seq: null, created_at_ms: Date.now() },
+    });
+
+    for (const [kind, seq] of [["turn_completed", 601], ["peer_reply", 602], ["routine_completed", 603]]) {
+      await tell(writing());
+      await frames(2);
+      await tell(rests("bot-research"));
+      await frames(3);
+      toldAs(await toldSince(), [startOf("기획봇")], `${kind}: the bot at rest says nothing and leaves its start standing`);
+      expect(await streamIsGone(live), `slice-1 review 5 (${kind}): the bubble leaves when the bot rests`);
+      await tell(replies(kind, "bot-research", seq));
+      await frames(3);
+      toldAs(await toldSince(), [doneOf("기획봇")], `${kind}: the reply that follows the rest is told once`);
+    }
+
+    const relay = [
+      writing("", "bot-research"), rests("bot-research"), replies("turn_completed", "bot-research", 611),
+      writing("", "bot-reviewer"), rests("bot-reviewer"), replies("peer_reply", "bot-reviewer", 612),
+    ];
+    const relayed = [startOf("기획봇"), doneOf("기획봇"), startOf("디자이너"), doneOf("디자이너")];
+    for (const event of relay) {
+      await tell(event);
+      await frames(2);
+    }
+    toldAs(await toldSince(), relayed, "two bots one after the other, a frame between events");
+    await page.evaluate((events) => events.forEach((event) => window.__TEST_STATE__.deltaListener(event)), relay.map((event) => (
+      event.message ? { ...event, message: { ...event.message, seq: event.message.seq + 10 } } : event)));
+    await frames(3);
+    toldAs(await toldSince(), relayed, "two bots one after the other, every event in one frame");
+
+    for (const [order, events] of [
+      ["the stop and then the rest", [stops("bot-research"), rests("bot-research", "idle")]],
+      ["the rest and then the stop", [rests("bot-research", "idle"), stops("bot-research")]],
+    ]) {
+      await tell(writing());
+      await frames(2);
+      for (const event of events) {
+        await tell(event);
+        await frames(2);
+      }
+      toldAs(await toldSince(), [startOf("기획봇"), stoppedOf("기획봇")], `${order}: a stopped turn is told as a stop, and the idle after it wipes nothing`);
+      expect(await streamIsGone(live), `slice-1 review 5 (${order}): the stopped turn's bubble is gone`);
+    }
+  }, "&bubbles");
+
+  /* The person's call can end before the frame that draws the reply's events: it must not wipe what they are about to say. */
+  await stageB2Case(page, baseUrl, "a send that ends before the frame of its reply's events leaves the end to be told", async () => {
+    await page.evaluate(() => { Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "working" }); });
+    await watchTold();
+    await composer.fill("답이 프레임보다 먼저 끝나는 차례");
+    await send.click();
+    await live.getByText("응답을 쓰는 중", { exact: true }).waitFor();
+    const ended = await page.evaluate(async () => {
+      const state = window.__TEST_STATE__;
+      const real = window.requestAnimationFrame;
+      const held = [];
+      window.requestAnimationFrame = (run) => held.push(run);
+      try {
+        const at = Date.now();
+        state.deltaListener({ kind: "bot_mood", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", live_text: null, message: null });
+        state.deltaListener({
+          kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", live_text: null,
+          message: { seq: at, channel_id: "ch-main", sender_id: "bot-research", kind: "bot", text: "마쳤습니다.", reply_to_seq: null, created_at_ms: at },
+        });
+        state.pendingSend.resolve();
+        // The room's send lock lifts when the call ends; Send itself waits on the mood, which is drawn with the frame.
+        for (let n = 0; n < 200 && document.getElementById("btn-peer-relay").disabled; n += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+        return !document.getElementById("btn-peer-relay").disabled && held.length > 0;
+      } finally {
+        window.requestAnimationFrame = real;
+        for (const run of held) real(run);
+      }
+    });
+    expect(ended, "slice-1 review 5: the send ended while the frame of its reply's events was still to come");
+    await frames(3);
+    toldAs(await toldSince(), [startOf("기획봇"), doneOf("기획봇")], "a send that ends first still lets its reply be told");
+    expect(await streamIsGone(live), "slice-1 review 5: and the bubble is gone");
+  });
+
+  /* The person's Stop ends the held send as an error (`turn_cancelled`); the stop is told once, whichever call ends first. */
+  await stageB2Case(page, baseUrl, "the person's Stop on a send is told as a stop whichever call ends first", async () => {
+    await page.evaluate(() => { Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "working" }); });
+    await watchTold();
+    await composer.fill("멈출 차례");
+    await send.click();
+    await stop.waitFor();
+    await stop.click();
+    await info.filter({ hasText: "응답을 중지했습니다" }).waitFor();
+    await stop.waitFor({ state: "hidden" });
+    await frames(3);
+    toldAs(await toldSince(), [startOf("기획봇"), stoppedOf("기획봇")], "the Stop button on a send is told as a start and a stop");
+    expect(await streamIsGone(live), "slice-1 review 5: and the stopped turn's bubble is gone");
+
+    // A send that ends as a stop with no event sent for it, before any Stop of this window answers: the call tells it.
+    await page.evaluate(() => { Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "working" }); });
+    await composer.fill("다른 곳에서 멈춘 차례");
+    await send.click();
+    await live.getByText("응답을 쓰는 중", { exact: true }).waitFor();
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject("turn_cancelled"));
+    await page.locator("#btn-peer-relay:not([disabled])").waitFor();
+    await frames(3);
+    toldAs(await toldSince(), [startOf("기획봇"), stoppedOf("기획봇")], "a send that ends as a stop is told as a stop, not wiped");
+    expect(await streamIsGone(live), "slice-1 review 5: and that bubble is gone too");
+  });
+
+  await stageB2Case(page, baseUrl, "one streaming tick of a 20,000-character reply", async () => {
+    const reply = longMarkdownReply(20_000);
+    expect(reply.length === 20_000, "slice-1 review 5: the measured reply is 20,000 characters");
+    await tell(writing(reply.slice(0, 19_000)));
+    await frames(3);
+    // A tick is the frame that draws one `turn_streaming`: the window's own work for it, then the page's layout.
+    const costs = await page.evaluate(async ({ reply, count, step }) => {
+      const next = () => new Promise((resolve) => requestAnimationFrame(resolve));
+      const out = [];
+      for (let n = 1; n <= count; n += 1) {
+        let start = 0;
+        const began = new Promise((resolve) => requestAnimationFrame(() => { start = performance.now(); resolve(); }));
+        window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working", live_text: reply.slice(0, 19_000 + n * step) });
+        const ended = new Promise((resolve) => requestAnimationFrame(() => {
+          void document.body.offsetHeight;
+          out.push(performance.now() - start);
+          resolve();
+        }));
+        await Promise.all([began, ended]);
+        await next();
+      }
+      return out;
+    }, { reply, count: 40, step: 25 });
+    const sorted = costs.slice().sort((a, b) => a - b);
+    const median = (sorted[19] + sorted[20]) / 2;
+    const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
+    console.log(`BOTS_TICK_20K ticks=${costs.length} chars=20000 median=${median.toFixed(2)}ms p95=${p95.toFixed(2)}ms max=${sorted.at(-1).toFixed(2)}ms`);
+    expect(await live.locator("h3").count() > 5 && await live.locator("table").count() > 0, "slice-1 review 5: the measured bubble shows the Markdown, drawn as it is");
+  }, "&bubbles");
+}
+
 async function checkStageC2Endpoint(page, baseUrl) {
   const modal = page.locator("#bot-modal");
   const local = page.getByRole("option", { name: /^로컬 봇/ });
@@ -637,7 +2446,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
     await page.click("#btn-edit-bot");
     await page.fill("#form-endpoint-key", "sk-typed-by-a-script");
     await page.locator("#bot-form").dispatchEvent("submit");
-    await modal.locator("#modal-error").filter({ hasText: "Synthetic event cannot perform person-only action" }).waitFor();
+    await modal.locator("#modal-error").filter({ hasText: NEEDS_PERSON }).waitFor();
     assert(await count("bots_update") === 0 && (await keyCalls()).length === 0, "a script's save sends neither the bot nor its key");
     await page.locator("#btn-clear-endpoint-key").dispatchEvent("click");
     assert((await keyCalls()).length === 0 && await page.locator("#endpoint-key-saved").isVisible(), "a script's click on the form must not remove the key");
@@ -717,7 +2526,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
 
   await c2Case("a script cannot make or change a bot, an account bot included", async () => {
     await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
-    const refused = modal.locator("#modal-error").filter({ hasText: "Synthetic event cannot perform person-only action" });
+    const refused = modal.locator("#modal-error").filter({ hasText: NEEDS_PERSON });
     await page.click("#btn-new-bot");
     assert(await page.inputValue("#form-provider") !== "zo_endpoint", "the new form starts on an account provider");
     await page.fill("#form-bot-id", "bot-by-script");
@@ -801,7 +2610,7 @@ async function checkMobileQueue(page, baseUrl) {
       const tray = page.locator("#queue-tray");
       await tray.waitFor();
       await tray.scrollIntoViewIfNeeded();
-      const usage = tray.getByText("대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.", { exact: true });
+      const usage = page.getByText("대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.", { exact: true });
       await tray.getByText("대기 줄 2/5", { exact: true }).waitFor();
       await tray.getByText("재시작으로 멈춤 — 자동 실행 안 함", { exact: true }).first().waitFor();
       assert(await usage.isVisible(), "the usage notice is drawn with the tray");
@@ -812,7 +2621,7 @@ async function checkMobileQueue(page, baseUrl) {
         };
         return {
           tray: inView(document.getElementById("queue-tray").querySelector(".bots-queue-head")),
-          usage: inView(document.querySelector("#queue-tray .bots-queue-usage")),
+          usage: inView(document.getElementById("queue-usage")),
           overflow: document.documentElement.scrollWidth - window.innerWidth,
           stage: document.querySelector(".bots-stage").scrollWidth - document.querySelector(".bots-stage").clientWidth,
         };
@@ -829,7 +2638,7 @@ async function checkMobileQueue(page, baseUrl) {
 }
 
 async function main() {
-  await checkBotsCatalogs();
+  if (!process.env.BOTS_SHOTS_ONLY) await checkBotsCatalogs();
   await mkdir(SCREENSHOT_DIR, { recursive: true });
   const chromium = await loadChromium();
 
@@ -1014,6 +2823,46 @@ async function main() {
       state.nextQueueId = 0;
       state.emitQueueUpdate = (bot_id) => state.deltaListener({ kind: "queue_updated", bot_id, queued_messages: structuredClone(state.bootstrap.queued_messages) });
     }
+    if (stageB2 && query.has("audit")) {
+      // The audit scene (12-09): an account whose name repeats its address, two bots that share a display name,
+      // and no waiting messages or relays.
+      const [, reviewer] = state.bootstrap.registry.bots;
+      Object.assign(state.bootstrap.accounts[1], { label: "dev@example.com · dev@example.com's Organization", short_id: "a…27-0" });
+      state.bootstrap.registry.bots.push({ ...reviewer, id: "twin", summary: "같은 이름을 가진 다른 봇입니다." });
+      state.bootstrap.moods.twin = "idle";
+      state.bootstrap.queued_messages = [];
+      state.bootstrap.pending_relays = [];
+    }
+    if (stageB2 && query.has("chrome")) {
+      // The chrome scene (12-09): a bot on the single-login wire beside the fixture's Claude and Codex ones.
+      const [, reviewer] = state.bootstrap.registry.bots;
+      state.bootstrap.registry.bots.push({ ...reviewer, id: "agy-bot", name: "슬롯 봇", summary: "로그인 하나를 나눠 씁니다.", binding: { provider: "antigravity", account_id: null, model: "gemini-3", effort: null } });
+      state.bootstrap.moods["agy-bot"] = "idle";
+    }
+    if (stageB2 && query.has("bubbles")) {
+      // The bubbles scene (1.1.202): two days of talk - a question and its answer in two parts, a relay, a late reply,
+      // a turn that did not run - in rooms the person named in Korean.
+      const at = Date.UTC(2026, 2, 3, 12, 10, 0);
+      const say = (seq, sender_id, kind, text, created_at_ms, reply_to_seq = null) =>
+        ({ seq, channel_id: "ch-main", sender_id, kind, text, reply_to_seq, created_at_ms });
+      state.bootstrap.recent_page.messages = [
+        say(1, "person", "human", "릴레이는 어떻게 이어지나요?", at),
+        say(2, "bot-research", "bot", "**두 단계**로 이어져요:\n\n- 먼저 제가 답하고\n- 다음 봇이 이어 말해요\n\n`최대 2번`까지만요.", at + 30_000, 1),
+        say(3, "bot-research", "bot", "멈추고 싶으면 언제든 누르세요.", at + 90_000),
+        say(4, "bot-reviewer", "peer_relay", "이어서 말할게요. 화면에서는 버튼 하나로 보입니다.", at + 180_000, 3),
+        say(5, "person", "human", "고마워요!", at + 240_000),
+        say(6, "bot-research", "bot", "천만에요.", at + 20 * 60_000, 1),
+        say(7, "person", "human", "내일 이어서 해요", at + 86_400_000),
+        say(8, "bot-research", "turn_failed", "run", at + 86_400_000 + 20_000, 7),
+      ];
+      state.bootstrap.queued_messages = [];
+      state.bootstrap.pending_relays = [];
+      state.bootstrap.channels = ["ch-main", "ch-3f9a7c10", "ch-design"];
+      state.bootstrap.channel_infos = [
+        { id: "ch-3f9a7c10", display_name: "기획 회의방" },
+        { id: "ch-design", display_name: "디자인 리뷰" },
+      ];
+    }
     state.endpointKeys = new Set();
     state.keyCalls = [];
     if (query.has("stage-c2")) {
@@ -1069,7 +2918,7 @@ async function main() {
         if (hand) state.personHeadersSeen.push({ cmd, hand });
         const queueAction = cmd.startsWith("bots_queue_");
         if (queueAction) state.queueCalls.push({ cmd, args, hand });
-        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay" || cmd === "bots_save_docs") {
+        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay" || cmd === "bots_save_docs" || cmd === "bots_cancel_turn" || cmd === "bots_resolve_approval" || cmd === "bots_create_channel") {
           if (hand !== "person") throw { code: "human_hand_required" };
         }
         switch (cmd) {
@@ -1127,6 +2976,15 @@ async function main() {
             if (hand !== "person") throw "human_hand_required";
             if (args.draft.id === "dup-bot") {
               throw new Error("duplicate bot id `dup-bot`");
+            }
+            if (state.nextCreateError) {
+              const failure = state.nextCreateError;
+              state.nextCreateError = null;
+              throw failure;
+            }
+            // What the backend says of an address that is not a full http(s) one (`zo_isolation::validate_base_url`).
+            if (args.draft.custom_endpoint && !/^https?:\/\/[^\s/?#@]+/i.test(args.draft.custom_endpoint.base_url.trim())) {
+              throw "invalid bot endpoint: bot base URL must be HTTP(S) with an explicit host and no credentials, query, or fragment";
             }
             state.createdPayloads.push(args.draft);
             const created = { ...args.draft, created_at_ms: Date.now(), updated_at_ms: Date.now() };
@@ -1288,6 +3146,7 @@ async function main() {
             state.deltaListener({ kind: "relay_stopped", channel_id: args.channel_id });
             return null;
           case "bots_queue_enqueue": {
+            if (state.queueGate) await state.queueGate;
             const items = state.bootstrap.queued_messages.filter((item) => item.bot_id === args.bot_id);
             if (items.length === 5) throw { code: "queue_full", max: 5 };
             const item = { ...args, id: `test-queue-${++state.nextQueueId}`, status: items[0]?.status ?? "pending", created_ms: Date.now() };
@@ -1312,9 +3171,22 @@ async function main() {
           case "bots_delete":
             state.bootstrap.registry.bots = state.bootstrap.registry.bots.filter((bot) => bot.id !== args.bot_id);
             return null;
+          // The backend keeps a room under an id of its own and the typed words as its name; the same words are the same room.
+          case "bots_create_channel": {
+            (state.createChannelCalls ??= []).push({ ...args, hand });
+            if (/[\u0000-\u001f\u007f]/.test(args.name)) throw "invalid channel name: it holds a control character";
+            const name = args.name.trim().replace(/\s+/g, " ");
+            const names = (state.roomNames ??= new Map());
+            const same = [...names].find(([, shown]) => shown === name);
+            const id = /^[a-z0-9][a-z0-9_-]{0,47}$/.test(name) ? name : same ? same[0] : `ch-${(names.size + 1).toString(16).padStart(8, "0")}`;
+            names.set(id, name);
+            return { id, display_name: name };
+          }
           case "bots_channel_page": {
             const messages =
-              args.channel_id === "arch-review" || args.channel_id === "ch-design"
+              args.channel_id === "ch-main"
+                ? structuredClone(state.bootstrap.recent_page.messages)
+                : args.channel_id === "arch-review" || args.channel_id === "ch-design"
                 ? [
                     {
                       seq: 901,
@@ -1326,11 +3198,23 @@ async function main() {
                       created_at_ms: 1700000090000,
                     },
                   ]
-                : structuredClone(state.bootstrap.recent_page.messages);
+                : [];
             return { messages, next_before_offset: null, has_more: false };
           }
           case "bots_peer_reply": {
             state.lastPeerArgs = args;
+            if (state.peerReplyGate) await state.peerReplyGate;
+            // A relay turn that is still being written until the person's Stop ends it (`turn_cancelled`).
+            if (state.holdPeerReply) {
+              state.holdPeerReply = false;
+              try {
+                await new Promise((resolve, reject) => { state.pendingPeer = { resolve, reject }; });
+              } finally {
+                state.pendingPeer = null;
+              }
+            }
+            if (state.peerReplyFailure) throw state.peerReplyFailure;
+            if (state.peerDeny) return { allowed: false, reply_index: null, is_winding_down: false, message: null, deny_reason: state.peerDeny };
             if (state.relayCount >= 2) {
               return { allowed: false, reply_index: null, is_winding_down: false, message: null, deny_reason: "BudgetExhausted" };
             }
@@ -1355,7 +3239,23 @@ async function main() {
           case "bots_take_control":
             return args.active ? "waiting" : "idle";
           case "bots_resolve_approval":
-            return { id: args.approval_id, bot_id: "bot-research", channel_id: "ch-main", tool: "browser", summary: "ok", created_at_ms: Date.now(), status: args.decision };
+            (state.resolveCalls ??= []).push({ ...args, hand });
+            return { id: args.approval_id, bot_id: "bot-research", channel_id: "ch-main", tool: "browser", summary: "ok", created_at_ms: Date.now(), status: args.decision === "allow" ? "allowed" : args.decision, kind: args.answers ? "question" : "approval", questions: [] };
+          // The backend ends the running turn, tells the page the person's own message stands, and the send that
+          // carried it ends as an error the window reads as a stop (`turn_cancelled`).
+          case "bots_cancel_turn": {
+            (state.cancelCalls ??= []).push({ ...args, hand });
+            const held = state.pendingSend ?? state.pendingPeer;
+            if (!held) return false;
+            const at = Date.now();
+            state.deltaListener({
+              kind: "turn_cancelled", bot_id: args.bot_id, channel_id: args.channel_id, mood: "idle",
+              ...(state.pendingSend ? { message: { seq: at, channel_id: args.channel_id, sender_id: "person", kind: "human", text: state.lastSendArgs.text, reply_to_seq: null, created_at_ms: at } } : {}),
+              runtime_budget: state.bootstrap.runtime_budget,
+            });
+            queueMicrotask(() => held.reject("turn_cancelled"));
+            return true;
+          }
           case "bots_routine_save": {
             const rec = {
               spec: args.spec,
@@ -1408,6 +3308,9 @@ async function main() {
               r(null);
             }
             return true;
+          case "open_url":
+            (state.openedUrls ??= []).push(args.url);
+            return null;
           case "open_ide_accounts_settings":
           case "focus_ide_window":
             return null;
@@ -1417,6 +3320,15 @@ async function main() {
       },
     };
   });
+
+  if (process.env.BOTS_SHOTS_ONLY) {
+    await shootConversation(page, baseUrl, process.env.BOTS_SHOTS_ONLY);
+    await browser.close();
+    server.close();
+    if (failed.length > 0) throw new Error(`ASSERTION FAILED (${failed.length}):\n  ${failed.join("\n  ")}`);
+    console.log(`BOTS_SHOTS_OK ${join(SCREENSHOT_DIR, process.env.BOTS_SHOTS_ONLY)}-{dark,light}-ko.png`);
+    return;
+  }
 
   await page.goto(baseUrl, { waitUntil: "networkidle" });
 
@@ -1806,7 +3718,7 @@ async function main() {
   await page.click("#btn-submit-bot");
   await page.waitForFunction(() => !document.getElementById("modal-error").hidden);
   const modalErrText = await page.textContent("#modal-error");
-  assert(modalErrText.includes("duplicate bot id"), `expected inline modal error, got ${modalErrText}`);
+  assert(modalErrText.includes("같은 ID의 봇이 이미 있습니다") && !modalErrText.includes("duplicate bot id"), `audit item 2: a duplicate ID must be told in plain words, got ${modalErrText}`);
 
   await page.fill("#form-bot-id", "bot-architect");
   await page.fill("#form-bot-name", "Architect Bot");
@@ -1878,12 +3790,16 @@ async function main() {
   const relayText2 = await page.textContent("#relay-status-pill");
   await page.click("#btn-peer-relay");
   const relayText3 = await page.textContent("#relay-status-pill");
-  assert(relayText3.includes("BudgetExhausted"), `expected BudgetExhausted on 3rd relay, got ${relayText3}`);
+  expect(relayText3.includes(RELAY_DENY.BudgetExhausted) && !relayText3.includes("BudgetExhausted") && !relayText3.includes("(") && relayText2 !== relayText3, `audit item 2: a refused relay must say why in words, got ${relayText3}`);
+  expect(await page.locator("#relay-status-pill").getAttribute("data-state") === "refused", "audit item 2: a refused relay's pill must carry its refused state");
 
   // Test Shared Rooms switching + @mention chip insertion
-  await page.click('.bots-mention-chip:has-text("@bot-reviewer")');
+  const chipWords = await page.locator(".bots-mention-chip").allTextContents();
+  expect(chipWords.includes("@Research Bot") && chipWords.includes("@Reviewer Bot"), `audit item 7: a mention chip must be the display name, got ${JSON.stringify(chipWords)}`);
+  expect(chipWords.every((words) => !/@bot-|\(bot-/.test(words)), `audit item 7: a mention chip must not show the ID beside the name, got ${JSON.stringify(chipWords)}`);
+  await page.click('.bots-mention-chip:has-text("@Reviewer Bot")');
   const composerAfterChip = await page.inputValue("#composer-input");
-  assert(composerAfterChip.includes("@bot-reviewer "), `mention chip click should insert @bot-reviewer, got ${composerAfterChip}`);
+  assert(composerAfterChip.includes("@Reviewer Bot "), `mention chip click should insert the display name, got ${composerAfterChip}`);
   await page.fill("#composer-input", "");
 
   await page.click('.bots-channel-btn[data-channel-id="arch-review"]');
@@ -1933,10 +3849,7 @@ async function main() {
   const send = page.locator("#btn-send");
   const composer = page.locator("#composer-input");
   const liveBanner = page.locator("#live-stream-banner");
-  const streamIsCleared = () => liveBanner.evaluate((banner) =>
-    banner.hidden && banner.querySelector("#live-stream-text").textContent === "" &&
-      banner.querySelector("#live-stream-sender").textContent === "",
-  );
+  const streamIsCleared = () => streamIsGone(liveBanner);
   const holdResearch = () => page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
   const waitForPendingSend = () => page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
   const waitForSendEnabled = () => page.locator("#btn-send:not([disabled])").waitFor();
@@ -1958,7 +3871,7 @@ async function main() {
   await send.click();
   await waitForPendingSend();
   await reviewer.click();
-  expect(await send.isDisabled() && await send.textContent() === "전송 중...", "A4 #3: switching bots must not unlock a busy room");
+  expect(await send.getAttribute("data-mode") === "queue" && await send.textContent() === "대기 줄에 올리기" && await send.isDisabled(), "A4 #3: switching bots must not unlock a busy room: the one button offers the queue, and waits for a draft");
   await composer.fill("Duplicate keyboard attempt");
   await composer.press("Enter");
   await composer.fill("Duplicate form attempt");
@@ -1979,13 +3892,13 @@ async function main() {
   assert(await page.evaluate(() => Boolean(window.__TEST_STATE__.pendingSend)), "the reviewer must finish before the first bot is released");
 
   await mainRoom.click();
-  expect(await send.isDisabled(), "A4 #3: the room switch alone must restore the busy room's lock");
+  expect(await send.getAttribute("data-mode") === "queue", "A4 #3: the room switch alone must restore the busy room's lock");
   await research.click();
-  assert(await send.isDisabled() && await send.textContent() === "전송 중...", "returning to a busy room must show its sending label");
+  assert(await send.isDisabled() && await send.getAttribute("data-mode") === "queue" && await send.textContent() === "대기 줄에 올리기", "returning to a busy room must show the one button as the queue");
   await send.screenshot({ path: join(SCREENSHOT_DIR, "bots-pending-send.png") });
   await personSets({ theme: "dark", locale: "en", system_locale: "ko" });
   assert(await wears("dark", "en"), "the Bots window must switch to English");
-  assert(await send.isDisabled() && await send.textContent() === "Sending...", "a language change must translate the busy room's sending label");
+  assert(await send.isDisabled() && await send.textContent() === "Add to queue", "a language change must translate the busy room's one button");
   await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
   assert(await wears("dark", "ko"), "the Bots window must switch back to Korean");
   await page.evaluate(() => window.__TEST_STATE__.deltaListener({
@@ -2017,7 +3930,7 @@ async function main() {
     await new Promise(requestAnimationFrame);
   });
   const failure = await page.locator("#last-compile-info").textContent();
-  expect(failure.startsWith("Research Bot — ") && failure.includes("Send failed"), "A4 #2: a failed send must show its bot name and reason in another room");
+  expect(failure.startsWith("Research Bot — ") && failure.includes(GENERIC_FAILURE) && !failure.includes("Send failed"), `A4 #2: a failed send must show its bot name and a plain sentence in another room, got ${failure}`);
   expect(await composer.inputValue() === "", "A4 #2: a failed send must not restore its draft in another room");
   assert(await liveBanner.isVisible(), "a send finishing in the background must not clear the active room's live reply");
   await page.evaluate(async () => {
@@ -2447,8 +4360,17 @@ async function main() {
   await page.setViewportSize({ width: 1440, height: 900 });
   page.setDefaultTimeout(3500);
   await checkStageB2MentionsAndRelay(page, baseUrl);
+  await checkBotMarkdown(page, baseUrl);
+  await checkAuditChat(page, baseUrl);
+  await checkAuditChrome(page, baseUrl);
   await checkStageB2QueueAndRoutines(page, baseUrl);
   await checkStageBDelta(page, baseUrl);
+  await checkRoomNamesAndUnread(page, baseUrl);
+  await checkStopAndQuestions(page, baseUrl);
+  await checkLinksAndFieldRefusals(page, baseUrl);
+  await checkBubbles(page, baseUrl);
+  await checkSliceOneReview(page, baseUrl);
+  await shootConversation(page, baseUrl, "bots-bubbles");
   await checkStageC2Endpoint(page, baseUrl);
   await checkMobileQueue(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);

@@ -26,6 +26,7 @@ const FILES = Object.freeze([
   "bots/bots.js",
   "bots/characters.js",
   "bots/index.html",
+  "bots/markdown.js",
   "bots/virtual-list.js",
   "fonts/Geist-Variable.woff2",
   "fonts/GeistMono-Variable.woff2",
