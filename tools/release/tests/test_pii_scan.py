@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -37,6 +38,7 @@ SCAN = REPO / "tools" / "release" / "pii-scan.py"
 
 _spec = importlib.util.spec_from_file_location("pii_scan", SCAN)
 pii_scan = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = pii_scan
 _spec.loader.exec_module(pii_scan)
 
 # One row per category: what the gate must catch, and what it must forgive.
@@ -654,6 +656,47 @@ class Corpus(unittest.TestCase):
             plain = self.scan()
         self.assertEqual(fast, plain)
 
+    def test_parallel_scan_matches_sequential_scan_in_exact_order(self):
+        """With >= PARALLEL_THRESHOLD tracked files on POSIX, parallel fork scan
+        produces identical findings in identical order to sequential scan."""
+        checkout = Checkout()
+        self.addCleanup(checkout.close)
+        banished_table = tuple((len(w), hashlib.sha256(w.encode()).hexdigest()) for w in CORPUS_WORDS)
+        token = "gh" + "p_" + "Qz7Rk2Wm9Lp4" * 3
+        for i in range(265):
+            path = checkout.root / f"f{i:03d}.txt"
+            if i % 50 == 0:
+                text = (
+                    f"{CAUGHT['home-path']}/p{i}\n"
+                    f"host {CAUGHT['private-ip']} mail {CAUGHT['email']}\n"
+                    f"key {token} word gizmo acct acme\n"
+                )
+            elif i % 37 == 0:
+                text = b"\xff\xfe\x00\x01"
+            elif i % 19 == 0:
+                text = f"second {CAUGHT['private-ip']} and frobozz and acme\n"
+            else:
+                text = f"clean line {i}\n"
+            if isinstance(text, bytes):
+                path.write_bytes(text)
+            else:
+                path.write_text(text, encoding="utf-8")
+        subprocess.run(["git", "add", "-f", "."], cwd=checkout.root, check=True)
+
+        with account("acme"), mock.patch.object(pii_scan, "BANISHED", banished_table):
+            with mock.patch.object(pii_scan, "PARALLEL_THRESHOLD", 10_000):
+                sequential = pii_scan.scan(checkout.root)
+            with mock.patch.object(
+                pii_scan.multiprocessing,
+                "get_context",
+                wraps=pii_scan.multiprocessing.get_context,
+            ) as get_ctx:
+                parallel = pii_scan.scan(checkout.root)
+        self.assertEqual(parallel, sequential)
+        self.assertGreater(sum(len(v) for v in parallel.values()), 0)
+        if os.name == "posix" and (os.cpu_count() or 1) > 1 and threading.active_count() == 1:
+            get_ctx.assert_called_once_with("fork")
+
 
 # Small patterns over a four-letter alphabet, one for each thing `needles` must
 # read right, with what each exercises. Two of them can be read for nothing.
@@ -717,6 +760,15 @@ class Needles(unittest.TestCase):
                 self.assertTrue(matches)
                 for match in matches:
                     self.assertTrue(any(needle in match for needle in held), (match, held))
+
+    def test_needles_expands_small_character_classes_and_ignores_negated_classes(self):
+        """Small non-negated character classes expand into exact needles while
+        negated classes remain unread (`None`)."""
+        self.assertEqual(
+            pii_scan.needles(re.compile(r"gh[pousr]_")),
+            ("gho_", "ghp_", "ghr_", "ghs_", "ghu_"),
+        )
+        self.assertIsNone(pii_scan.needles(re.compile(r"[^ab]")))
 
 
 if __name__ == "__main__":
