@@ -32,6 +32,12 @@ import os
 import sys
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from replay_common import read_jsonl_rows
+
 # The wall a judgment is used inside, both seats: `ROUTING_APPLY_DEADLINE_MS`
 # in `crates/zerocode-core/src/jev.rs`, which `RERANK_APPLY_DEADLINE` takes as
 # its own ("the same question asked twice").
@@ -103,18 +109,7 @@ def ledgers(roots: list[Path]) -> list[tuple[str, Path]]:
 def rows_of(path: Path) -> list[dict]:
     """The ledger's rows. A ledger pruned to its newer half can open on half a
     line, so an unreadable line is skipped rather than fatal."""
-    rows = []
-    for line in path.read_text(errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
+    return read_jsonl_rows(path, ignore_missing=False)
 
 
 def firings_in(seat: str, path: Path) -> list[dict]:

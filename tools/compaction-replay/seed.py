@@ -34,6 +34,12 @@ import os
 import sys
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from replay_common import read_jsonl_rows
+
 # `MIN_COMPACTABLE_MESSAGES` in `zo-ide/crates/runtime/src/compact/mod.rs`:
 # at least this many messages must remain summarizable after the tail, so a
 # transcript shorter than it plus the smallest tail has no boundary at all.
@@ -68,18 +74,7 @@ def transcripts(roots: list[Path]) -> list[Path]:
 
 def read_rows(path: Path) -> list[dict]:
     """The transcript's records. A torn trailing line is skipped, never fatal."""
-    rows = []
-    for line in path.read_text(errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
+    return read_jsonl_rows(path, ignore_missing=False)
 
 
 def user_turns(rows: list[dict]) -> int:

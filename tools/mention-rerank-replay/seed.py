@@ -40,10 +40,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 from pathlib import Path
+
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from replay_common import iter_jsonl_rows
 
 # `MENTION_CANDIDATE_CAP` in `crates/zerocode-core/src/jev.rs` — one page.
 PAGE_ROWS = 8
@@ -65,17 +70,7 @@ def is_zo_transcript(path: Path) -> bool:
 
 def read_rows(path: Path):
     """The transcript's records with their line numbers. A torn line is skipped, never fatal."""
-    with path.open(errors="replace") as handle:
-        for line_no, line in enumerate(handle):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(row, dict):
-                yield line_no, row
+    return iter_jsonl_rows(path, ignore_missing=False)
 
 
 def zo_cwd(path: Path) -> Path | None:
