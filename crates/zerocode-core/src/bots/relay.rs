@@ -685,12 +685,14 @@ fn clean_share(text: &str) -> String {
 /// one of `member_ids`, none twice, and at least one member with work — so a
 /// reply that is not a plan, or only half of one, is never acted on and the
 /// caller keeps the chair's words as what they were: its turn in the discussion.
+/// A member's entry after the block's end is half a plan the chair split in two
+/// with a blank line, and reads the same way.
 #[must_use]
 pub fn parse_delegation_plan(reply: &str, member_ids: &[String]) -> Option<DelegationPlan> {
     let mut lines = reply.lines();
     lines.find(|line| after_label(line, "DELEGATE").is_some_and(str::is_empty))?;
     let mut shares: Vec<PlannedShare> = Vec::new();
-    for line in lines {
+    for line in lines.by_ref() {
         let line = line.trim();
         if line.is_empty() {
             if shares.is_empty() {
@@ -718,9 +720,16 @@ pub fn parse_delegation_plan(reply: &str, member_ids: &[String]) -> Option<Deleg
         };
         shares.push(planned);
     }
+    let split_in_two = lines.any(|line| {
+        plan_entry(line.trim()).is_some_and(|(id, _)| {
+            member_ids
+                .iter()
+                .any(|member| member.eq_ignore_ascii_case(id))
+        })
+    });
     let plan = DelegationPlan { shares };
     let has_work = plan.assigned().next().is_some();
-    has_work.then_some(plan)
+    (has_work && !split_in_two).then_some(plan)
 }
 
 /// Where one member's share stands, in the four words the room keeps it by.
@@ -1929,6 +1938,14 @@ mod tests {
             (
                 "a word that only looks like the header",
                 "Delegation plan:\nbot-a: do it",
+            ),
+            (
+                "a plan split in two by a blank line",
+                "DELEGATE:\nbot-a: do it\n\nbot-b: help",
+            ),
+            (
+                "a second block of entries",
+                "DELEGATE:\nbot-a: do it\n\nDELEGATE:\nbot-b: help",
             ),
         ] {
             assert_eq!(parse_delegation_plan(reply, &members), None, "{what}");
