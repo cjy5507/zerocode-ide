@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::io::{BufRead as _, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{kill, Signal};
@@ -40,6 +40,9 @@ const HOLD: &str = r#"while [ ! -e "$0" ]; do sleep 0.05; done"#;
 /// A job's command that writes who ran it to the file named after it: the runner's
 /// pid, its parent's pid and its process group.
 const WHO_RAN: &str = r#"echo "$PPID $(ps -o ppid= -p $PPID) $(ps -o pgid= -p $PPID)" >> "$0""#;
+/// A minute and a second: longer than a job's waiter is given to take its lock
+/// after the job is put in (`line_cli::WAITER_GRACE_MS`).
+const PAST_THE_GRACE_MS: i64 = 61_000;
 
 /// One line in a temporary zo home, and the folder its jobs run in.
 struct Fixture {
@@ -106,6 +109,23 @@ impl Fixture {
         args.extend_from_slice(words);
         let output = self.zo(&args).output().expect("zo line");
         assert!(output.status.success(), "zo line {words:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    /// `zo line run --owner <owner> -- sh -c <script> <arg>`, started here, once
+    /// it has put its job in: the run, its stderr past the first line — read
+    /// until it ends, or what it says last finds no reader — and the job's id.
+    fn run(&self, owner: &str, script: &str, arg: &str) -> (Child, BufReader<ChildStderr>, String) {
+        let mut run = self
+            .zo(&["line", "run", "--owner", owner, "--cap", CAP, "--", "sh", "-c", script, arg])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("zo line run");
+        let mut said = BufReader::new(run.stderr.take().expect("its stderr"));
+        let mut first_line = String::new();
+        said.read_line(&mut first_line).expect("its first line");
+        let id = id_of(&first_line);
+        (run, said, id)
     }
 
     /// `zo line wait <job>`, started here: a pane's wait for the job's end.
@@ -401,6 +421,68 @@ fn zo_line_run_still_runs_its_job_in_its_own_terminal() {
         assert_eq!(runs[0][0], run.id(), "round {round}: `zo line run` ran its own job");
         assert_eq!((code, watched), (0, 0), "round {round}: both exit with the job's code");
     }
+}
+
+/// Red → green (t-170263, I-line-run-orphan-holds-the-turn-1): a `zo line run`
+/// gone before its job's turn — the agent's tool call that ran it timed out,
+/// its terminal closed — holds the line no more. A look of another process ends
+/// its job as lost, the job's log says why and how to put it in again, and the
+/// job of another owner behind it runs. Before, the record named no process and
+/// every look left the job waiting: each slot that chose it chose it for good,
+/// and the machine's whole line stood (11-30 for 38 minutes, and 12-09).
+#[test]
+fn a_zo_line_run_gone_before_its_turn_does_not_hold_the_line() {
+    let fixture = Fixture::new();
+    fixture.act(&["pause"]);
+    let (mut run, said, orphan) = fixture.run("r", r#"echo run >> "$0""#, "ran");
+    run.kill().expect("killed");
+    run.wait().expect("reaped");
+    drop(said);
+    let behind = fixture.add("s", r#"echo behind >> "$0""#, "ran");
+    fixture.act(&["resume"]);
+    until(&format!("{orphan}'s `zo line run` is gone and its job stays waiting; {behind} behind it never starts"), || {
+        fixture.job(&behind).state.ended()
+    });
+    let ran = fs::read_to_string(fixture.cwd().join("ran")).expect("what ran");
+    assert_eq!(ran, "behind\n", "the job whose `zo line run` was gone did not run; the one behind it did");
+    assert_eq!(fixture.job(&orphan).state, JobState::Lost);
+    let log = fs::read_to_string(fixture.line.log_path(&orphan)).expect("its log");
+    let last = log.lines().last().unwrap_or_default();
+    assert!(
+        last.contains("was gone before the job's turn, so the line ended the job")
+            && last.contains(&format!("`zo line retry {orphan}` from the pane that put it in")),
+        "the log's last line says why the line ended the job and how to put it in again: {log:?}"
+    );
+}
+
+/// t-170263: a `zo line run` that stands keeps its job however long it waits,
+/// past the minute a job's waiter is given to take its lock too: it holds the
+/// job's lock from before the record is written until the job has ended, so a
+/// look of another process leaves the job to it — and it takes the lock's file
+/// away once it is done. One that named itself in the record and held no lock
+/// would have its job ended once it had waited a minute.
+#[test]
+fn a_zo_line_run_that_stands_keeps_its_job_however_long_it_waits() {
+    let fixture = Fixture::new();
+    fixture.act(&["pause"]);
+    let (mut run, said, id) = fixture.run("k", "exit 0", "-");
+    // The file the run holds its lock on while it stands (`line_cli::waiter_path`).
+    let lock = fixture.line.root().join("waiters").join(format!("{id}.lock"));
+    let probe = fs::OpenOptions::new().write(true).open(&lock).expect("the run's lock file");
+    assert!(matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)), "the run holds no lock on {}", lock.display());
+    drop(probe);
+    // As if it had waited past the grace: its record put in more than a minute ago.
+    let mut job = fixture.job(&id);
+    job.queued_ms -= PAST_THE_GRACE_MS;
+    fixture.line.save(&job).expect("put in long ago");
+    let mut observer = fixture.wait(&id);
+    std::thread::sleep(SETTLE);
+    assert_eq!(fixture.job(&id).state, JobState::Waiting, "a look ended the job of a `zo line run` that stands");
+    fixture.act(&["resume"]);
+    assert_eq!((exit_of(&mut run), exit_of(&mut observer)), (0, 0), "the run ran its job, and the wait took its code");
+    drop(said);
+    assert_eq!(fixture.job(&id).state, JobState::Passed);
+    assert!(!lock.exists(), "the run left its lock's file: {}", lock.display());
 }
 
 /// Red → green (t-119309, I-t118403-5): the line holds a job to the disk floor
