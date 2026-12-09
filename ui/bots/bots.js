@@ -53,6 +53,7 @@
     creatingChannel: false,
     activeBotId: null,
     messages: [],
+    indexBySeq: new Map(),
     seenSeqs: new Set(),
     nextBeforeOffset: null,
     hasMore: false,
@@ -173,8 +174,6 @@
     itemsHost: document.getElementById("transcript-items"),
     empty: document.getElementById("transcript-empty"),
     liveStreamBanner: document.getElementById("live-stream-banner"),
-    liveStreamSender: document.getElementById("live-stream-sender"),
-    liveStreamText: document.getElementById("live-stream-text"),
     composerForm: document.getElementById("composer-form"),
     composerInput: document.getElementById("composer-input"),
     btnSend: document.getElementById("btn-send"),
@@ -298,8 +297,16 @@
       deduped.push(msg);
     }
     state.messages = deduped;
+    reindexMessages();
     renderTranscriptEmpty();
     vlist.setItems(deduped, { scrollToBottom: true });
+  }
+
+  function reindexMessages() {
+    state.indexBySeq = new Map();
+    state.messages.forEach((msg, index) => {
+      if (msg.seq != null) state.indexBySeq.set(msg.seq, index);
+    });
   }
 
   function appendMessageIfNew(msg) {
@@ -308,12 +315,12 @@
       if (state.seenSeqs.has(msg.seq)) return false;
       state.seenSeqs.add(msg.seq);
     }
+    state.messages.push(msg);
+    if (msg.seq != null) state.indexBySeq.set(msg.seq, state.messages.length - 1);
     if (document.hidden) {
-      state.messages.push(msg);
       state.dirtyWhileHidden = true;
       return true;
     }
-    state.messages.push(msg);
     vlist.appendItem(msg);
     renderTranscriptEmpty();
     return true;
@@ -331,6 +338,7 @@
     }
     if (!fresh.length) return false;
     state.messages = fresh.concat(state.messages);
+    reindexMessages();
     renderTranscriptEmpty();
     vlist.prependItems(fresh);
     return true;
@@ -358,80 +366,217 @@
     }
   }
 
-  const vlist = window.createBotsVirtualList({
-    viewport: dom.viewport,
-    spacer: dom.spacer,
-    itemsHost: dom.itemsHost,
-    getRowKey(msg) {
-      if (msg.kind === "human") return `${msg.seq}:human:${msg.text?.length || 0}`;
-      const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
-      const mood = state.moods[msg.sender_id] || sender?.appearance?.mood || "idle";
-      return `${msg.seq}:${sender?.name || msg.sender_id}:${sender?.appearance?.shape || "bloub"}:${sender?.appearance?.palette || "emerald"}:${mood}:${msg._relay_index || ""}`;
-    },
-    renderRow(node, msg) {
-      const kindClass =
-        msg.kind === "human"
-          ? "bots-msg bots-msg-human"
-          : msg.kind === "peer_relay"
-            ? "bots-msg bots-msg-peer"
-            : "bots-msg";
-      node.className = kindClass;
-      node.innerHTML = "";
+  /* The conversation reads as bubbles: the person's on the right, each bot's on the left beside its face. How a row
+   * looks depends on its neighbours — who spoke just before and just after, and which day it is — so its key says so. */
+  const GROUP_GAP_MS = 5 * 60 * 1000;
 
-      const avatarBox = document.createElement("div");
-      if (msg.kind === "human") {
-        renderAvatar(avatarBox, { shape: "pebble", palette: "sky", mood: "responded" });
-      } else {
-        const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
-        renderAvatar(avatarBox, {
+  function sameDay(a, b) {
+    const x = new Date(a);
+    const y = new Date(b);
+    return x.getFullYear() === y.getFullYear() && x.getMonth() === y.getMonth() && x.getDate() === y.getDate();
+  }
+
+  function indexOfMessage(msg) {
+    return (msg.seq == null ? state.messages.indexOf(msg) : state.indexBySeq.get(msg.seq)) ?? -1;
+  }
+
+  function senderName(msg) {
+    return msg.kind === "human"
+      ? t("bots.youLabel", "나")
+      : state.registry.bots.find((b) => b.id === msg.sender_id)?.name || msg.sender_id;
+  }
+
+  /* Who a message answers, when saying so helps: a relay always names the bot it answers, any other reply only when
+   * what it answers is not the message right above it. */
+  function replyReference(msg, before) {
+    if (msg.reply_to_seq == null) return "";
+    const target = state.messages[state.indexBySeq.get(msg.reply_to_seq)];
+    if (!target) return "";
+    if (msg.kind !== "peer_relay" && before && before.seq === target.seq) return "";
+    return senderName(target);
+  }
+
+  /* Words in a row by one sender read as one speech while each follows the last within five minutes of the same day:
+   * the face and the name come once, the time once. A relay, a hand-off and a failure line stand alone, and so does
+   * a reply that points at something other than the line above it. */
+  function continuesVoice(before, after) {
+    if (!before || !after || before.kind !== after.kind || before.sender_id !== after.sender_id) return false;
+    if (before.kind !== "human" && before.kind !== "bot") return false;
+    const gap = after.created_at_ms - before.created_at_ms;
+    return gap >= 0 && gap <= GROUP_GAP_MS && sameDay(before.created_at_ms, after.created_at_ms) && !replyReference(after, before);
+  }
+
+  function rowFacts(msg) {
+    const at = msg._live ? state.messages.length : indexOfMessage(msg);
+    const before = at > 0 ? state.messages[at - 1] : null;
+    const after = msg._live || at < 0 ? null : (state.messages[at + 1] ?? null);
+    return {
+      first: !continuesVoice(before, msg),
+      last: !continuesVoice(msg, after),
+      divider: !before || !sameDay(before.created_at_ms, msg.created_at_ms),
+      replyTo: replyReference(msg, before),
+    };
+  }
+
+  const timeFormats = new Map();
+  function formatTime(kind, ms) {
+    if (!Number.isFinite(ms)) return "";
+    const lang = document.documentElement.lang || undefined;
+    const key = `${kind}:${lang}`;
+    if (!timeFormats.has(key)) {
+      timeFormats.set(key, new Intl.DateTimeFormat(lang, kind === "clock"
+        ? { hour: "numeric", minute: "2-digit" }
+        : { year: "numeric", month: "long", day: "numeric", weekday: "long" }));
+    }
+    return timeFormats.get(key).format(ms);
+  }
+
+  function dayDivider(ms) {
+    const divider = document.createElement("div");
+    divider.className = "bots-date";
+    const day = document.createElement("time");
+    const at = new Date(ms);
+    if (!Number.isNaN(at.getTime())) {
+      day.dateTime = `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
+    }
+    day.textContent = formatTime("day", ms);
+    divider.appendChild(day);
+    return divider;
+  }
+
+  function messageRowKey(msg) {
+    const facts = rowFacts(msg);
+    const shape = [msg.seq, msg.kind, facts.first ? 1 : 0, facts.last ? 1 : 0, facts.divider ? 1 : 0, facts.replyTo, msg._relay_index || ""];
+    if (msg.kind === "human") return [...shape, msg.text?.length || 0].join("|");
+    const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
+    const mood = facts.first ? state.moods[msg.sender_id] || sender?.appearance?.mood || "idle" : "";
+    return [...shape, sender?.name || msg.sender_id, sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood].join("|");
+  }
+
+  function renderMessageRow(node, msg) {
+    const facts = rowFacts(msg);
+    const mine = msg.kind === "human";
+    const note = msg.kind === "system_handoff" || msg.kind === "turn_failed";
+    const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
+    node.className = [
+      "bots-msg",
+      note ? "bots-msg-note" : mine ? "bots-msg-me" : "bots-msg-bot",
+      msg.kind === "peer_relay" ? "bots-msg-peer" : "",
+      msg._live ? "bots-msg-live" : "",
+      facts.first ? "is-first" : "",
+      facts.last ? "is-last" : "",
+    ].filter(Boolean).join(" ");
+    node.setAttribute("aria-label", senderName(msg));
+    node.replaceChildren();
+    if (facts.divider) node.appendChild(dayDivider(msg.created_at_ms));
+
+    const line = document.createElement("div");
+    line.className = "bots-msg-line";
+    node.appendChild(line);
+
+    if (note) {
+      // A hand-off and a failure are the window's own sentences about a bot, said in the middle of the room.
+      const pill = document.createElement("div");
+      pill.className = msg.kind === "turn_failed" ? "bots-note bots-note-failed" : "bots-note";
+      const name = document.createElement("strong");
+      name.textContent = senderName(msg);
+      const words = document.createElement("div");
+      words.className = "bots-msg-text";
+      words.textContent = msg.kind === "system_handoff"
+        ? t("bots.handoffNote", "사용자가 직접 제어를 넘겨받았습니다.")
+        : turnFailedNote(msg.text);
+      pill.append(name, words);
+      line.appendChild(pill);
+      return;
+    }
+
+    if (!mine) {
+      const face = document.createElement("div");
+      face.className = "bots-msg-avatar";
+      if (facts.first) {
+        const avatar = document.createElement("div");
+        renderAvatar(avatar, {
           shape: sender?.appearance?.shape || "bloub",
           palette: sender?.appearance?.palette || "emerald",
           mood: state.moods[msg.sender_id] || sender?.appearance?.mood || "idle",
         });
+        face.appendChild(avatar);
       }
+      line.appendChild(face);
+    }
 
-      const body = document.createElement("div");
-      body.className = "bots-msg-body";
+    const col = document.createElement("div");
+    col.className = "bots-msg-col";
+    line.appendChild(col);
 
-      const head = document.createElement("div");
-      head.className = "bots-msg-head";
-      const senderStrong = document.createElement("strong");
-      senderStrong.textContent =
-        msg.kind === "human"
-          ? t("bots.youLabel", "나")
-          : state.registry.bots.find((b) => b.id === msg.sender_id)?.name || msg.sender_id;
-      const timeSpan = document.createElement("span");
-      timeSpan.className = "bots-msg-time";
-      timeSpan.textContent = new Date(msg.created_at_ms).toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-      head.append(senderStrong, timeSpan);
-
+    if (!mine && facts.first) {
+      const who = document.createElement("div");
+      who.className = "bots-msg-who";
+      const name = document.createElement("strong");
+      name.textContent = senderName(msg);
+      if (msg._live) name.id = "live-stream-sender";
+      who.appendChild(name);
       if (msg.kind === "peer_relay") {
         const badge = document.createElement("span");
         badge.className = "bots-pill";
         badge.textContent = t("bots.relayCountFmt", "릴레이 {{n}}/2", { n: msg._relay_index || state.peerRepliesUsed || 1 });
-        head.append(badge);
+        who.appendChild(badge);
       }
+      col.appendChild(who);
+    }
+    if (facts.replyTo) {
+      const ref = document.createElement("div");
+      ref.className = "bots-reply-ref";
+      ref.textContent = t("bots.replyTo", "↩ {{name}}에게", { name: facts.replyTo });
+      col.appendChild(ref);
+    }
 
-      const textDiv = document.createElement("div");
-      textDiv.className = "bots-msg-text";
-      if (msg.kind === "bot" || msg.kind === "peer_relay") {
-        // What a bot wrote is read as markdown. The person's own words and the window's sentences stand as typed.
-        textDiv.classList.add("bots-md");
-        window.BOTS_MARKDOWN.render(textDiv, msg.text, markdownWords());
-      } else {
-        textDiv.textContent =
-          msg.kind === "system_handoff"
-            ? t("bots.handoffNote", "사용자가 직접 제어를 넘겨받았습니다.")
-            : msg.kind === "turn_failed"
-              ? turnFailedNote(msg.text)
-              : msg.text;
+    const row = document.createElement("div");
+    row.className = "bots-msg-row";
+    const bubble = document.createElement("div");
+    bubble.className = mine ? "bots-bubble bots-bubble-me" : "bots-bubble bots-bubble-bot";
+    const words = document.createElement("div");
+    words.className = "bots-msg-text";
+    if (msg._live) words.id = "live-stream-text";
+    if (mine) {
+      words.textContent = msg.text;
+    } else if (msg._live && !msg.text) {
+      // The turn is on and has said nothing yet.
+      bubble.classList.add("is-waiting");
+      for (let n = 0; n < 3; n += 1) {
+        const dot = document.createElement("i");
+        dot.className = "bots-typing-dot";
+        dot.setAttribute("aria-hidden", "true");
+        words.appendChild(dot);
       }
-      body.append(head, textDiv);
-      node.append(avatarBox, body);
-    },
+      const label = document.createElement("span");
+      label.className = "sr-only";
+      label.textContent = t("bots.writingNamed", "{{name}} 쓰는 중…", { name: senderName(msg) });
+      words.appendChild(label);
+    } else {
+      // What a bot wrote is read as markdown. The person's own words stand as typed.
+      words.classList.add("bots-md");
+      window.BOTS_MARKDOWN.render(words, msg.text, markdownWords());
+    }
+    bubble.appendChild(words);
+    row.appendChild(bubble);
+    if (facts.last && !msg._live) {
+      const time = document.createElement("time");
+      time.className = "bots-msg-time";
+      const at = new Date(msg.created_at_ms);
+      if (!Number.isNaN(at.getTime())) time.dateTime = at.toISOString();
+      time.textContent = formatTime("clock", msg.created_at_ms);
+      row.appendChild(time);
+    }
+    col.appendChild(row);
+  }
+
+  const vlist = window.createBotsVirtualList({
+    viewport: dom.viewport,
+    spacer: dom.spacer,
+    itemsHost: dom.itemsHost,
+    getRowKey: messageRowKey,
+    renderRow: renderMessageRow,
     async onReachTop() {
       if (!state.hasMore || state.nextBeforeOffset == null) return;
       const page = await invokeCmd("bots_channel_page", {
@@ -1528,7 +1673,9 @@
    * and the backend says whether anything was running there. */
   function stoppableTurn() {
     const channelId = state.activeChannelId;
+    // An Antigravity turn is one blocking call to its CLI that nothing can end early, so no Stop is offered for it.
     const bot = [activeBot(), ...state.registry.bots].find((candidate) => candidate
+      && candidate.binding?.provider !== "antigravity"
       && isTurnMood(botMood(candidate)) && (state.turnChannels.get(candidate.id) ?? channelId) === channelId);
     return bot ? { bot, channelId } : null;
   }
@@ -2217,17 +2364,32 @@
     }
   }
 
+  /* The bubble of a turn still being written. It stands where the reply will, drawn by the same code as the reply, so
+   * the message that ends the turn takes its place without a jump. Its face and name are drawn once; after that only
+   * its words are drawn again. */
+  let liveShell = "";
   function syncLiveStreamBanner() {
-    if (!dom.liveStreamBanner) return;
-    if (state.liveStream) {
-      dom.liveStreamSender.textContent = state.liveStream.sender;
-      dom.liveStreamText.textContent = state.liveStream.text;
-      dom.liveStreamBanner.hidden = false;
-    } else {
-      dom.liveStreamBanner.hidden = true;
-      dom.liveStreamSender.textContent = "";
-      dom.liveStreamText.textContent = "";
+    const live = dom.liveStreamBanner;
+    if (!live) return;
+    const stream = state.liveStream;
+    if (!stream) {
+      liveShell = "";
+      live.hidden = true;
+      live.replaceChildren();
+      return;
     }
+    const bot = state.registry.bots.find((b) => b.id === stream.botId);
+    const msg = { seq: "live", kind: "bot", sender_id: stream.botId, created_at_ms: Date.now(), text: stream.text, _live: true };
+    const facts = rowFacts(msg);
+    const shell = [stream.botId, bot?.name, bot?.appearance?.shape, bot?.appearance?.palette, state.moods[stream.botId],
+      facts.first, facts.divider, stream.text ? "words" : "waiting"].join("|");
+    if (shell !== liveShell || !live.firstChild) {
+      liveShell = shell;
+      renderMessageRow(live, msg);
+    } else {
+      window.BOTS_MARKDOWN.render(live.querySelector(".bots-msg-text"), stream.text, markdownWords());
+    }
+    live.hidden = false;
   }
 
   let pendingDeltaRaf = false;
@@ -2258,6 +2420,7 @@
       let channelsChanged = false;
       let unreadChanged = false;
       let queueChanged = false;
+      let appended = false;
       while (queuedDeltas.length) {
         const ev = queuedDeltas.shift();
         if (ev.bot_id && ev.mood) {
@@ -2291,10 +2454,15 @@
           setPendingRelay(ev.channel_id, null);
           if (ev.kind === "relay_discarded") setDiscardedRelay(ev.channel_id, ev.discarded_relay_peers, ev.reason);
         }
-        if (ev.kind === "turn_streaming" && ev.live_text && ev.channel_id === state.activeChannelId) {
-          const senderName =
-            state.registry.bots.find((b) => b.id === ev.bot_id)?.name || ev.bot_id || "Bot";
-          state.liveStream = { channelId: ev.channel_id, botId: ev.bot_id, sender: senderName, text: ev.live_text };
+        if (ev.kind === "turn_streaming" && ev.bot_id && ev.channel_id === state.activeChannelId
+          && (ev.live_text || isBusyMood(ev.mood))) {
+          // A turn that is on has its bubble in the room at once: dots until its first words, then the words so far.
+          const same = state.liveStream?.botId === ev.bot_id && state.liveStream?.channelId === ev.channel_id;
+          state.liveStream = {
+            channelId: ev.channel_id,
+            botId: ev.bot_id,
+            text: ev.live_text || (same ? state.liveStream.text : ""),
+          };
         }
         if ((ev.kind === "bot_mood" && ev.mood && !isBusyMood(ev.mood)) || ev.kind === "turn_completed" || ev.kind === "turn_cancelled" || ev.kind === "peer_reply" || ev.kind === "routine_completed" || ev.kind === "take_control") {
           const botId = ev.message?.sender_id ?? ev.bot_id;
@@ -2304,7 +2472,7 @@
           }
         }
         if (ev.message && ev.message.channel_id === state.activeChannelId) {
-          appendMessageIfNew(ev.message);
+          if (appendMessageIfNew(ev.message)) appended = true;
         } else if (markUnread(ev.message)) {
           unreadChanged = true;
         }
@@ -2313,6 +2481,8 @@
         state.dirtyWhileHidden = true;
         return;
       }
+      // The reply is drawn before its bubble goes, in this same frame: no look at the page sees neither of them.
+      if (appended) vlist.refreshNow();
       syncLiveStreamBanner();
       renderBotsRail();
       if (channelsChanged || unreadChanged) renderChannels();
@@ -2345,6 +2515,8 @@
   function wireEvents() {
     dom.viewport.addEventListener("click", openBotLink);
     dom.viewport.addEventListener("auxclick", openBotLink);
+    // The bubble of a turn still being written grows below the rows: a reader at the end is carried along with it.
+    if (typeof ResizeObserver === "function") new ResizeObserver(() => vlist.followEnd()).observe(dom.liveStreamBanner);
     document.addEventListener("visibilitychange", () => {
       document.documentElement.dataset.windowHidden = String(document.hidden);
       if (document.hidden) return;
@@ -2846,6 +3018,8 @@
     }
     vlist.clearCache();
     vlist.refreshNow();
+    liveShell = "";
+    syncLiveStreamBanner();
   }
 
   function deferSharedContextWhileHidden() {

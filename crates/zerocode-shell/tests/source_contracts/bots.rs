@@ -598,6 +598,70 @@ fn the_wire_loop_keeps_the_turn_clock_apart_from_the_person_and_answers_one_time
     }
 }
 
+/// A bubble fills as its bot writes. Only the words the bot says to the room
+/// are streamed — never its thinking — a telling the page missed is told
+/// again, and an endpoint bot's words come from its standard output alone, with
+/// the key masked on the way, so the same bubble fills for every kind of bot.
+#[test]
+fn only_the_bots_own_words_stream_and_none_are_lost_or_leaked() {
+    let squash = |text: &str| -> String { text.split_whitespace().collect() };
+    let code = shipped_bots_cmd();
+
+    let emit = squash(block_after(&code, "fn emit_bots_delta("));
+    assert!(
+        emit.contains(")->bool{"),
+        "emit_bots_delta no longer says whether the page was told"
+    );
+    let driver = squash(block_after(&code, "pub(crate) fn drive_wire_turn("));
+    assert!(
+        driver.contains(".filter(|seg|seg.role==\"assistant\")"),
+        "the stream is no longer only the assistant's own words"
+    );
+    assert!(
+        !driver.contains("last_live_text.clone_from")
+            && driver.contains("&&port.stream(&spoken){last_live_text=spoken;}"),
+        "the words count as told only once the page has them"
+    );
+
+    let runner = shipped_source(BOTS_ZO_ENDPOINT);
+    let runner = squash(&runner);
+    assert!(
+        runner.contains("capture(pipe,Keep::Head(STDOUT_LIMIT),tap)")
+            && runner.contains("capture(pipe,Keep::Tail(STDERR_TAIL),None)"),
+        "the live words must come from the standard output and never the standard error"
+    );
+    let tap = block_after(&shipped_source(BOTS_ZO_ENDPOINT), "fn tap_words(").to_string();
+    assert!(
+        tap.contains("\"assistant_delta\"")
+            && !tap.contains("reasoning")
+            && !tap.contains("\"assistant\")"),
+        "only assistant_delta lines carry live words"
+    );
+    assert!(
+        runner.contains("letshown=shown_live(&self.said,self.api_key);(self.on_live)(&shown);")
+            && runner.matches("(self.on_live)(").count() == 1,
+        "the live words reach the callback only through the key mask"
+    );
+    let endpoint = squash(block_after(&code, "fn execute_endpoint_turn("));
+    assert!(
+        endpoint.contains("Some(&muton_live)"),
+        "an endpoint bot's words no longer reach its bubble"
+    );
+
+    // A bot is on from the start of every road, so its Stop is there at once; an
+    // Antigravity turn cannot be ended early, so nothing is claimed stopped.
+    let dispatch = squash(block_after(&code, "fn execute_bot_turn_for_spec("));
+    assert!(
+        dispatch.contains("kind:\"turn_streaming\"") && dispatch.contains("live_text:None"),
+        "the page is no longer told a turn is on before it starts"
+    );
+    let stop = squash(block_after(&code, "fn bots_cancel_turn("));
+    assert!(
+        stop.contains("BotProvider::Antigravity") && stop.contains("returnOk(false);"),
+        "an Antigravity turn is claimed stopped though nothing can end it"
+    );
+}
+
 /// The other half of that launch (design D6): a bot that names its own
 /// endpoint never meets the person's accounts. Its turn is the isolated `zo` of
 /// the app bundle, built by `build_isolated_zo_launch` with the quiet-command

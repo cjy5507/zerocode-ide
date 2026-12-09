@@ -8713,6 +8713,8 @@ registerI18nCatalog("zh", {
     "bots.questionTitle": "{{bot}}的提问",
     "bots.questionOwn": "输入你自己的回答",
     "bots.questionNeedAll": "回答所有问题后才能发送",
+    "bots.replyTo": "↩ 回复{{name}}",
+    "bots.writingNamed": "{{name}}正在输入…",
     "bots.questionSend": "发送回答",
     "bots.questionSkip": "不回答",
     "bots.channelNameInvalid": "请检查房间名称：1 到 40 个字符，不能包含换行或控制字符。",

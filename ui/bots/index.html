@@ -209,6 +209,7 @@
               <div class="bots-transcript-spacer" id="transcript-spacer">
                 <div class="bots-transcript-items" id="transcript-items"></div>
               </div>
+              <article class="bots-msg bots-msg-bot bots-msg-live" id="live-stream-banner" hidden aria-live="polite" aria-atomic="false"></article>
             </div>
             <div class="bots-empty" id="transcript-empty" hidden>
               <span data-i18n="bots.emptyTranscript">아직 대화가 없습니다. 첫 메시지를 보내 보세요.</span>
@@ -229,12 +230,6 @@
                 </button>
               </div>
             </section>
-          </div>
-
-          <div class="bots-live-stream" id="live-stream-banner" hidden aria-live="polite">
-            <span class="bots-live-dot" aria-hidden="true"></span>
-            <strong id="live-stream-sender"></strong>
-            <span class="bots-live-text" id="live-stream-text"></span>
           </div>
 
           <p class="bots-relay-discarded" id="relay-discarded-note" role="status" hidden></p>

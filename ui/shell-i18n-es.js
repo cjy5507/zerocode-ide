@@ -8720,6 +8720,8 @@ registerI18nCatalog("es", {
     "bots.questionTitle": "Una pregunta de {{bot}}",
     "bots.questionOwn": "Escribe tu propia respuesta",
     "bots.questionNeedAll": "Responde todas las preguntas para enviar",
+    "bots.replyTo": "↩ Para {{name}}",
+    "bots.writingNamed": "{{name}} está escribiendo…",
     "bots.questionSend": "Enviar respuestas",
     "bots.questionSkip": "No responder",
     "bots.channelNameInvalid": "Revisa el nombre de la sala: de 1 a 40 caracteres, sin saltos de línea ni caracteres de control.",

@@ -8714,6 +8714,8 @@ registerI18nCatalog("en", {
     "bots.questionTitle": "A question from {{bot}}",
     "bots.questionOwn": "Type your own answer",
     "bots.questionNeedAll": "Answer every question to send",
+    "bots.replyTo": "↩ To {{name}}",
+    "bots.writingNamed": "{{name}} is writing…",
     "bots.questionSend": "Send answers",
     "bots.questionSkip": "Don't answer",
     "bots.channelNameInvalid": "Check the room name: 1 to 40 characters, with no line breaks or control characters.",

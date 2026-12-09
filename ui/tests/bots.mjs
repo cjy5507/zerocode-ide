@@ -90,6 +90,9 @@ async function checkBotsCatalogs() {
   console.log(`BOTS_I18N_OK keys=${requested.size} catalogs=4 missing=0 unused=0 duplicates=0`);
 }
 
+/* The bubble of a turn still being written is gone: hidden, and holding neither name nor words. */
+const streamIsGone = (stream) => stream.evaluate((banner) => banner.hidden && banner.childElementCount === 0 && banner.textContent === "");
+
 async function stageB2Case(page, baseUrl, name, run, extraQuery = "") {
   try {
     await page.goto(`${baseUrl}?stage-b2${extraQuery}`);
@@ -338,8 +341,7 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
     expect(peerDisabled && await page.evaluate(() => !window.__TEST_STATE__.counts.bots_peer_reply), "Stage B-2: the relay button must be disabled and guarded under the room send lock");
     await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
     await page.locator("#btn-send:not([disabled])").waitFor();
-    assert(await stream.isHidden() && await stream.locator("#live-stream-text").textContent() === "" &&
-      await stream.locator("#live-stream-sender").textContent() === "", "send finally must hide and clear the stream without a turn_completed or peer_reply delta");
+    assert(await streamIsGone(stream), "send finally must hide and clear the stream without a turn_completed or peer_reply delta");
     await page.evaluate(async () => {
       window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-design", bot_id: "bot-reviewer", mood: "working" });
       await new Promise(requestAnimationFrame);
@@ -3018,10 +3020,7 @@ async function main() {
   const send = page.locator("#btn-send");
   const composer = page.locator("#composer-input");
   const liveBanner = page.locator("#live-stream-banner");
-  const streamIsCleared = () => liveBanner.evaluate((banner) =>
-    banner.hidden && banner.querySelector("#live-stream-text").textContent === "" &&
-      banner.querySelector("#live-stream-sender").textContent === "",
-  );
+  const streamIsCleared = () => streamIsGone(liveBanner);
   const holdResearch = () => page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
   const waitForPendingSend = () => page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
   const waitForSendEnabled = () => page.locator("#btn-send:not([disabled])").waitFor();

@@ -39436,7 +39436,8 @@ mod bot_turns {
         #[derive(Clone)]
         struct Scene {
             status: &'static str,
-            live: Vec<&'static str>,
+            /// The voices still streaming, as (role, words so far).
+            live: Vec<(&'static str, &'static str)>,
             asks: Vec<WireAsk>,
             turns: Vec<TranscriptTurn>,
         }
@@ -39523,6 +39524,9 @@ mod bot_turns {
             answers: RefCell<Vec<Answered>>,
             interrupts: Cell<u32>,
             streamed: RefCell<Vec<String>>,
+            /// Whether the page takes each telling of the words, in order;
+            /// once it runs out, it takes them all.
+            page_takes: RefCell<VecDeque<bool>>,
         }
 
         impl<'a> ScriptedWire<'a> {
@@ -39537,6 +39541,7 @@ mod bot_turns {
                     answers: RefCell::new(Vec::new()),
                     interrupts: Cell::new(0),
                     streamed: RefCell::new(Vec::new()),
+                    page_takes: RefCell::new(VecDeque::new()),
                 }
             }
         }
@@ -39559,8 +39564,8 @@ mod bot_turns {
                     live: scene
                         .live
                         .iter()
-                        .map(|text| WireLive {
-                            role: "assistant",
+                        .map(|(role, text)| WireLive {
+                            role,
                             text: (*text).to_string(),
                             done: false,
                         })
@@ -39608,8 +39613,9 @@ mod bot_turns {
                 self.interrupts.set(self.interrupts.get() + 1);
             }
 
-            fn stream(&self, live_text: &str) {
+            fn stream(&self, live_text: &str) -> bool {
                 self.streamed.borrow_mut().push(live_text.to_string());
+                self.page_takes.borrow_mut().pop_front().unwrap_or(true)
             }
 
             fn ask_person(&self, ask: &WireAsk) -> PersonReply {
@@ -39885,6 +39891,70 @@ mod bot_turns {
             assert_eq!(wire.interrupts.get(), 1);
         }
 
+        /// What the bot thinks is not what it says to the room: only the
+        /// assistant's own words are streamed, joined in the order they come.
+        #[test]
+        fn only_what_the_bot_says_to_the_room_is_streamed_never_its_thinking() {
+            let mut first = scene("working");
+            first.live = vec![("thinking", "SECRET PLAN: refuse politely")];
+            let mut second = scene("working");
+            second.live = vec![
+                ("thinking", "SECRET PLAN: refuse politely"),
+                ("assistant", "안녕하세요"),
+            ];
+            let mut third = scene("working");
+            third.live = vec![
+                ("thinking", "SECRET PLAN: and then add a table"),
+                ("assistant", "안녕하세요"),
+                ("assistant", "무엇을 도와드릴까요?"),
+            ];
+            let mut done = scene("idle");
+            done.turns = vec![said("안녕하세요\n무엇을 도와드릴까요?")];
+            let wire = ScriptedWire::new(vec![first, second, third, done], Vec::new());
+            assert_eq!(
+                finished_answer(drive(&wire)),
+                "안녕하세요\n무엇을 도와드릴까요?"
+            );
+            assert_eq!(
+                *wire.streamed.borrow(),
+                ["안녕하세요", "안녕하세요\n무엇을 도와드릴까요?"],
+                "the thinking-only look streams nothing, and no look carries the thinking"
+            );
+        }
+
+        /// A telling the 33 ms gate held back is not forgotten: the same words
+        /// are offered again at each look until the page has them, and words
+        /// the page has are not offered a second time.
+        #[test]
+        fn words_the_page_missed_are_told_again_until_it_has_them() {
+            let mut writing = scene("working");
+            writing.live = vec![("assistant", "A")];
+            let mut grown = scene("working");
+            grown.live = vec![("assistant", "AB")];
+            let mut done = scene("idle");
+            done.turns = vec![said("AB")];
+            let wire = ScriptedWire::new(
+                vec![
+                    writing.clone(),
+                    writing.clone(),
+                    writing,
+                    grown.clone(),
+                    grown,
+                    done,
+                ],
+                Vec::new(),
+            );
+            // The page misses the first two tellings of "A" and takes the third;
+            // after that it takes everything.
+            *wire.page_takes.borrow_mut() = VecDeque::from([false, false, true]);
+            assert_eq!(finished_answer(drive(&wire)), "AB");
+            assert_eq!(
+                *wire.streamed.borrow(),
+                ["A", "A", "A", "AB"],
+                "each look offers the newest words until the page has them; words it has are not told again"
+            );
+        }
+
         /// The person presses Stop while the turn waits on a card, answers the
         /// card late, and presses nothing else: the turn ends once and says
         /// nothing, its wire is interrupted once and told no, another room's
@@ -39927,7 +39997,7 @@ mod bot_turns {
                 ],
             );
             let mut asking = scene("working");
-            asking.live = vec!["Let me run the whole suite first"];
+            asking.live = vec![("assistant", "Let me run the whole suite first")];
             asking.asks = vec![ask];
 
             let (outcome, wire_facts) = std::thread::scope(|scope| {

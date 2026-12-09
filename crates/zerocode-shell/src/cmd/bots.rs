@@ -227,12 +227,21 @@ pub(crate) struct PeerReplyOutcome {
     pub(crate) deny_reason: Option<String>,
 }
 
-fn emit_bots_delta(app: &AppHandle, state: &AppState, delta: impl Serialize + Clone, force: bool) {
+/// Tells the Bots window of a change. `false` when the 33 ms gate held it back
+/// (never for a `force`d one): a caller whose words have not changed since can
+/// tell them again, and the last of them is not lost.
+fn emit_bots_delta(
+    app: &AppHandle,
+    state: &AppState,
+    delta: impl Serialize + Clone,
+    force: bool,
+) -> bool {
     let now_ms = epoch_ms_now();
     if !state.bots().should_emit_live_delta(now_ms, force) {
-        return;
+        return false;
     }
     let _ = app.emit_to(BOTS_WINDOW_LABEL, BOTS_DELTA_EVENT, delta);
+    true
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -1929,21 +1938,6 @@ fn execute_bot_turn_on_wire(
         let _ = session.set_model(model);
     }
     session.send(prompt_text)?;
-    emit_bots_delta(
-        app,
-        state,
-        BotDeltaEvent {
-            kind: "turn_streaming",
-            bot_id: Some(bot.id.clone()),
-            channel_id: Some(channel_id.to_string()),
-            mood: Some(BotMood::Working),
-            live_text: None,
-            message: None,
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
-        },
-        true,
-    );
 
     let port = LiveWire {
         app,
@@ -2050,8 +2044,8 @@ pub(crate) trait WireTurnPort {
     ) -> Result<(), String>;
     /// Ends the wire's current turn. Nothing is left to say about a failure here.
     fn interrupt(&self);
-    /// Tells the page the words said so far.
-    fn stream(&self, live_text: &str);
+    /// Tells the page the words said so far; `false` when it was not told.
+    fn stream(&self, live_text: &str) -> bool;
     /// Puts one ask to the person and waits for their reply.
     fn ask_person(&self, ask: &wire_runtime::WireAsk) -> PersonReply;
     fn now(&self) -> Instant;
@@ -2123,16 +2117,20 @@ pub(crate) fn drive_wire_turn(
         if matches!(log.status, "working" | "starting") {
             saw_active = true;
         }
-        if !log.live.is_empty() {
-            let combined_live: String = log
-                .live
-                .iter()
-                .map(|seg| seg.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !combined_live.trim().is_empty() && combined_live != last_live_text {
-                last_live_text.clone_from(&combined_live);
-                port.stream(&combined_live);
+        // Only what the bot says to the room is streamed — never its thinking.
+        // The words are remembered as told only once the page has them: one the
+        // 33 ms gate held back is offered again at the next look, so the last
+        // words before the turn ends are not lost.
+        let spoken: Vec<&str> = log
+            .live
+            .iter()
+            .filter(|seg| seg.role == "assistant")
+            .map(|seg| seg.text.as_str())
+            .collect();
+        if !spoken.is_empty() {
+            let spoken = spoken.join("\n");
+            if !spoken.trim().is_empty() && spoken != last_live_text && port.stream(&spoken) {
+                last_live_text = spoken;
             }
         }
         if let Some(ask) = log
@@ -2256,7 +2254,7 @@ impl WireTurnPort for LiveWire<'_> {
         let _ = self.session.interrupt();
     }
 
-    fn stream(&self, live_text: &str) {
+    fn stream(&self, live_text: &str) -> bool {
         emit_bots_delta(
             self.app,
             self.state,
@@ -2271,7 +2269,7 @@ impl WireTurnPort for LiveWire<'_> {
                 runtime_budget: self.state.bots().budget_snapshot(),
             },
             false,
-        );
+        )
     }
 
     fn ask_person(&self, ask: &wire_runtime::WireAsk) -> PersonReply {
@@ -2411,8 +2409,33 @@ fn execute_bot_turn_for_spec(
     if cancel.is_cancelled() {
         return Err(TurnError::cancelled());
     }
+    // The page learns the turn is on, in this room, before anything is started:
+    // its bot shows as working and its Stop is there to press from the first moment.
+    emit_bots_delta(
+        app,
+        state,
+        BotDeltaEvent {
+            kind: "turn_streaming",
+            bot_id: Some(bot.id.clone()),
+            channel_id: Some(channel_id.to_string()),
+            mood: Some(BotMood::Working),
+            live_text: None,
+            message: None,
+            approval: None,
+            runtime_budget: state.bots().budget_snapshot(),
+        },
+        true,
+    );
     let turn = if bot.binding.provider.uses_custom_endpoint() {
-        execute_endpoint_turn(app, bot, prompt_text, relay_deadline_ms, &cancel)
+        execute_endpoint_turn(
+            app,
+            state,
+            bot,
+            channel_id,
+            prompt_text,
+            relay_deadline_ms,
+            &cancel,
+        )
     } else {
         match refuse_unselected_account(state.config_root(), bot) {
             Err(detail) => Err(TurnError::account(detail)),
@@ -2434,7 +2457,9 @@ fn execute_bot_turn_for_spec(
 /// part, and the bot's key is read here, just before the launch.
 fn execute_endpoint_turn(
     app: &AppHandle,
+    state: &AppState,
     bot: &BotSpec,
+    channel_id: &str,
     prompt_text: &str,
     relay_deadline_ms: Option<i64>,
     cancel: &TurnCancel,
@@ -2446,15 +2471,36 @@ fn execute_endpoint_turn(
     let api_key = bot_endpoint_keychain::read_bot_endpoint_api_key(&bot.id)?;
     let zo_binary = crate::bots_zo_endpoint::bundled_zo(app.path().resource_dir().ok().as_deref())
         .map_err(TurnError::endpoint)?;
-    crate::bots_zo_endpoint::run_endpoint_bot_turn(&EndpointTurn {
-        zo_binary: &zo_binary,
-        parent: &crate::bots_zo_endpoint::bot_zo_parent(),
-        endpoint,
-        api_key: api_key.as_deref(),
-        prompt: prompt_text,
-        timeout: crate::bots_zo_endpoint::turn_timeout(relay_deadline_ms, epoch_ms_now()),
-        cancel: Some(cancel.flag()),
-    })
+    // The runner paces these at the page's own 33 ms and masks the key in them.
+    let mut on_live = |live: &str| {
+        emit_bots_delta(
+            app,
+            state,
+            BotDeltaEvent {
+                kind: "turn_streaming",
+                bot_id: Some(bot.id.clone()),
+                channel_id: Some(channel_id.to_string()),
+                mood: Some(BotMood::Working),
+                live_text: Some(live.to_string()),
+                message: None,
+                approval: None,
+                runtime_budget: state.bots().budget_snapshot(),
+            },
+            true,
+        );
+    };
+    crate::bots_zo_endpoint::run_endpoint_bot_turn(
+        &EndpointTurn {
+            zo_binary: &zo_binary,
+            parent: &crate::bots_zo_endpoint::bot_zo_parent(),
+            endpoint,
+            api_key: api_key.as_deref(),
+            prompt: prompt_text,
+            timeout: crate::bots_zo_endpoint::turn_timeout(relay_deadline_ms, epoch_ms_now()),
+            cancel: Some(cancel.flag()),
+        },
+        Some(&mut on_live),
+    )
     .map_err(TurnError::endpoint)
 }
 
@@ -3506,7 +3552,9 @@ pub(crate) fn bots_resolve_approval(
 /// The person's Stop: ends the turn `bot_id` runs in `channel_id`, and only
 /// that one. Whatever it had said so far is dropped from the page, the bot
 /// rests, and nothing queued behind it runs until the person resumes it.
-/// `false` when no such turn was running — a press that came late.
+/// `false` when no such turn was running — a press that came late — or when
+/// the bot is an Antigravity one: its turn is one blocking call to its CLI
+/// with no way to end it early, so nothing is claimed stopped.
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_cancel_turn(
     app: AppHandle,
@@ -3515,6 +3563,12 @@ pub(crate) fn bots_cancel_turn(
     channel_id: String,
     bot_id: String,
 ) -> Result<bool, String> {
+    let antigravity = load_registry(state.config_root())?
+        .get(&bot_id)
+        .is_some_and(|bot| matches!(bot.binding.provider, BotProvider::Antigravity));
+    if antigravity {
+        return Ok(false);
+    }
     let Some(stopped) = state
         .bots()
         .cancel_turn(turn_hand_of(hand), &channel_id, &bot_id)

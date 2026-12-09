@@ -864,60 +864,193 @@ body {
   will-change: transform;
 }
 
+/* The conversation as bubbles: the person's on the right, each bot's on the left beside its face. A row carries its own
+ * spacing (the list measures its border box), and a run of one voice shares one face, one name and one time. */
 .bots-msg {
+  padding: 2px 0;
+  contain: layout style;
+}
+
+.bots-msg.is-first {
+  padding-top: var(--space-3);
+}
+
+.bots-msg-line {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  margin-bottom: 8px;
-  border-radius: 6px;
-  border: 1px solid var(--edge-rule);
-  background: var(--surface-deck);
-  contain: layout style;
-  transition: border-color var(--motion-fast) var(--ease-standard);
+  gap: var(--space-2);
 }
 
-.bots-msg:hover {
-  border-color: var(--edge-mark);
+.bots-msg-me .bots-msg-line {
+  justify-content: flex-end;
 }
 
-.bots-msg-human {
-  background: var(--surface-raised);
+.bots-msg-avatar {
+  flex: none;
+  width: 34px;
 }
 
-.bots-msg-peer {
-  border-color: var(--signal-wait);
-}
-
-.bots-msg-body {
+.bots-msg-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
   min-width: 0;
-  flex: 1;
+  max-width: min(78%, 720px);
 }
 
-.bots-msg-head {
+.bots-msg-me .bots-msg-col {
+  align-items: flex-end;
+}
+
+.bots-msg-who {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 4px;
-  font-size: 12px;
+  gap: var(--space-2);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.bots-reply-ref {
+  color: var(--ink-label);
+  font: var(--type-label-12);
+}
+
+.bots-msg-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-1);
+  max-width: 100%;
+}
+
+.bots-msg-me .bots-msg-row {
+  flex-direction: row-reverse;
 }
 
 .bots-msg-time {
+  flex: none;
   color: var(--ink-label);
-  font-size: 11px;
-  font-family: "Geist Mono", ui-monospace, monospace;
+  font: var(--type-label-12);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bots-bubble {
+  min-width: 0;
+  padding: 7px 12px;
+  border: 1px solid var(--edge-rule);
+  border-radius: 14px;
+  background: var(--surface-raised);
+  color: var(--ink-chalk);
+  font: var(--type-copy-13);
+}
+
+.bots-msg-bot.is-first .bots-bubble {
+  border-top-left-radius: 4px;
+}
+
+.bots-msg-me.is-first .bots-bubble {
+  border-top-right-radius: 4px;
+}
+
+.bots-bubble-me {
+  border-color: transparent;
+  background: var(--signal-you-solid);
+  color: var(--ink-on-solid);
+}
+
+.bots-msg-peer .bots-bubble {
+  border-color: var(--signal-wait);
 }
 
 .bots-msg-text {
   white-space: pre-wrap;
   overflow-wrap: break-word;
-  color: var(--ink-chalk);
 }
 
-/* A bot's reply, drawn as markdown (ui/bots/markdown.js). The person's own words and the window's sentences keep the
- * plain rule above; a reply's lines and blocks are the drawing's own. */
+/* A bot's reply, drawn as markdown (ui/bots/markdown.js). The person's own words keep the plain rule above; a reply's
+ * lines and blocks are the drawing's own. */
 .bots-msg-text.bots-md {
   white-space: normal;
+}
+
+/* The day a run of messages belongs to, said once in the middle of the room. */
+.bots-date {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3) 0 var(--space-2);
+}
+
+.bots-date time {
+  padding: 2px var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--surface-well);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+/* The window's own sentences about a bot (a hand-off, a turn that did not run), in the middle of the room. */
+.bots-msg-note .bots-msg-line {
+  justify-content: center;
+}
+
+.bots-note {
+  max-width: min(90%, 560px);
+  padding: var(--space-1) var(--space-3);
+  border-radius: 12px;
+  background: var(--surface-well);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  text-align: center;
+}
+
+.bots-note strong {
+  display: block;
+}
+
+.bots-note-failed {
+  color: var(--signal-halt-ink);
+}
+
+/* A turn that is on and has said nothing yet. */
+.bots-bubble.is-waiting {
+  padding-block: var(--space-3);
+}
+
+.bots-bubble.is-waiting .bots-msg-text {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.bots-typing-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-label);
+  animation: bots-typing 1.2s ease-in-out infinite;
+}
+
+.bots-typing-dot:nth-child(2) {
+  animation-delay: 150ms;
+}
+
+.bots-typing-dot:nth-child(3) {
+  animation-delay: 300ms;
+}
+
+@keyframes bots-typing {
+  0%,
+  60%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+
+  30% {
+    opacity: 1;
+    transform: translateY(-3px);
+  }
 }
 
 .bots-md > :first-child {
@@ -1361,38 +1494,8 @@ h3.bots-md-h {
 }
 
 .bots-modal-backdrop[hidden],
-.bots-live-stream[hidden] {
+.bots-msg-live[hidden] {
   display: none;
-}
-
-.bots-live-stream {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin: 0 16px 8px;
-  padding: 8px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--edge-rule);
-  background: var(--surface-raised);
-  color: var(--ink-chalk);
-  font-size: 13px;
-}
-
-.bots-live-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--signal-you);
-  animation: bot-pulse 1.2s ease-in-out infinite;
-}
-
-.bots-live-text {
-  color: var(--ink-mist);
-  white-space: pre-wrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-height: 72px;
 }
 
 .bots-modal {
@@ -1748,7 +1851,7 @@ h3.bots-md-h {
 @media (prefers-reduced-motion: reduce) {
   .bot-avatar,
   .bot-avatar *,
-  .bots-live-dot,
+  .bots-typing-dot,
   .bots-btn,
   .bots-pill,
   .bots-insp-tab,

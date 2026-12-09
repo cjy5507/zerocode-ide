@@ -8714,6 +8714,8 @@ registerI18nCatalog("ja", {
     "bots.questionTitle": "{{bot}}からの質問",
     "bots.questionOwn": "自分の言葉で入力",
     "bots.questionNeedAll": "すべての質問に答えると送れます",
+    "bots.replyTo": "↩ {{name}}へ",
+    "bots.writingNamed": "{{name}}が入力中…",
     "bots.questionSend": "回答を送る",
     "bots.questionSkip": "答えない",
     "bots.channelNameInvalid": "ルーム名を確認してください。1〜40 文字で、改行や制御文字は使えません。",
