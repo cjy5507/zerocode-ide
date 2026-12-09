@@ -264,3 +264,56 @@ fn find_end_of_value(s: &str) -> Option<usize> {
         s.find(char::is_whitespace).map(|at| lead + at)
     }
 }
+
+/// The splitter as it read quotes before t-169208: a quote ended at its next
+/// quote letter not right after a backslash. Kept, word for word, as the
+/// measure the splitter is held to: every place this one cut stays cut.
+#[cfg(test)]
+fn old_split_command_segments(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            // Inside a quoted span: only the matching unescaped quote ends it.
+            if b == q && bytes[i - 1] != b'\\' {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = Some(b);
+                i += 1;
+            }
+            // `&&`/`||` (two chars) and `&`/`|` (one char) all separate.
+            b'&' | b'|' => {
+                segments.push(&command[start..i]);
+                let double = i + 1 < bytes.len() && bytes[i + 1] == b;
+                i += if double { 2 } else { 1 };
+                start = i;
+            }
+            b';' | b'\n' => {
+                segments.push(&command[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    segments.push(&command[start..]);
+
+    segments
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;
