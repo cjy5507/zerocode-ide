@@ -489,6 +489,22 @@ fn text(value: &str, limit: usize) -> bool {
     !value.trim().is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
 }
 
+const LEGACY_LLAMA_B12110_ARCHIVE_SHA256: &str =
+    "4f5b8de12e0b9516658ca6a5764c6ffb3d7c659c3dd538556b1413c7b4050662";
+pub(crate) const LEGACY_LLAMA_B12110_RECEIPT_FINGERPRINT: &str =
+    "302eeb227c520f0905feb914dcf632f0f9a0097045fe644b44313d43dec188f2";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeRuntimeFingerprint<'a> {
+    id: &'a str,
+    engine: EngineKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_rss_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native: &'a Option<crate::llama::Runtime>,
+}
+
 impl RuntimeProfile {
     pub fn uses_python(&self) -> bool {
         self.engine != EngineKind::LlamaCpp
@@ -514,9 +530,32 @@ impl RuntimeProfile {
     }
 
     pub fn fingerprint(&self) -> Result<String> {
-        let mut runtime = self.clone();
-        runtime.validated = true;
-        digest(&runtime)
+        if self.uses_python() {
+            let mut runtime = self.clone();
+            runtime.validated = true;
+            digest(&runtime)
+        } else {
+            digest(&NativeRuntimeFingerprint {
+                id: &self.id,
+                engine: self.engine,
+                max_rss_bytes: self.max_rss_bytes,
+                native: &self.native,
+            })
+        }
+    }
+
+    pub fn accepted_fingerprints(&self) -> Result<Vec<String>> {
+        let mut fingerprints = vec![self.fingerprint()?];
+        if !self.uses_python()
+            && self.id == "macos-aarch64-llama-cpp-cpu"
+            && self
+                .native
+                .as_ref()
+                .is_some_and(|native| native.archive.sha256 == LEGACY_LLAMA_B12110_ARCHIVE_SHA256)
+        {
+            fingerprints.push(LEGACY_LLAMA_B12110_RECEIPT_FINGERPRINT.to_owned());
+        }
+        Ok(fingerprints)
     }
 }
 

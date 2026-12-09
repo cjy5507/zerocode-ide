@@ -1008,4 +1008,93 @@ server.serve_forever()
         assert_eq!(log.lines().count(), 3);
         engine.stop();
     }
+
+    #[test]
+    #[ignore = "helper spawned by parent_sigkill_reaps_llama_server_within_five_seconds"]
+    fn parent_sigkill_child_helper() {
+        let Ok(server_dir) = std::env::var("LOCAL_JUDGMENT_SIGKILL_SERVER_DIR") else {
+            return;
+        };
+        let Ok(model_dir) = std::env::var("LOCAL_JUDGMENT_SIGKILL_MODEL_DIR") else {
+            return;
+        };
+        let server_dir = std::path::PathBuf::from(server_dir);
+        let model_dir = std::path::PathBuf::from(model_dir);
+        let exe = server_dir.join("llama-server");
+        let model = fixture_gguf_model(&model_dir);
+        let engine =
+            crate::engine::Engine::spawn_llama_fixture(exe, Some((&model_dir, &model)), None)
+                .unwrap();
+        engine.ready().unwrap();
+        std::fs::write(server_dir.join("helper.ready"), "1").unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+        engine.stop();
+    }
+
+    #[test]
+    fn parent_sigkill_reaps_llama_server_within_five_seconds() {
+        let server_dir = tempfile::tempdir().unwrap();
+        let _exe = write_synthetic_server(server_dir.path());
+        let model_dir = tempfile::tempdir().unwrap();
+        let _model = fixture_gguf_model(model_dir.path());
+
+        let mut helper = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "llama::tests::macos_integration::parent_sigkill_child_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("LOCAL_JUDGMENT_SIGKILL_SERVER_DIR", server_dir.path())
+            .env("LOCAL_JUDGMENT_SIGKILL_MODEL_DIR", model_dir.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let ready_marker = server_dir.path().join("helper.ready");
+        let until = Instant::now() + Duration::from_secs(10);
+        while !ready_marker.exists() && Instant::now() < until {
+            if let Some(status) = helper.try_wait().unwrap() {
+                panic!("parent_sigkill_child_helper exited prematurely: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !ready_marker.exists() {
+            let _ = helper.kill();
+            let _ = helper.wait();
+            panic!("parent_sigkill_child_helper did not reach ready state within 10s");
+        }
+
+        let server_pid: i32 = std::fs::read_to_string(server_dir.path().join("server.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::kill(server_pid, 0) },
+            0,
+            "llama-server must be alive before parent SIGKILL"
+        );
+
+        let helper_pid = i32::try_from(helper.id()).unwrap();
+        assert_eq!(unsafe { libc::kill(helper_pid, libc::SIGKILL) }, 0);
+        let _ = helper.wait();
+
+        let reap_until = Instant::now() + Duration::from_secs(5);
+        let mut reaped = false;
+        while Instant::now() < reap_until {
+            let rc = unsafe { libc::kill(server_pid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !reaped {
+            unsafe { libc::kill(server_pid, libc::SIGKILL) };
+        }
+        assert!(reaped, "llama-server survived parent SIGKILL beyond 5s");
+    }
 }

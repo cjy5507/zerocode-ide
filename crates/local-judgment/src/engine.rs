@@ -281,7 +281,7 @@ pub struct Running {
     admission: Arc<Admission>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -579,6 +579,10 @@ impl Engine {
     /// Tells the owner once that the runtime has ended, whichever of the
     /// output's end and the watch sees it first.
     fn tell_exit(&self) {
+        #[cfg(target_os = "macos")]
+        if let Backend::Llama(llama) = &self.backend {
+            llama.disarm_watchdog();
+        }
         self.exited.store(true, Ordering::Release);
         if self.told.swap(true, Ordering::AcqRel) {
             return;
@@ -705,6 +709,10 @@ impl Engine {
     /// Ends the runtime if it still runs, and keeps why: the first stop made
     /// while it ran is the one its record names.
     fn stop_for(&self, stop: Stop) {
+        #[cfg(target_os = "macos")]
+        if let Backend::Llama(llama) = &self.backend {
+            llama.disarm_watchdog();
+        }
         let mut child = lock(&self.child);
         if child.try_wait().is_ok_and(|status| status.is_none()) {
             lock(&self.stopped).get_or_insert(stop);

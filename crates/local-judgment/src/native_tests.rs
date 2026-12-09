@@ -335,3 +335,49 @@ time.sleep(30)
     }
     assert!(!remained, "native_child_survived_owner_stop");
 }
+
+#[test]
+fn legacy_b12110_receipt_keeps_local_llama_runtime_ready_without_redownload() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let profile = catalog::runtime_profiles()
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.id == "macos-aarch64-llama-cpp-cpu")
+        .unwrap();
+    let native = profile.native.as_ref().unwrap();
+    let runtime_dir = store.runtime_path(&profile).unwrap();
+    fs::create_dir_all(&runtime_dir).unwrap();
+    for artifact in &native.files {
+        let file = native.file_path(&runtime_dir, &artifact.path).unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(artifact.bytes)
+            .unwrap();
+    }
+    fs::write(
+        runtime_dir.join("receipt.json"),
+        serde_json::to_vec(&json!({
+            "fingerprint": catalog::LEGACY_LLAMA_B12110_RECEIPT_FINGERPRINT
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert!(store.runtime_ready(&profile));
+    assert!(!store.runtime_outdated(&profile));
+
+    let original_fp = profile.fingerprint().unwrap();
+    let mut python_bumped = profile.clone();
+    python_bumped.python.sha256 = "b".repeat(64);
+    assert_eq!(python_bumped.fingerprint().unwrap(), original_fp);
+    assert!(store.runtime_ready(&python_bumped));
+    assert!(!store.runtime_outdated(&python_bumped));
+
+    let mut bumped = profile.clone();
+    bumped.native.as_mut().unwrap().archive.sha256 = "c".repeat(64);
+    assert_ne!(bumped.fingerprint().unwrap(), original_fp);
+    assert!(!store.runtime_ready(&bumped));
+    assert!(store.runtime_outdated(&bumped));
+}

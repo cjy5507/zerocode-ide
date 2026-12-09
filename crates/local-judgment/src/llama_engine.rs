@@ -6,7 +6,7 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -31,7 +31,7 @@ use crate::catalog::Model;
 use crate::catalog::RuntimeProfile;
 use crate::engine::Engine;
 #[cfg(target_os = "macos")]
-use crate::engine::{MAX_FRAME, Started};
+use crate::engine::{MAX_FRAME, Started, lock};
 use crate::{Error, Result};
 
 #[cfg(any(target_os = "macos", test))]
@@ -371,15 +371,15 @@ impl Reactor {
     }
 
     fn probe(&self, timeout: Duration) -> Result<()> {
-        let tx = lock_state(&self.tx).clone().ok_or(Error::RuntimeFailed)?;
+        let tx = lock(&self.tx).clone().ok_or(Error::RuntimeFailed)?;
         let (reply, rx) = mpsc::sync_channel(1);
         tx.send(ReactorJob::Probe { timeout, reply })
             .map_err(|_| Error::RuntimeFailed)?;
         rx.recv().map_err(|_| Error::RuntimeFailed)?
     }
 
-    fn predict(&self, request: Value, budget_ms: Option<u64>) -> Result<Vec<u8>> {
-        let tx = lock_state(&self.tx).clone().ok_or(Error::RuntimeFailed)?;
+    fn predict(&self, request: Value, budget_ms: Option<u64>) -> Result<Result<Vec<u8>>> {
+        let tx = lock(&self.tx).clone().ok_or(Error::RuntimeFailed)?;
         let (reply, rx) = mpsc::sync_channel(1);
         tx.send(ReactorJob::Predict {
             request,
@@ -387,15 +387,15 @@ impl Reactor {
             reply,
         })
         .map_err(|_| Error::RuntimeFailed)?;
-        rx.recv().map_err(|_| Error::RuntimeFailed)?
+        rx.recv().map_err(|_| Error::RuntimeFailed)
     }
 }
 
 #[cfg(target_os = "macos")]
 impl Drop for Reactor {
     fn drop(&mut self) {
-        *lock_state(&self.tx) = None;
-        if let Some(handle) = lock_state(&self.handle).take() {
+        *lock(&self.tx) = None;
+        if let Some(handle) = lock(&self.handle).take() {
             let _ = handle.join();
         }
     }
@@ -414,15 +414,34 @@ enum LlamaMode {
     Model {
         reactor: Reactor,
         ready_done: AtomicBool,
+        watchdog: Mutex<Option<Child>>,
     },
 }
 
 #[cfg(target_os = "macos")]
 impl LlamaBackend {
+    pub(crate) fn disarm_watchdog(&self) {
+        if let LlamaMode::Model { watchdog, .. } = &self.mode
+            && let Some(mut child) = lock(watchdog).take()
+        {
+            if let Ok(pid) = i32::try_from(child.id()) {
+                // SAFETY: `child` is an unwaited child owned by this Mutex and
+                // spawned in its own process group (`process_group(0)`).
+                unsafe {
+                    if libc::getpgid(pid) == pid {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     pub(crate) fn ready(&self, engine: &Engine) -> Result<()> {
         match &self.mode {
             LlamaMode::Verify { state } => {
-                let state = lock_state(state).take().ok_or(Error::RuntimeFailed)?;
+                let state = lock(state).take().ok_or(Error::RuntimeFailed)?;
                 let deadline = Instant::now() + MAX_BUDGET;
                 for _ in 0..2 {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -451,6 +470,7 @@ impl LlamaBackend {
             LlamaMode::Model {
                 reactor,
                 ready_done,
+                ..
             } => {
                 if ready_done.swap(true, Ordering::AcqRel) {
                     return Err(Error::RuntimeFailed);
@@ -531,23 +551,17 @@ impl LlamaBackend {
             _ => (&envelope, None),
         };
         match reactor.predict(request.clone(), budget_ms) {
-            Ok(out) => Ok(out),
-            Err(_) => {
+            Ok(Ok(out)) => Ok(out),
+            Ok(Err(_)) => {
                 if !engine.alive() {
                     Err(Error::RuntimeFailed)
                 } else {
                     Ok(NATIVE_PROTOCOL_FAILED.to_vec())
                 }
             }
+            Err(_) => Err(Error::RuntimeFailed),
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-fn lock_state<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(target_os = "macos")]
@@ -816,6 +830,26 @@ fn apply_isolated_env(command: &mut Command, cache: &Path) {
 }
 
 #[cfg(target_os = "macos")]
+fn spawn_parent_watchdog(pgid: u32) -> Result<Child> {
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        "IFS= read -r _ || true; kill -9 -\"$1\" 2>/dev/null || true",
+        "_",
+        &pgid.to_string(),
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .env_clear()
+    .env("PATH", "/usr/bin:/bin")
+    .process_group(0);
+    cmd.spawn().map_err(|_| Error::RuntimeFailed)
+}
+
+#[cfg(target_os = "macos")]
 fn spawn_verified(
     executable: PathBuf,
     cache: &Path,
@@ -884,12 +918,21 @@ fn spawn_verified(
             .stderr(Stdio::piped())
             .process_group(0);
         apply_isolated_env(&mut command, cache);
-        let process = command.spawn().map_err(|_| Error::RuntimeFailed)?;
+        let mut process = command.spawn().map_err(|_| Error::RuntimeFailed)?;
+        let watchdog = match spawn_parent_watchdog(process.id()) {
+            Ok(watchdog) => watchdog,
+            Err(err) => {
+                let _ = process.kill();
+                let _ = process.wait();
+                return Err(err);
+            }
+        };
         let started = Some(Started::new(model.id.clone(), fingerprint.to_owned()));
         let backend = LlamaBackend {
             mode: LlamaMode::Model {
                 reactor,
                 ready_done: AtomicBool::new(false),
+                watchdog: Mutex::new(Some(watchdog)),
             },
         };
         Engine::from_llama(process, started, true, max_rss_bytes, backend)
@@ -920,21 +963,31 @@ fn spawn_verified(
         let (done_tx, done_rx) = mpsc::sync_channel(2);
         let out_bytes = total_bytes.clone();
         let out_tx = done_tx.clone();
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("local-judgment-llama-verify-out".to_owned())
             .spawn(move || {
                 drain_bounded(&mut stdout, &out_bytes);
                 let _ = out_tx.send(());
             })
-            .map_err(|_| Error::RuntimeFailed)?;
+            .is_err()
+        {
+            let _ = process.kill();
+            let _ = process.wait();
+            return Err(Error::RuntimeFailed);
+        }
         let err_bytes = total_bytes.clone();
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("local-judgment-llama-verify-err".to_owned())
             .spawn(move || {
                 drain_bounded(&mut stderr, &err_bytes);
                 let _ = done_tx.send(());
             })
-            .map_err(|_| Error::RuntimeFailed)?;
+            .is_err()
+        {
+            let _ = process.kill();
+            let _ = process.wait();
+            return Err(Error::RuntimeFailed);
+        }
 
         let backend = LlamaBackend {
             mode: LlamaMode::Verify {

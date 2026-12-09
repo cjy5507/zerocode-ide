@@ -344,7 +344,7 @@ impl Store {
 
     pub fn runtime_ready(&self, profile: &RuntimeProfile) -> bool {
         self.runtime_path(profile).is_ok_and(|path| {
-            valid_receipt(&path, profile.fingerprint())
+            valid_receipt_any(&path, profile.accepted_fingerprints())
                 && (!profile.uses_python()
                     || child(&path, &profile.executable)
                         .is_ok_and(|executable| executable.is_file()))
@@ -609,12 +609,18 @@ pub fn remove(path: &Path) -> Result<()> {
     }
 }
 
-fn valid_receipt(path: &Path, expected: Result<String>) -> bool {
-    let Ok(expected) = expected else { return false };
+fn valid_receipt_any(path: &Path, expected: Result<Vec<String>>) -> bool {
+    let Ok(expected) = expected else {
+        return false;
+    };
     child(path, "receipt.json")
         .and_then(|path| bounded_read(&path, 1024))
         .and_then(|bytes| serde_json::from_slice::<Receipt>(&bytes).map_err(|_| Error::Storage))
-        .is_ok_and(|receipt| receipt.fingerprint == expected)
+        .is_ok_and(|receipt| expected.contains(&receipt.fingerprint))
+}
+
+fn valid_receipt(path: &Path, expected: Result<String>) -> bool {
+    valid_receipt_any(path, expected.map(|fingerprint| vec![fingerprint]))
 }
 
 pub fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>> {
