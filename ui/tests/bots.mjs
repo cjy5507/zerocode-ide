@@ -23,9 +23,13 @@
  *    deleted member that does not block the room's settings, the keyboard kept on a pressed chip, and the person-only room commands
  * 13. 1.1.202 auto-generation: a run setting the person chose is kept, words the person typed are asked about once, one
  *    short help line, and the wait that says how long it may take, in the five languages
+ * 14. 1.1.202 providers: the IDE's other tools as quiet lines nobody can pick, the API connection filled from the IDE's saved ones
+ *    (its key copied in the backend, never through the page) and typed by hand, in the five languages
  *
  *   node ui/tests/bots.mjs
  *   BOTS_SHOTS_ONLY=<name> node ui/tests/bots.mjs   (only the two pictures of the discussion scene, <name>-{dark,light}-ko.png)
+ *   BOTS_SHOTS_ONLY=<name> BOTS_SHOTS_VIEW=<providers|inspector|autogen|autogen-working|autogen-asking> node ui/tests/bots.mjs
+ *                                                      (only the two pictures of that view of the new-bot form or the shared tab)
  */
 
 import { createRequire } from "node:module";
@@ -2666,7 +2670,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
   await c2Case("the form of a new endpoint bot", async () => {
     await page.click("#btn-new-bot");
     assert(await page.locator("#form-provider option").count() === 4, "the form offers the three account providers and the endpoint");
-    assert(await page.locator('#form-provider option[value="zo_endpoint"]').textContent() === "로컬 · 호환 API (전용 격리)", "the endpoint is offered by its own name, with no wire name after it");
+    assert(await page.locator('#form-provider option[value="zo_endpoint"]').textContent() === "API 연결 (전용 격리)", "the endpoint is offered as an API connection, with its isolation badge after it");
     assert(await page.locator("#endpoint-fields").isHidden(), "an account provider shows no endpoint fields");
     await page.selectOption("#form-provider", "zo_endpoint");
     assert(await page.locator("#endpoint-fields").isVisible(), "the endpoint provider shows its fields");
@@ -2712,7 +2716,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
     await local.click();
     assert(await page.locator("#routine-subscription-note").isHidden(), "the endpoint bot's routines say nothing of a subscription");
     await page.click("#inspector-tab-shared");
-    const row = page.locator("#shared-settings-list li").filter({ hasText: "로컬 · 호환 API (전용 격리)" });
+    const row = page.locator("#shared-settings-list li").filter({ hasText: "API 연결" });
     assert(await row.count() === 1, "the shared providers list the endpoint provider");
     const rowText = await row.textContent();
     assert(rowText.includes("전용 격리") && rowText.includes("봇마다 지정한 끝점 하나에만 연결합니다") && !rowText.includes("IDE 모델"), `the endpoint row names no IDE model and no account: ${rowText}`);
@@ -2921,14 +2925,221 @@ async function checkStageC2Endpoint(page, baseUrl) {
       for (const key of ["bots.endpointKeyNeedsHttps", "bots.endpointSavedKeyNeedsHttps"]) {
         assert(await page.evaluate(([language, key]) => Boolean(CATALOG[language]?.[key]), [language, key]), `${language}: the catalog must say ${key}`);
       }
-      const provider = await page.evaluate((language) => CATALOG[language]["bots.endpointProvider"], language);
-      assert(await page.locator('#form-provider option[value="zo_endpoint"]').textContent() === provider, `${language}: the provider list names the endpoint provider`);
+      const [provider, isolated] = await page.evaluate((language) => [CATALOG[language]["bots.endpointProvider"], CATALOG[language]["bots.endpointIsolated"]], language);
+      assert(await page.locator('#form-provider option[value="zo_endpoint"]').textContent() === `${provider} (${isolated})`, `${language}: the provider list names the endpoint provider, isolation badge after it`);
       assert(await page.locator("#endpoint-fields").isVisible(), `${language}: a language change keeps the endpoint fields`);
     }
   });
 }
 
 /* The queue tray and its usage notice at 390 px, dark and Korean, for a bot whose queue stopped on a restart. */
+/* 1.1.202 providers: the IDE's other tools are quiet lines and never an option, the endpoint provider is an "API
+ * connection" that can be filled from the IDE's saved ones with its key copied in the backend and never through the
+ * page, and typing it all by hand still works. Names and addresses are samples. */
+async function checkIdeTools(page, baseUrl) {
+  const toolsCase = (name, run) => stageB2Case(page, baseUrl, `ide tools ${name}`, run, "&stage-c2&ide-tools");
+  const keyCalls = () => page.evaluate(() => window.__TEST_STATE__.keyCalls);
+  const picker = page.locator("#form-saved-api");
+  const note = page.locator("#saved-api-note");
+  const speak = async (language) => {
+    await page.evaluate((language) => {
+      const state = window.__TEST_STATE__;
+      state.settings.locale = language;
+      state.settingsListener({ payload: { keys: ["locale"] } });
+    }, language);
+    await page.locator(`html[lang="${language}"]`).waitFor();
+  };
+  const said = (language, key, words = {}) => page.evaluate(([language, key, words]) => {
+    const text = CATALOG[language]?.[key];
+    return text && text.replace(/\{\{(\w+)\}\}/g, (whole, name) => String(words[name] ?? whole));
+  }, [language, key, words]);
+  const fillIdentity = async (name) => {
+    await page.fill("#form-bot-name", name);
+    await page.fill("#form-bot-summary", "Answers from one endpoint.");
+  };
+  const save = async () => {
+    await page.click("#btn-submit-bot");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    return page.evaluate(() => window.__TEST_STATE__.createdPayloads.at(-1));
+  };
+  const openEndpointForm = async () => {
+    await page.click("#btn-new-bot");
+    await page.selectOption("#form-provider", "zo_endpoint");
+    await picker.waitFor();
+  };
+
+  await toolsCase("the modal folds the other tools under a title and lists them as quiet lines that cannot be picked", async () => {
+    await page.click("#btn-new-bot");
+    const card = page.locator("#form-external");
+    await card.waitFor();
+    assert((await page.locator("#form-external-title").textContent()) === "IDE의 다른 도구", "the fold names the IDE's other tools");
+    assert((await page.locator("#form-external-count").textContent()) === "3", "the fold says how many there are");
+    assert(await card.evaluate((el) => el.open) === false && await page.locator("#form-external-list").isHidden(), "the list is folded until the person opens it, so it does not push the form's fields away");
+    await card.locator("summary").click();
+    assert(await card.evaluate((el) => el.open) && await page.locator("#form-external-list").isVisible(), "the title opens the list");
+    const rows = page.locator("#form-external-list li");
+    assert(await rows.count() === 3, `Devin, OpenCode and the installed tool are listed: ${await rows.count()}`);
+    const [devin, opencode, qwen] = await rows.allTextContents();
+    assert(devin.includes("Devin") && devin.includes("터미널에서만 열 수 있고 봇으로는 돌리지 않습니다") && devin.includes("아직 봇으로 못 돎"), `Devin says it is only opened in a terminal: ${devin}`);
+    assert(opencode.includes("OpenCode") && opencode.includes("봇으로 돌리는 연결이 아직 없습니다") && opencode.includes("설치되지 않음") && opencode.includes("아직 봇으로 못 돎"), `OpenCode says it is not installed and not a bot yet: ${opencode}`);
+    assert(qwen.includes("Qwen Code") && qwen.includes("아직 봇으로 못 돎") && !qwen.includes("설치되지 않음"), `an installed tool is not called uninstalled: ${qwen}`);
+    const values = await page.locator("#form-provider option").evaluateAll((options) => options.map((option) => option.value));
+    assert(JSON.stringify(values) === JSON.stringify(["codex", "claude", "antigravity", "zo_endpoint"]), `the provider list holds only what a bot runs on: ${values}`);
+    assert(await page.locator("#form-external-list").locator("button, input, select, a, [tabindex]").count() === 0, "a line of the other tools holds no control");
+    assert(await rows.evaluateAll((list) => list.every((row) => row.getAttribute("aria-disabled") === "true")), "every line says it is not available");
+    assert(await rows.evaluateAll((list) => list.map((row) => row.dataset.installed).join()) === "true,false,true", "the lines know which tool is installed");
+    await rows.first().click();
+    await rows.nth(1).click();
+    assert(await page.inputValue("#form-provider") === "codex", "pressing a line chooses nothing");
+    assert(await page.evaluate(() => (window.__TEST_STATE__.counts.bots_create || 0) === 0), "pressing a line saves nothing");
+    await page.click("#btn-close-modal");
+    await page.click("#btn-new-bot");
+    assert(await card.evaluate((el) => el.open) === false, "a form opened anew finds the list folded again");
+  });
+
+  await toolsCase("the inspector lists the same tools and the saved connections without an address or a key", async () => {
+    await page.click("#inspector-tab-shared");
+    const tools = page.locator("#shared-external-list li");
+    assert(await tools.count() === 3 && (await page.locator("#shared-external-title").textContent()) === "IDE의 다른 도구", "the shared tab lists the same three tools");
+    assert(await tools.first().locator(".bots-pill").isVisible() && await tools.last().locator(".bots-pill").isVisible(), "every line keeps its status beside its name");
+    const sides = await tools.evaluateAll((list) => list.map((row) => Math.round(row.querySelector(".bots-pill").getBoundingClientRect().right - row.getBoundingClientRect().right)));
+    assert(new Set(sides).size === 1, `the status of every line sits at the same edge: ${sides}`);
+    assert((await tools.first().textContent()).includes("아직 봇으로 못 돎"), "the shared tab says Devin is not a bot yet");
+    const api = page.locator("#shared-api-list li");
+    assert(await api.count() === 3 && (await page.locator("#shared-api-title").textContent()) === "IDE에 저장된 API 연결", "the shared tab lists the saved API connections");
+    const [acme, local, client] = await api.allTextContents();
+    assert(acme.includes("예제 API 연결") && acme.includes("api.example.com") && acme.includes("모델 2개") && acme.includes("키 저장됨"), `a key-signed connection shows its host, its models and that a key is kept: ${acme}`);
+    assert(local.includes("로컬 서버") && local.includes("127.0.0.1:11434") && !local.includes("키 저장됨"), `a local server shows no key: ${local}`);
+    assert(client.includes("봇이 쓸 수 없는 방식"), `a connection a bot cannot talk to says so: ${client}`);
+    const everything = await page.locator("#shared-api-list").textContent();
+    assert(!everything.includes("https://") && !everything.includes("/v1") && !everything.includes("sk-"), "the list shows a host and never a full address or a key");
+    const provider = page.locator("#shared-settings-list li").filter({ hasText: "API 연결" });
+    assert(await provider.count() === 1 && (await provider.textContent()).includes("전용 격리"), "the endpoint provider is an API connection with its isolation badge");
+  });
+
+  await toolsCase("a saved connection fills the address and the model and its key is copied without passing through the page", async () => {
+    await openEndpointForm();
+    assert((await page.locator('label[for="form-saved-api"]').textContent()) === "IDE에 저장된 API 연결에서 고르기", "the picker says what it picks from");
+    const options = await picker.locator("option").evaluateAll((list) => list.map((option) => [option.value, option.textContent, option.disabled]));
+    assert(JSON.stringify(options) === JSON.stringify([
+      ["", "직접 입력", false],
+      ["connection-acme", "예제 API 연결 · api.example.com", false],
+      ["connection-local", "로컬 서버 · 127.0.0.1:11434", false],
+      ["connection-client", "클라이언트가 필요한 게이트웨이 · 봇이 쓸 수 없는 방식", true],
+    ]), `the picker lists manual entry first and a connection a bot cannot use as unpickable: ${JSON.stringify(options)}`);
+    assert(await picker.inputValue() === "" && await note.isHidden(), "nothing is picked until the person picks");
+    await picker.selectOption("connection-acme");
+    assert(await page.inputValue("#form-endpoint-url") === "https://api.example.com/v1" && await page.inputValue("#form-endpoint-model") === "example-large", "picking fills the address and the model");
+    assert(JSON.stringify(await page.locator("#endpoint-model-options option").evaluateAll((list) => list.map((option) => option.value))) === JSON.stringify(["example-large", "example-small"]), "the connection's models are offered under the model field");
+    assert(await note.isVisible() && (await note.textContent()).includes("화면에는 나오지 않아요"), "the form says the saved key is copied and never shown");
+    await fillIdentity("Example Bot");
+    const draft = await save();
+    assert(JSON.stringify(draft.custom_endpoint) === JSON.stringify({ base_url: "https://api.example.com/v1", model_id: "example-large" }) && draft.binding.provider === "zo_endpoint", `the bot is saved on the connection's address and model: ${JSON.stringify(draft)}`);
+    assert(!JSON.stringify(draft).toLowerCase().includes("key"), "the saved draft carries no key");
+    const calls = await keyCalls();
+    assert(calls.length === 1 && calls[0].cmd === "bots_copy_saved_api_key" && calls[0].saved_api_id === "connection-acme" && calls[0].bot_id === draft.id && calls[0].hand === "person", `the key is copied by the person's own press: ${JSON.stringify(calls)}`);
+    assert(JSON.stringify(calls[0].names) === JSON.stringify(["bot_id", "saved_api_id"]) && !JSON.stringify(calls).includes("sk-"), "the page names a connection and a bot and sends no key");
+    assert(await page.evaluate((id) => window.__TEST_STATE__.endpointKeys.has(id), draft.id), "the bot keeps the key afterwards");
+    assert((await page.locator("#shared-endpoint-card").textContent()).includes("저장됨"), "the bot's own endpoint card says a key is kept");
+  });
+
+  await toolsCase("typing it by hand still works, and a typed key wins over the saved one", async () => {
+    await openEndpointForm();
+    await page.fill("#form-endpoint-url", "http://127.0.0.1:8080/v1");
+    await page.fill("#form-endpoint-model", "my-model");
+    await page.fill("#form-endpoint-key", "sk-typed-by-hand");
+    await fillIdentity("Hand Bot");
+    const hand = await save();
+    assert(hand.custom_endpoint.base_url === "http://127.0.0.1:8080/v1" && hand.custom_endpoint.model_id === "my-model", "an address typed by hand is saved as typed");
+    let calls = await keyCalls();
+    assert(calls.length === 1 && calls[0].cmd === "bots_set_endpoint_api_key" && calls[0].api_key === "sk-typed-by-hand", `a typed key is saved as before: ${JSON.stringify(calls)}`);
+
+    await openEndpointForm();
+    await picker.selectOption("connection-acme");
+    assert(await note.isVisible(), "the note shows while no key is typed");
+    await page.fill("#form-endpoint-key", "sk-typed-over-saved");
+    assert(await note.isHidden(), "typing a key takes the note away");
+    await fillIdentity("Both Bot");
+    await save();
+    calls = await keyCalls();
+    assert(calls.length === 2 && calls[1].cmd === "bots_set_endpoint_api_key" && calls[1].api_key === "sk-typed-over-saved", `a typed key wins over the saved one: ${JSON.stringify(calls)}`);
+  });
+
+  await toolsCase("moving the address drops the picked connection, so its key goes only where it was saved", async () => {
+    await openEndpointForm();
+    await picker.selectOption("connection-acme");
+    await page.fill("#form-endpoint-url", "https://api.example.com/v2");
+    assert(await picker.inputValue() === "" && await note.isHidden(), "another address is no longer the connection");
+    assert(await page.locator("#endpoint-model-options option").count() === 0, "the connection's models are no longer offered");
+    assert(await page.inputValue("#form-endpoint-url") === "https://api.example.com/v2" && await page.inputValue("#form-endpoint-model") === "example-large", "the typed address and the filled model stay");
+    await fillIdentity("Moved Bot");
+    await save();
+    assert((await keyCalls()).length === 0, "no key is copied to an address the connection does not have");
+  });
+
+  await toolsCase("a connection with no saved key fills the form and copies nothing", async () => {
+    await openEndpointForm();
+    await picker.selectOption("connection-local");
+    assert(await page.inputValue("#form-endpoint-url") === "http://127.0.0.1:11434/v1" && await page.inputValue("#form-endpoint-model") === "qwen2.5-coder:14b", "a local connection fills the form");
+    assert(await note.isHidden(), "no key is kept, so the form says nothing of one");
+    await fillIdentity("Local Bot");
+    await save();
+    assert((await keyCalls()).length === 0, "nothing is copied for a connection without a key");
+  });
+
+  await toolsCase("a refused copy keeps the bot and says why", async () => {
+    await openEndpointForm();
+    await page.evaluate(() => { window.__TEST_STATE__.nextCopyError = "saved_key_other_address"; });
+    await picker.selectOption("connection-acme");
+    await fillIdentity("Refused Bot");
+    await page.click("#btn-submit-bot");
+    await page.locator("#modal-error").filter({ hasText: "저장된 키는 그 연결의 주소로만 보낼 수 있어요" }).waitFor();
+    const said = await page.locator("#modal-error").textContent();
+    assert(said.includes("봇은 저장했지만 키는 저장하지 못했어요"), `the bot is kept and the key is not: ${said}`);
+    assert(await page.locator("#modal-title").textContent() === "봇 설정 수정", "the form stays, now editing the bot that was saved");
+    assert(await page.evaluate(() => window.__TEST_STATE__.createdPayloads.length) === 1, "the bot was saved once");
+  });
+
+  await toolsCase("a provider with no road is refused in the person's words", async () => {
+    await page.click("#btn-new-bot");
+    await fillIdentity("Road Bot");
+    await page.evaluate(() => { window.__TEST_STATE__.nextCreateError = "provider_not_runnable"; });
+    await page.click("#btn-submit-bot");
+    await page.locator("#modal-error").filter({ hasText: "이 도구는 아직 봇으로 돌릴 수 없어요." }).waitFor();
+    assert(await page.evaluate(() => window.__TEST_STATE__.createdPayloads.length) === 0, "nothing is saved and nothing is run in its place");
+  });
+
+  await toolsCase("the tools, the picker and the refusals are worded in every language", async () => {
+    await openEndpointForm();
+    for (const language of ["en", "es", "ja", "zh"]) {
+      await speak(language);
+      const title = await said(language, "bots.externalTitle");
+      assert(title && await page.locator("#form-external-title").textContent() === title && await page.locator("#shared-external-title").textContent() === title, `${language}: the tools are titled`);
+      const rows = page.locator("#form-external-list li");
+      const [devin, opencode] = await rows.allTextContents();
+      const notYet = await said(language, "bots.externalNotYet");
+      const interactive = await said(language, "bots.externalReasonInteractive");
+      const acp = await said(language, "bots.externalReasonAcp");
+      const notInstalled = await said(language, "bots.externalNotInstalled");
+      assert(notYet && interactive && acp && notInstalled, `${language}: the catalog words the status and the reasons`);
+      assert(devin.includes(notYet) && devin.includes(interactive), `${language}: Devin says why: ${devin}`);
+      assert(opencode.includes(notYet) && opencode.includes(`${acp} · ${notInstalled}`), `${language}: OpenCode says it is not installed: ${opencode}`);
+      assert(await page.locator('label[for="form-saved-api"]').textContent() === await said(language, "bots.savedApiLabel"), `${language}: the picker says what it picks from`);
+      assert(await picker.locator("option").first().textContent() === await said(language, "bots.savedApiManual"), `${language}: manual entry`);
+      assert((await picker.locator("option").last().textContent()) === await said(language, "bots.savedApiOtherFmt", { label: "클라이언트가 필요한 게이트웨이" }), `${language}: a connection a bot cannot use says so`);
+      const [provider, isolated] = await Promise.all([said(language, "bots.endpointProvider"), said(language, "bots.endpointIsolated")]);
+      assert(await page.locator('#form-provider option[value="zo_endpoint"]').textContent() === `${provider} (${isolated})`, `${language}: the endpoint is an API connection with its isolation badge`);
+      assert(await page.locator("#shared-api-title").textContent() === await said(language, "bots.sharedApiTitle"), `${language}: the saved connections are titled`);
+      assert((await page.locator("#shared-api-list li").first().textContent()).includes(await said(language, "bots.sharedApiModelCount", { count: 2 })), `${language}: the model count`);
+      for (const key of ["bots.savedApiKeyNote", "bots.endpointSavedKeyOtherAddress", "bots.endpointSavedKeyMissing", "bots.endpointSavedConnectionMissing", "bots.errProviderNotRunnable"]) {
+        assert(await said(language, key), `${language}: the catalog words ${key}`);
+      }
+    }
+    await speak("ko");
+    assert(await page.locator('#form-provider option[value="zo_endpoint"]').textContent() === "API 연결 (전용 격리)", "Korean is the language the window was written in");
+  });
+}
+
 /* 1.1.202 auto-generation: a run setting the person chose is kept, words the person typed are asked about once, the
  * help is one short line, and the wait says how long it may take - in the five languages where it speaks. */
 async function checkAutogenChoices(page, baseUrl) {
@@ -3195,6 +3406,74 @@ async function checkMobileQueue(page, baseUrl) {
   });
 }
 
+/* The new-bot form and the shared tab as pictures, dark and light, in Korean, so one build's window can be set beside
+ * another's: `BOTS_SHOTS_ONLY=<name> BOTS_SHOTS_VIEW=<view>` takes <name>-dark-ko.png and <name>-light-ko.png of
+ *   providers         the endpoint provider filled from a saved connection (typed by hand where a build has none)
+ *   inspector         the shared tab beside the bot list
+ *   autogen           the form after a draft, with a provider the person picked before asking
+ *   autogen-working   the form while the draft is being written
+ *   autogen-asking    the form when a draft would write over a name the person typed
+ * A build from before a view's parts draws the same fixtures without them. Names, addresses and the draft are samples
+ * (the draft stands where a model's reply would). */
+async function shootCreateBot(page, baseUrl, name, view) {
+  await stageB2Case(page, baseUrl, "the new-bot form, in pictures", async () => {
+    await page.setViewportSize({ width: 1440, height: 1120 });
+    await page.evaluate(() => {
+      window.__TEST_STATE__.autogenDraft = {
+        id: "bot-seoa",
+        name: "서아",
+        summary: "주말마다 같이 선형대수를 공부해 주는 친구",
+        shape: "star",
+        palette: "violet",
+        role_md: "# 서아\n\n친구처럼 편하게 말하는 공부 메이트예요. 모르는 걸 같이 풀어 가요.\n\n## 방에서 말하는 법\n- 인사나 잡담에는 한두 문장으로 가볍게 답해요.\n- 개념을 찾아보거나 문제를 풀 때는 차근차근 자세히 설명해요.\n\n## 이렇게 말한다\n- \"안녕! 오늘은 고유값부터 같이 볼까?\"\n- \"여기서 막혔구나. 행렬 곱부터 다시 짚어 보자.\"\n- \"그 풀이가 맞아. 왜 맞는지도 한 줄로 말해 볼래?\"\n",
+      };
+    });
+    const idea = "주말마다 같이 선형대수를 공부해 주는 친구";
+    if (view === "inspector") {
+      await page.click("#inspector-tab-shared");
+    } else {
+      await page.click("#btn-new-bot");
+    }
+    if (view === "providers") {
+      await page.selectOption("#form-provider", "zo_endpoint");
+      if (await page.locator("#form-external > summary").count()) await page.click("#form-external > summary");
+      if (await page.locator("#form-saved-api").count()) {
+        await page.selectOption("#form-saved-api", "connection-acme");
+      } else {
+        await page.fill("#form-endpoint-url", "https://api.example.com/v1");
+        await page.fill("#form-endpoint-model", "example-large");
+      }
+      await page.fill("#form-bot-name", "예제 봇");
+      await page.fill("#form-bot-summary", "내 API 연결로 답하는 봇");
+    } else if (view.startsWith("autogen")) {
+      await page.selectOption("#form-provider", "antigravity");
+      await page.fill("#form-autogen-idea", idea);
+      if (view === "autogen-asking") await page.fill("#form-bot-name", "내가 지은 이름");
+      await page.click("#btn-autogen-bot");
+      if (view === "autogen-asking") {
+        await page.locator('#autogen-status[data-state="warn"]').waitFor();
+      } else {
+        await page.waitForFunction(() => Boolean(window.__TEST_STATE__.finishAutogen));
+        if (view === "autogen") {
+          await page.evaluate(() => window.__TEST_STATE__.finishAutogen());
+          await page.locator('#autogen-status[data-state="ready"]').waitFor();
+        }
+      }
+    }
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    for (const theme of ["dark", "light"]) {
+      await page.evaluate((theme) => {
+        window.__TEST_STATE__.settings.theme = theme;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
+      }, theme);
+      await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme && document.documentElement.lang === "ko", theme);
+      await page.waitForTimeout(250);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), fullPage: false });
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }, "&stage-c2&ide-tools&no-mailbox");
+}
+
 async function main() {
   if (!process.env.BOTS_SHOTS_ONLY) await checkBotsCatalogs();
   await mkdir(SCREENSHOT_DIR, { recursive: true });
@@ -3452,6 +3731,10 @@ async function main() {
     }
     state.endpointKeys = new Set();
     state.keyCalls = [];
+    if (query.has("no-mailbox")) {
+      // The pictures show no mailbox, not even a sample one.
+      for (const connection of state.bootstrap.oauth_connections) connection.account_hint = "";
+    }
     if (query.has("stage-c2")) {
       state.bootstrap.providers.push({ provider: "zo_endpoint", wire_kind: "zo_endpoint", supports_effort: false, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, reports_system_login: false, autogen_provider: "claude" });
       state.bootstrap.registry.bots.push({
@@ -3467,6 +3750,19 @@ async function main() {
       });
       state.bootstrap.moods["bot-local"] = "idle";
       state.endpointKeys.add("bot-local");
+    }
+    if (query.has("ide-tools")) {
+      // What the IDE holds besides the four providers a bot runs on, as the backend lists it. Names and addresses are samples.
+      state.bootstrap.external_providers = [
+        { id: "devin", label: "Devin", installed: true, runnable_as_bot: false, status: "not_yet_supported", reason_code: "interactive_only" },
+        { id: "opencode", label: "OpenCode", installed: false, runnable_as_bot: false, status: "not_yet_supported", reason_code: "acp_not_wired" },
+        { id: "qwen-code", label: "Qwen Code", installed: true, runnable_as_bot: false, status: "not_yet_supported", reason_code: "acp_not_wired" },
+      ];
+      state.bootstrap.saved_api_connections = [
+        { id: "connection-acme", label: "예제 API 연결", base_url: "https://api.example.com/v1", api_style: "openai_compatible", models: ["example-large", "example-small"], has_api_key: true },
+        { id: "connection-local", label: "로컬 서버", base_url: "http://127.0.0.1:11434/v1", api_style: "openai_compatible", models: ["qwen2.5-coder:14b"], has_api_key: false },
+        { id: "connection-client", label: "클라이언트가 필요한 게이트웨이", base_url: "https://client.example.com/v1", api_style: "other", models: ["client-model"], has_api_key: true },
+      ];
     }
     if (query.has("queue-warning")) {
       state.bootstrap.queue_load_warning = "preserved_aside";
@@ -3513,8 +3809,8 @@ async function main() {
             return structuredClone({ ...state.bootstrap, reserved_bot_ids: reservedBotIds(), endpoint_key_present: endpointKeyPresent() });
           case "bots_refresh_context": {
             if (state.contextRefreshGate) await state.contextRefreshGate;
-            const { accounts, providers, oauth_connections, lineup } = state.context ?? state.bootstrap;
-            return structuredClone({ accounts, providers, oauth_connections, lineup, reserved_bot_ids: reservedBotIds(), endpoint_key_present: endpointKeyPresent() });
+            const { accounts, providers, oauth_connections, lineup, external_providers, saved_api_connections } = state.context ?? state.bootstrap;
+            return structuredClone({ accounts, providers, oauth_connections, lineup, external_providers, saved_api_connections, reserved_bot_ids: reservedBotIds(), endpoint_key_present: endpointKeyPresent() });
           }
           case "settings_snapshot":
             return structuredClone(state.settings);
@@ -3557,6 +3853,7 @@ async function main() {
               effort: "medium",
               generated_by_agent: "claude",
               generated_by_model: "claude-opus-4",
+              ...(state.autogenDraft ?? {}),
             };
           }
           case "bots_create": {
@@ -3569,6 +3866,7 @@ async function main() {
               state.nextCreateError = null;
               throw failure;
             }
+            if (args.draft.binding.provider === "acp") throw "provider_not_runnable";
             // What the backend says of an address that is not a full http(s) one (`zo_isolation::validate_base_url`).
             if (args.draft.custom_endpoint && !/^https?:\/\/[^\s/?#@]+/i.test(args.draft.custom_endpoint.base_url.trim())) {
               throw "invalid bot endpoint: bot base URL must be HTTP(S) with an explicit host and no credentials, query, or fragment";
@@ -3607,6 +3905,21 @@ async function main() {
             const url = state.bootstrap.registry.bots.find((bot) => bot.id === args.bot_id)?.custom_endpoint?.base_url ?? "";
             if (!args.api_key.trim() || /\s/.test(args.api_key.trim())) throw "endpoint_key_invalid";
             if (/^http:\/\/(?!127\.0\.0\.1|localhost|192\.168\.)/.test(url)) throw "endpoint_key_needs_https";
+            state.endpointKeys.add(args.bot_id);
+            return null;
+          }
+          case "bots_copy_saved_api_key": {
+            if (hand !== "person") throw "human_hand_required";
+            state.keyCalls.push({ cmd, bot_id: args.bot_id, saved_api_id: args.saved_api_id, hand, names: Object.keys(args) });
+            if (state.nextCopyError) {
+              const failure = state.nextCopyError;
+              state.nextCopyError = null;
+              throw failure;
+            }
+            const connection = (state.bootstrap.saved_api_connections ?? []).find((row) => row.id === args.saved_api_id && row.has_api_key);
+            if (!connection) throw "saved_connection_missing";
+            const url = state.bootstrap.registry.bots.find((bot) => bot.id === args.bot_id)?.custom_endpoint?.base_url ?? "";
+            if (url.trim().replace(/\/+$/, "") !== connection.base_url.replace(/\/+$/, "")) throw "saved_key_other_address";
             state.endpointKeys.add(args.bot_id);
             return null;
           }
@@ -3942,7 +4255,9 @@ async function main() {
   });
 
   if (process.env.BOTS_SHOTS_ONLY) {
-    await shootDiscussion(page, baseUrl, process.env.BOTS_SHOTS_ONLY);
+    await (process.env.BOTS_SHOTS_VIEW
+      ? shootCreateBot(page, baseUrl, process.env.BOTS_SHOTS_ONLY, process.env.BOTS_SHOTS_VIEW)
+      : shootDiscussion(page, baseUrl, process.env.BOTS_SHOTS_ONLY));
     await browser.close();
     server.close();
     if (failed.length > 0) throw new Error(`ASSERTION FAILED (${failed.length}):\n  ${failed.join("\n  ")}`);
@@ -5006,6 +5321,7 @@ async function main() {
   await shootDiscussion(page, baseUrl, "bots-discussion");
   await checkStageC2Endpoint(page, baseUrl);
   await checkAutogenChoices(page, baseUrl);
+  await checkIdeTools(page, baseUrl);
   await checkMobileQueue(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 

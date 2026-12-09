@@ -57,6 +57,7 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_routine_delete",
     "bots_set_endpoint_api_key",
     "bots_clear_endpoint_api_key",
+    "bots_copy_saved_api_key",
 ];
 
 /// `cmd/bots.rs` as it ships: its tests and its prose cut away, its strings kept.
@@ -1298,9 +1299,10 @@ fn a_bots_key_is_read_in_one_place_and_only_the_keychain_module_reaches_the_stor
         calls_outside(
             &code,
             "save_endpoint_api_key",
-            &["bots_set_endpoint_api_key"]
+            &["bots_set_endpoint_api_key", "copy_saved_api_key"]
         ),
-        0
+        0,
+        "a bot's key is saved by something other than the person's own commands"
     );
     assert_eq!(
         calls_outside(
@@ -1346,6 +1348,7 @@ fn the_endpoint_key_and_bot_save_commands_are_the_persons_alone() {
         "bots_update",
         "bots_set_endpoint_api_key",
         "bots_clear_endpoint_api_key",
+        "bots_copy_saved_api_key",
     ] {
         let body = block_after(&code, &format!("fn {command}("));
         assert!(
@@ -1394,6 +1397,128 @@ fn the_endpoint_key_and_bot_save_commands_are_the_persons_alone() {
         rule.contains("zo_isolation::validate_bot_endpoint_key(")
             && rule.contains("endpoint_saved_key_needs_https"),
         "the address of a bot that keeps a key is not checked by the core's key rule"
+    );
+}
+
+/// A key the IDE saved with an API connection is read and written inside the backend and goes nowhere else: the
+/// list the window gets says only whether one is kept, the copy is the person's own press and carries two names, the
+/// key goes to the address it was saved for before it is even read, and then through the rule a typed key meets.
+#[test]
+fn a_saved_connections_key_never_leaves_the_backend() {
+    let code = shipped_bots_cmd();
+    let listed = block_after(&code, "pub(crate) struct BotSavedApiConnection {");
+    for word in ["secret", "token", "password", "api_key:", "key:"] {
+        assert!(
+            !listed.replace("has_api_key", "").contains(word),
+            "the list of saved connections names a field for a key (`{word}`):\n{listed}"
+        );
+    }
+    assert!(listed.contains("has_api_key: bool"));
+
+    assert_eq!(
+        calls_outside(&code, "copy_saved_api_key", &["bots_copy_saved_api_key"]),
+        0,
+        "a saved connection's key is copied by something other than the person's own command"
+    );
+    assert_eq!(
+        calls_outside(
+            &code,
+            "saved_key_of",
+            &["collect_saved_api_connections", "copy_saved_api_key"]
+        ),
+        0,
+        "a saved connection's key is read somewhere other than the count and the copy"
+    );
+    let copy: String = block_after(&code, "fn copy_saved_api_key(")
+        .split_whitespace()
+        .collect();
+    let same = copy
+        .find("same_address(")
+        .expect("the copy asks whether the bot's address is the connection's");
+    let read = copy.find("saved_key_of(").expect("the copy reads the key");
+    let save = copy
+        .find("save_endpoint_api_key(")
+        .expect("the copy saves through the typed key's rule");
+    assert!(
+        same < read && read < save,
+        "the address is judged before the key is read, and the key is saved through the typed key's door"
+    );
+    assert!(
+        block_after(&code, "fn saved_api_rows(").contains("auth_env.trim().is_empty()"),
+        "a row that asks for a sign-in but names no key variable is no API connection"
+    );
+
+    let js = strip_comments(BOTS_JS);
+    let call = js
+        .split_once("invokePerson(\"bots_copy_saved_api_key\"")
+        .map(|(_, tail)| tail.split_once(')').map_or(tail, |(call, _)| call))
+        .expect("the window copies a saved key through invokePerson");
+    assert!(
+        call.contains("bot_id")
+            && call.contains("saved_api_id")
+            && !call.contains("key:")
+            && !call.contains("api_key"),
+        "the window sends a key, or more than two names, to the copy: {call}"
+    );
+}
+
+/// What the window lists of the IDE's other tools is never something a bot is made on: the backend marks each row as
+/// not runnable and refuses a bot on a provider it has no road for, and the window draws a row with no way to pick it.
+#[test]
+fn the_ides_other_tools_are_listed_and_never_chosen() {
+    let code = shipped_bots_cmd();
+    let external = block_after(&code, "pub(crate) fn collect_external_providers(");
+    assert!(
+        external.contains("runnable_as_bot: false") && !external.contains("runnable_as_bot: true"),
+        "an external tool is marked runnable"
+    );
+    assert!(
+        external.contains("installed: row.installed"),
+        "an external tool's installed flag is not the window's own check"
+    );
+    assert!(
+        block_after(&code, "pub(crate) fn collect_providers(").contains("RUNNABLE_PROVIDERS"),
+        "the form's providers are not the one list of runnable providers"
+    );
+    for command in ["bots_create", "bots_update"] {
+        assert!(
+            block_after(&code, &format!("fn {command}(")).contains("ensure_runnable_provider("),
+            "`{command}` saves a bot on a provider it does not run"
+        );
+    }
+    let sharing = block_after(&code, "fn collect_shared_context(");
+    assert!(
+        sharing.contains("detected_agents_past_shims()"),
+        "the installed check of the Bots lists reads a PATH with the window's stand-ins in it"
+    );
+    assert!(
+        !code.contains("command -v"),
+        "an installed verdict is read off a shell's `command -v`"
+    );
+
+    let js = strip_comments(BOTS_JS);
+    let list = block_after(&js, "function renderExternalProviders(");
+    let row = block_after(&js, "function externalRow(");
+    assert!(
+        list.contains("externalRow("),
+        "the list of the IDE's other tools is drawn by some other row than the one that says it is not available"
+    );
+    for chosen in [
+        "new Option(",
+        "addEventListener(",
+        "formProvider",
+        "<option",
+    ] {
+        for drawing in [list, row] {
+            assert!(
+                !drawing.contains(chosen),
+                "a row of the IDE's other tools can be picked (`{chosen}`):\n{drawing}"
+            );
+        }
+    }
+    assert!(
+        row.contains("aria-disabled"),
+        "a row of the IDE's other tools does not say it is not available"
     );
 }
 

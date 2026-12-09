@@ -264,11 +264,13 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_routine_save",
     "bots_routine_toggle",
     // A bot made or changed carries its endpoint, and a key follows that endpoint;
-    // the key put into the keychain and taken out of it is the person's press too.
+    // the key put into the keychain and taken out of it is the person's press too,
+    // and so is copying one of the IDE's saved connection keys beside a bot.
     "bots_create",
     "bots_update",
     "bots_set_endpoint_api_key",
     "bots_clear_endpoint_api_key",
+    "bots_copy_saved_api_key",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a

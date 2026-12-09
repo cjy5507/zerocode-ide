@@ -128,6 +128,7 @@ body {
 }
 
 .bots-btn:focus-visible,
+.bots-external > summary:focus-visible,
 .bots-insp-tab:focus-visible,
 .bots-input:focus-visible,
 .bots-select:focus-visible,
@@ -329,6 +330,66 @@ body {
   min-width: 0;
   overflow-wrap: anywhere;
   font: var(--type-label-12);
+}
+
+/* The IDE's other tools: lines to read, so quiet, and quieter still where the tool is not installed. In the form they
+ * fold under their title, which says how many there are, so a long list does not push the form's own fields away. */
+.bots-external {
+  background: var(--surface-well);
+}
+
+.bots-external > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  font: var(--type-heading-14);
+  list-style: none;
+  cursor: pointer;
+}
+
+.bots-external > summary::-webkit-details-marker {
+  display: none;
+}
+
+/* The disclosure mark is one chevron turned by the fold's own state. */
+.bots-external > summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.bots-external[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+.bots-external-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+}
+
+.bots-external-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.bots-external-row .bots-field-hint {
+  margin-top: 0;
+}
+
+.bots-shared-row[aria-disabled="true"] strong {
+  color: var(--ink-mist);
+}
+
+.bots-shared-row[data-installed="false"] strong {
+  color: var(--ink-label);
 }
 
 .bots-section-head {

@@ -40830,3 +40830,422 @@ mod bots_autogen {
         assert_eq!(codex.last().map(String::as_str), Some("-"));
     }
 }
+/// The providers the Bots window lists: the four a bot runs on, the IDE's other tools beside them with an honest
+/// status and no way to pick one, and the IDE's saved API connections with no key among what the window reads.
+mod bots_providers {
+    use std::collections::HashMap;
+
+    use crate::api_routers::{HeldKeys, RouterKeys, router_keychain_service_for_env};
+    use crate::bot_endpoint_keychain::{
+        delete_bot_endpoint_api_key, has_bot_endpoint_api_key, read_bot_endpoint_api_key,
+    };
+    use crate::bots_store::save_registry;
+    use crate::cmd::bots::{
+        collect_external_providers, collect_providers, collect_saved_api_connections,
+        copy_saved_api_key, ensure_runnable_provider,
+    };
+    use serde_json::json;
+    use zerocode_core::agent::AgentKind;
+    use zerocode_core::bots::{
+        BotAppearance, BotCustomEndpoint, BotMood, BotProvider, BotRegistry, BotRuntimeBinding,
+        BotSpec,
+    };
+
+    const SECRET: &str = "sk-acme-fixture-secret-123";
+    const PLAIN_SECRET: &str = "sk-plain-fixture-secret-456";
+
+    /// The catalog's agents with only `installed` of them found, as the window's check reports a machine.
+    fn presence(installed: &[AgentKind]) -> Vec<zerocode_core::AgentPresence> {
+        let mut rows = zerocode_core::agent_presence(None, "macos");
+        for row in &mut rows {
+            if installed.iter().any(|kind| kind.slug() == row.id) {
+                row.installed = true;
+                row.found_as = Some(row.id.to_string());
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn the_forms_providers_are_the_four_a_bot_runs_on_and_acp_is_refused() {
+        let providers = collect_providers(None, &[], &HashMap::new(), |_| None);
+        assert_eq!(
+            providers
+                .iter()
+                .map(|meta| meta.provider)
+                .collect::<Vec<_>>(),
+            [
+                BotProvider::Codex,
+                BotProvider::Claude,
+                BotProvider::Antigravity,
+                BotProvider::ZoEndpoint
+            ]
+        );
+        assert!(providers.iter().all(|meta| meta.runnable));
+        for meta in &providers {
+            assert_eq!(ensure_runnable_provider(meta.provider), Ok(()));
+        }
+        assert_eq!(
+            ensure_runnable_provider(BotProvider::Acp),
+            Err("provider_not_runnable".to_string()),
+            "a bot is not saved on a provider that has no road, and none is run in its place"
+        );
+    }
+
+    /// The tools of the catalog that no bot runs on are listed as they are: installed or not, never runnable, each
+    /// with a reason in a word the window words, and the four a bot does run on are not among them.
+    #[test]
+    fn the_ides_other_tools_are_listed_with_a_status_and_none_runs_as_a_bot() {
+        let rows = collect_external_providers(&presence(&[
+            AgentKind::Zo,
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Antigravity,
+            AgentKind::Grok,
+            AgentKind::Devin,
+        ]));
+        let listed: Vec<(&str, bool, Option<&str>)> = rows
+            .iter()
+            .map(|row| (row.id.as_str(), row.installed, row.reason_code))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (AgentKind::Devin.slug(), true, Some("interactive_only")),
+                (AgentKind::Opencode.slug(), false, Some("acp_not_wired")),
+                (AgentKind::Grok.slug(), true, Some("acp_not_wired")),
+            ],
+            "the installed ones and the two the person named, in the catalog's order, without the four bots run on"
+        );
+        for row in &rows {
+            assert!(!row.runnable_as_bot, "{} is runnable as a bot", row.id);
+            assert_eq!(row.status, "not_yet_supported", "{}", row.id);
+            assert_eq!(
+                row.label,
+                zerocode_core::agent::agent_spec(&row.id)
+                    .expect("a catalog tool")
+                    .name
+            );
+        }
+        let wire = serde_json::to_value(&rows[0]).expect("a row");
+        assert_eq!(
+            wire,
+            json!({
+                "id": "devin",
+                "label": zerocode_core::agent::agent_spec("devin").expect("devin").name,
+                "installed": true,
+                "runnable_as_bot": false,
+                "status": "not_yet_supported",
+                "reason_code": "interactive_only",
+            })
+        );
+
+        // A machine with nothing installed still answers for the two named tools, and for nothing else.
+        let bare = collect_external_providers(&presence(&[]));
+        assert_eq!(
+            bare.iter()
+                .map(|row| (row.id.as_str(), row.installed))
+                .collect::<Vec<_>>(),
+            [
+                (AgentKind::Devin.slug(), false),
+                (AgentKind::Opencode.slug(), false)
+            ]
+        );
+    }
+
+    /// The window lays a folder of stand-ins at the head of its panes' PATH, one per agent it once found. The plain
+    /// check cannot tell a stand-in from the tool; the window's reading of it can, and so a stand-in is not an install.
+    #[cfg(unix)]
+    #[test]
+    fn a_stand_in_the_window_laid_is_not_an_install() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().expect("a folder");
+        let stand_ins = home.path().join("zerocode-shims-4242");
+        let nested = stand_ins.join("open-shim");
+        let real = home.path().join("bin");
+        for folder in [&stand_ins, &nested, &real] {
+            std::fs::create_dir_all(folder).expect("a folder");
+        }
+        for (folder, tool) in [
+            (&stand_ins, AgentKind::Opencode),
+            (&nested, AgentKind::Devin),
+            (&real, AgentKind::Grok),
+        ] {
+            let file = folder.join(tool.command());
+            std::fs::write(&file, b"#!/bin/sh\n").expect("a program");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+        }
+        let path = std::env::join_paths([&stand_ins, &nested, &real]).expect("a PATH");
+        let installed = |rows: &[zerocode_core::AgentPresence], tool: AgentKind| {
+            rows.iter()
+                .find(|row| row.id == tool.slug())
+                .is_some_and(|row| row.installed)
+        };
+
+        let plain = zerocode_core::agent_presence(Some(&path), "macos");
+        assert!(
+            installed(&plain, AgentKind::Opencode) && installed(&plain, AgentKind::Devin),
+            "the plain check takes a stand-in for the tool, which is why it is not the one the lists read"
+        );
+
+        let past = crate::scm_runtime::presence_past_shims(Some(&path), "macos");
+        assert!(!installed(&past, AgentKind::Opencode));
+        assert!(
+            !installed(&past, AgentKind::Devin),
+            "a folder under a stand-in folder is one too"
+        );
+        assert!(installed(&past, AgentKind::Grok));
+        let rows = collect_external_providers(&past);
+        let said: Vec<(&str, bool)> = rows
+            .iter()
+            .map(|row| (row.id.as_str(), row.installed))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (AgentKind::Devin.slug(), false),
+                (AgentKind::Opencode.slug(), false),
+                (AgentKind::Grok.slug(), true)
+            ]
+        );
+        assert!(rows.iter().all(|row| !row.runnable_as_bot));
+    }
+
+    /// What the IDE saved: a key-signed connection with its key, a local server with none, one whose key is not
+    /// kept yet, one that needs a client identity, one over plain HTTP, a row signed in some other way (a login
+    /// the IDE keeps elsewhere) and a row that is not a connection at all.
+    fn saved_root() -> serde_json::Value {
+        json!({
+            "providers": [
+                {"name": "Acme gateway", "base_url": "https://api.example.com/v1",
+                 "models": ["acme-large", {"id": "acme-small", "context_window": 32000}],
+                 "requires_auth": true, "auth_env": "ZEROCODE_ROUTER_ACME"},
+                {"name": "Local server", "base_url": "http://localhost:11434/v1",
+                 "models": ["llama-local"], "requires_auth": false},
+                {"name": "Login account", "base_url": "https://login.example.com/v1",
+                 "models": ["login-model"], "requires_auth": true},
+                {"name": "No key yet", "base_url": "https://nokey.example.com/v1",
+                 "models": ["nokey-model"], "requires_auth": true,
+                 "auth_env": "ZEROCODE_ROUTER_NOKEY"},
+                {"name": "Needs a client", "base_url": "https://client.example.com/v1",
+                 "models": ["client-model"], "requires_auth": true,
+                 "auth_env": "ZEROCODE_ROUTER_CLIENT", "client_fingerprint": "claude"},
+                {"name": "Plain HTTP", "base_url": "http://models.example.com/v1",
+                 "models": ["plain-model"], "requires_auth": true,
+                 "auth_env": "ZEROCODE_ROUTER_PLAIN"},
+                {"name": 5, "base_url": "https://broken.example.com/v1"}
+            ]
+        })
+    }
+
+    fn held() -> HeldKeys {
+        let keys = HeldKeys::default();
+        for (variable, key) in [
+            ("ZEROCODE_ROUTER_ACME", SECRET),
+            ("ZEROCODE_ROUTER_PLAIN", PLAIN_SECRET),
+            ("ZEROCODE_ROUTER_CLIENT", "sk-client-fixture-secret-789"),
+        ] {
+            keys.write(&router_keychain_service_for_env(variable), key)
+                .expect("a held key");
+        }
+        keys
+    }
+
+    #[test]
+    fn only_connections_that_sign_in_by_key_or_by_nothing_are_listed_and_the_key_is_never_read_out()
+    {
+        let listed = collect_saved_api_connections(&saved_root(), &held());
+        let seen: Vec<(&str, &str, bool, &str)> = listed
+            .iter()
+            .map(|row| {
+                (
+                    row.label.as_str(),
+                    row.base_url.as_str(),
+                    row.has_api_key,
+                    row.api_style,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "Acme gateway",
+                    "https://api.example.com/v1",
+                    true,
+                    "openai_compatible"
+                ),
+                (
+                    "Local server",
+                    "http://localhost:11434/v1",
+                    false,
+                    "openai_compatible"
+                ),
+                (
+                    "No key yet",
+                    "https://nokey.example.com/v1",
+                    false,
+                    "openai_compatible"
+                ),
+                (
+                    "Needs a client",
+                    "https://client.example.com/v1",
+                    true,
+                    "other"
+                ),
+                (
+                    "Plain HTTP",
+                    "http://models.example.com/v1",
+                    true,
+                    "openai_compatible"
+                ),
+            ],
+            "a sign-in the IDE keeps elsewhere and a row that is no connection are left out"
+        );
+        assert_eq!(listed[0].models, ["acme-large", "acme-small"]);
+        let ids: std::collections::HashSet<&str> =
+            listed.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids.len(), listed.len(), "every connection has its own id");
+        let expected = judgment_provider::connections::metadata(&saved_root()["providers"][0])
+            .expect("the IDE's own id")
+            .id;
+        assert_eq!(
+            listed[0].id, expected,
+            "the id is the one the IDE's connections use"
+        );
+
+        let wire = serde_json::to_string(&listed).expect("the list");
+        for secret in [SECRET, PLAIN_SECRET, "sk-client-fixture-secret-789"] {
+            assert!(
+                !wire.contains(secret),
+                "a key is in what the window reads: {wire}"
+            );
+        }
+        assert!(
+            !wire.contains("ZEROCODE_ROUTER_"),
+            "the variable a key is kept under is in what the window reads"
+        );
+
+        let many: Vec<String> = (0..300).map(|n| format!("model-{n}")).collect();
+        let root = json!({"providers": [
+            {"name": "Big", "base_url": "https://big.example.com/v1", "models": many,
+             "requires_auth": false}
+        ]});
+        assert_eq!(
+            collect_saved_api_connections(&root, &HeldKeys::default())[0]
+                .models
+                .len(),
+            200,
+            "the list of models is bounded"
+        );
+    }
+
+    fn endpoint_bot(id: &str, base_url: &str) -> BotSpec {
+        BotSpec {
+            id: id.to_string(),
+            name: format!("Bot {id}"),
+            summary: "Answers from one endpoint.".to_string(),
+            appearance: BotAppearance {
+                shape: "sprout".to_string(),
+                palette: "emerald".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider: BotProvider::ZoEndpoint,
+                account_id: None,
+                model: "acme-large".to_string(),
+                effort: None,
+            },
+            workspace_path: None,
+            custom_endpoint: Some(BotCustomEndpoint {
+                base_url: base_url.to_string(),
+                model_id: "acme-large".to_string(),
+            }),
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    /// Copying a saved connection's key into a bot: read and written in the backend, only to the address it was saved
+    /// for, then through the rule a typed key meets (HTTPS, or a private address), and only for a connection that is
+    /// listed. A refusal saves nothing.
+    #[test]
+    fn a_saved_connections_key_is_copied_only_to_the_address_it_was_saved_for() {
+        let root = saved_root();
+        let keys = held();
+        let id_of = |position: usize| {
+            judgment_provider::connections::metadata(&root["providers"][position])
+                .expect("the IDE's own id")
+                .id
+        };
+        let (acme, local, login, nokey, plain) = (id_of(0), id_of(1), id_of(2), id_of(3), id_of(5));
+        let config = tempfile::tempdir().expect("config");
+        let mut registry = BotRegistry::default();
+        for (id, address) in [
+            ("bot-copy-same", "https://api.example.com/v1"),
+            ("bot-copy-slash", "https://api.example.com/v1/"),
+            ("bot-copy-other", "https://other.example.net/v1"),
+            ("bot-copy-http", "http://models.example.com/v1"),
+            ("bot-copy-nokey", "https://nokey.example.com/v1"),
+            ("bot-copy-local", "http://localhost:11434/v1"),
+        ] {
+            registry.add_bot(endpoint_bot(id, address)).expect("added");
+        }
+        let mut account = endpoint_bot("bot-copy-account", "https://api.example.com/v1");
+        account.binding.provider = BotProvider::Codex;
+        account.custom_endpoint = None;
+        registry.add_bot(account).expect("added");
+        save_registry(config.path(), &registry).expect("the registry");
+
+        let copy = |bot: &str, connection: &str| {
+            copy_saved_api_key(config.path(), bot, connection, &root, &keys)
+        };
+        for bot in ["bot-copy-same", "bot-copy-slash"] {
+            assert_eq!(read_bot_endpoint_api_key(bot), Ok(None));
+            copy(bot, &acme).unwrap_or_else(|why| panic!("{bot}: {why}"));
+            assert_eq!(has_bot_endpoint_api_key(bot), Ok(true), "{bot}");
+            assert_eq!(
+                read_bot_endpoint_api_key(bot).expect("readable").as_deref(),
+                Some(SECRET),
+                "{bot}: the bot keeps the IDE's key as it is"
+            );
+            delete_bot_endpoint_api_key(bot).expect("removed");
+        }
+
+        for (bot, connection, refusal) in [
+            ("bot-copy-other", &acme, "saved_key_other_address"),
+            ("bot-copy-http", &plain, "endpoint_key_needs_https"),
+            ("bot-copy-nokey", &nokey, "saved_connection_key_missing"),
+            ("bot-copy-local", &local, "saved_connection_missing"),
+            ("bot-copy-same", &login, "saved_connection_missing"),
+        ] {
+            assert_eq!(
+                copy(bot, connection),
+                Err(refusal.to_string()),
+                "{bot} <- {connection}"
+            );
+            assert_eq!(
+                has_bot_endpoint_api_key(bot),
+                Ok(false),
+                "{bot} kept a key it refused"
+            );
+        }
+        assert_eq!(
+            copy("bot-copy-same", "connection-not-saved"),
+            Err("saved_connection_missing".to_string())
+        );
+        assert!(copy("bot-copy-account", &acme).is_err());
+        assert!(copy("bot-copy-nobody", &acme).is_err());
+        for bot in ["bot-copy-account", "bot-copy-nobody"] {
+            assert_eq!(has_bot_endpoint_api_key(bot), Ok(false), "{bot}");
+        }
+        // The IDE's own key stays where it was kept.
+        assert_eq!(
+            keys.held(&router_keychain_service_for_env("ZEROCODE_ROUTER_ACME"))
+                .as_deref(),
+            Some(SECRET)
+        );
+    }
+}

@@ -423,6 +423,14 @@
               <h2 id="shared-settings-title" data-i18n="bots.sharedProvidersTitle">봇 제공자와 모델</h2>
               <ul id="shared-settings-list"></ul>
             </section>
+            <section class="bots-shared-card" id="shared-external-card" aria-labelledby="shared-external-title" hidden>
+              <h2 id="shared-external-title" data-i18n="bots.externalTitle">IDE의 다른 도구</h2>
+              <ul id="shared-external-list"></ul>
+            </section>
+            <section class="bots-shared-card" id="shared-api-card" aria-labelledby="shared-api-title" hidden>
+              <h2 id="shared-api-title" data-i18n="bots.sharedApiTitle">IDE에 저장된 API 연결</h2>
+              <ul id="shared-api-list"></ul>
+            </section>
             <section class="bots-shared-card" id="shared-endpoint-card" aria-labelledby="shared-endpoint-title" hidden>
               <h2 id="shared-endpoint-title"></h2>
               <ul id="shared-endpoint-list"></ul>
@@ -512,10 +520,23 @@
           </div>
           <p class="bots-account-status" id="modal-account-status" role="status"></p>
 
+          <details class="bots-shared-card bots-external" id="form-external" hidden>
+            <summary>
+              <span id="form-external-title" data-i18n="bots.externalTitle">IDE의 다른 도구</span>
+              <span class="bots-count-badge" id="form-external-count"></span>
+            </summary>
+            <ul id="form-external-list"></ul>
+          </details>
+
           <div class="bots-endpoint-fields" id="endpoint-fields" hidden>
             <p class="bots-field-hint" id="endpoint-notice" data-i18n="bots.endpointNotice">
               구독 로그인을 쓰지 않고 지정한 끝점 하나에만 연결합니다 · 실패해도 다른 모델로 넘기지 않습니다
             </p>
+            <div class="bots-field" id="saved-api-field" hidden>
+              <label class="bots-label" for="form-saved-api" data-i18n="bots.savedApiLabel">IDE에 저장된 API 연결에서 고르기</label>
+              <select id="form-saved-api" class="bots-select" aria-describedby="saved-api-note"></select>
+              <p class="bots-field-hint" id="saved-api-note" role="status" hidden></p>
+            </div>
             <div class="bots-field">
               <label class="bots-label" for="form-endpoint-url" data-i18n="bots.endpointUrlLabel">끝점 주소</label>
               <input
@@ -539,7 +560,9 @@
                 autocapitalize="off"
                 spellcheck="false"
                 placeholder="qwen2.5-coder:14b"
+                list="endpoint-model-options"
               />
+              <datalist id="endpoint-model-options"></datalist>
             </div>
             <div class="bots-field">
               <div class="bots-label-row">
