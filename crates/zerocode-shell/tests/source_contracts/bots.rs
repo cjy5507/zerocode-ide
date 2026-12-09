@@ -48,6 +48,8 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_resolve_approval",
     "bots_cancel_turn",
     "bots_create_channel",
+    "bots_update_channel_meta",
+    "bots_discussion_round",
     "bots_take_control",
     "bots_routine_save",
     "bots_routine_toggle",
@@ -229,6 +231,7 @@ fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
         "bots_send_message",
         "bots_peer_reply",
         "bots_continue_relay",
+        "bots_discussion_round",
         "bots_stop_relay",
         "bots_queue_enqueue",
         "bots_queue_cancel",
@@ -1550,4 +1553,96 @@ fn the_windows_failure_words_are_the_backends_tokens() {
             "a failed send does not say its endpoint's host: {site}"
         );
     }
+}
+
+/// A room's discussion is the one relay guard widened, never a second engine:
+/// the guard counts its budget and keeps its time, the one window loop runs its
+/// turns, what it holds in flight is never saved so a restart resumes nothing,
+/// and only the person's hand opens, renews or changes any of it. A tag keeps
+/// its own road, and a room carries two new fields and no more.
+#[test]
+fn a_rooms_discussion_widens_the_one_relay_guard_and_starts_nothing_on_its_own() {
+    let core = shipped_source(RELAY_CORE);
+    for field in ["pub max_replies: u8,", "pub clock: ChainClock,"] {
+        let at = core
+            .find(field)
+            .unwrap_or_else(|| panic!("`{field}` left the relay guard"));
+        assert!(
+            core[..at].trim_end().ends_with("#[serde(skip)]"),
+            "`{field}` is saved with the guard, and a restart could resume a discussion"
+        );
+    }
+    assert_eq!(core.matches("pub struct RelayGuardState").count(), 1);
+    assert!(
+        block_after(&core, "pub fn renew_by_person_with(").contains("hand != TurnHand::Person"),
+        "a budget of any size is opened by the person's hand alone"
+    );
+
+    let runtime = shipped_source(BOTS_RUNTIME);
+    assert_eq!(
+        runtime.matches("HashMap<String, RelayGuardState>").count(),
+        1,
+        "a room has the one guard"
+    );
+    assert_eq!(runtime.matches("fn run_relay_window(").count(), 1);
+    let admit = block_after(&runtime, "fn try_relay_reply(");
+    assert!(
+        admit.contains("relay.reply_budget()")
+            && admit.contains("relay.start_turn_clock(now_ms)")
+            && !admit.contains("MAX_PEER_REPLIES"),
+        "a hop is admitted by the guard's own budget and clock"
+    );
+    assert!(
+        block_after(&runtime, "pub(crate) fn continue_discussion(")
+            .contains("hand != TurnHand::Person"),
+        "an extra round starts by the person's hand alone"
+    );
+
+    let code = shipped_bots_cmd();
+    assert!(
+        !BOTS_CMD.contains("#[cfg(test)]"),
+        "cmd/bots.rs keeps no test of its own: they live in main_unit_tests.rs"
+    );
+    let send = block_after(&code, "fn send_message_turn(");
+    assert!(
+        send.contains("room_discussion_for(state.config_root(), &registry, &channel_id, trimmed)"),
+        "a message sent to a room asks the room whether it opens a discussion"
+    );
+    assert!(
+        block_after(&code, "fn room_discussion_for(")
+            .contains("opens_discussion(registry, &members, text)"),
+        "an untagged message opens the room's discussion, a tagged one does not"
+    );
+    assert!(
+        block_after(&code, "fn drain_human_queue(")
+            .contains("run.members.first() == Some(&bot.id)"),
+        "a queued message opens the discussion only for the chair it was queued for"
+    );
+    let round = block_after(&code, "pub(crate) async fn bots_discussion_round(");
+    assert!(
+        round.contains(".continue_discussion(")
+            && round.contains("run_relay_hops(")
+            && round.contains("ChannelMessageKind::DiscussionConclusion"),
+        "an extra round runs through the one relay loop, and only under a conclusion"
+    );
+    let human = block_after(&code, "fn run_human_message_turn(");
+    assert!(
+        human.contains("start_discussion_after_turn(") && human.contains("start_relay_after_turn("),
+        "the first turn opens the discussion's window, or the relay's when a bot was tagged"
+    );
+
+    let store = shipped_source(BOTS_STORE);
+    let meta = block_after(&store, "pub(crate) struct ChannelMeta {");
+    assert!(
+        meta.contains("member_bot_ids: Vec<String>,") && meta.contains("topic: Option<String>,")
+    );
+    assert!(
+        !store.contains("chair_bot_id") && !store.contains("rounds"),
+        "the first member is the chair, and one round is the default: neither is stored"
+    );
+    let update = block_after(&store, "pub(crate) fn update_channel_meta(");
+    assert!(
+        update.contains("hand != TurnHand::Person") && update.contains("save_channels_meta("),
+        "a room changes by the person's hand alone, through the one writer of the file"
+    );
 }

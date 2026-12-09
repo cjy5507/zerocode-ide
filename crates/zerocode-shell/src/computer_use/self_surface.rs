@@ -245,6 +245,10 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_resolve_approval",
     "bots_cancel_turn",
     "bots_create_channel",
+    // A room's name, topic and member order, and a room's extra round: the person's
+    // own choices, the second one a model call on their accounts.
+    "bots_update_channel_meta",
+    "bots_discussion_round",
     "bots_take_control",
     "bots_routine_resume",
     "bots_routine_delete",

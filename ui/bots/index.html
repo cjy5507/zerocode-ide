@@ -202,6 +202,57 @@
             </div>
           </div>
 
+          <div class="bots-room-bar" id="room-bar" hidden>
+            <button
+              type="button"
+              class="bots-room-topic"
+              id="room-topic"
+              aria-haspopup="dialog"
+              aria-expanded="false"
+              aria-controls="room-settings"
+            ></button>
+            <div class="bots-room-members" id="room-members" role="group" aria-label="방 참여 봇" data-i18n-aria="bots.roomMembersGroup"></div>
+            <button
+              type="button"
+              class="bots-btn bots-btn-ghost"
+              id="btn-room-settings"
+              aria-haspopup="dialog"
+              aria-expanded="false"
+              aria-controls="room-settings"
+              data-i18n="bots.roomSettings"
+            >
+              방 설정
+            </button>
+          </div>
+          <form class="bots-room-pop" id="room-settings" role="dialog" aria-labelledby="room-settings-title" hidden>
+            <strong id="room-settings-title" data-i18n="bots.roomSettings">방 설정</strong>
+            <label class="bots-room-field" for="room-name-input">
+              <span data-i18n="bots.roomNameLabel">방 표시 이름</span>
+              <input type="text" class="bots-input" id="room-name-input" maxlength="40" autocomplete="off" />
+            </label>
+            <label class="bots-room-field" for="room-topic-input">
+              <span data-i18n="bots.roomTopicLabel">방 주제 한 줄</span>
+              <input
+                type="text"
+                class="bots-input"
+                id="room-topic-input"
+                maxlength="120"
+                autocomplete="off"
+                placeholder="예: 신제품 출시 순서"
+                data-i18n-placeholder="bots.roomTopicPlaceholder"
+              />
+            </label>
+            <div class="bots-room-field" role="group" aria-labelledby="room-picks-label">
+              <span id="room-picks-label" data-i18n="bots.roomMembersLabel">참여 봇 (클릭해 넣기 · 빼기)</span>
+              <div class="bots-room-picks" id="room-picks"></div>
+            </div>
+            <p class="bots-field-hint bots-error-text" id="room-settings-hint" role="alert" hidden></p>
+            <div class="bots-inline-actions">
+              <button type="submit" class="bots-btn bots-btn-primary" id="btn-room-save" data-i18n="bots.roomSave">저장</button>
+              <button type="button" class="bots-btn bots-btn-ghost" id="btn-room-close" data-i18n="bots.roomClose">닫기</button>
+            </div>
+          </form>
+
           <section class="bots-approvals" id="approvals-strip" hidden aria-label="승인 요청"></section>
 
           <div class="bots-transcript-wrap">
@@ -263,6 +314,7 @@
           <p class="bots-field-hint bots-queue-usage" id="queue-usage" data-i18n="bots.queueUsage" hidden>대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
 
           <form class="bots-composer" id="composer-form">
+            <p class="bots-cost-line" id="discussion-cost" role="status" hidden></p>
             <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션"></div>
             <div
               class="bots-composer-field"
@@ -292,6 +344,7 @@
                 <span class="bots-field-hint" id="last-compile-info" role="status"></span>
               </div>
               <div class="bots-inline-actions">
+                <button type="button" class="bots-btn bots-btn-secondary" id="btn-more-round" hidden></button>
                 <button
                   type="button"
                   class="bots-btn bots-btn-danger"

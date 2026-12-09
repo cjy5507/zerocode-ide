@@ -136,6 +136,8 @@ body {
 .bots-item:focus-visible,
 .bots-channel-btn:focus-visible,
 .bots-mention-chip:focus-visible,
+.bots-room-chip:focus-visible,
+.bots-room-topic:focus-visible,
 .bots-folder-display:focus-visible,
 .bots-md-table-wrap:focus-visible,
 .bots-md-code:focus-visible,
@@ -731,6 +733,10 @@ body {
   padding: 8px 16px;
   background: var(--surface-deck);
   border-bottom: 1px solid var(--edge-rule);
+}
+
+.bots-approvals[hidden] {
+  display: none;
 }
 
 .bots-approval-card {
@@ -1848,6 +1854,150 @@ h3.bots-md-h {
   animation-play-state: paused !important;
 }
 
+/* A room's header under the stage's: its topic in one line, the bots that talk in it as chips — the first is the chair,
+ * who opens the round and closes it — and the room's settings. */
+.bots-room-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-4);
+  background: var(--surface-deck);
+  border-bottom: 1px solid var(--edge-rule);
+}
+
+.bots-room-bar[hidden],
+.bots-room-pop[hidden],
+.bots-cost-line[hidden] {
+  display: none;
+}
+
+.bots-room-topic {
+  flex: 1 1 200px;
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--ink-chalk);
+  font: var(--type-copy-13);
+  text-align: start;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: border-color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-room-topic.is-empty {
+  color: var(--ink-label);
+}
+
+.bots-room-topic:hover {
+  border-color: var(--edge-rule);
+  background: var(--row-hover);
+}
+
+.bots-room-members,
+.bots-room-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.bots-room-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px var(--space-2);
+  border: 1px solid var(--edge-rule);
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  cursor: pointer;
+  transition:
+    border-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-room-chip:hover {
+  color: var(--ink-chalk);
+  border-color: var(--edge-mark);
+}
+
+.bots-room-chip.is-chair,
+.bots-room-chip.is-picked {
+  border-color: var(--signal-ready);
+  background: var(--row-selected);
+  color: var(--ink-chalk);
+}
+
+.bots-room-chair {
+  color: var(--signal-ready-ink);
+}
+
+.bots-room-pop {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-raised);
+  border-bottom: 1px solid var(--edge-rule);
+}
+
+.bots-room-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+/* What a send will cost, said above the box it is typed in. */
+.bots-cost-line {
+  margin: 0 0 var(--space-2);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.bots-cost-line[data-tagged="true"] {
+  color: var(--ink-label);
+}
+
+/* The chair's conclusion: a card of two cells — what the room concluded (with one line of what is still disputed, only
+ * when something is) and what to do next. */
+.bots-bubble.bots-conclusion {
+  width: min(100%, 560px);
+  padding: 0;
+  overflow: hidden;
+  border-color: var(--signal-ready);
+}
+
+.bots-conclusion-cell {
+  padding: var(--space-2) var(--space-3);
+}
+
+.bots-conclusion-cell + .bots-conclusion-cell {
+  border-top: 1px solid var(--edge-rule);
+}
+
+.bots-conclusion-title {
+  margin: 0 0 var(--space-1);
+  color: var(--signal-ready-ink);
+  font: var(--type-label-12);
+}
+
+.bots-conclusion-dissent {
+  margin: var(--space-2) 0 0;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.bots-conclusion-dissent strong {
+  color: var(--ink-chalk);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .bot-avatar,
   .bot-avatar *,
@@ -1860,6 +2010,8 @@ h3.bots-md-h {
   .bots-item,
   .bots-channel-btn,
   .bots-mention-chip,
+  .bots-room-chip,
+  .bots-room-topic,
   .bots-mention-option,
   .bots-routine-card,
   .bots-rail,

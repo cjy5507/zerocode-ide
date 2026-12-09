@@ -18,9 +18,11 @@
  *    kept after a card is refused, a turn told once at its start and its end (also when the bot rests before its reply, as the
  *    runtime sends them, in a relay of two bots, and when the send ends before the frame of its events), one streaming tick of
  *    a 20,000-character reply
+ * 12. 1.1.202 slice 2: a room's topic and member chips (the first is the chair), what a send costs said before it is sent,
+ *    a tag answering alone, the conclusion card, a bot standing aside, `+1 round`, and the person-only room commands
  *
  *   node ui/tests/bots.mjs
- *   BOTS_SHOTS_ONLY=<name> node ui/tests/bots.mjs   (only the two pictures of the conversation scene, <name>-{dark,light}-ko.png)
+ *   BOTS_SHOTS_ONLY=<name> node ui/tests/bots.mjs   (only the two pictures of the discussion scene, <name>-{dark,light}-ko.png)
  */
 
 import { createRequire } from "node:module";
@@ -2327,6 +2329,211 @@ async function checkSliceOneReview(page, baseUrl) {
   }, "&bubbles");
 }
 
+/* The discussion scene as two pictures, dark and light, in Korean: a room of three bots with its topic and chips, what a
+ * send will cost, each bot's answer in its bubble and the chair's conclusion card with `+1 round` below it.
+ * `BOTS_SHOTS_ONLY=<name>` takes only these, as <name>-dark-ko.png and <name>-light-ko.png, so one build's window can
+ * be set beside another's: a window from before the discussion draws the same fixtures without its header and card. */
+async function shootDiscussion(page, baseUrl, name) {
+  await stageB2Case(page, baseUrl, "the discussion scene, in pictures", async () => {
+    await page.setViewportSize({ width: 1440, height: 1120 });
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    for (const theme of ["dark", "light"]) {
+      await page.evaluate((theme) => {
+        window.__TEST_STATE__.settings.theme = theme;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
+      }, theme);
+      await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme && document.documentElement.lang === "ko", theme);
+      await page.waitForTimeout(250);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), fullPage: false });
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }, "&discussion");
+}
+
+async function checkDiscussion(page, baseUrl) {
+  const scene = "&discussion";
+  const composer = page.locator("#composer-input");
+  const cost = page.locator("#discussion-cost");
+  const more = page.locator("#btn-more-round");
+  const chips = page.locator("#room-members .bots-room-chip");
+  const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const setLocale = async (locale) => {
+    await page.evaluate((locale) => {
+      window.__TEST_STATE__.settings.locale = locale;
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+    }, locale);
+    await page.locator(`html[lang="${locale}"]`).waitFor();
+    await frames();
+  };
+  const enter = async (box, words) => {
+    await box.fill(words);
+    await frames();
+  };
+
+  await stageB2Case(page, baseUrl, "discussion: header, cost, tag and card", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    expect((await page.locator("#room-topic").textContent()) === "신제품 출시 순서 정하기", "discussion: the room's topic is one line in its header");
+    const labels = await chips.evaluateAll((nodes) => nodes.map((node) => ({ text: node.textContent, chair: node.classList.contains("is-chair"), pressed: node.getAttribute("aria-pressed") })));
+    expect(labels.length === 3 && labels[0].chair && labels[0].text.includes("기획봇") && labels[0].text.includes("진행자 · 맺는 이") && labels[0].pressed === "true" && !labels[1].chair && !labels[2].text.includes("진행자"), `discussion: three chips, the first the chair: ${JSON.stringify(labels)}`);
+
+    const line = (await cost.textContent()).trim();
+    expect(/^봇 3 × 1바퀴 \+ 결론 1 = 최대 4턴 · 계정\(.+\)$/.test(line), `discussion: the cost is said before the send: ${line}`);
+    expect(!line.includes("@") || line.includes("dev@example.com"), `discussion: no address but the fixture's own in the cost line: ${line}`);
+    await enter(composer, "@문서봇 한마디만 해 주세요");
+    expect((await cost.textContent()).trim() === "@문서봇 단독 1턴 (방 토론 미실행)", "discussion: a tag says it runs alone, without the room's discussion");
+    await composer.press("Escape");
+    await enter(composer, "");
+    expect((await cost.textContent()).startsWith("봇 3 × 1바퀴"), "discussion: the cost line comes back when no one is tagged");
+
+    // The extra round sits under the conclusion and says its cost first; a newer line takes it away.
+    expect((await more.textContent()).trim() === "+1바퀴 더 (최대 4턴)" && await more.isVisible(), `discussion: +1 round says its cost: ${JSON.stringify(await more.textContent())} visible=${await more.isVisible()}`);
+    expect(await page.locator("#btn-peer-relay").isHidden(), "discussion: the one-hop relay button is replaced by +1 round in a discussion room");
+
+    // Who a send goes to: the chair when no one is tagged, the tagged bot alone otherwise.
+    await enter(composer, "출시 순서를 정해 주세요");
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-research", "discussion: an untagged send goes to the chair");
+    await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
+    await enter(composer, "@문서봇 정리만 부탁해요");
+    await composer.press("Escape");
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 2);
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-writer", "discussion: a tagged send goes to the tagged bot");
+
+    expect(await more.isHidden(), "discussion: +1 round goes once a newer line stands under the conclusion");
+    // The conclusion card: two cells, and one line of what is still disputed, only when someone disputes.
+    const card = await page.evaluate(() => {
+      const box = document.querySelector('#transcript-items .bots-msg[data-seq="5"] .bots-conclusion');
+      return box && {
+        titles: [...box.querySelectorAll(".bots-conclusion-title")].map((node) => node.textContent),
+        cells: box.querySelectorAll(".bots-conclusion-cell").length,
+        dissent: box.querySelector(".bots-conclusion-dissent")?.textContent ?? null,
+        next: [...box.querySelectorAll(".bots-conclusion-cell")][1]?.querySelectorAll("li").length ?? 0,
+        raw: box.textContent.includes("CONCLUSION:") || box.textContent.includes("NEXT:"),
+      };
+    });
+    expect(card && card.cells === 2 && card.titles.join("|") === "결론|다음에 할 일" && card.next === 2 && !card.raw, `discussion: the card has two cells: ${JSON.stringify(card)}`);
+    expect(card?.dissent?.startsWith("남은 이견") && card.dissent.includes("2주"), `discussion: one line of dissent: ${card?.dissent}`);
+    expect(await page.locator('#transcript-items .bots-msg[data-seq="4"] .bots-msg-time, #transcript-items .bots-msg[data-seq="3"] .bots-msg-time').count() >= 1, "discussion: bubbles keep their times");
+    expect(await page.locator('#transcript-items .bots-msg[data-seq="3"] .bots-msg-avatar .bot-avatar').count() === 1, "discussion: bubbles keep their faces");
+
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "discussion: +1 round, a bot standing aside, and Stop", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.evaluate(() => { window.__TEST_STATE__.holdRound = true; });
+    await more.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_discussion_round === 1);
+    const press = await page.evaluate(() => window.__TEST_STATE__.roundCalls[0]);
+    expect(press.hand === "person" && press.channel_id === "ch-main", `discussion: +1 round is the person's press: ${JSON.stringify(press)}`);
+    expect(await more.isDisabled() && await page.locator("#btn-send").isDisabled(), "discussion: the room is held while the round runs");
+    // A turn of the round is on: Stop is there to press, and the bot shows as working.
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working" }));
+    await frames();
+    expect(await page.locator("#btn-stop-turn").isVisible(), "discussion: Stop is offered during any turn of the round");
+    await page.evaluate(() => window.__TEST_STATE__.releaseRound());
+    await page.locator('#transcript-items .bots-msg-note:has-text("덧붙일 말이 없어 넘어갔어요")').first().waitFor();
+    const skips = await page.locator('#transcript-items .bots-msg-note').count();
+    expect(skips === 2, `discussion: a bot that stood aside is a quiet note, not a padded turn: ${skips}`);
+    const conclusions = await page.locator("#transcript-items .bots-conclusion").count();
+    expect(conclusions === 2, `discussion: the chair's updated card follows: ${conclusions}`);
+    expect(await more.isEnabled(), "discussion: +1 round is offered again under the new card");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "discussion: chips and settings", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    // The keyboard reaches the chips, and the chip it stands on shows the 2px ring every control here shows.
+    await page.locator("#room-topic").focus();
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    const ring = await page.evaluate(() => {
+      const style = getComputedStyle(document.activeElement);
+      return { chip: document.activeElement.classList.contains("bots-room-chip"), style: style.outlineStyle, width: style.outlineWidth };
+    });
+    expect(ring.chip && ring.style === "solid" && ring.width === "2px", `discussion: a focused chip shows its ring: ${JSON.stringify(ring)}`);
+
+    // Pressing another chip makes it the chair.
+    await chips.nth(2).click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_update_channel_meta === 1);
+    const promote = await page.evaluate(() => window.__TEST_STATE__.metaCalls[0]);
+    expect(promote.hand === "person" && promote.channel_id === "ch-main" && promote.member_bot_ids.join() === "bot-writer,bot-research,bot-reviewer" && promote.topic === "신제품 출시 순서 정하기" && promote.display_name === null, `discussion: promoting a chip is the person's press and only reorders: ${JSON.stringify(promote)}`);
+    await page.waitForFunction(() => document.querySelector("#room-members .bots-room-chip")?.textContent.includes("문서봇"));
+    expect((await chips.first().textContent()).includes("진행자 · 맺는 이") && await chips.first().evaluate((node) => node.classList.contains("is-chair")), "discussion: the new chair wears the mark");
+    await enter(composer, "다음 순서를 정해 주세요");
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-writer", "discussion: the new chair is who an untagged send goes to");
+
+    // The settings: a topic of one line, the bots in the order they were picked.
+    await page.locator("#btn-room-settings").click();
+    await page.locator("#room-settings").waitFor();
+    expect(await page.locator("#btn-room-settings").getAttribute("aria-expanded") === "true", "discussion: the settings button says it opened the dialog");
+    await page.locator("#room-topic-input").fill("  출시   일정  ");
+    const picks = page.locator("#room-picks .bots-room-chip");
+    await picks.nth(1).click();
+    expect((await picks.allTextContents()).join("|") === "2 · 기획봇|디자이너|Studio Bot|1 · 문서봇", `discussion: picks show their order: ${(await picks.allTextContents()).join("|")}`);
+    await page.locator("#btn-room-save").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_update_channel_meta === 2);
+    const saved = await page.evaluate(() => window.__TEST_STATE__.metaCalls[1]);
+    expect(saved.hand === "person" && saved.topic === "  출시   일정  " && saved.member_bot_ids.join() === "bot-writer,bot-research", `discussion: the settings are the person's press: ${JSON.stringify(saved)}`);
+    await page.locator("#room-settings").waitFor({ state: "hidden" });
+    expect((await page.locator("#room-topic").textContent()) === "출시 일정", "discussion: the saved topic is the one the backend kept");
+    expect((await cost.textContent()).startsWith("봇 2 × 1바퀴 + 결론 1 = 최대 3턴"), `discussion: the cost follows the members: ${await cost.textContent()}`);
+
+    // A refusal is told in words, and a room of one bot discusses nothing.
+    await page.locator("#btn-room-settings").click();
+    await page.locator("#room-topic-input").evaluate((node) => { node.removeAttribute("maxlength"); });
+    await page.locator("#room-topic-input").fill("가".repeat(121));
+    await page.locator("#btn-room-save").click();
+    await page.locator("#room-settings-hint").waitFor();
+    expect((await page.locator("#room-settings-hint").textContent()).includes("120자"), "discussion: a refused topic is told in the person's words");
+    await page.keyboard.press("Escape");
+    await page.locator("#room-settings").waitFor({ state: "hidden" });
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    await frames();
+    expect(await cost.isHidden() && await more.isHidden() && await page.locator("#room-members .bots-room-chip").count() === 1, "discussion: a room of one bot never discusses");
+    await page.locator('.bots-channel-btn[data-channel-id="ch-3f9a7c10"]').click();
+    await frames();
+    expect(await cost.isHidden() && await chips.count() === 0 && (await page.locator("#room-topic").textContent()).trim() === "방 주제를 적어 보세요", "discussion: a room from before topics shows none and discusses nothing");
+    expect(await page.locator("#btn-peer-relay").isVisible(), "discussion: the one-hop relay button stays where there is no discussion");
+
+    // No hand, no change: the backend refuses what the person did not press.
+    const refused = await page.evaluate(async () => {
+      const out = {};
+      for (const [cmd, args] of [["bots_update_channel_meta", { channel_id: "ch-main", display_name: null, topic: "x", member_bot_ids: [] }], ["bots_discussion_round", { channel_id: "ch-main" }]]) {
+        try { await window.__BOTS_BRIDGE__.invoke(cmd, args); out[cmd] = "allowed"; } catch (err) { out[cmd] = err?.code ?? String(err); }
+      }
+      return out;
+    });
+    expect(refused.bots_update_channel_meta === "human_hand_required" && refused.bots_discussion_round === "human_hand_required", `discussion: both room commands are person-only: ${JSON.stringify(refused)}`);
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "discussion: five languages", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    for (const locale of ["en", "es", "ja", "zh", "ko"]) {
+      await setLocale(locale);
+      const words = locale === "ko" ? null : await catalogWords(locale);
+      const want = (key, args = {}) => Object.entries(args).reduce((out, [name, value]) => out.replace(`{{${name}}}`, value), words[key]);
+      if (locale === "ko") {
+        expect((await cost.textContent()).startsWith("봇 3 × 1바퀴 + 결론 1 = 최대 4턴 · 계정("), "discussion: the cost line in Korean");
+        continue;
+      }
+      const shown = (await cost.textContent()).trim();
+      const accounts = shown.slice(shown.lastIndexOf("(") === -1 ? shown.lastIndexOf("（") + 1 : shown.lastIndexOf("(") + 1, -1);
+      expect(shown === want("bots.costDiscussion", { n: 3, turns: 4, accounts }), `discussion: the cost line in ${locale}: ${shown}`);
+      expect((await more.textContent()).trim() === want("bots.moreRound", { turns: 4 }), `discussion: +1 round in ${locale}`);
+      expect((await page.locator(".bots-conclusion-title").first().textContent()) === words["bots.conclusionLabel"], `discussion: the card's first cell in ${locale}`);
+      expect((await page.locator("#btn-room-settings").textContent()).trim() === words["bots.roomSettings"], `discussion: the settings button in ${locale}`);
+      await composer.fill("@문서봇 ");
+      await frames();
+      expect((await cost.textContent()).trim() === want("bots.costTagged", { name: "문서봇" }), `discussion: a tag's cost line in ${locale}`);
+      await composer.fill("");
+    }
+  }, scene);
+}
+
 async function checkStageC2Endpoint(page, baseUrl) {
   const modal = page.locator("#bot-modal");
   const local = page.getByRole("option", { name: /^로컬 봇/ });
@@ -2863,6 +3070,35 @@ async function main() {
         { id: "ch-design", display_name: "디자인 리뷰" },
       ];
     }
+    if (stageB2 && query.has("discussion")) {
+      // The discussion scene (1.1.202 slice 2): a room of three bots with a topic, a question each of them answered in
+      // turn, the chair's conclusion card, and a room of one bot beside it.
+      const [, reviewer] = state.bootstrap.registry.bots;
+      state.bootstrap.registry.bots.push({
+        ...reviewer, id: "bot-writer", name: "문서봇", summary: "결과를 문서로 정리합니다.",
+        appearance: { shape: "sprout", palette: "amber", mood: "idle" },
+      });
+      state.bootstrap.moods["bot-writer"] = "idle";
+      const at = Date.UTC(2026, 2, 3, 12, 10, 0);
+      const say = (seq, sender_id, kind, text, created_at_ms, reply_to_seq = null) =>
+        ({ seq, channel_id: "ch-main", sender_id, kind, text, reply_to_seq, created_at_ms });
+      state.bootstrap.recent_page.messages = [
+        say(1, "person", "human", "새 제품은 어떤 순서로 내놓는 게 좋을까요?", at),
+        say(2, "bot-research", "bot", "시장 반응을 먼저 봐야 해서 **베타 공개**부터를 권해요.", at + 20_000, 1),
+        say(3, "bot-reviewer", "bot", "베타는 좋지만 품질 기준 없이 열면 후기가 갈려요. 기준을 먼저 정해요.", at + 50_000, 1),
+        say(4, "bot-writer", "bot", "공개 전에 안내 문서 초안은 제가 준비할게요.", at + 80_000, 1),
+        say(5, "bot-research", "discussion_conclusion",
+          "CONCLUSION: 품질 기준을 먼저 정하고, 통과하면 베타를 공개해요.\nDISSENT: 리뷰봇은 베타 기간을 2주로 줄이자고 했어요.\nNEXT:\n- 품질 기준 3가지 정하기\n- 안내 문서 초안 작성", at + 110_000, 1),
+      ];
+      state.bootstrap.queued_messages = [];
+      state.bootstrap.pending_relays = [];
+      state.bootstrap.channels = ["ch-main", "ch-3f9a7c10", "ch-design"];
+      state.bootstrap.channel_infos = [
+        { id: "ch-main", display_name: null, topic: "신제품 출시 순서 정하기", member_bot_ids: ["bot-research", "bot-reviewer", "bot-writer"] },
+        { id: "ch-3f9a7c10", display_name: "기획 회의방", topic: null, member_bot_ids: [] },
+        { id: "ch-design", display_name: "디자인 리뷰", topic: null, member_bot_ids: ["bot-reviewer"] },
+      ];
+    }
     state.endpointKeys = new Set();
     state.keyCalls = [];
     if (query.has("stage-c2")) {
@@ -2918,7 +3154,7 @@ async function main() {
         if (hand) state.personHeadersSeen.push({ cmd, hand });
         const queueAction = cmd.startsWith("bots_queue_");
         if (queueAction) state.queueCalls.push({ cmd, args, hand });
-        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay" || cmd === "bots_save_docs" || cmd === "bots_cancel_turn" || cmd === "bots_resolve_approval" || cmd === "bots_create_channel") {
+        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay" || cmd === "bots_save_docs" || cmd === "bots_cancel_turn" || cmd === "bots_resolve_approval" || cmd === "bots_create_channel" || cmd === "bots_update_channel_meta" || cmd === "bots_discussion_round") {
           if (hand !== "person") throw { code: "human_hand_required" };
         }
         switch (cmd) {
@@ -3182,6 +3418,38 @@ async function main() {
             names.set(id, name);
             return { id, display_name: name };
           }
+          // What a room carries: its name when one is given, its topic and the bots that talk in it, the chair first.
+          case "bots_update_channel_meta": {
+            (state.metaCalls ??= []).push({ ...args, hand });
+            if (/[\u0000-\u001f\u007f]/.test(args.topic) || args.topic.length > 120) throw "invalid room topic: it must be one line of at most 120 characters";
+            const known = state.bootstrap.registry.bots.map((bot) => bot.id);
+            const ids = args.member_bot_ids;
+            if (ids.length > 6 || new Set(ids).size !== ids.length || ids.some((id) => !known.includes(id))) throw "invalid room members: a bot was not found";
+            const rooms = (state.bootstrap.channel_infos ??= []);
+            let room = rooms.find((kept) => kept.id === args.channel_id);
+            if (!room) rooms.push((room = { id: args.channel_id, display_name: null, topic: null, member_bot_ids: [] }));
+            if (args.display_name) room.display_name = args.display_name.trim().replace(/\s+/g, " ");
+            room.topic = args.topic.trim().replace(/\s+/g, " ") || null;
+            room.member_bot_ids = ids;
+            return structuredClone(room);
+          }
+          // The person's `+1 round`: every member once more (each may stand aside), then the chair concludes again.
+          case "bots_discussion_round": {
+            (state.roundCalls ??= []).push({ ...args, hand });
+            if (state.holdRound) await new Promise((resolve) => { state.releaseRound = resolve; });
+            const now = Date.now();
+            const line = (n, sender_id, kind, text) => ({ seq: now + n, channel_id: args.channel_id, sender_id, kind, text, reply_to_seq: 1, created_at_ms: now + n });
+            return {
+              peer_replies: [
+                line(1, "bot-research", "discussion_skip", ""),
+                line(2, "bot-reviewer", "bot", "기간만 2주로 줄이면 좋겠어요."),
+                line(3, "bot-writer", "discussion_skip", ""),
+                line(4, "bot-research", "discussion_conclusion", "CONCLUSION: 베타는 2주로 하고 품질 기준부터 정해요.\nNEXT: 일정 확정"),
+              ],
+              pending_relay: null,
+              discarded_relay_peers: [],
+            };
+          }
           case "bots_channel_page": {
             const messages =
               args.channel_id === "ch-main"
@@ -3322,7 +3590,7 @@ async function main() {
   });
 
   if (process.env.BOTS_SHOTS_ONLY) {
-    await shootConversation(page, baseUrl, process.env.BOTS_SHOTS_ONLY);
+    await shootDiscussion(page, baseUrl, process.env.BOTS_SHOTS_ONLY);
     await browser.close();
     server.close();
     if (failed.length > 0) throw new Error(`ASSERTION FAILED (${failed.length}):\n  ${failed.join("\n  ")}`);
@@ -4371,6 +4639,8 @@ async function main() {
   await checkBubbles(page, baseUrl);
   await checkSliceOneReview(page, baseUrl);
   await shootConversation(page, baseUrl, "bots-bubbles");
+  await checkDiscussion(page, baseUrl);
+  await shootDiscussion(page, baseUrl, "bots-discussion");
   await checkStageC2Endpoint(page, baseUrl);
   await checkMobileQueue(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
