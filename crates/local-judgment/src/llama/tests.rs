@@ -643,6 +643,8 @@ if (cwd / "dump_env").exists():
     (cwd / "env_dump.json").write_text(json.dumps(dict(os.environ)), encoding="utf-8")
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, format, *args):
         pass
 
@@ -651,8 +653,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if (cwd / "close_connection").exists():
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
+        self.wfile.flush()
 
     def _authorized(self):
         return self.headers.get("Authorization") == "Bearer " + key
@@ -977,5 +983,29 @@ server.serve_forever()
         )
         .unwrap();
         assert_isolated(&model_env, &server_dir.path().join("cache"));
+    }
+
+    #[test]
+    fn reactor_reconnects_after_server_closes_pooled_connection() {
+        let server_dir = tempfile::tempdir().unwrap();
+        let exe = write_synthetic_server(server_dir.path());
+        let model_dir = tempfile::tempdir().unwrap();
+        let model = fixture_gguf_model(model_dir.path());
+
+        let engine =
+            crate::engine::Engine::spawn_llama_fixture(exe, Some((model_dir.path(), &model)), None)
+                .unwrap();
+        engine.ready().unwrap();
+
+        std::fs::write(server_dir.path().join("close_connection"), "1").unwrap();
+        let req_bytes = serde_json::to_vec(&valid_request(&model.id)).unwrap();
+        for _ in 0..3 {
+            let reply: serde_json::Value =
+                serde_json::from_slice(&engine.exchange(&req_bytes).unwrap()).unwrap();
+            assert_eq!(reply["model"], model.id);
+        }
+        let log = std::fs::read_to_string(server_dir.path().join("completions.log")).unwrap();
+        assert_eq!(log.lines().count(), 3);
+        engine.stop();
     }
 }

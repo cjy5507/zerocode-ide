@@ -325,6 +325,8 @@ impl Reactor {
                 let Ok(client) = reqwest::Client::builder()
                     .no_proxy()
                     .pool_max_idle_per_host(2)
+                    .pool_idle_timeout(Duration::from_secs(30))
+                    .connect_timeout(Duration::from_secs(5))
                     .build()
                 else {
                     let _ = init_tx.send(Err(Error::RuntimeFailed));

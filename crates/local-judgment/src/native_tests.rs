@@ -155,13 +155,46 @@ fn a_native_runtime_receipt_does_not_replace_its_pinned_files() {
         .find(|profile| profile.engine == EngineKind::LlamaCpp)
         .unwrap();
     let mut stage = store.stage().unwrap();
-    let python = stage.path().join(&profile.executable);
-    fs::create_dir_all(python.parent().unwrap()).unwrap();
-    fs::write(python, b"synthetic interpreter").unwrap();
     store.commit_runtime(&mut stage, &profile).unwrap();
     assert!(
         !store.runtime_ready(&profile),
         "missing_native_files_were_reported_ready"
+    );
+}
+
+#[test]
+fn a_native_runtime_is_ready_with_verified_native_files_and_no_python() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let mut profile = catalog::runtime_profiles()
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.engine == EngineKind::LlamaCpp)
+        .unwrap();
+    let native_bytes = b"\xcf\xfa\xed\xfe\x0c\0\0\x01";
+    let native_runtime = crate::llama::Runtime {
+        archive: artifact("native.tar.gz", b"synthetic archive"),
+        executable: "package/llama-server".to_owned(),
+        build_note: None,
+        files: vec![artifact("package/llama-server", native_bytes)],
+    };
+    profile.native = Some(native_runtime.clone());
+    assert!(!profile.uses_python());
+    assert!(profile.executable.is_empty());
+
+    let mut stage = store.stage().unwrap();
+    let server = native_runtime
+        .file_path(stage.path(), &native_runtime.executable)
+        .unwrap();
+    fs::create_dir_all(server.parent().unwrap()).unwrap();
+    fs::write(&server, native_bytes).unwrap();
+    native_runtime
+        .verify(stage.path(), &std::sync::atomic::AtomicBool::new(false))
+        .unwrap();
+    store.commit_runtime(&mut stage, &profile).unwrap();
+    assert!(
+        store.runtime_ready(&profile),
+        "native_runtime_without_python_was_not_reported_ready"
     );
 }
 

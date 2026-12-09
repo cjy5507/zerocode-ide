@@ -345,7 +345,9 @@ impl Store {
     pub fn runtime_ready(&self, profile: &RuntimeProfile) -> bool {
         self.runtime_path(profile).is_ok_and(|path| {
             valid_receipt(&path, profile.fingerprint())
-                && child(&path, &profile.executable).is_ok_and(|executable| executable.is_file())
+                && (!profile.uses_python()
+                    || child(&path, &profile.executable)
+                        .is_ok_and(|executable| executable.is_file()))
                 && profile.native.as_ref().is_none_or(|native| {
                     native.files.iter().all(|artifact| {
                         native.file_path(&path, &artifact.path).is_ok_and(|file| {

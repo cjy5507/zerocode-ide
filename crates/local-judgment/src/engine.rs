@@ -180,6 +180,13 @@ enum Backend {
     Llama(crate::llama_engine::LlamaBackend),
 }
 
+#[cfg(target_os = "macos")]
+enum ChildRss {
+    Exited,
+    Unknown,
+    Bytes(u64),
+}
+
 /// The model and runtime build a runtime was started with, which the limits
 /// its ready frame declares have to name.
 pub(crate) struct Started {
@@ -522,13 +529,13 @@ impl Engine {
                             break;
                         };
                         match engine.child_rss_if_alive() {
-                            Some(resident) if resident > limit => {
+                            ChildRss::Bytes(resident) if resident > limit => {
                                 engine.stop_for(Stop::MemoryLimit);
                                 engine.tell_exit();
                                 break;
                             }
-                            Some(_) => {}
-                            None => break,
+                            ChildRss::Bytes(_) | ChildRss::Unknown => {}
+                            ChildRss::Exited => break,
                         }
                         std::thread::sleep(Duration::from_millis(250));
                     }
@@ -539,13 +546,18 @@ impl Engine {
     }
 
     #[cfg(target_os = "macos")]
-    fn child_rss_if_alive(&self) -> Option<u64> {
+    fn child_rss_if_alive(&self) -> ChildRss {
         let mut child = lock(&self.child);
         if !child.try_wait().is_ok_and(|status| status.is_none()) {
-            return None;
+            return ChildRss::Exited;
         }
-        let pid = i32::try_from(child.id()).ok()?;
-        crate::llama_engine::child_resident_bytes(pid)
+        let Ok(pid) = i32::try_from(child.id()) else {
+            return ChildRss::Unknown;
+        };
+        match crate::llama_engine::child_resident_bytes(pid) {
+            Some(bytes) => ChildRss::Bytes(bytes),
+            None => ChildRss::Unknown,
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -1272,11 +1272,15 @@ impl Manager {
         match profile {
             Some(profile) => RuntimeInfo {
                 state: self.runtime_state(profile),
-                python_requirement: profile
-                    .python
-                    .version
-                    .clone()
-                    .unwrap_or_else(|| profile.python_version.clone()),
+                python_requirement: if profile.uses_python() {
+                    profile
+                        .python
+                        .version
+                        .clone()
+                        .unwrap_or_else(|| profile.python_version.clone())
+                } else {
+                    String::new()
+                },
                 download_bytes: profile.download_bytes(),
                 reason: (!profile.validated).then_some(Error::EngineUnverified.token()),
             },
@@ -1994,7 +1998,10 @@ impl Manager {
         let mut stage = self.store.stage()?;
         let downloads = storage::child(stage.path(), "downloads")?;
         storage::private_dir(&downloads)?;
-        for artifact in std::iter::once(&profile.python)
+        for artifact in profile
+            .uses_python()
+            .then_some(&profile.python)
+            .into_iter()
             .chain(&profile.wheels)
             .chain(&profile.runtime_files)
             .chain(profile.native.iter().map(|native| &native.archive))
@@ -2005,30 +2012,32 @@ impl Manager {
         let unpack_profile = profile.clone();
         let unpack_cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {
-            let mut budget = crate::archive::Budget::new();
-            crate::archive::python(
-                &downloads.join(&unpack_profile.python.path),
-                &unpack_root,
-                &mut budget,
-                &unpack_cancel.flag,
-            )?;
-            for wheel in &unpack_profile.wheels {
-                crate::archive::wheel(
-                    &downloads.join(&wheel.path),
+            if unpack_profile.uses_python() {
+                let mut budget = crate::archive::Budget::new();
+                crate::archive::python(
+                    &downloads.join(&unpack_profile.python.path),
                     &unpack_root,
-                    &unpack_profile.site_packages,
                     &mut budget,
                     &unpack_cancel.flag,
                 )?;
-            }
-            for artifact in &unpack_profile.runtime_files {
-                let source = downloads.join(&artifact.path);
-                let destination = storage::child(
-                    &unpack_root,
-                    &format!("{}/{}", unpack_profile.site_packages, artifact.path),
-                )?;
-                storage::private_dir(destination.parent().ok_or(Error::UnsafePath)?)?;
-                fs::rename(source, destination).map_err(|_| Error::Storage)?;
+                for wheel in &unpack_profile.wheels {
+                    crate::archive::wheel(
+                        &downloads.join(&wheel.path),
+                        &unpack_root,
+                        &unpack_profile.site_packages,
+                        &mut budget,
+                        &unpack_cancel.flag,
+                    )?;
+                }
+                for artifact in &unpack_profile.runtime_files {
+                    let source = downloads.join(&artifact.path);
+                    let destination = storage::child(
+                        &unpack_root,
+                        &format!("{}/{}", unpack_profile.site_packages, artifact.path),
+                    )?;
+                    storage::private_dir(destination.parent().ok_or(Error::UnsafePath)?)?;
+                    fs::rename(source, destination).map_err(|_| Error::Storage)?;
+                }
             }
             if let Some(native) = &unpack_profile.native {
                 crate::archive::native(
