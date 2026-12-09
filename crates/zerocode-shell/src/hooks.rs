@@ -984,6 +984,23 @@ fn sweep_ownerless_shim_dirs(temp: &Path, own: u32, alive: impl Fn(u32) -> bool)
     removed
 }
 
+/// `path` without the folders a window keeps its agent stand-ins in — `zerocode-shims-<pid>`, this window's or an
+/// earlier one's — and without any folder under one. A name found only there is a stand-in laid for an agent the
+/// window once resolved, which proves nothing about the agent being here now.
+pub(crate) fn without_shim_dirs(path: &std::ffi::OsStr) -> std::ffi::OsString {
+    let kept: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|dir| {
+            !dir.ancestors().any(|folder| {
+                folder
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|name| name.starts_with(SHIM_DIR_PREFIX))
+            })
+        })
+        .collect();
+    std::env::join_paths(kept).unwrap_or_else(|_| path.to_os_string())
+}
+
 /// Every lane binary this machine can actually resolve, by the user's shell
 /// PATH—the same path used when a launch is handed to a child.
 fn resolvable_agents() -> Vec<(String, PathBuf)> {

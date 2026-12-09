@@ -198,6 +198,24 @@ pub(super) fn detected_agents(force: bool) -> Vec<zerocode_core::AgentPresence> 
     found
 }
 
+/// [`detected_agents`] read as a person reads "installed": a folder of stand-ins this window laid at the head of its
+/// panes' PATH is left out of the search, so an agent that only a stand-in answers for is not installed.
+pub(super) fn detected_agents_past_shims() -> Vec<zerocode_core::AgentPresence> {
+    let path = shell_path::hydrate(false)
+        .map(std::ffi::OsString::from)
+        .or_else(shell_path::launch_path);
+    presence_past_shims(path.as_deref(), std::env::consts::OS)
+}
+
+/// The catalog's agents against `path` with the window's stand-in folders taken out of it.
+pub(super) fn presence_past_shims(
+    path: Option<&std::ffi::OsStr>,
+    os: &str,
+) -> Vec<zerocode_core::AgentPresence> {
+    let clean = path.map(crate::hooks::without_shim_dirs);
+    agent_presence(clean.as_deref(), os)
+}
+
 /// One re-enterable Claude conversation from the on-disk session store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct ClaudeSessionRow {

@@ -10,6 +10,10 @@
   const MAX_BOT_ID_LEN = 48;
   const MAX_ROLE_BYTES = 16_384;
   const MAX_QUEUED_PER_BOT = 5;
+  const AUTOGEN_WALL_SECONDS = 45;
+  /* The form fields generation may replace (the ones asked about first) and the run settings it leaves alone. */
+  const AUTOGEN_WRITTEN_FIELDS = ["name", "id", "summary", "roleMd"];
+  const AUTOGEN_RUN_FIELDS = ["provider", "account", "model", "effort"];
 
   /* Read the person's theme and language on open and on `settings:changed`, even while hidden.
    * `system` follows the OS, as in the main window (`applyTheme`, `localeCatalogCode`). */
@@ -44,6 +48,8 @@
     providers: null,
     oauthConnections: [],
     lineup: {},
+    externalProviders: [],
+    savedApiConnections: [],
     endpointKeyPresent: {},
     inspectorTab: "memory",
     activeChannelId: "ch-main",
@@ -97,8 +103,15 @@
   let desktopInspectorOpen = true;
   let narrowInspectorOpen = false;
   let modalAccountId = "";
+  /* The saved API connection the form was filled from, while the form still holds its address. */
+  let modalSavedApiId = "";
   let modalRevision = 0;
   let autogenResult = null;
+  /* What the person changed by hand since the form opened. Generation leaves a changed run setting as chosen and asks
+   * before it writes over a changed name, ID, line or Soul; what the person never touched it fills in. */
+  let modalTouched = new Set();
+  /* "asked" while the warning about typed words waits for a second press, "none" otherwise. */
+  let autogenOverwrite = "none";
   let sharedContextLoading = false;
   let sharedContextQueued = false;
   let sharedContextDirtyWhileHidden = false;
@@ -134,6 +147,13 @@
     inspectorDocs: document.getElementById("inspector-bot-docs"),
     sharedOAuthList: document.getElementById("shared-oauth-list"),
     sharedSettingsList: document.getElementById("shared-settings-list"),
+    sharedExternalCard: document.getElementById("shared-external-card"),
+    sharedExternalList: document.getElementById("shared-external-list"),
+    sharedApiCard: document.getElementById("shared-api-card"),
+    sharedApiList: document.getElementById("shared-api-list"),
+    formExternal: document.getElementById("form-external"),
+    formExternalList: document.getElementById("form-external-list"),
+    formExternalCount: document.getElementById("form-external-count"),
     sharedSettingsFeedback: document.getElementById("shared-settings-feedback"),
     botsList: document.getElementById("bots-list"),
     botsCount: document.getElementById("bots-count"),
@@ -217,7 +237,6 @@
     modalError: document.getElementById("modal-error"),
     form: document.getElementById("bot-form"),
     autogenPanel: document.getElementById("autogen-panel"),
-    autogenHint: document.getElementById("autogen-hint"),
     formAutogenIdea: document.getElementById("form-autogen-idea"),
     btnAutogenBot: document.getElementById("btn-autogen-bot"),
     autogenStatus: document.getElementById("autogen-status"),
@@ -239,6 +258,10 @@
     formEndpointUrl: document.getElementById("form-endpoint-url"),
     formEndpointModel: document.getElementById("form-endpoint-model"),
     formEndpointKey: document.getElementById("form-endpoint-key"),
+    savedApiField: document.getElementById("saved-api-field"),
+    formSavedApi: document.getElementById("form-saved-api"),
+    savedApiNote: document.getElementById("saved-api-note"),
+    endpointModelOptions: document.getElementById("endpoint-model-options"),
     endpointKeySaved: document.getElementById("endpoint-key-saved"),
     btnClearEndpointKey: document.getElementById("btn-clear-endpoint-key"),
     sharedEndpointCard: document.getElementById("shared-endpoint-card"),
@@ -719,9 +742,12 @@
   function plainError(err) {
     const words = errorWords(err);
     const known = [
+      // The draft's wall was reached (`timed_out`, the backend's own word for it).
+      [/^timed_out$/i, autogenTimeoutNote],
       [/already has a turn in progress/i, () => t("bots.errBusy", "이 봇이 아직 다른 차례에 응답 중입니다. 끝난 뒤에 다시 시도하세요.")],
       [/offers no one-time allow/i, () => t("bots.errNoOneTimeAllow", "이 도구가 한 번만 허용하는 선택지를 주지 않아, 안전을 위해 아무것도 허용하지 않고 이 차례를 멈췄습니다.")],
       [/person-only action|requires direct human input|human_hand_required/i, () => t("bots.errNeedsPerson", "이 동작은 사람이 직접 눌러야 합니다.")],
+      [/provider_not_runnable/i, () => t("bots.errProviderNotRunnable", "이 도구는 아직 봇으로 돌릴 수 없어요.")],
       [/duplicate bot id/i, () => t("bots.errDuplicateBot", "같은 ID의 봇이 이미 있습니다. 다른 ID를 쓰세요.")],
       [/bot not found/i, () => t("bots.errBotMissing", "이 봇을 찾지 못했습니다. 목록이 바뀌었을 수 있습니다.")],
       [/bot registry capacity exceeded/i, () => t("bots.errBotLimit", "봇을 더 만들 수 없습니다. 쓰지 않는 봇을 지운 뒤 다시 시도하세요.")],
@@ -768,7 +794,7 @@
   }
 
   function providerLabel(provider) {
-    if (isEndpointProvider(provider)) return t("bots.endpointProvider", "로컬 · 호환 API (전용 격리)");
+    if (isEndpointProvider(provider)) return t("bots.endpointProvider", "API 연결");
     return provider.charAt(0).toUpperCase() + provider.slice(1);
   }
 
@@ -889,13 +915,80 @@
     return row;
   }
 
+  /* The words of why a tool of the IDE does not run as a bot, for the reason the backend names. */
+  function externalReasonWords(row) {
+    const why = row.reason_code === "interactive_only"
+      ? t("bots.externalReasonInteractive", "터미널에서만 열 수 있고 봇으로는 돌리지 않습니다")
+      : t("bots.externalReasonAcp", "봇으로 돌리는 연결이 아직 없습니다");
+    return row.installed ? why : `${why} · ${t("bots.externalNotInstalled", "설치되지 않음")}`;
+  }
+
+  /* One of the IDE's other tools as a line to read: its name and that it is not a bot yet, then why. */
+  function externalRow(row) {
+    const item = document.createElement("li");
+    item.className = "bots-shared-row bots-external-row";
+    item.setAttribute("aria-disabled", "true");
+    item.dataset.installed = String(Boolean(row.installed));
+    const head = document.createElement("div");
+    head.className = "bots-external-head";
+    const name = document.createElement("strong");
+    name.textContent = row.label;
+    const status = document.createElement("span");
+    status.className = "bots-pill";
+    status.textContent = t("bots.externalNotYet", "아직 봇으로 못 돎");
+    head.append(name, status);
+    const why = document.createElement("span");
+    why.className = "bots-field-hint";
+    why.textContent = externalReasonWords(row);
+    item.append(head, why);
+    return item;
+  }
+
+  /* The IDE's other tools, as lines to read. None is an option of the provider list: no bot runs on one yet, and a
+   * bot is never run on another provider in its place. */
+  function renderExternalProviders(list, card, count) {
+    const rows = state.externalProviders ?? [];
+    card.hidden = rows.length === 0;
+    if (count) count.textContent = String(rows.length);
+    list.replaceChildren(...rows.map((row) => externalRow(row)));
+  }
+
+  /* Only the host of an address is shown, so a name or a key written into one never reaches a list. */
+  function hostOfAddress(address) {
+    try {
+      return new URL(address).host;
+    } catch {
+      return "";
+    }
+  }
+
+  function savedApiById(id) {
+    return (state.savedApiConnections ?? []).find((connection) => connection.id === id);
+  }
+
+  function renderSavedApiConnections() {
+    const rows = state.savedApiConnections ?? [];
+    dom.sharedApiCard.hidden = rows.length === 0;
+    dom.sharedApiList.replaceChildren(...rows.map((connection) => {
+      const usable = connection.api_style === "openai_compatible";
+      const details = [
+        hostOfAddress(connection.base_url),
+        t("bots.sharedApiModelCount", "모델 {{count}}개", { count: connection.models.length }),
+      ].filter(Boolean).join(" · ");
+      const status = !usable
+        ? t("bots.savedApiOtherStyle", "봇이 쓸 수 없는 방식")
+        : connection.has_api_key ? t("bots.sharedApiKeySaved", "키 저장됨") : "";
+      return sharedRow(connection.label, details, status, usable && connection.has_api_key ? "bots-pill-ready" : "");
+    }));
+  }
+
   function renderSharedLists() {
     const providers = (state.providers ?? []).filter((meta) => meta.runnable !== false).map((meta) => ({
       provider: meta.provider,
       status: followIdeAccountState(meta, state.accounts.filter((entry) => entry.provider === meta.provider)),
       modelCount: state.lineup[meta.provider]?.length ?? 0,
     }));
-    const sig = JSON.stringify([activeLocaleCode(), state.oauthConnections, providers]);
+    const sig = JSON.stringify([activeLocaleCode(), state.oauthConnections, providers, state.externalProviders, state.savedApiConnections]);
     if (sig === lastSharedSig) return;
     lastSharedSig = sig;
 
@@ -933,6 +1026,9 @@
     dom.sharedSettingsList.replaceChildren(...(providerRows.length
       ? providerRows
       : [sharedRow(t("bots.sharedNoProviders", "봇에서 사용할 수 있는 제공자가 없습니다."))]));
+    renderExternalProviders(dom.sharedExternalList, dom.sharedExternalCard);
+    renderExternalProviders(dom.formExternalList, dom.formExternal, dom.formExternalCount);
+    renderSavedApiConnections();
   }
 
   let lastEndpointCardSig = "";
@@ -977,6 +1073,15 @@
     }
     if (words.includes("endpoint_key_needs_https")) {
       return t("bots.endpointKeyNeedsHttps", "공개 주소(HTTP)로는 키를 보낼 수 없어요. HTTPS 주소를 쓰거나 키를 비워 두세요");
+    }
+    if (words.includes("saved_key_other_address")) {
+      return t("bots.endpointSavedKeyOtherAddress", "저장된 키는 그 연결의 주소로만 보낼 수 있어요. 주소를 연결과 같게 하거나 키를 직접 넣으세요");
+    }
+    if (words.includes("saved_connection_key_missing")) {
+      return t("bots.endpointSavedKeyMissing", "이 연결에 저장된 키가 없어요. 키를 직접 넣으세요");
+    }
+    if (words.includes("saved_connection_missing")) {
+      return t("bots.endpointSavedConnectionMissing", "그 API 연결을 찾을 수 없어요. IDE의 연결 설정을 확인하세요");
     }
     if (words.includes("endpoint_key_invalid")) {
       return t("bots.endpointKeyInvalid", "키에 공백이나 읽을 수 없는 글자가 들어 있어요");
@@ -1032,6 +1137,8 @@
     state.accounts = snap.accounts ?? [];
     state.lineup = snap.lineup ?? {};
     state.oauthConnections = snap.oauth_connections ?? [];
+    state.externalProviders = snap.external_providers ?? [];
+    state.savedApiConnections = snap.saved_api_connections ?? [];
     state.endpointKeyPresent = snap.endpoint_key_present ?? state.endpointKeyPresent;
     state.providers = Array.isArray(snap.providers)
       ? snap.providers
@@ -2275,7 +2382,7 @@
 
   function populateModalProviders(preferred) {
     function option(provider, meta) {
-      const wire = isEndpointProvider(provider) ? "" : wireLabel(meta);
+      const wire = wireLabel(meta);
       const label = providerLabel(provider);
       return new Option(wire ? `${label} (${wire})` : label, provider);
     }
@@ -2347,6 +2454,66 @@
     dom.modalAccountStatus.textContent = modalText;
   }
 
+  /* The saved connections a bot's form may fill itself from, after "enter it myself". One a bot cannot talk to as it
+   * stands is named and left unpickable. */
+  function populateSavedApiPicker() {
+    const rows = state.savedApiConnections ?? [];
+    dom.savedApiField.hidden = rows.length === 0 || !isEndpointProvider(dom.formProvider.value);
+    const options = [new Option(t("bots.savedApiManual", "직접 입력"), "")];
+    for (const connection of rows) {
+      const usable = connection.api_style === "openai_compatible";
+      const option = new Option(
+        usable
+          ? [connection.label, hostOfAddress(connection.base_url)].filter(Boolean).join(" · ")
+          : t("bots.savedApiOtherFmt", "{{label}} · 봇이 쓸 수 없는 방식", { label: connection.label }),
+        connection.id,
+      );
+      option.disabled = !usable;
+      options.push(option);
+    }
+    dom.formSavedApi.replaceChildren(...options);
+    if (!savedApiById(modalSavedApiId)) modalSavedApiId = "";
+    dom.formSavedApi.value = modalSavedApiId;
+    paintSavedApiModels();
+    paintSavedApiNote();
+  }
+
+  /* The model names the picked connection lists, offered under the model field; the field still takes any name typed. */
+  function paintSavedApiModels() {
+    dom.endpointModelOptions.replaceChildren(
+      ...(savedApiById(modalSavedApiId)?.models ?? []).map((id) => new Option("", id)),
+    );
+  }
+
+  /* Whether the picked connection still describes the form: its key goes only to the address it was saved for. */
+  function savedApiApplies() {
+    const connection = savedApiById(modalSavedApiId);
+    return Boolean(connection)
+      && connection.base_url.trim().replace(/\/+$/, "") === dom.formEndpointUrl.value.trim().replace(/\/+$/, "");
+  }
+
+  /* One line when the form will copy the IDE's saved key for this connection; nothing while a key is typed. */
+  function paintSavedApiNote() {
+    const copies = Boolean(savedApiById(modalSavedApiId)?.has_api_key)
+      && savedApiApplies()
+      && !dom.formEndpointKey.value.trim();
+    dom.savedApiNote.hidden = !copies;
+    dom.savedApiNote.textContent = copies
+      ? t("bots.savedApiKeyNote", "이 연결의 키가 IDE에 저장되어 있어요 · 저장하면 이 봇 전용 보관함에 복사하고, 화면에는 나오지 않아요")
+      : "";
+  }
+
+  function pickSavedApi() {
+    const connection = savedApiById(dom.formSavedApi.value);
+    modalSavedApiId = connection ? connection.id : "";
+    if (connection) {
+      dom.formEndpointUrl.value = connection.base_url;
+      dom.formEndpointModel.value = connection.models[0] ?? "";
+    }
+    paintSavedApiModels();
+    paintSavedApiNote();
+  }
+
   /* An endpoint bot takes an address, a model name and an optional key, and takes no account, effort or folder. */
   function paintEndpointFields(endpoint) {
     dom.endpointFields.hidden = !endpoint;
@@ -2357,6 +2524,7 @@
     dom.formWorkspaceField.hidden = endpoint;
     dom.formEndpointUrl.required = endpoint;
     dom.formEndpointModel.required = endpoint;
+    populateSavedApiPicker();
     paintEndpointKey();
   }
 
@@ -2367,7 +2535,6 @@
     paintEndpointFields(endpoint);
     if (endpoint) {
       dom.modalWireHint.textContent = "";
-      renderAutogenHint();
       return;
     }
     dom.formEffortField.hidden = meta ? !meta.supports_effort : false;
@@ -2393,7 +2560,6 @@
     dom.formAccount.replaceChildren(...accountOptions);
     dom.formAccount.value = modalAccountId;
     renderModalAccountStatus(matchingAccounts, followIde);
-    renderAutogenHint();
 
     const modelOptions = modelsForProvider(provider).map(({ id }) => new Option(id, id));
     const binding = state.registry.bots.find((bot) => bot.id === state.editingBotId)?.binding;
@@ -2413,24 +2579,16 @@
     );
   }
 
-  function renderAutogenHint() {
-    const provider = providerMeta(dom.formProvider.value)?.autogen_provider;
-    const active = activeIdeAccount(state.accounts.filter((account) => account.provider === provider));
-    const account = active?.signed_in ? accountLabel(active) : "";
-    dom.autogenHint.textContent = active?.auth_kind === "api-key" && account
-      ? t("bots.autogenApiKeyHint", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. IDE에서 설정한 API 키의 사용량을 씁니다.")
-      : account
-        ? t("bots.autogenQuotaHintFmt", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. IDE에서 고른 {{account}}의 구독 사용량을 씁니다.", { account })
-        : active
-          ? t("bots.autogenQuotaHint", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. 활성 구독 계정으로 실행하면 해당 계정의 사용량을 씁니다.")
-          : t("bots.autogenQuotaPanelHint", "한 줄로 설명하면 지금 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. IDE 패널에서 쓰는 계정의 구독 사용량을 씁니다.");
+  /* The draft's own wall (`AUTOGEN_WALL_TIMEOUT` in `cmd/bots.rs`, which a source contract holds equal to this one). */
+  function autogenTimeoutNote() {
+    return t("bots.autogenTimeout", "모델이 {{seconds}}초 안에 답하지 않았습니다. 다시 시도하세요.", { seconds: AUTOGEN_WALL_SECONDS });
   }
 
   function autogenErrorMessage(error) {
-    switch (error) {
+    switch (errorWords(error).trim()) {
       case "no_supported_cli": return t("bots.autogenNoCli", "자동 생성에는 Claude 또는 Codex CLI가 필요합니다.");
       case "login_unavailable": return t("bots.autogenLogin", "현재 계정으로 실행할 수 없습니다. IDE에서 로그인을 확인하세요.");
-      case "timed_out": return t("bots.autogenTimeout", "모델의 응답 시간이 초과되었습니다. 다시 시도하세요.");
+      case "timed_out": return autogenTimeoutNote();
       case "quota_wall": return t("bots.autogenQuotaWall", "구독 사용 한도에 도달했습니다. 한도가 갱신되면 다시 시도하세요.");
       case "login_wall": return t("bots.autogenLoginWall", "초안을 만들려면 로그인이 필요합니다. IDE에서 다시 로그인하세요.");
       case "in_flight": return t("bots.autogenInFlight", "이 아이디어의 초안을 이미 만들고 있습니다. 완료될 때까지 기다리세요.");
@@ -2441,19 +2599,49 @@
     }
   }
 
+  /* The draft's line under the idea: how long it may take while it runs, the warning that waits for a second press,
+   * or what the last draft said. */
   function renderAutogenStatus() {
-    const working = state.isAutoGenerating ? t("bots.autogenWorking", "생성 중…") : "";
-    dom.btnAutogenBot.disabled = state.isAutoGenerating;
-    dom.btnSubmitBot.disabled = state.isAutoGenerating || !dom.formProvider.value;
-    dom.btnAutogenBot.textContent = working || t("bots.autogenButton", "자동 생성");
-    dom.autogenStatus.dataset.state = autogenResult?.kind ?? "";
-    dom.autogenStatus.textContent = working || (autogenResult?.kind === "ready"
-      ? t("bots.autogenReady", "{{source}}에서 초안을 만들었습니다. 저장하기 전에 내용을 검토하세요.", { source: autogenResult.source })
-      : autogenResult?.kind === "error" ? autogenErrorMessage(autogenResult.error) : "");
+    const working = state.isAutoGenerating;
+    const asking = !working && autogenOverwrite === "asked";
+    dom.btnAutogenBot.disabled = working;
+    dom.btnSubmitBot.disabled = working || !dom.formProvider.value;
+    dom.btnAutogenBot.textContent = working
+      ? t("bots.autogenWorking", "생성 중…")
+      : asking
+        ? t("bots.autogenOverwriteButton", "덮어쓰고 생성")
+        : t("bots.autogenButton", "자동 생성");
+    dom.autogenStatus.dataset.state = working ? "working" : asking ? "warn" : autogenResult?.kind ?? "";
+    dom.autogenStatus.textContent = working
+      ? t("bots.autogenWorkingStatus", "만드는 중… 최대 {{seconds}}초 걸릴 수 있습니다", { seconds: AUTOGEN_WALL_SECONDS })
+      : asking
+        ? t("bots.autogenOverwriteWarn", "직접 고친 이름·소울 내용이 덮어쓰입니다. 다시 누르면 덮어씁니다.")
+        : autogenResult?.kind === "ready"
+          ? autogenResult.kept
+            ? t("bots.autogenReadyKept", "{{source}}에서 초안을 만들었습니다. 직접 고른 실행 설정은 그대로 두었습니다. 저장하기 전에 내용을 검토하세요.", { source: autogenResult.source })
+            : t("bots.autogenReady", "{{source}}에서 초안을 만들었습니다. 저장하기 전에 내용을 검토하세요.", { source: autogenResult.source })
+          : autogenResult?.kind === "error" ? autogenErrorMessage(autogenResult.error) : "";
+  }
+
+  /* Whether the person has put words into a field generation would write over. */
+  function editedByPerson() {
+    const written = { name: dom.formName, id: dom.formId, summary: dom.formSummary, roleMd: dom.formRoleMd };
+    return AUTOGEN_WRITTEN_FIELDS.some((field) => modalTouched.has(field) && written[field].value.trim());
   }
 
   async function autoGenerateDraft(ev) {
     if (dom.autogenPanel.hidden || dom.modal.hidden || state.isAutoGenerating) return;
+    // What the person wrote is asked about once, without a dialog: the first press says what a second one will do.
+    if (autogenOverwrite !== "asked" && editedByPerson()) {
+      autogenOverwrite = "asked";
+      autogenResult = null;
+      renderAutogenStatus();
+      return;
+    }
+    // Words that stand here now are given up with this press. Words typed from now on, while the draft is written, are
+    // the person's again and the draft leaves them.
+    autogenOverwrite = "none";
+    for (const field of AUTOGEN_WRITTEN_FIELDS) modalTouched.delete(field);
     const revision = modalRevision;
     state.isAutoGenerating = true;
     autogenResult = null;
@@ -2466,24 +2654,29 @@
         preferred_provider: dom.formProvider.value || null,
       }, ev);
       if (revision !== modalRevision) return;
-      dom.formId.value = draft.id;
+      const fill = (field, input, words) => {
+        if (!modalTouched.has(field)) input.value = words;
+      };
+      fill("id", dom.formId, draft.id);
       state.idManuallyEdited = true; // Keep the generated ID if the display name is edited.
-      dom.formName.value = draft.name;
-      dom.formSummary.value = draft.summary;
-      dom.formShape.value = draft.shape;
-      dom.formPalette.value = draft.palette;
-      dom.formRoleMd.value = draft.role_md;
+      fill("name", dom.formName, draft.name);
+      fill("summary", dom.formSummary, draft.summary);
+      fill("shape", dom.formShape, draft.shape);
+      fill("palette", dom.formPalette, draft.palette);
+      fill("roleMd", dom.formRoleMd, draft.role_md);
       updateFormRoleBytes();
-      // The draft names the route of the model that wrote it, which is no answer for a bot the person
-      // pointed at an endpoint of its own: that bot keeps its endpoint, its model name and its address.
-      if (!isEndpointProvider(dom.formProvider.value)) {
+      // The draft names the route of the model that wrote it. A person who picked a provider, account, model or effort
+      // keeps that choice, and a bot the person pointed at an endpoint of its own keeps its endpoint, its model name and
+      // its address: neither is an answer for the route that wrote the draft. What nobody chose follows the draft.
+      const kept = AUTOGEN_RUN_FIELDS.some((field) => modalTouched.has(field));
+      if (!kept && !isEndpointProvider(dom.formProvider.value)) {
         populateModalProviders(draft.provider);
         modalAccountId = "";
         refreshModalCascade({ model: draft.model, effort: draft.effort ?? "" });
       }
       updateModalAvatar();
       const source = [providerLabel(draft.generated_by_agent), draft.generated_by_model].filter(Boolean).join(" · ");
-      autogenResult = { kind: "ready", source };
+      autogenResult = { kind: "ready", source, kept };
     } catch (err) {
       if (revision !== modalRevision) return;
       autogenResult = { kind: "error", error: err };
@@ -2588,7 +2781,11 @@
     state.isAutoGenerating = false;
     state.idManuallyEdited = false;
     autogenResult = null;
+    autogenOverwrite = "none";
+    modalTouched = new Set();
     modalAccountId = bot?.binding.account_id ?? "";
+    modalSavedApiId = "";
+    dom.formExternal.open = false;
     setModalError("");
     populateModalProviders(bot?.binding.provider);
     dom.modalTitle.textContent = bot ? t("bots.editBotTitle", "봇 설정 수정") : t("bots.createBotTitle", "새 봇 만들기");
@@ -2623,6 +2820,7 @@
     }
     dom.modal.hidden = true;
     dom.formEndpointKey.value = "";
+    modalSavedApiId = "";
     state.editingBotId = null;
     setModalError("");
   }
@@ -3034,14 +3232,28 @@
         void sendComposerMessage(ev);
       }
     });
-    dom.formShape.addEventListener("change", updateModalAvatar);
-    dom.formPalette.addEventListener("change", updateModalAvatar);
-    dom.formRoleMd.addEventListener("input", updateFormRoleBytes);
-    dom.formId.addEventListener("input", () => { state.idManuallyEdited = true; });
+    dom.formShape.addEventListener("change", () => {
+      modalTouched.add("shape");
+      updateModalAvatar();
+    });
+    dom.formPalette.addEventListener("change", () => {
+      modalTouched.add("palette");
+      updateModalAvatar();
+    });
+    dom.formRoleMd.addEventListener("input", () => {
+      modalTouched.add("roleMd");
+      updateFormRoleBytes();
+    });
+    dom.formId.addEventListener("input", () => {
+      state.idManuallyEdited = true;
+      modalTouched.add("id");
+    });
     dom.formName.addEventListener("input", (ev) => {
+      modalTouched.add("name");
       if (!ev.isComposing) suggestBotId();
     });
     dom.formName.addEventListener("compositionend", suggestBotId);
+    dom.formSummary.addEventListener("input", () => modalTouched.add("summary"));
     dom.btnAutogenBot.addEventListener("click", autoGenerateDraft);
     dom.formAutogenIdea.addEventListener("keydown", (ev) => {
       if (ev.key !== "Enter" || ev.isComposing) return;
@@ -3049,14 +3261,20 @@
       if (!ev.repeat) void autoGenerateDraft(ev);
     });
     dom.formProvider.addEventListener("change", () => {
+      modalTouched.add("provider");
       modalAccountId = "";
       refreshModalCascade({ model: "", effort: "" });
     });
     dom.formAccount.addEventListener("change", () => {
+      modalTouched.add("account");
       modalAccountId = dom.formAccount.value;
       renderModalAccountStatus();
     });
-    dom.formModel.addEventListener("change", () => refreshEffortOptions());
+    dom.formModel.addEventListener("change", () => {
+      modalTouched.add("model");
+      refreshEffortOptions();
+    });
+    dom.formEffort.addEventListener("change", () => modalTouched.add("effort"));
 
     dom.form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
@@ -3093,6 +3311,9 @@
         role_md: roleMd,
       };
       const apiKey = endpoint ? dom.formEndpointKey.value.trim() : "";
+      const copyFrom = endpoint && !apiKey && savedApiApplies() && savedApiById(modalSavedApiId)?.has_api_key
+        ? modalSavedApiId
+        : "";
       const creating = !state.editingBotId;
       try {
         // An endpoint is where a key goes, so the save is the person's own press, as the key's is.
@@ -3102,9 +3323,10 @@
         const idx = state.registry.bots.findIndex((b) => b.id === saved.id);
         if (idx >= 0) state.registry.bots[idx] = saved;
         else state.registry.bots.push(saved);
-        if (apiKey) {
+        if (apiKey || copyFrom) {
           try {
-            await invokePerson("bots_set_endpoint_api_key", { bot_id: saved.id, api_key: apiKey }, ev);
+            if (apiKey) await invokePerson("bots_set_endpoint_api_key", { bot_id: saved.id, api_key: apiKey }, ev);
+            else await invokePerson("bots_copy_saved_api_key", { bot_id: saved.id, saved_api_id: copyFrom }, ev);
             state.endpointKeyPresent = { ...state.endpointKeyPresent, [saved.id]: true };
           } catch (err) {
             // The bot is kept and only its key is not: the form stays, now editing that bot, without the key typed.
@@ -3126,6 +3348,17 @@
     dom.btnClearEndpointKey.addEventListener("click", (ev) => {
       if (state.editingBotId) void clearEndpointKey(state.editingBotId, ev);
     });
+    dom.formSavedApi.addEventListener("change", pickSavedApi);
+    dom.formEndpointUrl.addEventListener("input", () => {
+      // A form moved to another address is no longer the connection it was filled from.
+      if (modalSavedApiId && !savedApiApplies()) {
+        modalSavedApiId = "";
+        dom.formSavedApi.value = "";
+        paintSavedApiModels();
+      }
+      paintSavedApiNote();
+    });
+    dom.formEndpointKey.addEventListener("input", paintSavedApiNote);
 
     dom.composerForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
