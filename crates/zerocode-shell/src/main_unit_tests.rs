@@ -38152,6 +38152,7 @@ mod bot_turns {
 
     fn assert_full_peer_history(reply_to_seq: Option<u64>) {
         let root = tempfile::tempdir().unwrap();
+        crate::bots_store::create_channel(root.path(), "ch-review", 1_000).unwrap();
         let reply = "é".repeat(2_600);
         let message = append_peer_reply(
             root.path(),
@@ -38776,6 +38777,386 @@ mod bot_turns {
             reserved_bot_ids_from_store_or_empty(config.path(), &registry, Vec::new()),
             ["bot-registered"]
         );
+    }
+
+    #[test]
+    fn deleted_room_never_reappears_in_list_channels_or_after_reload() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::{
+            append_channel_message, create_room, list_channel_infos, list_channels,
+            load_channels_meta_strict,
+        };
+        use crate::cmd::bots::{channel_delete_preview, delete_channel_for_app_state};
+        use zerocode_core::bots::{ChannelMessage, TurnHand};
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let runtime = BotsRuntime::default();
+        let room = create_room(
+            root,
+            TurnHand::Person,
+            "배포 점검방",
+            "주간 릴리스 확인",
+            &["bot-alpha".to_string()],
+            &["bot-alpha".to_string()],
+            1_000,
+        )
+        .expect("create room");
+        for seq in 1..=2 {
+            append_channel_message(
+                root,
+                &ChannelMessage {
+                    seq,
+                    channel_id: room.id.clone(),
+                    sender_id: "person".to_string(),
+                    kind: ChannelMessageKind::Human,
+                    text: format!("msg {seq}"),
+                    reply_to_seq: None,
+                    created_at_ms: 1_000 + seq as i64,
+                },
+            )
+            .expect("append");
+        }
+        let preview = channel_delete_preview(root, &runtime, &room.id).expect("preview");
+        assert_eq!(preview.message_count, 2);
+        assert!(preview.can_delete);
+        assert!(!preview.is_main);
+
+        delete_channel_for_app_state(root, &runtime, TurnHand::Person, &room.id)
+            .expect("delete room");
+
+        assert_eq!(list_channels(root), vec!["ch-main".to_string()]);
+        assert_eq!(list_channel_infos(root).len(), 1);
+        assert!(
+            !load_channels_meta_strict(root)
+                .expect("strict meta")
+                .contains_key(&room.id)
+        );
+        assert!(
+            !root
+                .join("bots/channels")
+                .join(format!("{}.jsonl", room.id))
+                .exists()
+        );
+
+        // Reload with a fresh runtime confirms the room remains absent.
+        let reloaded = BotsRuntime::default();
+        assert_eq!(list_channels(root), vec!["ch-main".to_string()]);
+        assert!(channel_delete_preview(root, &reloaded, &room.id).is_err());
+    }
+
+    #[test]
+    fn late_append_channel_message_after_delete_fails_and_never_resurrects_or_leaks_into_recreated_room()
+     {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::{
+            append_channel_message, count_channel_messages, create_room, list_channels,
+        };
+        use crate::cmd::bots::delete_channel_for_app_state;
+        use zerocode_core::bots::{ChannelMessage, TurnHand};
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let runtime = BotsRuntime::default();
+
+        let old_room = create_room(
+            root,
+            TurnHand::Person,
+            "기획 회의방",
+            "원래 방",
+            &[],
+            &[],
+            5_000,
+        )
+        .expect("create room");
+        let old_jsonl = root
+            .join("bots/channels")
+            .join(format!("{}.jsonl", old_room.id));
+        append_channel_message(
+            root,
+            &ChannelMessage {
+                seq: 1,
+                channel_id: old_room.id.clone(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "before delete".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 5_001,
+            },
+        )
+        .expect("append");
+        assert!(old_jsonl.exists());
+
+        delete_channel_for_app_state(root, &runtime, TurnHand::Person, &old_room.id)
+            .expect("delete old room");
+        assert!(!old_jsonl.exists());
+
+        let late_msg = ChannelMessage {
+            seq: 2,
+            channel_id: old_room.id.clone(),
+            sender_id: "bot-alpha".to_string(),
+            kind: ChannelMessageKind::Bot,
+            text: "late reply".to_string(),
+            reply_to_seq: Some(1),
+            created_at_ms: 5_002,
+        };
+        assert_eq!(
+            append_channel_message(root, &late_msg),
+            Err("channel_not_found".to_string())
+        );
+        assert!(!old_jsonl.exists(), "late write must create 0 files");
+        assert_eq!(list_channels(root), vec!["ch-main".to_string()]);
+
+        // Recreate room with the exact same display name (and same timestamp) — must get a fresh non-retired ID.
+        let new_room = create_room(
+            root,
+            TurnHand::Person,
+            "기획 회의방",
+            "새 방",
+            &[],
+            &[],
+            5_000,
+        )
+        .expect("recreate room");
+        assert_ne!(
+            new_room.id, old_room.id,
+            "deleted room id must never be reused"
+        );
+        assert_eq!(
+            append_channel_message(root, &late_msg),
+            Err("channel_not_found".to_string())
+        );
+        assert_eq!(count_channel_messages(root, &new_room.id).unwrap(), 0);
+        assert!(!old_jsonl.exists());
+
+        // Also verify ASCII valid-ID room deletion + recreation never reuses the retired ID.
+        let ascii_old = create_room(root, TurnHand::Person, "design-room", "", &[], &[], 6_000)
+            .expect("create ascii room");
+        assert_eq!(ascii_old.id, "design-room");
+        delete_channel_for_app_state(root, &runtime, TurnHand::Person, &ascii_old.id)
+            .expect("delete ascii room");
+        let ascii_new = create_room(root, TurnHand::Person, "design-room", "", &[], &[], 7_000)
+            .expect("recreate ascii room");
+        assert_ne!(ascii_new.id, "design-room");
+    }
+
+    #[test]
+    fn delete_channel_refuses_main_busy_queued_routine_and_corrupt_meta() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::{
+            create_channel, create_room, delete_channel, load_channels_meta_strict, save_routines,
+            update_channel_meta,
+        };
+        use crate::cmd::bots::{channel_delete_preview, delete_channel_for_app_state};
+        use zerocode_core::bots::{
+            QueuedHumanMessage, QueuedMessageStatus, RoutineScheduler, RoutineSpec, TurnHand,
+        };
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let runtime = BotsRuntime::default();
+
+        // 1. ch-main is refused.
+        let main_preview = channel_delete_preview(root, &runtime, "ch-main").expect("main preview");
+        assert!(main_preview.is_main);
+        assert!(!main_preview.can_delete);
+        assert_eq!(
+            delete_channel_for_app_state(root, &runtime, TurnHand::Person, "ch-main"),
+            Err("cannot_delete_main_channel".to_string())
+        );
+
+        // 2. Busy room (active turn) is refused.
+        let busy_room = create_room(root, TurnHand::Person, "바쁜 방", "", &[], &[], 1_000)
+            .expect("create busy room");
+        let alpha = bot("bot-alpha", BotProvider::Codex, Some("acc-1"), None);
+        runtime
+            .begin_human_turn(TurnHand::Person, &busy_room.id, &alpha, 1_100)
+            .expect("begin turn");
+        let busy_preview =
+            channel_delete_preview(root, &runtime, &busy_room.id).expect("busy preview");
+        assert_eq!(busy_preview.active_turn_count, 1);
+        assert!(!busy_preview.can_delete);
+        assert_eq!(
+            delete_channel_for_app_state(root, &runtime, TurnHand::Person, &busy_room.id),
+            Err("channel_busy".to_string())
+        );
+
+        // 3. Queued human message is refused.
+        let queued_room = create_room(root, TurnHand::Person, "대기 방", "", &[], &[], 2_000)
+            .expect("create queued room");
+        runtime.hydrate_human_queue(root).expect("hydrate queue");
+        runtime
+            .enqueue_human_message(
+                TurnHand::Person,
+                QueuedHumanMessage {
+                    id: "q-1".to_string(),
+                    channel_id: queued_room.id.clone(),
+                    bot_id: "bot-alpha".to_string(),
+                    text: "waiting".to_string(),
+                    status: QueuedMessageStatus::Queued,
+                    created_at_ms: 2_100,
+                },
+            )
+            .expect("enqueue");
+        let queued_preview =
+            channel_delete_preview(root, &runtime, &queued_room.id).expect("queued preview");
+        assert_eq!(queued_preview.queued_count, 1);
+        assert!(!queued_preview.can_delete);
+        assert_eq!(
+            delete_channel_for_app_state(root, &runtime, TurnHand::Person, &queued_room.id),
+            Err("channel_has_queued_messages:1".to_string())
+        );
+
+        // 4. Routine targeting the room is refused.
+        let routine_room = create_room(root, TurnHand::Person, "루틴 방", "", &[], &[], 3_000)
+            .expect("create routine room");
+        let mut sched = RoutineScheduler::default();
+        sched
+            .register(
+                RoutineSpec {
+                    id: "r-room".to_string(),
+                    bot_id: "bot-alpha".to_string(),
+                    channel_id: routine_room.id.clone(),
+                    prompt: "check".to_string(),
+                    interval_ms: 15 * 60 * 1_000,
+                    enabled: true,
+                },
+                3_100,
+            )
+            .expect("register routine");
+        save_routines(root, &sched).expect("save routines");
+        let routine_preview =
+            channel_delete_preview(root, &runtime, &routine_room.id).expect("routine preview");
+        assert_eq!(routine_preview.routine_count, 1);
+        assert!(!routine_preview.can_delete);
+        assert_eq!(
+            delete_channel_for_app_state(root, &runtime, TurnHand::Person, &routine_room.id),
+            Err("channel_has_routines:1".to_string())
+        );
+
+        // 5. Corrupt channels_meta.json fails closed across every mutating operation.
+        let meta_path = root.join("bots/channels_meta.json");
+        std::fs::write(&meta_path, b"{ corrupt json").expect("corrupt meta");
+        assert_eq!(
+            load_channels_meta_strict(root),
+            Err("channels_meta_unreadable".to_string())
+        );
+        assert_eq!(
+            create_channel(root, "새방", 4_000),
+            Err("channels_meta_unreadable".to_string())
+        );
+        assert_eq!(
+            create_room(root, TurnHand::Person, "새방2", "", &[], &[], 4_001),
+            Err("channels_meta_unreadable".to_string())
+        );
+        assert_eq!(
+            update_channel_meta(
+                root,
+                TurnHand::Person,
+                &routine_room.id,
+                None,
+                "t",
+                &[],
+                &[]
+            ),
+            Err("channels_meta_unreadable".to_string())
+        );
+        assert_eq!(
+            delete_channel(root, TurnHand::Person, &routine_room.id, || Ok(())),
+            Err("channels_meta_unreadable".to_string())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&meta_path).expect("read corrupt"),
+            "{ corrupt json",
+            "corrupt file must remain untouched on fail-closed"
+        );
+    }
+
+    #[test]
+    fn create_room_refuses_duplicate_name_without_overwriting_existing_topic_or_members() {
+        use crate::bots_store::{create_room, list_channel_infos};
+        use zerocode_core::bots::TurnHand;
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let known = vec!["bot-alpha".to_string(), "bot-beta".to_string()];
+
+        let original = create_room(
+            root,
+            TurnHand::Person,
+            "설계 논의",
+            "원래 주제",
+            &["bot-alpha".to_string()],
+            &known,
+            1_000,
+        )
+        .expect("create original");
+
+        assert_eq!(
+            create_room(
+                root,
+                TurnHand::Person,
+                "  설계   논의 ",
+                "덮어쓰기",
+                &["bot-beta".to_string()],
+                &known,
+                2_000,
+            ),
+            Err(format!("channel_already_exists:{}", original.id))
+        );
+        assert_eq!(
+            create_room(
+                root,
+                TurnHand::Person,
+                &original.id,
+                "덮어쓰기",
+                &["bot-beta".to_string()],
+                &known,
+                2_001,
+            ),
+            Err(format!("channel_already_exists:{}", original.id))
+        );
+        assert_eq!(
+            create_room(root, TurnHand::Person, "ch-main", "", &[], &known, 2_002),
+            Err("channel_already_exists:ch-main".to_string())
+        );
+
+        let kept = list_channel_infos(root)
+            .into_iter()
+            .find(|room| room.id == original.id)
+            .expect("original room still present");
+        assert_eq!(kept.topic.as_deref(), Some("원래 주제"));
+        assert_eq!(kept.member_bot_ids, vec!["bot-alpha".to_string()]);
+    }
+
+    #[test]
+    fn person_only_guard_refuses_non_person_hand_for_create_room_and_delete_channel() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::{create_room, list_channels};
+        use crate::cmd::bots::delete_channel_for_app_state;
+        use zerocode_core::bots::{BotsError, TurnHand};
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let runtime = BotsRuntime::default();
+
+        for hand in [TurnHand::Bot, TurnHand::Routine] {
+            assert_eq!(
+                create_room(root, hand, "봇이 만든 방", "", &[], &[], 1_000),
+                Err(BotsError::HumanHandRequired.to_string())
+            );
+        }
+        assert_eq!(list_channels(root), vec!["ch-main".to_string()]);
+
+        let created = create_room(root, TurnHand::Person, "사람 방", "", &[], &[], 2_000)
+            .expect("person creates room");
+        for hand in [TurnHand::Bot, TurnHand::Routine] {
+            assert_eq!(
+                delete_channel_for_app_state(root, &runtime, hand, &created.id),
+                Err(BotsError::HumanHandRequired.to_string())
+            );
+        }
+        assert!(list_channels(root).contains(&created.id));
     }
 
     /// A bot whose folder was left empty, or cleared, never runs in the

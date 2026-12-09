@@ -245,9 +245,11 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_resolve_approval",
     "bots_cancel_turn",
     "bots_create_channel",
+    "bots_create_room",
     // A room's name, topic and member order, and a room's extra round: the person's
     // own choices, the second one a model call on their accounts.
     "bots_update_channel_meta",
+    "bots_delete_channel",
     "bots_discussion_round",
     "bots_take_control",
     "bots_routine_resume",
@@ -337,6 +339,8 @@ pub(crate) const AGENT_ALLOWED_DESTRUCTIVE_NAMED: &[&str] = &[
     // days, an untitled note removed only while it holds no bytes.
     "delete_custom_decision",
     "delete_untitled_markdown",
+    // Read-only counts of what deleting a room would remove; mutating delete stays person-only.
+    "bots_channel_delete_preview",
     // A view closed or a mark taken down; nothing the person keeps goes.
     "close_browser_pane",
     "close_onboarding",

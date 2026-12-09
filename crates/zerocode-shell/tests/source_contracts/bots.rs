@@ -48,7 +48,9 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_resolve_approval",
     "bots_cancel_turn",
     "bots_create_channel",
+    "bots_create_room",
     "bots_update_channel_meta",
+    "bots_delete_channel",
     "bots_discussion_round",
     "bots_take_control",
     "bots_routine_save",
@@ -1933,5 +1935,61 @@ fn a_rooms_discussion_widens_the_one_relay_guard_and_starts_nothing_on_its_own()
     assert!(
         update.contains("hand != TurnHand::Person") && update.contains("save_channels_meta("),
         "a room changes by the person's hand alone, through the one writer of the file"
+    );
+}
+
+#[test]
+fn room_crud_zero_resurrection_and_person_only_contracts() {
+    let store = shipped_source(BOTS_STORE);
+    let append = block_after(&store, "pub(crate) fn append_channel_message(");
+    assert!(
+        append.contains("CHANNELS_META_LOCK") && append.contains("retired_ids"),
+        "append_channel_message must hold CHANNELS_META_LOCK and refuse retired/deleted rooms"
+    );
+    let del_store = block_after(&store, "pub(crate) fn delete_channel(");
+    assert!(
+        del_store.contains("CHANNELS_META_LOCK")
+            && del_store.contains("hand != TurnHand::Person")
+            && del_store.contains("retired_ids.insert"),
+        "delete_channel must hold CHANNELS_META_LOCK, require Person hand, and retire the deleted id"
+    );
+    for fn_name in [
+        "pub(crate) fn create_channel(",
+        "pub(crate) fn create_room(",
+        "pub(crate) fn update_channel_meta(",
+        "pub(crate) fn delete_channel(",
+    ] {
+        let body = block_after(&store, fn_name);
+        assert!(
+            body.contains("load_channels_meta_file_strict("),
+            "{fn_name} must fail closed via strict channels_meta load"
+        );
+    }
+
+    let cmd = shipped_bots_cmd();
+    let create_cmd = block_after(&cmd, "pub(crate) fn bots_create_room(");
+    assert!(create_cmd.contains("turn_hand_of(hand)"));
+    let delete_cmd = block_after(&cmd, "pub(crate) fn bots_delete_channel(");
+    assert!(
+        delete_cmd.contains("turn_hand_of(hand)") && delete_cmd.contains("\"channel_deleted\""),
+        "bots_delete_channel must enforce person hand and emit channel_deleted delta"
+    );
+    let preview_cmd = block_after(&cmd, "pub(crate) fn bots_channel_delete_preview(");
+    assert!(preview_cmd.contains("channel_delete_preview("));
+
+    let self_surface = strip_rust_comments(SELF_SURFACE);
+    let person_only = block_after(&self_surface, "pub(crate) const PERSON_ONLY_COMMANDS:");
+    assert!(
+        person_only.contains("\"bots_create_room\"")
+            && person_only.contains("\"bots_delete_channel\""),
+        "mutating room create/delete commands must be person-only in self_surface.rs"
+    );
+
+    let js = strip_comments(BOTS_JS);
+    assert!(
+        js.contains("invokePerson(\"bots_create_room\"")
+            && js.contains("invokePerson(\"bots_delete_channel\"")
+            && js.contains("invokeCmd(\"bots_channel_delete_preview\""),
+        "UI must call bots_create_room and bots_delete_channel via invokePerson and preview via invokeCmd"
     );
 }
