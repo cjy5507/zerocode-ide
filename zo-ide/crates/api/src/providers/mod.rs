@@ -5821,7 +5821,7 @@ mod tests {
             let models = expected["models"].as_array().expect("model rows");
             let aliases = expected["aliases"].as_array().expect("alias rows");
             // The fixture freezes the 20 model rows and 40 aliases shipped in
-            // v1.1.155; the catalog may add newer model rows (currently 22), so
+            // v1.1.155; the catalog may add newer model rows (currently 21), so
             // check every frozen row by id and every shipped row against the
             // v155 edit-tool rule, while keeping the alias count exact.
             assert_eq!(models.len(), 20);

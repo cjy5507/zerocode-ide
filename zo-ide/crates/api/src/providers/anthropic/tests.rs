@@ -2522,16 +2522,12 @@ async fn a_kept_or_lowered_effort_is_recorded_at_the_effort_it_sent() {
 
 const DISCOVERED_SONNET_5_5_OVERLAY: &str = r#"{
     "models":[
-        {"provider":"anthropic","ids":["claude-sonnet-5-5"],"context_window":1000000,"class":"balanced","family":"sonnet","display_name":"Sonnet 5.5","effort_levels":["low","medium","high","xhigh","max"]},
-        {"provider":"anthropic","ids":["claude-haiku-5-5"],"context_window":258000,"class":"fast","family":"haiku","display_name":"Haiku 5.5","effort_levels":["low","medium","high","max"]}
+        {"provider":"anthropic","ids":["claude-sonnet-5-5"],"context_window":1000000,"class":"balanced","family":"sonnet","display_name":"Sonnet 5.5","effort_levels":["low","medium","high","xhigh","max"]}
     ],
     "aliases":[
         {"alias":"claude-sonnet-5-5","canonical":"claude-sonnet-5-5","provider":"anthropic"},
-        {"alias":"claude-haiku-5-5","canonical":"claude-haiku-5-5","provider":"anthropic"},
         {"alias":"sonnet","canonical":"claude-sonnet-5-5","provider":"anthropic","demotes_to":"haiku"},
-        {"alias":"haiku","canonical":"claude-haiku-5-5","provider":"anthropic"},
-        {"alias":"claude-sonnet","canonical":"claude-sonnet-5-5","provider":"anthropic"},
-        {"alias":"claude-haiku","canonical":"claude-haiku-5-5","provider":"anthropic"}
+        {"alias":"claude-sonnet","canonical":"claude-sonnet-5-5","provider":"anthropic"}
     ]
 }"#;
 
@@ -2618,7 +2614,7 @@ async fn spawn_capture_server(
 }
 
 #[test]
-fn sonnet_5_5_and_haiku_5_5_declare_per_message_effort_even_under_discovered_overlay() {
+fn sonnet_5_5_declares_per_message_effort_even_under_discovered_overlay() {
     let _guard = env_lock();
     let _reset = ResetRegistryOnDrop;
     let _unset = EnvVarGuard::set(super::super::MODEL_CONTEXT_WINDOWS_ENV, None);
@@ -2627,10 +2623,6 @@ fn sonnet_5_5_and_haiku_5_5_declare_per_message_effort_even_under_discovered_ove
     assert!(
         super::super::model_has_capability("claude-sonnet-5-5", "per_message_effort"),
         "bundled catalog must declare per_message_effort for claude-sonnet-5-5"
-    );
-    assert!(
-        super::super::model_has_capability("claude-haiku-5-5", "per_message_effort"),
-        "bundled catalog must declare per_message_effort for claude-haiku-5-5"
     );
 
     let _overlay = EnvVarGuard::set(
@@ -2642,10 +2634,6 @@ fn sonnet_5_5_and_haiku_5_5_declare_per_message_effort_even_under_discovered_ove
     assert!(
         super::super::model_has_capability("claude-sonnet-5-5", "per_message_effort"),
         "installed overlay omitting capabilities must fall through to bundled per_message_effort for claude-sonnet-5-5"
-    );
-    assert!(
-        super::super::model_has_capability("claude-haiku-5-5", "per_message_effort"),
-        "installed overlay omitting capabilities must fall through to bundled per_message_effort for claude-haiku-5-5"
     );
 }
 
@@ -2752,6 +2740,34 @@ async fn sonnet_5_5_escalates_effort_via_per_message_system_mark_even_with_disco
     );
 }
 
+#[test]
+fn body_has_thinking_on_rejects_omitted_disabled_and_between_tools() {
+    assert!(!AnthropicClient::body_has_thinking_on(
+        "claude-sonnet-5-5",
+        &serde_json::json!({ "output_config": { "effort": "high" } })
+    ));
+    assert!(!AnthropicClient::body_has_thinking_on(
+        "claude-sonnet-5-5",
+        &serde_json::json!({ "thinking": { "type": "disabled" } })
+    ));
+    assert!(!AnthropicClient::body_has_thinking_on(
+        "claude-sonnet-5-5",
+        &serde_json::json!({ "thinking": { "type": "between_tools" } })
+    ));
+    assert!(AnthropicClient::body_has_thinking_on(
+        "claude-sonnet-5-5",
+        &serde_json::json!({ "thinking": { "type": "adaptive" } })
+    ));
+    assert!(AnthropicClient::body_has_thinking_on(
+        "claude-sonnet-5-5",
+        &serde_json::json!({ "thinking": { "type": "enabled", "budget_tokens": 1024 } })
+    ));
+    assert!(AnthropicClient::body_has_thinking_on(
+        "claude-opus-5-5",
+        &serde_json::json!({})
+    ));
+}
+
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn per_message_effort_is_never_sent_when_thinking_is_off() {
@@ -2764,12 +2780,13 @@ async fn per_message_effort_is_never_sent_when_thinking_is_off() {
     let home = std::env::temp_dir().join(format!("zo-{session}"));
     let _home = EnvVarGuard::set("ZO_CONFIG_HOME", Some(home.to_str().expect("utf8 home")));
 
-    let (addr, server) = spawn_capture_server(4).await;
+    let (addr, server) = spawn_capture_server(2).await;
     let client = AnthropicClient::new("test-key")
         .with_base_url(format!("http://{addr}"))
         .with_prompt_cache(crate::PromptCache::new(session));
 
-    for model in ["claude-haiku-5-5", "claude-sonnet-5-5"] {
+    let model = "claude-sonnet-5-5";
+    {
         let req1 = MessageRequest {
             model: model.to_string(),
             max_tokens: 64,

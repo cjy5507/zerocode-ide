@@ -273,25 +273,6 @@
     {
       "provider": "anthropic",
       "ids": [
-        "claude-haiku-5-5"
-      ],
-      "context_window": 258000,
-      "max_request_bytes": 33554432,
-      "class": "fast",
-      "effort_levels": [
-        "low",
-        "medium",
-        "high",
-        "max"
-      ],
-      "capabilities": [
-        "per_message_effort"
-      ],
-      "source": "The claude-haiku-4-5-20251001 row's facts, plus per-message effort (see facts.capabilities)."
-    },
-    {
-      "provider": "anthropic",
-      "ids": [
         "claude-haiku-4-5-20251001"
       ],
       "context_window": 258000,
