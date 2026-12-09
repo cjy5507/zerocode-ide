@@ -80,7 +80,11 @@ async fn an_io_failure_closes_admission_before_its_supervisor_is_polled_again() 
         None,
     ));
     {
-        let _io = lock(&state.engine.io);
+        let _io = match &state.engine.backend {
+            Backend::Pipe(io) => Some(lock(io)),
+            #[cfg(target_os = "macos")]
+            Backend::Llama(_) => None,
+        };
         let mut context = Context::from_waker(Waker::noop());
         assert!(matches!(
             exchange.as_mut().poll(&mut context),

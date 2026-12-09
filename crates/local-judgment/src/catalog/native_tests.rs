@@ -30,6 +30,12 @@ fn builtin_runtime_profiles_load_with_the_reviewed_native_profile_on_its_platfor
                 .iter()
                 .any(|file| file.path == native.executable)
         );
+        assert!(!profile.uses_python());
+        assert!(profile.wheels.is_empty());
+        assert!(profile.executable.is_empty());
+        assert!(profile.python_version.is_empty());
+        assert_eq!(profile.download_bytes(), native.archive.bytes);
+        assert_eq!(profile.download_bytes(), 16_650_691);
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     assert!(

@@ -163,7 +163,7 @@ fn deadline_usage(bytes: &[u8]) -> Value {
 pub struct Engine {
     child: Mutex<Child>,
     owns_group: bool,
-    io: Mutex<Pipe>,
+    backend: Backend,
     exited: AtomicBool,
     told: AtomicBool,
     on_exit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -174,14 +174,32 @@ pub struct Engine {
     response_time: Mutex<ResponseTime>,
 }
 
+enum Backend {
+    Pipe(Mutex<Pipe>),
+    #[cfg(target_os = "macos")]
+    Llama(crate::llama_engine::LlamaBackend),
+}
+
+#[cfg(target_os = "macos")]
+enum ChildRss {
+    Exited,
+    Unknown,
+    Bytes(u64),
+}
+
 /// The model and runtime build a runtime was started with, which the limits
 /// its ready frame declares have to name.
-struct Started {
+pub(crate) struct Started {
     model: String,
     runtime: String,
 }
 
 impl Started {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new(model: String, runtime: String) -> Self {
+        Self { model, runtime }
+    }
+
     /// The token limits `limits` declares, or `None` unless it names this
     /// start's model and runtime build.
     fn declared(&self, limits: &Value) -> Option<TokenLimits> {
@@ -198,6 +216,9 @@ impl Started {
 enum Stop {
     /// A request ran past its deadline; the task its body named, if any.
     Deadline(Option<String>),
+    /// The runtime passed the profile's resident memory limit.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    MemoryLimit,
     /// The pipe to the runtime failed, or the runtime broke its frames.
     Failed,
     /// Its owner retired it: the person's stop, a model change, app cleanup.
@@ -260,7 +281,7 @@ pub struct Running {
     admission: Arc<Admission>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -285,17 +306,9 @@ impl Engine {
             crate::storage::verify(&path, artifact, &AtomicBool::new(false))?;
         }
         let fingerprint = profile.fingerprint()?;
-        let native_initial = if profile.engine == EngineKind::LlamaCpp {
-            Some(
-                profile
-                    .native
-                    .as_ref()
-                    .ok_or(Error::Manifest)?
-                    .initial(runtime, model)?,
-            )
-        } else {
-            None
-        };
+        if profile.engine == EngineKind::LlamaCpp {
+            return crate::llama_engine::spawn(runtime, profile, &fingerprint, model);
+        }
         let executable = child(runtime, &profile.executable)?;
         let cache = child(runtime, "cache")?;
         crate::storage::private_dir(&cache)?;
@@ -335,18 +348,12 @@ impl Engine {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        let owns_group = cfg!(target_os = "macos") && profile.engine == EngineKind::LlamaCpp;
-        #[cfg(target_os = "macos")]
-        if owns_group {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
         let process = command.spawn().map_err(|_| Error::RuntimeFailed)?;
         let started = model.map(|(_, model)| Started {
             model: model.id.clone(),
             runtime: fingerprint.clone(),
         });
-        let engine = Self::from_child(process, started, owns_group)?;
+        let engine = Self::from_child(process, started, false)?;
         let packages: serde_json::Map<String, Value> = profile
             .wheels
             .iter()
@@ -355,12 +362,6 @@ impl Engine {
         let mut initial = json!({"engine":profile.engine,"mode":"verify","packages":packages});
         initial["measure_deadlines"] = json!(true);
         initial["rssLimitBytes"] = json!(profile.max_rss_bytes);
-        if let Some(native) = native_initial {
-            initial
-                .as_object_mut()
-                .ok_or(Error::Manifest)?
-                .extend(native.as_object().ok_or(Error::Manifest)?.clone());
-        }
         if profile.engine == EngineKind::TransformersSystemOne {
             let template = profile
                 .runtime_files
@@ -406,10 +407,10 @@ impl Engine {
         let engine = Arc::new(Self {
             child: Mutex::new(process),
             owns_group,
-            io: Mutex::new(Pipe {
+            backend: Backend::Pipe(Mutex::new(Pipe {
                 input,
                 output: receiver,
-            }),
+            })),
             exited: AtomicBool::new(false),
             told: AtomicBool::new(false),
             on_exit: Mutex::new(None),
@@ -470,9 +471,118 @@ impl Engine {
         Ok(engine)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn from_llama(
+        mut process: Child,
+        started: Option<Started>,
+        owns_group: bool,
+        max_rss_bytes: Option<u64>,
+        llama: crate::llama_engine::LlamaBackend,
+    ) -> Result<Arc<Self>> {
+        let errors = process.stderr.take();
+        let engine = Arc::new(Self {
+            child: Mutex::new(process),
+            owns_group,
+            backend: Backend::Llama(llama),
+            exited: AtomicBool::new(false),
+            told: AtomicBool::new(false),
+            on_exit: Mutex::new(None),
+            stopped: Mutex::new(None),
+            stderr: Arc::new(Tail::default()),
+            started,
+            declared: Mutex::new(None),
+            response_time: Mutex::new(ResponseTime::default()),
+        });
+        match errors {
+            Some(errors) => {
+                let tail = engine.stderr.clone();
+                std::thread::Builder::new()
+                    .name("local-judgment-stderr".to_owned())
+                    .spawn(move || drain(errors, &tail))
+                    .map_err(|_| Error::RuntimeFailed)?;
+            }
+            None => engine.stderr.close(),
+        }
+        let weak = Arc::downgrade(&engine);
+        std::thread::Builder::new()
+            .name("local-judgment-watch".to_owned())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(WATCH);
+                    let Some(engine) = weak.upgrade() else {
+                        break;
+                    };
+                    if !engine.alive() {
+                        engine.tell_exit();
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| Error::RuntimeFailed)?;
+        if let Some(limit) = max_rss_bytes {
+            let weak = Arc::downgrade(&engine);
+            std::thread::Builder::new()
+                .name("local-judgment-rss".to_owned())
+                .spawn(move || {
+                    loop {
+                        let Some(engine) = weak.upgrade() else {
+                            break;
+                        };
+                        match engine.child_rss_if_alive() {
+                            ChildRss::Bytes(resident) if resident > limit => {
+                                engine.stop_for(Stop::MemoryLimit);
+                                engine.tell_exit();
+                                break;
+                            }
+                            ChildRss::Bytes(_) | ChildRss::Unknown => {}
+                            ChildRss::Exited => break,
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                })
+                .map_err(|_| Error::RuntimeFailed)?;
+        }
+        Ok(engine)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn child_rss_if_alive(&self) -> ChildRss {
+        let mut child = lock(&self.child);
+        if !child.try_wait().is_ok_and(|status| status.is_none()) {
+            return ChildRss::Exited;
+        }
+        let Ok(pid) = i32::try_from(child.id()) else {
+            return ChildRss::Unknown;
+        };
+        match crate::llama_engine::child_resident_bytes(pid) {
+            Some(bytes) => ChildRss::Bytes(bytes),
+            None => ChildRss::Unknown,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_declared(&self, limits: TokenLimits) {
+        *lock(&self.declared) = Some(limits);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stop_failed(&self) {
+        self.stop_for(Stop::Failed);
+        self.tell_exit();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn try_wait_status(&self) -> Option<ExitStatus> {
+        lock(&self.child).try_wait().ok().flatten()
+    }
+
     /// Tells the owner once that the runtime has ended, whichever of the
     /// output's end and the watch sees it first.
     fn tell_exit(&self) {
+        #[cfg(target_os = "macos")]
+        if let Backend::Llama(llama) = &self.backend {
+            llama.disarm_watchdog();
+        }
         self.exited.store(true, Ordering::Release);
         if self.told.swap(true, Ordering::AcqRel) {
             return;
@@ -483,7 +593,7 @@ impl Engine {
         }
     }
 
-    fn on_exit(&self, notify: Arc<dyn Fn() + Send + Sync>) {
+    pub(crate) fn on_exit(&self, notify: Arc<dyn Fn() + Send + Sync>) {
         *lock(&self.on_exit) = Some(notify.clone());
         if self.exited.load(Ordering::Acquire) {
             notify();
@@ -491,7 +601,14 @@ impl Engine {
     }
 
     fn write(&self, bytes: &[u8]) -> Result<()> {
-        let mut io = lock(&self.io);
+        #[cfg(target_os = "macos")]
+        let io = match &self.backend {
+            Backend::Pipe(io) => io,
+            Backend::Llama(_) => return Err(Error::RuntimeFailed),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let Backend::Pipe(io) = &self.backend;
+        let mut io = lock(io);
         io.input
             .write_all(bytes)
             .and_then(|()| io.input.write_all(b"\n"))
@@ -500,23 +617,30 @@ impl Engine {
     }
 
     pub fn ready(&self) -> Result<()> {
-        let io = lock(&self.io);
-        let bytes = io.output.recv().map_err(|_| Error::RuntimeFailed)??;
-        let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::RuntimeFailed)?;
-        if value.get("ready").and_then(Value::as_bool) != Some(true) {
-            return Err(Error::RuntimeFailed);
+        match &self.backend {
+            Backend::Pipe(io) => {
+                let io = lock(io);
+                let bytes = io.output.recv().map_err(|_| Error::RuntimeFailed)??;
+                let value: Value =
+                    serde_json::from_slice(&bytes).map_err(|_| Error::RuntimeFailed)?;
+                if value.get("ready").and_then(Value::as_bool) != Some(true) {
+                    return Err(Error::RuntimeFailed);
+                }
+                *lock(&self.declared) = self
+                    .started
+                    .as_ref()
+                    .zip(value.get("limits"))
+                    .and_then(|(started, limits)| started.declared(limits));
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            Backend::Llama(llama) => llama.ready(self),
         }
-        *lock(&self.declared) = self
-            .started
-            .as_ref()
-            .zip(value.get("limits"))
-            .and_then(|(started, limits)| started.declared(limits));
-        Ok(())
     }
 
     /// The runtime build and token limits this runtime declared when it was
     /// ready, if it was started with `model`.
-    fn declared(&self, model: &str) -> Option<(String, TokenLimits)> {
+    pub(crate) fn declared(&self, model: &str) -> Option<(String, TokenLimits)> {
         let started = self
             .started
             .as_ref()
@@ -530,13 +654,19 @@ impl Engine {
         }
         let began = Instant::now();
         self.stderr.withhold();
-        let mut io = lock(&self.io);
-        io.input
-            .write_all(bytes)
-            .and_then(|()| io.input.write_all(b"\n"))
-            .and_then(|()| io.input.flush())
-            .map_err(|_| Error::RuntimeFailed)?;
-        let result = io.output.recv().map_err(|_| Error::RuntimeFailed)?;
+        let result = match &self.backend {
+            Backend::Pipe(io) => {
+                let mut io = lock(io);
+                io.input
+                    .write_all(bytes)
+                    .and_then(|()| io.input.write_all(b"\n"))
+                    .and_then(|()| io.input.flush())
+                    .map_err(|_| Error::RuntimeFailed)?;
+                io.output.recv().map_err(|_| Error::RuntimeFailed)?
+            }
+            #[cfg(target_os = "macos")]
+            Backend::Llama(llama) => llama.exchange(bytes, self),
+        };
         if let Ok(bytes) = &result
             && let Some(native) = serde_json::from_slice::<Value>(bytes)
                 .ok()
@@ -579,6 +709,10 @@ impl Engine {
     /// Ends the runtime if it still runs, and keeps why: the first stop made
     /// while it ran is the one its record names.
     fn stop_for(&self, stop: Stop) {
+        #[cfg(target_os = "macos")]
+        if let Backend::Llama(llama) = &self.backend {
+            llama.disarm_watchdog();
+        }
         let mut child = lock(&self.child);
         if child.try_wait().is_ok_and(|status| status.is_none()) {
             lock(&self.stopped).get_or_insert(stop);
@@ -603,6 +737,7 @@ impl Engine {
             .filter(|_| killed_here(code, signal));
         let (cause, task) = match stop {
             Some(Stop::Deadline(task)) => (Error::Timeout.token(), task),
+            Some(Stop::MemoryLimit) => (Error::MemoryLimit.token(), None),
             Some(Stop::Failed) => (Error::RuntimeFailed.token(), None),
             Some(Stop::Owner) => (Error::ServerStopped.token(), None),
             None if status.is_none() => (END_UNKNOWN, None),
@@ -647,6 +782,15 @@ impl Engine {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
         Self::from_command_kind(command, true)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn spawn_llama_fixture(
+        executable: std::path::PathBuf,
+        model: Option<(&Path, &Model)>,
+        max_rss_bytes: Option<u64>,
+    ) -> Result<Arc<Self>> {
+        crate::llama_engine::spawn_fixture(executable, model, max_rss_bytes)
     }
 
     /// Kills the runtime and takes its exit status before this side reads

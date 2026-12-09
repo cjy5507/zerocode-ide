@@ -1,10 +1,11 @@
+#[cfg(target_os = "macos")]
 use std::fs::File;
+#[cfg(target_os = "macos")]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use crate::catalog::{self, Artifact, Model};
 use crate::{Error, Result, gguf, storage};
@@ -108,6 +109,7 @@ impl Runtime {
         storage::child(runtime, &format!("native/{name}"))
     }
 
+    #[cfg(target_os = "macos")]
     pub fn verify(&self, runtime: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
         self.validate()?;
         for artifact in &self.files {
@@ -125,22 +127,9 @@ impl Runtime {
         }
         self.file_path(runtime, &self.executable)
     }
-
-    pub fn initial(&self, runtime: &Path, model: Option<(&Path, &Model)>) -> Result<Value> {
-        let executable = self.verify(runtime, &AtomicBool::new(false))?;
-        let mut initial = json!({"nativeExecutable":executable});
-        if let Some((directory, model)) = model {
-            let (path, info, template) = model_info(directory, model)?;
-            initial["nativeModelFile"] = json!(path);
-            initial["inputTemplate"] = json!(template);
-            initial["architecture"] = json!(info.architecture);
-            initial["tensorCount"] = json!(info.tensors);
-            initial["modelFileBytes"] = json!(info.file_bytes);
-        }
-        Ok(initial)
-    }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn model_info(
     directory: &Path,
     model: &Model,

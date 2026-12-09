@@ -1,8 +1,9 @@
 """Observe only this invocation's process tree. Run on the serialized build line.
 
-Use the reviewed runtime's Python with psutil installed. No model or runtime is
-downloaded by this tool. Arguments after -- name the compiled native-proof
-example, including --await-driver and an explicit isolated store/report folder.
+Use host Python 3 with psutil installed (the native llama_cpp runtime no longer
+ships CPython or psutil). No model or runtime is downloaded by this tool.
+Arguments after -- name the compiled native-proof example, including
+--await-driver and an explicit isolated store/report folder.
 """
 
 import argparse
@@ -55,6 +56,7 @@ def live(key):
 def offline_control(python):
     # A refused connection to our own listener proves the active sandbox policy.
     # It requires neither Internet access nor a connection to another service.
+    executable = python or sys.executable
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -64,7 +66,7 @@ def offline_control(python):
             "sys.exit(0 if code in (errno.EPERM,errno.EACCES) else 1)"
         )
         result = subprocess.run(
-            ["/usr/bin/sandbox-exec", "-p", POLICY, python, "-I", "-c", probe,
+            ["/usr/bin/sandbox-exec", "-p", POLICY, executable, "-I", "-c", probe,
              str(listener.getsockname()[1])],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=5, check=False,
@@ -177,7 +179,11 @@ class Observer:
         value = json.loads(line)
         self.phase = value["phase"]
         if self.phase == "runtime_ready":
-            self.controls.append(offline_control(value["details"]["python"]))
+            details = value["details"]
+            python = details.get("python")
+            if python is None and not details.get("nativeExecutable"):
+                raise RuntimeError("native_executable_missing")
+            self.controls.append(offline_control(python))
             self.reply("ready")
         elif self.phase in ("load_cancel_window", "check_cancel_window"):
             # Cancellation must overlap an observed native child, not a mock.

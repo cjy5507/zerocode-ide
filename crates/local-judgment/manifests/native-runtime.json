@@ -142,56 +142,10 @@
       "baseProfiles": [
         "macos-aarch64"
       ],
-      "removePackages": [
-        "annotated-doc",
-        "anyio",
-        "click",
-        "filelock",
-        "fsspec",
-        "h11",
-        "hf-xet",
-        "httpcore2",
-        "httpx2",
-        "huggingface-hub",
-        "idna",
-        "jinja2",
-        "laya",
-        "markdown-it-py",
-        "markupsafe",
-        "mdurl",
-        "mpmath",
-        "networkx",
-        "numpy",
-        "packaging",
-        "pygments",
-        "pyyaml",
-        "regex",
-        "rich",
-        "safetensors",
-        "setuptools",
-        "shellingham",
-        "sympy",
-        "tokenizers",
-        "torch",
-        "tqdm",
-        "transformers",
-        "truststore",
-        "typer",
-        "typing-extensions"
-      ],
+      "removePackages": [],
       "wheels": [],
       "platformWheels": {
-        "macos-aarch64": [
-          {
-            "path": "psutil-7.2.2-cp36-abi3-macosx_11_0_arm64.whl",
-            "bytes": 129859,
-            "sha256": "1a7b04c10f32cc88ab39cbf606e117fd74721c831c98a27dc04578deb0c16979",
-            "url": "https://files.pythonhosted.org/packages/80/c4/f5af4c1ca8c1eeb2e92ccca14ce8effdeec651d5ab6053c589b074eda6e1/psutil-7.2.2-cp36-abi3-macosx_11_0_arm64.whl",
-            "package": "psutil",
-            "version": "7.2.2",
-            "license": "BSD-3-Clause"
-          }
-        ]
+        "macos-aarch64": []
       },
       "runtimeFiles": [],
       "validatedPlatforms": ["macos-aarch64"],

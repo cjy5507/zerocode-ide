@@ -155,9 +155,6 @@ fn a_native_runtime_receipt_does_not_replace_its_pinned_files() {
         .find(|profile| profile.engine == EngineKind::LlamaCpp)
         .unwrap();
     let mut stage = store.stage().unwrap();
-    let python = stage.path().join(&profile.executable);
-    fs::create_dir_all(python.parent().unwrap()).unwrap();
-    fs::write(python, b"synthetic interpreter").unwrap();
     store.commit_runtime(&mut stage, &profile).unwrap();
     assert!(
         !store.runtime_ready(&profile),
@@ -166,14 +163,50 @@ fn a_native_runtime_receipt_does_not_replace_its_pinned_files() {
 }
 
 #[test]
-fn native_start_passes_the_verified_executable_to_the_supervisor() {
+fn a_native_runtime_is_ready_with_verified_native_files_and_no_python() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let mut profile = catalog::runtime_profiles()
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.engine == EngineKind::LlamaCpp)
+        .unwrap();
+    let native_bytes = b"\xcf\xfa\xed\xfe\x0c\0\0\x01";
+    let native_runtime = crate::llama::Runtime {
+        archive: artifact("native.tar.gz", b"synthetic archive"),
+        executable: "package/llama-server".to_owned(),
+        build_note: None,
+        files: vec![artifact("package/llama-server", native_bytes)],
+    };
+    profile.native = Some(native_runtime.clone());
+    assert!(!profile.uses_python());
+    assert!(profile.executable.is_empty());
+
+    let mut stage = store.stage().unwrap();
+    let server = native_runtime
+        .file_path(stage.path(), &native_runtime.executable)
+        .unwrap();
+    fs::create_dir_all(server.parent().unwrap()).unwrap();
+    fs::write(&server, native_bytes).unwrap();
+    native_runtime
+        .verify(stage.path(), &std::sync::atomic::AtomicBool::new(false))
+        .unwrap();
+    store.commit_runtime(&mut stage, &profile).unwrap();
+    assert!(
+        store.runtime_ready(&profile),
+        "native_runtime_without_python_was_not_reported_ready"
+    );
+}
+
+#[test]
+fn native_start_verifies_the_executable_directly_without_python() {
     let root = tempfile::tempdir().unwrap();
     let mut profile = catalog::runtime_profiles()
         .unwrap()
         .into_iter()
         .find(|profile| profile.engine == EngineKind::LlamaCpp)
         .unwrap();
-    profile.executable = "fake-python".to_owned();
+    profile.executable = "missing-python".to_owned();
     let native = b"\xcf\xfa\xed\xfe\x0c\0\0\x01";
     profile.native = Some(crate::llama::Runtime {
         archive: artifact("native.tar.gz", b"synthetic archive"),
@@ -183,23 +216,30 @@ fn native_start_passes_the_verified_executable_to_the_supervisor() {
     });
     let server = root.path().join("native/package/llama-server");
     fs::create_dir_all(server.parent().unwrap()).unwrap();
-    fs::write(&server, native).unwrap();
-    // This interpreter records the supervisor's initial frame. It never runs native code.
-    let python = root.path().join(&profile.executable);
-    fs::write(&python, "#!/bin/sh\nexec /usr/bin/python3 -I -u -c 'import json,sys; r=json.loads(sys.stdin.readline()); open(\"initial.json\",\"w\").write(json.dumps(r)); print(json.dumps({\"ready\":True}),flush=True); sys.stdin.read()'\n").unwrap();
-    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
-    let engine = Engine::spawn(root.path(), &profile, None).unwrap();
-    engine.ready().unwrap();
-    engine.stop();
-    let initial: Value =
-        serde_json::from_slice(&fs::read(root.path().join("initial.json")).unwrap()).unwrap();
+    fs::write(&server, b"\xcf\xfa\xed\xfe\x0c\0\0\x02").unwrap();
     assert_eq!(
-        initial["nativeExecutable"],
-        json!(server),
-        "native_executable_was_not_passed"
+        Engine::spawn(root.path(), &profile, None).err(),
+        Some(crate::Error::Integrity),
+        "corrupt native executable must be rejected before spawn"
     );
-    assert_eq!(initial["engine"], "llama_cpp");
-    assert_eq!(initial["mode"], "verify");
+
+    fs::write(&server, native).unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = Engine::spawn(root.path(), &profile, None).unwrap();
+    assert_eq!(
+        engine.ready(),
+        Err(crate::Error::RuntimeFailed),
+        "8-byte Mach-O stub cannot execute --version"
+    );
+    engine.stop();
+
+    let script_dir = tempfile::tempdir().unwrap();
+    let script = script_dir.path().join("llama-server");
+    fs::write(&script, "#!/bin/sh\necho 'version: b12110'\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = Engine::spawn_llama_fixture(script, None, None).unwrap();
+    assert_eq!(engine.ready(), Ok(()));
+    engine.stop();
 }
 
 #[tokio::test]
@@ -294,4 +334,50 @@ time.sleep(30)
         unsafe { libc::kill(child, libc::SIGKILL) };
     }
     assert!(!remained, "native_child_survived_owner_stop");
+}
+
+#[test]
+fn legacy_b12110_receipt_keeps_local_llama_runtime_ready_without_redownload() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let profile = catalog::runtime_profiles()
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.id == "macos-aarch64-llama-cpp-cpu")
+        .unwrap();
+    let native = profile.native.as_ref().unwrap();
+    let runtime_dir = store.runtime_path(&profile).unwrap();
+    fs::create_dir_all(&runtime_dir).unwrap();
+    for artifact in &native.files {
+        let file = native.file_path(&runtime_dir, &artifact.path).unwrap();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(artifact.bytes)
+            .unwrap();
+    }
+    fs::write(
+        runtime_dir.join("receipt.json"),
+        serde_json::to_vec(&json!({
+            "fingerprint": catalog::LEGACY_LLAMA_B12110_RECEIPT_FINGERPRINT
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    assert!(store.runtime_ready(&profile));
+    assert!(!store.runtime_outdated(&profile));
+
+    let original_fp = profile.fingerprint().unwrap();
+    let mut python_bumped = profile.clone();
+    python_bumped.python.sha256 = "b".repeat(64);
+    assert_eq!(python_bumped.fingerprint().unwrap(), original_fp);
+    assert!(store.runtime_ready(&python_bumped));
+    assert!(!store.runtime_outdated(&python_bumped));
+
+    let mut bumped = profile.clone();
+    bumped.native.as_mut().unwrap().archive.sha256 = "c".repeat(64);
+    assert_ne!(bumped.fingerprint().unwrap(), original_fp);
+    assert!(!store.runtime_ready(&bumped));
+    assert!(store.runtime_outdated(&bumped));
 }

@@ -192,18 +192,18 @@ async fn exchange(
     )
 }
 
-fn runtime_python(root: &Path, depth: usize) -> Option<PathBuf> {
+fn runtime_file(root: &Path, target: &str, depth: usize) -> Option<PathBuf> {
     if depth == 0 {
         return None;
     }
     for entry in fs::read_dir(root).ok()?.flatten() {
         let path = entry.path();
-        if entry.file_name() == "python3.12" && path.is_file() {
+        if entry.file_name() == target && path.is_file() {
             return Some(path);
         }
         if path.is_dir()
             && !entry.file_type().ok()?.is_symlink()
-            && let Some(found) = runtime_python(&path, depth - 1)
+            && let Some(found) = runtime_file(&path, target, depth - 1)
         {
             return Some(found);
         }
@@ -212,7 +212,11 @@ fn runtime_python(root: &Path, depth: usize) -> Option<PathBuf> {
 }
 
 fn owned_runtime_python(root: &Path) -> Option<PathBuf> {
-    runtime_python(&root.join("managed-judgment/runtime"), 5)
+    runtime_file(&root.join("managed-judgment/runtime"), "python3.12", 5)
+}
+
+fn owned_native_executable(root: &Path) -> Option<PathBuf> {
+    runtime_file(&root.join("managed-judgment/runtime"), "llama-server", 5)
 }
 
 async fn prove(options: &Options, manager: &Arc<Manager>, report: &mut Value) -> Result<()> {
@@ -318,7 +322,11 @@ async fn prove(options: &Options, manager: &Arc<Manager>, report: &mut Value) ->
     report["model"] = serde_json::to_value(&model)?;
     phase(
         "runtime_ready",
-        json!({"python":owned_runtime_python(&options.root),"modelId":model_id}),
+        json!({
+            "python": owned_runtime_python(&options.root),
+            "nativeExecutable": owned_native_executable(&options.root),
+            "modelId": model_id,
+        }),
     )?;
     driver(options, "ready")?;
 
