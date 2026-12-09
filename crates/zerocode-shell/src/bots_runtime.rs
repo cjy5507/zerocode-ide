@@ -4873,7 +4873,7 @@ mod tests {
         );
         // The split and these turns are 4 of the at most N + 2 = 6 a room of 4 may take.
         assert_eq!(1 + ran.len(), 4);
-        assert!(1 + ran.len() <= usize::from(delegation_turns(members.len())));
+        assert!(ran.len() < usize::from(delegation_turns(members.len())));
         assert_eq!(
             kept.iter().map(|line| line.kind).collect::<Vec<_>>(),
             [
