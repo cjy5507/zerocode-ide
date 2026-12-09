@@ -1639,6 +1639,10 @@ h3.bots-md-h {
   color: var(--signal-ready-ink);
 }
 
+#autogen-status[data-state="warn"] {
+  color: var(--signal-wait-ink);
+}
+
 #autogen-status[data-state="error"] {
   color: var(--signal-halt-ink);
 }

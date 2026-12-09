@@ -10,6 +10,10 @@
   const MAX_BOT_ID_LEN = 48;
   const MAX_ROLE_BYTES = 16_384;
   const MAX_QUEUED_PER_BOT = 5;
+  const AUTOGEN_WALL_SECONDS = 45;
+  /* The form fields generation may replace (the ones asked about first) and the run settings it leaves alone. */
+  const AUTOGEN_WRITTEN_FIELDS = ["name", "id", "summary", "roleMd"];
+  const AUTOGEN_RUN_FIELDS = ["provider", "account", "model", "effort"];
 
   /* Read the person's theme and language on open and on `settings:changed`, even while hidden.
    * `system` follows the OS, as in the main window (`applyTheme`, `localeCatalogCode`). */
@@ -99,6 +103,11 @@
   let modalAccountId = "";
   let modalRevision = 0;
   let autogenResult = null;
+  /* What the person changed by hand since the form opened. Generation leaves a changed run setting as chosen and asks
+   * before it writes over a changed name, ID, line or Soul; what the person never touched it fills in. */
+  let modalTouched = new Set();
+  /* "asked" while the warning about typed words waits for a second press, "none" otherwise. */
+  let autogenOverwrite = "none";
   let sharedContextLoading = false;
   let sharedContextQueued = false;
   let sharedContextDirtyWhileHidden = false;
@@ -217,7 +226,6 @@
     modalError: document.getElementById("modal-error"),
     form: document.getElementById("bot-form"),
     autogenPanel: document.getElementById("autogen-panel"),
-    autogenHint: document.getElementById("autogen-hint"),
     formAutogenIdea: document.getElementById("form-autogen-idea"),
     btnAutogenBot: document.getElementById("btn-autogen-bot"),
     autogenStatus: document.getElementById("autogen-status"),
@@ -719,6 +727,8 @@
   function plainError(err) {
     const words = errorWords(err);
     const known = [
+      // The draft's wall was reached (`timed_out`, the backend's own word for it).
+      [/^timed_out$/i, autogenTimeoutNote],
       [/already has a turn in progress/i, () => t("bots.errBusy", "이 봇이 아직 다른 차례에 응답 중입니다. 끝난 뒤에 다시 시도하세요.")],
       [/offers no one-time allow/i, () => t("bots.errNoOneTimeAllow", "이 도구가 한 번만 허용하는 선택지를 주지 않아, 안전을 위해 아무것도 허용하지 않고 이 차례를 멈췄습니다.")],
       [/person-only action|requires direct human input|human_hand_required/i, () => t("bots.errNeedsPerson", "이 동작은 사람이 직접 눌러야 합니다.")],
@@ -2367,7 +2377,6 @@
     paintEndpointFields(endpoint);
     if (endpoint) {
       dom.modalWireHint.textContent = "";
-      renderAutogenHint();
       return;
     }
     dom.formEffortField.hidden = meta ? !meta.supports_effort : false;
@@ -2393,7 +2402,6 @@
     dom.formAccount.replaceChildren(...accountOptions);
     dom.formAccount.value = modalAccountId;
     renderModalAccountStatus(matchingAccounts, followIde);
-    renderAutogenHint();
 
     const modelOptions = modelsForProvider(provider).map(({ id }) => new Option(id, id));
     const binding = state.registry.bots.find((bot) => bot.id === state.editingBotId)?.binding;
@@ -2413,24 +2421,16 @@
     );
   }
 
-  function renderAutogenHint() {
-    const provider = providerMeta(dom.formProvider.value)?.autogen_provider;
-    const active = activeIdeAccount(state.accounts.filter((account) => account.provider === provider));
-    const account = active?.signed_in ? accountLabel(active) : "";
-    dom.autogenHint.textContent = active?.auth_kind === "api-key" && account
-      ? t("bots.autogenApiKeyHint", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. IDE에서 설정한 API 키의 사용량을 씁니다.")
-      : account
-        ? t("bots.autogenQuotaHintFmt", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. IDE에서 고른 {{account}}의 구독 사용량을 씁니다.", { account })
-        : active
-          ? t("bots.autogenQuotaHint", "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. 활성 구독 계정으로 실행하면 해당 계정의 사용량을 씁니다.")
-          : t("bots.autogenQuotaPanelHint", "한 줄로 설명하면 지금 메인 모델이 이름·캐릭터·소울(ROLE.md)을 자동으로 만들어 줍니다. IDE 패널에서 쓰는 계정의 구독 사용량을 씁니다.");
+  /* The draft's own wall (`AUTOGEN_WALL_TIMEOUT` in `cmd/bots.rs`, which a source contract holds equal to this one). */
+  function autogenTimeoutNote() {
+    return t("bots.autogenTimeout", "모델이 {{seconds}}초 안에 답하지 않았습니다. 다시 시도하세요.", { seconds: AUTOGEN_WALL_SECONDS });
   }
 
   function autogenErrorMessage(error) {
-    switch (error) {
+    switch (errorWords(error).trim()) {
       case "no_supported_cli": return t("bots.autogenNoCli", "자동 생성에는 Claude 또는 Codex CLI가 필요합니다.");
       case "login_unavailable": return t("bots.autogenLogin", "현재 계정으로 실행할 수 없습니다. IDE에서 로그인을 확인하세요.");
-      case "timed_out": return t("bots.autogenTimeout", "모델의 응답 시간이 초과되었습니다. 다시 시도하세요.");
+      case "timed_out": return autogenTimeoutNote();
       case "quota_wall": return t("bots.autogenQuotaWall", "구독 사용 한도에 도달했습니다. 한도가 갱신되면 다시 시도하세요.");
       case "login_wall": return t("bots.autogenLoginWall", "초안을 만들려면 로그인이 필요합니다. IDE에서 다시 로그인하세요.");
       case "in_flight": return t("bots.autogenInFlight", "이 아이디어의 초안을 이미 만들고 있습니다. 완료될 때까지 기다리세요.");
@@ -2441,19 +2441,49 @@
     }
   }
 
+  /* The draft's line under the idea: how long it may take while it runs, the warning that waits for a second press,
+   * or what the last draft said. */
   function renderAutogenStatus() {
-    const working = state.isAutoGenerating ? t("bots.autogenWorking", "생성 중…") : "";
-    dom.btnAutogenBot.disabled = state.isAutoGenerating;
-    dom.btnSubmitBot.disabled = state.isAutoGenerating || !dom.formProvider.value;
-    dom.btnAutogenBot.textContent = working || t("bots.autogenButton", "자동 생성");
-    dom.autogenStatus.dataset.state = autogenResult?.kind ?? "";
-    dom.autogenStatus.textContent = working || (autogenResult?.kind === "ready"
-      ? t("bots.autogenReady", "{{source}}에서 초안을 만들었습니다. 저장하기 전에 내용을 검토하세요.", { source: autogenResult.source })
-      : autogenResult?.kind === "error" ? autogenErrorMessage(autogenResult.error) : "");
+    const working = state.isAutoGenerating;
+    const asking = !working && autogenOverwrite === "asked";
+    dom.btnAutogenBot.disabled = working;
+    dom.btnSubmitBot.disabled = working || !dom.formProvider.value;
+    dom.btnAutogenBot.textContent = working
+      ? t("bots.autogenWorking", "생성 중…")
+      : asking
+        ? t("bots.autogenOverwriteButton", "덮어쓰고 생성")
+        : t("bots.autogenButton", "자동 생성");
+    dom.autogenStatus.dataset.state = working ? "working" : asking ? "warn" : autogenResult?.kind ?? "";
+    dom.autogenStatus.textContent = working
+      ? t("bots.autogenWorkingStatus", "만드는 중… 최대 {{seconds}}초 걸릴 수 있습니다", { seconds: AUTOGEN_WALL_SECONDS })
+      : asking
+        ? t("bots.autogenOverwriteWarn", "직접 고친 이름·소울 내용이 덮어쓰입니다. 다시 누르면 덮어씁니다.")
+        : autogenResult?.kind === "ready"
+          ? autogenResult.kept
+            ? t("bots.autogenReadyKept", "{{source}}에서 초안을 만들었습니다. 직접 고른 실행 설정은 그대로 두었습니다. 저장하기 전에 내용을 검토하세요.", { source: autogenResult.source })
+            : t("bots.autogenReady", "{{source}}에서 초안을 만들었습니다. 저장하기 전에 내용을 검토하세요.", { source: autogenResult.source })
+          : autogenResult?.kind === "error" ? autogenErrorMessage(autogenResult.error) : "";
+  }
+
+  /* Whether the person has put words into a field generation would write over. */
+  function editedByPerson() {
+    const written = { name: dom.formName, id: dom.formId, summary: dom.formSummary, roleMd: dom.formRoleMd };
+    return AUTOGEN_WRITTEN_FIELDS.some((field) => modalTouched.has(field) && written[field].value.trim());
   }
 
   async function autoGenerateDraft(ev) {
     if (dom.autogenPanel.hidden || dom.modal.hidden || state.isAutoGenerating) return;
+    // What the person wrote is asked about once, without a dialog: the first press says what a second one will do.
+    if (autogenOverwrite !== "asked" && editedByPerson()) {
+      autogenOverwrite = "asked";
+      autogenResult = null;
+      renderAutogenStatus();
+      return;
+    }
+    // Words that stand here now are given up with this press. Words typed from now on, while the draft is written, are
+    // the person's again and the draft leaves them.
+    autogenOverwrite = "none";
+    for (const field of AUTOGEN_WRITTEN_FIELDS) modalTouched.delete(field);
     const revision = modalRevision;
     state.isAutoGenerating = true;
     autogenResult = null;
@@ -2466,24 +2496,29 @@
         preferred_provider: dom.formProvider.value || null,
       }, ev);
       if (revision !== modalRevision) return;
-      dom.formId.value = draft.id;
+      const fill = (field, input, words) => {
+        if (!modalTouched.has(field)) input.value = words;
+      };
+      fill("id", dom.formId, draft.id);
       state.idManuallyEdited = true; // Keep the generated ID if the display name is edited.
-      dom.formName.value = draft.name;
-      dom.formSummary.value = draft.summary;
-      dom.formShape.value = draft.shape;
-      dom.formPalette.value = draft.palette;
-      dom.formRoleMd.value = draft.role_md;
+      fill("name", dom.formName, draft.name);
+      fill("summary", dom.formSummary, draft.summary);
+      fill("shape", dom.formShape, draft.shape);
+      fill("palette", dom.formPalette, draft.palette);
+      fill("roleMd", dom.formRoleMd, draft.role_md);
       updateFormRoleBytes();
-      // The draft names the route of the model that wrote it, which is no answer for a bot the person
-      // pointed at an endpoint of its own: that bot keeps its endpoint, its model name and its address.
-      if (!isEndpointProvider(dom.formProvider.value)) {
+      // The draft names the route of the model that wrote it. A person who picked a provider, account, model or effort
+      // keeps that choice, and a bot the person pointed at an endpoint of its own keeps its endpoint, its model name and
+      // its address: neither is an answer for the route that wrote the draft. What nobody chose follows the draft.
+      const kept = AUTOGEN_RUN_FIELDS.some((field) => modalTouched.has(field));
+      if (!kept && !isEndpointProvider(dom.formProvider.value)) {
         populateModalProviders(draft.provider);
         modalAccountId = "";
         refreshModalCascade({ model: draft.model, effort: draft.effort ?? "" });
       }
       updateModalAvatar();
       const source = [providerLabel(draft.generated_by_agent), draft.generated_by_model].filter(Boolean).join(" · ");
-      autogenResult = { kind: "ready", source };
+      autogenResult = { kind: "ready", source, kept };
     } catch (err) {
       if (revision !== modalRevision) return;
       autogenResult = { kind: "error", error: err };
@@ -2588,6 +2623,8 @@
     state.isAutoGenerating = false;
     state.idManuallyEdited = false;
     autogenResult = null;
+    autogenOverwrite = "none";
+    modalTouched = new Set();
     modalAccountId = bot?.binding.account_id ?? "";
     setModalError("");
     populateModalProviders(bot?.binding.provider);
@@ -3034,14 +3071,28 @@
         void sendComposerMessage(ev);
       }
     });
-    dom.formShape.addEventListener("change", updateModalAvatar);
-    dom.formPalette.addEventListener("change", updateModalAvatar);
-    dom.formRoleMd.addEventListener("input", updateFormRoleBytes);
-    dom.formId.addEventListener("input", () => { state.idManuallyEdited = true; });
+    dom.formShape.addEventListener("change", () => {
+      modalTouched.add("shape");
+      updateModalAvatar();
+    });
+    dom.formPalette.addEventListener("change", () => {
+      modalTouched.add("palette");
+      updateModalAvatar();
+    });
+    dom.formRoleMd.addEventListener("input", () => {
+      modalTouched.add("roleMd");
+      updateFormRoleBytes();
+    });
+    dom.formId.addEventListener("input", () => {
+      state.idManuallyEdited = true;
+      modalTouched.add("id");
+    });
     dom.formName.addEventListener("input", (ev) => {
+      modalTouched.add("name");
       if (!ev.isComposing) suggestBotId();
     });
     dom.formName.addEventListener("compositionend", suggestBotId);
+    dom.formSummary.addEventListener("input", () => modalTouched.add("summary"));
     dom.btnAutogenBot.addEventListener("click", autoGenerateDraft);
     dom.formAutogenIdea.addEventListener("keydown", (ev) => {
       if (ev.key !== "Enter" || ev.isComposing) return;
@@ -3049,14 +3100,20 @@
       if (!ev.repeat) void autoGenerateDraft(ev);
     });
     dom.formProvider.addEventListener("change", () => {
+      modalTouched.add("provider");
       modalAccountId = "";
       refreshModalCascade({ model: "", effort: "" });
     });
     dom.formAccount.addEventListener("change", () => {
+      modalTouched.add("account");
       modalAccountId = dom.formAccount.value;
       renderModalAccountStatus();
     });
-    dom.formModel.addEventListener("change", () => refreshEffortOptions());
+    dom.formModel.addEventListener("change", () => {
+      modalTouched.add("model");
+      refreshEffortOptions();
+    });
+    dom.formEffort.addEventListener("change", () => modalTouched.add("effort"));
 
     dom.form.addEventListener("submit", async (ev) => {
       ev.preventDefault();

@@ -1555,6 +1555,21 @@ fn the_windows_failure_words_are_the_backends_tokens() {
     }
 }
 
+/// The window tells the person how long a draft may take, and the number it says
+/// is the wall the backend holds the model to.
+#[test]
+fn the_window_names_the_wall_the_draft_is_held_to() {
+    let backend = shipped_bots_cmd();
+    let (_, after) = backend
+        .split_once("const AUTOGEN_WALL_TIMEOUT: Duration = Duration::from_secs(")
+        .expect("cmd/bots.rs keeps the draft's wall as `AUTOGEN_WALL_TIMEOUT`");
+    let (seconds, _) = after.split_once(')').expect("the wall's number");
+    assert!(
+        strip_comments(BOTS_JS).contains(&format!("const AUTOGEN_WALL_SECONDS = {seconds};")),
+        "the window names another wall than the backend's {seconds} seconds"
+    );
+}
+
 /// A room's discussion is the one relay guard widened, never a second engine:
 /// the guard counts its budget and keeps its time, the one window loop runs its
 /// turns, what it holds in flight is never saved so a restart resumes nothing,

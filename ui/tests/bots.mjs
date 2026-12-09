@@ -21,6 +21,8 @@
  * 12. 1.1.202 slice 2: a room's topic and member chips (the first is the chair), what a send costs said before it is sent,
  *    a tag answering alone, the conclusion card, a bot standing aside, `+1 round` (its conclusion told when it arrives), a
  *    deleted member that does not block the room's settings, the keyboard kept on a pressed chip, and the person-only room commands
+ * 13. 1.1.202 auto-generation: a run setting the person chose is kept, words the person typed are asked about once, one
+ *    short help line, and the wait that says how long it may take, in the five languages
  *
  *   node ui/tests/bots.mjs
  *   BOTS_SHOTS_ONLY=<name> node ui/tests/bots.mjs   (only the two pictures of the discussion scene, <name>-{dark,light}-ko.png)
@@ -37,6 +39,8 @@ import { runInNewContext } from "node:vm";
 import { createWindowServer, openWindowTestPage } from "./window-boot.mjs";
 
 const UI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+/* The help under the idea: one sentence for every account and every provider (A6, 1.1.202). */
+const AUTOGEN_HINT = "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울을 만들어 줍니다 (모델 사용량이 듭니다)";
 const SCREENSHOT_DIR = process.env.BOTS_SCREENSHOT_DIR || join(tmpdir(), "zerocode-bots-screenshots");
 
 const MIME = {
@@ -2925,6 +2929,238 @@ async function checkStageC2Endpoint(page, baseUrl) {
 }
 
 /* The queue tray and its usage notice at 390 px, dark and Korean, for a bot whose queue stopped on a restart. */
+/* 1.1.202 auto-generation: a run setting the person chose is kept, words the person typed are asked about once, the
+ * help is one short line, and the wait says how long it may take - in the five languages where it speaks. */
+async function checkAutogenChoices(page, baseUrl) {
+  const idea = page.locator("#form-autogen-idea");
+  const button = page.locator("#btn-autogen-bot");
+  const status = page.locator("#autogen-status");
+  const ready = page.locator('#autogen-status[data-state="ready"]');
+  const warning = page.locator('#autogen-status[data-state="warn"]');
+  const count = (cmd) => page.evaluate((cmd) => window.__TEST_STATE__.counts[cmd] || 0, cmd);
+  const started = () => page.waitForFunction(() => Boolean(window.__TEST_STATE__.finishAutogen));
+  const finish = async () => {
+    await started();
+    await page.evaluate(() => {
+      const done = window.__TEST_STATE__.finishAutogen;
+      window.__TEST_STATE__.finishAutogen = null;
+      done();
+    });
+  };
+  const generate = async () => {
+    await button.click();
+    await finish();
+    await ready.waitFor();
+  };
+  const speak = async (language) => {
+    await page.evaluate((language) => {
+      const state = window.__TEST_STATE__;
+      state.settings.locale = language;
+      state.settingsListener({ payload: { keys: ["locale"] } });
+    }, language);
+    await page.locator(`html[lang="${language}"]`).waitFor();
+  };
+  const said = async (language, key, words = {}) => {
+    const text = await page.evaluate(([language, key]) => CATALOG[language]?.[key], [language, key]);
+    assert(text, `${language} must word ${key}`);
+    return Object.entries(words).reduce((line, [name, value]) => line.replaceAll(`{{${name}}}`, String(value)), text);
+  };
+  const autogenCase = (name, run) => stageB2Case(page, baseUrl, `autogen ${name}`, run);
+
+  await autogenCase("an untouched form follows the draft, and a second draft asks nothing", async () => {
+    await page.click("#btn-new-bot");
+    assert(await page.inputValue("#form-provider") === "codex", "a new form starts on the first provider");
+    await idea.fill("A study buddy for linear algebra");
+    await button.click();
+    await started();
+    assert(await status.getAttribute("data-state") === "working" && (await status.textContent()) === "만드는 중… 최대 45초 걸릴 수 있습니다", "while the model runs, the status must say how long it may take");
+    assert((await button.textContent()).trim() === "생성 중…", "the button must say it is working");
+    await finish();
+    await ready.waitFor();
+    for (const [field, value] of Object.entries({ provider: "claude", model: "claude-opus-4", effort: "medium", "bot-name": "Change Reviewer", "bot-id": "bot-change-reviewer" })) {
+      assert(await page.inputValue(`#form-${field}`) === value, `a form nobody changed must take the draft's ${field}`);
+    }
+    assert(!(await status.textContent()).includes("직접 고른"), "a draft that moved the run settings must not claim it kept them");
+    await button.click();
+    await started();
+    assert(await count("bots_auto_generate_draft") === 2 && await status.getAttribute("data-state") === "working", "what stands in the fields is the draft's, so a second draft runs at once, with no warning");
+    await finish();
+    await ready.waitFor();
+  });
+
+  await autogenCase("a provider the person chose is kept while the identity and the soul are filled", async () => {
+    await page.click("#btn-new-bot");
+    await page.selectOption("#form-provider", "antigravity");
+    await idea.fill("A calm friend for late-night questions");
+    await generate();
+    assert(await page.inputValue("#form-provider") === "antigravity", "the draft's own provider must not replace the one the person chose");
+    assert(await page.inputValue("#form-bot-name") === "Change Reviewer" && await page.inputValue("#form-bot-id") === "bot-change-reviewer" && await page.inputValue("#form-bot-summary") === "Looks for regressions before merge.", "the name, the ID and the line are still filled");
+    assert((await page.inputValue("#form-role-md")).startsWith("# Change Reviewer"), "the soul is still filled");
+    assert(await page.inputValue("#form-shape") === "star" && await page.inputValue("#form-palette") === "violet", "an appearance nobody chose follows the draft");
+    assert((await status.textContent()).includes("직접 고른 실행 설정은 그대로 두었습니다"), "the status must say the chosen run settings were kept");
+    await page.click("#btn-submit-bot");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    const saved = await page.evaluate(() => window.__TEST_STATE__.createdPayloads.at(-1));
+    assert(saved.id === "bot-change-reviewer" && saved.binding.provider === "antigravity", `the saved bot runs where the person chose: ${JSON.stringify(saved.binding)}`);
+  });
+
+  await autogenCase("a model, an effort and an appearance the person chose are kept", async () => {
+    await page.click("#btn-new-bot");
+    await page.selectOption("#form-provider", "claude");
+    await page.selectOption("#form-model", "claude-sonnet-4");
+    await page.selectOption("#form-effort", "high");
+    await page.selectOption("#form-shape", "pebble");
+    await idea.fill("A mentor for first-time managers");
+    await generate();
+    assert(await page.inputValue("#form-provider") === "claude" && await page.inputValue("#form-model") === "claude-sonnet-4" && await page.inputValue("#form-effort") === "high", "the model and the effort the person chose stay, though the draft was written on another");
+    assert(await page.inputValue("#form-shape") === "pebble" && await page.inputValue("#form-palette") === "violet", "a shape the person chose stays and the palette nobody chose follows the draft");
+    assert(await page.inputValue("#form-bot-name") === "Change Reviewer", "the identity is still filled");
+  });
+
+  await autogenCase("words the person typed are asked about once, in one line", async () => {
+    await page.click("#btn-new-bot");
+    await page.fill("#form-bot-name", "Sofie");
+    await idea.fill("A study buddy for linear algebra");
+    await button.click();
+    await warning.waitFor();
+    assert(await count("bots_auto_generate_draft") === 0 && await page.inputValue("#form-bot-name") === "Sofie", "the first press must neither run the model nor touch the name");
+    assert((await status.textContent()).split(/[.。]/).filter(Boolean).length <= 2, "the warning is one short line");
+    await generate();
+    assert(await page.inputValue("#form-bot-name") === "Change Reviewer", "the second press writes the draft");
+
+    await page.fill("#form-role-md", "My own soul.");
+    await button.click();
+    await warning.waitFor();
+    assert(await count("bots_auto_generate_draft") === 1 && await page.inputValue("#form-role-md") === "My own soul.", "a soul the person wrote is asked about too, and kept until the second press");
+    await generate();
+    assert((await page.inputValue("#form-role-md")).startsWith("# Change Reviewer"), "the second press replaces the soul");
+    assert(await count("bots_auto_generate_draft") === 2, "two drafts ran for two confirmed presses");
+
+    // A name typed and then emptied leaves nothing to lose, and the ID it suggested is the window's own, not the person's.
+    await page.keyboard.press("Escape");
+    await page.click("#btn-new-bot");
+    await page.fill("#form-bot-name", "x");
+    await page.fill("#form-bot-name", "");
+    await idea.fill("A quiet coach");
+    await button.click();
+    await started();
+    assert(await status.getAttribute("data-state") === "working", "an emptied field is not asked about");
+    await finish();
+    await ready.waitFor();
+  });
+
+  await autogenCase("words typed while the draft is written are kept", async () => {
+    await page.click("#btn-new-bot");
+    await idea.fill("A study buddy for linear algebra");
+    await button.click();
+    await started();
+    await page.fill("#form-bot-name", "Mine");
+    await finish();
+    await ready.waitFor();
+    assert(await page.inputValue("#form-bot-name") === "Mine", "a name typed while the draft was written must stay");
+    assert(await page.inputValue("#form-bot-id") === "bot-change-reviewer" && await page.inputValue("#form-bot-summary") === "Looks for regressions before merge." && (await page.inputValue("#form-role-md")).startsWith("# Change Reviewer"), "what was not typed in is the draft's");
+    await button.click();
+    await warning.waitFor();
+    assert(await count("bots_auto_generate_draft") === 1, "the word typed in flight is asked about by the next press");
+  });
+
+  await autogenCase("a confirmed press that failed is not asked again, but a later edit is", async () => {
+    await page.click("#btn-new-bot");
+    await page.fill("#form-bot-name", "Sofie");
+    await idea.fill("A study buddy");
+    await button.click();
+    await warning.waitFor();
+    await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = "budget"; });
+    await button.click();
+    await page.locator('#autogen-status[data-state="error"]').waitFor();
+    assert(await page.inputValue("#form-bot-name") === "Sofie", "a failed draft leaves the words alone");
+    await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = null; });
+    await page.fill("#form-bot-summary", "Quick and kind.");
+    await button.click();
+    await warning.waitFor();
+    assert(await page.inputValue("#form-bot-summary") === "Quick and kind.", "an edit made after the answered warning is asked about again");
+    await button.click();
+    await started();
+    assert(await status.getAttribute("data-state") === "working", "the second press runs the draft");
+    await finish();
+    await ready.waitFor();
+
+    // After a failure with no new edit, the person's earlier answer still stands.
+    await page.fill("#form-bot-name", "Sofie");
+    await button.click();
+    await warning.waitFor();
+    await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = "budget"; });
+    await button.click();
+    await page.locator('#autogen-status[data-state="error"]').waitFor();
+    await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = null; });
+    await button.click();
+    await started();
+    assert(await status.getAttribute("data-state") === "working", "a retry with nothing new typed runs at once");
+    await finish();
+    await ready.waitFor();
+  });
+
+  await autogenCase("the help is one short line without a file name, in every language", async () => {
+    await page.click("#btn-new-bot");
+    const soul = { ko: "소울", en: "Soul", es: "alma", ja: "ソウル", zh: "灵魂" };
+    for (const language of ["ko", "en", "es", "ja", "zh"]) {
+      await speak(language);
+      const hint = await page.locator("#autogen-hint").textContent();
+      assert(hint.length > 20 && hint.length < 140, `${language}: the help must be one short line, not ${hint.length} characters: ${hint}`);
+      assert(hint.toLowerCase().includes(soul[language].toLowerCase()) && !hint.includes("ROLE.md"), `${language}: the help keeps the word for the Soul and drops the file name: ${hint}`);
+      const label = await page.locator('label[for="form-role-md"]').textContent();
+      assert(label.trim().length > 2 && !label.includes("ROLE.md"), `${language}: the Soul field is not named after a file: ${label}`);
+      // Korean is written where it is used; the four catalogs carry the other languages.
+      for (const key of language === "ko" ? [] : ["bots.autogenHint", "bots.formRoleLabel"]) {
+        assert(!(await said(language, key)).includes("ROLE.md"), `${language}: ${key} must not carry a file name`);
+      }
+    }
+    await speak("ko");
+  });
+
+  await autogenCase("the wait, the warning and the timeout are worded in every language", async () => {
+    await page.click("#btn-new-bot");
+    await page.fill("#form-bot-name", "Sofie");
+    await idea.fill("A study buddy");
+    await button.click();
+    await warning.waitFor();
+    for (const language of ["en", "es", "ja", "zh", "ko"]) {
+      await speak(language);
+      const expected = language === "ko" ? "직접 고친 이름·소울 내용이 덮어쓰입니다. 다시 누르면 덮어씁니다." : await said(language, "bots.autogenOverwriteWarn");
+      assert((await status.textContent()) === expected, `${language}: the warning must be said in the person's language`);
+      const press = language === "ko" ? "덮어쓰고 생성" : await said(language, "bots.autogenOverwriteButton");
+      assert((await button.textContent()).trim() === press, `${language}: the button must say what the next press does`);
+    }
+    await button.click();
+    await started();
+    for (const language of ["en", "es", "ja", "zh", "ko"]) {
+      await speak(language);
+      const expected = language === "ko" ? "만드는 중… 최대 45초 걸릴 수 있습니다" : await said(language, "bots.autogenWorkingStatus", { seconds: 45 });
+      assert((await status.textContent()) === expected, `${language}: the wait must name its wall while the model runs`);
+      assert((await status.textContent()).includes("45"), `${language}: the wait names 45 seconds`);
+    }
+    await finish();
+    await ready.waitFor();
+
+    await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = "timed_out"; });
+    await button.click();
+    await page.locator('#autogen-status[data-state="error"]').waitFor();
+    for (const language of ["en", "es", "ja", "zh", "ko"]) {
+      await speak(language);
+      const expected = language === "ko" ? "모델이 45초 안에 답하지 않았습니다. 다시 시도하세요." : await said(language, "bots.autogenTimeout", { seconds: 45 });
+      assert((await status.textContent()) === expected, `${language}: a draft that ran out of time must say so, with the wall`);
+    }
+    await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = null; });
+
+    // The window's one plain-words door for a failed call knows the same word.
+    await page.fill("#form-bot-summary", "Quiet and kind.");
+    await page.evaluate(() => { window.__TEST_STATE__.nextCreateError = "timed_out"; });
+    await page.click("#btn-submit-bot");
+    await page.locator("#modal-error").waitFor();
+    assert((await page.locator("#modal-error").textContent()) === "모델이 45초 안에 답하지 않았습니다. 다시 시도하세요.", "a timeout told through the plain-error door has the same one sentence");
+  });
+}
+
 async function checkMobileQueue(page, baseUrl) {
   await stageB2Case(page, baseUrl, "the queue tray and its usage notice at 390 px", async () => {
     try {
@@ -3893,7 +4129,7 @@ async function main() {
   assert((await accountOptions.first().textContent()).includes("IDE 선택을 따름 · 지금 ~/.codex: dev@example.com"), "Follow IDE must name the active Codex system login");
   assert(await page.inputValue("#form-account") === "", "a new bot must follow the IDE when the system login is active");
   assert(await modalAccountStatus.evaluate((element) => element.classList.contains("is-ok")) && (await modalAccountStatus.textContent()).includes("IDE에서 선택한 계정을 따릅니다"), "an active system login must show the Follow IDE status");
-  assert((await quotaHint.textContent()).includes("~/.codex: dev@example.com의 구독 사용량"), "generation must name the active system subscription");
+  assert(await quotaHint.textContent() === AUTOGEN_HINT, "the help is the one sentence while a system login is active");
   for (const label of ["#active-bot-account", "#shared-settings-list"]) {
     assert((await page.locator(label).textContent()).includes("~/.codex: dev@example.com"), `${label} must show the active Codex system login`);
   }
@@ -3907,7 +4143,7 @@ async function main() {
   await page.waitForFunction(() => document.querySelector('#form-account option[value=""]')?.textContent.includes("Work Codex"));
   assert(await page.inputValue("#form-account") === "", "switching the active IDE account must not pin a new bot");
   assert(await page.locator("#modal-account-status.is-ok").isVisible(), "the new active account must be usable without pinning");
-  assert((await quotaHint.textContent()).includes("Work Codex (p…a1)의 구독 사용량"), "the quota hint must follow the IDE account switch");
+  assert(await quotaHint.textContent() === AUTOGEN_HINT, "the help does not change when the IDE account switches");
   for (const label of ["#active-bot-account", "#shared-settings-list"]) {
     assert((await page.locator(label).textContent()).includes("Work Codex"), `${label} must follow the IDE switch to the managed account`);
   }
@@ -3956,7 +4192,7 @@ async function main() {
   assert(await accountOptions.first().textContent() === "IDE 선택을 따름 · 패널과 같은 로그인", "Follow IDE must name the panel login");
   assert(await modalAccountStatus.textContent() === "IDE 패널과 같은 로그인을 따릅니다.", "the status must say Claude follows the panel login");
   assert(await page.locator("#modal-account-status:is(.is-ok, .is-warn, .is-halt)").count() === 0, "the panel login must have a neutral status");
-  assert((await quotaHint.textContent()).includes("IDE 패널에서 쓰는 계정의 구독 사용량"), "the quota hint must name the panel subscription");
+  assert(await quotaHint.textContent() === AUTOGEN_HINT, "the help is the same sentence when Claude follows the panel login");
   assert(await wears("dark", "ko"), "the Claude panel login screenshot must be dark Korean");
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-delta2-claude-panel-login-dark-ko.png"), animations: "disabled" });
   await page.click("#btn-cancel-modal");
@@ -4641,7 +4877,7 @@ async function main() {
   assert(autogenFits, "the generation controls must stack without overflow at 390 px");
   await page.setViewportSize({ width: 1440, height: 900 });
 
-  assert((await quotaHint.textContent()).includes("Team Claude (p…c1)의 구독 사용량"), "the quota hint must name the drafting account when it differs from the form provider");
+  assert(await quotaHint.textContent() === AUTOGEN_HINT, "the help is the same sentence whichever account drafts");
   await page.waitForFunction(() => !document.getElementById("btn-refresh-context").hasAttribute("aria-busy"));
   await page.fill("#form-bot-name", "성능 리뷰어");
   assert(await page.inputValue("#form-bot-id") === "bot-1", "Korean names must suggest a valid fallback ID");
@@ -4652,8 +4888,17 @@ async function main() {
   assert(await page.inputValue("#form-bot-id") === "my-bot", "name edits must not replace a manually entered ID");
   await page.fill("#form-bot-summary", "A workspace teammate.");
 
-  await page.evaluate(() => { window.__TEST_STATE__.failAutogen = true; });
+  // The name, the ID and the line above were typed by the person, so the first press only says what a second one does.
   await idea.fill("  Review pull requests  ");
+  await idea.press("Enter");
+  const askingStatus = page.locator('#autogen-status[data-state="warn"]');
+  await askingStatus.waitFor();
+  assert((await askingStatus.textContent()) === "직접 고친 이름·소울 내용이 덮어쓰입니다. 다시 누르면 덮어씁니다.", "the first press must warn in one line before it writes over what the person typed");
+  assert((await page.locator("#btn-autogen-bot").textContent()).trim() === "덮어쓰고 생성", "the button must say what the next press does");
+  assert(await page.evaluate(() => !window.__TEST_STATE__.counts.bots_auto_generate_draft), "the warning press must not run the model");
+  assert(await page.inputValue("#form-bot-name") === "Another Name" && await page.inputValue("#form-bot-id") === "my-bot" && await page.inputValue("#form-bot-summary") === "A workspace teammate.", "the warning press must leave the typed words alone");
+
+  await page.evaluate(() => { window.__TEST_STATE__.failAutogen = true; });
   await idea.press("Enter");
   const failedStatus = page.locator('#autogen-status[data-state="error"]');
   await failedStatus.waitFor();
@@ -4668,6 +4913,7 @@ async function main() {
     ["in_flight", "이미 만들고 있습니다"],
     ["budget", "모델 실행을 더 시작할 수 없습니다"],
     ["cli_refused", "CLI가 초안 생성에 실패했습니다"],
+    ["timed_out", "모델이 45초 안에 답하지 않았습니다"],
   ]) {
     await page.evaluate((reason) => { window.__TEST_STATE__.autogenRefusal = reason; }, reason);
     await page.click("#btn-autogen-bot");
@@ -4678,6 +4924,7 @@ async function main() {
   await page.waitForFunction(() => Boolean(window.__TEST_STATE__.finishAutogen));
   assert(await page.locator("#btn-autogen-bot").isDisabled(), "generation must disable the button while the model is running");
   assert(await page.locator("#btn-submit-bot").isDisabled(), "save must wait for the draft");
+  assert((await page.locator("#autogen-status").textContent()) === "만드는 중… 최대 45초 걸릴 수 있습니다", "while the model runs, the status must say the wall it may take");
   const gen = await page.evaluate(() => ({
     args: window.__TEST_STATE__.autogenRequests.at(-1),
     press: window.__TEST_STATE__.personHeadersSeen.at(-1),
@@ -4758,6 +5005,7 @@ async function main() {
   await checkDiscussion(page, baseUrl);
   await shootDiscussion(page, baseUrl, "bots-discussion");
   await checkStageC2Endpoint(page, baseUrl);
+  await checkAutogenChoices(page, baseUrl);
   await checkMobileQueue(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
