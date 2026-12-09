@@ -466,6 +466,11 @@ fn a_zo_line_run_that_stands_keeps_its_job_however_long_it_waits() {
     let fixture = Fixture::new();
     fixture.act(&["pause"]);
     let (mut run, said, id) = fixture.run("k", "exit 0", "-");
+    // The file the run holds its lock on while it stands (`line_cli::waiter_path`).
+    let lock = fixture.line.root().join("waiters").join(format!("{id}.lock"));
+    let probe = fs::OpenOptions::new().write(true).open(&lock).expect("the run's lock file");
+    assert!(matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)), "the run holds no lock on {}", lock.display());
+    drop(probe);
     // As if it had waited past the grace: its record put in more than a minute ago.
     let mut job = fixture.job(&id);
     job.queued_ms -= PAST_THE_GRACE_MS;
@@ -477,8 +482,6 @@ fn a_zo_line_run_that_stands_keeps_its_job_however_long_it_waits() {
     assert_eq!((exit_of(&mut run), exit_of(&mut observer)), (0, 0), "the run ran its job, and the wait took its code");
     drop(said);
     assert_eq!(fixture.job(&id).state, JobState::Passed);
-    // The file the run held its lock on (`line_cli::waiter_path`).
-    let lock = fixture.line.root().join("waiters").join(format!("{id}.lock"));
     assert!(!lock.exists(), "the run left its lock's file: {}", lock.display());
 }
 

@@ -752,10 +752,16 @@ fn take_waiter_lock(line: &Line, id: &str) -> Result<File, String> {
     Ok(held)
 }
 
-/// Lets job `id`'s waiter lock go once the job has ended, and takes its file away.
+/// Lets job `id`'s waiter lock go, and takes its file away once the job's
+/// record says it has ended. A job its runner could not run — an error came
+/// once the record said running: its log or its command would not open —
+/// keeps the file with no lock on it: that is how the next look tells its
+/// runner is gone (`waiter_gone`), and on Windows the only way.
 fn let_waiter_lock_go(line: &Line, id: &str, held: File) {
     drop(held);
-    let _ = std::fs::remove_file(waiter_path(line, id));
+    if line.job(id).is_ok_and(|job| job.state.ended()) {
+        let _ = std::fs::remove_file(waiter_path(line, id));
+    }
 }
 
 /// Waits for job `id`'s turn, runs it, and records how it ended — or, when
@@ -1026,8 +1032,10 @@ fn alive(pid: u32) -> bool {
     }
 }
 
-/// Windows has no signal 0 here: a runner that died there leaves its job
-/// running until its cap passes in the record (`zo line stop` ends it).
+/// Windows has no signal 0 here: every pid reads as standing, so a runner that
+/// died there is told by its waiter lock alone — its file left with no lock on
+/// it (`waiter_gone`), or a waiting job's lock still free a minute after the
+/// job was put in (`end_orphans`).
 #[cfg(not(unix))]
 fn alive(_pid: u32) -> bool {
     true
@@ -1832,6 +1840,28 @@ mod tests {
             drop(held);
         }
         reader.join().expect("the reader");
+    }
+
+    /// Red → green (t-170263's review): a waiter whose job's turn came and
+    /// that could not run it — its command would not start, once the record
+    /// said running — lets its lock go and leaves the lock's file, so the next
+    /// look ends the job as lost though the waiter's pid stands, as every pid
+    /// stands on Windows. Before, the file went with the lock: the job ran on
+    /// in its record for good, and held its owner's later jobs.
+    #[cfg(unix)]
+    #[test]
+    fn a_waiter_that_could_not_start_its_job_leaves_it_to_be_lost_though_its_pid_stands() {
+        let home = tempfile::tempdir().expect("a zo home");
+        let cwd = tempfile::tempdir().expect("a folder");
+        let line = Line::at(home.path());
+        line.make().expect("folders");
+        let machine = rules(&home.path().join(SLOTS_FOLDER));
+        let job = put(&line, cwd.path(), "w-1", &["no-such-command-t-170263", "-"]);
+        assert!(wait(&line, &machine, &job.id, Some(OsStr::new(&job.id))).is_err(), "the command would not start");
+        assert_eq!(line.job(&job.id).expect("its record").state, JobState::Running, "the waiter gave up on a running record");
+        // The waiter's pid is this test's, and stands: the lock's file alone tells the waiter is gone.
+        assert_eq!(watch(&line, &job.id), Ok(Some(1)), "a look ended the job");
+        assert_eq!(line.job(&job.id).expect("its record").state, JobState::Lost);
     }
 
     /// One code for an ended job, in its receipt and to every wait: 0 when it
