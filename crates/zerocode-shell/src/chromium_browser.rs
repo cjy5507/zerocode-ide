@@ -1373,6 +1373,60 @@ fn initialization_commands(
     commands
 }
 
+/// One pane's birth, timed step by step (t-169015). A birth that fails says
+/// its steps on the window's log line, so the next failure names the step it
+/// stood in: `ui` (the main thread ran the create call), `profile` (CEF built
+/// the browser), each initialization answer in turn, and `close` after a
+/// failure.
+struct BirthClock {
+    asked: usize,
+    answered: usize,
+}
+
+impl BirthClock {
+    fn new(asked: usize) -> Self {
+        Self { asked, answered: 0 }
+    }
+
+    /// The step that just ended, with the ms since the one before it.
+    fn step(&mut self, _name: impl std::fmt::Display) {}
+
+    fn fail(&self, error: String) -> BirthFailure {
+        BirthFailure {
+            error,
+            steps: String::new(),
+        }
+    }
+}
+
+/// A pane that was not born: the error the window shows, and the timed steps
+/// that only the window's log line says.
+#[derive(Debug)]
+pub(crate) struct BirthFailure {
+    pub(crate) error: String,
+    pub(crate) steps: String,
+}
+
+/// The initialization answers a birth asked for, all within `wait`, each one
+/// a step on `clock`.
+fn await_answers(
+    clock: &mut BirthClock,
+    answers: &std::sync::mpsc::Receiver<Result<(), String>>,
+    wait: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + wait;
+    while clock.answered < clock.asked {
+        let answer = answers
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| "Chromium document initialization timed out".to_string())
+            .and_then(|answer| answer);
+        clock.step(format_args!("answer {}", clock.answered + 1));
+        answer?;
+        clock.answered += 1;
+    }
+    Ok(())
+}
+
 pub(crate) fn create_pane(options: CreatePane) -> Result<BrowserPane, String> {
     // Renderer initialization acknowledgements need the main loop to remain free.
     if crate::crumbs::is_main_thread() {
@@ -2572,6 +2626,44 @@ mod tests {
         assert_eq!(commands[2].1["source"], "second()");
         assert_eq!(commands[3].1["userAgent"], "fixture-agent");
         assert_eq!(initialization_commands(&[], None).len(), 1);
+    }
+
+    /// A birth that runs out of time says on the window's log how many of its
+    /// answers came and the ms of every step (t-169015), while the error the
+    /// window shows stays the bare one.
+    #[test]
+    fn a_birth_that_runs_out_of_time_says_its_answers_and_the_ms_of_each_step() {
+        let (ready, answers) = std::sync::mpsc::channel();
+        let mut clock = BirthClock::new(3);
+        clock.step("ui");
+        clock.step("profile");
+        ready.send(Ok(())).unwrap();
+        let error = await_answers(&mut clock, &answers, Duration::from_millis(50)).unwrap_err();
+        clock.step("close");
+        let failure = clock.fail(error);
+        assert_eq!(failure.error, "Chromium document initialization timed out");
+        let steps = failure
+            .steps
+            .strip_prefix("answers 1/3; ")
+            .unwrap_or_else(|| panic!("no answer count: {:?}", failure.steps));
+        let timed: Vec<(&str, u128)> = steps
+            .split(", ")
+            .map(|step| {
+                let (name, ms) = step
+                    .strip_suffix(" ms")
+                    .and_then(|step| step.rsplit_once(' '))
+                    .unwrap_or_else(|| panic!("a step without its ms: {step:?}"));
+                (name, ms.parse().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            timed.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            ["ui", "profile", "answer 1", "answer 2", "close"]
+        );
+        assert!(
+            timed[3].1 >= 50,
+            "the step that ran out of time took it all: {timed:?}"
+        );
     }
 
     #[test]
