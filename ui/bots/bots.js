@@ -48,6 +48,9 @@
     inspectorTab: "memory",
     activeChannelId: "ch-main",
     channels: ["ch-main"],
+    channelNames: new Map(),
+    unread: new Map(),
+    creatingChannel: false,
     activeBotId: null,
     messages: [],
     seenSeqs: new Set(),
@@ -145,6 +148,7 @@
     onboardOAuthSummary: document.getElementById("onboard-oauth-summary"),
     activeAvatar: document.getElementById("active-bot-avatar"),
     activeName: document.getElementById("active-bot-name"),
+    activeRoom: document.getElementById("active-room-name"),
     activeWire: document.getElementById("active-bot-wire"),
     activeAccount: document.getElementById("active-bot-account"),
     activeSummary: document.getElementById("active-bot-summary"),
@@ -504,6 +508,7 @@
       [/ROLE\.md size .* exceeds limit/i, () => t("bots.errRoleLong", "역할이 너무 깁니다. 줄인 뒤 저장하세요.")],
       [/routine interval .* below minimum/i, () => t("bots.errRoutineShort", "반복 간격은 15분 이상이어야 합니다.")],
       [/routine capacity exceeded/i, () => t("bots.errRoutineLimit", "루틴을 더 만들 수 없습니다. 쓰지 않는 루틴을 지운 뒤 다시 시도하세요.")],
+      [/invalid channel name/i, () => t("bots.channelNameInvalid", "방 이름을 확인하세요. 1~40자로 적고, 줄바꿈이나 제어 문자는 쓸 수 없습니다.")],
       // What the form's own fields can be refused for (core `BotsError`): each says which field to fix and how.
       [/invalid bot endpoint.*too long/i, () => t("bots.errEndpointLong", "끝점 주소나 모델 이름이 너무 깁니다. 줄여서 다시 입력하세요.")],
       [/invalid bot endpoint.*model/i, () => t("bots.errEndpointModel", "끝점의 모델 이름을 확인하세요. 비워 둘 수 없고, 공백이나 주소(://)가 들어 있으면 안 됩니다.")],
@@ -1054,6 +1059,38 @@
     selectMention(Math.max(0, matches.findIndex((bot) => bot.id === selected)));
   }
 
+  /* A room is kept under an ASCII id the backend chooses; what the person typed is its name, and the window says the
+   * name wherever it would say the id. */
+  function channelLabel(channelId) {
+    return state.channelNames.get(channelId) || channelId;
+  }
+
+  function rememberChannel(room) {
+    if (!room?.id) return;
+    if (!state.channels.includes(room.id)) state.channels.push(room.id);
+    if (room.display_name) state.channelNames.set(room.id, room.display_name);
+  }
+
+  /* A message from a bot in a room the person is not looking at is unread there until they open it. Counted by
+   * message, so the same one told twice (the delta, then the answer to the send) counts once. */
+  function markUnread(msg) {
+    const channelId = msg?.channel_id;
+    if (!channelId || channelId === state.activeChannelId || msg.kind === "human" || msg.sender_id === "person") return false;
+    let seen = state.unread.get(channelId);
+    if (!seen) state.unread.set(channelId, (seen = new Set()));
+    const key = msg.seq ?? `${msg.created_at_ms}:${seen.size}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }
+
+  function renderRoomName() {
+    const label = `#${channelLabel(state.activeChannelId)}`;
+    dom.activeRoom.hidden = false;
+    dom.activeRoom.textContent = label;
+    dom.activeRoom.title = t("bots.currentRoomNamed", "현재 대화방: {{room}}", { room: label });
+  }
+
   function renderChannels() {
     if (!dom.channelsList || !dom.channelsCount) return;
     dom.channelsCount.textContent = String(state.channels.length);
@@ -1066,7 +1103,20 @@
       btn.setAttribute("role", "option");
       btn.dataset.channelId = ch;
       btn.setAttribute("aria-selected", String(ch === state.activeChannelId));
-      btn.textContent = `#${ch}`;
+      const name = document.createElement("span");
+      name.className = "bots-channel-name";
+      name.textContent = `#${channelLabel(ch)}`;
+      if (state.channelNames.has(ch) && state.channelNames.get(ch) !== ch) name.classList.add("is-named");
+      btn.appendChild(name);
+      const unread = ch === state.activeChannelId ? 0 : state.unread.get(ch)?.size ?? 0;
+      if (unread) {
+        const badge = document.createElement("span");
+        badge.className = "bots-unread";
+        badge.setAttribute("aria-hidden", "true");
+        badge.textContent = unread > 99 ? "99+" : String(unread);
+        btn.appendChild(badge);
+        btn.setAttribute("aria-label", `${name.textContent}, ${t("bots.unreadCount", "읽지 않은 메시지 {{count}}개", { count: unread })}`);
+      }
       btn.addEventListener("click", () => void switchChannel(ch));
       li.appendChild(btn);
       frag.appendChild(li);
@@ -1074,18 +1124,14 @@
     dom.channelsList.replaceChildren(frag);
   }
 
-  /* A room's name is what its ID is: lowercase letters and digits first, then also `-` and `_`, 48 at most. */
-  const CHANNEL_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
-
-  /* Says why a typed room name was refused — the characters, or its shape — or, given nothing, clears the line. */
-  function showChannelHint(refused) {
-    dom.channelHint.dataset.refused = refused;
-    dom.channelHint.hidden = !refused;
-    dom.channelHint.textContent = !refused ? "" : /[^a-z0-9_-]/.test(refused)
-      ? t("bots.channelNameChars", "방 이름은 영문 소문자, 숫자, -, _만 쓸 수 있습니다 (예: design)")
-      : t("bots.channelNameShape", "방 이름은 영문이나 숫자로 시작해 48자까지 쓸 수 있습니다 (예: design)");
-    dom.channelNameInput?.setAttribute("aria-invalid", String(Boolean(refused)));
-    if (refused) dom.channelNameInput?.setAttribute("aria-describedby", "channel-hint");
+  /* Says why a typed room name was refused, in the person's language, or — given nothing — clears the line. What is
+   * kept to say it again after a change of language is the backend's words, not a sentence. */
+  function showChannelHint(words) {
+    dom.channelHint.dataset.refused = words;
+    dom.channelHint.hidden = !words;
+    dom.channelHint.textContent = words ? plainError(words) : "";
+    dom.channelNameInput?.setAttribute("aria-invalid", String(Boolean(words)));
+    if (words) dom.channelNameInput?.setAttribute("aria-describedby", "channel-hint");
     else dom.channelNameInput?.removeAttribute("aria-describedby");
   }
 
@@ -1099,11 +1145,13 @@
     if (!state.channels.includes(channelId)) {
       state.channels.push(channelId);
     }
+    state.unread.delete(channelId);
     state.peerRepliesUsed = 0;
     state.liveStream = null;
     resetRelayPill();
     syncLiveStreamBanner();
     renderChannels();
+    renderRoomName();
     if (!activeBot()) renderStageBanner();
     try {
       const page = await invokeCmd("bots_channel_page", {
@@ -1123,6 +1171,7 @@
   function renderStageBanner() {
     const bot = activeBot();
     renderTranscriptEmpty();
+    renderRoomName();
     dom.inspectorNoBot.hidden = Boolean(bot);
     dom.inspectorDocs.hidden = !bot;
     dom.btnPeerRelay.hidden = !bot;
@@ -1131,7 +1180,7 @@
     if (!bot) {
       renderEndpointCard();
       dom.routineSubscriptionNote.hidden = true;
-      dom.activeName.textContent = `#${state.activeChannelId}`;
+      dom.activeName.textContent = `#${channelLabel(state.activeChannelId)}`;
       dom.activeWire.hidden = true;
       dom.activeAccount.hidden = true;
       dom.activeSummary.textContent = "";
@@ -1676,7 +1725,7 @@
       if (item.channel_id !== state.activeChannelId) {
         const room = document.createElement("span");
         room.className = "bots-queue-room";
-        room.textContent = `#${item.channel_id}`;
+        room.textContent = `#${channelLabel(item.channel_id)}`;
         row.appendChild(room);
       }
       const preview = document.createElement("span");
@@ -2207,6 +2256,7 @@
     requestAnimationFrame(() => {
       pendingDeltaRaf = false;
       let channelsChanged = false;
+      let unreadChanged = false;
       let queueChanged = false;
       while (queuedDeltas.length) {
         const ev = queuedDeltas.shift();
@@ -2255,6 +2305,8 @@
         }
         if (ev.message && ev.message.channel_id === state.activeChannelId) {
           appendMessageIfNew(ev.message);
+        } else if (markUnread(ev.message)) {
+          unreadChanged = true;
         }
       }
       if (document.hidden) {
@@ -2263,7 +2315,7 @@
       }
       syncLiveStreamBanner();
       renderBotsRail();
-      if (channelsChanged) renderChannels();
+      if (channelsChanged || unreadChanged) renderChannels();
       renderStageBanner();
       renderApprovals();
       syncSendButtonState();
@@ -2652,19 +2704,25 @@
     if (dom.channelForm) {
       dom.channelForm.addEventListener("submit", async (ev) => {
         ev.preventDefault();
-        const raw = (dom.channelNameInput?.value || "").trim().toLowerCase();
-        if (!raw) return;
-        if (!CHANNEL_NAME.test(raw)) {
-          showChannelHint(raw);
-          return;
+        const name = (dom.channelNameInput?.value || "").trim();
+        if (!name || state.creatingChannel) return;
+        state.creatingChannel = true;
+        try {
+          // The backend keeps the room under an id of its own and the typed words as its name.
+          const room = await invokePerson("bots_create_channel", { name }, ev);
+          showChannelHint("");
+          rememberChannel(room);
+          dom.channelNameInput.value = "";
+          renderChannels();
+          await switchChannel(room.id);
+        } catch (err) {
+          showChannelHint(errorWords(err) || "invalid channel name");
+        } finally {
+          state.creatingChannel = false;
         }
-        showChannelHint("");
-        dom.channelNameInput.value = "";
-        await switchChannel(raw);
       });
       dom.channelNameInput?.addEventListener("input", () => {
-        const raw = dom.channelNameInput.value.trim().toLowerCase();
-        if (!dom.channelHint.hidden && (!raw || CHANNEL_NAME.test(raw))) showChannelHint("");
+        if (!dom.channelHint.hidden) showChannelHint("");
       });
     }
 
@@ -2774,6 +2832,8 @@
     if (!dom.mentionPopup.hidden) renderMentionPopup(true);
     if (state.providers) renderSharedContext();
     renderApprovals();
+    renderChannels();
+    renderRoomName();
     renderRoutines();
     renderQueueTray();
     if (!dom.modal.hidden) {
@@ -2825,6 +2885,7 @@
     applySharedContext(snap);
     state.activeChannelId = snap.active_channel_id || "ch-main";
     state.channels = Array.isArray(snap.channels) && snap.channels.length ? snap.channels : [state.activeChannelId];
+    state.channelNames = new Map((snap.channel_infos ?? []).filter((room) => room?.id && room.display_name).map((room) => [room.id, room.display_name]));
     state.moods = snap.moods || {};
     state.approvals = snap.approvals || [];
     for (const pending of snap.pending_relays ?? []) setPendingRelay(pending.channel_id, pending);

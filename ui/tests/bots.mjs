@@ -743,61 +743,6 @@ async function checkAuditChat(page, baseUrl) {
     expect(await notices() === 0 && await primary() === 1, "audit item 8: with the queue empty and the bot free there is one button and no notice");
   }, "&audit");
 
-  await stageB2Case(page, baseUrl, "a refused room name says why and stays typed (audit item 11)", async () => {
-    const input = page.locator("#channel-name-input");
-    const note = page.locator("#channel-hint");
-    const add = page.locator("#btn-add-channel");
-    const rooms = () => page.locator(".bots-channel-btn").count();
-    const CHARS = "방 이름은 영문 소문자, 숫자, -, _만 쓸 수 있습니다 (예: design)";
-    const SHAPE = "방 이름은 영문이나 숫자로 시작해 48자까지 쓸 수 있습니다 (예: design)";
-    const before = await rooms();
-
-    await input.fill("디자인");
-    await add.click();
-    await note.waitFor();
-    expect(await note.textContent() === CHARS && await note.getAttribute("role") === "alert", `audit item 11: Korean in a room name must say why, got ${JSON.stringify(await note.textContent())}`);
-    expect(await input.inputValue() === "디자인" && await input.getAttribute("aria-invalid") === "true" && await rooms() === before, "audit item 11: a refused name must stay typed, and no room is made");
-
-    await input.fill("design");
-    await note.waitFor({ state: "hidden" });
-    expect(await input.getAttribute("aria-invalid") === "false", "audit item 11: a valid name must clear the line as it is typed");
-
-    await input.fill("-design");
-    await add.click();
-    expect(await note.textContent() === SHAPE && await input.inputValue() === "-design", "audit item 11: a name of the wrong shape must say its own sentence");
-
-    await input.fill("Design");
-    await add.click();
-    await page.locator('.bots-channel-btn[data-channel-id="design"]').waitFor();
-    expect(await note.isHidden() && await input.inputValue() === "" && await rooms() === before + 1, "audit item 11: an accepted name must clear the line and the field, and open the room");
-
-    await add.click();
-    expect(await note.isHidden(), "audit item 11: an empty field is not a mistake to be told");
-
-    // The line is in the person's language.
-    await input.fill("디자인");
-    await add.click();
-    for (const [locale, words] of [
-      ["en", "A room name can use only lowercase English letters, numbers, - and _ (for example: design)"],
-      ["ko", CHARS],
-    ]) {
-      await page.evaluate((locale) => {
-        window.__TEST_STATE__.settings.locale = locale;
-        window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
-      }, locale);
-      await page.locator(`html[lang="${locale}"]`).waitFor();
-      await page.waitForFunction((words) => document.getElementById("channel-hint").textContent === words, words);
-    }
-    for (const locale of ["es", "ja", "zh"]) {
-      await page.evaluate((locale) => {
-        window.__TEST_STATE__.settings.locale = locale;
-        window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
-      }, locale);
-      await page.locator(`html[lang="${locale}"]`).waitFor();
-      const words = await note.textContent();
-      expect(words && words !== CHARS && !/[가-힣]/.test(words), `audit item 11: the ${locale} line must be in ${locale}, got ${words}`);
-    }
-  }, "&audit");
 }
 
 /* Audit items 5, 6, 12, 13, 14 and 15 (12-09), the one-line help for 직접 제어, and the two controls that stay until the
@@ -1177,6 +1122,124 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
 /* The isolated `zo_endpoint` provider (Stage C-2): a bot that names its own endpoint takes an address, a model name
  * and an optional key, and no account; its key is kept and removed only by the person's own press; and an endpoint
  * that did not answer is told by its host in the person's language. The fixture bot is `bot-local`, with a key kept. */
+/* 1.1.202: a room is named in the person's own words, kept under an ASCII id the backend chooses, and a bot's message
+ * in a room the person is not looking at is unread there until they open it. */
+async function checkRoomNamesAndUnread(page, baseUrl) {
+  const input = page.locator("#channel-name-input");
+  const note = page.locator("#channel-hint");
+  const add = page.locator("#btn-add-channel");
+  const rooms = () => page.locator(".bots-channel-btn");
+  const named = (label) => page.locator(".bots-channel-btn").filter({ has: page.locator(".bots-channel-name", { hasText: new RegExp(`^#${label}$`) }) });
+
+  await stageB2Case(page, baseUrl, "a room is made of the words the person types, under an id of its own", async () => {
+    const before = await rooms().count();
+    await input.fill("기획 회의방");
+    await add.click();
+    const room = named("기획 회의방");
+    await room.waitFor();
+    const id = await room.getAttribute("data-channel-id");
+    expect(/^ch-[0-9a-f]{8}$/.test(id) && await room.getAttribute("aria-selected") === "true" && await rooms().count() === before + 1,
+      `1.1.202 rooms: the Korean name is listed and opened, kept under an ASCII id: ${id}`);
+    expect(await input.inputValue() === "" && await note.isHidden(), "1.1.202 rooms: the field is cleared and nothing is refused");
+    const pill = page.locator("#active-room-name");
+    expect(await pill.isVisible() && await pill.textContent() === "#기획 회의방", "1.1.202 rooms: the header names the room in the person's words");
+    const calls = await page.evaluate(() => window.__TEST_STATE__.createChannelCalls);
+    expect(calls.length === 1 && calls[0].name === "기획 회의방" && calls[0].hand === "person", `1.1.202 rooms: one person-only call with the typed words: ${JSON.stringify(calls)}`);
+
+    // The same words are the same room: it is opened, not made again.
+    await page.locator(".bots-channel-btn", { hasText: "#ch-main" }).first().click();
+    await input.fill("기획   회의방");
+    await add.click();
+    await page.waitForFunction((id) => document.querySelector(`.bots-channel-btn[data-channel-id="${id}"]`)?.getAttribute("aria-selected") === "true", id);
+    expect(await rooms().count() === before + 1, "1.1.202 rooms: the same words open the same room");
+
+    // A name that is a valid id is the room's id as well; capitals and spaces are only words.
+    await input.fill("design-2");
+    await add.click();
+    await page.locator('.bots-channel-btn[data-channel-id="design-2"]').waitFor();
+    await input.fill("Design Room");
+    await add.click();
+    const spaced = named("Design Room");
+    await spaced.waitFor();
+    expect(/^ch-/.test(await spaced.getAttribute("data-channel-id")), "1.1.202 rooms: words with capitals or spaces are kept under an ASCII id");
+    expect(await page.evaluate(() => [...document.querySelectorAll(".bots-channel-btn")].every((node) => /^[a-z0-9][a-z0-9_-]*$/.test(node.dataset.channelId))),
+      "1.1.202 rooms: every room is kept under an id of ASCII letters, digits, - and _");
+  });
+
+  await stageB2Case(page, baseUrl, "a refused room name says why in the person's language and stays typed", async () => {
+    const before = await rooms().count();
+    await input.fill("나쁜\u0007이름");
+    await add.click();
+    await note.waitFor();
+    expect(await note.getAttribute("role") === "alert" && await input.inputValue() === "나쁜\u0007이름" && await input.getAttribute("aria-invalid") === "true" && await rooms().count() === before,
+      "1.1.202 rooms: a refused name is told, stays typed, and makes no room");
+    expect(await note.textContent() === "방 이름을 확인하세요. 1~40자로 적고, 줄바꿈이나 제어 문자는 쓸 수 없습니다.", `1.1.202 rooms: the sentence says what to fix: ${await note.textContent()}`);
+    for (const locale of ["en", "es", "ja", "zh"]) {
+      const want = (await catalogWords(locale))["bots.channelNameInvalid"];
+      await page.evaluate((locale) => {
+        window.__TEST_STATE__.settings.locale = locale;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+      }, locale);
+      await page.locator(`html[lang="${locale}"]`).waitFor();
+      await page.waitForFunction((words) => document.getElementById("channel-hint").textContent === words, want);
+    }
+    await input.fill("좋은 이름");
+    await note.waitFor({ state: "hidden" });
+    expect(await input.getAttribute("aria-invalid") === "false", "1.1.202 rooms: typing on clears the line");
+    expect(await input.getAttribute("maxlength") === "40", "1.1.202 rooms: the field holds the 40 characters a name may have");
+  });
+
+  await stageB2Case(page, baseUrl, "a bot's message in a room not being looked at is unread there until it is opened", async () => {
+    const badge = (id) => page.locator(`.bots-channel-btn[data-channel-id="${id}"] .bots-unread`);
+    const speak = (channel, seq, extra = {}) => page.evaluate(({ channel, seq, extra }) => {
+      window.__TEST_STATE__.deltaListener({
+        kind: "peer_reply", bot_id: "bot-reviewer", channel_id: channel,
+        message: { seq, channel_id: channel, sender_id: "bot-reviewer", kind: "bot", text: `말 ${seq}`, reply_to_seq: null, created_at_ms: Date.now(), ...extra },
+      });
+    }, { channel, seq, extra });
+
+    expect(await page.locator(".bots-unread").count() === 0, "1.1.202 unread: a fresh window has nothing unread");
+    await speak("ch-design", 5001);
+    await badge("ch-design").waitFor();
+    expect(await badge("ch-design").textContent() === "1", "1.1.202 unread: one message makes a 1");
+    await speak("ch-design", 5002);
+    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-design"] .bots-unread')?.textContent === "2");
+    await speak("ch-design", 5002);
+    await speak("ch-design", 5003, { sender_id: "person", kind: "human" });
+    await speak("ch-main", 5004);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(await badge("ch-design").textContent() === "2" && await page.locator(".bots-unread").count() === 1,
+      "1.1.202 unread: the same message counts once, the person's own never counts, and the room being looked at never shows a badge");
+    const label = await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').getAttribute("aria-label");
+    expect(label === "#ch-design, 읽지 않은 메시지 2개", `1.1.202 unread: the badge is said in words too: ${label}`);
+    expect(await page.getByRole("option", { name: "#ch-main", exact: true }).count() === 1, "1.1.202 unread: the open room keeps its plain name");
+
+    // Opening the room clears it at once, before its messages have come.
+    const cleared = await page.evaluate(() => {
+      document.querySelector('.bots-channel-btn[data-channel-id="ch-design"]').click();
+      return document.querySelectorAll(".bots-unread").length;
+    });
+    expect(cleared === 0, `1.1.202 unread: opening a room clears its badge in the same moment: ${cleared}`);
+    // Messages in the room now being looked at are read as they come.
+    await speak("ch-design", 5005);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    expect(await page.locator(".bots-unread").count() === 0, "1.1.202 unread: a message in the open room is not unread");
+    // And a room the person leaves starts counting again from nothing.
+    await page.getByRole("option", { name: "#ch-main", exact: true }).click();
+    await speak("ch-design", 5006);
+    await badge("ch-design").waitFor();
+    expect(await badge("ch-design").textContent() === "1", "1.1.202 unread: the count starts again from the messages that came after the person left");
+
+    const en = (await catalogWords("en"))["bots.unreadCount"].replace("{{count}}", "1");
+    await page.evaluate(() => {
+      window.__TEST_STATE__.settings.locale = "en";
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+    });
+    await page.locator('html[lang="en"]').waitFor();
+    await page.waitForFunction((words) => document.querySelector('.bots-channel-btn[data-channel-id="ch-design"]')?.getAttribute("aria-label") === words, `#ch-design, ${en}`);
+  });
+}
+
 /* 1.1.202: the person's Stop ends a running turn and keeps nothing of the bot's; a question a bot asks is a card of its
  * own, with its choices and a line for the person's own words, and is never an allow or a refusal. */
 async function checkStopAndQuestions(page, baseUrl) {
@@ -2042,7 +2105,7 @@ async function main() {
         if (hand) state.personHeadersSeen.push({ cmd, hand });
         const queueAction = cmd.startsWith("bots_queue_");
         if (queueAction) state.queueCalls.push({ cmd, args, hand });
-        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay" || cmd === "bots_save_docs" || cmd === "bots_cancel_turn" || cmd === "bots_resolve_approval") {
+        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay" || cmd === "bots_save_docs" || cmd === "bots_cancel_turn" || cmd === "bots_resolve_approval" || cmd === "bots_create_channel") {
           if (hand !== "person") throw { code: "human_hand_required" };
         }
         switch (cmd) {
@@ -2295,9 +2358,22 @@ async function main() {
           case "bots_delete":
             state.bootstrap.registry.bots = state.bootstrap.registry.bots.filter((bot) => bot.id !== args.bot_id);
             return null;
+          // The backend keeps a room under an id of its own and the typed words as its name; the same words are the same room.
+          case "bots_create_channel": {
+            (state.createChannelCalls ??= []).push({ ...args, hand });
+            if (/[\u0000-\u001f\u007f]/.test(args.name)) throw "invalid channel name: it holds a control character";
+            const name = args.name.trim().replace(/\s+/g, " ");
+            const names = (state.roomNames ??= new Map());
+            const same = [...names].find(([, shown]) => shown === name);
+            const id = /^[a-z0-9][a-z0-9_-]{0,47}$/.test(name) ? name : same ? same[0] : `ch-${(names.size + 1).toString(16).padStart(8, "0")}`;
+            names.set(id, name);
+            return { id, display_name: name };
+          }
           case "bots_channel_page": {
             const messages =
-              args.channel_id === "arch-review" || args.channel_id === "ch-design"
+              args.channel_id === "ch-main"
+                ? structuredClone(state.bootstrap.recent_page.messages)
+                : args.channel_id === "arch-review" || args.channel_id === "ch-design"
                 ? [
                     {
                       seq: 901,
@@ -2309,7 +2385,7 @@ async function main() {
                       created_at_ms: 1700000090000,
                     },
                   ]
-                : structuredClone(state.bootstrap.recent_page.messages);
+                : [];
             return { messages, next_before_offset: null, has_more: false };
           }
           case "bots_peer_reply": {
@@ -3461,6 +3537,7 @@ async function main() {
   await checkAuditChrome(page, baseUrl);
   await checkStageB2QueueAndRoutines(page, baseUrl);
   await checkStageBDelta(page, baseUrl);
+  await checkRoomNamesAndUnread(page, baseUrl);
   await checkStopAndQuestions(page, baseUrl);
   await checkLinksAndFieldRefusals(page, baseUrl);
   await checkStageC2Endpoint(page, baseUrl);

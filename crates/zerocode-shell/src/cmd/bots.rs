@@ -30,9 +30,10 @@ use crate::bots_runtime::{
     relay_hops_from_mentions,
 };
 use crate::bots_store::{
-    BotDocsPayload, ChannelPage, QueueLoadWarning, append_channel_message, bot_workspace_dir,
-    ensure_bot_docs, list_channels, load_registry, load_routines, read_bot_docs, read_channel_page,
-    remove_bot_dir, save_bot_docs, save_cursor, save_registry, save_routines,
+    BotChannelInfo, BotDocsPayload, ChannelPage, QueueLoadWarning, append_channel_message,
+    bot_workspace_dir, create_channel, ensure_bot_docs, list_channel_infos, list_channels,
+    load_registry, load_routines, read_bot_docs, read_channel_page, remove_bot_dir, save_bot_docs,
+    save_cursor, save_registry, save_routines,
 };
 use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
@@ -136,6 +137,8 @@ pub(crate) struct BotsBootstrapPayload {
     pub(crate) lineup: HashMap<String, Vec<BotLineupModel>>,
     pub(crate) active_channel_id: String,
     pub(crate) channels: Vec<String>,
+    /// The same rooms with the names their person gave them.
+    pub(crate) channel_infos: Vec<BotChannelInfo>,
     pub(crate) recent_page: ChannelPage,
     pub(crate) moods: HashMap<String, BotMood>,
     pub(crate) approvals: Vec<BotApproval>,
@@ -666,6 +669,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             lineup,
             active_channel_id: DEFAULT_CHANNEL_ID.to_string(),
             channels: list_channels(state.config_root()),
+            channel_infos: list_channel_infos(state.config_root()),
             recent_page,
             moods,
             approvals: state.bots().approvals_snapshot(),
@@ -679,6 +683,22 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// The person makes a room — or opens the one that already has the name they
+/// typed. The room is kept under an ASCII id chosen here, and the words they
+/// typed are its name, so no file is ever named after them
+/// (`bots_store::create_channel`).
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_create_channel(
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    name: String,
+) -> Result<BotChannelInfo, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    create_channel(state.config_root(), &name, epoch_ms_now())
 }
 
 /// For each endpoint bot, whether a key is saved for it. A keychain that cannot

@@ -112,7 +112,9 @@
                 type="text"
                 class="bots-input"
                 id="channel-name-input"
-                placeholder="새 방 이름 (예: design)"
+                placeholder="새 방 이름 (예: 기획 회의방)"
+                maxlength="40"
+                autocomplete="off"
                 data-i18n-placeholder="bots.newChannelPlaceholder"
               />
               <button type="submit" class="bots-btn bots-btn-secondary" id="btn-add-channel">+</button>
@@ -169,6 +171,7 @@
               </div>
             </div>
             <div class="bots-stage-controls">
+              <span class="bots-pill bots-pill-subtle" id="active-room-name" hidden></span>
               <span class="bots-pill" id="relay-status-pill" data-i18n="bots.relayHint">
                 봇 간 연쇄 응답 최대 2회 제한
               </span>

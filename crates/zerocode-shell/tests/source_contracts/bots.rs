@@ -47,6 +47,7 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_queue_clear",
     "bots_resolve_approval",
     "bots_cancel_turn",
+    "bots_create_channel",
     "bots_take_control",
     "bots_routine_save",
     "bots_routine_toggle",

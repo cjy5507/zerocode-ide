@@ -441,6 +441,32 @@ body {
   background: var(--row-hover);
 }
 
+.bots-channel-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A name the person gave is words, not an id: the interface font has the glyphs the id's mono face lacks. */
+.bots-channel-name.is-named {
+  font-family: var(--font-ui);
+}
+
+.bots-unread {
+  flex: none;
+  min-width: 18px;
+  height: 18px;
+  margin-left: var(--space-2);
+  padding: 0 var(--space-1);
+  border-radius: 9px;
+  background: var(--signal-you-solid);
+  color: var(--ink-on-solid);
+  font: var(--type-label-12);
+  line-height: 18px;
+  text-align: center;
+}
+
 .bots-channel-btn[aria-selected="true"] {
   background: var(--row-selected);
   border-color: var(--edge-mark);
