@@ -105,6 +105,7 @@
   let modalAccountId = "";
   /* The saved API connection the form was filled from, while the form still holds its address. */
   let modalSavedApiId = "";
+  let savedApiKeyProbes = new Map();
   let modalRevision = 0;
   let autogenResult = null;
   /* What the person changed by hand since the form opened. Generation leaves a changed run setting as chosen and asks
@@ -1194,7 +1195,6 @@
   function externalRow(row) {
     const item = document.createElement("li");
     item.className = "bots-shared-row bots-external-row";
-    item.setAttribute("aria-disabled", "true");
     item.dataset.installed = String(Boolean(row.installed));
     const head = document.createElement("div");
     head.className = "bots-external-head";
@@ -1400,6 +1400,7 @@
   }
 
   function applySharedContext(snap) {
+    savedApiKeyProbes = new Map();
     state.reservedBotIds = snap.reserved_bot_ids ?? [];
     state.accounts = snap.accounts ?? [];
     state.lineup = snap.lineup ?? {};
@@ -1411,6 +1412,12 @@
       ? snap.providers
       : [...new Set([...state.accounts.map((account) => account.provider), ...Object.keys(state.lineup)])]
         .map((provider) => ({ provider, supports_effort: true }));
+    if (!dom.modal.hidden && modalSavedApiId) {
+      const chosen = savedApiById(modalSavedApiId);
+      if (chosen && chosen.api_style === "openai_compatible" && !chosen.has_api_key) {
+        void probeSavedApiKey(chosen.id);
+      }
+    }
   }
 
   async function refreshSharedContext() {
@@ -2774,9 +2781,32 @@
       && connection.base_url.trim().replace(/\/+$/, "") === dom.formEndpointUrl.value.trim().replace(/\/+$/, "");
   }
 
+  function probeSavedApiKey(savedApiId) {
+    const connection = savedApiById(savedApiId);
+    if (!connection || connection.api_style !== "openai_compatible" || connection.has_api_key) {
+      return Promise.resolve(Boolean(connection?.api_style === "openai_compatible" && connection?.has_api_key));
+    }
+    if (savedApiKeyProbes.has(savedApiId)) return savedApiKeyProbes.get(savedApiId);
+    const pending = invokeCmd("bots_saved_api_key_present", { saved_api_id: savedApiId })
+      .then((present) => {
+        const current = savedApiById(savedApiId);
+        if (current === connection && present === true) {
+          current.has_api_key = true;
+          if (!dom.modal.hidden && modalSavedApiId === savedApiId) paintSavedApiNote();
+          renderSharedLists();
+        }
+        return Boolean(present);
+      })
+      .catch(() => false);
+    savedApiKeyProbes.set(savedApiId, pending);
+    return pending;
+  }
+
   /* One line when the form will copy the IDE's saved key for this connection; nothing while a key is typed. */
   function paintSavedApiNote() {
-    const copies = Boolean(savedApiById(modalSavedApiId)?.has_api_key)
+    const selected = savedApiById(modalSavedApiId);
+    const copies = selected?.api_style === "openai_compatible"
+      && Boolean(selected?.has_api_key)
       && savedApiApplies()
       && !dom.formEndpointKey.value.trim();
     dom.savedApiNote.hidden = !copies;
@@ -2791,6 +2821,9 @@
     if (connection) {
       dom.formEndpointUrl.value = connection.base_url;
       dom.formEndpointModel.value = connection.models[0] ?? "";
+      if (connection.api_style === "openai_compatible" && !connection.has_api_key) {
+        void probeSavedApiKey(connection.id);
+      }
     }
     paintSavedApiModels();
     paintSavedApiNote();
@@ -2921,7 +2954,9 @@
       return;
     }
     // Words that stand here now are given up with this press. Words typed from now on, while the draft is written, are
-    // the person's again and the draft leaves them.
+    // the person's again and the draft leaves them. If the request fails, restore the written markers so a later click
+    // asks before overwriting again.
+    const clearedWritten = AUTOGEN_WRITTEN_FIELDS.filter((field) => modalTouched.has(field));
     autogenOverwrite = "none";
     for (const field of AUTOGEN_WRITTEN_FIELDS) modalTouched.delete(field);
     const revision = modalRevision;
@@ -2961,6 +2996,7 @@
       autogenResult = { kind: "ready", source, kept };
     } catch (err) {
       if (revision !== modalRevision) return;
+      for (const field of clearedWritten) modalTouched.add(field);
       autogenResult = { kind: "error", error: err };
     } finally {
       if (revision === modalRevision) {
@@ -3067,6 +3103,7 @@
     modalTouched = new Set();
     modalAccountId = bot?.binding.account_id ?? "";
     modalSavedApiId = "";
+    savedApiKeyProbes = new Map();
     dom.formExternal.open = false;
     setModalError("");
     populateModalProviders(bot?.binding.provider);
@@ -3530,20 +3567,27 @@
       modalTouched.add("palette");
       updateModalAvatar();
     });
+    const touchWrittenField = (field) => {
+      modalTouched.add(field);
+      if (autogenOverwrite === "asked") {
+        autogenOverwrite = "none";
+        renderAutogenStatus();
+      }
+    };
     dom.formRoleMd.addEventListener("input", () => {
-      modalTouched.add("roleMd");
+      touchWrittenField("roleMd");
       updateFormRoleBytes();
     });
     dom.formId.addEventListener("input", () => {
       state.idManuallyEdited = true;
-      modalTouched.add("id");
+      touchWrittenField("id");
     });
     dom.formName.addEventListener("input", (ev) => {
-      modalTouched.add("name");
+      touchWrittenField("name");
       if (!ev.isComposing) suggestBotId();
     });
     dom.formName.addEventListener("compositionend", suggestBotId);
-    dom.formSummary.addEventListener("input", () => modalTouched.add("summary"));
+    dom.formSummary.addEventListener("input", () => touchWrittenField("summary"));
     dom.btnAutogenBot.addEventListener("click", autoGenerateDraft);
     dom.formAutogenIdea.addEventListener("keydown", (ev) => {
       if (ev.key !== "Enter" || ev.isComposing) return;
@@ -3601,7 +3645,15 @@
         role_md: roleMd,
       };
       const apiKey = endpoint ? dom.formEndpointKey.value.trim() : "";
-      const copyFrom = endpoint && !apiKey && savedApiApplies() && savedApiById(modalSavedApiId)?.has_api_key
+      if (endpoint && !apiKey && savedApiApplies()) {
+        const chosen = savedApiById(modalSavedApiId);
+        if (chosen && chosen.api_style === "openai_compatible" && !chosen.has_api_key) {
+          await probeSavedApiKey(chosen.id);
+        }
+      }
+      const selectedSavedApi = savedApiById(modalSavedApiId);
+      const copyFrom = endpoint && !apiKey && savedApiApplies()
+        && selectedSavedApi?.api_style === "openai_compatible" && selectedSavedApi?.has_api_key
         ? modalSavedApiId
         : "";
       const creating = !state.editingBotId;

@@ -1424,14 +1424,27 @@ fn a_saved_connections_key_never_leaves_the_backend() {
         calls_outside(
             &code,
             "saved_key_of",
-            &["collect_saved_api_connections", "copy_saved_api_key"]
+            &[
+                "collect_saved_api_connections",
+                "saved_api_key_present",
+                "copy_saved_api_key"
+            ]
         ),
         0,
-        "a saved connection's key is read somewhere other than the count and the copy"
+        "a saved connection's key is read somewhere other than the count, presence check, and copy"
+    );
+    let shared = block_after(&code, "fn collect_shared_context(");
+    assert!(
+        !shared.contains("Keychain::of_this_machine"),
+        "bots_bootstrap/bots_refresh_context must not probe the OS keychain for every saved API connection"
     );
     let copy: String = block_after(&code, "fn copy_saved_api_key(")
         .split_whitespace()
         .collect();
+    assert!(
+        copy.contains("API_STYLE_OPENAI_COMPATIBLE"),
+        "copy_saved_api_key must verify api_style == openai_compatible"
+    );
     let same = copy
         .find("same_address(")
         .expect("the copy asks whether the bot's address is the connection's");
@@ -1517,8 +1530,16 @@ fn the_ides_other_tools_are_listed_and_never_chosen() {
         }
     }
     assert!(
-        row.contains("aria-disabled"),
-        "a row of the IDE's other tools does not say it is not available"
+        !code.contains("autogen_provider"),
+        "BotProviderMeta::autogen_provider is unused and should be removed"
+    );
+    assert!(
+        !row.contains("aria-disabled"),
+        "plain <li> in externalRow should not carry invalid aria-disabled"
+    );
+    assert!(
+        row.contains("bots.externalNotYet") && row.contains("externalReasonWords("),
+        "a row of the IDE's other tools still states that it is not available and why"
     );
 }
 

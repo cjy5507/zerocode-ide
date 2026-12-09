@@ -391,7 +391,7 @@ body {
   margin-top: 0;
 }
 
-.bots-shared-row[aria-disabled="true"] strong {
+.bots-external-row strong {
   color: var(--ink-mist);
 }
 

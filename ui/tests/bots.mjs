@@ -3309,7 +3309,7 @@ async function checkIdeTools(page, baseUrl) {
     const values = await page.locator("#form-provider option").evaluateAll((options) => options.map((option) => option.value));
     assert(JSON.stringify(values) === JSON.stringify(["codex", "claude", "antigravity", "zo_endpoint"]), `the provider list holds only what a bot runs on: ${values}`);
     assert(await page.locator("#form-external-list").locator("button, input, select, a, [tabindex]").count() === 0, "a line of the other tools holds no control");
-    assert(await rows.evaluateAll((list) => list.every((row) => row.getAttribute("aria-disabled") === "true")), "every line says it is not available");
+    assert(await rows.evaluateAll((list) => list.every((row) => row.getAttribute("aria-disabled") === null)), "plain list items do not carry invalid aria-disabled");
     assert(await rows.evaluateAll((list) => list.map((row) => row.dataset.installed).join()) === "true,false,true", "the lines know which tool is installed");
     await rows.first().click();
     await rows.nth(1).click();
@@ -3408,6 +3408,29 @@ async function checkIdeTools(page, baseUrl) {
     await fillIdentity("Local Bot");
     await save();
     assert((await keyCalls()).length === 0, "nothing is copied for a connection without a key");
+  });
+
+  await toolsCase("a connection unprobed on bootstrap probes its key lazily only when picked", async () => {
+    await page.evaluate(() => {
+      window.__TEST_STATE__.lazySavedKeys = new Set(["connection-lazy"]);
+      window.__TEST_STATE__.bootstrap.saved_api_connections.push({
+        id: "connection-lazy",
+        label: "지연 확인 연결",
+        base_url: "https://lazy.example.com/v1",
+        api_style: "openai_compatible",
+        models: ["lazy-model"],
+        has_api_key: false,
+      });
+    });
+    await openEndpointForm();
+    assert((await count("bots_saved_api_key_present")) === 0, "bootstrap and modal refresh do not probe saved connection keys upfront");
+    await picker.selectOption("connection-lazy");
+    await note.waitFor();
+    assert((await count("bots_saved_api_key_present")) === 1, "picking the connection probes that one connection lazily");
+    await fillIdentity("Lazy Bot");
+    const lazy = await save();
+    const calls = await keyCalls();
+    assert(calls.some((call) => call.cmd === "bots_copy_saved_api_key" && call.bot_id === lazy.id && call.saved_api_id === "connection-lazy"), "the lazily probed key is copied on save");
   });
 
   await toolsCase("a refused copy keeps the bot and says why", async () => {
@@ -3598,38 +3621,29 @@ async function checkAutogenChoices(page, baseUrl) {
     assert(await count("bots_auto_generate_draft") === 1, "the word typed in flight is asked about by the next press");
   });
 
-  await autogenCase("a confirmed press that failed is not asked again, but a later edit is", async () => {
+  await autogenCase("editing after the warning or a failed generation re-arms the overwrite warning", async () => {
     await page.click("#btn-new-bot");
     await page.fill("#form-bot-name", "Sofie");
     await idea.fill("A study buddy");
     await button.click();
     await warning.waitFor();
+    await page.fill("#form-bot-summary", "Quick and kind.");
+    assert((await status.getAttribute("data-state")) !== "warn", "editing after the warning re-arms the overwrite check");
+    await idea.press("Enter");
+    await warning.waitFor();
+    assert(await count("bots_auto_generate_draft") === 0, "pressing Enter after editing while warned warns again instead of overwriting");
+
     await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = "budget"; });
     await button.click();
     await page.locator('#autogen-status[data-state="error"]').waitFor();
     assert(await page.inputValue("#form-bot-name") === "Sofie", "a failed draft leaves the words alone");
     await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = null; });
-    await page.fill("#form-bot-summary", "Quick and kind.");
     await button.click();
     await warning.waitFor();
-    assert(await page.inputValue("#form-bot-summary") === "Quick and kind.", "an edit made after the answered warning is asked about again");
+    assert(await count("bots_auto_generate_draft") === 1, "a later click after a failed draft warns again instead of silently overwriting");
     await button.click();
     await started();
-    assert(await status.getAttribute("data-state") === "working", "the second press runs the draft");
-    await finish();
-    await ready.waitFor();
-
-    // After a failure with no new edit, the person's earlier answer still stands.
-    await page.fill("#form-bot-name", "Sofie");
-    await button.click();
-    await warning.waitFor();
-    await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = "budget"; });
-    await button.click();
-    await page.locator('#autogen-status[data-state="error"]').waitFor();
-    await page.evaluate(() => { window.__TEST_STATE__.autogenRefusal = null; });
-    await button.click();
-    await started();
-    assert(await status.getAttribute("data-state") === "working", "a retry with nothing new typed runs at once");
+    assert(await status.getAttribute("data-state") === "working", "the confirmed second press runs the draft");
     await finish();
     await ready.waitFor();
   });
@@ -3889,9 +3903,9 @@ async function main() {
           { provider: "antigravity", id: "profile-g1", short_id: "p…g1", label: "Agy Slot", signed_in: true, active: true },
         ],
         providers: [
-          { provider: "codex", wire_kind: "app_server", supports_effort: false, supports_multiplexing: true, requires_slot_serialization: false, runnable: true, reports_system_login: true, autogen_provider: "codex" },
-          { provider: "claude", wire_kind: "claude_stream", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, reports_system_login: false, autogen_provider: "claude" },
-          { provider: "antigravity", wire_kind: "pending", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: true, runnable: true, reports_system_login: false, autogen_provider: "claude" },
+          { provider: "codex", wire_kind: "app_server", supports_effort: false, supports_multiplexing: true, requires_slot_serialization: false, runnable: true, reports_system_login: true },
+          { provider: "claude", wire_kind: "claude_stream", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, reports_system_login: false },
+          { provider: "antigravity", wire_kind: "pending", supports_effort: true, supports_multiplexing: false, requires_slot_serialization: true, runnable: true, reports_system_login: false },
         ],
         oauth_connections: [
           { id: "google", label: "Google", source: "google", signed_in: true, account_hint: "dev@example.com", runnable_in_bots: true },
@@ -4101,7 +4115,7 @@ async function main() {
       for (const connection of state.bootstrap.oauth_connections) connection.account_hint = "";
     }
     if (query.has("stage-c2")) {
-      state.bootstrap.providers.push({ provider: "zo_endpoint", wire_kind: "zo_endpoint", supports_effort: false, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, reports_system_login: false, autogen_provider: "claude" });
+      state.bootstrap.providers.push({ provider: "zo_endpoint", wire_kind: "zo_endpoint", supports_effort: false, supports_multiplexing: false, requires_slot_serialization: false, runnable: true, reports_system_login: false });
       state.bootstrap.registry.bots.push({
         id: "bot-local",
         name: "로컬 봇",
@@ -4138,7 +4152,6 @@ async function main() {
       state.bootstrap.recent_page.messages = [];
       state.bootstrap.approvals = [];
       state.bootstrap.routines = [];
-      state.bootstrap.providers.forEach((provider) => { provider.autogen_provider = "claude"; });
     }
     window.__TEST_STATE__ = state;
     const reservedBotIds = () => [...new Set([
@@ -4273,6 +4286,12 @@ async function main() {
             state.endpointKeys.add(args.bot_id);
             return null;
           }
+          case "bots_saved_api_key_present": {
+            const connection = (state.bootstrap.saved_api_connections ?? []).find(
+              (row) => row.id === args.saved_api_id && row.api_style === "openai_compatible",
+            );
+            return Boolean(connection && (connection.has_api_key || state.lazySavedKeys?.has(args.saved_api_id)));
+          }
           case "bots_copy_saved_api_key": {
             if (hand !== "person") throw "human_hand_required";
             state.keyCalls.push({ cmd, bot_id: args.bot_id, saved_api_id: args.saved_api_id, hand, names: Object.keys(args) });
@@ -4281,7 +4300,9 @@ async function main() {
               state.nextCopyError = null;
               throw failure;
             }
-            const connection = (state.bootstrap.saved_api_connections ?? []).find((row) => row.id === args.saved_api_id && row.has_api_key);
+            const connection = (state.bootstrap.saved_api_connections ?? []).find(
+              (row) => row.id === args.saved_api_id && row.has_api_key && row.api_style === "openai_compatible",
+            );
             if (!connection) throw "saved_connection_missing";
             const url = state.bootstrap.registry.bots.find((bot) => bot.id === args.bot_id)?.custom_endpoint?.base_url ?? "";
             if (url.trim().replace(/\/+$/, "") !== connection.base_url.replace(/\/+$/, "")) throw "saved_key_other_address";

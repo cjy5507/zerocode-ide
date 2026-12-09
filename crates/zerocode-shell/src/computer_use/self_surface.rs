@@ -289,6 +289,7 @@ pub(crate) const AGENT_ALLOWED_SENSITIVE: &[&str] = &[
     // Whether a keychain keeps router keys, which accounts stand, what they
     // used, and whether their logins still hold: reads.
     "api_router_keys_kept",
+    "bots_saved_api_key_present",
     "antigravity_accounts",
     "antigravity_account_usage",
     "antigravity_login_status",

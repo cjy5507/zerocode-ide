@@ -97,8 +97,6 @@ pub(crate) struct BotProviderMeta {
     pub(crate) runnable: bool,
     /// Absence of an active account row also rules out a system login.
     pub(crate) reports_system_login: bool,
-    /// Which provider drafts a bot when this provider is the form's preference.
-    pub(crate) autogen_provider: Option<BotProvider>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -479,12 +477,7 @@ pub(crate) fn ensure_runnable_provider(provider: BotProvider) -> Result<(), Stri
     }
 }
 
-pub(crate) fn collect_providers(
-    default_agent: Option<&str>,
-    accounts: &[BotAccountOption],
-    lineup: &HashMap<String, Vec<BotLineupModel>>,
-    installed: impl Fn(&str) -> Option<String>,
-) -> Vec<BotProviderMeta> {
+pub(crate) fn collect_providers() -> Vec<BotProviderMeta> {
     RUNNABLE_PROVIDERS
         .into_iter()
         .map(|provider| BotProviderMeta {
@@ -495,14 +488,6 @@ pub(crate) fn collect_providers(
             requires_slot_serialization: provider.requires_slot_serialization(),
             runnable: true,
             reports_system_login: provider_reports_system_login(provider),
-            autogen_provider: resolve_autogen_main_route(
-                default_agent,
-                Some(provider),
-                accounts,
-                lineup,
-                &installed,
-            )
-            .map(|route| route.provider),
         })
         .collect()
 }
@@ -576,9 +561,14 @@ fn saved_api_rows(root: &serde_json::Value) -> Vec<SavedApiRow> {
             if requires_key && entry.auth_env.trim().is_empty() {
                 return None;
             }
+            let has_user_agent = row
+                .get("user_agent")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|agent| !agent.trim().is_empty());
             let plain = metadata.auth.header == "Authorization"
                 && metadata.auth.scheme.as_deref() == Some("Bearer")
                 && entry.client_fingerprint.is_none()
+                && !has_user_agent
                 && entry
                     .headers
                     .as_ref()
@@ -636,6 +626,43 @@ pub(crate) fn collect_saved_api_connections(
                 .collect(),
         })
         .collect()
+}
+
+/// Reads only process environment variables (`!is_router_env`); skips OS keychain
+/// probes so initial bootstrap and context refreshes never stall on a locked keychain.
+pub(crate) struct EnvOnlyRouterKeys;
+
+impl api_routers::RouterKeys for EnvOnlyRouterKeys {
+    fn read(&self, _service: &str) -> Result<Option<String>, api_routers::RouterRefusal> {
+        Ok(None)
+    }
+
+    fn write(&self, _service: &str, _secret: &str) -> Result<(), api_routers::RouterRefusal> {
+        Err(api_routers::RouterRefusal::from(
+            "keychain skipped".to_string(),
+        ))
+    }
+
+    fn delete(&self, _service: &str) -> Result<(), api_routers::RouterRefusal> {
+        Ok(())
+    }
+}
+
+/// Probes whether a single chosen saved API connection has a key stored. Never returns the key,
+/// and skips connections whose `api_style` a bot endpoint cannot talk to (`"other"`).
+pub(crate) fn saved_api_key_present(
+    saved_api_id: &str,
+    root: &serde_json::Value,
+    keys: &dyn api_routers::RouterKeys,
+) -> bool {
+    saved_api_rows(root)
+        .into_iter()
+        .find(|row| {
+            row.id == saved_api_id
+                && row.requires_key
+                && row.api_style == API_STYLE_OPENAI_COMPATIBLE
+        })
+        .is_some_and(|row| saved_key_of(&row.entry, keys).is_some())
 }
 
 /// zo's settings as the IDE's connections are read from them; nothing when there is no file to read.
@@ -834,26 +861,14 @@ fn collect_shared_context(state: &AppState, registry: &BotRegistry) -> BotsShare
     let accounts = collect_accounts(state.config_root(), state.local_data_root(), &settings);
     let lineup = collect_lineup();
     let agents = scm_runtime::detected_agents_past_shims();
-    let providers = collect_providers(
-        settings.default_agent.agent_id(),
-        &accounts,
-        &lineup,
-        |agent| {
-            agents
-                .iter()
-                .find(|row| row.id == agent && row.installed)
-                .and_then(|row| row.found_as.clone())
-        },
-    );
+    let providers = collect_providers();
     BotsSharedContext {
         reserved_bot_ids,
         accounts,
         providers,
         external_providers: collect_external_providers(&agents),
         saved_api_connections: saved_connections_root()
-            .map(|root| {
-                collect_saved_api_connections(&root, &api_routers::Keychain::of_this_machine())
-            })
+            .map(|root| collect_saved_api_connections(&root, &EnvOnlyRouterKeys))
             .unwrap_or_default(),
         oauth_connections: collect_oauth_connections(settings.google_account_email),
         lineup,
@@ -1629,7 +1644,11 @@ pub(crate) fn copy_saved_api_key(
 ) -> Result<(), String> {
     let row = saved_api_rows(root)
         .into_iter()
-        .find(|row| row.id == saved_api_id && row.requires_key)
+        .find(|row| {
+            row.id == saved_api_id
+                && row.requires_key
+                && row.api_style == API_STYLE_OPENAI_COMPATIBLE
+        })
         .ok_or_else(|| "saved_connection_missing".to_string())?;
     let registry = load_registry(config_root)?;
     let endpoint = registry
@@ -1643,6 +1662,22 @@ pub(crate) fn copy_saved_api_key(
     let key =
         saved_key_of(&row.entry, keys).ok_or_else(|| "saved_connection_key_missing".to_string())?;
     save_endpoint_api_key(config_root, bot_id, key.to_string())
+}
+
+/// Probes whether one chosen saved API connection has a key stored. Never returns the key.
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) async fn bots_saved_api_key_present(saved_api_id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(saved_connections_root().is_some_and(|root| {
+            saved_api_key_present(
+                &saved_api_id,
+                &root,
+                &api_routers::Keychain::of_this_machine(),
+            )
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Keeps for an endpoint bot the key the IDE saved with one of its API connections. Only the person's own press

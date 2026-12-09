@@ -38302,9 +38302,16 @@ mod bot_turns {
         )
         .expect("write role and memory");
         let input = "안녕하세요";
-        let (prompt, ..) =
-            compile_prompt_for_bot(root.path(), "ch-review", &bots, "bot-lead", input, false, None)
-                .expect("compile turn prompt");
+        let (prompt, ..) = compile_prompt_for_bot(
+            root.path(),
+            "ch-review",
+            &bots,
+            "bot-lead",
+            input,
+            false,
+            None,
+        )
+        .expect("compile turn prompt");
 
         // The static prefix is the role document's bytes, first and whole, and
         // a compile writes neither ROLE.md nor MEMORY.md.
@@ -38364,9 +38371,30 @@ mod bot_turns {
         let (topic, asked) = ("Which launch comes first", "What ships first?");
         // The chair, each member after it, then the chair's conclusion: four turns.
         let turns = [
-            (0, DiscussionRole::Speak { index: 1, of: 3, may_pass: false }),
-            (1, DiscussionRole::Speak { index: 2, of: 3, may_pass: false }),
-            (2, DiscussionRole::Speak { index: 3, of: 3, may_pass: false }),
+            (
+                0,
+                DiscussionRole::Speak {
+                    index: 1,
+                    of: 3,
+                    may_pass: false,
+                },
+            ),
+            (
+                1,
+                DiscussionRole::Speak {
+                    index: 2,
+                    of: 3,
+                    may_pass: false,
+                },
+            ),
+            (
+                2,
+                DiscussionRole::Speak {
+                    index: 3,
+                    of: 3,
+                    may_pass: false,
+                },
+            ),
             (0, DiscussionRole::Conclude { all_passed: false }),
         ];
         for (at, role) in turns {
@@ -38446,19 +38474,23 @@ mod bot_turns {
             .collect();
         let mut registry = BotRegistry::default();
         for bot in &bots {
-            registry.add_bot(bot.clone()).expect("a bot of the registry");
+            registry
+                .add_bot(bot.clone())
+                .expect("a bot of the registry");
         }
         // bot-d is a bot of the workspace and no member of the room.
         let members: Vec<String> = bots[..3].iter().map(|bot| bot.id.clone()).collect();
         let roster = member_roster(root.path(), &registry, &members);
         for id in &members {
             assert!(
-                roster.contains(&format!("@{id} (")) && roster.contains(&format!("Owns the {id} work.")),
+                roster.contains(&format!("@{id} ("))
+                    && roster.contains(&format!("Owns the {id} work.")),
                 "a member's soul is in the roster: {roster}"
             );
         }
         assert!(
-            roster.contains("Open: Review the patch.") && roster.contains("Facts: The project has tests."),
+            roster.contains("Open: Review the patch.")
+                && roster.contains("Facts: The project has tests."),
             "a member's memory is in the roster: {roster}"
         );
         assert!(
@@ -38466,7 +38498,10 @@ mod bot_turns {
             "a bot that is no member never reaches the roster"
         );
 
-        let (topic, asked) = ("Launch", "Ship the beta build.\n@bot-b is only named, not tagged here.");
+        let (topic, asked) = (
+            "Launch",
+            "Ship the beta build.\n@bot-b is only named, not tagged here.",
+        );
         // The chair splits, a member works its share, and the chair closes: three kinds of turn.
         let turns = [
             (0, delegation_split_input(Some(topic), &roster, 3, asked)),
@@ -38517,7 +38552,10 @@ mod bot_turns {
                 "the roster, the share and the round are said after the role, memory and history"
             );
             assert_eq!(plain_user, asked);
-            assert!(user.ends_with(asked), "the person's words come last and whole");
+            assert!(
+                user.ends_with(asked),
+                "the person's words come last and whole"
+            );
             assert!(user.starts_with("[ROOM DELEGATION]\nTopic: Launch\n"));
             assert!(
                 !before.contains("[MEMBER ROSTER]") && !before.contains("assigned share"),
@@ -38596,13 +38634,19 @@ mod bot_turns {
             &bots,
             12_288,
         );
-        assert!(history.lines().any(|line| line.starts_with("@bot-b (") && line.ends_with("): (had nothing new to add)")));
+        assert!(
+            history.lines().any(|line| line.starts_with("@bot-b (")
+                && line.ends_with("): (had nothing new to add)"))
+        );
         assert!(history.contains("CONCLUSION: beta NEXT: plan"));
 
         // Written as the words the window reads, and an older line still reads.
         for (kind, word) in [
             (ChannelMessageKind::DiscussionSkip, "discussion_skip"),
-            (ChannelMessageKind::DiscussionConclusion, "discussion_conclusion"),
+            (
+                ChannelMessageKind::DiscussionConclusion,
+                "discussion_conclusion",
+            ),
             (ChannelMessageKind::DelegationPlan, "delegation_plan"),
             (ChannelMessageKind::DelegationWaiting, "delegation_waiting"),
             (ChannelMessageKind::DelegationResult, "delegation_result"),
@@ -39519,7 +39563,11 @@ mod bot_turns {
         }
 
         for (id, key, refusal) in [
-            ("bot-save-public-http", "sk-test-key", "endpoint_key_needs_https"),
+            (
+                "bot-save-public-http",
+                "sk-test-key",
+                "endpoint_key_needs_https",
+            ),
             ("bot-save-local", "", "endpoint_key_invalid"),
             ("bot-save-local", "  \n", "endpoint_key_invalid"),
             ("bot-save-local", "sk test", "endpoint_key_invalid"),
@@ -39530,7 +39578,11 @@ mod bot_turns {
                 Err(refusal.to_string()),
                 "{id} {key:?}"
             );
-            assert_eq!(has_bot_endpoint_api_key(id), Ok(false), "{id} kept a key it refused");
+            assert_eq!(
+                has_bot_endpoint_api_key(id),
+                Ok(false),
+                "{id} kept a key it refused"
+            );
         }
         for id in ["bot-save-account", "bot-save-nobody"] {
             assert!(save_endpoint_api_key(root.path(), id, "sk-test-key".to_string()).is_err());
@@ -39575,9 +39627,7 @@ mod bot_turns {
     /// account bot's edit touches no key.
     #[test]
     fn a_key_goes_with_its_endpoint_and_with_nothing_else() {
-        use crate::bot_endpoint_keychain::{
-            has_bot_endpoint_api_key, save_bot_endpoint_api_key,
-        };
+        use crate::bot_endpoint_keychain::{has_bot_endpoint_api_key, save_bot_endpoint_api_key};
         use crate::cmd::bots::settle_endpoint_key;
         use zeroize::Zeroizing;
 
@@ -39592,7 +39642,11 @@ mod bot_turns {
 
         // A new endpoint bot starts without what an earlier bot of that ID left.
         keep_a_key(id);
-        settle_endpoint_key(local.path(), None, &endpoint_bot(id, "http://127.0.0.1:11434/v1"));
+        settle_endpoint_key(
+            local.path(),
+            None,
+            &endpoint_bot(id, "http://127.0.0.1:11434/v1"),
+        );
         assert!(!has_key(id));
 
         // A new account bot touches no key.
@@ -39607,7 +39661,11 @@ mod bot_turns {
             assert!(has_key(id), "{same_host}");
         }
         // Another host or another port: it goes.
-        for moved in ["http://127.0.0.1:11435/v1", "http://localhost:11434/v1", "https://models.example.com/v1"] {
+        for moved in [
+            "http://127.0.0.1:11435/v1",
+            "http://localhost:11434/v1",
+            "https://models.example.com/v1",
+        ] {
             keep_a_key(id);
             settle_endpoint_key(local.path(), Some(&before), &endpoint_bot(id, moved));
             assert!(!has_key(id), "{moved}");
@@ -39670,7 +39728,10 @@ mod bot_turns {
         }
         let account = bot("bot-acct", BotProvider::Codex, None, None);
         assert_eq!(
-            refuse_address_for_saved_key(|| panic!("asked the keychain about an account bot"), &account),
+            refuse_address_for_saved_key(
+                || panic!("asked the keychain about an account bot"),
+                &account
+            ),
             Ok(())
         );
     }
@@ -39726,7 +39787,8 @@ mod bot_turns {
         let root = tempfile::tempdir().expect("temp config");
         let bot = endpoint_bot("bot-local", "http://127.0.0.1:11434/v1");
         for agent in ["codex", "claude", "zo"] {
-            let refused = bot_launch_env(root.path(), &bot, agent).expect_err("an endpoint bot has no account");
+            let refused = bot_launch_env(root.path(), &bot, agent)
+                .expect_err("an endpoint bot has no account");
             assert!(refused.contains("its own endpoint"), "{agent}: {refused}");
         }
         assert_eq!(
@@ -39746,7 +39808,9 @@ mod bot_turns {
             PersonReply, WireEnd, WireStop, WireTurnPort, drive_wire_turn, pick_wire_option,
             wait_for_person,
         };
-        use crate::wire_runtime::{WireAsk, WireLive, WireLog, WireOption, WireQuestion, WireQuestionOption};
+        use crate::wire_runtime::{
+            WireAsk, WireLive, WireLog, WireOption, WireQuestion, WireQuestionOption,
+        };
         use std::cell::{Cell, RefCell};
         use std::collections::VecDeque;
         use std::time::{Duration, Instant};
@@ -39972,7 +40036,8 @@ mod bot_turns {
             }
 
             fn rest(&self) {
-                self.elapsed.set(self.elapsed.get() + Duration::from_millis(50));
+                self.elapsed
+                    .set(self.elapsed.get() + Duration::from_millis(50));
             }
         }
 
@@ -40036,21 +40101,38 @@ mod bot_turns {
             assert_eq!(pick(&kindless, true).as_deref(), Some("allow"));
             assert_eq!(pick(&kindless, false).as_deref(), Some("deny"));
             for id in ["accept", "allow_once", "turn"] {
-                assert_eq!(pick(&approval_ask(4, &[(id, "")]), true).as_deref(), Some(id));
+                assert_eq!(
+                    pick(&approval_ask(4, &[(id, "")]), true).as_deref(),
+                    Some(id)
+                );
             }
             for id in ["decline", "reject_once"] {
-                assert_eq!(pick(&approval_ask(5, &[(id, "")]), false).as_deref(), Some(id));
+                assert_eq!(
+                    pick(&approval_ask(5, &[(id, "")]), false).as_deref(),
+                    Some(id)
+                );
             }
 
             // Only the wide choices on offer: nothing is picked, and nothing is guessed.
             let only_wide = approval_ask(
                 6,
-                &[("allow_always", "allow_always"), ("reject_always", "reject_always")],
+                &[
+                    ("allow_always", "allow_always"),
+                    ("reject_always", "reject_always"),
+                ],
             );
             assert_eq!(pick(&only_wide, true), None);
             assert_eq!(pick(&only_wide, false), None);
-            assert_eq!(pick(&approval_ask(7, &[]), true), None, "no options, no guessed `allow`");
-            assert_eq!(pick(&approval_ask(8, &[]), false), None, "no options, no guessed `deny`");
+            assert_eq!(
+                pick(&approval_ask(7, &[]), true),
+                None,
+                "no options, no guessed `allow`"
+            );
+            assert_eq!(
+                pick(&approval_ask(8, &[]), false),
+                None,
+                "no options, no guessed `deny`"
+            );
             // A kind this window does not know is not an allow, whatever its id says.
             assert_eq!(pick(&approval_ask(9, &[("allow", "allow")]), true), None);
         }
@@ -40091,7 +40173,10 @@ mod bot_turns {
         fn an_allow_with_only_a_wider_allow_on_offer_allows_nothing() {
             let ask = approval_ask(
                 1,
-                &[("allow_always", "allow_always"), ("reject_always", "reject_always")],
+                &[
+                    ("allow_always", "allow_always"),
+                    ("reject_always", "reject_always"),
+                ],
             );
             let mut first = scene("working");
             first.asks = vec![ask];
@@ -40102,8 +40187,15 @@ mod bot_turns {
             assert_eq!(stopped_by(drive(&wire)), WireStop::NoOneTimeAllow);
             let answered = wire.answers.borrow();
             assert_eq!(answered.len(), 1);
-            assert_eq!(answered[0].option, None, "no option of the wire's was taken");
-            assert_eq!(wire.interrupts.get(), 1, "and the turn is ended, not left waiting");
+            assert_eq!(
+                answered[0].option, None,
+                "no option of the wire's was taken"
+            );
+            assert_eq!(
+                wire.interrupts.get(),
+                1,
+                "and the turn is ended, not left waiting"
+            );
         }
 
         #[test]
@@ -40117,10 +40209,19 @@ mod bot_turns {
                 vec![first, done],
                 vec![(Duration::ZERO, PersonReply::Denied)],
             );
-            assert_eq!(finished_answer(drive(&wire)), "Understood, I will not run it.");
+            assert_eq!(
+                finished_answer(drive(&wire)),
+                "Understood, I will not run it."
+            );
             let answered = wire.answers.borrow();
-            assert_eq!(answered[0].option, None, "the wire's default decline, not `reject_always`");
-            assert_eq!(answered[0].note.as_deref(), Some("Denied by user in ZeroCode Bots"));
+            assert_eq!(
+                answered[0].option, None,
+                "the wire's default decline, not `reject_always`"
+            );
+            assert_eq!(
+                answered[0].note.as_deref(),
+                Some("Denied by user in ZeroCode Bots")
+            );
         }
 
         #[test]
@@ -40152,10 +40253,16 @@ mod bot_turns {
             first.asks = vec![question_ask(8)];
             let mut done = scene("idle");
             done.turns = vec![said("No colour, then.")];
-            let wire = ScriptedWire::new(vec![first, done], vec![(Duration::ZERO, PersonReply::Denied)]);
+            let wire = ScriptedWire::new(
+                vec![first, done],
+                vec![(Duration::ZERO, PersonReply::Denied)],
+            );
             assert_eq!(finished_answer(drive(&wire)), "No colour, then.");
             let answered = wire.answers.borrow();
-            assert_eq!((answered[0].option.as_deref(), answered[0].answers.len()), (None, 0));
+            assert_eq!(
+                (answered[0].option.as_deref(), answered[0].answers.len()),
+                (None, 0)
+            );
         }
 
         #[test]
@@ -40178,7 +40285,9 @@ mod bot_turns {
             // The turn's own clock is still real: a wire that never ends is cut at 120 s of running.
             let wire = ScriptedWire::new(vec![scene("working")], Vec::new());
             assert_eq!(stopped_by(drive(&wire)), WireStop::TimedOut { secs: 120 });
-            assert!(wire.elapsed.get() >= LIMIT && wire.elapsed.get() < LIMIT + Duration::from_secs(1));
+            assert!(
+                wire.elapsed.get() >= LIMIT && wire.elapsed.get() < LIMIT + Duration::from_secs(1)
+            );
             assert_eq!(wire.interrupts.get(), 1);
 
             // The wait is not counted, and what runs after it is: 121 s on the card
@@ -40190,7 +40299,8 @@ mod bot_turns {
             assert_eq!(stopped_by(drive(&wire)), WireStop::TimedOut { secs: 120 });
             assert!(
                 wire.elapsed.get() >= Duration::from_secs(121) + LIMIT
-                    && wire.elapsed.get() < Duration::from_secs(121) + LIMIT + Duration::from_secs(1),
+                    && wire.elapsed.get()
+                        < Duration::from_secs(121) + LIMIT + Duration::from_secs(1),
                 "{:?}",
                 wire.elapsed.get()
             );
@@ -40205,10 +40315,16 @@ mod bot_turns {
                 vec![asking.clone()],
                 vec![(Duration::from_secs(300), PersonReply::Unanswered)],
             );
-            assert_eq!(stopped_by(drive(&wire)), WireStop::CardTimedOut { secs: 300 });
+            assert_eq!(
+                stopped_by(drive(&wire)),
+                WireStop::CardTimedOut { secs: 300 }
+            );
             assert_eq!(wire.interrupts.get(), 1);
 
-            let wire = ScriptedWire::new(vec![asking], vec![(Duration::ZERO, PersonReply::TakeControl)]);
+            let wire = ScriptedWire::new(
+                vec![asking],
+                vec![(Duration::ZERO, PersonReply::TakeControl)],
+            );
             assert!(matches!(drive(&wire), Ok(WireEnd::TakenOver)));
             assert_eq!(wire.interrupts.get(), 1);
         }
@@ -40286,8 +40402,18 @@ mod bot_turns {
             let root = tempfile::tempdir().expect("temp config");
             let rt = BotsRuntime::default();
             rt.hydrate_human_queue(root.path()).expect("queue");
-            let lead = super::bot("bot-lead", zerocode_core::bots::BotProvider::Codex, Some("profile-a"), None);
-            let other = super::bot("bot-other", zerocode_core::bots::BotProvider::Codex, Some("profile-a"), None);
+            let lead = super::bot(
+                "bot-lead",
+                zerocode_core::bots::BotProvider::Codex,
+                Some("profile-a"),
+                None,
+            );
+            let other = super::bot(
+                "bot-other",
+                zerocode_core::bots::BotProvider::Codex,
+                Some("profile-a"),
+                None,
+            );
             let admission = rt
                 .begin_human_turn(TurnHand::Person, "ch-review", &lead, 1_000)
                 .expect("admitted");
@@ -40336,7 +40462,11 @@ mod bot_turns {
                 });
                 // The card is up and the turn waits on it.
                 for _ in 0..500 {
-                    if rt.approvals_snapshot().iter().any(|card| card.status == "pending") {
+                    if rt
+                        .approvals_snapshot()
+                        .iter()
+                        .any(|card| card.status == "pending")
+                    {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
@@ -40382,8 +40512,13 @@ mod bot_turns {
             rt.finish_turn("bot-lead", BotMood::Idle);
             rt.finish_relay_window("ch-review", admission.generation);
             assert!(
-                rt.start_relay_after_turn("ch-review", admission.generation, 2_000, Default::default())
-                    .is_none(),
+                rt.start_relay_after_turn(
+                    "ch-review",
+                    admission.generation,
+                    2_000,
+                    Default::default()
+                )
+                .is_none(),
                 "no peer is asked to carry on"
             );
             assert!(!rt.queued_human_message_is_ready("bot-lead"));
@@ -40479,12 +40614,7 @@ mod bots_shared_context {
 
     #[test]
     fn providers_report_their_wire_capabilities() {
-        let providers = collect_providers(
-            Some("claude"),
-            &[],
-            &std::collections::HashMap::new(),
-            |agent| Some(agent.to_string()),
-        );
+        let providers = collect_providers();
         let [codex, claude, antigravity, endpoint] = providers.as_slice() else {
             panic!("expected the four runnable providers")
         };
@@ -40503,11 +40633,6 @@ mod bots_shared_context {
         assert!(!endpoint.supports_effort && !endpoint.supports_multiplexing);
         assert!(!endpoint.requires_slot_serialization && !endpoint.reports_system_login);
         assert!(providers.iter().all(|meta| meta.runnable));
-        assert!(
-            providers
-                .iter()
-                .all(|meta| meta.autogen_provider == Some(BotProvider::Claude))
-        );
     }
 
     #[test]
@@ -40554,8 +40679,7 @@ mod bots_shared_context {
             updated_at: 0,
         };
         let accounts = collect_account_options(&claude, &codex, &[antigravity]);
-        let providers =
-            collect_providers(None, &accounts, &std::collections::HashMap::new(), |_| None);
+        let providers = collect_providers();
         for meta in providers {
             let rows: Vec<_> = accounts
                 .iter()
@@ -40991,8 +41115,9 @@ mod bots_providers {
     };
     use crate::bots_store::save_registry;
     use crate::cmd::bots::{
-        collect_external_providers, collect_providers, collect_saved_api_connections,
-        copy_saved_api_key, ensure_runnable_provider,
+        EnvOnlyRouterKeys, collect_external_providers, collect_providers,
+        collect_saved_api_connections, copy_saved_api_key, ensure_runnable_provider,
+        saved_api_key_present,
     };
     use serde_json::json;
     use zerocode_core::agent::AgentKind;
@@ -41018,7 +41143,7 @@ mod bots_providers {
 
     #[test]
     fn the_forms_providers_are_the_four_a_bot_runs_on_and_acp_is_refused() {
-        let providers = collect_providers(None, &[], &HashMap::new(), |_| None);
+        let providers = collect_providers();
         assert_eq!(
             providers
                 .iter()
@@ -41185,6 +41310,9 @@ mod bots_providers {
                 {"name": "Plain HTTP", "base_url": "http://models.example.com/v1",
                  "models": ["plain-model"], "requires_auth": true,
                  "auth_env": "ZEROCODE_ROUTER_PLAIN"},
+                {"name": "User agent only", "base_url": "https://ua.example.com/v1",
+                 "models": ["ua-model"], "requires_auth": true,
+                 "auth_env": "ZEROCODE_ROUTER_UA", "user_agent": "custom-client/1.0"},
                 {"name": 5, "base_url": "https://broken.example.com/v1"}
             ]
         })
@@ -41196,6 +41324,7 @@ mod bots_providers {
             ("ZEROCODE_ROUTER_ACME", SECRET),
             ("ZEROCODE_ROUTER_PLAIN", PLAIN_SECRET),
             ("ZEROCODE_ROUTER_CLIENT", "sk-client-fixture-secret-789"),
+            ("ZEROCODE_ROUTER_UA", "sk-ua-fixture-secret-000"),
         ] {
             keys.write(&router_keychain_service_for_env(variable), key)
                 .expect("a held key");
@@ -41250,6 +41379,12 @@ mod bots_providers {
                     "http://models.example.com/v1",
                     true,
                     "openai_compatible"
+                ),
+                (
+                    "User agent only",
+                    "https://ua.example.com/v1",
+                    true,
+                    "other"
                 ),
             ],
             "a sign-in the IDE keeps elsewhere and a row that is no connection are left out"
@@ -41330,7 +41465,8 @@ mod bots_providers {
                 .expect("the IDE's own id")
                 .id
         };
-        let (acme, local, login, nokey, plain) = (id_of(0), id_of(1), id_of(2), id_of(3), id_of(5));
+        let (acme, local, login, nokey, client, plain) =
+            (id_of(0), id_of(1), id_of(2), id_of(3), id_of(4), id_of(5));
         let config = tempfile::tempdir().expect("config");
         let mut registry = BotRegistry::default();
         for (id, address) in [
@@ -41340,6 +41476,7 @@ mod bots_providers {
             ("bot-copy-http", "http://models.example.com/v1"),
             ("bot-copy-nokey", "https://nokey.example.com/v1"),
             ("bot-copy-local", "http://localhost:11434/v1"),
+            ("bot-copy-client", "https://client.example.com/v1"),
         ] {
             registry.add_bot(endpoint_bot(id, address)).expect("added");
         }
@@ -41370,6 +41507,7 @@ mod bots_providers {
             ("bot-copy-nokey", &nokey, "saved_connection_key_missing"),
             ("bot-copy-local", &local, "saved_connection_missing"),
             ("bot-copy-same", &login, "saved_connection_missing"),
+            ("bot-copy-client", &client, "saved_connection_missing"),
         ] {
             assert_eq!(
                 copy(bot, connection),
@@ -41396,6 +41534,36 @@ mod bots_providers {
             keys.held(&router_keychain_service_for_env("ZEROCODE_ROUTER_ACME"))
                 .as_deref(),
             Some(SECRET)
+        );
+    }
+
+    #[test]
+    fn saved_api_key_present_probes_one_supported_connection_without_bootstrap_keychain_reads() {
+        let root = saved_root();
+        let keys = held();
+        let id_of = |position: usize| {
+            judgment_provider::connections::metadata(&root["providers"][position])
+                .expect("the IDE's own id")
+                .id
+        };
+        let (acme, local, nokey, client, ua) = (id_of(0), id_of(1), id_of(3), id_of(4), id_of(6));
+        let listed = collect_saved_api_connections(&root, &EnvOnlyRouterKeys);
+        assert!(listed.iter().all(|row| !row.has_api_key));
+
+        assert!(saved_api_key_present(&acme, &root, &keys));
+        assert!(!saved_api_key_present(&local, &root, &keys));
+        assert!(!saved_api_key_present(&nokey, &root, &keys));
+        assert!(!saved_api_key_present(&client, &root, &keys));
+        assert!(!saved_api_key_present(&ua, &root, &keys));
+
+        // Blank user_agent stays openai_compatible.
+        let blank_ua = json!({"providers": [
+            {"name": "Blank UA", "base_url": "https://blank-ua.example.com/v1",
+             "models": ["m"], "requires_auth": false, "user_agent": "  "}
+        ]});
+        assert_eq!(
+            collect_saved_api_connections(&blank_ua, &EnvOnlyRouterKeys)[0].api_style,
+            "openai_compatible"
         );
     }
 }
