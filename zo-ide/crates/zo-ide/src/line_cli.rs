@@ -1770,6 +1770,8 @@ mod tests {
         let line = Line::at(home.path());
         line.make().expect("folders");
         let machine = rules(&home.path().join(SLOTS_FOLDER));
+        // A turn is taken here, not through `run_job`, which makes the slots' folder.
+        std::fs::create_dir_all(&machine.slots).expect("the slots' folder");
         let first = Put { owner: Some("w-1".to_owned()), command: words(&["true"]), ..Put::default() };
         let (orphan, held) = put_to_run(&line, &first, cwd.path()).expect("put in");
         assert_eq!(line.job(&orphan.id).expect("its record").pid, Some(std::process::id()), "the record names the run");
@@ -1791,6 +1793,8 @@ mod tests {
     /// there finds the run's lock standing: the run takes the lock before it
     /// writes the record, so no look — the first one either — leaves the job
     /// of a run that stands to the minute a waiter is given to take its lock.
+    /// One run stands at a time, until the look has read its record: the test
+    /// holds one lock, not one for each run, beside the other tests' files.
     #[cfg(unix)]
     #[test]
     fn a_zo_line_runs_lock_stands_before_any_look_can_read_its_record() {
@@ -1800,38 +1804,34 @@ mod tests {
         let line = Line::at(home.path());
         line.make().expect("folders");
         let records = line.job_path("j-0").parent().expect("the records' folder").to_path_buf();
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // A look as quick as one gets: each record it finds, it asks at once whether its lock stands.
+        let (tell, told) = std::sync::mpsc::channel();
+        // A look as quick as one gets: each record it finds, it asks at once whether its lock stands, and says.
         let reader = {
-            let (line, done) = (line.clone(), std::sync::Arc::clone(&done));
+            let line = line.clone();
             std::thread::spawn(move || {
-                let (mut seen, mut unheld) = (std::collections::BTreeSet::new(), Vec::new());
-                loop {
-                    let last = done.load(Ordering::SeqCst);
+                let mut seen = std::collections::BTreeSet::new();
+                let until = Instant::now() + Duration::from_secs(30);
+                while seen.len() < PUTS && Instant::now() < until {
                     for path in std::fs::read_dir(&records).into_iter().flatten().filter_map(Result::ok).map(|entry| entry.path()) {
                         let id = path.file_stem().and_then(OsStr::to_str).unwrap_or_default().to_owned();
-                        if path.extension().is_some_and(|ext| ext == "json") && seen.insert(id.clone()) && !waiter_stands(&waiter_path(&line, &id)) {
-                            unheld.push(id);
+                        if path.extension().is_some_and(|ext| ext == "json") && seen.insert(id.clone()) {
+                            let stands = waiter_stands(&waiter_path(&line, &id));
+                            let _ = tell.send((id, stands));
                         }
-                    }
-                    if last {
-                        return (seen.len(), unheld);
                     }
                 }
             })
         };
         let each = Put { command: words(&["true"]), ..Put::default() };
-        // Each run's lock held to the test's end.
-        let _runs: Vec<(Job, File)> = (0..PUTS)
-            .map(|_| {
-                std::thread::sleep(Duration::from_millis(1));
-                put_to_run(&line, &each, cwd.path()).expect("put in")
-            })
-            .collect();
-        done.store(true, Ordering::SeqCst);
-        let (seen, unheld) = reader.join().expect("the reader");
-        assert_eq!(seen, PUTS, "the reader read every record");
-        assert!(unheld.is_empty(), "records read before their run held its lock: {unheld:?}");
+        for _ in 0..PUTS {
+            let (job, held) = put_to_run(&line, &each, cwd.path()).expect("put in");
+            let (id, stands) = told.recv_timeout(Duration::from_secs(10)).expect("the look read the record");
+            assert_eq!(id, job.id, "the look read the record just written");
+            assert!(stands, "the look read {id}'s record before its run held its lock");
+            // The run is done once the look has read its record.
+            drop(held);
+        }
+        reader.join().expect("the reader");
     }
 
     /// One code for an ended job, in its receipt and to every wait: 0 when it
