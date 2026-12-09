@@ -35,9 +35,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
+
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from replay_common import default_jev_dir, read_jsonl_rows
 
 # `BRANCHING_K` in `crates/zerocode-core/src/jev.rs`: how many candidates a
 # forked step tries. Carried so a seed made under another table is refused.
@@ -71,28 +76,12 @@ def default_sessions() -> Path:
 
 
 def default_ledger() -> Path:
-    home = os.environ.get("ZO_CONFIG_HOME") or os.environ.get("ZO_HOME") or str(Path.home() / ".zo")
-    return Path(home) / "jev" / EMULATOR_LEDGER
+    return default_jev_dir() / EMULATOR_LEDGER
 
 
 def read_rows(path: Path) -> list[dict]:
     """The file's JSON lines. A torn trailing line is skipped, never fatal."""
-    rows: list[dict] = []
-    try:
-        text = path.read_text(errors="replace")
-    except OSError:
-        return rows
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
+    return read_jsonl_rows(path, ignore_missing=True)
 
 
 def flag_value(argv: list, flag: str) -> str | None:

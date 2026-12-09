@@ -32,6 +32,12 @@ import sys
 import time
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from replay_common import find_ledgers, read_jsonl_rows
+
 # `CHALLENGER.ledger` in `crates/zerocode-core/src/jev.rs`: the seat's file.
 LEDGER_FILE = "challenger.jsonl"
 
@@ -46,34 +52,20 @@ AT_KEY = "at"
 
 def ledgers(roots: list[Path]) -> list[Path]:
     """Every challenger ledger under `<root>/*/state/<LEDGER_DIR>/`."""
-    found = []
+    found: list[Path] = []
     for root in roots:
-        if not root.is_dir():
-            continue
-        for project in sorted(root.iterdir()):
-            path = project / "state" / LEDGER_DIR / LEDGER_FILE
-            if path.is_file():
-                found.append(path)
+        found.extend(find_ledgers(root, LEDGER_FILE, ledger_dir=("state", LEDGER_DIR)))
     return found
 
 
 def rows_until(path: Path, until_ms: int) -> list[dict]:
     """The ledger's rows written at or before `until_ms`, oldest first; a line
     that does not parse, or names no clock, is skipped."""
-    kept = []
-    with path.open(encoding="utf-8") as text:
-        for line in text:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            at = row.get(AT_KEY) if isinstance(row, dict) else None
-            if isinstance(at, int) and at <= until_ms:
-                kept.append(row)
-    return kept
+    return [
+        row
+        for row in read_jsonl_rows(path, ignore_missing=False)
+        if isinstance(row.get(AT_KEY), int) and row[AT_KEY] <= until_ms
+    ]
 
 
 def main() -> int:

@@ -50,6 +50,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from replay_common import read_jsonl_rows
+
 # `NOTIFY_LABEL_WINDOW_MS` in `crates/zerocode-core/src/jev.rs`: the minute
 # after a ring inside which the person's hand is the ring's label.
 LABEL_WINDOW_MS = 60 * 1_000
@@ -91,19 +97,7 @@ def parse_ms(stamp: str | None) -> int | None:
 
 def read_rows(path: Path) -> list[dict]:
     """The transcript's records. A torn trailing line is skipped, never fatal."""
-    rows = []
-    with path.open(errors="replace") as held:
-        for line in held:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(row, dict):
-                rows.append(row)
-    return rows
+    return read_jsonl_rows(path, ignore_missing=False)
 
 
 def text_of(row: dict) -> str | None:

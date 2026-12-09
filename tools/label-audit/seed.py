@@ -39,6 +39,12 @@ import re
 import sys
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parents[1])
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from replay_common import read_jsonl_rows
+
 # The window's seats' ledger folder under the zo home
 # (`zerocode_core::jev::count::REQUESTS_DIR`).
 WINDOW_LEDGERS = "jev"
@@ -60,19 +66,7 @@ def read_rows(path: Path) -> list[dict]:
     """A ledger's rows, oldest first, skipping a line that does not parse — a
     half-written last line is a crash's leftover, not a reason to refuse the
     rest."""
-    rows = []
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return rows
-    for line in text.splitlines():
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-    return rows
+    return read_jsonl_rows(path, ignore_missing=True)
 
 
 def ledgers(zo_home: Path) -> dict[str, dict[str, list[dict]]]:
