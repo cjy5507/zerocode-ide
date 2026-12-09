@@ -1849,14 +1849,15 @@ pub(crate) fn discussion_hops(
 /// plan gave work, with its share, then the chair's result. Every one of them is
 /// the person's request being worked, so none is "triggered by" a bot: a chair
 /// that gave itself a share, or closes right after one, is not skipped as a bot
-/// answering itself.
+/// answering itself. The person's words are handed on whole, however long: they
+/// are not a peer's reply, so the bound a relay puts on a reply does not apply.
 pub(crate) fn delegation_hops(
     chair: &str,
     plan: &DelegationPlan,
     person_text: &str,
     reply_to_seq: u64,
 ) -> VecDeque<PendingRelayHop> {
-    let source = bounded_relay_text(person_text);
+    let source = person_text;
     let of = u8::try_from(plan.assigned().count()).unwrap_or(u8::MAX);
     let hop = |bot_id: &str, role: DiscussionRole, share: Option<&str>| PendingRelayHop {
         bot_id: bot_id.to_string(),
@@ -5566,6 +5567,38 @@ mod tests {
                 .is_err()
         );
         drop(window);
+    }
+
+    #[test]
+    fn every_turn_after_the_split_is_handed_the_persons_words_whole_however_long() {
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        let long = format!(
+            "{}\n끝까지 읽어야 하는 마지막 줄",
+            "가".repeat(MAX_PEER_REPLY_CHARS + 500)
+        );
+        let plan = zerocode_core::bots::parse_delegation_plan(
+            "DELEGATE:\nbot-b: Draft\nbot-c: Review",
+            &members,
+        )
+        .expect("a clean plan");
+        let hops = delegation_hops("bot-a", &plan, &long, PLAN_SEQ);
+        assert_eq!(hops.len(), 3, "two shares and the result");
+        for hop in &hops {
+            assert_eq!(
+                hop.source_text, long,
+                "{}: the person's words, whole",
+                hop.bot_id
+            );
+            assert_eq!(hop.triggered_by_bot_id, "person");
+            assert_eq!(hop.reply_to_seq, PLAN_SEQ);
+        }
+        // The discussion's relay hops keep the bound a peer's words have.
+        let bounded = discussion_hops(&members, &long, 1, false);
+        assert!(
+            bounded
+                .iter()
+                .all(|hop| hop.source_text.chars().count() == MAX_PEER_REPLY_CHARS)
+        );
     }
 
     #[test]

@@ -1739,6 +1739,10 @@ fn a_rooms_delegation_runs_on_the_one_guard_and_hands_each_member_data_not_a_gra
         "the delegation's window is the guard's own"
     );
     assert_eq!(runtime.matches("fn run_relay_window(").count(), 1);
+    assert!(
+        !block_after(&runtime, "pub(crate) fn delegation_hops(").contains("bounded_relay_text("),
+        "the person's words reach each member whole: the bound on a peer's reply is not theirs"
+    );
     let stop = block_after(&runtime, "pub(crate) fn cancel_turn(");
     assert!(
         stop.contains("delegation_cap") && stop.contains("hand != TurnHand::Person"),

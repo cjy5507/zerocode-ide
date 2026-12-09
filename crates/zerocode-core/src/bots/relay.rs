@@ -1778,12 +1778,21 @@ mod tests {
             assert_eq!(roster.matches("\n- @").count(), count, "every member is in");
             assert!(roster.is_char_boundary(roster.len()));
         }
-        // Up to four members fit at the two caps; past that each member's caps shrink alike.
+        // Up to four members fit at the two caps, even with the longest ids and names; past that each
+        // member's caps shrink alike.
         let four = build_member_roster(&members[..4]);
-        assert_eq!(
-            roster_field(&four, &names[3], "Role: ", "\n  Memory: ").len() <= MAX_ROSTER_ROLE_BYTES,
-            true
-        );
+        for name in &names[..4] {
+            let role_len = roster_field(&four, name, "Role: ", "\n  Memory: ").len();
+            let memory_len = roster_field(&four, name, "Memory: ", "\n- @").len();
+            assert!(
+                (MAX_ROSTER_ROLE_BYTES - 6..=MAX_ROSTER_ROLE_BYTES).contains(&role_len),
+                "{role_len}"
+            );
+            assert!(
+                (MAX_ROSTER_MEMORY_BYTES - 6..=MAX_ROSTER_MEMORY_BYTES).contains(&memory_len),
+                "{memory_len}"
+            );
+        }
         let six = build_member_roster(&members[..MAX_ROOM_MEMBERS]);
         let fifth = roster_field(&six, &names[4], "Role: ", "\n  Memory: ").len();
         let first = roster_field(&six, &names[0], "Role: ", "\n  Memory: ").len();

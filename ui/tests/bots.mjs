@@ -43,15 +43,26 @@ import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdir, readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { cpus, tmpdir } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
+import { loadNote, loadNow } from "./machine-load.mjs";
 import { createWindowServer, openWindowTestPage } from "./window-boot.mjs";
 
 const UI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 /* The help under the idea: one sentence for every account and every provider (A6, 1.1.202). */
 const AUTOGEN_HINT = "한 줄로 설명하면 메인 모델이 이름·캐릭터·소울을 만들어 줍니다 (모델 사용량이 듭니다)";
+
+/* A wait for the page to settle (a 150 ms transition, a debounce, a frame) is wall-clock, and a machine under build load
+ * stretches the page's frames but not the wait. The release gate runs this beside worker builds at a one-minute load of
+ * 30 to 50, so every fixed wait and every short timeout here is stretched by how far that load stands past the core
+ * count: never shorter than written, at most eight times, read when the wait is asked for (machine-load.mjs reads it the
+ * same way for a frame budget). Windows cannot read its load (loadavg is zero there), so it waits as written. Nothing in
+ * this suite judges a wall-clock number: what it measures is printed with the load it was measured under. */
+const stretch = () => Math.min(8, Math.max(1, loadNow() / cpus().length));
+const slow = (ms) => Math.round(ms * stretch());
+const pause = (page, ms) => page.waitForTimeout(slow(ms));
 const SCREENSHOT_DIR = process.env.BOTS_SCREENSHOT_DIR || join(tmpdir(), "zerocode-bots-screenshots");
 
 const MIME = {
@@ -120,8 +131,9 @@ const streamIsGone = (stream) => stream.evaluate((banner) => banner.hidden && ba
 
 async function stageB2Case(page, baseUrl, name, run, extraQuery = "") {
   try {
+    page.setDefaultTimeout(slow(3500));
     await page.goto(`${baseUrl}?stage-b2${extraQuery}`);
-    await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: 3000 });
+    await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
     await run();
   } catch (err) {
     expect(false, `Stage B-2 ${name}: ${err.message}`);
@@ -936,7 +948,7 @@ async function checkAuditChrome(page, baseUrl) {
       window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
     });
     await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
-    await page.waitForTimeout(260);
+    await pause(page, 260);
     const light = await ink();
     expect(dark !== light && light !== "rgba(0, 0, 0, 0)", `직접 제어: the line must follow both themes' tokens: ${dark} / ${light}`);
 
@@ -1540,7 +1552,7 @@ async function checkLinksAndFieldRefusals(page, baseUrl) {
       return page.waitForFunction(() => {
         const node = document.getElementById("modal-error");
         return !node.hidden && node.textContent.trim() ? node.textContent.trim() : null;
-      }, null, { timeout: 4000 }).then((seen) => seen.jsonValue()).catch(() => "(nothing shown)");
+      }, null, { timeout: slow(4000) }).then((seen) => seen.jsonValue()).catch(() => "(nothing shown)");
     };
 
     for (const locale of ["ko", "en", "es", "ja", "zh"]) {
@@ -1892,7 +1904,7 @@ async function checkBubbles(page, baseUrl) {
       box.scrollTop = (box.scrollHeight - box.clientHeight) / 2;
     });
     await frames(4);
-    await page.waitForTimeout(80);
+    await pause(page, 80);
     const reading = await topRow();
 
     // A row wholly above them grows (an image arrives, a font loads): they keep their line.
@@ -1907,7 +1919,7 @@ async function checkBubbles(page, baseUrl) {
     });
     expect(grew !== null, "1.1.202 scroll: a row stands wholly above the reader to grow");
     await frames(4);
-    await page.waitForTimeout(80);
+    await pause(page, 80);
     const afterGrowth = await where(reading.seq);
     expect(Math.abs(afterGrowth - reading.top) <= 2, `1.1.202 scroll: a row growing above the reader does not move what they read: ${reading.top} -> ${afterGrowth}`);
 
@@ -1921,7 +1933,7 @@ async function checkBubbles(page, baseUrl) {
     await tell(said(200, "읽는 동안 도착한 답"));
     await page.waitForFunction((count) => window.__BOTS_DEBUG__.getMessageCount() === count + 1, kept);
     await frames(4);
-    await page.waitForTimeout(80);
+    await pause(page, 80);
     const staying = await topRow();
     const stayed = await where(reading.seq);
     expect(Math.abs(stayed - reading.top) <= 2 && Math.abs(staying.scroll - scrollBefore) <= 2 && await gap() > 100,
@@ -1933,7 +1945,7 @@ async function checkBubbles(page, baseUrl) {
       box.scrollTop = box.scrollHeight;
     });
     await frames(4);
-    await page.waitForTimeout(80);
+    await pause(page, 80);
     expect(await gap() <= 2, `1.1.202 scroll: the reader is at the end: ${await gap()}`);
     await tell(writing("끝에서 읽는 말"));
     await live.locator("#live-stream-text").getByText("끝에서 읽는 말").waitFor();
@@ -1946,7 +1958,7 @@ async function checkBubbles(page, baseUrl) {
     await tell(said(201, "끝에서 받은 답"));
     await page.locator('#transcript-items .bots-msg[data-seq="201"]').waitFor();
     await frames(4);
-    await page.waitForTimeout(80);
+    await pause(page, 80);
     expect(await gap() <= 2 && await streamIsGone(live), `1.1.202 scroll: and the reply that ends it is at the end too: ${await gap()}`);
   }, scene);
 }
@@ -1971,14 +1983,14 @@ async function shootConversation(page, baseUrl, name) {
       });
     });
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await page.waitForTimeout(300);
+    await pause(page, 300);
     for (const theme of ["dark", "light"]) {
       await page.evaluate((theme) => {
         window.__TEST_STATE__.settings.theme = theme;
         window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
       }, theme);
       await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme && document.documentElement.lang === "ko", theme);
-      await page.waitForTimeout(250);
+      await pause(page, 250);
       await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), fullPage: false });
     }
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -2340,7 +2352,7 @@ async function checkSliceOneReview(page, baseUrl) {
     const sorted = costs.slice().sort((a, b) => a - b);
     const median = (sorted[19] + sorted[20]) / 2;
     const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
-    console.log(`BOTS_TICK_20K ticks=${costs.length} chars=20000 median=${median.toFixed(2)}ms p95=${p95.toFixed(2)}ms max=${sorted.at(-1).toFixed(2)}ms`);
+    console.log(`BOTS_TICK_20K ticks=${costs.length} chars=20000 median=${median.toFixed(2)}ms p95=${p95.toFixed(2)}ms max=${sorted.at(-1).toFixed(2)}ms (${loadNote()}; recorded, never judged)`);
     expect(await live.locator("h3").count() > 5 && await live.locator("table").count() > 0, "slice-1 review 5: the measured bubble shows the Markdown, drawn as it is");
   }, "&bubbles");
 }
@@ -2360,7 +2372,7 @@ async function shootDiscussion(page, baseUrl, name) {
         window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
       }, theme);
       await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme && document.documentElement.lang === "ko", theme);
-      await page.waitForTimeout(250);
+      await pause(page, 250);
       await page.screenshot({ path: join(SCREENSHOT_DIR, `${name}-${theme}-ko.png`), fullPage: false });
     }
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -2684,7 +2696,7 @@ async function shootDelegation(page, baseUrl, name) {
         window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
       }, theme);
       await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme && document.documentElement.lang === "ko", theme);
-      await page.waitForTimeout(250);
+      await pause(page, 250);
     };
     for (const theme of ["dark", "light"]) {
       await wear(theme);
@@ -2716,7 +2728,7 @@ async function checkDelegation(page, baseUrl) {
       window.__TEST_STATE__.settings.locale = locale;
       window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
     }, locale);
-    await page.locator(`html[lang="${locale}"]`).waitFor({ timeout: 15_000 });
+    await page.locator(`html[lang="${locale}"]`).waitFor({ timeout: slow(15_000) });
     await frames();
   };
   /* A plan's card as the page draws it: each member's line and standing, the bar, and the words around it. */
@@ -2925,7 +2937,7 @@ async function checkDelegation(page, baseUrl) {
     await page.locator("#btn-room-settings").click();
     await page.locator("#room-settings").waitFor();
     const said = (await note.textContent()).trim();
-    expect(await note.isVisible() && said.includes("서로 다른 제공자") && said.includes("역할(소울)과 기억") && said.includes("진행자의 모델에 보냅니다"), `delegation: one quiet line in the settings says the chair's model is sent bounded summaries of its members' soul and memory: ${said}`);
+    expect(await note.isVisible() && said.includes("서로 다른 제공자") && said.includes("역할(소울)과 기억") && said.includes("바이트 상한") && said.includes("진행자의 모델"), `delegation: one quiet line in the settings says the chair's model is sent bounded summaries of its members' soul and memory: ${said}`);
     expect(await note.evaluate((node) => node.tagName === "P" && node.getAttribute("role") === null), "delegation: it is a plain paragraph, not an alert");
     // With one member left there is no split, and nothing is sent.
     const picks = page.locator("#room-picks .bots-room-chip");
@@ -3003,7 +3015,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
     await page.fill("#form-endpoint-model", "qwen2.5-coder:14b");
     await page.fill("#form-endpoint-key", "sk-local-fixture-key");
     await darkKorean("the endpoint form screenshot");
-    await page.waitForTimeout(100);
+    await pause(page, 100);
     await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-c2-modal-zo-endpoint.png"), animations: "disabled" });
 
     await page.click("#btn-submit-bot");
@@ -3038,7 +3050,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
     assert((await rows.nth(1).textContent()).includes("저장됨") && await rows.nth(1).getByRole("button", { name: "지우기", exact: true }).isVisible(), "the kept key shows as saved, with its clear button");
     assert(!(await card.textContent()).includes("sk-"), "the key itself is never on screen");
     await darkKorean("the endpoint inspector screenshot");
-    await page.waitForTimeout(100);
+    await pause(page, 100);
     await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-c2-inspector-zo-endpoint.png"), animations: "disabled" });
     await page.getByRole("option", { name: /^기획봇/ }).click();
     assert(await card.isHidden(), "an account bot has no endpoint card");
@@ -3709,7 +3721,7 @@ async function checkMobileQueue(page, baseUrl) {
       assert(seen.tray && seen.usage, `the tray's head and its usage notice must both be on screen: ${JSON.stringify(seen)}`);
       assert(seen.overflow <= 0 && seen.stage <= 0, `the tray must not widen the page at 390 px: ${JSON.stringify(seen)}`);
       assert(await page.locator('html[lang="ko"][data-theme="dark"]').count() === 1, "the 390 px queue screenshot must be dark Korean");
-      await page.waitForTimeout(100);
+      await pause(page, 100);
       await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-b-mobile-390-queue.png"), animations: "disabled" });
     } finally {
       await page.setViewportSize({ width: 1440, height: 900 });
@@ -4668,7 +4680,7 @@ async function main() {
           );
         },
         [theme, language],
-        { timeout: 3000 },
+        { timeout: slow(3000) },
       )
       .then(
         () => true,
@@ -4996,7 +5008,7 @@ async function main() {
       folderDisplayState.clearHidden === false,
     `folder picker display mismatch: ${JSON.stringify(folderDisplayState)}`,
   );
-  await page.waitForTimeout(100);
+  await pause(page, 100);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-modal-1440.png"), fullPage: false });
 
   // Test Escape closes modal cleanly, then re-open & submit
@@ -5068,7 +5080,7 @@ async function main() {
   await page.fill("#composer-input", "Inspect memory budget");
   await page.press("#composer-input", "Enter");
   await page.waitForFunction((prev) => window.__BOTS_DEBUG__.getMessageCount() === prev + 2, beforeSendCount);
-  await page.waitForTimeout(60);
+  await pause(page, 60);
   const afterSendCount = await page.evaluate(() => window.__BOTS_DEBUG__.getMessageCount());
   assert(
     afterSendCount === beforeSendCount + 2,
@@ -5125,7 +5137,7 @@ async function main() {
       },
     });
   });
-  await page.waitForTimeout(80);
+  await pause(page, 80);
   const leakCheck = await page.evaluate(() => ({
     msgCount: window.__BOTS_DEBUG__.getMessageCount(),
     bannerHidden: document.getElementById("live-stream-banner").hidden,
@@ -5200,7 +5212,7 @@ async function main() {
     bot_id: "bot-reviewer",
     live_text: "Reviewer partial without a completion event",
   }));
-  await liveBanner.waitFor({ timeout: 3000 });
+  await liveBanner.waitFor({ timeout: slow(3000) });
   await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
   await waitForSendEnabled();
   expect(await streamIsCleared(), "A4 #1: finishing a send must clear a remaining peer stream in that room");
@@ -5217,7 +5229,7 @@ async function main() {
     deltaListener({ kind: "turn_streaming", channel_id: "ch-design", bot_id: "bot-reviewer", live_text: "Reviewer is still working" });
     deltaListener({ kind: "take_control", bot_id: "bot-research", mood: "waiting" });
   });
-  await liveBanner.waitFor({ timeout: 3000 });
+  await liveBanner.waitFor({ timeout: slow(3000) });
   await page.evaluate(async () => {
     window.__TEST_STATE__.pendingSend.reject(new Error("Send failed"));
     await new Promise(requestAnimationFrame);
@@ -5317,7 +5329,7 @@ async function main() {
           (node) => node.textContent === "사용자가 직접 제어를 넘겨받았습니다.",
         ),
       null,
-      { timeout: 3000 },
+      { timeout: slow(3000) },
     )
     .then(
       () => true,
@@ -5359,7 +5371,7 @@ async function main() {
         );
       },
       null,
-      { timeout: 3000 },
+      { timeout: slow(3000) },
     )
     .then(
       () => true,
@@ -5374,17 +5386,17 @@ async function main() {
   await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
   expect(await wears("dark", "ko"), "bots-dark screenshot must be dark theme");
   await page.mouse.move(0, 0);
-  await page.waitForTimeout(240);
+  await pause(page, 240);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-dark-1440.png"), fullPage: false });
 
   // Light (wait past the 150ms --motion-fast transition so the settled theme renders)
   await personSets({ theme: "light", locale: "ko", system_locale: "ko" });
   expect(await wears("light", "ko"), "bots-light screenshot must be light theme");
   await page.mouse.move(0, 0);
-  await page.waitForTimeout(250);
+  await pause(page, 250);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-light-1440.png"), fullPage: false });
   await personSets({ theme: "dark", locale: "ko", system_locale: "ko" });
-  await page.waitForTimeout(220);
+  await pause(page, 220);
 
   // Test 3: 10,000-Message Virtualization DOM Cap & Scroll Smoothness
   const virtStats = await page.evaluate(async () => {
@@ -5429,7 +5441,7 @@ async function main() {
 
   // Test 5: Responsive 390px mobile overflow check + main & rail drawer screenshots
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.waitForTimeout(100);
+  await pause(page, 100);
   const mobileOverflow = await page.evaluate(() => ({
     scrollWidth: document.documentElement.scrollWidth,
     innerWidth: window.innerWidth,
@@ -5440,14 +5452,14 @@ async function main() {
   );
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-mobile-390.png"), fullPage: false });
   await page.click("#btn-toggle-rail");
-  await page.waitForTimeout(180);
+  await pause(page, 180);
   await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-mobile-rail-390.png"), fullPage: false });
   await page.click("#btn-toggle-rail");
-  await page.waitForTimeout(120);
+  await pause(page, 120);
 
   const desktopOverflow = await (async () => {
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.waitForTimeout(50);
+    await pause(page, 50);
     return page.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,
       innerWidth: window.innerWidth,
@@ -5494,7 +5506,7 @@ async function main() {
   }, refusal);
   await idePage.click("#nav-bots");
   const reasonShown = await idePage
-    .waitForFunction((reason) => document.body.innerText.includes(reason), refusal, { timeout: 3000 })
+    .waitForFunction((reason) => document.body.innerText.includes(reason), refusal, { timeout: slow(3000) })
     .then(
       () => true,
       () => false,
@@ -5662,7 +5674,7 @@ async function main() {
   assert(await page.inputValue("#form-bot-id") === "bot-2", "fallback IDs must skip bot-1 while a routine still references it");
   await page.keyboard.press("Escape");
   await page.setViewportSize({ width: 1440, height: 900 });
-  page.setDefaultTimeout(3500);
+  page.setDefaultTimeout(slow(3500));
   await checkStageB2MentionsAndRelay(page, baseUrl);
   await checkBotMarkdown(page, baseUrl);
   await checkAuditChat(page, baseUrl);
@@ -5693,7 +5705,7 @@ async function main() {
   }
 
   console.log(
-    `BOTS_E2E_OK bootstrap=${bootCounts.bots_bootstrap} dom_10k=${JSON.stringify(virtStats)} mobile=${mobileOverflow.scrollWidth}/${mobileOverflow.innerWidth} desktop=${desktopOverflow.scrollWidth}/${desktopOverflow.innerWidth} screenshots=${SCREENSHOT_DIR}`,
+    `BOTS_E2E_OK bootstrap=${bootCounts.bots_bootstrap} dom_10k=${JSON.stringify(virtStats)} mobile=${mobileOverflow.scrollWidth}/${mobileOverflow.innerWidth} desktop=${desktopOverflow.scrollWidth}/${desktopOverflow.innerWidth} screenshots=${SCREENSHOT_DIR} (${loadNote()})`,
   );
 }
 

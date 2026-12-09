@@ -8785,7 +8785,7 @@ registerI18nCatalog("es", {
     "bots.resultCellResult": "Resultado",
     "bots.resultCellWho": "Quién hizo qué",
     "bots.resultCellRemaining": "Lo que queda",
-    "bots.roomShareNote": "Si el moderador y los miembros usan proveedores distintos, se envían al modelo del moderador resúmenes con límite de tamaño del rol (alma) y la memoria de cada miembro, para que pueda repartir el trabajo.",
+    "bots.roomShareNote": "Si el moderador y los miembros usan proveedores distintos, al modelo del moderador se le envían resúmenes del rol (alma) y la memoria de cada miembro, con límite de bytes, para que pueda repartir el trabajo.",
     "bots.stopDelegation": "Detener todo el reparto",
     "bots.stopDelegationHelp": "Detiene ahora todo el reparto. Los bots pendientes y la tarjeta de resultado no se ejecutan, y no se conserva nada dicho a medias.",
     "bots.errRoomTopic": "Revisa el tema: una línea de hasta 120 caracteres, sin caracteres de control.",

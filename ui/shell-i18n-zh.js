@@ -8778,7 +8778,7 @@ registerI18nCatalog("zh", {
     "bots.resultCellResult": "结果",
     "bots.resultCellWho": "谁做了什么",
     "bots.resultCellRemaining": "还剩下的",
-    "bots.roomShareNote": "当主持人与成员使用不同的服务商时，为了分工，每位成员的角色（灵魂）与记忆会被压缩成有长度上限的摘要，发送给主持人的模型。",
+    "bots.roomShareNote": "当主持人与成员使用不同的服务商时，为了分工，每位成员的角色（灵魂）与记忆的摘要（有字节上限）会发送给主持人的模型。",
     "bots.stopDelegation": "停止整个分工",
     "bots.stopDelegationHelp": "立即停止整个分工。尚未开始的机器人和结果卡都不会运行，说到一半的内容也不会保留。",
     "bots.errRoomTopic": "请检查房间主题：一行、不超过 120 个字符，且不能含控制字符。",
