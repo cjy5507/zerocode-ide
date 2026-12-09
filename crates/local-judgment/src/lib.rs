@@ -4,6 +4,7 @@ mod catalog;
 mod engine;
 mod gguf;
 mod llama;
+mod llama_engine;
 mod manager;
 mod run_intent;
 mod selection;

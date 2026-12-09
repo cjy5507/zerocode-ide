@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::{Error, Result};
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) struct Info {
     pub architecture: String,
     pub template: Option<String>,

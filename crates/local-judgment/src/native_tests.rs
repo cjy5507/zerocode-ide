@@ -166,14 +166,14 @@ fn a_native_runtime_receipt_does_not_replace_its_pinned_files() {
 }
 
 #[test]
-fn native_start_passes_the_verified_executable_to_the_supervisor() {
+fn native_start_verifies_the_executable_directly_without_python() {
     let root = tempfile::tempdir().unwrap();
     let mut profile = catalog::runtime_profiles()
         .unwrap()
         .into_iter()
         .find(|profile| profile.engine == EngineKind::LlamaCpp)
         .unwrap();
-    profile.executable = "fake-python".to_owned();
+    profile.executable = "missing-python".to_owned();
     let native = b"\xcf\xfa\xed\xfe\x0c\0\0\x01";
     profile.native = Some(crate::llama::Runtime {
         archive: artifact("native.tar.gz", b"synthetic archive"),
@@ -183,23 +183,30 @@ fn native_start_passes_the_verified_executable_to_the_supervisor() {
     });
     let server = root.path().join("native/package/llama-server");
     fs::create_dir_all(server.parent().unwrap()).unwrap();
-    fs::write(&server, native).unwrap();
-    // This interpreter records the supervisor's initial frame. It never runs native code.
-    let python = root.path().join(&profile.executable);
-    fs::write(&python, "#!/bin/sh\nexec /usr/bin/python3 -I -u -c 'import json,sys; r=json.loads(sys.stdin.readline()); open(\"initial.json\",\"w\").write(json.dumps(r)); print(json.dumps({\"ready\":True}),flush=True); sys.stdin.read()'\n").unwrap();
-    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
-    let engine = Engine::spawn(root.path(), &profile, None).unwrap();
-    engine.ready().unwrap();
-    engine.stop();
-    let initial: Value =
-        serde_json::from_slice(&fs::read(root.path().join("initial.json")).unwrap()).unwrap();
+    fs::write(&server, b"\xcf\xfa\xed\xfe\x0c\0\0\x02").unwrap();
     assert_eq!(
-        initial["nativeExecutable"],
-        json!(server),
-        "native_executable_was_not_passed"
+        Engine::spawn(root.path(), &profile, None).err(),
+        Some(crate::Error::Integrity),
+        "corrupt native executable must be rejected before spawn"
     );
-    assert_eq!(initial["engine"], "llama_cpp");
-    assert_eq!(initial["mode"], "verify");
+
+    fs::write(&server, native).unwrap();
+    fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = Engine::spawn(root.path(), &profile, None).unwrap();
+    assert_eq!(
+        engine.ready(),
+        Err(crate::Error::RuntimeFailed),
+        "8-byte Mach-O stub cannot execute --version"
+    );
+    engine.stop();
+
+    let script_dir = tempfile::tempdir().unwrap();
+    let script = script_dir.path().join("llama-server");
+    fs::write(&script, "#!/bin/sh\necho 'version: b12110'\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = Engine::spawn_llama_fixture(script, None, None).unwrap();
+    assert_eq!(engine.ready(), Ok(()));
+    engine.stop();
 }
 
 #[tokio::test]
