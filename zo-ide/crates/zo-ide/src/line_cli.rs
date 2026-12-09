@@ -261,13 +261,15 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Ended, String> {
     };
     match verb {
         Verb::Run(put) => {
-            let job = put_in(&line, &put, cwd)?;
+            let (job, held) = put_to_run(&line, &put, cwd)?;
             // The job's name, cap and log on stderr: the command's own output goes to stdout as it runs.
             eprintln!("zo line: {} · cap {} · {}", job.id, cap_words(job.cap_secs), line.log_path(&job.id).display());
             if let Some(warning) = cap_warning(&line, &job) {
                 eprintln!("{warning}");
             }
-            run_job(&line, &machine, &job.id, true).map(Ended::Ran)
+            let rc = run_job(&line, &machine, &job.id, true);
+            let_waiter_lock_go(&line, &job.id, held);
+            rc.map(Ended::Ran)
         }
         Verb::Add(put) => {
             let job = put_with_waiter(&line, &machine, bound_to_this_pane(job_of(&put, cwd)))?;
@@ -375,10 +377,30 @@ fn project_of(cwd: &Path) -> String {
         .to_string()
 }
 
+/// A job put in with no process named in its record, as `zo line run` put one
+/// in before t-170263: the tests name a waiter or a runner when they want one.
+#[cfg(test)]
 fn put_in(line: &Line, put: &Put, cwd: &Path) -> Result<Job, String> {
     let job = job_of(put, cwd);
     line.save(&job).map_err(|error| error.to_string())?;
     Ok(job)
+}
+
+/// Puts in the job `zo line run` runs here, as an added job is put in with its
+/// waiter: this process takes the job's waiter lock before the record is
+/// written, and the record names it (`pid`) from the start. Every look that
+/// reads the record finds the lock standing while this process lives, however
+/// long it waits, so the minute a waiter is given to take its lock
+/// (`WAITER_GRACE_MS`) never decides its job; once it is gone before the job's
+/// turn — killed: the agent's tool call that ran it timed out, its terminal
+/// closed — the next look ends the job (`end_orphans`, t-170263). The lock is
+/// held until the returned file drops.
+fn put_to_run(line: &Line, put: &Put, cwd: &Path) -> Result<(Job, File), String> {
+    let mut job = job_of(put, cwd);
+    let held = take_waiter_lock(line, &job.id)?;
+    job.pid = Some(std::process::id());
+    line.save(&job).map_err(|error| error.to_string())?;
+    Ok((job, held))
 }
 
 /// Puts `job` in with a waiter of its own, under the line's lock: the waiter
@@ -699,6 +721,23 @@ fn watch(line: &Line, id: &str) -> Result<Option<i32>, String> {
 /// record name it, runs the job when its turn comes, and lets the lock go once
 /// the job has ended.
 fn be_the_waiter(line: &Line, machine: &MachineRules, id: &str) -> Result<i32, String> {
+    let held = take_waiter_lock(line, id)?;
+    {
+        let _lock = lock(line)?;
+        if let Ok(mut job) = line.job(id) {
+            if job.state == JobState::Waiting && job.pid != Some(std::process::id()) {
+                job.pid = Some(std::process::id());
+                line.save(&job).map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    let rc = run_job(line, machine, id, false);
+    let_waiter_lock_go(line, id, held);
+    rc
+}
+
+/// Takes job `id`'s waiter lock (`waiter_path`), held until the file drops.
+fn take_waiter_lock(line: &Line, id: &str) -> Result<File, String> {
     let path = waiter_path(line, id);
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
@@ -710,19 +749,13 @@ fn be_the_waiter(line: &Line, machine: &MachineRules, id: &str) -> Result<i32, S
         .open(&path)
         .map_err(|error| error.to_string())?;
     held.lock().map_err(|error| error.to_string())?;
-    {
-        let _lock = lock(line)?;
-        if let Ok(mut job) = line.job(id) {
-            if job.state == JobState::Waiting && job.pid != Some(std::process::id()) {
-                job.pid = Some(std::process::id());
-                line.save(&job).map_err(|error| error.to_string())?;
-            }
-        }
-    }
-    let rc = run_job(line, machine, id, false);
+    Ok(held)
+}
+
+/// Lets job `id`'s waiter lock go once the job has ended, and takes its file away.
+fn let_waiter_lock_go(line: &Line, id: &str, held: File) {
     drop(held);
-    let _ = std::fs::remove_file(&path);
-    rc
+    let _ = std::fs::remove_file(waiter_path(line, id));
 }
 
 /// Waits for job `id`'s turn, runs it, and records how it ended — or, when
@@ -905,8 +938,9 @@ fn newest_run_ended(shared: &Path, build: &str, since_ms: i64) -> bool {
 
 /// Running jobs whose runner is gone are lost: their slot is free and their
 /// owner may go on. A runner is gone when its pid stands no more, or, for a job
-/// the line started a waiter for, when no waiter holds the job's lock — another
-/// process may have the runner's pid by then. The jobs it ends go to `ended`.
+/// whose waiter took its lock (the one the line started, or the `zo line run`
+/// that put it in), when no waiter holds that lock: another process may have
+/// the runner's pid by then. The jobs it ends go to `ended`.
 fn mark_lost(line: &Line, jobs: &mut [Job], ended: &mut Vec<Job>) {
     for job in jobs.iter_mut().filter(|job| job.state == JobState::Running) {
         if job.pid.is_some_and(|pid| !alive(pid)) || waiter_gone(line, &job.id) {
@@ -919,7 +953,8 @@ fn mark_lost(line: &Line, jobs: &mut [Job], ended: &mut Vec<Job>) {
     }
 }
 
-/// A job the line started a waiter for, whose waiter holds its lock no more.
+/// A job whose waiter took its lock — the one the line started, or its
+/// `zo line run` — and holds it no more.
 fn waiter_gone(line: &Line, id: &str) -> bool {
     let path = waiter_path(line, id);
     path.exists() && !waiter_stands(&path)
@@ -935,10 +970,11 @@ fn waiter_gone(line: &Line, id: &str) -> bool {
 /// A waiter is gone when the record names it (`pid`), its lock is free, and
 /// either no process has its pid or the job was put in `WAITER_GRACE_MS` ago — a
 /// waiter that holds no lock by then is not coming, whatever process has its
-/// pid now. A job whose record names no waiter is left as it is: one put in
-/// before v1.1.168, whose waiter holds no lock to tell, and one of
-/// `zo line run`, which runs in its own terminal. The jobs it ends go to
-/// `ended`.
+/// pid now. A `zo line run` is its own job's waiter: it holds the lock from
+/// before the record names it (`put_to_run`, t-170263). A job whose record names
+/// no waiter is left as it is, since nothing tells whether its runner stands:
+/// one put in before v1.1.168, or by the `zo line run` of a zo before t-170263,
+/// which may still wait in its terminal. The jobs it ends go to `ended`.
 fn end_orphans(line: &Line, jobs: &mut [Job], ended: &mut Vec<Job>) {
     let now = now_ms();
     for job in jobs.iter_mut().filter(|job| job.state == JobState::Waiting) {
@@ -1668,8 +1704,8 @@ mod tests {
 
     /// A job whose waiter holds its lock keeps it, whatever its pid and however
     /// long it waits; a job whose record names no waiter — put in before
-    /// v1.1.168, or by `zo line run` — is left as it is: nothing tells whether
-    /// its runner stands.
+    /// v1.1.168, or by the `zo line run` of a zo before t-170263 — is left as
+    /// it is: nothing tells whether its runner stands.
     #[cfg(unix)]
     #[test]
     fn a_standing_waiter_keeps_its_job_and_a_job_naming_none_is_left() {
@@ -1692,7 +1728,8 @@ mod tests {
 
     /// A running job whose waiter holds its lock no more is lost, though another
     /// process has the waiter's pid; one whose waiter holds it runs on, and one
-    /// `zo line run` runs, which has no waiter, goes by its runner's pid.
+    /// whose runner took no lock — a `zo line run` before t-170263 — goes by its
+    /// runner's pid.
     #[cfg(unix)]
     #[test]
     fn a_running_job_whose_waiter_is_gone_is_lost_though_its_pid_stands() {
@@ -1716,6 +1753,85 @@ mod tests {
         assert_eq!(watch(&line, &here.id), Ok(None));
         let states: Vec<JobState> = [&gone, &standing, &here].iter().map(|job| line.job(&job.id).expect("a record").state).collect();
         assert_eq!(states, [JobState::Lost, JobState::Running, JobState::Running]);
+    }
+
+    /// Red → green (t-170263, I-line-run-orphan-holds-the-turn-1): the job
+    /// `zo line run` puts in names that process from its first record, and the
+    /// process holds the job's waiter lock while it stands: its job keeps its
+    /// place however long it waits. Once the run is gone before the job's turn,
+    /// the next look ends the job, its log says why and how to put it in again,
+    /// and the job of another owner behind it takes the turn. Before, the record
+    /// named no process: every look left the job waiting, and every slot chose it.
+    #[cfg(unix)]
+    #[test]
+    fn a_job_whose_zo_line_run_is_gone_before_its_turn_is_ended_and_the_job_behind_takes_the_turn() {
+        let home = tempfile::tempdir().expect("a zo home");
+        let cwd = tempfile::tempdir().expect("a folder");
+        let line = Line::at(home.path());
+        line.make().expect("folders");
+        let machine = rules(&home.path().join(SLOTS_FOLDER));
+        let first = Put { owner: Some("w-1".to_owned()), command: words(&["true"]), ..Put::default() };
+        let (orphan, held) = put_to_run(&line, &first, cwd.path()).expect("put in");
+        assert_eq!(line.job(&orphan.id).expect("its record").pid, Some(std::process::id()), "the record names the run");
+        let behind = put(&line, cwd.path(), "w-2", &["true"]);
+        // As if the run had waited past the minute a waiter is given to take its lock.
+        put_long_ago(&line, &orphan.id);
+        assert!(matches!(take_turn(&line, &machine, &behind.id), Ok(Turn::Wait)), "the run that stands keeps its place");
+        // Gone, the run lets its lock go; its pid, this test's, stands, as one another process took would.
+        drop(held);
+        assert!(matches!(take_turn(&line, &machine, &behind.id), Ok(Turn::Mine(_))), "the job behind takes the turn");
+        assert_eq!(line.job(&orphan.id).expect("its record").state, JobState::Lost);
+        let log = std::fs::read_to_string(line.log_path(&orphan.id)).expect("its log");
+        let last = log.lines().last().unwrap_or_default();
+        assert!(last.contains("was gone before the job's turn, so the line ended the job"), "{log}");
+        assert!(last.contains(&format!("`zo line retry {}` from the pane that put it in", orphan.id)), "{log}");
+    }
+
+    /// t-170263: a look that reads a `zo line run`'s record the moment it is
+    /// there finds the run's lock standing: the run takes the lock before it
+    /// writes the record, so no look — the first one either — leaves the job
+    /// of a run that stands to the minute a waiter is given to take its lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_zo_line_runs_lock_stands_before_any_look_can_read_its_record() {
+        const PUTS: usize = 50;
+        let home = tempfile::tempdir().expect("a zo home");
+        let cwd = tempfile::tempdir().expect("a folder");
+        let line = Line::at(home.path());
+        line.make().expect("folders");
+        let records = line.job_path("j-0").parent().expect("the records' folder").to_path_buf();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // A look as quick as one gets: each record it finds, it asks at once whether its lock stands.
+        let reader = {
+            let (line, done) = (line.clone(), std::sync::Arc::clone(&done));
+            std::thread::spawn(move || {
+                let (mut seen, mut unheld) = (std::collections::BTreeSet::new(), Vec::new());
+                loop {
+                    let last = done.load(Ordering::SeqCst);
+                    for path in std::fs::read_dir(&records).into_iter().flatten().filter_map(Result::ok).map(|entry| entry.path()) {
+                        let id = path.file_stem().and_then(OsStr::to_str).unwrap_or_default().to_owned();
+                        if path.extension().is_some_and(|ext| ext == "json") && seen.insert(id.clone()) && !waiter_stands(&waiter_path(&line, &id)) {
+                            unheld.push(id);
+                        }
+                    }
+                    if last {
+                        return (seen.len(), unheld);
+                    }
+                }
+            })
+        };
+        let each = Put { command: words(&["true"]), ..Put::default() };
+        // Each run's lock held to the test's end.
+        let _runs: Vec<(Job, File)> = (0..PUTS)
+            .map(|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                put_to_run(&line, &each, cwd.path()).expect("put in")
+            })
+            .collect();
+        done.store(true, Ordering::SeqCst);
+        let (seen, unheld) = reader.join().expect("the reader");
+        assert_eq!(seen, PUTS, "the reader read every record");
+        assert!(unheld.is_empty(), "records read before their run held its lock: {unheld:?}");
     }
 
     /// One code for an ended job, in its receipt and to every wait: 0 when it
