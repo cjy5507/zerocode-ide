@@ -281,6 +281,125 @@ struct VerifyState {
 }
 
 #[cfg(target_os = "macos")]
+struct ReactorConfig {
+    model_id: String,
+    native_alias: String,
+    capability: String,
+    base_url: String,
+}
+
+#[cfg(target_os = "macos")]
+enum ReactorJob {
+    Probe {
+        timeout: Duration,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+    Predict {
+        request: Value,
+        budget_ms: Option<u64>,
+        reply: mpsc::SyncSender<Result<Vec<u8>>>,
+    },
+}
+
+#[cfg(target_os = "macos")]
+struct Reactor {
+    tx: Mutex<Option<mpsc::SyncSender<ReactorJob>>>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Reactor {
+    fn start(config: ReactorConfig) -> Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<ReactorJob>(8);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
+        let handle = std::thread::Builder::new()
+            .name("local-judgment-llama-reactor".to_owned())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = init_tx.send(Err(Error::RuntimeFailed));
+                    return;
+                };
+                let Ok(client) = reqwest::Client::builder()
+                    .no_proxy()
+                    .pool_max_idle_per_host(2)
+                    .build()
+                else {
+                    let _ = init_tx.send(Err(Error::RuntimeFailed));
+                    return;
+                };
+                let _ = init_tx.send(Ok(()));
+
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        ReactorJob::Probe { timeout, reply } => {
+                            let result = rt.block_on(probe_async(&client, &config, timeout));
+                            let _ = reply.send(result);
+                        }
+                        ReactorJob::Predict {
+                            request,
+                            budget_ms,
+                            reply,
+                        } => {
+                            let result =
+                                rt.block_on(predict_async(&client, &config, request, budget_ms));
+                            let _ = reply.send(result);
+                        }
+                    }
+                }
+            })
+            .map_err(|_| Error::RuntimeFailed)?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                tx: Mutex::new(Some(tx)),
+                handle: Mutex::new(Some(handle)),
+            }),
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(Error::RuntimeFailed)
+            }
+        }
+    }
+
+    fn probe(&self, timeout: Duration) -> Result<()> {
+        let tx = lock_state(&self.tx).clone().ok_or(Error::RuntimeFailed)?;
+        let (reply, rx) = mpsc::sync_channel(1);
+        tx.send(ReactorJob::Probe { timeout, reply })
+            .map_err(|_| Error::RuntimeFailed)?;
+        rx.recv().map_err(|_| Error::RuntimeFailed)?
+    }
+
+    fn predict(&self, request: Value, budget_ms: Option<u64>) -> Result<Vec<u8>> {
+        let tx = lock_state(&self.tx).clone().ok_or(Error::RuntimeFailed)?;
+        let (reply, rx) = mpsc::sync_channel(1);
+        tx.send(ReactorJob::Predict {
+            request,
+            budget_ms,
+            reply,
+        })
+        .map_err(|_| Error::RuntimeFailed)?;
+        rx.recv().map_err(|_| Error::RuntimeFailed)?
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Reactor {
+    fn drop(&mut self) {
+        *lock_state(&self.tx) = None;
+        if let Some(handle) = lock_state(&self.handle).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) struct LlamaBackend {
     mode: LlamaMode,
 }
@@ -291,12 +410,7 @@ enum LlamaMode {
         state: Mutex<Option<VerifyState>>,
     },
     Model {
-        model_id: String,
-        native_alias: String,
-        capability: String,
-        base_url: String,
-        client: reqwest::Client,
-        rt: tokio::runtime::Runtime,
+        reactor: Reactor,
         ready_done: AtomicBool,
     },
 }
@@ -333,13 +447,8 @@ impl LlamaBackend {
                 Err(Error::RuntimeFailed)
             }
             LlamaMode::Model {
-                native_alias,
-                capability,
-                base_url,
-                client,
-                rt,
+                reactor,
                 ready_done,
-                ..
             } => {
                 if ready_done.swap(true, Ordering::AcqRel) {
                     return Err(Error::RuntimeFailed);
@@ -355,28 +464,7 @@ impl LlamaBackend {
                         return Err(Error::RuntimeFailed);
                     }
                     let probe_timeout = remaining.min(START_PROBE_TIMEOUT);
-                    let probe = run_async(rt, async {
-                        let _ = http_json(
-                            client,
-                            reqwest::Method::GET,
-                            &format!("{base_url}/health"),
-                            capability,
-                            None,
-                            probe_timeout,
-                        )
-                        .await?;
-                        let models = http_json(
-                            client,
-                            reqwest::Method::GET,
-                            &format!("{base_url}/v1/models"),
-                            capability,
-                            None,
-                            probe_timeout,
-                        )
-                        .await?;
-                        check_models_list_identity(&models, native_alias)
-                    });
-                    if probe.is_ok() {
+                    if reactor.probe(probe_timeout).is_ok() {
                         if let Some(max_len) = std::num::NonZeroU64::new(LLAMA_MAX_LEN) {
                             engine.set_declared(TokenLimits {
                                 max_len,
@@ -402,16 +490,7 @@ impl LlamaBackend {
         if !engine.alive() {
             return Err(Error::RuntimeFailed);
         }
-        let LlamaMode::Model {
-            model_id,
-            native_alias,
-            capability,
-            base_url,
-            client,
-            rt,
-            ..
-        } = &self.mode
-        else {
+        let LlamaMode::Model { reactor, .. } = &self.mode else {
             return Ok(NATIVE_PROTOCOL_FAILED.to_vec());
         };
         let Ok(envelope) = serde_json::from_slice::<Value>(bytes) else {
@@ -449,16 +528,7 @@ impl LlamaBackend {
             }
             _ => (&envelope, None),
         };
-        match predict(
-            model_id,
-            native_alias,
-            capability,
-            base_url,
-            client,
-            rt,
-            request,
-            budget_ms,
-        ) {
+        match reactor.predict(request.clone(), budget_ms) {
             Ok(out) => Ok(out),
             Err(_) => {
                 if !engine.alive() {
@@ -479,38 +549,43 @@ fn lock_state<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 #[cfg(target_os = "macos")]
-fn run_async<F: std::future::Future + Send>(rt: &tokio::runtime::Runtime, future: F) -> F::Output
-where
-    F::Output: Send,
-{
-    if tokio::runtime::Handle::try_current().is_ok() {
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| rt.block_on(future))
-                .join()
-                .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-        })
-    } else {
-        rt.block_on(future)
-    }
+async fn probe_async(
+    client: &reqwest::Client,
+    config: &ReactorConfig,
+    timeout: Duration,
+) -> Result<()> {
+    let _ = http_json(
+        client,
+        reqwest::Method::GET,
+        &format!("{}/health", config.base_url),
+        &config.capability,
+        None,
+        timeout,
+    )
+    .await?;
+    let models = http_json(
+        client,
+        reqwest::Method::GET,
+        &format!("{}/v1/models", config.base_url),
+        &config.capability,
+        None,
+        timeout,
+    )
+    .await?;
+    check_models_list_identity(&models, &config.native_alias)
 }
 
 #[cfg(target_os = "macos")]
-#[allow(clippy::too_many_arguments)]
-fn predict(
-    model_id: &str,
-    native_alias: &str,
-    capability: &str,
-    base_url: &str,
+async fn predict_async(
     client: &reqwest::Client,
-    rt: &tokio::runtime::Runtime,
-    request: &Value,
+    config: &ReactorConfig,
+    mut request: Value,
     budget_ms: Option<u64>,
 ) -> Result<Vec<u8>> {
     if request.get("images").is_some() || request.get("videos").is_some() {
         return Err(Error::InputUnsupported);
     }
-    let max_tokens = validate_native_request(model_id, request)?;
+    let max_tokens = validate_native_request(&config.model_id, &request)?;
     let started = Instant::now();
     let budget = budget_ms.map_or(MAX_BUDGET, |ms| MAX_BUDGET.min(Duration::from_millis(ms)));
     let remaining = || -> Result<Duration> {
@@ -526,17 +601,15 @@ fn predict(
         "add_generation_prompt": true,
     });
     let apply_timeout = remaining()?;
-    let rendered = run_async(
-        rt,
-        http_json(
-            client,
-            reqwest::Method::POST,
-            &format!("{base_url}/apply-template"),
-            capability,
-            Some(apply_body),
-            apply_timeout,
-        ),
-    )?;
+    let rendered = http_json(
+        client,
+        reqwest::Method::POST,
+        &format!("{}/apply-template", config.base_url),
+        &config.capability,
+        Some(apply_body),
+        apply_timeout,
+    )
+    .await?;
     let prompt = rendered
         .get("prompt")
         .and_then(Value::as_str)
@@ -548,17 +621,15 @@ fn predict(
         "parse_special": true,
     });
     let tokenize_timeout = remaining()?;
-    let tokenized = run_async(
-        rt,
-        http_json(
-            client,
-            reqwest::Method::POST,
-            &format!("{base_url}/tokenize"),
-            capability,
-            Some(tokenize_body),
-            tokenize_timeout,
-        ),
-    )?;
+    let tokenized = http_json(
+        client,
+        reqwest::Method::POST,
+        &format!("{}/tokenize", config.base_url),
+        &config.capability,
+        Some(tokenize_body),
+        tokenize_timeout,
+    )
+    .await?;
     let tokens = tokenized
         .get("tokens")
         .and_then(Value::as_array)
@@ -566,7 +637,7 @@ fn predict(
 
     if token_budget_exceeded(tokens.len(), max_tokens) {
         let out = serde_json::to_vec(&json!({
-            "model": model_id,
+            "model": config.model_id,
             "choices": [{
                 "index": 0,
                 "finish_reason": "length",
@@ -586,24 +657,21 @@ fn predict(
         return Ok(out);
     }
 
-    let mut forwarded = request.clone();
-    forwarded
-        .as_object_mut()
-        .ok_or(Error::Protocol)?
-        .insert("model".to_owned(), Value::String(native_alias.to_owned()));
+    request.as_object_mut().ok_or(Error::Protocol)?.insert(
+        "model".to_owned(),
+        Value::String(config.native_alias.clone()),
+    );
     let completion_timeout = remaining()?;
-    let mut answer = run_async(
-        rt,
-        http_json(
-            client,
-            reqwest::Method::POST,
-            &format!("{base_url}/v1/chat/completions"),
-            capability,
-            Some(forwarded),
-            completion_timeout,
-        ),
-    )?;
-    rewrite_completion_identity(&mut answer, native_alias, model_id)?;
+    let mut answer = http_json(
+        client,
+        reqwest::Method::POST,
+        &format!("{}/v1/chat/completions", config.base_url),
+        &config.capability,
+        Some(request),
+        completion_timeout,
+    )
+    .await?;
+    rewrite_completion_identity(&mut answer, &config.native_alias, &config.model_id)?;
     let usage = answer
         .as_object_mut()
         .and_then(|obj| obj.get_mut("usage"))
@@ -676,6 +744,8 @@ pub(crate) fn spawn(
 ) -> Result<Arc<Engine>> {
     let native = profile.native.as_ref().ok_or(Error::Manifest)?;
     let executable = native.verify(runtime, &AtomicBool::new(false))?;
+    let cache = crate::storage::child(runtime, "cache")?;
+    crate::storage::private_dir(&cache)?;
     let model = match model {
         Some((directory, model)) => {
             let (model_file, _, _) = crate::llama::model_info(directory, model)?;
@@ -683,7 +753,13 @@ pub(crate) fn spawn(
         }
         None => None,
     };
-    spawn_verified(executable, fingerprint, model, profile.max_rss_bytes)
+    spawn_verified(
+        executable,
+        &cache,
+        fingerprint,
+        model,
+        profile.max_rss_bytes,
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -702,6 +778,14 @@ pub(crate) fn spawn_fixture(
     model: Option<(&Path, &Model)>,
     max_rss_bytes: Option<u64>,
 ) -> Result<Arc<Engine>> {
+    let executable = if executable.is_absolute() {
+        executable
+    } else {
+        std::path::absolute(&executable).map_err(|_| Error::RuntimeFailed)?
+    };
+    let parent = executable.parent().ok_or(Error::RuntimeFailed)?;
+    let cache = crate::storage::child(parent, "cache")?;
+    crate::storage::private_dir(&cache)?;
     let model = match model {
         Some((directory, model)) => {
             let (model_file, _, _) = crate::llama::model_info(directory, model)?;
@@ -709,12 +793,30 @@ pub(crate) fn spawn_fixture(
         }
         None => None,
     };
-    spawn_verified(executable, "fixture-runtime", model, max_rss_bytes)
+    spawn_verified(executable, &cache, "fixture-runtime", model, max_rss_bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn apply_isolated_env(command: &mut Command, cache: &Path) {
+    command
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", cache)
+        .env("TMPDIR", cache)
+        .env("TMP", cache)
+        .env("TEMP", cache)
+        .env("OMP_NUM_THREADS", "2")
+        .env("MKL_NUM_THREADS", "2")
+        .env("OPENBLAS_NUM_THREADS", "2")
+        .env("VECLIB_MAXIMUM_THREADS", "2")
+        .env("NUMEXPR_NUM_THREADS", "2")
+        .env("DO_NOT_TRACK", "1");
 }
 
 #[cfg(target_os = "macos")]
 fn spawn_verified(
     executable: PathBuf,
+    cache: &Path,
     fingerprint: &str,
     model: Option<(&Path, &Model, PathBuf)>,
     max_rss_bytes: Option<u64>,
@@ -763,15 +865,12 @@ fn spawn_verified(
             port,
             &capability,
         )?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .pool_max_idle_per_host(2)
-            .build()
-            .map_err(|_| Error::RuntimeFailed)?;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| Error::RuntimeFailed)?;
+        let reactor = Reactor::start(ReactorConfig {
+            model_id: model.id.clone(),
+            native_alias,
+            capability,
+            base_url: format!("http://127.0.0.1:{port}"),
+        })?;
 
         let cmd = sandbox_command(&args);
         let mut command = Command::new(&cmd[0]);
@@ -782,16 +881,12 @@ fn spawn_verified(
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .process_group(0);
+        apply_isolated_env(&mut command, cache);
         let process = command.spawn().map_err(|_| Error::RuntimeFailed)?;
         let started = Some(Started::new(model.id.clone(), fingerprint.to_owned()));
         let backend = LlamaBackend {
             mode: LlamaMode::Model {
-                model_id: model.id.clone(),
-                native_alias,
-                capability,
-                base_url: format!("http://127.0.0.1:{port}"),
-                client,
-                rt,
+                reactor,
                 ready_done: AtomicBool::new(false),
             },
         };
@@ -807,6 +902,7 @@ fn spawn_verified(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        apply_isolated_env(&mut command, cache);
         let mut process = command.spawn().map_err(|_| Error::RuntimeFailed)?;
         let Some(mut stdout) = process.stdout.take() else {
             let _ = process.kill();

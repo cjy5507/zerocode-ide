@@ -614,6 +614,8 @@ cwd = Path.cwd()
 if "--version" in sys.argv:
     mode = (cwd / "verify_mode.txt").read_text().strip() if (cwd / "verify_mode.txt").exists() else "ok"
     if mode == "ok":
+        if (cwd / "dump_env").exists():
+            (cwd / "env_dump.json").write_text(json.dumps(dict(os.environ)), encoding="utf-8")
         sys.stdout.write("version: b12110\n")
         sys.stdout.flush()
         sys.exit(0)
@@ -637,6 +639,8 @@ if (cwd / "spawn_grandchild").exists():
     (cwd / "grandchild.pid").write_text(str(child.pid))
 
 (cwd / "server.pid").write_text(str(os.getpid()))
+if (cwd / "dump_env").exists():
+    (cwd / "env_dump.json").write_text(json.dumps(dict(os.environ)), encoding="utf-8")
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
@@ -905,5 +909,73 @@ server.serve_forever()
         );
         let ended = engine.ended().expect("ended record after RSS limit");
         assert_eq!(ended.cause, Error::MemoryLimit.token());
+    }
+
+    #[test]
+    fn child_process_env_is_cleared_and_isolated() {
+        fn assert_isolated(
+            env: &std::collections::BTreeMap<String, String>,
+            cache: &std::path::Path,
+        ) {
+            let cache_str = cache.to_str().unwrap();
+            assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+            for key in ["HOME", "TMPDIR", "TMP", "TEMP"] {
+                assert_eq!(env.get(key).map(String::as_str), Some(cache_str), "{key}");
+            }
+            for key in [
+                "OMP_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "VECLIB_MAXIMUM_THREADS",
+                "NUMEXPR_NUM_THREADS",
+            ] {
+                assert_eq!(env.get(key).map(String::as_str), Some("2"), "{key}");
+            }
+            assert_eq!(env.get("DO_NOT_TRACK").map(String::as_str), Some("1"));
+            assert_ne!(
+                std::env::var_os("HOME").as_deref(),
+                Some(std::ffi::OsStr::new(cache_str))
+            );
+            for forbidden in ["SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY"] {
+                assert!(!env.contains_key(forbidden), "leaked {forbidden}");
+            }
+            assert!(
+                !env.keys()
+                    .any(|key| key.starts_with("ZEROCODE_") || key.starts_with("CARGO")),
+                "leaked parent env keys: {:?}",
+                env.keys().collect::<Vec<_>>()
+            );
+        }
+
+        let verify_dir = tempfile::tempdir().unwrap();
+        let verify_exe = write_synthetic_server(verify_dir.path());
+        std::fs::write(verify_dir.path().join("dump_env"), "1").unwrap();
+        let engine = crate::engine::Engine::spawn_llama_fixture(verify_exe, None, None).unwrap();
+        assert_eq!(engine.ready(), Ok(()));
+        engine.stop();
+        let verify_env: std::collections::BTreeMap<String, String> = serde_json::from_str(
+            &std::fs::read_to_string(verify_dir.path().join("env_dump.json")).unwrap(),
+        )
+        .unwrap();
+        assert_isolated(&verify_env, &verify_dir.path().join("cache"));
+
+        let server_dir = tempfile::tempdir().unwrap();
+        let model_exe = write_synthetic_server(server_dir.path());
+        std::fs::write(server_dir.path().join("dump_env"), "1").unwrap();
+        let model_dir = tempfile::tempdir().unwrap();
+        let model = fixture_gguf_model(model_dir.path());
+        let engine = crate::engine::Engine::spawn_llama_fixture(
+            model_exe,
+            Some((model_dir.path(), &model)),
+            None,
+        )
+        .unwrap();
+        engine.ready().unwrap();
+        engine.stop();
+        let model_env: std::collections::BTreeMap<String, String> = serde_json::from_str(
+            &std::fs::read_to_string(server_dir.path().join("env_dump.json")).unwrap(),
+        )
+        .unwrap();
+        assert_isolated(&model_env, &server_dir.path().join("cache"));
     }
 }
