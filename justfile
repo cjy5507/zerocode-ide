@@ -12,8 +12,8 @@ set windows-shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 # The small source/runner checks answer before the Rust builds start.
 verify: pii-check fmt-check package-runner-test quality-runner-test window-runner-test lint doc test shell-lint shell-test tools-test swift-test settings-browser-test window-browser-test profile-browser-test browser-observation-test browser-door-test knowledge-browser-test win-check-if-available
 
-# The re-entry gate for private values (3.9 s over 1,687 tracked files, the
-# median of 3 on an idle machine): a home directory, an office address, a
+# The re-entry gate for private values (1.1 s over 3,493 tracked files,
+# median of 3, down from 5.1 s sequential): a home directory, an office address, a
 # mailbox, a key of a real shape, a name this tree was cleared of, or this
 # machine's own account name, must not reach the public source snapshot.
 # Everything it knows is the `RULES` table in the script (and `BANISHED`, which

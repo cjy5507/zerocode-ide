@@ -27,12 +27,15 @@ Run: python3 tools/release/pii-scan.py   (stdlib only)
 """
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
+import multiprocessing
 import os
 import re
 import subprocess
 import sys
+import threading
 from pathlib import Path, PurePath, PureWindowsPath
 
 try:
@@ -204,7 +207,7 @@ def banished_reader():
 # scan reads those strings off each row's own `find` — off the parse the regex
 # engine itself compiles, so `pii-rules.json` stays the one place a shape is
 # written — and does not search a text that holds none of them (t-115140). A
-# part the reading cannot be sure of — a class, a part read without case, an
+# part the reading cannot be sure of — a negated or wide class, a part read without case, an
 # operator it does not know — counts as any text at all, which only ever loosens
 # a set, never makes it wrong; a row it cannot read at all is searched in every
 # file, as before.
@@ -274,6 +277,21 @@ def _part(parser, op, value):
     """What one node of a parsed pattern matches, as `_shape` says it."""
     if op is parser.LITERAL:
         return _exactly(frozenset({chr(value)}))
+    if op is parser.IN and value and value[0][0] is not parser.NEGATE:
+        chars = set()
+        for sub_op, sub_val in value:
+            if sub_op is parser.LITERAL:
+                chars.add(chr(sub_val))
+            elif sub_op is parser.RANGE:
+                lo, hi = sub_val
+                if hi - lo + 1 > 8:
+                    return _ANY
+                chars.update(chr(code) for code in range(lo, hi + 1))
+            else:
+                return _ANY
+            if len(chars) > 8:
+                return _ANY
+        return _exactly(frozenset(chars))
     if op is parser.AT or op is parser.ASSERT or op is parser.ASSERT_NOT:
         return _exactly(_EMPTY)  # a boundary or a look-around matches no character
     if op is parser.SUBPATTERN:
@@ -321,6 +339,15 @@ def needles(find):
         return None
     # A needle that holds another adds nothing: the shorter one is found wherever it is.
     return tuple(sorted(needle for needle in holds if not any(other != needle and other in needle for other in holds)))
+
+
+def _prefilter(held):
+    """Fast substring or compiled alternation prefilter for a row's needles."""
+    if held is None:
+        return None
+    if len(held) == 1:
+        return held[0]
+    return re.compile("|".join(re.escape(n) for n in held)).search
 
 
 def machine_accounts():
@@ -378,19 +405,15 @@ def _waived(lines, number, category):
     return False
 
 
-def scan(root: Path):
-    """Findings for every row of the table, over every tracked text file.
+PARALLEL_THRESHOLD = 256
+MAX_WORKERS = 8
+_FORK_CTX = None
 
-    A file git tracks that does not decode as UTF-8 is an icon or a binary
-    fixture; it holds no line for a person to read, so no row reads it. The
-    search runs over the whole text, not line by line, so a PEM body that
-    spans lines is one finding reported at the line it opens on.
-    """
-    table = [(category, find, allow, skip, needles(find)) for category, _says, find, allow, skip in rows()]
-    account = account_finder(machine_accounts())
-    holds_banished = banished_reader()
-    found = {name: [] for name in categories()}
-    for name in tracked(root):
+
+def _scan_files(root, indexed_names, table, account, holds_banished):
+    """Scan `(index, name)` pairs and return `(index, category, finding_dict)` in file order."""
+    hits = []
+    for index, name in indexed_names:
         try:
             text = (root / name).read_text(encoding="utf-8")
         except (UnicodeDecodeError, FileNotFoundError, IsADirectoryError):
@@ -410,15 +433,19 @@ def scan(root: Path):
             if shown is None:
                 said = hit.group(0)
                 shown = said if len(said) <= 60 else said[:57] + "…"
-            found[category].append(
-                {"path": name, "line": number, "text": shown.replace("\n", "\\n")}
+            hits.append(
+                (index, category, {"path": name, "line": number, "text": shown.replace("\n", "\\n")})
             )
 
-        for category, find, allow, skip, held in table:
+        for category, find, allow, skip, prefilter in table:
             if any(name.startswith(prefix) for prefix, _why in skip):
                 continue
-            if held is not None and not any(needle in text for needle in held):
-                continue  # every match of `find` holds one of these, and this text holds none
+            if prefilter is not None:
+                if isinstance(prefilter, str):
+                    if prefilter not in text:
+                        continue
+                elif prefilter(text) is None:
+                    continue  # every match of `find` holds one of these, and this text holds none
             for hit in find.finditer(text):
                 if allow.fullmatch(hit.group(0)):
                     continue
@@ -429,6 +456,57 @@ def scan(root: Path):
         if account is not None and not any(name.startswith(prefix) for prefix, _why in ACCOUNT_SKIP):
             for hit in account.finditer(text):
                 keep(ACCOUNT_NAME, hit, shown=ACCOUNT_SHOWN)
+    return hits
+
+
+def _scan_chunk(chunk):
+    """Worker entrypoint for forked parallel scanning."""
+    root, table, account = _FORK_CTX
+    return _scan_files(root, chunk, table, account, banished_reader())
+
+
+def scan(root: Path):
+    """Findings for every row of the table, over every tracked text file.
+
+    A file git tracks that does not decode as UTF-8 is an icon or a binary
+    fixture; it holds no line for a person to read, so no row reads it. The
+    search runs over the whole text, not line by line, so a PEM body that
+    spans lines is one finding reported at the line it opens on.
+    """
+    global _FORK_CTX
+    names = tracked(root)
+    table = [(c, f, a, s, _prefilter(needles(f))) for c, _says, f, a, s in rows()]
+    account = account_finder(machine_accounts())
+    found = {name: [] for name in categories()}
+
+    cpu_count = os.cpu_count() or 1
+    use_fork = (
+        os.name == "posix"
+        and len(names) >= PARALLEL_THRESHOLD
+        and cpu_count > 1
+        and threading.active_count() == 1
+        and getattr(sys.modules.get(__name__), "_scan_chunk", None) is _scan_chunk
+    )
+    if use_fork:
+        workers = min(MAX_WORKERS, cpu_count)
+        chunks = [[(i, names[i]) for i in range(w, len(names), workers)] for w in range(workers)]
+        _FORK_CTX = (root, table, account)
+        try:
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=multiprocessing.get_context("fork"),
+            ) as executor:
+                chunk_results = list(executor.map(_scan_chunk, chunks))
+        finally:
+            _FORK_CTX = None
+        merged = [entry for chunk_hits in chunk_results for entry in chunk_hits]
+        merged.sort(key=lambda entry: entry[0])
+        for _index, category, item in merged:
+            found[category].append(item)
+    else:
+        holds_banished = banished_reader()
+        for _index, category, item in _scan_files(root, list(enumerate(names)), table, account, holds_banished):
+            found[category].append(item)
     return found
 
 
