@@ -2520,6 +2520,238 @@ async fn a_kept_or_lowered_effort_is_recorded_at_the_effort_it_sent() {
     }
 }
 
+const DISCOVERED_SONNET_5_5_OVERLAY: &str = r#"{
+    "models":[
+        {"provider":"anthropic","ids":["claude-sonnet-5-5"],"context_window":1000000,"class":"balanced","family":"sonnet","display_name":"Sonnet 5.5","effort_levels":["low","medium","high","xhigh","max"]},
+        {"provider":"anthropic","ids":["claude-haiku-5-5"],"context_window":258000,"class":"fast","family":"haiku","display_name":"Haiku 5.5","effort_levels":["low","medium","high","max"]}
+    ],
+    "aliases":[
+        {"alias":"claude-sonnet-5-5","canonical":"claude-sonnet-5-5","provider":"anthropic"},
+        {"alias":"claude-haiku-5-5","canonical":"claude-haiku-5-5","provider":"anthropic"},
+        {"alias":"sonnet","canonical":"claude-sonnet-5-5","provider":"anthropic","demotes_to":"haiku"},
+        {"alias":"haiku","canonical":"claude-haiku-5-5","provider":"anthropic"},
+        {"alias":"claude-sonnet","canonical":"claude-sonnet-5-5","provider":"anthropic"},
+        {"alias":"claude-haiku","canonical":"claude-haiku-5-5","provider":"anthropic"}
+    ]
+}"#;
+
+struct ResetRegistryOnDrop;
+
+impl Drop for ResetRegistryOnDrop {
+    fn drop(&mut self) {
+        super::super::reset_model_registry_for_tests();
+    }
+}
+
+fn without_cache_control(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .filter(|(k, _)| k.as_str() != "cache_control")
+                .map(|(k, v)| (k.clone(), without_cache_control(v)))
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(without_cache_control).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+async fn spawn_capture_server(
+    expected_requests: usize,
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<Vec<(String, serde_json::Value)>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut captured = Vec::with_capacity(expected_requests);
+        for _ in 0..expected_requests {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            let body_start = loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "request ended inside its headers");
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buffer[..body_start]).to_ascii_lowercase();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |value| value.trim().parse().expect("content length"));
+            while buffer.len() < body_start + length {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            let sse = concat!(
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":5}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                sse.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(sse.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            let body = serde_json::from_slice::<serde_json::Value>(&buffer[body_start..])
+                .expect("request body");
+            captured.push((headers, body));
+        }
+        captured
+    });
+    (addr, server)
+}
+
+#[test]
+fn sonnet_5_5_and_haiku_5_5_declare_per_message_effort_even_under_discovered_overlay() {
+    let _guard = env_lock();
+    let _reset = ResetRegistryOnDrop;
+    let _unset = EnvVarGuard::set(super::super::MODEL_CONTEXT_WINDOWS_ENV, None);
+    super::super::reset_model_registry_for_tests();
+
+    assert!(
+        super::super::model_has_capability("claude-sonnet-5-5", "per_message_effort"),
+        "bundled catalog must declare per_message_effort for claude-sonnet-5-5"
+    );
+    assert!(
+        super::super::model_has_capability("claude-haiku-5-5", "per_message_effort"),
+        "bundled catalog must declare per_message_effort for claude-haiku-5-5"
+    );
+
+    let _overlay = EnvVarGuard::set(
+        super::super::MODEL_CONTEXT_WINDOWS_ENV,
+        Some(DISCOVERED_SONNET_5_5_OVERLAY),
+    );
+    super::super::refresh_model_registry_from_json(DISCOVERED_SONNET_5_5_OVERLAY);
+
+    assert!(
+        super::super::model_has_capability("claude-sonnet-5-5", "per_message_effort"),
+        "installed overlay omitting capabilities must fall through to bundled per_message_effort for claude-sonnet-5-5"
+    );
+    assert!(
+        super::super::model_has_capability("claude-haiku-5-5", "per_message_effort"),
+        "installed overlay omitting capabilities must fall through to bundled per_message_effort for claude-haiku-5-5"
+    );
+}
+
+fn sonnet_xhigh_band_request(messages: Vec<InputMessage>) -> MessageRequest {
+    MessageRequest {
+        model: "claude-sonnet-5-5".to_string(),
+        max_tokens: 64,
+        messages,
+        system: None,
+        tools: None,
+        tool_choice: None,
+        stream: false,
+        thinking: None,
+        output_config: None,
+        effort: Some(crate::types::EffortLevel::Xhigh),
+        effort_band_ceiling: Some(crate::types::EffortLevel::Ultra),
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn sonnet_5_5_escalates_effort_via_per_message_system_mark_even_with_discovered_overlay() {
+    let _guard = env_lock();
+    let _reset = ResetRegistryOnDrop;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let session = format!("sonnet-5-5-effort-marks-{}-{nonce}", std::process::id());
+    let home = std::env::temp_dir().join(format!("zo-{session}"));
+    let _home = EnvVarGuard::set("ZO_CONFIG_HOME", Some(home.to_str().expect("utf8 home")));
+    let _band = EnvVarGuard::set(super::super::ULTRA_BAND_ENV, None);
+    let _ceilings = EnvVarGuard::set(super::super::MODEL_EFFORT_CEILINGS_ENV, None);
+    let _overlay = EnvVarGuard::set(
+        super::super::MODEL_CONTEXT_WINDOWS_ENV,
+        Some(DISCOVERED_SONNET_5_5_OVERLAY),
+    );
+    super::super::refresh_model_registry_from_json(DISCOVERED_SONNET_5_5_OVERLAY);
+
+    let (addr, server) = spawn_capture_server(2).await;
+    let client = AnthropicClient::new("test-key")
+        .with_base_url(format!("http://{addr}"))
+        .with_prompt_cache(crate::PromptCache::new(session));
+
+    let req1 = sonnet_xhigh_band_request(vec![InputMessage::user_text("hi")]);
+    let mut stream1 = client.stream_message(&req1).await.expect("stream1 starts");
+    while stream1.next_event().await.expect("event1 parses").is_some() {}
+
+    let req2 = sonnet_xhigh_band_request(vec![
+        InputMessage::user_text("hi"),
+        InputMessage {
+            role: "assistant".to_string(),
+            content: vec![InputContentBlock::Text {
+                text: "hello".to_string(),
+                cache_control: None,
+            }],
+            thought_signature: None,
+            reasoning_replay: None,
+        },
+        InputMessage::user_text("please refactor this module"),
+    ]);
+    let mut stream2 = client.stream_message(&req2).await.expect("stream2 starts");
+    while stream2.next_event().await.expect("event2 parses").is_some() {}
+
+    let captured = server.await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let (_headers1, body1) = &captured[0];
+    let (headers2, body2) = &captured[1];
+
+    assert_eq!(body1["output_config"]["effort"], "xhigh", "request 1 wire effort: {body1}");
+    assert_eq!(
+        body2["output_config"]["effort"], "xhigh",
+        "request 2 must preserve top-level anchor effort: {body2}"
+    );
+    let messages2 = body2["messages"].as_array().expect("messages array");
+    assert_eq!(messages2.len(), 4, "request 2 must carry the effort-only system mark: {body2}");
+    assert_eq!(
+        messages2[0],
+        without_cache_control(&body1["messages"][0]),
+        "first user message unchanged"
+    );
+    assert_eq!(
+        messages2[1],
+        serde_json::json!({ "role": "assistant", "content": [{ "type": "text", "text": "hello" }] }),
+        "assistant reply unchanged"
+    );
+    assert_eq!(messages2[2]["role"], "user", "new user turn unchanged");
+    assert_eq!(messages2[2]["content"][0]["text"], "please refactor this module");
+    assert_eq!(
+        messages2[3],
+        serde_json::json!({
+            "role": "system",
+            "content": [],
+            "output_config": { "effort": "max" }
+        }),
+        "effort-only system mark must carry the escalated effort: {body2}"
+    );
+    let beta2 = headers2
+        .lines()
+        .find_map(|line| line.strip_prefix("anthropic-beta:"))
+        .unwrap_or("");
+    assert!(
+        beta2.contains("mid-conversation-output-config-2026-07-01"),
+        "anthropic-beta header must include mid-conversation-output-config-2026-07-01: {headers2}"
+    );
+}
+
 /// What a refresh that did not go says about the next one: a passing failure
 /// is sent again, a login failure lets go of this pause only, and only a
 /// refusal of the request itself stops refreshes for the whole process.

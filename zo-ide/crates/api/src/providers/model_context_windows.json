@@ -236,6 +236,26 @@
     {
       "provider": "anthropic",
       "ids": [
+        "claude-sonnet-5-5"
+      ],
+      "context_window": 1000000,
+      "max_request_bytes": 33554432,
+      "class": "balanced",
+      "effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "capabilities": [
+        "per_message_effort"
+      ],
+      "source": "The claude-sonnet-5 row's facts, plus per-message effort (see facts.capabilities)."
+    },
+    {
+      "provider": "anthropic",
+      "ids": [
         "claude-sonnet-5"
       ],
       "context_window": 1000000,
@@ -249,6 +269,25 @@
         "max"
       ],
       "source": "Executor tier per the user-declared hierarchy (frontier = fable-5/gpt-5.6-sol; executors = opus/sonnet/terra/everything else). context_window/max_output_tokens are informational only — see claude-fable-5 entry note. | Request BODY byte ceiling (NOT the token context window): Anthropic Messages API documents a 32MB maximum request size; a 413 request_too_large is returned above it. PROVENANCE: assistant knowledge, NOT user-confirmed — correct this figure if the documented limit differs. Consumed by request_too_large_preflight in providers/anthropic.rs to reject an oversized body before upload; an absent value simply disables the preflight."
+    },
+    {
+      "provider": "anthropic",
+      "ids": [
+        "claude-haiku-5-5"
+      ],
+      "context_window": 258000,
+      "max_request_bytes": 33554432,
+      "class": "fast",
+      "effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "capabilities": [
+        "per_message_effort"
+      ],
+      "source": "The claude-haiku-4-5-20251001 row's facts, plus per-message effort (see facts.capabilities)."
     },
     {
       "provider": "anthropic",

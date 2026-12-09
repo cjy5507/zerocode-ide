@@ -5820,15 +5820,22 @@ mod tests {
             let expected: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/harness-v155-edit-shapes.json")).expect("frozen v155 edit shapes");
             let models = expected["models"].as_array().expect("model rows");
             let aliases = expected["aliases"].as_array().expect("alias rows");
-            assert_eq!(catalog.models.len(), 20);
-            assert_eq!(models.len(), catalog.models.len());
-            assert_eq!(catalog.aliases.len(), 40);
-            assert_eq!(aliases.len(), catalog.aliases.len());
-            for (row, expected) in catalog.models.iter().zip(models) {
-                assert_eq!(serde_json::json!(row.ids), expected["ids"], "the shipped model rows moved");
+            assert_eq!(models.len(), 20);
+            assert_eq!(aliases.len(), 40);
+            for expected in models {
+                let row = catalog
+                    .models
+                    .iter()
+                    .find(|row| serde_json::json!(row.ids) == expected["ids"])
+                    .unwrap_or_else(|| panic!("the shipped model row {} moved", expected["ids"]));
                 for id in &row.ids {
                     assert_eq!(v155_edit_tool(id).key(), expected["edit_tool"].as_str().unwrap(), "v155 model {id}");
                     assert_eq!(harness_profile_for_model(id).edit_tool.key(), expected["edit_tool"].as_str().unwrap(), "model {id}");
+                }
+            }
+            for row in &catalog.models {
+                for id in &row.ids {
+                    assert_eq!(harness_profile_for_model(id).edit_tool, v155_edit_tool(id), "model {id}");
                 }
             }
             for (row, expected) in catalog.aliases.iter().zip(aliases) {
