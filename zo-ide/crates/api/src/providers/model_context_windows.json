@@ -236,6 +236,29 @@
     {
       "provider": "anthropic",
       "ids": [
+        "claude-sonnet-5-5"
+      ],
+      "context_window": 1000000,
+      "max_request_bytes": 33554432,
+      "class": "balanced",
+      "effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "capabilities": [
+        "thinking_always_on",
+        "thinking_block_binding",
+        "rejects_forced_tool_choice",
+        "per_message_effort"
+      ],
+      "source": "Anthropic bundled skill docs claude-api/shared/model-migration.md ('Migrating to Claude Sonnet 5.5') and models.md (read 2026-12-09): 1M context window; effort levels low/medium/high/xhigh/max; adaptive thinking is on by default (disabled and manual budget return 400; zo never sends between_tools, so zo requests always think); tool_choice any or tool returns 400; thinking blocks bind to the model and the prefix that produced them (thinking.block_binding, beta thinking-binding-controls-2026-08-01); supports per-message effort (beta mid-conversation-output-config-2026-07-01, with adaptive thinking). class and the 32MB max_request_bytes ceiling are not in the migration doc and are carried over from the claude-sonnet-5 row."
+    },
+    {
+      "provider": "anthropic",
+      "ids": [
         "claude-sonnet-5"
       ],
       "context_window": 1000000,

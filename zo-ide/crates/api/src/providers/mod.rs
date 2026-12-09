@@ -5820,15 +5820,32 @@ mod tests {
             let expected: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/harness-v155-edit-shapes.json")).expect("frozen v155 edit shapes");
             let models = expected["models"].as_array().expect("model rows");
             let aliases = expected["aliases"].as_array().expect("alias rows");
-            assert_eq!(catalog.models.len(), 20);
-            assert_eq!(models.len(), catalog.models.len());
-            assert_eq!(catalog.aliases.len(), 40);
-            assert_eq!(aliases.len(), catalog.aliases.len());
-            for (row, expected) in catalog.models.iter().zip(models) {
-                assert_eq!(serde_json::json!(row.ids), expected["ids"], "the shipped model rows moved");
+            // The fixture freezes the 20 model rows and 40 aliases shipped in
+            // v1.1.155; the catalog may add newer model rows (currently 21), so
+            // check every frozen row by id and every shipped row against the
+            // v155 edit-tool rule, while keeping the alias count exact.
+            assert_eq!(models.len(), 20);
+            assert_eq!(aliases.len(), 40);
+            assert_eq!(catalog.aliases.len(), aliases.len());
+            for expected in models {
+                let row = catalog
+                    .models
+                    .iter()
+                    .find(|row| serde_json::json!(row.ids) == expected["ids"])
+                    .unwrap_or_else(|| panic!("the shipped model row {} moved", expected["ids"]));
                 for id in &row.ids {
                     assert_eq!(v155_edit_tool(id).key(), expected["edit_tool"].as_str().unwrap(), "v155 model {id}");
                     assert_eq!(harness_profile_for_model(id).edit_tool.key(), expected["edit_tool"].as_str().unwrap(), "model {id}");
+                }
+            }
+            let mut seen_ids = std::collections::HashSet::new();
+            for row in &catalog.models {
+                for id in &row.ids {
+                    assert!(
+                        seen_ids.insert(id.to_ascii_lowercase()),
+                        "duplicate shipped model id {id}"
+                    );
+                    assert_eq!(harness_profile_for_model(id).edit_tool, v155_edit_tool(id), "model {id}");
                 }
             }
             for (row, expected) in catalog.aliases.iter().zip(aliases) {
@@ -9903,6 +9920,32 @@ mod tests {
             assert!(!rejects_forced_tool_choice(model), "{model}");
             assert!(!preserved_thinking_generation(model), "{model}");
         }
+    }
+
+    /// Sonnet 5.5 shares Opus 5.5's thinking-generation facts: thinking is
+    /// always on, forced `tool_choice` returns 400, and every thinking block
+    /// binds to the prefix that produced it. Sonnet 5 has none.
+    #[test]
+    fn sonnet_5_5_declares_the_thinking_facts_its_catalog_row_states() {
+        let model = "claude-sonnet-5-5";
+        assert!(thinking_always_on(model), "{model}");
+        assert!(rejects_forced_tool_choice(model), "{model}");
+        assert!(preserved_thinking_generation(model), "{model}");
+        for fact in [
+            "thinking_always_on",
+            "thinking_block_binding",
+            "rejects_forced_tool_choice",
+            "per_message_effort",
+        ] {
+            assert!(
+                declared_capabilities(model).iter().any(|declared| declared == fact),
+                "{model} does not declare {fact}"
+            );
+        }
+        let prev = "claude-sonnet-5";
+        assert!(!thinking_always_on(prev), "{prev}");
+        assert!(!rejects_forced_tool_choice(prev), "{prev}");
+        assert!(!preserved_thinking_generation(prev), "{prev}");
     }
 
     /// The order `exact_model_reference` read a word in before the name went
