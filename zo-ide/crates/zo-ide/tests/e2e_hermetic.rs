@@ -6508,6 +6508,56 @@ async fn e2e_a_background_bash_completes_as_the_foreground_ran_cell() {
     );
 }
 
+/// A search that found nothing ends 1 (t-168942): `grep` says so when no
+/// line matched. The person's turn ended on `· 1 failed` for one though
+/// nothing in it failed. Three steps in the turns view, zo's default, the
+/// middle one a `grep` that finds nothing: the turn ends as one that ran to
+/// its end with nothing failed, and the search's row as a finished command's.
+/// With `ZO_E2E_DUMP` the screen is kept for a look before and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_search_that_found_nothing_ends_the_turn_without_a_failed_step() {
+    const SEARCH: &str = "echo alpha | grep beta";
+    let layout = Layout::new();
+    layout.set_preference("conversationView", serde_json::json!("turns"));
+    let service = ScriptedAnthropicService::tool_calls(
+        &[
+            ("bash", serde_json::json!({ "command": "echo one" })),
+            ("bash", serde_json::json!({ "command": SEARCH })),
+            ("bash", serde_json::json!({ "command": "echo three" })),
+        ],
+        "### Done\n\n- searched\n",
+    )
+    .await
+    .expect("start the three-step script");
+    let args = interactive_args();
+    let mut run = pty(&layout, service.base_url(), &args);
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Look for beta\r").expect("send prompt");
+    run.wait_for_history_row("3 steps", TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
+    let capture = run.snapshot_output();
+    dump_capture(&capture, "search-found-nothing");
+    let transcript = settled_screen(&capture, 40).transcript();
+    let end = transcript
+        .iter()
+        .find(|row| row.contains("3 steps") && [strings::TURN_DONE_IN, strings::TURN_ENDED_IN].iter().any(|lead| row.contains(lead)))
+        .unwrap_or_else(|| panic!("no end row: {transcript:#?}"));
+    assert!(
+        end.contains(strings::TURN_DONE_IN) && !end.contains(strings::TOOL_FAILED_RESULT),
+        "the turn ended on a failed step: {transcript:#?}"
+    );
+    let search = format!("{}({SEARCH})", strings::TOOL_RUN);
+    let row = transcript
+        .iter()
+        .find(|row| row.contains(&search))
+        .unwrap_or_else(|| panic!("no search row: {transcript:#?}"));
+    assert!(
+        row.contains(strings::TOOL_DONE) && !row.contains("exit 1"),
+        "the search's row says it failed: {transcript:#?}"
+    );
+    let _ = run.finish();
+}
+
 /// The visible rows of a `rows`-row pane once `ready` holds for them — what a
 /// person sees, asked again until it does.
 fn wait_for_rows(run: &mut PtyRun, rows: u16, mut ready: impl FnMut(&[String]) -> bool) -> Vec<String> {

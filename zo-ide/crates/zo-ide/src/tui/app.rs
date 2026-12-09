@@ -14842,6 +14842,89 @@ mod tests {
         assert_eq!(tally.retried, 1);
     }
 
+    /// One shell step whose result is `result`, in the words zo's own bash
+    /// tool hands back, read as the stream reads them.
+    fn shell_step(ui: &mut super::Ui, ids: &BlockIdGen, id: &str, command: &str, result: &Value) {
+        ui.block(tool_call(ids, id, "bash", &json!({ "command": command })));
+        ui.block(RenderBlock::ToolResult {
+            id: ids.next(),
+            tool_call_id: ToolCallId(id.into()),
+            is_error: false,
+            body: format_tool_result_from_raw("bash", &result.to_string(), false),
+        });
+    }
+
+    /// A search that found nothing ends 1 (t-168942): `grep`, `rg` and `git
+    /// grep` say so when no line matched. The person's turn ended on `· 1
+    /// failed` for one, the last piece of a command that only read, though
+    /// nothing in it failed. It is a step that passed: the turn's end row
+    /// does not count it among the failed ones, and its row ends as a
+    /// finished command's does.
+    #[test]
+    fn a_search_that_found_nothing_is_not_a_failed_step() {
+        use super::TurnEndKind;
+        let ids = BlockIdGen::default();
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        // The person's step: the last `grep` matched nothing, so the shell ended 1 with nothing on stderr.
+        let searched = "cd tree && grep -n \"turnEnd\" ui/tests/window.mjs | head -20; sed -n 760,830p ui/tests/window.mjs; grep -n \"turnEnd\" ui/shell.js";
+        let result = json!({ "stdout": "761:  turnEnd(row);\n", "stderr": "", "returnCodeInterpretation": "exit_code:1" });
+        shell_step(&mut ui, &ids, "search", searched, &result);
+        let end = ui.turn_summary(4, TurnEndKind::Completed, &[]).plain();
+        let clock = super::local_clock(0);
+        assert!(end.starts_with(&format!("✓ Worked for 4s · done {clock} · 1 step")) && !end.contains("failed"), "{end}");
+        ui.retire_tool_cell();
+        let rows = history(&ui);
+        let row = rows.iter().find(|row| row.contains("Run(cd tree")).unwrap_or_else(|| panic!("no search row: {rows:#?}"));
+        assert!(row.contains(crate::tui::strings::TOOL_DONE) && !row.contains("exit 1"), "{row}");
+    }
+
+    /// Every other ending stays a failed step (t-168942): a search's 2, a
+    /// search's 1 with words on its stderr, another program's 1 at the end of
+    /// a command that searched before it, a search followed by `false`, a
+    /// test run's 101, and a search stopped at its time limit.
+    #[test]
+    fn every_other_ending_stays_a_failed_step() {
+        use super::TurnEndKind;
+        let ended = |code: i32, stderr: &str| json!({ "stdout": "", "stderr": stderr, "returnCodeInterpretation": format!("exit_code:{code}") });
+        let timed_out = json!({ "stdout": "", "stderr": "", "interrupted": true, "returnCodeInterpretation": "timeout" });
+        for (command, result) in [
+            ("grep -n turnEnd ui/shell.js", ended(2, "")),
+            ("grep -rn turnEnd ui", ended(1, "grep: ui/locked: Permission denied")),
+            ("grep -rn turnEnd ui | head -5; ls build", ended(1, "")),
+            ("grep -n turnEnd ui/shell.js; false", ended(1, "")),
+            ("cargo test", ended(101, "test parser ... FAILED")),
+            ("grep -rn turnEnd .", timed_out),
+        ] {
+            let ids = BlockIdGen::default();
+            let mut ui = test_ui();
+            ui.view = super::super::style::ConversationView::Turns;
+            shell_step(&mut ui, &ids, "step", command, &result);
+            let end = ui.turn_summary(4, TurnEndKind::Completed, &[]).plain();
+            assert!(end.contains(crate::tui::strings::TURN_ENDED_IN) && end.contains("· 1 failed"), "{command}: {end}");
+        }
+    }
+
+    /// A search that found nothing leaves the retry count as it was
+    /// (t-168942): a test run fails, a search finds nothing, the same test
+    /// run passes — one step retried, as before, and none failed.
+    #[test]
+    fn a_search_that_found_nothing_leaves_the_retry_count_as_it_was() {
+        use super::TurnEndKind;
+        let ids = BlockIdGen::default();
+        let mut ui = test_ui();
+        ui.view = super::super::style::ConversationView::Turns;
+        let failed = json!({ "stdout": "", "stderr": "test parser ... FAILED", "returnCodeInterpretation": "exit_code:101" });
+        let nothing = json!({ "stdout": "", "stderr": "", "returnCodeInterpretation": "exit_code:1" });
+        let passed = json!({ "stdout": "test result: ok", "stderr": "" });
+        shell_step(&mut ui, &ids, "test", "cargo test", &failed);
+        shell_step(&mut ui, &ids, "search", "rg -n turnEnd ui | head -5; rg -n turnEnd crates", &nothing);
+        shell_step(&mut ui, &ids, "again", "cargo test", &passed);
+        assert_eq!(ui.turn_tally.retried, 1);
+        let end = ui.turn_summary(4, TurnEndKind::Completed, &[]).plain();
+        assert!(end.contains("· 3 steps") && end.contains("· 1 retried") && !end.contains("failed"), "{end}");
+    }
+
     /// Ctrl+O during a turn turns the view as it does between turns: the
     /// view flips for this session (the saved setting is not touched), the
     /// line that says so is said at once, and the conversation is drawn again
