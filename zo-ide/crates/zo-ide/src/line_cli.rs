@@ -1767,8 +1767,8 @@ mod tests {
     /// `zo line run` puts in names that process from its first record, and the
     /// process holds the job's waiter lock while it stands: its job keeps its
     /// place however long it waits. Once the run is gone before the job's turn,
-    /// the next look ends the job, its log says why and how to put it in again,
-    /// and the job of another owner behind it takes the turn. Before, the record
+    /// a look ends the job, its log says why and how to put it in again, and
+    /// the job of another owner behind it takes the turn. Before, the record
     /// named no process: every look left the job waiting, and every slot chose it.
     #[cfg(unix)]
     #[test]
@@ -1789,7 +1789,21 @@ mod tests {
         assert!(matches!(take_turn(&line, &machine, &behind.id), Ok(Turn::Wait)), "the run that stands keeps its place");
         // Gone, the run lets its lock go; its pid, this test's, stands, as one another process took would.
         drop(held);
-        assert!(matches!(take_turn(&line, &machine, &behind.id), Ok(Turn::Mine(_))), "the job behind takes the turn");
+        // The waiter behind looks until its turn comes, as `run_job` does: in a line job that ran every
+        // line test at once, the one look taken here gave it no turn (t-170263).
+        let until = Instant::now() + Duration::from_secs(10);
+        let turn = loop {
+            match take_turn(&line, &machine, &behind.id) {
+                Ok(Turn::Wait) if Instant::now() < until => std::thread::sleep(machine.look_every),
+                turn => break turn,
+            }
+        };
+        match turn {
+            Ok(Turn::Mine(_)) => {}
+            Ok(Turn::Wait) => panic!("the job behind still waits"),
+            Ok(Turn::Ended(code)) => panic!("the job behind ended with {code}"),
+            Err(error) => panic!("the job behind took no turn: {error}"),
+        }
         assert_eq!(line.job(&orphan.id).expect("its record").state, JobState::Lost);
         let log = std::fs::read_to_string(line.log_path(&orphan.id)).expect("its log");
         let last = log.lines().last().unwrap_or_default();
