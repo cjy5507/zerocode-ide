@@ -56,7 +56,6 @@
     moods: {},
     approvals: [],
     routines: [],
-    runtimeBudget: { active_processes: 0, max_processes: 3, idle_processes: 0, active_turns: 0 },
     editingBotId: null,
     takeoverByBot: new Set(),
     peerRepliesUsed: 0,
@@ -136,9 +135,8 @@
     mentionChips: document.getElementById("mention-chips"),
     mentionPopup: document.getElementById("mention-popup"),
     routinesList: document.getElementById("routines-list"),
-    routinesCount: document.getElementById("routines-count"),
+    routineLimits: document.getElementById("routine-limits"),
     routineSubscriptionNote: document.getElementById("routine-subscription-note"),
-    budgetPill: document.getElementById("budget-pill"),
     oauthPill: document.getElementById("oauth-sync-pill"),
     onboard: document.getElementById("bots-onboard"),
     btnOnboardAutogen: document.getElementById("btn-onboard-autogen"),
@@ -185,6 +183,7 @@
     inspectorFeedback: document.getElementById("inspector-feedback"),
     routineFeedback: document.getElementById("routine-feedback"),
     btnTakeControl: document.getElementById("btn-take-control"),
+    takeControlHelp: document.getElementById("take-control-help"),
     btnPeerRelay: document.getElementById("btn-peer-relay"),
     modal: document.getElementById("bot-modal"),
     modalTitle: document.getElementById("modal-title"),
@@ -535,10 +534,15 @@
     return provider.charAt(0).toUpperCase() + provider.slice(1);
   }
 
-  function wireLabel(meta) {
+  /* What the stage's header says of a bot's wire: the two facts a person can act on, never the transport's own name. */
+  function wireBadge(meta) {
     if (isEndpointProvider(meta?.provider)) return t("bots.endpointIsolated", "전용 격리");
     if (meta?.requires_slot_serialization) return t("bots.singleSlot", "단일 로그인 슬롯");
-    return meta?.wire_kind?.replaceAll("_", "-") || "";
+    return "";
+  }
+
+  function wireLabel(meta) {
+    return wireBadge(meta) || meta?.wire_kind?.replaceAll("_", "-") || "";
   }
 
   function activeIdeAccount(accounts) {
@@ -662,10 +666,9 @@
     const summary = count
       ? t("bots.oauthCount", "IDE OAuth · 로그인 {{count}}개", { count })
       : t("bots.oauthNone", "IDE OAuth 로그인 미확인");
-    dom.oauthPill.hidden = false;
-    dom.oauthPill.classList.toggle("bots-pill-ready", count > 0);
-    dom.oauthPill.classList.toggle("bots-pill-warn", count === 0);
-    if (dom.oauthPill.textContent !== summary) dom.oauthPill.textContent = summary;
+    // A working login is said in the header and the shared settings; the top bar speaks only when there is none.
+    dom.oauthPill.hidden = count > 0;
+    dom.oauthPill.textContent = count > 0 ? "" : summary;
     dom.onboardOAuthSummary.textContent = summary;
 
     const oauthRows = state.oauthConnections.map((entry) => {
@@ -1112,14 +1115,9 @@
     renderTranscriptEmpty();
     dom.inspectorNoBot.hidden = Boolean(bot);
     dom.inspectorDocs.hidden = !bot;
-    dom.budgetPill.textContent = t("bots.budgetFmt", "{{active}}/{{max}} 활성 · 유휴 {{idle}} 프로세스", {
-      active: state.runtimeBudget.active_processes,
-      max: state.runtimeBudget.max_processes,
-      idle: state.runtimeBudget.idle_processes,
-    });
-
     dom.btnPeerRelay.hidden = !bot;
     dom.btnTakeControl.hidden = !bot;
+    dom.takeControlHelp.hidden = !bot;
     if (!bot) {
       renderEndpointCard();
       dom.routineSubscriptionNote.hidden = true;
@@ -1134,7 +1132,7 @@
     const mood = state.moods[bot.id] || bot.appearance?.mood || "idle";
     renderAvatar(dom.activeAvatar, { ...bot.appearance, mood }, true);
     dom.activeName.textContent = bot.name;
-    dom.activeWire.textContent = wireLabel(providerMeta(bot.binding.provider));
+    dom.activeWire.textContent = wireBadge(providerMeta(bot.binding.provider));
     dom.activeWire.hidden = !dom.activeWire.textContent;
     const accounts = state.accounts.filter((account) => account.provider === bot.binding.provider);
     const acc = isEndpointProvider(bot.binding.provider)
@@ -1190,6 +1188,7 @@
         b.type = "button";
         b.className = cls;
         b.textContent = label;
+        if (decision === "take_control") b.title = t("bots.takeControlHelp", "자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다");
         b.addEventListener("click", async (ev) => {
           try {
             const updated = await invokePerson(
@@ -1223,7 +1222,7 @@
 
   function renderRoutines() {
     const enabledCount = state.routines.filter((r) => r.spec.enabled).length;
-    dom.routinesCount.textContent = `${enabledCount}/20`;
+    dom.routineLimits.textContent = t("bots.routineLimits", "최소 15분 · {{count}}/{{max}}개", { count: enabledCount, max: 20 });
     const frag = document.createDocumentFragment();
     for (const r of state.routines) {
       const li = document.createElement("li");
@@ -2016,7 +2015,6 @@
       let queueChanged = false;
       while (queuedDeltas.length) {
         const ev = queuedDeltas.shift();
-        if (ev.runtime_budget) state.runtimeBudget = ev.runtime_budget;
         if (ev.bot_id && ev.mood) state.moods[ev.bot_id] = ev.mood;
         if (ev.channel_id && !state.channels.includes(ev.channel_id)) {
           state.channels.push(ev.channel_id);
@@ -2473,7 +2471,7 @@
         dom.roleDoc.value = saved.role_md;
         dom.memoryDoc.value = saved.memory_md;
         updateDocByteLabels();
-        dom.inspectorFeedback.textContent = t("bots.docsSaved", "ROLE.md · MEMORY.md 원자적 저장 완료");
+        dom.inspectorFeedback.textContent = t("bots.docsSaved", "저장했습니다");
       } catch (err) {
         dom.inspectorFeedback.textContent = plainError(err);
       }
@@ -2606,7 +2604,6 @@
     state.queueLoadWarning = snap.queue_load_warning;
     renderQueueLoadWarning();
     state.routines = snap.routines || [];
-    state.runtimeBudget = snap.runtime_budget || state.runtimeBudget;
 
     const msgs = snap.recent_page?.messages || [];
     state.nextBeforeOffset = snap.recent_page?.next_before_offset ?? null;

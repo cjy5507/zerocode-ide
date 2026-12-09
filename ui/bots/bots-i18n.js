@@ -7,6 +7,7 @@ window.BOTS_I18N = (function () {
     ["data-i18n", null],
     ["data-i18n-placeholder", "placeholder"],
     ["data-i18n-aria", "aria-label"],
+    ["data-i18n-title", "title"],
   ];
   const korean = new WeakMap();
 

@@ -7,6 +7,11 @@
  * 6. The main window (`ui/index.html`) on the window suites' own backend: its Bots button, 0 page errors
  * 7. Room mentions, relay continuation, the human queue, and subscription routines in all five locales
  * 8. The isolated `zo_endpoint` provider: its form, its key (the person's own press), its failures told by host
+ * 9. The 12-09 audit: replies drawn as Markdown, plain words for a refused relay and a failed call, an account said once,
+ *    display names, one Send button, a room name's refusal, a header with no transport name, plain labels, one name for
+ *    the role and memory, a top bar that speaks of logins only when there is none, a routine's interval with its unit,
+ *    and one window title - each in the five languages where it speaks
+ *
  *
  *   node ui/tests/bots.mjs
  */
@@ -795,6 +800,221 @@ async function checkAuditChat(page, baseUrl) {
   }, "&audit");
 }
 
+/* Audit items 5, 6, 12, 13, 14 and 15 (12-09), the one-line help for 직접 제어, and the two controls that stay until the
+ * person decides on them (3 and 9): what the window's chrome says, in the five languages. */
+const CHROME_WORDS = {
+  ko: { roleMemory: "역할 · 기억", save: "저장", role: "역할", memory: "기억", edit: "모델 · 계정 바꾸기", every: "반복 간격", unit: "분마다", limits: "최소 15분 · 1/20개", saved: "저장했습니다", help: "자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다" },
+  en: { roleMemory: "Role · Memory", save: "Save", role: "Role", memory: "Memory", edit: "Change model · account", every: "Repeat every", unit: "minutes", limits: "At least 15 min · 1/20 routines", saved: "Saved", help: "Pauses automatic runs (routines, relays) and the queue for a moment so you can talk to the bot yourself" },
+  es: { roleMemory: "Rol · Memoria", save: "Guardar", role: "Rol", memory: "Memoria", edit: "Cambiar modelo · cuenta", every: "Repetir cada", unit: "minutos", limits: "Mínimo 15 min · 1/20 rutinas", saved: "Guardado", help: "Pausa un momento las ejecuciones automáticas (rutinas, relevos) y la cola para que hables tú con el bot" },
+  ja: { roleMemory: "役割 · 記憶", save: "保存", role: "役割", memory: "記憶", edit: "モデル · アカウントを変更", every: "繰り返し間隔", unit: "分ごと", limits: "最短 15 分 · 1/20 件", saved: "保存しました", help: "自動実行（ルーチン・リレー）と待機列を一時停止して、直接会話します" },
+  zh: { roleMemory: "角色 · 记忆", save: "保存", role: "角色", memory: "记忆", edit: "更换模型 · 账号", every: "重复间隔", unit: "分钟一次", limits: "最短 15 分钟 · 1/20 个", saved: "已保存", help: "暂停自动运行（例行任务、接力）和等待队列，由你直接与机器人对话" },
+};
+
+async function checkAuditChrome(page, baseUrl) {
+  const pick = async (option, shown) => {
+    await page.getByRole("option", { name: option }).first().click();
+    await page.waitForFunction((shown) => document.getElementById("active-bot-name")?.textContent === shown, shown);
+  };
+  const setLocale = async (locale) => {
+    await page.evaluate((locale) => {
+      window.__TEST_STATE__.settings.locale = locale;
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+    }, locale);
+    await page.locator(`html[lang="${locale}"]`).waitFor();
+    await page.waitForFunction((words) => document.getElementById("btn-toggle-inspector").textContent.trim() === words, CHROME_WORDS[locale].roleMemory);
+  };
+  const KO = CHROME_WORDS.ko;
+
+  await stageB2Case(page, baseUrl, "the header names no transport, only what a person can use (audit item 5)", async () => {
+    const wire = page.locator("#active-bot-wire");
+    const stageText = () => page.locator(".bots-stage-header").innerText();
+    // Claude over its stream, Codex over its app server: a transport's own name is not a fact a person can use.
+    for (const [option, shown, label] of [[/^기획봇/, "기획봇", "Claude"], [/^디자이너/, "디자이너", "Codex"]]) {
+      await pick(option, shown);
+      const text = await stageText();
+      expect(await wire.isHidden() && !/stream|app[-_ ]?server|pending/i.test(text), `audit item 5: a ${label} bot's header must not name its transport: ${JSON.stringify(text)}`);
+    }
+    await pick(/^슬롯 봇/, "슬롯 봇");
+    expect(await wire.isVisible() && await wire.textContent() === "단일 로그인 슬롯", `audit item 5: a single-login bot keeps its badge, got ${JSON.stringify(await wire.textContent())}`);
+    await pick(/^로컬 봇/, "로컬 봇");
+    expect(await wire.isVisible() && await wire.textContent() === "전용 격리" && await page.locator("#active-bot-account").textContent() === "127.0.0.1:11434", "audit item 5: an isolated bot keeps its 전용 격리 badge beside its host");
+    // The new-bot form still names the wire where the person chooses one.
+    await page.click("#btn-new-bot");
+    const options = await page.locator("#form-provider option").allTextContents();
+    expect(options.some((words) => words.includes("claude-stream")), `audit item 5: the new-bot form must keep the wire in its provider choice: ${JSON.stringify(options)}`);
+    await page.keyboard.press("Escape");
+  }, "&audit&chrome&stage-c2");
+
+  await stageB2Case(page, baseUrl, "the top bar and the headings say a name once, in plain words (audit items 6, 12 and 15)", async () => {
+    // 15: the window's title is the title bar's; the top bar does not say it again.
+    expect(await page.title() === "ZeroCode 봇", "audit item 15: the window keeps its title for the title bar");
+    expect(await page.locator("h1, .bots-brand, .bots-brand-title").count() === 0, "audit item 15: no heading may repeat the window's title");
+    expect(!(await page.locator(".bots-topbar").innerText()).includes("ZeroCode 봇"), `audit item 15: the top bar must not say the window's name: ${JSON.stringify(await page.locator(".bots-topbar").innerText())}`);
+
+    // 6: the process count is the machine's, not the person's.
+    expect(await page.locator("#budget-pill, .bots-budget-pill").count() === 0 && !/프로세스|\d+\/\d+ 활성/.test(await page.locator("body").innerText()), "audit item 6: the process-count pill must be gone");
+
+    // 6: plain names in the inspector.
+    const inspector = page.locator("#bots-inspector");
+    expect(await page.locator('label[for="doc-role-md"]').textContent() === KO.role && await page.locator('label[for="doc-memory-md"]').textContent() === KO.memory, "audit item 6: the two documents are named 역할 and 기억");
+    expect(await page.locator("#btn-edit-bot").textContent() === KO.edit, `audit item 6: the binding button says what it changes, got ${JSON.stringify(await page.locator("#btn-edit-bot").textContent())}`);
+    const inspectorText = await inspector.evaluate((node) => node.textContent);
+    expect(!/ROLE\.md|MEMORY\.md|0600|원자|바인딩|고정 앵커|상한 자동/.test(inspectorText), `audit item 6: no file name or storage word may stand in the inspector: ${JSON.stringify(inspectorText.replace(/\s+/g, " ").slice(0, 200))}`);
+    await page.fill("#doc-role-md", "# 역할\n오래 남길 말");
+    await page.click("#btn-save-docs");
+    await page.waitForFunction((words) => document.getElementById("inspector-feedback").textContent === words, KO.saved);
+    const fine = await page.locator("#inspector-feedback").textContent();
+    expect(fine === KO.saved, `audit item 6: a saved role says it plainly, got ${JSON.stringify(fine)}`);
+
+    // 12: one name for the role and the memory, spaced one way.
+    const names = {
+      toggle: (await page.locator("#btn-toggle-inspector").textContent()).trim(),
+      tab: (await page.locator("#inspector-tab-memory").textContent()).trim(),
+      heading: (await page.locator("#inspector-bot-docs .bots-section-head > span").textContent()).trim(),
+    };
+    expect(Object.values(names).every((words) => words === KO.roleMemory), `audit item 12: the toggle, the tab and the heading must be one name: ${JSON.stringify(names)}`);
+    expect((await page.locator("#btn-save-docs").textContent()).trim() === KO.save, "audit item 12: the save button is 저장, under the heading that names what it saves");
+    const page_text = await page.locator("body").evaluate((node) => node.textContent);
+    expect(!/기억·설정|역할·기억|절대 안 까먹는/.test(page_text), "audit item 12: no older name for the role and memory may stay in the page");
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "the top bar speaks of logins only when there is none (audit item 13)", async () => {
+    const pill = page.locator("#oauth-sync-pill");
+    const sign = async (connections) => {
+      await page.evaluate((connections) => {
+        const mock = window.__TEST_STATE__;
+        mock.bootstrap.oauth_connections = connections;
+        mock.accountsListener({});
+      }, connections);
+    };
+    const GOOGLE = { id: "google", label: "Google", source: "google", signed_in: true, account_hint: "dev@example.com", runnable_in_bots: true };
+    const STORED = { id: "openai_oauth", label: "OpenAI", source: "zo", signed_in: true, runnable_in_bots: false };
+    expect(await pill.isHidden() && !(await page.locator(".bots-topbar").innerText()).includes("OAuth"), "audit item 13: with a login the top bar must say nothing of OAuth");
+
+    await sign([STORED]);
+    await pill.waitFor();
+    expect(await pill.textContent() === "IDE OAuth 로그인 미확인" && await pill.getAttribute("role") === "status" && (await pill.getAttribute("class")).includes("bots-pill-warn"), `audit item 13: a key kept in zo is no login, so the top bar must say so quietly, got ${JSON.stringify(await pill.textContent())}`);
+    await sign([]);
+    expect(await pill.isVisible(), "audit item 13: with no connection at all the top bar must say so");
+
+    await sign([STORED, GOOGLE]);
+    await pill.waitFor({ state: "hidden" });
+    expect(await pill.textContent() === "", "audit item 13: a hidden notice must not keep its words");
+
+    // The login is still said where it matters.
+    await page.click("#inspector-tab-shared");
+    const shared = await page.locator("#shared-oauth-list").textContent();
+    expect(shared.includes("Google") && shared.includes("dev@example.com"), `audit item 13: the shared settings keep the login: ${shared}`);
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "the routine's interval has a name, a unit and one line of limits (audit item 14)", async () => {
+    const row = page.locator(".bots-routine-row");
+    const limits = page.locator("#routine-limits");
+    expect(await page.locator("#routine-minutes").evaluate((input) => input.labels[0]?.textContent.trim()) === KO.every, "audit item 14: the interval's number must have a label of its own");
+    expect((await row.innerText()).replace(/\s+/g, " ") === `${KO.every} ${KO.unit} 추가`, `audit item 14: the row must read 반복 간격 [15] 분마다 [추가]: ${JSON.stringify(await row.innerText())}`);
+    expect(await limits.textContent() === KO.limits && await page.locator("#routines-count").count() === 0, `audit item 14: the count and the floor are one line, got ${JSON.stringify(await limits.textContent())}`);
+    const rail = await page.locator("#bots-rail").innerText();
+    expect((rail.match(/\/20/g) ?? []).length === 1 && (rail.match(/최소 15분/g) ?? []).length === 1 && !rail.includes("최대 20개"), `audit item 14: the limits must be said once: ${JSON.stringify(rail)}`);
+    expect(await page.locator("#routine-minutes").getAttribute("aria-describedby") === "routine-limits", "audit item 14: the number is described by the limits line");
+
+    await page.fill("#routine-prompt", "매일 아침 정리");
+    await page.press("#routine-prompt", "Enter");
+    await page.waitForFunction(() => document.getElementById("routine-limits").textContent === "최소 15분 · 2/20개");
+    expect(await page.locator("#routines-list > li").count() === 2, "audit item 14: the count follows the routines");
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "직접 제어 says what it does, and the two undecided controls stay (audit items 3 and 9)", async () => {
+    const take = page.locator("#btn-take-control");
+    const help = page.locator("#take-control-help");
+    expect(await help.isVisible() && (await help.textContent()).trim() === KO.help, `직접 제어: a quiet line must say what it does, got ${JSON.stringify(await help.textContent())}`);
+    expect(await take.getAttribute("title") === KO.help && await take.getAttribute("aria-describedby") === "take-control-help", "직접 제어: the button carries the same words as its tooltip and its description");
+    const header = await page.locator(".bots-stage-header").evaluate((node) => {
+      const box = (el) => el.getBoundingClientRect();
+      const room = box(node);
+      const note = box(document.getElementById("take-control-help"));
+      const controls = box(node.querySelector(".bots-stage-controls"));
+      return {
+        below: note.top >= box(document.getElementById("btn-take-control")).bottom - 1,
+        inside: note.left >= room.left - 1 && note.right <= room.right + 1,
+        grouped: node.querySelector(".bots-stage-controls").contains(document.getElementById("take-control-help")),
+        beneath: note.left >= controls.left - 1 && note.right <= controls.right + 1,
+        overflow: node.scrollWidth - node.clientWidth,
+      };
+    });
+    expect(header.below && header.inside && header.grouped && header.beneath && header.overflow <= 0, `직접 제어: the line must sit under its button, inside the controls and the header: ${JSON.stringify(header)}`);
+
+    // The approval strip's own 직접 제어 says the same.
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "approval_requested", bot_id: "bot-research", channel_id: "ch-main",
+      approval: { id: "appr-chrome", bot_id: "bot-research", channel_id: "ch-main", tool: "browser", summary: "확인이 필요합니다.", created_at_ms: Date.now(), status: "pending" },
+    }));
+    const card = page.locator(".bots-approval-card").getByRole("button", { name: "직접 제어", exact: true });
+    await card.waitFor();
+    expect(await card.getAttribute("title") === KO.help, "직접 제어: the approval strip's button must carry the same tooltip");
+
+    // Both themes read the line from tokens.
+    const ink = () => help.evaluate((node) => getComputedStyle(node).color);
+    const dark = await ink();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.settings.theme = "light";
+      window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
+    });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+    await page.waitForTimeout(260);
+    const light = await ink();
+    expect(dark !== light && light !== "rgba(0, 0, 0, 0)", `직접 제어: the line must follow both themes' tokens: ${dark} / ${light}`);
+
+    // Items 3 and 9 are the person's to decide: this slice leaves both where they are.
+    expect(await page.locator("#btn-peer-relay").isVisible() && (await page.locator("#btn-peer-relay").textContent()).trim() === "@협업 릴레이", "audit item 3: the @협업 릴레이 button must stay until the person decides");
+    expect(await page.locator("#chk-force-reanchor").count() === 1 && (await page.locator('label:has(#chk-force-reanchor)').textContent()).trim() === "압축 후 역할 재고정", "audit item 9: the 압축 후 역할 재고정 check must stay until the person decides");
+  }, "&audit");
+
+  await stageB2Case(page, baseUrl, "an empty stage shows no line for a button it does not show", async () => {
+    expect(await page.locator("#btn-take-control").isHidden() && await page.locator("#take-control-help").isHidden(), "직접 제어: with no bot the help must hide with its button");
+  }, "&empty");
+
+  await stageB2Case(page, baseUrl, "the chrome's words are in each of the five languages (audit items 6, 12, 14)", async () => {
+    for (const locale of ["en", "es", "ja", "zh", "ko"]) {
+      await setLocale(locale);
+      const words = CHROME_WORDS[locale];
+      const seen = await page.evaluate(() => {
+        const text = (selector) => document.querySelector(selector)?.textContent.trim().replace(/\s+/g, " ");
+        return {
+          toggle: text("#btn-toggle-inspector"),
+          tab: text("#inspector-tab-memory"),
+          heading: text("#inspector-bot-docs .bots-section-head > span"),
+          save: text("#btn-save-docs"),
+          role: text('label[for="doc-role-md"]'),
+          memory: text('label[for="doc-memory-md"]'),
+          edit: text("#btn-edit-bot"),
+          every: text('label[for="routine-minutes"]'),
+          unit: text(".bots-routine-row > span"),
+          limits: text("#routine-limits"),
+          help: text("#take-control-help"),
+          title: document.getElementById("btn-take-control").title,
+          windowTitle: document.title,
+        };
+      });
+      const wanted = { toggle: words.roleMemory, tab: words.roleMemory, heading: words.roleMemory, save: words.save, role: words.role, memory: words.memory, edit: words.edit, every: words.every, unit: words.unit, limits: words.limits, help: words.help, title: words.help };
+      const wrong = Object.entries(wanted).filter(([part, said]) => seen[part] !== said).map(([part, said]) => `${part}: wanted ${JSON.stringify(said)}, got ${JSON.stringify(seen[part])}`);
+      expect(wrong.length === 0, `the ${locale} chrome must carry its own words: ${wrong.join("; ")}`);
+      // The longer words of a language must still fit the rail, the header and the inspector.
+      const spill = await page.evaluate(() => ["#bots-rail", ".bots-routine-row", ".bots-stage-header", "#inspector-bot-docs .bots-section-head", ".bots-topbar"]
+        .map((selector) => [selector, document.querySelector(selector).scrollWidth - document.querySelector(selector).clientWidth])
+        .filter(([, extra]) => extra > 0));
+      expect(spill.length === 0, `the ${locale} chrome must not overflow its boxes: ${JSON.stringify(spill)}`);
+      await page.mouse.move(0, 0);
+      await page.screenshot({ path: join(SCREENSHOT_DIR, `bots-chrome-${locale}-1440.png`), animations: "disabled" });
+      if (locale !== "ko") {
+        const korean = Object.entries(seen).filter(([, said]) => /[가-힣]/.test(said ?? "")).map(([part]) => part);
+        expect(korean.length === 0, `the ${locale} chrome must not fall back to Korean: ${korean.join(", ")}`);
+        await page.click("#btn-save-docs");
+        await page.waitForFunction((words) => document.getElementById("inspector-feedback").textContent === words, words.saved);
+      }
+    }
+  }, "&audit");
+}
+
 async function checkStageB2QueueAndRoutines(page, baseUrl) {
   const composer = page.locator("#composer-input");
   const send = page.locator("#btn-send");
@@ -1457,6 +1677,12 @@ async function main() {
       state.bootstrap.moods.twin = "idle";
       state.bootstrap.queued_messages = [];
       state.bootstrap.pending_relays = [];
+    }
+    if (stageB2 && query.has("chrome")) {
+      // The chrome scene (12-09): a bot on the single-login wire beside the fixture's Claude and Codex ones.
+      const [, reviewer] = state.bootstrap.registry.bots;
+      state.bootstrap.registry.bots.push({ ...reviewer, id: "agy-bot", name: "슬롯 봇", summary: "로그인 하나를 나눠 씁니다.", binding: { provider: "antigravity", account_id: null, model: "gemini-3", effort: null } });
+      state.bootstrap.moods["agy-bot"] = "idle";
     }
     state.endpointKeys = new Set();
     state.keyCalls = [];
@@ -2901,6 +3127,7 @@ async function main() {
   await checkStageB2MentionsAndRelay(page, baseUrl);
   await checkBotMarkdown(page, baseUrl);
   await checkAuditChat(page, baseUrl);
+  await checkAuditChrome(page, baseUrl);
   await checkStageB2QueueAndRoutines(page, baseUrl);
   await checkStageBDelta(page, baseUrl);
   await checkStageC2Endpoint(page, baseUrl);
