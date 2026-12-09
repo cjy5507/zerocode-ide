@@ -8526,7 +8526,7 @@ registerI18nCatalog("ja", {
     "bots.routineLimits": "最短 15 分 · {{count}}/{{max}} 件",
     "bots.routineSubscription": "サブスクリプションで動くルーチンは、設定した時刻に実行されるたびに契約の利用枠を消費します",
     "bots.relayHint": "ボット間の連続応答は最大2回まで",
-    "bots.simulatePeerRelay": "@連携リレー",
+    "bots.simulatePeerRelay": "次のボットに続けてもらう",
     "bots.takeControl": "直接操作",
     "bots.takeControlHelp": "自動実行（ルーチン・リレー）と待機列を一時停止して、直接会話します",
     "bots.emptyTranscript": "まだメッセージがありません。最初の指示を送ってください。",

@@ -38184,7 +38184,7 @@ mod bot_turns {
     fn bots_room_peers_leave_role_and_memory_bytes_untouched() {
         use crate::bots_runtime::format_channel_history;
         use crate::bots_store::save_bot_docs;
-        use crate::cmd::bots::compile_prompt_for_bot;
+        use crate::cmd::bots::{CHAT_TONE, compile_prompt_for_bot};
 
         let mut bots = vec![bot("bot-lead", BotProvider::Codex, None, None)];
         for i in 1..=10 {
@@ -38219,7 +38219,7 @@ mod bot_turns {
 
             let prefix = format!("{}\n\n[MEMORY]\n{}", docs.role_md, docs.memory_md);
             let history = format_channel_history(channel, &[], bots, 12_288);
-            let suffix = format!("\n\n{history}\n\n[USER]\n{input}");
+            let suffix = format!("\n\n{history}\n\n{CHAT_TONE}\n\n[USER]\n{input}");
             let roster = first
                 .strip_prefix(&prefix)
                 .and_then(|rest| rest.strip_suffix(&suffix))
@@ -38285,6 +38285,126 @@ mod bot_turns {
                 .iter()
                 .all(|line| line.starts_with("- @bot-peer-") && !line.contains('\u{fffd}'))
         );
+    }
+
+    #[test]
+    fn the_chat_tone_is_room_framing_and_the_role_bytes_stay_the_persons() {
+        use crate::bots_store::{read_bot_docs, save_bot_docs};
+        use crate::cmd::bots::{CHAT_TONE, compile_prompt_for_bot};
+
+        let root = tempfile::tempdir().expect("temp config");
+        let bots = vec![bot("bot-lead", BotProvider::Codex, None, None)];
+        let docs = save_bot_docs(
+            root.path(),
+            "bot-lead",
+            "# Lead\nKeep answers short.\n",
+            "## Confirmed Facts\n- The project has tests.\n",
+        )
+        .expect("write role and memory");
+        let input = "안녕하세요";
+        let (prompt, ..) =
+            compile_prompt_for_bot(root.path(), "ch-review", &bots, "bot-lead", input, false, None)
+                .expect("compile turn prompt");
+
+        // The static prefix is the role document's bytes, first and whole, and
+        // a compile writes neither ROLE.md nor MEMORY.md.
+        assert!(prompt.as_bytes().starts_with(docs.role_md.as_bytes()));
+        assert!(
+            prompt[docs.role_md.len()..].starts_with("\n\n[MEMORY]\n"),
+            "nothing but the memory may stand between the role and the rest"
+        );
+        let after = read_bot_docs(root.path(), "bot-lead").expect("docs read back");
+        assert_eq!(after.role_md.as_bytes(), docs.role_md.as_bytes());
+        assert_eq!(after.memory_md.as_bytes(), docs.memory_md.as_bytes());
+
+        // The tone is said once, in the room's framing: below the history and
+        // above the person's own words. Without it the prompt is what it was.
+        assert_eq!(prompt.matches(CHAT_TONE).count(), 1);
+        assert!(prompt.ends_with(&format!("{CHAT_TONE}\n\n[USER]\n{input}")));
+        let without_tone = prompt.replacen(&format!("\n\n{CHAT_TONE}"), "", 1);
+        assert!(without_tone.ends_with(&format!("\n\n[USER]\n{input}")));
+        assert!(!without_tone.contains("[CHAT TONE]"));
+
+        // Three short English lines under their heading: short greetings,
+        // full answers for work.
+        let lines: Vec<&str> = CHAT_TONE.lines().collect();
+        assert_eq!(lines[0], "[CHAT TONE]");
+        assert!((2..=3).contains(&(lines.len() - 1)), "{lines:?}");
+        assert!(CHAT_TONE.is_ascii());
+        assert!(lines.iter().all(|line| line.len() <= 100), "{lines:?}");
+        assert!(CHAT_TONE.contains("one to three sentences"));
+        assert!(CHAT_TONE.contains("research, code or analysis"));
+        assert!(CHAT_TONE.contains("full, structured answer"));
+    }
+
+    #[test]
+    fn a_wire_bots_environment_names_the_vault_and_no_other_pane_variable() {
+        use crate::cmd::bots::with_second_brain;
+        use zerocode_core::second_brain::VAULT_ENV;
+
+        let vault = "/Users/dev/Knowledge";
+        let account = || {
+            vec![
+                (
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    "/Users/dev/.claude".to_string(),
+                ),
+                ("ANTHROPIC_API_KEY".to_string(), String::new()),
+            ]
+        };
+        let pane_names = |env: &[(String, String)]| -> Vec<String> {
+            env.iter()
+                .filter(|(name, _)| name.starts_with("ZEROCODE"))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+
+        // A vault is configured: the wire turn of every account road is told
+        // where it is, and of the pane's variables only that one.
+        for provider in [BotProvider::Claude, BotProvider::Codex, BotProvider::Acp] {
+            let env = with_second_brain(account(), provider, Some(vault));
+            assert_eq!(pane_names(&env), [VAULT_ENV], "{provider:?}");
+            assert_eq!(
+                env.iter()
+                    .find(|(name, _)| name == VAULT_ENV)
+                    .map(|(_, value)| value.as_str()),
+                Some(vault)
+            );
+            assert_eq!(
+                env[..2],
+                account()[..],
+                "the account's own entries ride as they were"
+            );
+        }
+
+        // One entry whatever the account's launch already carried.
+        let mut stale = account();
+        stale.push((VAULT_ENV.to_string(), "/Users/dev/Old".to_string()));
+        let env = with_second_brain(stale, BotProvider::Claude, Some(vault));
+        assert_eq!(pane_names(&env), [VAULT_ENV]);
+        assert_eq!(
+            env.last().map(|(_, value)| value.as_str()),
+            Some(vault),
+            "the configured vault, not the stale one"
+        );
+
+        // No vault, no variable: unset and blank add nothing.
+        for none in [None, Some(""), Some("  \t")] {
+            assert_eq!(
+                with_second_brain(account(), BotProvider::Claude, none),
+                account()
+            );
+        }
+
+        // An endpoint bot's isolated `zo` and the Antigravity road never hear
+        // of the vault, configured or not.
+        for provider in [BotProvider::ZoEndpoint, BotProvider::Antigravity] {
+            assert_eq!(
+                with_second_brain(account(), provider, Some(vault)),
+                account(),
+                "{provider:?}"
+            );
+        }
     }
 
     #[test]

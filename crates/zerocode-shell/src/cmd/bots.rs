@@ -1614,6 +1614,34 @@ pub(crate) fn bot_launch_env(
     }
 }
 
+/// What an account bot's wire turn is told beyond its account: where the
+/// second brain is, as every pane is (`hooks::pty_env`) — the one variable of
+/// the pane's `ZEROCODE*` names, because the wire's launch removes every one
+/// of them first and puts back only what its environment names. Nothing is
+/// added while no vault is configured, and an endpoint bot's `zo` and the
+/// Antigravity road never hear of it: the first gets its prepared environment
+/// alone, the second is not a wire.
+pub(crate) fn with_second_brain(
+    mut env: Vec<(String, String)>,
+    provider: BotProvider,
+    vault: Option<&str>,
+) -> Vec<(String, String)> {
+    let on_a_wire = matches!(
+        provider,
+        BotProvider::Claude | BotProvider::Codex | BotProvider::Acp
+    );
+    if let Some(vault) = vault.map(str::trim).filter(|vault| !vault.is_empty())
+        && on_a_wire
+    {
+        env.retain(|(name, _)| name != zerocode_core::second_brain::VAULT_ENV);
+        env.push((
+            zerocode_core::second_brain::VAULT_ENV.to_string(),
+            vault.to_string(),
+        ));
+    }
+    env
+}
+
 fn pick_wire_option(ask: &wire_runtime::WireAsk, allow: bool) -> Option<String> {
     if allow {
         ask.options
@@ -1671,6 +1699,14 @@ fn format_room_peers(bots: &[BotSpec], self_bot_id: &str, max_bytes: usize) -> S
     roster
 }
 
+/// How a bot is asked to talk in a room: part of the room's own framing, below
+/// the role and the memory and never a line of either, so `ROLE.md` and the
+/// static prefix stay the bytes the person wrote.
+pub(crate) const CHAT_TONE: &str = "[CHAT TONE]\n\
+This is a group chat, so reply the way a person does in one.\n\
+Keep greetings and casual remarks short: one to three sentences.\n\
+When you are asked for research, code or analysis, still give the full, structured answer.";
+
 fn build_turn_prompt(
     static_role_prefix: &str,
     dynamic_memory_delta: Option<&str>,
@@ -1683,6 +1719,7 @@ fn build_turn_prompt(
             + dynamic_memory_delta.map_or(0, str::len)
             + room_peers.len()
             + channel_history.len()
+            + CHAT_TONE.len()
             + user_text.len()
             + 96,
     );
@@ -1701,6 +1738,8 @@ fn build_turn_prompt(
         prompt.push_str("\n\n");
         prompt.push_str(channel_history);
     }
+    prompt.push_str("\n\n");
+    prompt.push_str(CHAT_TONE);
     prompt.push_str("\n\n[USER]\n");
     prompt.push_str(user_text);
     prompt
@@ -1784,6 +1823,11 @@ fn execute_bot_turn_on_wire(
     let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
         .ok_or_else(|| format!("{name} was not found on PATH"))?;
     let launch_env = bot_launch_env(state.config_root(), bot, agent).map_err(TurnError::account)?;
+    let launch_env = with_second_brain(
+        launch_env,
+        bot.binding.provider,
+        crate::hooks::second_brain_vault().as_deref(),
+    );
     let cwd = bot_cwd(state.config_root(), bot)?;
 
     let model_opt = (!bot.binding.model.trim().is_empty() && bot.binding.model != "auto")

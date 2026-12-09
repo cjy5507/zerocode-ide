@@ -8526,7 +8526,7 @@ registerI18nCatalog("en", {
     "bots.routineLimits": "At least 15 min · {{count}}/{{max}} routines",
     "bots.routineSubscription": "Routines that run on a subscription count toward its usage limit at each scheduled time",
     "bots.relayHint": "Up to 2 peer bot replies per prompt",
-    "bots.simulatePeerRelay": "@Peer Relay",
+    "bots.simulatePeerRelay": "Let the next bot continue",
     "bots.takeControl": "Take Control",
     "bots.takeControlHelp": "Pauses automatic runs (routines, relays) and the queue for a moment so you can talk to the bot yourself",
     "bots.emptyTranscript": "No messages yet. Send the first instruction.",

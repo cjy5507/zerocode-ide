@@ -420,6 +420,55 @@ fn a_bots_wire_turn_launches_as_every_pane_does() {
     );
 }
 
+/// An account bot's wire turn is told where the second brain is the way a
+/// pane is: the one name the core keeps, from the one answer the settings
+/// layer publishes (`hooks::second_brain_vault`) — and no other variable of
+/// the pane's. The endpoint bot's isolated `zo` and an Antigravity turn hear
+/// nothing of it: neither road builds an account environment around the vault.
+#[test]
+fn a_wire_turn_is_told_where_the_second_brain_is_and_no_other_road_is() {
+    let code = shipped_bots_cmd();
+    let wire_turn = block_after(&code, "fn execute_bot_turn_on_wire(");
+    assert!(
+        wire_turn.contains("with_second_brain(")
+            && wire_turn.contains("crate::hooks::second_brain_vault()"),
+        "a bot's wire turn is no longer told where the second brain is, or asks somewhere other than the published answer"
+    );
+    let told = block_after(&code, "pub(crate) fn with_second_brain(");
+    assert!(
+        told.contains("zerocode_core::second_brain::VAULT_ENV")
+            && !told.contains("HOOK")
+            && !told.contains("PANE")
+            && !told.contains("TOKEN"),
+        "the wire's launch names the vault by the core's constant and no other pane variable"
+    );
+    assert_eq!(
+        code.matches("with_second_brain(").count(),
+        2,
+        "the vault reaches a launch from one place only: the wire turn"
+    );
+    assert!(
+        !code.contains("ZEROCODE_SECOND_BRAIN"),
+        "cmd/bots.rs spells the vault's variable by hand"
+    );
+    for road in [
+        "fn execute_endpoint_turn(",
+        "fn execute_antigravity_turn(",
+        "pub(crate) fn bot_launch_env(",
+    ] {
+        let body = block_after(&code, road);
+        assert!(
+            !body.contains("second_brain") && !body.contains("VAULT_ENV"),
+            "{road} hands the second brain to a launch that is not an account wire"
+        );
+    }
+    let runner = shipped_source(BOTS_ZO_ENDPOINT);
+    assert!(
+        !runner.contains("second_brain") && !runner.contains("VAULT_ENV"),
+        "the isolated zo's runner reaches for the second brain"
+    );
+}
+
 /// The other half of that launch (design D6): a bot that names its own
 /// endpoint never meets the person's accounts. Its turn is the isolated `zo` of
 /// the app bundle, built by `build_isolated_zo_launch` with the quiet-command

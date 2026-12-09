@@ -1239,6 +1239,10 @@ wait"#
                 seen, expected,
                 "the child's environment is the prepared one"
             );
+            assert!(
+                !seen.contains_key(zerocode_core::second_brain::VAULT_ENV),
+                "an endpoint bot's zo is never told where the second brain is"
+            );
             assert_eq!(
                 seen.get("ZEROCODE_ROUTER_ISOLATED_BOT").map(String::as_str),
                 Some(KEY)

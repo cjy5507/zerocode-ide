@@ -8525,7 +8525,7 @@ registerI18nCatalog("zh", {
     "bots.routineLimits": "最短 15 分钟 · {{count}}/{{max}} 个",
     "bots.routineSubscription": "使用订阅账号的例程每次按计划运行时，都会消耗该账号的订阅额度",
     "bots.relayHint": "每次对话机器人间最多连续回复 2 次",
-    "bots.simulatePeerRelay": "@协作接力",
+    "bots.simulatePeerRelay": "让下一个机器人接着说",
     "bots.takeControl": "接管控制",
     "bots.takeControlHelp": "暂停自动运行（例行任务、接力）和等待队列，由你直接与机器人对话",
     "bots.emptyTranscript": "暂无对话。发送第一条指令开始吧。",

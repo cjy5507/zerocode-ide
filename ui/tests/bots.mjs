@@ -848,7 +848,11 @@ async function checkAuditChrome(page, baseUrl) {
   await stageB2Case(page, baseUrl, "the top bar and the headings say a name once, in plain words (audit items 6, 12 and 15)", async () => {
     // 15: the window's title is the title bar's; the top bar does not say it again.
     expect(await page.title() === "ZeroCode 봇", "audit item 15: the window keeps its title for the title bar");
-    expect(await page.locator("h1, .bots-brand, .bots-brand-title").count() === 0, "audit item 15: no heading may repeat the window's title");
+    expect(await page.locator(".bots-brand, .bots-brand-title").count() === 0, "audit item 15: no visible heading may repeat the window's title");
+    const heading = page.locator("h1.sr-only");
+    const headingBox = await heading.boundingBox();
+    expect(await page.locator("h1").count() === 1 && await heading.textContent() === "ZeroCode 봇" && headingBox !== null && headingBox.width <= 1 && headingBox.height <= 1,
+      "1.1.202 item 15: one visually hidden h1 keeps the window's name for a screen reader");
     expect(!(await page.locator(".bots-topbar").innerText()).includes("ZeroCode 봇"), `audit item 15: the top bar must not say the window's name: ${JSON.stringify(await page.locator(".bots-topbar").innerText())}`);
 
     // 6: the process count is the machine's, not the person's.
@@ -964,8 +968,9 @@ async function checkAuditChrome(page, baseUrl) {
     const light = await ink();
     expect(dark !== light && light !== "rgba(0, 0, 0, 0)", `직접 제어: the line must follow both themes' tokens: ${dark} / ${light}`);
 
-    // Items 3 and 9 are the person's to decide: this slice leaves both where they are.
-    expect(await page.locator("#btn-peer-relay").isVisible() && (await page.locator("#btn-peer-relay").textContent()).trim() === "@협업 릴레이", "audit item 3: the @협업 릴레이 button must stay until the person decides");
+    // Item 3 is renamed in 1.1.202 (the button stays, its words say what it does); item 9 is still the person's to decide.
+    expect(await page.locator("#btn-peer-relay").isVisible() && (await page.locator("#btn-peer-relay").textContent()).trim() === "다음 봇이 이어 말하기", "1.1.202 item 3: the relay button must say 다음 봇이 이어 말하기");
+    expect(!(await page.locator("#btn-peer-relay").textContent()).includes("@협업 릴레이"), "1.1.202 item 3: the old @협업 릴레이 words are gone");
     expect(await page.locator("#chk-force-reanchor").count() === 1 && (await page.locator('label:has(#chk-force-reanchor)').textContent()).trim() === "압축 후 역할 재고정", "audit item 9: the 압축 후 역할 재고정 check must stay until the person decides");
   }, "&audit");
 

@@ -8532,7 +8532,7 @@ registerI18nCatalog("es", {
     "bots.routineLimits": "Mínimo 15 min · {{count}}/{{max}} rutinas",
     "bots.routineSubscription": "Cada ejecución programada de una rutina consume parte del cupo de la suscripción que usa",
     "bots.relayHint": "Hasta 2 respuestas entre bots por turno",
-    "bots.simulatePeerRelay": "@Relevo",
+    "bots.simulatePeerRelay": "Que siga el siguiente bot",
     "bots.takeControl": "Tomar control",
     "bots.takeControlHelp": "Pausa un momento las ejecuciones automáticas (rutinas, relevos) y la cola para que hables tú con el bot",
     "bots.emptyTranscript": "Aún no hay mensajes. Envía la primera orden.",
