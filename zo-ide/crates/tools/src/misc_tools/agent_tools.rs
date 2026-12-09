@@ -3310,7 +3310,7 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "Skill",
             "TodoWrite",
             "StructuredOutput",
-            "SendUserMessage",
+            "send_to_user",
         ],
         "Verification" => vec![
             "bash",
@@ -3322,7 +3322,7 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "TodoWrite",
             "StructuredOutput",
-            "SendUserMessage",
+            "send_to_user",
             "PowerShell",
         ],
         // Read-only critique: reads code and runs git/inspection via bash, but
@@ -3337,7 +3337,7 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "TodoWrite",
             "StructuredOutput",
-            "SendUserMessage",
+            "send_to_user",
         ],
         // Reproduce → root-cause → fix: needs the full edit + run toolset, plus
         // `InstrumentLog` for throwaway tracing that auto-reverts at run end and
@@ -3356,7 +3356,7 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "TodoWrite",
             "StructuredOutput",
-            "SendUserMessage",
+            "send_to_user",
             "REPL",
             "PowerShell",
         ],
@@ -3371,7 +3371,7 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "TodoWrite",
             "StructuredOutput",
-            "SendUserMessage",
+            "send_to_user",
             "REPL",
             "NotebookEdit",
         ],
@@ -3386,7 +3386,7 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "TodoWrite",
             "StructuredOutput",
-            "SendUserMessage",
+            "send_to_user",
             "PowerShell",
         ],
         "zo-guide" => vec![
@@ -3398,7 +3398,7 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "Skill",
             "StructuredOutput",
-            "SendUserMessage",
+            "send_to_user",
         ],
         "statusline-setup" => vec![
             "bash",
@@ -3423,7 +3423,7 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
             "ToolSearch",
             "NotebookEdit",
             "Sleep",
-            "SendUserMessage",
+            "send_to_user",
             "Config",
             "StructuredOutput",
             "REPL",

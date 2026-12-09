@@ -226,8 +226,15 @@ impl ToolExecutor for SubagentToolExecutor {
         // allow-list stores canonical handler names, so resolve first.
         let canonical = crate::canonical_tool_name(tool_name);
         if !self.allowed_tools.contains(canonical.as_str()) {
+            let hint = if crate::is_hidden_legacy_alias(canonical.as_str())
+                && self.allowed_tools.contains("send_to_user")
+            {
+                "; use `send_to_user` instead"
+            } else {
+                ""
+            };
             return Err(RuntimeToolError::new(format!(
-                "tool `{tool_name}` is not enabled for this sub-agent"
+                "tool `{tool_name}` is not enabled for this sub-agent{hint}"
             )));
         }
         let value = core_types::tool_input::parse_tool_arguments(input)
@@ -1202,5 +1209,55 @@ mod tests {
 
         job.manifest.route_source = Some("fallback".to_string());
         assert!(subagent_model_pinned(&job));
+    }
+
+    #[test]
+    fn subagent_boundary_rejects_legacy_aliases_and_preserves_saved_allowlist() {
+        use runtime::ToolExecutor as _;
+
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let job = job_with_parent_session(Some("session"));
+        let mut plan = build_subagent_tool_executor(
+            &job,
+            super::allowed_tools_for_subagent("Plan"),
+            &permission_policy,
+        );
+        let ok = plan
+            .execute("send_to_user", r#"{"message":"canonical works"}"#)
+            .expect("Plan sub-agent must accept canonical send_to_user");
+        let parsed: serde_json::Value = serde_json::from_str(&ok).expect("valid json output");
+        assert_eq!(parsed["message"], "canonical works");
+
+        for alias in ["SendUserMessage", "Brief"] {
+            let error = plan
+                .execute(alias, r#"{"message":"blocked"}"#)
+                .expect_err("sub-agent with send_to_user only must reject legacy aliases");
+            let msg = error.to_string();
+            assert!(
+                msg.contains("is not enabled for this sub-agent")
+                    && msg.contains("use `send_to_user` instead"),
+                "unexpected error for `{alias}`: {msg}"
+            );
+        }
+
+        // A saved 1.1.202 harness or custom allow-list that literally names
+        // `SendUserMessage` keeps running `SendUserMessage` just like main,
+        // while still rejecting `Brief`.
+        let saved_allowlist: BTreeSet<String> = ["SendUserMessage".to_string()].into_iter().collect();
+        let mut saved = build_subagent_tool_executor(&job, saved_allowlist, &permission_policy);
+        let saved_ok = saved
+            .execute("SendUserMessage", r#"{"message":"saved compat"}"#)
+            .expect("saved allowlist containing SendUserMessage must keep working");
+        let saved_parsed: serde_json::Value =
+            serde_json::from_str(&saved_ok).expect("valid json output");
+        assert_eq!(saved_parsed["message"], "saved compat");
+
+        let brief_err = saved
+            .execute("Brief", r#"{"message":"blocked"}"#)
+            .expect_err("saved allowlist without Brief must still reject Brief");
+        assert!(
+            brief_err.to_string().contains("is not enabled for this sub-agent"),
+            "unexpected error for Brief on saved allowlist: {brief_err}"
+        );
     }
 }
