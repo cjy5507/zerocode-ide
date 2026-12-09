@@ -95,6 +95,13 @@ body {
   color: var(--signal-halt-ink);
 }
 
+/* What waits on the person reading: the one blue. */
+.bots-pill-you {
+  border-color: var(--signal-you);
+  background: var(--signal-you-ground);
+  color: var(--signal-you-ink);
+}
+
 .bots-pill[hidden],
 .bots-btn[hidden] {
   display: none;
@@ -2019,6 +2026,17 @@ h3.bots-md-h {
   font: var(--type-label-12);
 }
 
+/* What the chair is told of its members, said once in the room's settings, quietly. */
+.bots-room-share-note {
+  margin: 0;
+  color: var(--ink-label);
+  font: var(--type-label-12);
+}
+
+.bots-room-share-note[hidden] {
+  display: none;
+}
+
 /* What a send will cost, said above the box it is typed in. */
 .bots-cost-line {
   margin: 0 0 var(--space-2);
@@ -2063,6 +2081,187 @@ h3.bots-md-h {
   color: var(--ink-chalk);
 }
 
+/* A room's work split: the chair's words, each member with its one line and where it stands, and how far the work has
+ * come. A status is a glyph and a word, never a colour alone. */
+.bots-bubble.bots-delegation {
+  width: min(100%, 560px);
+}
+
+.bots-delegation-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.bots-delegation-words {
+  white-space: normal;
+}
+
+.bots-delegation-title {
+  color: var(--ink-chalk);
+  font: var(--type-label-12);
+}
+
+.bots-delegation-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bots-delegation-row {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 12fr) auto;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-1) 0;
+  border-top: 1px solid var(--edge-rule);
+}
+
+.bots-delegation-row:first-child {
+  border-top: 0;
+}
+
+.bots-delegation-row[data-state="skipped"] .bots-delegation-share {
+  color: var(--ink-label);
+}
+
+.bots-delegation-who {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-chalk);
+  font: var(--type-label-13);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bots-delegation-share {
+  min-width: 0;
+  color: var(--ink-mist);
+  font: var(--type-copy-13);
+  overflow-wrap: break-word;
+}
+
+.bots-delegation-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px var(--space-2);
+  border: 1px solid var(--edge-rule);
+  border-radius: var(--radius-pill);
+  background: var(--surface-well);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  white-space: nowrap;
+  transition:
+    color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-delegation-badge[data-state="working"] {
+  border-color: var(--signal-wait);
+  color: var(--signal-wait-ink);
+}
+
+.bots-delegation-badge[data-state="done"] {
+  border-color: var(--signal-ready);
+  color: var(--signal-ready-ink);
+}
+
+.bots-delegation-badge[data-state="waiting_person"] {
+  border-color: var(--signal-you);
+  background: var(--signal-you-ground);
+  color: var(--signal-you-ink);
+}
+
+.bots-delegation-badge[data-state="failed"] {
+  border-color: var(--signal-halt);
+  color: var(--signal-halt-ink);
+}
+
+.bots-delegation-badge[data-state="skipped"],
+.bots-delegation-badge[data-state="stopped"] {
+  color: var(--ink-label);
+}
+
+.bots-delegation-bar {
+  block-size: var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--surface-well);
+  box-shadow: var(--shadow-border-small);
+  overflow: hidden;
+}
+
+.bots-delegation-fill {
+  display: block;
+  block-size: 100%;
+  inline-size: 0;
+  border-radius: var(--radius-pill);
+  background: var(--signal-ready);
+  transition: inline-size var(--motion-fast) var(--ease-standard);
+}
+
+.bots-delegation-bar[data-phase="stopped"] .bots-delegation-fill {
+  background: var(--edge-mark);
+}
+
+.bots-delegation-caption {
+  margin: 0;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.bots-delegation-caption[data-phase="closed"] {
+  color: var(--signal-ready-ink);
+}
+
+/* The chair's result of that split: a card of four cells — what came of it, who did what, what is left (and who waits
+ * on the person, or did not run) and what to do next. */
+.bots-bubble.bots-result {
+  width: min(100%, 560px);
+  padding: 0;
+  overflow: hidden;
+  border-color: var(--signal-ready);
+}
+
+.bots-result-cell {
+  padding: var(--space-2) var(--space-3);
+}
+
+.bots-result-cell + .bots-result-cell {
+  border-top: 1px solid var(--edge-rule);
+}
+
+.bots-result-title {
+  margin: 0 0 var(--space-1);
+  color: var(--signal-ready-ink);
+  font: var(--type-label-12);
+}
+
+.bots-result-cell[data-open="true"] .bots-result-title {
+  color: var(--signal-wait-ink);
+}
+
+.bots-result-open {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--ink-chalk);
+  font: var(--type-label-12);
+}
+
+.bots-result-open li[data-state="waiting_person"] {
+  color: var(--signal-you-ink);
+}
+
+.bots-result-open li[data-state="failed"] {
+  color: var(--signal-halt-ink);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .bot-avatar,
   .bot-avatar *,
@@ -2077,6 +2276,8 @@ h3.bots-md-h {
   .bots-mention-chip,
   .bots-room-chip,
   .bots-room-topic,
+  .bots-delegation-badge,
+  .bots-delegation-fill,
   .bots-mention-option,
   .bots-routine-card,
   .bots-rail,

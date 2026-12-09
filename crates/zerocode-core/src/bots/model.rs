@@ -334,6 +334,17 @@ pub enum ChannelMessageKind {
     /// The chair's closing turn of a room's discussion, written as the labelled
     /// lines `relay::CONCLUSION_DIRECTIVE` asks for.
     DiscussionConclusion,
+    /// The chair's first turn of a delegation: the plan that hands each member
+    /// a share, written as the `DELEGATE:` lines the window reads into the
+    /// delegation card.
+    DelegationPlan,
+    /// A member's answer to its share whose turn went on to ask the person for
+    /// something that was not granted: the words stand, and the member is
+    /// marked as waiting on the person.
+    DelegationWaiting,
+    /// The chair's closing turn of a delegation, written as the four labelled
+    /// lines `relay::RESULT_LABELS` asks for.
+    DelegationResult,
 }
 
 /// Why a bot's turn did not run, as a routine's record, the room and the

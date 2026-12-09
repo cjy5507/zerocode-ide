@@ -24,10 +24,14 @@ pub use model::{
     QueuedHumanMessage, QueuedMessageStatus, TurnFailure, ZO_BOT_TURN_TIMEOUT_SECS,
 };
 pub use relay::{
-    ChainClock, DEFAULT_RESOURCE_LEASE_MS, DiscussionRole, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS,
-    MAX_RESOURCE_LOCKS, MAX_ROOM_MEMBERS, MAX_ROOM_TOPIC_CHARS, RelayDecision, RelayDenyReason,
-    RelayGuardState, ResourceKey, ResourceLease, ResourceLockTable, TurnHand,
-    WINDING_DOWN_DIRECTIVE, discussion_input, discussion_reply, discussion_turns,
+    ChainClock, DEFAULT_RESOURCE_LEASE_MS, DelegationOutcome, DelegationPlan, DelegationStatus,
+    DiscussionRole, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_RESOURCE_LOCKS, MAX_ROOM_MEMBERS,
+    MAX_ROOM_TOPIC_CHARS, MAX_ROSTER_MEMORY_BYTES, MAX_ROSTER_ROLE_BYTES, MAX_ROSTER_TOTAL_BYTES,
+    MAX_SHARE_CHARS, PlannedShare, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
+    ResourceLease, ResourceLockTable, RosterMember, TurnHand, WINDING_DOWN_DIRECTIVE,
+    build_member_roster, delegation_input, delegation_ledger, delegation_member_kind,
+    delegation_outcomes, delegation_split_input, delegation_turns, discussion_input,
+    discussion_reply, discussion_turns, parse_delegation_plan,
 };
 pub use routine::{
     FATIGUE_FAILURE_LIMIT, MAX_ACTIVE_ROUTINES, MAX_ROUTINES_TOTAL, MIN_INTERVAL_MS, RoutineRecord,
