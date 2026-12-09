@@ -42325,6 +42325,16 @@ mod bots_providers {
         };
 
         let config = tempfile::tempdir().expect("temp config");
+        crate::bots_store::create_room(
+            config.path(),
+            TurnHand::Person,
+            "ch-concurrent",
+            "",
+            &[],
+            &[],
+            1_000,
+        )
+        .expect("create room");
         let rt = BotsRuntime::default();
         let make = |id: &str| BotSpec {
             id: id.to_string(),
@@ -42398,6 +42408,16 @@ mod bots_providers {
         };
 
         let config = tempfile::tempdir().expect("temp config");
+        crate::bots_store::create_room(
+            config.path(),
+            TurnHand::Person,
+            "ch-agy-del",
+            "",
+            &[],
+            &[],
+            1_000,
+        )
+        .expect("create room");
         let rt = BotsRuntime::default();
         let make = |id: &str, provider: BotProvider| BotSpec {
             id: id.to_string(),
