@@ -224,6 +224,15 @@ pub(crate) struct StoppedTurn {
     pub(crate) bots: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChannelRuntimeActivity {
+    pub(crate) active_turn_count: usize,
+    pub(crate) pending_approval_count: usize,
+    pub(crate) relay_active: bool,
+    pub(crate) queued_count: usize,
+    pub(crate) routine_count: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct RuntimeBudgetSnapshot {
     pub(crate) active_processes: usize,
@@ -1507,6 +1516,62 @@ impl BotsRuntime {
             .deferred_routines
             .retain(|action| action.routine_id != id);
         Ok(state.routines.list().to_vec())
+    }
+
+    pub(crate) fn channel_activity(&self, channel_id: &str) -> ChannelRuntimeActivity {
+        let state = self.lock_state();
+        ChannelRuntimeActivity {
+            active_turn_count: state
+                .active_turns
+                .values()
+                .filter(|turn| turn.channel_id == channel_id)
+                .count(),
+            pending_approval_count: state
+                .approvals
+                .iter()
+                .filter(|card| card.channel_id == channel_id && card.status == "pending")
+                .count(),
+            relay_active: state.running_relays.contains_key(channel_id)
+                || state.pending_relays.contains_key(channel_id),
+            queued_count: state.human_queue.as_ref().map_or(0, |queue| {
+                queue
+                    .entries
+                    .iter()
+                    .filter(|item| item.channel_id == channel_id)
+                    .count()
+            }),
+            routine_count: state
+                .routines
+                .list()
+                .iter()
+                .filter(|record| record.spec.channel_id == channel_id)
+                .count(),
+        }
+    }
+
+    pub(crate) fn check_channel_deletable(&self, channel_id: &str) -> Result<(), String> {
+        let activity = self.channel_activity(channel_id);
+        if activity.active_turn_count > 0
+            || activity.pending_approval_count > 0
+            || activity.relay_active
+        {
+            return Err("channel_busy".to_string());
+        }
+        if activity.queued_count > 0 {
+            return Err(format!(
+                "channel_has_queued_messages:{}",
+                activity.queued_count
+            ));
+        }
+        if activity.routine_count > 0 {
+            return Err(format!("channel_has_routines:{}", activity.routine_count));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_channel_runtime(&self, channel_id: &str) {
+        let mut state = self.lock_state();
+        state.relays.remove(channel_id);
     }
 }
 

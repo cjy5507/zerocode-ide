@@ -142,6 +142,7 @@ body {
 .bots-textarea:focus-visible,
 .bots-code-area:focus-visible,
 .bots-item:focus-visible,
+.bots-row-edit:focus-visible,
 .bots-channel-btn:focus-visible,
 .bots-mention-chip:focus-visible,
 .bots-room-chip:focus-visible,
@@ -425,6 +426,60 @@ body {
   gap: 4px;
 }
 
+.bots-section-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.bots-section-add {
+  padding: 2px var(--space-2);
+  font: var(--type-label-12);
+}
+
+.bots-rail-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.bots-rail-row .bots-item,
+.bots-rail-row .bots-channel-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.bots-row-edit {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-glyph);
+  cursor: pointer;
+  transition:
+    color var(--motion-fast) var(--ease-standard),
+    background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-row-edit:hover,
+.bots-row-edit:focus-visible {
+  color: var(--ink-chalk);
+  background: var(--row-hover);
+  border-color: var(--edge-rule);
+}
+
+.bots-row-edit svg {
+  width: 13px;
+  height: 13px;
+}
+
 .bots-item {
   display: flex;
   align-items: center;
@@ -540,16 +595,6 @@ body {
 .bots-channel-btn[aria-selected="true"] {
   background: var(--row-selected);
   border-color: var(--edge-mark);
-}
-
-.bots-channel-form {
-  display: flex;
-  gap: 4px;
-}
-
-.bots-channel-form .bots-input {
-  flex: 1;
-  min-width: 0;
 }
 
 .bots-channels-box .bots-error-text {
@@ -1520,6 +1565,11 @@ h3.bots-md-h {
   resize: vertical;
 }
 
+.bots-code-area:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .bots-doc-block {
   display: flex;
   flex-direction: column;
@@ -1573,9 +1623,11 @@ h3.bots-md-h {
 }
 
 .bots-modal {
+  display: flex;
+  flex-direction: column;
   width: min(560px, 100%);
-  max-height: 90vh;
-  overflow-y: auto;
+  max-height: min(88vh, 760px);
+  overflow: hidden;
   border-radius: 12px;
   border: 1px solid var(--edge-mark);
   background: var(--surface-deck);
@@ -1584,11 +1636,13 @@ h3.bots-md-h {
 
 .bots-modal-head,
 .bots-modal-foot {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 12px 16px;
   border-bottom: 1px solid var(--edge-rule);
+  background: var(--surface-deck);
 }
 
 .bots-modal-head h2 {
@@ -1599,15 +1653,85 @@ h3.bots-md-h {
 .bots-modal-foot {
   border-bottom: none;
   border-top: 1px solid var(--edge-rule);
-  justify-content: flex-end;
+  gap: 8px;
+  transition: opacity var(--motion-fast) var(--ease-standard);
+}
+
+.bots-modal-foot.is-confirming-delete {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.bots-modal-foot-left,
+.bots-modal-foot-right {
+  display: flex;
+  align-items: center;
   gap: 8px;
 }
 
 .bots-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 16px;
   display: flex;
   flex-direction: column;
+  gap: 14px;
+}
+
+.bots-modal-section {
+  display: flex;
+  flex-direction: column;
   gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--edge-rule);
+}
+
+.bots-modal-section:first-of-type {
+  padding-top: 0;
+  border-top: none;
+}
+
+.bots-modal-section-title {
+  margin: 0;
+  font: var(--type-label-12);
+  font-weight: 600;
+  color: var(--ink-mist);
+}
+
+.bots-modal-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-edge);
+  background: var(--surface-well);
+}
+
+.bots-modal-confirm[data-tone="warn"] {
+  border-color: var(--signal-wait);
+  background: var(--signal-wait-ground);
+}
+
+.bots-modal-confirm[data-tone="danger"] {
+  border-color: var(--signal-halt);
+}
+
+.bots-modal-confirm[hidden] {
+  display: none;
+}
+
+.bots-modal-confirm-text,
+.bots-modal-confirm .bots-field-hint {
+  margin: 0;
+  color: var(--ink-chalk);
+  font: var(--type-copy-13);
+}
+
+.bots-modal-confirm[data-tone="warn"] .bots-modal-confirm-text {
+  color: var(--signal-wait-ink);
 }
 
 .bots-modal-preview {
@@ -1939,7 +2063,6 @@ h3.bots-md-h {
 }
 
 .bots-room-bar[hidden],
-.bots-room-pop[hidden],
 .bots-cost-line[hidden] {
   display: none;
 }
@@ -2007,23 +2130,6 @@ h3.bots-md-h {
 
 .bots-room-chair {
   color: var(--signal-ready-ink);
-}
-
-.bots-room-pop {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-  background: var(--surface-raised);
-  border-bottom: 1px solid var(--edge-rule);
-}
-
-.bots-room-field {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  color: var(--ink-mist);
-  font: var(--type-label-12);
 }
 
 /* What the chair is told of its members, said once in the room's settings, quietly. */
@@ -2272,6 +2378,7 @@ h3.bots-md-h {
   .bots-account-status,
   #autogen-status,
   .bots-item,
+  .bots-row-edit,
   .bots-channel-btn,
   .bots-mention-chip,
   .bots-room-chip,

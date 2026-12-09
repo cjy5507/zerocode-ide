@@ -34,9 +34,10 @@ use crate::bots_runtime::{
 };
 use crate::bots_store::{
     BotChannelInfo, BotDocsPayload, ChannelPage, QueueLoadWarning, append_channel_message,
-    bot_workspace_dir, create_channel, ensure_bot_docs, list_channel_infos, list_channels,
-    load_registry, load_routines, member_roster, read_bot_docs, read_channel_page, remove_bot_dir,
-    room_discussion, save_bot_docs, save_cursor, save_registry, save_routines, update_channel_meta,
+    bot_workspace_dir, count_channel_messages, create_room, delete_channel, ensure_bot_docs,
+    list_channel_infos, list_channels, load_registry, load_routines, member_roster, read_bot_docs,
+    read_channel_page, remove_bot_dir, room_discussion, save_bot_docs, save_cursor, save_registry,
+    save_routines, update_channel_meta,
 };
 use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
@@ -940,20 +941,124 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
     .map_err(|error| error.to_string())?
 }
 
-/// The person makes a room — or opens the one that already has the name they
-/// typed. The room is kept under an ASCII id chosen here, and the words they
-/// typed are its name, so no file is ever named after them
-/// (`bots_store::create_channel`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ChannelDeletePreview {
+    pub(crate) channel_id: String,
+    pub(crate) display_name: Option<String>,
+    pub(crate) is_main: bool,
+    pub(crate) message_count: usize,
+    pub(crate) active_turn_count: usize,
+    pub(crate) pending_approval_count: usize,
+    pub(crate) relay_active: bool,
+    pub(crate) queued_count: usize,
+    pub(crate) routine_count: usize,
+    pub(crate) can_delete: bool,
+}
+
+fn hydrate_room_runtime_for_checks(config_root: &Path, runtime: &BotsRuntime) {
+    let _ = runtime.hydrate_human_queue(config_root);
+    if let Ok(disk_routines) = load_routines(config_root) {
+        runtime.hydrate_routines_if_empty(disk_routines);
+    }
+}
+
+pub(crate) fn channel_delete_preview(
+    config_root: &Path,
+    runtime: &BotsRuntime,
+    channel_id: &str,
+) -> Result<ChannelDeletePreview, String> {
+    validate_bot_id(channel_id).map_err(|err| err.to_string())?;
+    hydrate_room_runtime_for_checks(config_root, runtime);
+    let infos = list_channel_infos(config_root);
+    let info = infos
+        .into_iter()
+        .find(|room| room.id == channel_id)
+        .ok_or_else(|| "channel_not_found".to_string())?;
+    let message_count = count_channel_messages(config_root, channel_id)?;
+    let activity = runtime.channel_activity(channel_id);
+    let is_main = channel_id == DEFAULT_CHANNEL_ID;
+    let can_delete = !is_main
+        && activity.active_turn_count == 0
+        && activity.pending_approval_count == 0
+        && !activity.relay_active
+        && activity.queued_count == 0
+        && activity.routine_count == 0;
+    Ok(ChannelDeletePreview {
+        channel_id: info.id,
+        display_name: info.display_name,
+        is_main,
+        message_count,
+        active_turn_count: activity.active_turn_count,
+        pending_approval_count: activity.pending_approval_count,
+        relay_active: activity.relay_active,
+        queued_count: activity.queued_count,
+        routine_count: activity.routine_count,
+        can_delete,
+    })
+}
+
+pub(crate) fn delete_channel_for_app_state(
+    config_root: &Path,
+    runtime: &BotsRuntime,
+    hand: TurnHand,
+    channel_id: &str,
+) -> Result<(), String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    hydrate_room_runtime_for_checks(config_root, runtime);
+    delete_channel(config_root, hand, channel_id, || {
+        runtime.check_channel_deletable(channel_id)
+    })?;
+    runtime.clear_channel_runtime(channel_id);
+    Ok(())
+}
+
+/// Creates a new room with name, topic, and members in one atomic write,
+/// refusing duplicates without touching existing rooms.
 #[tauri::command(async, rename_all = "snake_case")]
-pub(crate) fn bots_create_channel(
+pub(crate) fn bots_create_room(
+    app: AppHandle,
     state: State<'_, AppState>,
     hand: Hand<'_>,
     name: String,
+    topic: String,
+    member_bot_ids: Vec<String>,
 ) -> Result<BotChannelInfo, String> {
-    if turn_hand_of(hand) != TurnHand::Person {
+    let turn_hand = turn_hand_of(hand);
+    if turn_hand != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
-    create_channel(state.config_root(), &name, epoch_ms_now())
+    let known: Vec<String> = load_registry(state.config_root())?
+        .bots
+        .into_iter()
+        .map(|bot| bot.id)
+        .collect();
+    let info = create_room(
+        state.config_root(),
+        turn_hand,
+        &name,
+        &topic,
+        &member_bot_ids,
+        &known,
+        epoch_ms_now(),
+    )?;
+    emit_bots_delta(
+        &app,
+        &state,
+        BotDeltaEvent {
+            kind: "channel_created",
+            bot_id: None,
+            channel_id: Some(info.id.clone()),
+            mood: None,
+            live_text: None,
+            message: None,
+            approval: None,
+            runtime_budget: state.bots().budget_snapshot(),
+        },
+        true,
+    );
+    Ok(info)
 }
 
 /// The person changes what a room carries: its name, its topic, and which bots
@@ -982,6 +1087,45 @@ pub(crate) fn bots_update_channel_meta(
         &member_bot_ids,
         &known,
     )
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_channel_delete_preview(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<ChannelDeletePreview, String> {
+    channel_delete_preview(state.config_root(), state.bots(), &channel_id)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_delete_channel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    channel_id: String,
+) -> Result<(), String> {
+    delete_channel_for_app_state(
+        state.config_root(),
+        state.bots(),
+        turn_hand_of(hand),
+        &channel_id,
+    )?;
+    emit_bots_delta(
+        &app,
+        &state,
+        BotDeltaEvent {
+            kind: "channel_deleted",
+            bot_id: None,
+            channel_id: Some(channel_id),
+            mood: None,
+            live_text: None,
+            message: None,
+            approval: None,
+            runtime_budget: state.bots().budget_snapshot(),
+        },
+        true,
+    );
+    Ok(())
 }
 
 /// For each endpoint bot, whether a key is saved for it. A keychain that cannot
@@ -1747,12 +1891,12 @@ pub(crate) fn bots_save_docs(
     hand: Hand<'_>,
     bot_id: String,
     role_md: String,
-    memory_md: String,
+    memory_md: Option<String>,
 ) -> Result<BotDocsPayload, String> {
     if turn_hand_of(hand) != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
-    save_bot_docs(state.config_root(), &bot_id, &role_md, &memory_md)
+    save_bot_docs(state.config_root(), &bot_id, &role_md, memory_md.as_deref())
 }
 
 #[tauri::command(async, rename_all = "snake_case")]

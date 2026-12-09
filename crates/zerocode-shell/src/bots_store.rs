@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -335,24 +335,35 @@ pub(crate) fn read_bot_docs(config_root: &Path, bot_id: &str) -> Result<BotDocsP
     })
 }
 
-/// Validates and atomically writes `ROLE.md` (0600) and bounded `MEMORY.md`.
+/// Validates and atomically writes `ROLE.md` (0600) and, when `memory_md` is
+/// `Some`, bounded `MEMORY.md`. When `memory_md` is `None`, `MEMORY.md` on disk
+/// is never modified and is read only to populate the returned payload.
 pub(crate) fn save_bot_docs(
     config_root: &Path,
     bot_id: &str,
     role_md: &str,
-    memory_md: &str,
+    memory_md: Option<&str>,
 ) -> Result<BotDocsPayload, String> {
     let dir = bot_dir(config_root, bot_id)?;
     ensure_dir(&dir)?;
 
     let validated_role = RoleDocument::parse(role_md).map_err(|err| err.to_string())?;
-    let mut mem_doc = MemoryDocument::parse(memory_md);
-    mem_doc.compact_to_budget(MAX_MEMORY_BYTES);
-    let rendered_mem = mem_doc.render();
-
     write_private_file(&dir.join(ROLE_FILE), validated_role.as_str().as_bytes())?;
-    write_atomically(&dir.join(MEMORY_FILE), rendered_mem.as_bytes())
-        .map_err(|err| format!("failed writing MEMORY.md: {err}"))?;
+
+    let mem_path = dir.join(MEMORY_FILE);
+    let rendered_mem = if let Some(raw_mem) = memory_md {
+        let mut mem_doc = MemoryDocument::parse(raw_mem);
+        mem_doc.compact_to_budget(MAX_MEMORY_BYTES);
+        let rendered = mem_doc.render();
+        write_atomically(&mem_path, rendered.as_bytes())
+            .map_err(|err| format!("failed writing MEMORY.md: {err}"))?;
+        rendered
+    } else if mem_path.exists() {
+        fs::read_to_string(&mem_path)
+            .map_err(|err| format!("failed reading {}: {err}", mem_path.display()))?
+    } else {
+        MemoryDocument::default().render()
+    };
 
     let cursor_path = dir.join(CURSOR_FILE);
     let cursor = if cursor_path.exists() {
@@ -408,6 +419,8 @@ pub(crate) struct ChannelMeta {
 struct ChannelsMetaFile {
     #[serde(default)]
     channels: BTreeMap<String, ChannelMeta>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    retired_ids: BTreeSet<String>,
 }
 
 /// A room as the window lists it: the id it is kept under, and the name its
@@ -483,16 +496,9 @@ fn clean_members(ids: Vec<String>) -> Vec<String> {
     kept
 }
 
-/// The names kept for rooms. A missing, unreadable or hand-edited file says
-/// less, never more: an entry is read only for a valid id with a clean name.
-fn load_channels_meta(config_root: &Path) -> BTreeMap<String, ChannelMeta> {
-    let Ok(raw) = fs::read_to_string(channels_meta_path(config_root)) else {
-        return BTreeMap::new();
-    };
-    let Ok(file) = serde_json::from_str::<ChannelsMetaFile>(&raw) else {
-        return BTreeMap::new();
-    };
-    file.channels
+fn sanitize_channels_meta_file(file: ChannelsMetaFile) -> ChannelsMetaFile {
+    let channels = file
+        .channels
         .into_iter()
         .filter(|(id, _)| validate_bot_id(id).is_ok())
         .map(|(id, meta)| {
@@ -511,26 +517,66 @@ fn load_channels_meta(config_root: &Path) -> BTreeMap<String, ChannelMeta> {
                 },
             )
         })
-        .collect()
+        .collect();
+    let retired_ids = file
+        .retired_ids
+        .into_iter()
+        .filter(|id| id != MAIN_CHANNEL && validate_bot_id(id).is_ok())
+        .collect();
+    ChannelsMetaFile {
+        channels,
+        retired_ids,
+    }
+}
+
+fn load_channels_meta_file_strict(config_root: &Path) -> Result<ChannelsMetaFile, String> {
+    let path = channels_meta_path(config_root);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ChannelsMetaFile::default());
+        }
+        Err(_) => return Err("channels_meta_unreadable".to_string()),
+    };
+    let file =
+        serde_json::from_str::<ChannelsMetaFile>(&raw).map_err(|_| "channels_meta_unreadable")?;
+    Ok(sanitize_channels_meta_file(file))
+}
+
+/// Strictly loads `channels_meta.json`: returns an empty map only when the file
+/// does not exist (`NotFound`), and fails closed with `"channels_meta_unreadable"`
+/// when the file exists but cannot be read or parsed.
+pub(crate) fn load_channels_meta_strict(
+    config_root: &Path,
+) -> Result<BTreeMap<String, ChannelMeta>, String> {
+    load_channels_meta_file_strict(config_root).map(|file| file.channels)
+}
+
+/// The names kept for rooms. A missing, unreadable or hand-edited file says
+/// less, never more: an entry is read only for a valid id with a clean name.
+fn load_channels_meta(config_root: &Path) -> BTreeMap<String, ChannelMeta> {
+    load_channels_meta_strict(config_root).unwrap_or_default()
 }
 
 fn save_channels_meta(
     config_root: &Path,
     channels: &BTreeMap<String, ChannelMeta>,
+    retired_ids: &BTreeSet<String>,
 ) -> Result<(), String> {
     ensure_dir(&bots_root(config_root))?;
     let bytes = serde_json::to_vec_pretty(&ChannelsMetaFile {
         channels: channels.clone(),
+        retired_ids: retired_ids.clone(),
     })
     .map_err(|err| format!("failed serializing channel names: {err}"))?;
     write_private_file(&channels_meta_path(config_root), &bytes)
 }
 
-/// Lists room ids: `ch-main` first, then each room that has a log or a name,
-/// in the order they were made (rooms from before names, which have no time,
-/// first, by id).
-pub(crate) fn list_channels(config_root: &Path) -> Vec<String> {
-    let meta = load_channels_meta(config_root);
+fn list_channels_locked(
+    config_root: &Path,
+    meta: &BTreeMap<String, ChannelMeta>,
+    retired_ids: &BTreeSet<String>,
+) -> Vec<String> {
     let mut extra: BTreeSet<String> = meta.keys().cloned().collect();
     let dir = bots_root(config_root).join(CHANNELS_SUBDIR);
     if let Ok(entries) = fs::read_dir(&dir) {
@@ -541,6 +587,7 @@ pub(crate) fn list_channels(config_root: &Path) -> Vec<String> {
             }
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                 && validate_bot_id(stem).is_ok()
+                && !retired_ids.contains(stem)
             {
                 extra.insert(stem.to_string());
             }
@@ -554,13 +601,27 @@ pub(crate) fn list_channels(config_root: &Path) -> Vec<String> {
     rooms
 }
 
+/// Lists room ids: `ch-main` first, then each room that has a log or a name,
+/// in the order they were made (rooms from before names, which have no time,
+/// first, by id).
+pub(crate) fn list_channels(config_root: &Path) -> Vec<String> {
+    let _reader = CHANNELS_META_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let file = load_channels_meta_file_strict(config_root).unwrap_or_default();
+    list_channels_locked(config_root, &file.channels, &file.retired_ids)
+}
+
 /// Every room with the name its person gave it.
 pub(crate) fn list_channel_infos(config_root: &Path) -> Vec<BotChannelInfo> {
-    let mut meta = load_channels_meta(config_root);
-    list_channels(config_root)
+    let _reader = CHANNELS_META_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut file = load_channels_meta_file_strict(config_root).unwrap_or_default();
+    list_channels_locked(config_root, &file.channels, &file.retired_ids)
         .into_iter()
         .map(|id| {
-            let kept = meta.remove(&id);
+            let kept = file.channels.remove(&id);
             BotChannelInfo::of(id, kept)
         })
         .collect()
@@ -607,52 +668,69 @@ fn new_channel_id(name: &str, now_ms: i64, taken: &BTreeSet<String>) -> String {
     id
 }
 
-/// Makes a room of a name a person typed, or finds the room that already has it.
-///
-/// A name that is itself a valid id — lowercase ASCII, digits, `-`, `_` — is
-/// the room's id and its name. Any other name (Korean, spaces, capitals) keeps
-/// its words as the display name, and the room is kept under a new ASCII id, so
-/// no file name is ever made of what a person typed. The same name twice is the
-/// same room.
-pub(crate) fn create_channel(
+/// Atomically creates a new room with name, topic, and members under
+/// `CHANNELS_META_LOCK`. Refuses duplicate names/ids without modifying
+/// existing rooms, never reuses a retired room id, and fails closed if
+/// `channels_meta.json` cannot be read or parsed.
+pub(crate) fn create_room(
     config_root: &Path,
+    hand: TurnHand,
     raw_name: &str,
+    topic: &str,
+    member_bot_ids: &[String],
+    known_bot_ids: &[String],
     now_ms: i64,
 ) -> Result<BotChannelInfo, String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
     let name = clean_channel_name(raw_name)?;
+    let topic = clean_topic(topic)?;
+    if member_bot_ids.len() > MAX_ROOM_MEMBERS {
+        return Err(format!(
+            "invalid room members: at most {MAX_ROOM_MEMBERS} bots may talk in one room"
+        ));
+    }
+    let mut members = clean_members(member_bot_ids.to_vec());
+    if members.len() != member_bot_ids.len() {
+        return Err("invalid room members: a bot id is malformed or listed twice".to_string());
+    }
+    members.retain(|id| known_bot_ids.contains(id));
+
     let _writer = CHANNELS_META_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut meta = load_channels_meta(config_root);
-    let existing: BTreeSet<String> = list_channels(config_root).into_iter().collect();
-    if validate_bot_id(&name).is_ok() {
-        if existing.contains(&name) {
-            let kept = meta.remove(&name);
-            return Ok(BotChannelInfo::of(name, kept));
-        }
-        let made = ChannelMeta {
-            display_name: Some(name.clone()),
-            created_ms: Some(now_ms),
-            ..ChannelMeta::default()
-        };
-        meta.insert(name.clone(), made.clone());
-        save_channels_meta(config_root, &meta)?;
-        return Ok(BotChannelInfo::of(name, Some(made)));
+    let mut file = load_channels_meta_file_strict(config_root)?;
+    let existing: BTreeSet<String> =
+        list_channels_locked(config_root, &file.channels, &file.retired_ids)
+            .into_iter()
+            .collect();
+    if existing.contains(&name) {
+        return Err(format!("channel_already_exists:{name}"));
     }
-    if let Some((id, kept)) = meta
+    if let Some((existing_id, _)) = file
+        .channels
         .iter()
         .find(|(_, kept)| kept.display_name.as_deref() == Some(name.as_str()))
     {
-        return Ok(BotChannelInfo::of(id.clone(), Some(kept.clone())));
+        return Err(format!("channel_already_exists:{existing_id}"));
     }
-    let id = new_channel_id(&name, now_ms, &existing);
+    let mut taken = existing;
+    taken.extend(file.retired_ids.iter().cloned());
+    taken.insert(MAIN_CHANNEL.to_string());
+    let id = if validate_bot_id(&name).is_ok() && !taken.contains(&name) {
+        name.clone()
+    } else {
+        new_channel_id(&name, now_ms, &taken)
+    };
     let made = ChannelMeta {
         display_name: Some(name),
         created_ms: Some(now_ms),
-        ..ChannelMeta::default()
+        member_bot_ids: members,
+        topic,
     };
-    meta.insert(id.clone(), made.clone());
-    save_channels_meta(config_root, &meta)?;
+    file.channels.insert(id.clone(), made.clone());
+    save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
     Ok(BotChannelInfo::of(id, Some(made)))
 }
 
@@ -695,19 +773,90 @@ pub(crate) fn update_channel_meta(
     let _writer = CHANNELS_META_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !list_channels(config_root).iter().any(|id| id == channel_id) {
+    let mut file = load_channels_meta_file_strict(config_root)?;
+    if !list_channels_locked(config_root, &file.channels, &file.retired_ids)
+        .iter()
+        .any(|id| id == channel_id)
+    {
         return Err(format!("channel `{channel_id}` not found"));
     }
-    let mut meta = load_channels_meta(config_root);
-    let kept = meta.entry(channel_id.to_string()).or_default();
+    let kept = file.channels.entry(channel_id.to_string()).or_default();
     if name.is_some() {
         kept.display_name = name;
     }
     kept.topic = topic;
     kept.member_bot_ids = members;
     let info = BotChannelInfo::of(channel_id.to_string(), Some(kept.clone()));
-    save_channels_meta(config_root, &meta)?;
+    save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
     Ok(info)
+}
+
+/// Counts exact non-empty lines in `channels/<channel_id>.jsonl` (`0` if absent).
+pub(crate) fn count_channel_messages(
+    config_root: &Path,
+    channel_id: &str,
+) -> Result<usize, String> {
+    let path = channel_path(config_root, channel_id)?;
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(format!("failed opening {}: {err}", path.display())),
+    };
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut count = 0_usize;
+    loop {
+        buf.clear();
+        let read = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|err| format!("failed reading {}: {err}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        if buf.iter().any(|b| !b.is_ascii_whitespace()) {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+/// Atomically retires and deletes a room under `CHANNELS_META_LOCK`.
+/// Refuses non-person hands, `ch-main`, unreadable metadata, missing rooms,
+/// and any runtime blocker reported by `can_proceed`.
+pub(crate) fn delete_channel(
+    config_root: &Path,
+    hand: TurnHand,
+    channel_id: &str,
+    can_proceed: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    validate_bot_id(channel_id).map_err(|err| err.to_string())?;
+    if channel_id == MAIN_CHANNEL {
+        return Err("cannot_delete_main_channel".to_string());
+    }
+    let _writer = CHANNELS_META_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    can_proceed()?;
+    let mut file = load_channels_meta_file_strict(config_root)?;
+    if !list_channels_locked(config_root, &file.channels, &file.retired_ids)
+        .iter()
+        .any(|id| id == channel_id)
+    {
+        return Err("channel_not_found".to_string());
+    }
+    let path = channel_path(config_root, channel_id)?;
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("failed removing {}: {err}", path.display())),
+    }
+    file.channels.remove(channel_id);
+    file.retired_ids.insert(channel_id.to_string());
+    save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
+    Ok(())
 }
 
 /// What a room carries beyond its id, as the discussion reads it: its topic and
@@ -758,11 +907,25 @@ pub(crate) fn append_channel_message(
     msg: &ChannelMessage,
 ) -> Result<(), String> {
     let path = channel_path(config_root, &msg.channel_id)?;
+    let mut line = serde_json::to_string(msg).map_err(|err| format!("serialize message: {err}"))?;
+    line.push('\n');
+
+    let _writer = CHANNELS_META_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if msg.channel_id != MAIN_CHANNEL {
+        let file = load_channels_meta_file_strict(config_root)?;
+        if file.retired_ids.contains(&msg.channel_id)
+            || !list_channels_locked(config_root, &file.channels, &file.retired_ids)
+                .iter()
+                .any(|id| id == &msg.channel_id)
+        {
+            return Err("channel_not_found".to_string());
+        }
+    }
     if let Some(parent) = path.parent() {
         ensure_dir(parent)?;
     }
-    let mut line = serde_json::to_string(msg).map_err(|err| format!("serialize message: {err}"))?;
-    line.push('\n');
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -1071,6 +1234,26 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(list_channels(dir.path()), vec!["ch-main"]);
 
+        create_room(
+            dir.path(),
+            TurnHand::Person,
+            "alpha-room",
+            "",
+            &[],
+            &[],
+            1_000,
+        )
+        .expect("create alpha");
+        create_room(
+            dir.path(),
+            TurnHand::Person,
+            "design-room",
+            "",
+            &[],
+            &[],
+            2_000,
+        )
+        .expect("create design");
         for room in ["design-room", "alpha-room", "ch-main"] {
             let msg = ChannelMessage {
                 seq: 1,
@@ -1149,10 +1332,26 @@ mod tests {
         append_channel_message(root, &msg).expect("append");
     }
 
+    fn seed_legacy_channel(root: &Path, room: &str) {
+        let path = channel_path(root, room).expect("channel path");
+        ensure_dir(path.parent().expect("parent")).expect("dir");
+        fs::write(&path, "").expect("seed legacy jsonl");
+        say_in(root, room);
+    }
+
     #[test]
     fn a_room_named_in_korean_is_kept_under_an_ascii_id_and_its_name_survives_a_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let made = create_channel(dir.path(), "  기획   회의방 ", 5_000).expect("create");
+        let made = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "  기획   회의방 ",
+            "",
+            &[],
+            &[],
+            5_000,
+        )
+        .expect("create");
         assert_eq!(
             made.display_name.as_deref(),
             Some("기획 회의방"),
@@ -1191,10 +1390,18 @@ mod tests {
             "naming a room starts no log"
         );
 
-        // The same words are the same room; a fresh read still has the name.
+        // The same words are refused as a duplicate; a fresh read still has the name.
         assert_eq!(
-            create_channel(dir.path(), "기획 회의방", 9_000).expect("again"),
-            made
+            create_room(
+                dir.path(),
+                TurnHand::Person,
+                "기획 회의방",
+                "",
+                &[],
+                &[],
+                9_000
+            ),
+            Err(format!("channel_already_exists:{}", made.id))
         );
         say_in(dir.path(), &made.id);
         assert!(
@@ -1221,29 +1428,64 @@ mod tests {
     #[test]
     fn a_name_that_is_a_valid_id_is_the_id_and_other_names_borrow_only_their_ascii() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let plain = create_channel(dir.path(), "design-room", 1_000).expect("create");
+        let plain = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "design-room",
+            "",
+            &[],
+            &[],
+            1_000,
+        )
+        .expect("create");
         assert_eq!(
             (plain.id.as_str(), plain.display_name.as_deref()),
             ("design-room", Some("design-room"))
         );
         assert_eq!(
-            create_channel(dir.path(), "design-room", 2_000).expect("again"),
-            plain,
-            "a valid id typed twice is the same room"
+            create_room(
+                dir.path(),
+                TurnHand::Person,
+                "design-room",
+                "",
+                &[],
+                &[],
+                2_000,
+            ),
+            Err("channel_already_exists:design-room".to_string()),
+            "a valid id typed twice is refused as duplicate"
         );
 
-        let spaced = create_channel(dir.path(), "Design Room 2", 3_000).expect("create");
+        let spaced = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "Design Room 2",
+            "",
+            &[],
+            &[],
+            3_000,
+        )
+        .expect("create");
         assert_eq!(spaced.id, "ch-design-room-2");
         assert_eq!(spaced.display_name.as_deref(), Some("Design Room 2"));
 
         // Another room already holds that id, with a log and no name: this one is numbered.
-        say_in(dir.path(), "ch-sprint");
-        let sprint = create_channel(dir.path(), "Sprint!", 4_000).expect("create");
+        seed_legacy_channel(dir.path(), "ch-sprint");
+        let sprint = create_room(dir.path(), TurnHand::Person, "Sprint!", "", &[], &[], 4_000)
+            .expect("create");
         assert_eq!(sprint.id, "ch-sprint-2");
 
         // A long name borrows a bounded slice of its letters, and keeps all its words.
-        let long = create_channel(dir.path(), "Quarterly Planning Review Q4 Board Sync", 5_000)
-            .expect("create");
+        let long = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "Quarterly Planning Review Q4 Board Sync",
+            "",
+            &[],
+            &[],
+            5_000,
+        )
+        .expect("create");
         assert_eq!(long.id, "ch-quarterly-planning-revie");
         assert_eq!(
             long.display_name.as_deref(),
@@ -1251,9 +1493,11 @@ mod tests {
         );
         assert!(validate_bot_id(&long.id).is_ok(), "{}", long.id);
 
-        // The room every install has is found, never remade or renamed.
-        let main = create_channel(dir.path(), "ch-main", 6_000).expect("find");
-        assert_eq!((main.id.as_str(), main.display_name), ("ch-main", None));
+        // The room every install has is never remade or renamed.
+        assert_eq!(
+            create_room(dir.path(), TurnHand::Person, "ch-main", "", &[], &[], 6_000),
+            Err("channel_already_exists:ch-main".to_string())
+        );
         assert!(!load_channels_meta(dir.path()).contains_key("ch-main"));
     }
 
@@ -1270,7 +1514,8 @@ mod tests {
             "x\u{202e}y",
             too_long.as_str(),
         ] {
-            let refused = create_channel(dir.path(), bad, 1_000).expect_err(bad);
+            let refused =
+                create_room(dir.path(), TurnHand::Person, bad, "", &[], &[], 1_000).expect_err(bad);
             assert!(
                 refused.starts_with("invalid channel name"),
                 "{bad:?}: {refused}"
@@ -1281,7 +1526,7 @@ mod tests {
             "a refused name leaves nothing behind"
         );
         let edge = "가".repeat(MAX_CHANNEL_NAME_CHARS);
-        assert!(create_channel(dir.path(), &edge, 1_000).is_ok());
+        assert!(create_room(dir.path(), TurnHand::Person, &edge, "", &[], &[], 1_000).is_ok());
     }
 
     #[test]
@@ -1321,9 +1566,9 @@ mod tests {
     #[test]
     fn new_rooms_are_listed_in_the_order_they_were_made() {
         let dir = tempfile::tempdir().expect("tempdir");
-        create_channel(dir.path(), "second", 2_000).expect("create");
-        create_channel(dir.path(), "first", 1_000).expect("create");
-        say_in(dir.path(), "zzz-old");
+        create_room(dir.path(), TurnHand::Person, "second", "", &[], &[], 2_000).expect("create");
+        create_room(dir.path(), TurnHand::Person, "first", "", &[], &[], 1_000).expect("create");
+        seed_legacy_channel(dir.path(), "zzz-old");
         assert_eq!(
             list_channels(dir.path()),
             ["ch-main", "zzz-old", "first", "second"],
@@ -1338,7 +1583,16 @@ mod tests {
             for n in 0..8 {
                 let root = dir.path();
                 scope.spawn(move || {
-                    create_channel(root, &format!("방 {n}"), 1_000 + n).expect("create");
+                    create_room(
+                        root,
+                        TurnHand::Person,
+                        &format!("방 {n}"),
+                        "",
+                        &[],
+                        &[],
+                        1_000 + n,
+                    )
+                    .expect("create");
                 });
             }
         });
@@ -1361,7 +1615,16 @@ mod tests {
     #[test]
     fn a_room_keeps_its_members_in_order_and_its_topic_and_nothing_else_changes() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let room = create_channel(dir.path(), "기획 회의방", 1_000).expect("create");
+        let room = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "기획 회의방",
+            "",
+            &[],
+            &[],
+            1_000,
+        )
+        .expect("create");
         let known = ids(&["planner", "critic", "writer"]);
         let members = ids(&["critic", "planner", "writer"]);
 
@@ -1442,7 +1705,8 @@ mod tests {
     #[test]
     fn a_member_bot_that_was_deleted_drops_out_of_the_room_and_never_blocks_its_settings() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let room = create_channel(dir.path(), "review", 1_000).expect("create");
+        let room = create_room(dir.path(), TurnHand::Person, "review", "", &[], &[], 1_000)
+            .expect("create");
         let three = ids(&["planner", "critic", "writer"]);
         update_channel_meta(
             dir.path(),
@@ -1507,7 +1771,8 @@ mod tests {
     #[test]
     fn a_room_update_from_any_hand_but_the_persons_or_with_a_bad_part_writes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let room = create_channel(dir.path(), "review", 1_000).expect("create");
+        let room = create_room(dir.path(), TurnHand::Person, "review", "", &[], &[], 1_000)
+            .expect("create");
         let known = ids(&["planner", "critic"]);
         let good = ids(&["planner", "critic"]);
         for hand in [TurnHand::Bot, TurnHand::Routine] {
