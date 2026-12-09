@@ -1857,11 +1857,14 @@ mod tests {
     }
 
     /// Red → green (t-170263's review): a waiter whose job's turn came and
-    /// that could not run it — its command would not start, once the record
-    /// said running — lets its lock go and leaves the lock's file, so the next
-    /// look ends the job as lost though the waiter's pid stands, as every pid
-    /// stands on Windows. Before, the file went with the lock: the job ran on
-    /// in its record for good, and held its owner's later jobs.
+    /// that could not run it — its log would not open, once the record said
+    /// running — lets its lock go and leaves the lock's file, so a look ends
+    /// the job as lost though the waiter's pid stands, as every pid stands on
+    /// Windows. Before, the file went with the lock: the job ran on in its
+    /// record for good, and held its owner's later jobs. Its log fails, not its
+    /// command: on macOS a command that is not there leaves a child of this
+    /// process that holds every file the process has open — this lock, and the
+    /// other tests' — for a moment after its start failed (t-170263).
     #[cfg(unix)]
     #[test]
     fn a_waiter_that_could_not_start_its_job_leaves_it_to_be_lost_though_its_pid_stands() {
@@ -1870,11 +1873,21 @@ mod tests {
         let line = Line::at(home.path());
         line.make().expect("folders");
         let machine = rules(&home.path().join(SLOTS_FOLDER));
-        let job = put(&line, cwd.path(), "w-1", &["no-such-command-t-170263", "-"]);
-        assert!(wait(&line, &machine, &job.id, Some(OsStr::new(&job.id))).is_err(), "the command would not start");
+        let job = put(&line, cwd.path(), "w-1", &["true"]);
+        // A folder where the job's log goes: the log cannot be opened, and nothing starts.
+        std::fs::create_dir_all(line.log_path(&job.id)).expect("a folder in the log's place");
+        assert!(wait(&line, &machine, &job.id, Some(OsStr::new(&job.id))).is_err(), "the job could not run");
         assert_eq!(line.job(&job.id).expect("its record").state, JobState::Running, "the waiter gave up on a running record");
-        // The waiter's pid is this test's, and stands: the lock's file alone tells the waiter is gone.
-        assert_eq!(watch(&line, &job.id), Ok(Some(1)), "a look ended the job");
+        // The waiter's pid is this test's, and stands: the lock's file alone tells the waiter is gone. The test
+        // looks until the job ends, as a wait does: a process another test starts can hold the lock a moment.
+        let until = Instant::now() + Duration::from_secs(10);
+        let code = loop {
+            match watch(&line, &job.id) {
+                Ok(None) if Instant::now() < until => std::thread::sleep(machine.look_every),
+                code => break code,
+            }
+        };
+        assert_eq!(code, Ok(Some(1)), "a look ended the job");
         assert_eq!(line.job(&job.id).expect("its record").state, JobState::Lost);
     }
 
