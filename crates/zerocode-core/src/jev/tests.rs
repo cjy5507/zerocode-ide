@@ -196,11 +196,14 @@ fn every_use_is_off_until_a_person_says_otherwise() {
 /// whose proposals a person reads at the weekly review and which never rises.
 /// `off` only for a seat stopped on its own evidence until it is redesigned
 /// (docs/design/jev-engineering-review-20260923.md §7, t-6342): the patch
-/// review and the window's worker effort. Anywhere else a switch turned on
+/// review and the window's worker effort — and for the loop verdict, whose
+/// first slice only prepares the question (t-168954): nothing asks it yet,
+/// so a switch turned on must not start it, and a person who writes
+/// `shadow` for it is the only one who does. Anywhere else a switch turned on
 /// that left a use off would say one thing and do another.
 #[test]
 fn every_use_recommends_one_of_its_own_modes_and_off_only_where_stopped() {
-    let stopped = [PATCH_REVIEW.id, STEP_EFFORT.id];
+    let stopped = [PATCH_REVIEW.id, STEP_EFFORT.id, LOOP_VERDICT.id];
     let recording = [VAULT_PAIRS.id];
     for row in &JEV_USES {
         assert!(
@@ -639,6 +642,7 @@ fn every_seat_waits_for_a_window_of_marks_whatever_kind_they_are() {
         vec![
             RECALL.id,
             COVER.id,
+            LOOP_VERDICT.id,
             PLACEMENT.id,
             SUMMON_DIFFICULTY.id,
             SUMMON_MODEL.id,
@@ -741,6 +745,12 @@ fn a_use_that_promotes_has_somewhere_to_rise_from_and_to() {
 fn a_seats_mode_set_is_read_off_whether_anything_labels_it() {
     let labeled: &[JevMode] = &JevMode::ALL;
     let unlabeled: &[JevMode] = &[JevMode::Off, JevMode::Shadow, JevMode::On];
+    // The rule's one exception (t-168954): a seat whose answer nothing in the
+    // product carries out offers no word that acts, for the reason the rule
+    // already gives `auto` — an `on` there would be `shadow` under a name that
+    // promises otherwise. The loop verdict's `resolve_with_fallback` is not
+    // wired to any gate yet; the day it is, this row leaves the exception.
+    let shadow_only: &[JevMode] = &[JevMode::Off, JevMode::Shadow];
     for row in JEV_USES.iter() {
         assert_eq!(
             row.promotes,
@@ -749,6 +759,10 @@ fn a_seats_mode_set_is_read_off_whether_anything_labels_it() {
             row.id
         );
         let expected = if row.promotes { labeled } else { unlabeled };
+        if row.id == LOOP_VERDICT.id {
+            assert_eq!(row.modes, shadow_only, "{}", row.id);
+            continue;
+        }
         assert_eq!(row.modes, expected, "{}", row.id);
     }
     assert!(
@@ -1603,7 +1617,7 @@ fn the_agent_tool_seat_names_the_wires_bounds_and_never_rises() {
     );
     assert_eq!(AGENT_TOOL_DEADLINE_MS, SKILL_SEARCH_APPLY_DEADLINE_MS);
     assert_eq!(AGENT_TOOL_ASK_OPTIONS, ["yes", "no"]);
-    assert_eq!(JEV_USES.len(), 30);
+    assert_eq!(JEV_USES.len(), 31);
 }
 
 /// A person's decisions are one row of the table (t-62170), and the row
@@ -1938,7 +1952,7 @@ fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     assert_eq!(FILE_PICK.sends[2].cap, Cap::Uncut);
     assert_eq!(FILE_PICK.sends[3].at, "/state/files/*/about");
     assert_eq!(FILE_PICK.sends[3].cap, Cap::Bytes(200));
-    assert_eq!(JEV_USES.len(), 30);
+    assert_eq!(JEV_USES.len(), 31);
     assert_eq!(JEV_USES.get(JEV_USES.len() - 4), Some(&FILE_PICK));
 }
 
@@ -2877,6 +2891,14 @@ fn asked_here(row: &JevUse) -> Option<Vec<Value>> {
             .expect("a screen asks")
             .questions,
         ],
+        id if id == LOOP_VERDICT.id => vec![
+            crate::loop_verdict::ask(
+                JevMode::Shadow,
+                &crate::loop_verdict::Trace::default().facts(950),
+            )
+            .expect("a seat that asks")
+            .questions,
+        ],
         id if id == PLACEMENT.id => {
             use crate::worker_placement::{InFront, PlacementLook, StartedBy, ask};
             vec![
@@ -3445,4 +3467,52 @@ fn a_provider_that_writes_its_own_probabilities_records_instead_of_acting() {
         calibrated_in(&unreadable),
         "a provider nobody can read changes no mode: the door refuses its requests"
     );
+}
+
+/// The loop verdict (t-168954) is a shadow-only seat: it offers no word that
+/// acts, stands at `off` even under the one switch, sends no text the door
+/// would clear, never promotes, and takes nothing from another seat's word.
+#[test]
+fn the_loop_verdict_is_a_shadow_only_seat_that_stands_at_off_and_sends_no_text() {
+    assert_eq!(jev_use("loop_verdict"), Some(&LOOP_VERDICT));
+    assert_eq!(LOOP_VERDICT.setting, "jevLoopVerdict");
+    assert_eq!(LOOP_VERDICT.ledger, "loop-verdict.jsonl");
+    assert_eq!(LOOP_VERDICT.modes, &[JevMode::Off, JevMode::Shadow]);
+    assert_eq!(LOOP_VERDICT.recommended, JevMode::Off);
+    assert_eq!(LOOP_VERDICT.repeat, None);
+    const { assert!(!LOOP_VERDICT.promotes) };
+    assert_eq!(LOOP_VERDICT.baseline, Baseline::None);
+    assert_eq!(LOOP_VERDICT.apply_deadline_ms, None);
+    assert_eq!(LOOP_VERDICT.confidence_bands, None);
+    assert!(
+        LOOP_VERDICT.sends.is_empty(),
+        "counts and the product's own words only: nothing for the door to clear"
+    );
+    assert_eq!(LOOP_VERDICT_DEADLINE_MS, 1_500);
+    assert_eq!(
+        LOOP_VERDICT.rubric_version,
+        crate::loop_verdict::LOOP_VERDICT_RUBRIC_VERSION
+    );
+    for mode in LOOP_VERDICT.modes {
+        assert!(!mode.applies_with(true), "{} acts", mode.key());
+    }
+
+    // `on` and `auto` are words this seat does not offer, so they read as off.
+    for word in ["on", "auto"] {
+        let root = json!({ SMART_SETTINGS_KEY: { LOOP_VERDICT.setting: word } });
+        assert_eq!(LOOP_VERDICT.mode_in(&root), JevMode::Off, "{word}");
+    }
+    // The one switch does not start it, and no other seat's word does either.
+    let switched =
+        json!({ SMART_SETTINGS_KEY: { door::JEV_SETTINGS_KEY: { door::ENABLED_SETTING: true } } });
+    assert_eq!(LOOP_VERDICT.mode_in(&switched), JevMode::Off);
+    for row in JEV_USES.iter().filter(|row| row.id != LOOP_VERDICT.id) {
+        let root = json!({ SMART_SETTINGS_KEY: { row.setting: "shadow" } });
+        assert_eq!(LOOP_VERDICT.mode_in(&root), JevMode::Off, "{}", row.id);
+    }
+    // A person's own `shadow` asks, and still applies nothing.
+    let shadow = json!({ SMART_SETTINGS_KEY: { LOOP_VERDICT.setting: "shadow" } });
+    assert_eq!(LOOP_VERDICT.mode_in(&shadow), JevMode::Shadow);
+    assert!(LOOP_VERDICT.mode_in(&shadow).asks());
+    assert!(!LOOP_VERDICT.mode_in(&shadow).applies());
 }

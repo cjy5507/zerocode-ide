@@ -5210,6 +5210,11 @@
             <span data-jev-summary data-i18n="settings.typesafe.stallSummary">조용해진 워커가 왜 멈췄는지 판단합니다. 켜면 그 원인을 코디네이터에게 알리고, 일시적인 API 오류라면 작업을 이어 가게 합니다.</span>
             <p data-jev-hint data-i18n="settings.typesafe.stallHint">워커가 조용해졌는데 기존 규칙으로 이유를 알 수 없을 때, 무엇 때문에 멈췄는지 판단합니다. 켜면 그 원인을 코디네이터에게 알리고, 일시적인 API 오류라고 판단하면 작업을 이어 가도록 입력합니다. 보내는 것은 그 터미널 화면 8 KiB와 대화 기록 끝부분 4 KiB입니다. 정확도는 코디네이터가 그다음에 실제로 한 일과 견주어 잽니다.</p>
           </div>
+          <div data-jev-feature="loop_verdict">
+            <span data-jev-name data-i18n="settings.typesafe.loop_verdict">작업 반복 판단 기록</span>
+            <span data-jev-summary data-i18n="settings.typesafe.loop_verdictSummary">워커가 같은 호출을 되풀이하거나 실패해 일시 정지 규칙이 걸렸을 때, 정말 막힌 것인지 아직 나아가는 중인지 기록만 하는 기능입니다. 지금은 준비 단계라 아직 어디서도 이 판단을 요청하지 않으므로 켜도 기록이 남지 않습니다. 기본은 꺼짐이며 아무것도 멈추거나 이어 가게 하지 않습니다.</span>
+            <p data-jev-hint data-i18n="settings.typesafe.loop_verdictHint">자동 일시 정지 규칙이 걸린 때에만 묻습니다. 그 규칙은 워커의 최근 도구 호출 24건 중(16건 이상 쌓인 뒤) 직전 호출을 되풀이했거나 실패한 호출이 30%를 넘을 때 걸립니다. 평소 턴에서는 요청을 한 건도 보내지 않습니다. 보내는 것은 숫자뿐입니다. 최근 호출 수, 되풀이·실패 수, 파일을 고친 호출의 비율, 서로 다른 대상 수, 마지막으로 파일을 고친 뒤 지난 호출 수, 테스트·빌드 명령이 전보다 덜 실패하는지 더 실패하는지, 종류별 호출 수입니다. 파일 경로, 명령, 파일 내용, 워커가 쓴 글은 보내지 않습니다. 「기록만」으로 켜도 일시 정지와 중단 판정은 지금 그대로이고, 답은 기록으로만 남습니다. 예산 한도 때문에 걸린 일시 정지는 묻지도 않습니다. 이 첫 버전은 아직 어디서도 묻지 않습니다.</p>
+          </div>
           <div data-jev-feature="placement">
             <span data-jev-name data-i18n="settings.typesafe.placement">워커 창 배치</span>
             <span data-jev-summary data-i18n="settings.typesafe.placementSummary">방금 띄운 워커를 탭·분할 화면·배경 중 어디에 둘지 판단합니다. 켜면 그 판단대로 워커를 둡니다.</span>

@@ -1669,6 +1669,62 @@ pub const STALL: JevUse = JevUse {
     abstain: Abstain::Offered,
 };
 
+/// The wall one loop reading waits for its answer, in milliseconds: the
+/// wire's own, since nothing waits on it — whatever does not come in time is
+/// the rule's verdict, as it stood.
+pub const LOOP_VERDICT_DEADLINE_MS: u64 = 1_500;
+
+/// The loop verdict (t-168954): when the continue gate's rework rule has
+/// fired on a worker — too many of its latest calls repeated or failed — is
+/// the worker stuck, or is it still getting somewhere? Asked of counts alone
+/// over its latest calls (`crate::loop_verdict::LoopVerdictFacts`): never a
+/// path, a command or a word of what the worker said, so the row declares no
+/// text the door would have to clear.
+///
+/// Shadow only: it offers `off | shadow` and stands at `off`, a seat's
+/// first slice in which nothing in the product carries an answer out — the
+/// rule table's one exception to the mode set, named in
+/// `a_seats_mode_set_is_read_off_whether_anything_labels_it`. It is asked
+/// only when the rule fires (no call in a normal turn), and its answer
+/// reaches no gate: `crate::loop_verdict::resolve_with_fallback` is the one
+/// reading of it, and it leaves the rule's verdict whenever the answer is
+/// late, broken, unsure or under its line, or a person's budget is among the
+/// reasons.
+pub const LOOP_VERDICT: JevUse = JevUse {
+    id: "loop_verdict",
+    setting: "jevLoopVerdict",
+    modes: &[JevMode::Off, JevMode::Shadow],
+    recommended: JevMode::Off,
+    repeat: None,
+    sends: &[],
+    ledger: "loop-verdict.jsonl",
+    promotes: false,
+    answer_floor_permille: None,
+    press_floor_permille: None,
+    agreement_floor_permille: None,
+    // A seat that never rises names no apply deadline; the request's own wire
+    // deadline is `LOOP_VERDICT_DEADLINE_MS`.
+    apply_deadline_ms: None,
+    window_forgives: None,
+    agreement_rows_wanted: None,
+    agreement_kind: AgreementKind::Hindsight,
+    baseline: Baseline::None,
+    current_side: CurrentSide::Rule,
+    negatives_wanted: None,
+    confidence_bands: None,
+    reads_act_line: false,
+    rubric_version: crate::loop_verdict::LOOP_VERDICT_RUBRIC_VERSION,
+    // Its marks — what the worker did after the answer — will sit on the
+    // request row itself: no label row names one of its requests.
+    request_name: &[],
+    names: Naming::Request,
+    label_part: &[],
+    follows: None,
+    regrade: Regrade::AsWritten,
+    auto_starts: promote::Stand::Recording,
+    abstain: Abstain::Offered,
+};
+
 /// What the placement seat's answers must bound above before `auto` rises to
 /// choosing the room (§4): four in five, and not the nine in ten the other
 /// orchestration seats are held to.
@@ -4345,7 +4401,7 @@ pub const REFLEX_DECIDE: JevUse = JevUse {
 };
 
 /// Every place this product asks Jev something.
-pub static JEV_USES: [JevUse; 30] = [
+pub static JEV_USES: [JevUse; 31] = [
     ROUTING,
     RECALL,
     SKILLS,
@@ -4355,6 +4411,7 @@ pub static JEV_USES: [JevUse; 30] = [
     EMULATOR,
     COVER,
     STALL,
+    LOOP_VERDICT,
     PLACEMENT,
     SUMMON,
     SUMMON_DIFFICULTY,

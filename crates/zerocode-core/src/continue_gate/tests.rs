@@ -1106,3 +1106,30 @@ fn what_the_window_learned_of_is_bounded_like_what_it_counted() {
     );
     assert!(book.costs.iter().all(|usd| usd.is_finite() && *usd >= 0.0));
 }
+
+/// The loop reading's trace is written beside the gate's own record and read
+/// by nothing in `judge` (t-168954): a book whose trace was wiped judges, and
+/// measures, exactly as the book that kept it — what the trace holds cannot
+/// move a verdict.
+#[test]
+fn the_loop_trace_moves_no_verdict() {
+    let mut drive = Drive::new();
+    for _ in 0..40 {
+        drive.call("Read", r#"{"file_path":"a.rs"}"#);
+    }
+    drive.fail();
+    let kept = drive.judge();
+    assert_eq!(kept.verdict, Verdict::Pause);
+    assert!(
+        kept.reasons
+            .iter()
+            .any(|reason| reason.code == Code::ReworkLoop)
+    );
+    let mut bare = drive.book.clone();
+    bare.trace = crate::loop_verdict::Trace::default();
+    assert_eq!(bare.judge(&Allowance::default(), drive.now_ms), kept);
+    assert_eq!(bare.metrics(), drive.book.metrics());
+    // And the hook that reads the trace changes nothing it was given.
+    assert!(drive.book.loop_facts(&kept).is_some());
+    assert_eq!(drive.judge(), kept);
+}
