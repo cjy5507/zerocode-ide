@@ -243,6 +243,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_save_docs",
     "bots_send_message",
     "bots_resolve_approval",
+    "bots_cancel_turn",
     "bots_take_control",
     "bots_routine_resume",
     "bots_routine_delete",

@@ -39413,6 +39413,615 @@ mod bot_turns {
             "refusing an endpoint bot reads and writes no account state"
         );
     }
+
+    /// The loop of a wire turn run against a script: a wire that shows one
+    /// scene at each read, a clock that moves only when the loop rests or the
+    /// person thinks, and a person who answers as the test says — or, for the
+    /// Stop test, the real waiting on the real runtime.
+    mod wire_loop {
+        use crate::bots_runtime::{APPROVAL_CARD, BotApproval, BotsRuntime, TurnCancel};
+        use crate::cmd::bots::{
+            PersonReply, WireEnd, WireStop, WireTurnPort, drive_wire_turn, pick_wire_option,
+            wait_for_person,
+        };
+        use crate::wire_runtime::{WireAsk, WireLive, WireLog, WireOption, WireQuestion, WireQuestionOption};
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
+        use std::time::{Duration, Instant};
+        use zerocode_core::bots::{BotMood, TurnHand};
+        use zerocode_core::transcript::TranscriptTurn;
+
+        const LIMIT: Duration = Duration::from_secs(120);
+
+        #[derive(Clone)]
+        struct Scene {
+            status: &'static str,
+            live: Vec<&'static str>,
+            asks: Vec<WireAsk>,
+            turns: Vec<TranscriptTurn>,
+        }
+
+        fn scene(status: &'static str) -> Scene {
+            Scene {
+                status,
+                live: Vec::new(),
+                asks: Vec::new(),
+                turns: Vec::new(),
+            }
+        }
+
+        fn said(text: &str) -> TranscriptTurn {
+            TranscriptTurn {
+                role: "assistant".to_string(),
+                text: text.to_string(),
+                at_ms: None,
+                tool: None,
+                images: Vec::new(),
+            }
+        }
+
+        fn approval_ask(id: i64, options: &[(&str, &str)]) -> WireAsk {
+            WireAsk {
+                id: serde_json::json!(id),
+                kind: "approval",
+                method: "can_use_tool".to_string(),
+                tool: "Bash".to_string(),
+                summary: Some("Run the test suite".to_string()),
+                plan: None,
+                edits: Vec::new(),
+                options: options
+                    .iter()
+                    .map(|(id, kind)| WireOption {
+                        id: (*id).to_string(),
+                        kind: (*kind).to_string(),
+                        label: None,
+                    })
+                    .collect(),
+                questions: Vec::new(),
+                grant: None,
+            }
+        }
+
+        fn question_ask(id: i64) -> WireAsk {
+            WireAsk {
+                kind: "question",
+                tool: "request_user_input".to_string(),
+                summary: None,
+                options: Vec::new(),
+                questions: vec![WireQuestion {
+                    id: "colour".to_string(),
+                    header: "Colour".to_string(),
+                    question: "Which colour?".to_string(),
+                    options: vec![WireQuestionOption {
+                        label: "red".to_string(),
+                        description: "warm".to_string(),
+                    }],
+                    other: false,
+                }],
+                ..approval_ask(id, &[])
+            }
+        }
+
+        /// What the wire was told in answer to one ask.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Answered {
+            ask: serde_json::Value,
+            option: Option<String>,
+            answers: Vec<Vec<String>>,
+            note: Option<String>,
+        }
+
+        struct ScriptedWire<'a> {
+            scenes: RefCell<VecDeque<Scene>>,
+            shown: RefCell<Option<Scene>>,
+            begun: Instant,
+            elapsed: Cell<Duration>,
+            /// What the person does with each ask, and how long they think first.
+            thoughts: RefCell<VecDeque<(Duration, PersonReply)>>,
+            /// For the Stop test: the person's card is the real one, on this runtime.
+            waits_on: Option<(&'a BotsRuntime, TurnCancel, &'static str, &'static str)>,
+            answers: RefCell<Vec<Answered>>,
+            interrupts: Cell<u32>,
+            streamed: RefCell<Vec<String>>,
+        }
+
+        impl<'a> ScriptedWire<'a> {
+            fn new(scenes: Vec<Scene>, thoughts: Vec<(Duration, PersonReply)>) -> Self {
+                Self {
+                    scenes: RefCell::new(scenes.into()),
+                    shown: RefCell::new(None),
+                    begun: Instant::now(),
+                    elapsed: Cell::new(Duration::ZERO),
+                    thoughts: RefCell::new(thoughts.into()),
+                    waits_on: None,
+                    answers: RefCell::new(Vec::new()),
+                    interrupts: Cell::new(0),
+                    streamed: RefCell::new(Vec::new()),
+                }
+            }
+        }
+
+        impl WireTurnPort for ScriptedWire<'_> {
+            fn log(&self) -> Result<WireLog, String> {
+                // Each read shows the next scene; the last one stays.
+                let mut shown = self.shown.borrow_mut();
+                if let Some(next) = self.scenes.borrow_mut().pop_front() {
+                    *shown = Some(next);
+                }
+                let scene = shown.clone().expect("the script has a scene");
+                Ok(WireLog {
+                    found: true,
+                    skipped: false,
+                    next: 0,
+                    turns: scene.turns,
+                    status: scene.status,
+                    asks: scene.asks,
+                    live: scene
+                        .live
+                        .iter()
+                        .map(|text| WireLive {
+                            role: "assistant",
+                            text: (*text).to_string(),
+                            done: false,
+                        })
+                        .collect(),
+                    agent: "claude".to_string(),
+                    protocol: "claude-stream",
+                    model: None,
+                    models: Vec::new(),
+                    mode: None,
+                    modes: Vec::new(),
+                    commands: Vec::new(),
+                    version: None,
+                    usage: None,
+                    tasks: Vec::new(),
+                    steer: false,
+                    session: None,
+                    continued_in: None,
+                })
+            }
+
+            fn answer(
+                &self,
+                ask: &WireAsk,
+                option: Option<&str>,
+                answers: &[Vec<String>],
+                note: Option<&str>,
+            ) -> Result<(), String> {
+                self.answers.borrow_mut().push(Answered {
+                    ask: ask.id.clone(),
+                    option: option.map(str::to_string),
+                    answers: answers.to_vec(),
+                    note: note.map(str::to_string),
+                });
+                // What a wire does once its ask is answered: it is no longer shown.
+                if let Some(shown) = self.shown.borrow_mut().as_mut() {
+                    shown.asks.retain(|open| open.id != ask.id);
+                }
+                for scene in self.scenes.borrow_mut().iter_mut() {
+                    scene.asks.retain(|open| open.id != ask.id);
+                }
+                Ok(())
+            }
+
+            fn interrupt(&self) {
+                self.interrupts.set(self.interrupts.get() + 1);
+            }
+
+            fn stream(&self, live_text: &str) {
+                self.streamed.borrow_mut().push(live_text.to_string());
+            }
+
+            fn ask_person(&self, ask: &WireAsk) -> PersonReply {
+                if let Some((runtime, cancel, bot_id, channel_id)) = &self.waits_on {
+                    let card = BotApproval {
+                        id: format!("appr-{}", ask.id),
+                        bot_id: (*bot_id).to_string(),
+                        channel_id: (*channel_id).to_string(),
+                        tool: ask.tool.clone(),
+                        summary: "Run the test suite".to_string(),
+                        created_at_ms: 1_000,
+                        status: "pending".to_string(),
+                        kind: APPROVAL_CARD.to_string(),
+                        questions: Vec::new(),
+                    };
+                    let waiting = runtime.register_approval_waiter(card.clone());
+                    let reply = wait_for_person(&waiting, cancel, Duration::from_secs(30));
+                    let _ = runtime.clear_approval_waiter(&card.id);
+                    return reply;
+                }
+                let (thought, reply) = self
+                    .thoughts
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("the script says what the person does");
+                self.elapsed.set(self.elapsed.get() + thought);
+                reply
+            }
+
+            fn now(&self) -> Instant {
+                self.begun + self.elapsed.get()
+            }
+
+            fn rest(&self) {
+                self.elapsed.set(self.elapsed.get() + Duration::from_millis(50));
+            }
+        }
+
+        fn drive(port: &ScriptedWire<'_>) -> Result<WireEnd, WireStop> {
+            drive_wire_turn(port, &TurnCancel::default(), LIMIT)
+        }
+
+        fn finished_answer(end: Result<WireEnd, WireStop>) -> String {
+            match end.expect("the turn finished") {
+                WireEnd::Finished { turns, .. } => turns.last().expect("an answer").text.clone(),
+                WireEnd::TakenOver => panic!("the turn was taken over"),
+            }
+        }
+
+        fn stopped_by(end: Result<WireEnd, WireStop>) -> WireStop {
+            match end {
+                Err(stop) => stop,
+                Ok(_) => panic!("the turn did not stop"),
+            }
+        }
+
+        #[test]
+        fn a_one_time_allow_is_taken_and_a_wider_one_never_is() {
+            let pick = pick_wire_option;
+
+            // The wide choice stands first: it is still not the one taken.
+            let claude_like = approval_ask(
+                1,
+                &[
+                    ("allow_always", "allow_always"),
+                    ("allow", "allow_once"),
+                    ("deny", "reject_once"),
+                ],
+            );
+            assert_eq!(pick(&claude_like, true).as_deref(), Some("allow"));
+            assert_eq!(pick(&claude_like, false).as_deref(), Some("deny"));
+
+            // Codex's permission request: the grant for the turn, never the session's.
+            let permissions = approval_ask(
+                2,
+                &[
+                    ("session", "allow_always"),
+                    ("turn", "allow_once"),
+                    ("decline", "reject_once"),
+                ],
+            );
+            assert_eq!(pick(&permissions, true).as_deref(), Some("turn"));
+            assert_eq!(pick(&permissions, false).as_deref(), Some("decline"));
+
+            // An agent that kinds nothing is read by the exact ids, and only those.
+            let kindless = approval_ask(
+                3,
+                &[
+                    ("allow_always", ""),
+                    ("session", ""),
+                    ("allow", ""),
+                    ("reject_always", ""),
+                    ("deny", ""),
+                ],
+            );
+            assert_eq!(pick(&kindless, true).as_deref(), Some("allow"));
+            assert_eq!(pick(&kindless, false).as_deref(), Some("deny"));
+            for id in ["accept", "allow_once", "turn"] {
+                assert_eq!(pick(&approval_ask(4, &[(id, "")]), true).as_deref(), Some(id));
+            }
+            for id in ["decline", "reject_once"] {
+                assert_eq!(pick(&approval_ask(5, &[(id, "")]), false).as_deref(), Some(id));
+            }
+
+            // Only the wide choices on offer: nothing is picked, and nothing is guessed.
+            let only_wide = approval_ask(
+                6,
+                &[("allow_always", "allow_always"), ("reject_always", "reject_always")],
+            );
+            assert_eq!(pick(&only_wide, true), None);
+            assert_eq!(pick(&only_wide, false), None);
+            assert_eq!(pick(&approval_ask(7, &[]), true), None, "no options, no guessed `allow`");
+            assert_eq!(pick(&approval_ask(8, &[]), false), None, "no options, no guessed `deny`");
+            // A kind this window does not know is not an allow, whatever its id says.
+            assert_eq!(pick(&approval_ask(9, &[("allow", "allow")]), true), None);
+        }
+
+        #[test]
+        fn an_allow_answers_the_one_time_option_even_with_a_wide_one_first() {
+            let ask = approval_ask(
+                1,
+                &[
+                    ("allow_always", "allow_always"),
+                    ("allow", "allow_once"),
+                    ("deny", "reject_once"),
+                ],
+            );
+            let mut first = scene("working");
+            first.asks = vec![ask];
+            let mut done = scene("idle");
+            done.turns = vec![said("Tests pass.")];
+            let wire = ScriptedWire::new(
+                vec![first, scene("working"), done],
+                vec![(Duration::from_secs(2), PersonReply::Allowed(Vec::new()))],
+            );
+            assert_eq!(finished_answer(drive(&wire)), "Tests pass.");
+            assert_eq!(
+                *wire.answers.borrow(),
+                [Answered {
+                    ask: serde_json::json!(1),
+                    option: Some("allow".to_string()),
+                    answers: Vec::new(),
+                    note: None,
+                }],
+                "the one-time allow was answered, not the wide one that stands first"
+            );
+            assert_eq!(wire.interrupts.get(), 0);
+        }
+
+        #[test]
+        fn an_allow_with_only_a_wider_allow_on_offer_allows_nothing() {
+            let ask = approval_ask(
+                1,
+                &[("allow_always", "allow_always"), ("reject_always", "reject_always")],
+            );
+            let mut first = scene("working");
+            first.asks = vec![ask];
+            let wire = ScriptedWire::new(
+                vec![first],
+                vec![(Duration::ZERO, PersonReply::Allowed(Vec::new()))],
+            );
+            assert_eq!(stopped_by(drive(&wire)), WireStop::NoOneTimeAllow);
+            let answered = wire.answers.borrow();
+            assert_eq!(answered.len(), 1);
+            assert_eq!(answered[0].option, None, "no option of the wire's was taken");
+            assert_eq!(wire.interrupts.get(), 1, "and the turn is ended, not left waiting");
+        }
+
+        #[test]
+        fn a_refusal_with_only_a_wider_refusal_on_offer_declines_without_naming_it() {
+            let ask = approval_ask(1, &[("reject_always", "reject_always")]);
+            let mut first = scene("working");
+            first.asks = vec![ask];
+            let mut done = scene("idle");
+            done.turns = vec![said("Understood, I will not run it.")];
+            let wire = ScriptedWire::new(
+                vec![first, done],
+                vec![(Duration::ZERO, PersonReply::Denied)],
+            );
+            assert_eq!(finished_answer(drive(&wire)), "Understood, I will not run it.");
+            let answered = wire.answers.borrow();
+            assert_eq!(answered[0].option, None, "the wire's default decline, not `reject_always`");
+            assert_eq!(answered[0].note.as_deref(), Some("Denied by user in ZeroCode Bots"));
+        }
+
+        #[test]
+        fn a_question_is_answered_with_what_the_person_chose_and_not_as_an_approval() {
+            let mut first = scene("working");
+            first.asks = vec![question_ask(7)];
+            let mut done = scene("idle");
+            done.turns = vec![said("Red it is.")];
+            let wire = ScriptedWire::new(
+                vec![first, done],
+                vec![(
+                    Duration::from_secs(5),
+                    PersonReply::Allowed(vec![vec!["red".to_string()]]),
+                )],
+            );
+            assert_eq!(finished_answer(drive(&wire)), "Red it is.");
+            assert_eq!(
+                *wire.answers.borrow(),
+                [Answered {
+                    ask: serde_json::json!(7),
+                    option: None,
+                    answers: vec![vec!["red".to_string()]],
+                    note: None,
+                }]
+            );
+
+            // Dismissed, it is answered with no answers, which the wire reads as a dismissal.
+            let mut first = scene("working");
+            first.asks = vec![question_ask(8)];
+            let mut done = scene("idle");
+            done.turns = vec![said("No colour, then.")];
+            let wire = ScriptedWire::new(vec![first, done], vec![(Duration::ZERO, PersonReply::Denied)]);
+            assert_eq!(finished_answer(drive(&wire)), "No colour, then.");
+            let answered = wire.answers.borrow();
+            assert_eq!((answered[0].option.as_deref(), answered[0].answers.len()), (None, 0));
+        }
+
+        #[test]
+        fn a_long_wait_on_the_person_does_not_time_the_turn_out() {
+            let ask = || approval_ask(1, &[("allow", "allow_once"), ("deny", "reject_once")]);
+            let mut asking = scene("working");
+            asking.asks = vec![ask()];
+            let mut done = scene("idle");
+            done.turns = vec![said("Done after the wait.")];
+
+            // 121 s on the card: more than the turn's own 120 s, and still on time.
+            let wire = ScriptedWire::new(
+                vec![asking.clone(), scene("working"), scene("working"), done],
+                vec![(Duration::from_secs(121), PersonReply::Allowed(Vec::new()))],
+            );
+            assert_eq!(finished_answer(drive(&wire)), "Done after the wait.");
+            assert!(wire.elapsed.get() >= Duration::from_secs(121));
+            assert_eq!(wire.interrupts.get(), 0, "nothing timed out");
+
+            // The turn's own clock is still real: a wire that never ends is cut at 120 s of running.
+            let wire = ScriptedWire::new(vec![scene("working")], Vec::new());
+            assert_eq!(stopped_by(drive(&wire)), WireStop::TimedOut { secs: 120 });
+            assert!(wire.elapsed.get() >= LIMIT && wire.elapsed.get() < LIMIT + Duration::from_secs(1));
+            assert_eq!(wire.interrupts.get(), 1);
+
+            // The wait is not counted, and what runs after it is: 121 s on the card
+            // and a wire that then never ends is cut 120 s after the answer.
+            let wire = ScriptedWire::new(
+                vec![asking, scene("working")],
+                vec![(Duration::from_secs(121), PersonReply::Allowed(Vec::new()))],
+            );
+            assert_eq!(stopped_by(drive(&wire)), WireStop::TimedOut { secs: 120 });
+            assert!(
+                wire.elapsed.get() >= Duration::from_secs(121) + LIMIT
+                    && wire.elapsed.get() < Duration::from_secs(121) + LIMIT + Duration::from_secs(1),
+                "{:?}",
+                wire.elapsed.get()
+            );
+        }
+
+        #[test]
+        fn a_card_nobody_answered_and_a_takeover_end_the_turn_as_they_always_did() {
+            let ask = || approval_ask(1, &[("allow", "allow_once")]);
+            let mut asking = scene("working");
+            asking.asks = vec![ask()];
+            let wire = ScriptedWire::new(
+                vec![asking.clone()],
+                vec![(Duration::from_secs(300), PersonReply::Unanswered)],
+            );
+            assert_eq!(stopped_by(drive(&wire)), WireStop::CardTimedOut { secs: 300 });
+            assert_eq!(wire.interrupts.get(), 1);
+
+            let wire = ScriptedWire::new(vec![asking], vec![(Duration::ZERO, PersonReply::TakeControl)]);
+            assert!(matches!(drive(&wire), Ok(WireEnd::TakenOver)));
+            assert_eq!(wire.interrupts.get(), 1);
+        }
+
+        /// The person presses Stop while the turn waits on a card, answers the
+        /// card late, and presses nothing else: the turn ends once and says
+        /// nothing, its wire is interrupted once and told no, another room's
+        /// turn is as it was, and what was queued behind it does not run.
+        #[test]
+        fn a_stop_in_the_middle_of_a_wait_ends_that_turn_once_and_nothing_else() {
+            let root = tempfile::tempdir().expect("temp config");
+            let rt = BotsRuntime::default();
+            rt.hydrate_human_queue(root.path()).expect("queue");
+            let lead = super::bot("bot-lead", zerocode_core::bots::BotProvider::Codex, Some("profile-a"), None);
+            let other = super::bot("bot-other", zerocode_core::bots::BotProvider::Codex, Some("profile-a"), None);
+            let admission = rt
+                .begin_human_turn(TurnHand::Person, "ch-review", &lead, 1_000)
+                .expect("admitted");
+            let other_admission = rt
+                .begin_human_turn(TurnHand::Person, "ch-other", &other, 1_000)
+                .expect("admitted");
+            rt.enqueue_human_message(
+                TurnHand::Person,
+                zerocode_core::bots::QueuedHumanMessage {
+                    id: "behind".to_string(),
+                    channel_id: "ch-review".to_string(),
+                    bot_id: "bot-lead".to_string(),
+                    text: "And then run the linter.".to_string(),
+                    force_reanchor: false,
+                    created_ms: 1_000,
+                    status: zerocode_core::bots::QueuedMessageStatus::Pending,
+                },
+            )
+            .expect("queued");
+            let cancel = rt.turn_cancel("ch-review", "bot-lead");
+            let other_cancel = rt.turn_cancel("ch-other", "bot-other");
+
+            let ask = approval_ask(
+                1,
+                &[
+                    ("allow_always", "allow_always"),
+                    ("allow", "allow_once"),
+                    ("deny", "reject_once"),
+                ],
+            );
+            let mut asking = scene("working");
+            asking.live = vec!["Let me run the whole suite first"];
+            asking.asks = vec![ask];
+
+            let (outcome, wire_facts) = std::thread::scope(|scope| {
+                let turn = scope.spawn(|| {
+                    let mut wire = ScriptedWire::new(vec![asking], Vec::new());
+                    wire.waits_on = Some((&rt, cancel.clone(), "bot-lead", "ch-review"));
+                    let outcome = drive_wire_turn(&wire, &cancel, LIMIT);
+                    let facts = (
+                        wire.answers.into_inner(),
+                        wire.interrupts.get(),
+                        wire.streamed.into_inner(),
+                    );
+                    (outcome, facts)
+                });
+                // The card is up and the turn waits on it.
+                for _ in 0..500 {
+                    if rt.approvals_snapshot().iter().any(|card| card.status == "pending") {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let stopped = rt
+                    .cancel_turn(TurnHand::Person, "ch-review", "bot-lead")
+                    .expect("the person's press")
+                    .expect("the turn was running");
+                assert_eq!(stopped.approvals.len(), 1);
+                turn.join().expect("the turn's thread")
+            });
+
+            // The turn ended once, as a stop: no words, no failure.
+            assert_eq!(stopped_by(outcome), WireStop::Cancelled);
+            let (answered, interrupts, streamed) = wire_facts;
+            assert_eq!(interrupts, 1, "the wire is interrupted once");
+            assert_eq!(
+                answered,
+                [Answered {
+                    ask: serde_json::json!(1),
+                    option: None,
+                    answers: Vec::new(),
+                    note: Some("Stopped by user in ZeroCode Bots".to_string()),
+                }],
+                "the ask it waited on is refused, so nothing hangs, and no option of the wire's is taken"
+            );
+            assert_eq!(streamed, ["Let me run the whole suite first"]);
+
+            // The person's late answer to the card finds it closed.
+            assert_eq!(
+                rt.resolve_approval(TurnHand::Person, "appr-1", "allow", None),
+                Err("approval is no longer pending".to_string())
+            );
+            assert!(
+                rt.cancel_turn(TurnHand::Person, "ch-review", "bot-lead")
+                    .expect("a second press")
+                    .is_none(),
+                "the turn is stopped once"
+            );
+
+            // What the cancelled branch of a turn does, and nothing more: the bot
+            // rests, the room frees. No reply is kept, no chain starts, no queue runs.
+            rt.finish_turn("bot-lead", BotMood::Idle);
+            rt.finish_relay_window("ch-review", admission.generation);
+            assert!(
+                rt.start_relay_after_turn("ch-review", admission.generation, 2_000, Default::default())
+                    .is_none(),
+                "no peer is asked to carry on"
+            );
+            assert!(!rt.queued_human_message_is_ready("bot-lead"));
+            assert!(
+                rt.take_next_pending_human_message(&lead, 3_000)
+                    .expect("queue")
+                    .is_none(),
+                "what was queued behind the stopped turn does not run by itself"
+            );
+            assert_eq!(
+                rt.queued_human_messages_snapshot()[0].status,
+                zerocode_core::bots::QueuedMessageStatus::PausedStopped
+            );
+            assert!(
+                crate::bots_store::read_channel_page(root.path(), "ch-review", None, 50)
+                    .map(|page| page.messages.is_empty())
+                    .unwrap_or(true),
+                "nothing was kept in the room"
+            );
+
+            // The other room's turn is as it was.
+            assert!(!other_cancel.is_cancelled());
+            assert_eq!(
+                rt.moods_snapshot(std::slice::from_ref(&other))["bot-other"],
+                BotMood::Working
+            );
+            rt.finish_turn("bot-other", BotMood::Responded);
+            rt.finish_relay_window("ch-other", other_admission.generation);
+        }
+    }
 }
 
 mod bots_shared_context {

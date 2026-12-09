@@ -8,7 +8,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use serde::Serialize;
 use zerocode_core::bots::model::validate_bot_id;
@@ -101,6 +102,14 @@ pub(crate) struct ActiveBotTurn {
     pub(crate) human_takeover: bool,
 }
 
+/// What the card asks the person: to allow or refuse one request
+/// (`approval`), or to answer the questions the agent asked (`question`).
+pub(crate) const APPROVAL_CARD: &str = "approval";
+pub(crate) const QUESTION_CARD: &str = "question";
+
+/// The longest one answer to a question the person may give.
+const MAX_ANSWER_CHARS: usize = 4_000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct BotApproval {
     pub(crate) id: String,
@@ -110,6 +119,74 @@ pub(crate) struct BotApproval {
     pub(crate) summary: String,
     pub(crate) created_at_ms: i64,
     pub(crate) status: String,
+    /// [`APPROVAL_CARD`] or [`QUESTION_CARD`].
+    pub(crate) kind: String,
+    /// What a [`QUESTION_CARD`] asks, in the order it is answered.
+    pub(crate) questions: Vec<BotQuestionPrompt>,
+}
+
+/// One question of a [`QUESTION_CARD`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct BotQuestionPrompt {
+    pub(crate) id: String,
+    pub(crate) header: String,
+    pub(crate) question: String,
+    pub(crate) options: Vec<BotQuestionOption>,
+    /// Whether the person may answer in their own words as well.
+    pub(crate) other: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct BotQuestionOption {
+    pub(crate) label: String,
+    pub(crate) description: String,
+}
+
+/// What wakes a turn that waits on the person: the card's new status, and for
+/// a question the answers that go with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApprovalReply {
+    pub(crate) status: String,
+    pub(crate) answers: Vec<Vec<String>>,
+}
+
+impl ApprovalReply {
+    fn status(status: &str) -> Self {
+        Self {
+            status: status.to_string(),
+            answers: Vec::new(),
+        }
+    }
+}
+
+/// One turn's stop signal: set once, by the person's press, and read by the
+/// turn that runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TurnCancel(Arc<AtomicBool>);
+
+impl TurnCancel {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// The flag the endpoint runner polls, which cannot hold a `TurnCancel`.
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.0
+    }
+
+    /// Whether this call is the one that set it.
+    fn cancel(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+}
+
+/// What one press of Stop did to a turn that was running.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StoppedTurn {
+    /// The cards the turn was waiting on, now closed.
+    pub(crate) approvals: Vec<BotApproval>,
+    /// Whether messages queued for the bot were paused.
+    pub(crate) queue_changed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -185,7 +262,9 @@ struct BotsRuntimeState {
     routines: RoutineScheduler,
     deferred_routines: VecDeque<RoutineTickAction>,
     approvals: Vec<BotApproval>,
-    approval_waiters: HashMap<String, mpsc::Sender<String>>,
+    approval_waiters: HashMap<String, mpsc::Sender<ApprovalReply>>,
+    /// The stop signal of every turn that is running, by room and bot.
+    turn_cancels: HashMap<(String, String), TurnCancel>,
     last_emit_ms: i64,
 }
 
@@ -215,12 +294,22 @@ impl BotsRuntimeState {
     }
 
     fn pause_queue_for_bot(&mut self, bot_id: &str, reason: QueuedMessageStatus) -> bool {
+        self.pause_queue_where(|item| item.bot_id == bot_id, reason)
+    }
+
+    /// Pauses each pending message `held` names; what is already paused or
+    /// stopped stays as it was.
+    fn pause_queue_where(
+        &mut self,
+        held: impl Fn(&QueuedHumanMessage) -> bool,
+        reason: QueuedMessageStatus,
+    ) -> bool {
         let Some(queue) = self.human_queue.as_mut() else {
             return false;
         };
         let mut changed = false;
         for item in &mut queue.entries {
-            if item.bot_id == bot_id && item.status == QueuedMessageStatus::Pending {
+            if held(item) && item.status == QueuedMessageStatus::Pending {
                 item.status = reason;
                 changed = true;
             }
@@ -511,10 +600,83 @@ impl BotsRuntime {
     pub(crate) fn finish_turn(&self, bot_id: &str, final_mood: BotMood) -> bool {
         let mut state = self.lock_state();
         state.active_turns.remove(bot_id);
+        state
+            .turn_cancels
+            .retain(|(_, turn_bot), _| turn_bot != bot_id);
         state.locks.release_all_for_bot(bot_id);
         state.moods.insert(bot_id.to_string(), final_mood);
         final_mood == BotMood::Failed
             && state.pause_queue_for_bot(bot_id, QueuedMessageStatus::PausedTurnFailed)
+    }
+
+    /// The stop signal of the turn `bot_id` runs in `channel_id`. A turn that
+    /// was never admitted has none to press, so it gets one nobody holds.
+    pub(crate) fn turn_cancel(&self, channel_id: &str, bot_id: &str) -> TurnCancel {
+        self.lock_state()
+            .turn_cancels
+            .get(&(channel_id.to_string(), bot_id.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The person's Stop: ends the turn `bot_id` runs in `channel_id` and
+    /// nothing else. Whoever waits on the person for it is woken with
+    /// `cancelled`, the room's automatic chain ends where it stands, and what
+    /// the person queued in that room waits for them to resume it; no other
+    /// room's queue is touched. `None` when no turn of that bot runs in that
+    /// room, or when an earlier press already stopped it — a late press does
+    /// nothing twice. Requires `TurnHand::Person`.
+    pub(crate) fn cancel_turn(
+        &self,
+        hand: TurnHand,
+        channel_id: &str,
+        bot_id: &str,
+    ) -> Result<Option<StoppedTurn>, BotsError> {
+        if hand != TurnHand::Person {
+            return Err(BotsError::HumanHandRequired);
+        }
+        let mut state = self.lock_state();
+        let held = (channel_id.to_string(), bot_id.to_string());
+        let Some(turn) = state.turn_cancels.get(&held).cloned() else {
+            return Ok(None);
+        };
+        if !turn.cancel() {
+            return Ok(None);
+        }
+        let waiting: Vec<String> = state
+            .approvals
+            .iter()
+            .filter(|card| {
+                card.bot_id == bot_id && card.channel_id == channel_id && card.status == "pending"
+            })
+            .map(|card| card.id.clone())
+            .collect();
+        let mut approvals = Vec::new();
+        for id in waiting {
+            if let Some(card) = state.approvals.iter_mut().find(|card| card.id == id) {
+                card.status = "cancelled".to_string();
+                approvals.push(card.clone());
+            }
+            if let Some(waiter) = state.approval_waiters.remove(&id) {
+                let _ = waiter.send(ApprovalReply::status("cancelled"));
+            }
+        }
+        state.pending_relays.remove(channel_id);
+        if let Some(relay) = state.relays.get_mut(channel_id) {
+            *relay = RelayGuardState {
+                generation: relay.generation.saturating_add(1),
+                ..RelayGuardState::default()
+            };
+        }
+        let queue_changed = state.pause_queue_where(
+            |item| item.channel_id == channel_id,
+            QueuedMessageStatus::PausedStopped,
+        );
+        state.moods.insert(bot_id.to_string(), BotMood::Idle);
+        Ok(Some(StoppedTurn {
+            approvals,
+            queue_changed,
+        }))
     }
 
     pub(crate) fn hydrate_human_queue(
@@ -800,7 +962,7 @@ impl BotsRuntime {
                     item.status = "take_control".to_string();
                 }
                 if let Some(tx) = state.approval_waiters.remove(&appr_id) {
-                    let _ = tx.send("take_control".to_string());
+                    let _ = tx.send(ApprovalReply::status("take_control"));
                 }
             }
         } else {
@@ -810,7 +972,10 @@ impl BotsRuntime {
     }
 
     /// Registers an approval card and returns a oneshot-like receiver woken when the user decides.
-    pub(crate) fn register_approval_waiter(&self, approval: BotApproval) -> mpsc::Receiver<String> {
+    pub(crate) fn register_approval_waiter(
+        &self,
+        approval: BotApproval,
+    ) -> mpsc::Receiver<ApprovalReply> {
         let mut state = self.lock_state();
         let approval_id = approval.id.clone();
         enqueue_approval_locked(&mut state, approval);
@@ -834,12 +999,15 @@ impl BotsRuntime {
         self.lock_state().approvals.clone()
     }
 
-    /// Resolves a pending approval card (`allow` | `deny` | `take_control`). Requires `TurnHand::Person`.
+    /// Resolves a pending approval card (`allow` | `deny` | `take_control`).
+    /// Allowing a question card carries the person's answers, one list for
+    /// each question; an approval card takes none. Requires `TurnHand::Person`.
     pub(crate) fn resolve_approval(
         &self,
         hand: TurnHand,
         approval_id: &str,
         decision: &str,
+        answers: Option<Vec<Vec<String>>>,
     ) -> Result<BotApproval, String> {
         if hand != TurnHand::Person {
             return Err(BotsError::HumanHandRequired.to_string());
@@ -857,6 +1025,11 @@ impl BotsRuntime {
             "take_control" => "take_control",
             other => return Err(format!("invalid approval decision `{other}`")),
         };
+        let answers = if status == "allowed" {
+            checked_answers(&state.approvals[pos], answers)?
+        } else {
+            Vec::new()
+        };
         state.approvals[pos].status = status.to_string();
         let updated = state.approvals[pos].clone();
         if status == "take_control" {
@@ -869,7 +1042,10 @@ impl BotsRuntime {
         };
         state.moods.insert(updated.bot_id.clone(), next_mood);
         if let Some(tx) = state.approval_waiters.remove(approval_id) {
-            let _ = tx.send(status.to_string());
+            let _ = tx.send(ApprovalReply {
+                status: status.to_string(),
+                answers,
+            });
         }
         Ok(updated)
     }
@@ -1113,7 +1289,59 @@ fn record_active_turn_locked(
             human_takeover: false,
         },
     );
+    state.turn_cancels.insert(
+        (channel_id.to_string(), bot.id.clone()),
+        TurnCancel::default(),
+    );
     state.moods.insert(bot.id.clone(), BotMood::Working);
+}
+
+/// The answers a question card takes, checked against what it asked: one
+/// non-empty list for each question, each answer one of the offered labels —
+/// or the person's own words where the question allows them. An approval card
+/// takes none.
+fn checked_answers(
+    card: &BotApproval,
+    answers: Option<Vec<Vec<String>>>,
+) -> Result<Vec<Vec<String>>, String> {
+    if card.kind != QUESTION_CARD {
+        return match answers {
+            Some(given) if !given.is_empty() => Err("this card asks no questions".to_string()),
+            _ => Ok(Vec::new()),
+        };
+    }
+    let given = answers.unwrap_or_default();
+    if given.len() != card.questions.len() {
+        return Err(format!(
+            "expected {} answers, got {}",
+            card.questions.len(),
+            given.len()
+        ));
+    }
+    let mut kept = Vec::with_capacity(given.len());
+    for (question, answer) in card.questions.iter().zip(given) {
+        let answer: Vec<String> = answer
+            .into_iter()
+            .map(|words| words.trim().to_string())
+            .collect();
+        if answer.is_empty() || answer.iter().any(String::is_empty) {
+            return Err(format!("question `{}` needs an answer", question.id));
+        }
+        for words in &answer {
+            if words.chars().count() > MAX_ANSWER_CHARS {
+                return Err(format!("the answer to `{}` is too long", question.id));
+            }
+            let offered = question.options.iter().any(|option| option.label == *words);
+            if !offered && !question.other && !question.options.is_empty() {
+                return Err(format!(
+                    "`{words}` is not one of the choices of question `{}`",
+                    question.id
+                ));
+            }
+        }
+        kept.push(answer);
+    }
+    Ok(kept)
 }
 
 fn enqueue_approval_locked(state: &mut BotsRuntimeState, approval: BotApproval) {
@@ -1366,6 +1594,27 @@ mod tests {
         }
     }
 
+    /// A card asking to allow or refuse one request, as a wire turn puts it up.
+    fn approval_card(
+        id: &str,
+        bot_id: &str,
+        channel_id: &str,
+        tool: &str,
+        at_ms: i64,
+    ) -> BotApproval {
+        BotApproval {
+            id: id.to_string(),
+            bot_id: bot_id.to_string(),
+            channel_id: channel_id.to_string(),
+            tool: tool.to_string(),
+            summary: format!("Run {tool}"),
+            created_at_ms: at_ms,
+            status: "pending".to_string(),
+            kind: APPROVAL_CARD.to_string(),
+            questions: Vec::new(),
+        }
+    }
+
     #[test]
     fn multiplex_codex_bots_share_one_process_and_idle_holds_zero() {
         let rt = BotsRuntime::default();
@@ -1404,23 +1653,15 @@ mod tests {
             let mut state = rt.lock_state();
             enqueue_approval_locked(
                 &mut state,
-                BotApproval {
-                    id: "appr-1".to_string(),
-                    bot_id: "claude-1".to_string(),
-                    channel_id: "ch-main".to_string(),
-                    tool: "browser".to_string(),
-                    summary: "Sign in required".to_string(),
-                    created_at_ms: 2_000,
-                    status: "pending".to_string(),
-                },
+                approval_card("appr-1", "claude-1", "ch-main", "browser", 2_000),
             );
         }
         assert!(
-            rt.resolve_approval(TurnHand::Bot, "appr-1", "allow")
+            rt.resolve_approval(TurnHand::Bot, "appr-1", "allow", None)
                 .is_err()
         );
         let resolved = rt
-            .resolve_approval(TurnHand::Person, "appr-1", "take_control")
+            .resolve_approval(TurnHand::Person, "appr-1", "take_control", None)
             .expect("person resolve");
         assert_eq!(resolved.status, "take_control");
     }
@@ -1446,21 +1687,19 @@ mod tests {
     #[test]
     fn approval_waiter_wakes_immediately_when_person_resolves() {
         let rt = BotsRuntime::default();
-        let rx = rt.register_approval_waiter(BotApproval {
-            id: "appr-live-1".to_string(),
-            bot_id: "claude-1".to_string(),
-            channel_id: "ch-main".to_string(),
-            tool: "bash".to_string(),
-            summary: "Run cargo check".to_string(),
-            created_at_ms: 1_000,
-            status: "pending".to_string(),
-        });
-        rt.resolve_approval(TurnHand::Person, "appr-live-1", "allow")
+        let rx = rt.register_approval_waiter(approval_card(
+            "appr-live-1",
+            "claude-1",
+            "ch-main",
+            "bash",
+            1_000,
+        ));
+        rt.resolve_approval(TurnHand::Person, "appr-live-1", "allow", None)
             .expect("person resolve");
         let decision = rx
             .recv_timeout(std::time::Duration::from_millis(50))
             .expect("waiter receives decision immediately");
-        assert_eq!(decision, "allowed");
+        assert_eq!(decision, ApprovalReply::status("allowed"));
     }
 
     #[test]
@@ -2830,15 +3069,13 @@ mod tests {
     fn bots_human_queue_waits_for_approvals_but_not_for_expired_cards() {
         let (_root, rt) = human_queue_runtime();
         let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
-        let _waiter = rt.register_approval_waiter(BotApproval {
-            id: "ticket-a".to_string(),
-            bot_id: bot.id.clone(),
-            channel_id: RELAY_CHANNEL.to_string(),
-            tool: "review".to_string(),
-            summary: "Review the patch.".to_string(),
-            created_at_ms: 1_000,
-            status: "pending".to_string(),
-        });
+        let _waiter = rt.register_approval_waiter(approval_card(
+            "ticket-a",
+            &bot.id,
+            RELAY_CHANNEL,
+            "review",
+            1_000,
+        ));
         enqueue(&rt, &bot.id, "first");
         assert!(
             rt.take_next_pending_human_message(&bot, 2_000)
@@ -3052,6 +3289,255 @@ mod tests {
 
         let after_remove = rt.remove_routine("r-daily").expect("remove");
         assert!(after_remove.is_empty());
+    }
+
+    /// The person's Stop ends one turn and only that turn: its waiter wakes
+    /// with `cancelled` at once, a late answer finds nothing to answer, the
+    /// room's chain cannot start, what was queued behind it waits for the
+    /// person — and another room's turn, card and queue are not touched.
+    #[test]
+    fn stop_ends_one_turn_once_and_leaves_every_other_room_alone() {
+        let (_root, rt) = human_queue_runtime();
+        let registry = relay_registry();
+        let (bot_a, bot_b, bot_d) = (
+            registry.get("bot-a").unwrap(),
+            registry.get("bot-b").unwrap(),
+            registry.get("bot-d").unwrap(),
+        );
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, bot_a, 1_000)
+            .unwrap();
+        let admission_b = rt
+            .begin_human_turn(TurnHand::Person, "ch-other", bot_b, 1_000)
+            .unwrap();
+        let waiting_a = rt.register_approval_waiter(approval_card(
+            "appr-a",
+            "bot-a",
+            RELAY_CHANNEL,
+            "shell",
+            1_100,
+        ));
+        let waiting_b = rt
+            .register_approval_waiter(approval_card("appr-b", "bot-b", "ch-other", "shell", 1_100));
+        enqueue(&rt, "bot-a", "behind-the-stopped-turn");
+        enqueue(&rt, "bot-c", "a-peers-message-in-the-room");
+        let mut same_bot_elsewhere = queued_message("bot-a", "same-bot-another-room");
+        same_bot_elsewhere.channel_id = "ch-other".to_string();
+        rt.enqueue_human_message(TurnHand::Person, same_bot_elsewhere)
+            .unwrap();
+        let mut elsewhere = queued_message("bot-d", "another-room");
+        elsewhere.channel_id = "ch-other".to_string();
+        rt.enqueue_human_message(TurnHand::Person, elsewhere)
+            .unwrap();
+
+        assert_eq!(
+            rt.cancel_turn(TurnHand::Bot, RELAY_CHANNEL, "bot-a"),
+            Err(BotsError::HumanHandRequired),
+            "only the person's own press stops a turn"
+        );
+        assert!(!rt.turn_cancel(RELAY_CHANNEL, "bot-a").is_cancelled());
+        assert_eq!(
+            rt.cancel_turn(TurnHand::Person, "ch-other", "bot-a"),
+            Ok(None),
+            "bot-a runs no turn in that room"
+        );
+
+        let stopped = rt
+            .cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-a")
+            .unwrap()
+            .expect("the turn was running");
+        assert!(stopped.queue_changed);
+        assert_eq!(
+            stopped
+                .approvals
+                .iter()
+                .map(|card| (card.id.as_str(), card.status.as_str()))
+                .collect::<Vec<_>>(),
+            [("appr-a", "cancelled")]
+        );
+        assert_eq!(
+            waiting_a.try_recv(),
+            Ok(ApprovalReply::status("cancelled")),
+            "the turn that waits on the person wakes at once"
+        );
+        assert!(waiting_a.try_recv().is_err(), "and is woken once");
+        assert!(rt.turn_cancel(RELAY_CHANNEL, "bot-a").is_cancelled());
+        assert!(
+            rt.cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-a")
+                .unwrap()
+                .is_none(),
+            "a second press has nothing left to stop"
+        );
+
+        // The person's late answer to the card the stop closed does nothing.
+        assert_eq!(
+            rt.resolve_approval(TurnHand::Person, "appr-a", "allow", None),
+            Err("approval is no longer pending".to_string())
+        );
+        assert!(waiting_a.try_recv().is_err());
+
+        // The mood is the stopped bot's alone; the room's chain cannot start; the room frees.
+        let moods = rt.moods_snapshot(&[bot_a.clone(), bot_b.clone(), bot_d.clone()]);
+        assert_eq!(moods["bot-a"], BotMood::Idle);
+        assert_eq!(moods["bot-b"], BotMood::Waiting);
+        assert!(
+            rt.start_relay_after_turn(
+                RELAY_CHANNEL,
+                admission.generation,
+                2_000,
+                relay_hops_from_mentions("@bot-c go", &registry.bots, "bot-a", 1),
+            )
+            .is_none(),
+            "no peer is asked to carry on after a stop"
+        );
+        rt.finish_turn("bot-a", BotMood::Idle);
+        rt.finish_relay_window(RELAY_CHANNEL, admission.generation);
+        assert!(!rt.lock_state().running_relays.contains_key(RELAY_CHANNEL));
+
+        // What was queued in that room waits for the person, whoever it is for,
+        // and nothing drains by itself; no other room's queue is touched.
+        assert_eq!(
+            rt.queued_human_messages_snapshot()
+                .iter()
+                .map(|item| (item.id.as_str(), item.status))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "behind-the-stopped-turn",
+                    QueuedMessageStatus::PausedStopped
+                ),
+                (
+                    "a-peers-message-in-the-room",
+                    QueuedMessageStatus::PausedStopped
+                ),
+                ("same-bot-another-room", QueuedMessageStatus::Pending),
+                ("another-room", QueuedMessageStatus::Pending),
+            ]
+        );
+        assert!(!rt.queued_human_message_is_ready("bot-a"));
+        assert!(
+            rt.take_next_pending_human_message(bot_a, 3_000)
+                .unwrap()
+                .is_none()
+        );
+        assert!(rt.ready_queued_bots_in_channel(RELAY_CHANNEL).is_empty());
+
+        // The other room's turn, its card and its queued message go on as they were.
+        assert!(!rt.turn_cancel("ch-other", "bot-b").is_cancelled());
+        assert!(waiting_b.try_recv().is_err());
+        assert!(
+            rt.approvals_snapshot()
+                .iter()
+                .any(|card| card.id == "appr-b" && card.status == "pending")
+        );
+        rt.finish_turn("bot-b", BotMood::Responded);
+        rt.finish_relay_window("ch-other", admission_b.generation);
+        assert!(rt.queued_human_message_is_ready("bot-d"));
+
+        // The person resumes the stopped bot's queue when they choose to.
+        rt.resume_queued_human_messages(TurnHand::Person, "bot-a")
+            .unwrap();
+        assert!(rt.queued_human_message_is_ready("bot-a"));
+    }
+
+    #[test]
+    fn a_question_card_takes_the_answers_it_asked_for_and_no_others() {
+        let rt = BotsRuntime::default();
+        let mut card = approval_card("q-1", "bot-a", "ch-main", "request_user_input", 1_000);
+        card.kind = QUESTION_CARD.to_string();
+        card.questions = vec![
+            BotQuestionPrompt {
+                id: "colour".to_string(),
+                header: "Colour".to_string(),
+                question: "Which colour?".to_string(),
+                options: ["red", "blue"]
+                    .map(|label| BotQuestionOption {
+                        label: label.to_string(),
+                        description: String::new(),
+                    })
+                    .to_vec(),
+                other: false,
+            },
+            BotQuestionPrompt {
+                id: "why".to_string(),
+                header: "Why".to_string(),
+                question: "Why?".to_string(),
+                options: Vec::new(),
+                other: true,
+            },
+        ];
+        let waiting = rt.register_approval_waiter(card);
+        let answer = |answers: Option<Vec<Vec<&str>>>| {
+            rt.resolve_approval(
+                TurnHand::Person,
+                "q-1",
+                "allow",
+                answers.map(|rows| {
+                    rows.into_iter()
+                        .map(|row| row.into_iter().map(str::to_string).collect())
+                        .collect()
+                }),
+            )
+        };
+
+        assert!(
+            answer(None).is_err(),
+            "a question is not allowed without its answers"
+        );
+        assert!(
+            answer(Some(vec![vec!["red"]])).is_err(),
+            "one answer for two questions"
+        );
+        assert!(
+            answer(Some(vec![vec!["green"], vec!["it is"]])).is_err(),
+            "green was not offered"
+        );
+        assert!(
+            answer(Some(vec![vec!["red"], vec![" "]])).is_err(),
+            "a blank answer"
+        );
+        assert!(
+            answer(Some(vec![vec![], vec!["it is"]])).is_err(),
+            "an empty answer list"
+        );
+        assert!(waiting.try_recv().is_err(), "a refused answer wakes nobody");
+        assert_eq!(
+            rt.approvals_snapshot()[0].status,
+            "pending",
+            "and the card stays open"
+        );
+
+        let resolved = answer(Some(vec![vec!["red"], vec!["  because  "]])).expect("valid answers");
+        assert_eq!(resolved.status, "allowed");
+        assert_eq!(
+            waiting.try_recv(),
+            Ok(ApprovalReply {
+                status: "allowed".to_string(),
+                answers: vec![vec!["red".to_string()], vec!["because".to_string()]],
+            })
+        );
+
+        // An approval card asks nothing, and a refusal carries no answers.
+        rt.register_approval_waiter(approval_card("a-1", "bot-a", "ch-main", "shell", 2_000));
+        assert!(
+            rt.resolve_approval(
+                TurnHand::Person,
+                "a-1",
+                "allow",
+                Some(vec![vec!["yes".to_string()]])
+            )
+            .is_err()
+        );
+        let refused =
+            rt.register_approval_waiter(approval_card("a-2", "bot-a", "ch-main", "shell", 2_000));
+        rt.resolve_approval(
+            TurnHand::Person,
+            "a-2",
+            "deny",
+            Some(vec![vec!["x".to_string()]]),
+        )
+        .expect("a refusal is a refusal whatever rides with it");
+        assert_eq!(refused.try_recv(), Ok(ApprovalReply::status("denied")));
     }
 
     impl BotsRuntime {

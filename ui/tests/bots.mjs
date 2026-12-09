@@ -1177,6 +1177,157 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
 /* The isolated `zo_endpoint` provider (Stage C-2): a bot that names its own endpoint takes an address, a model name
  * and an optional key, and no account; its key is kept and removed only by the person's own press; and an endpoint
  * that did not answer is told by its host in the person's language. The fixture bot is `bot-local`, with a key kept. */
+/* 1.1.202: the person's Stop ends a running turn and keeps nothing of the bot's; a question a bot asks is a card of its
+ * own, with its choices and a line for the person's own words, and is never an allow or a refusal. */
+async function checkStopAndQuestions(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const stop = page.locator("#btn-stop-turn");
+  const info = page.locator("#last-compile-info");
+  const transcript = page.locator("#transcript-items");
+
+  await stageB2Case(page, baseUrl, "Stop ends the running turn, keeps the person's message and nothing of the bot's", async () => {
+    expect(await stop.isHidden(), "1.1.202 stop: no turn runs, so there is nothing to stop");
+    await page.evaluate(() => { Object.assign(window.__TEST_STATE__, { sendStreamOnly: true, sendStreamMood: "working" }); });
+    await composer.fill("이 일을 하다가 멈출 거예요");
+    await send.click();
+    await page.locator("#live-stream-banner").waitFor();
+    await stop.waitFor();
+    expect(await stop.isEnabled() && (await stop.textContent()).trim() === "중지" && /의 응답 중지$/.test(await stop.getAttribute("aria-label")),
+      "1.1.202 stop: a streaming turn shows 중지, named for its bot");
+    expect(await send.isDisabled(), "1.1.202 stop: Send still waits while the bot streams");
+
+    await stop.click();
+    await info.filter({ hasText: "응답을 중지했습니다" }).waitFor();
+    await stop.waitFor({ state: "hidden" });
+    await transcript.getByText("이 일을 하다가 멈출 거예요").waitFor();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const calls = await page.evaluate(() => window.__TEST_STATE__.cancelCalls);
+    expect(calls.length === 1 && calls[0].channel_id === "ch-main" && calls[0].bot_id === "bot-research" && calls[0].hand === "person",
+      `1.1.202 stop: one person-only call naming the room and the bot: ${JSON.stringify(calls)}`);
+    expect(await stop.isHidden() && await page.locator("#live-stream-banner").isHidden(),
+      "1.1.202 stop: the button and the bot's stream are gone");
+    expect(await send.isEnabled() && (await send.textContent()).trim() === "전송", "1.1.202 stop: the composer is ready again");
+    expect(await composer.inputValue() === "", "1.1.202 stop: nothing is put back to retry — the person's message was sent");
+    expect(!/실패|다시 시도/.test(await info.textContent()), "1.1.202 stop: a stop is not told as a failure");
+    const kept = await transcript.evaluate((node) => node.textContent);
+    expect(!kept.includes("응답을 쓰는 중") && !kept.includes("live wire reply"), "1.1.202 stop: nothing the bot had said so far stays");
+    expect(await page.locator('.bots-item[aria-selected="true"] [data-mood="idle"]').count() === 1, "1.1.202 stop: the bot rests");
+    // A second press has nothing to stop: the button is gone with the turn.
+    expect(await stop.isHidden(), "1.1.202 stop: no button is left to press twice");
+  });
+
+  await stageB2Case(page, baseUrl, "a question is a card of its own and never an allow or a refusal", async () => {
+    const asked = (questions) => page.evaluate((questions) => {
+      window.__TEST_STATE__.deltaListener({
+        kind: "approval_requested", bot_id: "bot-research", channel_id: "ch-main", mood: "waiting",
+        approval: { id: "q-1", bot_id: "bot-research", channel_id: "ch-main", tool: "request_user_input", summary: "request_user_input",
+          created_at_ms: Date.now(), status: "pending", kind: "question", questions },
+      });
+    }, questions);
+    await asked([
+      { id: "colour", header: "색", question: "어떤 색으로 할까요?", options: [{ label: "빨강", description: "따뜻한 느낌" }, { label: "파랑", description: "" }], other: true },
+      { id: "why", header: "이유", question: "이유를 알려 주세요", options: [], other: false },
+    ]);
+    const card = page.locator(".bots-question-card");
+    await card.waitFor();
+    const sendAnswers = card.getByRole("button", { name: "답변 보내기", exact: true });
+    expect(/의 질문$/.test(await card.locator(".bots-question-title").textContent()), "1.1.202 question: the card says whose question it is");
+    expect(await card.getByRole("button", { name: /^(허용|거절|직접 제어)$/ }).count() === 0, "1.1.202 question: no allow or refuse buttons");
+    expect(await card.getByText("어떤 색으로 할까요?").count() === 1 && await card.getByText("이유를 알려 주세요").count() === 1, "1.1.202 question: both questions are shown");
+    expect(await card.locator(".bots-question-option").count() === 2 && await card.locator("input.bots-question-own").count() === 2,
+      "1.1.202 question: choices for the first, and a line of the person's own words for both (the second has no choices)");
+    expect(await card.getByRole("button", { name: /^빨강/ }).textContent() === "빨강따뜻한 느낌", "1.1.202 question: a choice carries its description");
+    expect(await sendAnswers.isDisabled() && await card.locator(".bots-question-hint").isVisible(), "1.1.202 question: nothing is sent before every question has an answer");
+
+    const red = card.getByRole("button", { name: /^빨강/ });
+    const blue = card.getByRole("button", { name: /^파랑/ });
+    const ownColour = card.locator("input.bots-question-own").nth(0);
+    const ownWhy = card.locator("input.bots-question-own").nth(1);
+    await red.click();
+    expect(await red.getAttribute("aria-pressed") === "true" && await blue.getAttribute("aria-pressed") === "false" && await sendAnswers.isDisabled(),
+      "1.1.202 question: one choice is picked, and the second question still waits");
+    await ownColour.fill("보라");
+    expect(await red.getAttribute("aria-pressed") === "false", "1.1.202 question: the person's own words replace a choice");
+    await blue.click();
+    expect(await ownColour.inputValue() === "" && await blue.getAttribute("aria-pressed") === "true", "1.1.202 question: a choice replaces the person's own words");
+    await red.click();
+    await ownWhy.fill("마음에 들어서");
+
+    // A stream's redraws do not undo what the person has put in, or take their focus.
+    await ownWhy.focus();
+    await page.evaluate(() => {
+      window.__qcard = document.querySelector(".bots-question-card");
+      window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "waiting", live_text: "기다리는 중" });
+    });
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const same = await page.evaluate(() => ({
+      node: document.querySelector(".bots-question-card") === window.__qcard,
+      typed: document.querySelectorAll(".bots-question-own")[1].value,
+      focused: document.activeElement === document.querySelectorAll(".bots-question-own")[1],
+    }));
+    expect(same.node && same.typed === "마음에 들어서" && same.focused, `1.1.202 question: a redraw keeps the card, the words and the focus: ${JSON.stringify(same)}`);
+
+    expect(await sendAnswers.isEnabled() && await card.locator(".bots-question-hint").isHidden(), "1.1.202 question: every question answered, so it can be sent");
+    await sendAnswers.click();
+    await card.waitFor({ state: "detached" });
+    const resolved = await page.evaluate(() => window.__TEST_STATE__.resolveCalls);
+    expect(resolved.length === 1 && resolved[0].approval_id === "q-1" && resolved[0].decision === "allow" && resolved[0].hand === "person"
+      && JSON.stringify(resolved[0].answers) === JSON.stringify([["빨강"], ["마음에 들어서"]]),
+      `1.1.202 question: the answers go back as the person gave them, by the person's own press: ${JSON.stringify(resolved)}`);
+
+    // Not answering is told to the bot as a refusal to answer, with no answers.
+    await asked([{ id: "ok", header: "", question: "계속할까요?", options: [{ label: "네", description: "" }], other: false }]);
+    await card.waitFor();
+    await card.getByRole("button", { name: "답하지 않기", exact: true }).click();
+    await card.waitFor({ state: "detached" });
+    const skipped = (await page.evaluate(() => window.__TEST_STATE__.resolveCalls)).at(-1);
+    expect(skipped.decision === "deny" && !("answers" in skipped) && skipped.hand === "person", `1.1.202 question: declining answers nothing: ${JSON.stringify(skipped)}`);
+
+    // An ordinary request keeps its three buttons.
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "approval_requested", bot_id: "bot-research", channel_id: "ch-main", mood: "waiting",
+      approval: { id: "a-9", bot_id: "bot-research", channel_id: "ch-main", tool: "Bash", summary: "테스트를 실행합니다", created_at_ms: Date.now(), status: "pending", kind: "approval", questions: [] },
+    }));
+    const request = page.locator(".bots-approval-card:not(.bots-question-card)").filter({ hasText: "테스트를 실행합니다" });
+    await request.waitFor();
+    expect(await request.getByRole("button").count() === 3 && await request.getByRole("button", { name: "허용", exact: true }).count() === 1, "1.1.202 question: a request to allow a tool is still allow, refuse or take control");
+  });
+
+  await stageB2Case(page, baseUrl, "a question card speaks the window's language", async () => {
+    const catalogs = Object.fromEntries(await Promise.all(["en", "es", "ja", "zh"].map(async (locale) => [locale, await catalogWords(locale)])));
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "approval_requested", bot_id: "bot-research", channel_id: "ch-main", mood: "waiting",
+      approval: { id: "q-2", bot_id: "bot-research", channel_id: "ch-main", tool: "request_user_input", summary: "", created_at_ms: Date.now(), status: "pending", kind: "question",
+        questions: [{ id: "a", header: "", question: "Which?", options: [{ label: "A", description: "" }], other: true }] },
+    }));
+    const card = page.locator(".bots-question-card");
+    await card.waitFor();
+    const botName = await page.evaluate(() => window.__TEST_STATE__.bootstrap.registry.bots.find((bot) => bot.id === "bot-research").name);
+    for (const locale of ["en", "es", "ja", "zh"]) {
+      await page.evaluate((locale) => {
+        window.__TEST_STATE__.settings.locale = locale;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+      }, locale);
+      await page.locator(`html[lang="${locale}"]`).waitFor();
+      await page.waitForFunction((words) => document.querySelector(".bots-question-card .bots-btn-primary")?.textContent === words, catalogs[locale]["bots.questionSend"]);
+      const words = await card.evaluate((node) => ({
+        send: node.querySelector(".bots-btn-primary").textContent,
+        skip: node.querySelector(".bots-btn-ghost").textContent,
+        own: node.querySelector("input.bots-question-own").placeholder,
+        hint: node.querySelector(".bots-question-hint").textContent,
+        title: node.querySelector(".bots-question-title").textContent,
+        stop: document.getElementById("btn-stop-turn").getAttribute("aria-label"),
+      }));
+      const want = catalogs[locale];
+      expect(words.send === want["bots.questionSend"] && words.skip === want["bots.questionSkip"] && words.own === want["bots.questionOwn"] && words.hint === want["bots.questionNeedAll"],
+        `1.1.202 question (${locale}): the card's words come from the ${locale} catalog: ${JSON.stringify(words)}`);
+      expect(words.title === want["bots.questionTitle"].replace("{{bot}}", botName), `1.1.202 question (${locale}): the title names the bot in ${locale}: ${words.title}`);
+      expect(words.stop === want["bots.stopTurnNamed"].replace("{{bot}}", botName), `1.1.202 stop (${locale}): the button is named in ${locale}: ${words.stop}`);
+    }
+  });
+}
+
 /* 1.1.202: a link in a bot's reply opens outside the window by the person's own press alone, a bot's headings stay
  * below the window's one h1, and a form field the backend refused is told in plain words, in every language. */
 const LINK_REPLY = [
@@ -1891,7 +2042,7 @@ async function main() {
         if (hand) state.personHeadersSeen.push({ cmd, hand });
         const queueAction = cmd.startsWith("bots_queue_");
         if (queueAction) state.queueCalls.push({ cmd, args, hand });
-        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay" || cmd === "bots_save_docs") {
+        if (queueAction || cmd === "bots_continue_relay" || cmd === "bots_stop_relay" || cmd === "bots_save_docs" || cmd === "bots_cancel_turn" || cmd === "bots_resolve_approval") {
           if (hand !== "person") throw { code: "human_hand_required" };
         }
         switch (cmd) {
@@ -2190,7 +2341,23 @@ async function main() {
           case "bots_take_control":
             return args.active ? "waiting" : "idle";
           case "bots_resolve_approval":
-            return { id: args.approval_id, bot_id: "bot-research", channel_id: "ch-main", tool: "browser", summary: "ok", created_at_ms: Date.now(), status: args.decision };
+            (state.resolveCalls ??= []).push({ ...args, hand });
+            return { id: args.approval_id, bot_id: "bot-research", channel_id: "ch-main", tool: "browser", summary: "ok", created_at_ms: Date.now(), status: args.decision === "allow" ? "allowed" : args.decision, kind: args.answers ? "question" : "approval", questions: [] };
+          // The backend ends the running turn, tells the page the person's own message stands, and the send that
+          // carried it ends as an error the window reads as a stop (`turn_cancelled`).
+          case "bots_cancel_turn": {
+            (state.cancelCalls ??= []).push({ ...args, hand });
+            const held = state.pendingSend;
+            if (!held) return false;
+            const at = Date.now();
+            state.deltaListener({
+              kind: "turn_cancelled", bot_id: args.bot_id, channel_id: args.channel_id, mood: "idle",
+              message: { seq: at, channel_id: args.channel_id, sender_id: "person", kind: "human", text: state.lastSendArgs.text, reply_to_seq: null, created_at_ms: at },
+              runtime_budget: state.bootstrap.runtime_budget,
+            });
+            queueMicrotask(() => held.reject("turn_cancelled"));
+            return true;
+          }
           case "bots_routine_save": {
             const rec = {
               spec: args.spec,
@@ -3294,6 +3461,7 @@ async function main() {
   await checkAuditChrome(page, baseUrl);
   await checkStageB2QueueAndRoutines(page, baseUrl);
   await checkStageBDelta(page, baseUrl);
+  await checkStopAndQuestions(page, baseUrl);
   await checkLinksAndFieldRefusals(page, baseUrl);
   await checkStageC2Endpoint(page, baseUrl);
   await checkMobileQueue(page, baseUrl);

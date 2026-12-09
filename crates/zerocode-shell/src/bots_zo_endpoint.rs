@@ -17,6 +17,7 @@ use std::fs;
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -70,6 +71,9 @@ pub(crate) enum EndpointRunError {
     TurnFailed(String),
     /// `zo` finished and said nothing.
     NoAnswer,
+    /// The person stopped the turn: its processes are gone, and nothing it
+    /// had said so far is kept.
+    Cancelled,
 }
 
 impl EndpointRunError {
@@ -97,6 +101,7 @@ impl EndpointRunError {
             Self::Spawn(why) => format!("the bundled zo could not be started: {why}"),
             Self::TurnFailed(why) => why.clone(),
             Self::NoAnswer => "the endpoint gave no answer".to_string(),
+            Self::Cancelled => "the turn was stopped".to_string(),
             Self::EndpointUnreachable { .. } | Self::EndpointTimedOut { .. } => {
                 unreachable!("they have a token")
             }
@@ -116,6 +121,9 @@ pub(crate) struct EndpointTurn<'a> {
     pub(crate) prompt: &'a str,
     /// The turn's whole time, from the start of the process.
     pub(crate) timeout: Duration,
+    /// Set by the person's Stop: the turn's process group is ended and the
+    /// turn gives [`EndpointRunError::Cancelled`].
+    pub(crate) cancel: Option<&'a AtomicBool>,
 }
 
 /// The `zo` this build carries, or [`EndpointRunError::BundledZoMissing`].
@@ -266,6 +274,9 @@ pub(crate) fn build_endpoint_turn_command(
 /// Runs one turn and gives its answer.
 pub(crate) fn run_endpoint_bot_turn(turn: &EndpointTurn<'_>) -> Result<String, EndpointRunError> {
     let host = endpoint_host_label(&turn.endpoint.base_url);
+    if stop_pressed(turn.cancel) {
+        return Err(EndpointRunError::Cancelled);
+    }
     if turn.timeout.is_zero() {
         return Err(EndpointRunError::EndpointTimedOut {
             host,
@@ -292,7 +303,7 @@ pub(crate) fn run_endpoint_bot_turn(turn: &EndpointTurn<'_>) -> Result<String, E
     let finished = {
         let mut running = RunningZo::start(command)?;
         running.feed(turn.prompt);
-        running.drive(Instant::now() + turn.timeout)
+        running.drive(Instant::now() + turn.timeout, turn.cancel)
     };
     match finished {
         Finished::Exited(status, stdout, stderr) => {
@@ -308,12 +319,18 @@ pub(crate) fn run_endpoint_bot_turn(turn: &EndpointTurn<'_>) -> Result<String, E
                 .unwrap_or(u64::MAX),
         }),
         Finished::Lost(why) => Err(EndpointRunError::TurnFailed(why)),
+        Finished::Cancelled => Err(EndpointRunError::Cancelled),
     }
+}
+
+fn stop_pressed(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
 enum Finished {
     Exited(ExitStatus, Captured, Captured),
     TimedOut,
+    Cancelled,
     Lost(String),
 }
 
@@ -417,7 +434,7 @@ impl RunningZo {
         }
     }
 
-    fn drive(&mut self, deadline: Instant) -> Finished {
+    fn drive(&mut self, deadline: Instant, cancel: Option<&AtomicBool>) -> Finished {
         loop {
             match self.child.try_wait() {
                 Ok(Some(status)) => {
@@ -433,6 +450,10 @@ impl RunningZo {
                     self.stop(TERM_GRACE);
                     return Finished::Lost(format!("the turn could not be waited for: {error}"));
                 }
+            }
+            if stop_pressed(cancel) {
+                self.stop(TERM_GRACE);
+                return Finished::Cancelled;
             }
             if Instant::now() >= deadline {
                 self.stop(TERM_GRACE);
@@ -782,6 +803,7 @@ mod tests {
                 api_key,
                 prompt: PROMPT,
                 timeout,
+                cancel: None,
             })
         }
 
@@ -990,6 +1012,84 @@ exit 1"#
                 panic!("a failed turn");
             };
             assert_eq!(said, "api returned 401: bad key [key] for this route");
+        }
+
+        /// The person's Stop ends the turn they pressed it on, group and home
+        /// with it, long before its own limit — and gives no answer, though the
+        /// turn had already said part of one.
+        #[test]
+        fn a_stopped_turn_ends_its_whole_group_and_keeps_nothing_it_said() {
+            let dir = tempfile::tempdir().expect("scratch");
+            let leader_file = dir.path().join("leader.pid");
+            let child_file = dir.path().join("child.pid");
+            let body = r#"IFS= read -r line
+echo $$ > '@LEADER@'
+/bin/sleep 600 &
+echo $! > '@CHILD@'
+printf '%s\n' '{"type":"assistant_delta","text":"half an ans"}'
+wait"#
+                .replace("@LEADER@", &leader_file.display().to_string())
+                .replace("@CHILD@", &child_file.display().to_string());
+            let zo = fake_zo(dir.path(), "zo-stopped", &body);
+            let parent = dir.path().join("parent");
+            let stop = AtomicBool::new(false);
+            let started = Instant::now();
+            let outcome = thread::scope(|scope| {
+                let turn = scope.spawn(|| {
+                    run_endpoint_bot_turn(&EndpointTurn {
+                        zo_binary: &zo,
+                        parent: &parent,
+                        endpoint: &endpoint(),
+                        api_key: None,
+                        prompt: PROMPT,
+                        timeout: Duration::from_secs(300),
+                        cancel: Some(&stop),
+                    })
+                });
+                // The turn is up and has said its half before the press.
+                written_number(&child_file);
+                stop.store(true, Ordering::Release);
+                turn.join().expect("the turn's thread")
+            });
+            assert_eq!(outcome, Err(EndpointRunError::Cancelled));
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{:?}",
+                started.elapsed()
+            );
+            let leader = written_number(&leader_file);
+            let child = written_number(&child_file);
+            assert!(
+                !process_group_exists(group_of(leader)),
+                "nothing of the turn is left"
+            );
+            assert!(gone(leader) && gone(child));
+            assert_eq!(turn_homes(&parent), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_stop_pressed_before_the_turn_starts_starts_nothing() {
+            let dir = tempfile::tempdir().expect("scratch");
+            let marker = dir.path().join("ran");
+            let zo = fake_zo(
+                dir.path(),
+                "zo-never",
+                &format!("echo ran > '{}'", marker.display()),
+            );
+            let parent = dir.path().join("parent");
+            let stop = AtomicBool::new(true);
+            let outcome = run_endpoint_bot_turn(&EndpointTurn {
+                zo_binary: &zo,
+                parent: &parent,
+                endpoint: &endpoint(),
+                api_key: None,
+                prompt: PROMPT,
+                timeout: Duration::from_secs(10),
+                cancel: Some(&stop),
+            });
+            assert_eq!(outcome, Err(EndpointRunError::Cancelled));
+            assert!(!marker.exists(), "the turn's zo was never started");
+            assert_eq!(turn_homes(&parent), Vec::<String>::new());
         }
 
         #[test]

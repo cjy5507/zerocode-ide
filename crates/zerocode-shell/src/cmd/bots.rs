@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -22,9 +23,11 @@ use zerocode_core::provider_profile::{ProfileSummary, short_profile_id};
 use zeroize::Zeroizing;
 
 use crate::bots_runtime::{
-    BotApproval, BotsRelayContinueResponse, BotsRuntime, HumanQueueError, HumanRelayAdmission,
-    PendingRelaySummary, QueuedHumanTurn, RelayWindow, RuntimeBudgetSnapshot, binding_mode_summary,
-    clamp_bounds_to_primary_monitor, format_channel_history, relay_hops_from_mentions,
+    APPROVAL_CARD, ApprovalReply, BotApproval, BotQuestionOption, BotQuestionPrompt,
+    BotsRelayContinueResponse, BotsRuntime, HumanQueueError, HumanRelayAdmission,
+    PendingRelaySummary, QUESTION_CARD, QueuedHumanTurn, RelayWindow, RuntimeBudgetSnapshot,
+    TurnCancel, binding_mode_summary, clamp_bounds_to_primary_monitor, format_channel_history,
+    relay_hops_from_mentions,
 };
 use crate::bots_store::{
     BotDocsPayload, ChannelPage, QueueLoadWarning, append_channel_message, bot_workspace_dir,
@@ -1506,7 +1509,13 @@ pub(crate) struct TurnError {
     /// What the room says in place of the bare reason, when the failure names
     /// the endpoint it was about: fixed words, a host and a number of seconds.
     kept: Option<String>,
+    /// The person pressed Stop: the turn is neither an answer nor a failure.
+    cancelled: bool,
 }
+
+/// What the person's own press hears of a turn they stopped, in place of the
+/// words a failure carries.
+pub(crate) const TURN_CANCELLED: &str = "turn_cancelled";
 
 impl TurnError {
     /// The bound account was not confirmed as the one the CLI would run as.
@@ -1515,16 +1524,36 @@ impl TurnError {
             failure: TurnFailure::Account,
             detail,
             kept: None,
+            cancelled: false,
         }
     }
 
     /// An endpoint bot's turn gave no answer.
     pub(crate) fn endpoint(error: EndpointRunError) -> Self {
+        if error == EndpointRunError::Cancelled {
+            return Self::cancelled();
+        }
         Self {
             failure: TurnFailure::Run,
             detail: error.words(),
             kept: error.token(),
+            cancelled: false,
         }
+    }
+
+    /// The person stopped the turn: nothing it said is kept, no failure is
+    /// recorded for it, and nobody is asked to carry on after it.
+    pub(crate) fn cancelled() -> Self {
+        Self {
+            failure: TurnFailure::Run,
+            detail: TURN_CANCELLED.to_string(),
+            kept: None,
+            cancelled: true,
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled
     }
 }
 
@@ -1535,6 +1564,7 @@ impl From<String> for TurnError {
             failure: TurnFailure::Run,
             detail,
             kept: None,
+            cancelled: false,
         }
     }
 }
@@ -1642,26 +1672,28 @@ pub(crate) fn with_second_brain(
     env
 }
 
-fn pick_wire_option(ask: &wire_runtime::WireAsk, allow: bool) -> Option<String> {
-    if allow {
-        ask.options
-            .iter()
-            .find(|opt| {
-                opt.kind.starts_with("allow")
-                    || matches!(opt.id.as_str(), "allow" | "accept" | "allow_once")
-            })
-            .map(|opt| opt.id.clone())
-            .or_else(|| Some("allow".to_string()))
+/// The one-time choice of a wire's question for an allow or a refusal: the
+/// option the wire kinds `allow_once` or `reject_once` — or, from an agent that
+/// kinds none, the one id that says exactly that. The wider choices
+/// (`allow_always`, `reject_always`, a grant for the session) and an id nobody
+/// offered are never taken: with no one-time option there is nothing to pick,
+/// and the caller refuses instead of widening what the person decided.
+pub(crate) fn pick_wire_option(ask: &wire_runtime::WireAsk, allow: bool) -> Option<String> {
+    let (kind, ids): (&str, &[&str]) = if allow {
+        ("allow_once", &["allow", "accept", "allow_once", "turn"])
     } else {
-        ask.options
-            .iter()
-            .find(|opt| {
-                opt.kind.starts_with("reject")
-                    || matches!(opt.id.as_str(), "deny" | "decline" | "reject_once")
-            })
-            .map(|opt| opt.id.clone())
-            .or_else(|| Some("deny".to_string()))
-    }
+        ("reject_once", &["deny", "decline", "reject_once"])
+    };
+    ask.options
+        .iter()
+        .find(|opt| {
+            if opt.kind.is_empty() {
+                ids.contains(&opt.id.as_str())
+            } else {
+                opt.kind == kind
+            }
+        })
+        .map(|opt| opt.id.clone())
 }
 
 fn format_room_peers(bots: &[BotSpec], self_bot_id: &str, max_bytes: usize) -> String {
@@ -1810,6 +1842,7 @@ fn execute_bot_turn_on_wire(
     bot: &BotSpec,
     channel_id: &str,
     prompt_text: &str,
+    cancel: &TurnCancel,
 ) -> Result<String, TurnError> {
     let agent = wire_agent_for_provider(bot.binding.provider)?;
     let found = scm_runtime::detected_agents(false)
@@ -1865,6 +1898,10 @@ fn execute_bot_turn_on_wire(
         wires,
         id: session.id,
     };
+    // A Stop that came while the CLI started leaves the prompt unsent.
+    if cancel.is_cancelled() {
+        return Err(TurnError::cancelled());
+    }
 
     if matches!(bot.binding.provider, BotProvider::Codex)
         && let Some(model) = model_opt
@@ -1888,12 +1925,181 @@ fn execute_bot_turn_on_wire(
         true,
     );
 
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let port = LiveWire {
+        app,
+        state,
+        session: &session,
+        bot,
+        channel_id,
+        cancel,
+    };
+    match drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT)
+        .map_err(|stop| stop.into_turn_error(&bot.id))?
+    {
+        WireEnd::Finished { status, turns } => {
+            wire_turn_answer(&bot.id, status, &turns).map_err(TurnError::from)
+        }
+        // No words of the bot's: the transcript keeps a handoff (`reply_kind`).
+        WireEnd::TakenOver => Ok(String::new()),
+    }
+}
+
+/// How long a wire turn may run on its own clock, counted from its prompt.
+/// The time the person spends deciding on a card is not on that clock.
+const WIRE_TURN_LIMIT: Duration = Duration::from_secs(120);
+
+/// How long the person has to answer a card before the turn is given up.
+const APPROVAL_LIMIT: Duration = Duration::from_secs(300);
+
+/// What the person did with a card a turn waited on.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PersonReply {
+    /// Allowed; for a question card, the answers, one list for each question.
+    Allowed(Vec<Vec<String>>),
+    Denied,
+    TakeControl,
+    /// The person pressed Stop while the turn waited.
+    Cancelled,
+    /// No usable answer came in time.
+    Unanswered,
+}
+
+/// How a wire turn ended without failing and without being stopped.
+pub(crate) enum WireEnd {
+    Finished {
+        status: &'static str,
+        turns: Vec<zerocode_core::transcript::TranscriptTurn>,
+    },
+    /// The person took the bot over; it has nothing to say.
+    TakenOver,
+}
+
+/// How a wire turn's loop stopped without an answer.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WireStop {
+    /// The person pressed Stop.
+    Cancelled,
+    /// The turn ran past its own clock.
+    TimedOut { secs: u64 },
+    /// The person did not answer a card in time.
+    CardTimedOut { secs: u64 },
+    /// The person allowed it, and the request offers no one-time allow:
+    /// nothing was allowed.
+    NoOneTimeAllow,
+    /// The wire itself failed.
+    Wire(String),
+}
+
+impl From<String> for WireStop {
+    fn from(words: String) -> Self {
+        Self::Wire(words)
+    }
+}
+
+impl WireStop {
+    fn into_turn_error(self, bot_id: &str) -> TurnError {
+        match self {
+            Self::Cancelled => TurnError::cancelled(),
+            Self::TimedOut { secs } => {
+                format!("bot `{bot_id}` wire turn timed out after {secs}s").into()
+            }
+            Self::CardTimedOut { secs } => {
+                format!("bot `{bot_id}` approval timed out after {secs}s").into()
+            }
+            Self::NoOneTimeAllow => {
+                format!("bot `{bot_id}` could not be allowed: the request offers no one-time allow")
+                    .into()
+            }
+            Self::Wire(words) => words.into(),
+        }
+    }
+}
+
+/// What a wire turn's loop asks of the world around it, so the rules it keeps
+/// — which option an answer takes, what a wait on the person costs the turn's
+/// clock, what a Stop leaves behind — run the same against a script as
+/// against a CLI.
+pub(crate) trait WireTurnPort {
+    fn log(&self) -> Result<wire_runtime::WireLog, String>;
+    fn answer(
+        &self,
+        ask: &wire_runtime::WireAsk,
+        option: Option<&str>,
+        answers: &[Vec<String>],
+        note: Option<&str>,
+    ) -> Result<(), String>;
+    /// Ends the wire's current turn. Nothing is left to say about a failure here.
+    fn interrupt(&self);
+    /// Tells the page the words said so far.
+    fn stream(&self, live_text: &str);
+    /// Puts one ask to the person and waits for their reply.
+    fn ask_person(&self, ask: &wire_runtime::WireAsk) -> PersonReply;
+    fn now(&self) -> Instant;
+    /// A moment between two reads of the wire.
+    fn rest(&self);
+}
+
+/// Waits for the person's reply to a card, for a Stop, or for `limit`. A Stop
+/// wakes the waiter itself (`BotsRuntime::cancel_turn`); the short slices are
+/// for a Stop that came before the card was up and found nobody waiting.
+pub(crate) fn wait_for_person(
+    waiting: &mpsc::Receiver<ApprovalReply>,
+    cancel: &TurnCancel,
+    limit: Duration,
+) -> PersonReply {
+    const SLICE: Duration = Duration::from_millis(100);
+    let until = Instant::now() + limit;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match waiting.recv_timeout(left.min(SLICE)) {
+            Ok(reply) => return person_reply(reply),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.is_cancelled() {
+                    return PersonReply::Cancelled;
+                }
+                if Instant::now() >= until {
+                    return PersonReply::Unanswered;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return PersonReply::Unanswered,
+        }
+    }
+}
+
+fn person_reply(reply: ApprovalReply) -> PersonReply {
+    match reply.status.as_str() {
+        "allowed" => PersonReply::Allowed(reply.answers),
+        "denied" => PersonReply::Denied,
+        "take_control" => PersonReply::TakeControl,
+        "cancelled" => PersonReply::Cancelled,
+        _ => PersonReply::Unanswered,
+    }
+}
+
+/// The loop of a wire turn: reads the wire until its turn ends, streams what
+/// it says, puts each of its asks to the person and answers it as they chose.
+///
+/// - An allow takes the wire's one-time allow and nothing wider; with none on
+///   offer nothing is allowed, and the turn says so (`pick_wire_option`).
+/// - The turn's own clock does not run while the person decides on a card:
+///   the 300 s a card may wait and the 120 s a turn may run are separate.
+/// - A Stop interrupts the wire once, answers the ask it waited on with a
+///   refusal so nothing hangs, and ends the turn as cancelled.
+pub(crate) fn drive_wire_turn(
+    port: &dyn WireTurnPort,
+    cancel: &TurnCancel,
+    turn_time: Duration,
+) -> Result<WireEnd, WireStop> {
+    let mut deadline = port.now() + turn_time;
     let mut saw_active = false;
     let mut last_live_text = String::new();
     let mut handled_asks: HashSet<String> = HashSet::new();
     loop {
-        let log = wire_runtime::log_of(&session, 0)?;
+        if cancel.is_cancelled() {
+            port.interrupt();
+            return Err(WireStop::Cancelled);
+        }
+        let log = port.log()?;
         if matches!(log.status, "working" | "starting") {
             saw_active = true;
         }
@@ -1905,22 +2111,8 @@ fn execute_bot_turn_on_wire(
                 .collect::<Vec<_>>()
                 .join("\n");
             if !combined_live.trim().is_empty() && combined_live != last_live_text {
-                last_live_text = combined_live.clone();
-                emit_bots_delta(
-                    app,
-                    state,
-                    BotDeltaEvent {
-                        kind: "turn_streaming",
-                        bot_id: Some(bot.id.clone()),
-                        channel_id: Some(channel_id.to_string()),
-                        mood: Some(BotMood::Working),
-                        live_text: Some(combined_live),
-                        message: None,
-                        approval: None,
-                        runtime_budget: state.bots().budget_snapshot(),
-                    },
-                    false,
-                );
+                last_live_text.clone_from(&combined_live);
+                port.stream(&combined_live);
             }
         }
         if let Some(ask) = log
@@ -1928,84 +2120,200 @@ fn execute_bot_turn_on_wire(
             .iter()
             .find(|a| handled_asks.insert(a.id.to_string()))
         {
-            let now_ms = epoch_ms_now();
-            let approval = BotApproval {
-                id: format!("appr-{}", next_message_seq(now_ms)),
-                bot_id: bot.id.clone(),
-                channel_id: channel_id.to_string(),
-                tool: ask.tool.clone(),
-                summary: ask.summary.clone().unwrap_or_else(|| ask.tool.clone()),
-                created_at_ms: now_ms,
-                status: "pending".to_string(),
-            };
-            let rx = state.bots().register_approval_waiter(approval.clone());
-            emit_bots_delta(
-                app,
-                state,
-                BotDeltaEvent {
-                    kind: "approval_requested",
-                    bot_id: Some(bot.id.clone()),
-                    channel_id: Some(channel_id.to_string()),
-                    mood: Some(BotMood::Waiting),
-                    live_text: None,
-                    message: None,
-                    approval: Some(approval.clone()),
-                    runtime_budget: state.bots().budget_snapshot(),
-                },
-                true,
-            );
-            let decision = rx.recv_timeout(Duration::from_secs(300));
-            if let Some(expired) = state.bots().clear_approval_waiter(&approval.id) {
-                emit_bots_delta(
-                    app,
-                    state,
-                    BotDeltaEvent {
-                        kind: "approval_resolved",
-                        bot_id: Some(bot.id.clone()),
-                        channel_id: Some(channel_id.to_string()),
-                        mood: None,
-                        live_text: None,
-                        message: None,
-                        approval: Some(expired),
-                        runtime_budget: state.bots().budget_snapshot(),
-                    },
-                    true,
-                );
-            }
-            match decision.as_deref() {
-                Ok("allowed") => {
-                    let option = pick_wire_option(ask, true);
-                    session.answer(&ask.id, option.as_deref(), &[], None)?;
+            let waiting_since = port.now();
+            let reply = port.ask_person(ask);
+            // What the person spent deciding is not time the turn ran.
+            deadline += port.now().saturating_duration_since(waiting_since);
+            match reply {
+                PersonReply::Allowed(answers) if ask.kind == "question" => {
+                    port.answer(ask, None, &answers, None)?;
                     continue;
                 }
-                Ok("denied") => {
+                PersonReply::Allowed(_) => {
+                    let Some(option) = pick_wire_option(ask, true) else {
+                        // Only a wider allow is on offer: nothing is allowed.
+                        let _ = port.answer(
+                            ask,
+                            None,
+                            &[],
+                            Some("Not allowed: the request offers no one-time allow"),
+                        );
+                        port.interrupt();
+                        return Err(WireStop::NoOneTimeAllow);
+                    };
+                    port.answer(ask, Some(&option), &[], None)?;
+                    continue;
+                }
+                PersonReply::Denied => {
                     let option = pick_wire_option(ask, false);
-                    session.answer(
-                        &ask.id,
+                    port.answer(
+                        ask,
                         option.as_deref(),
                         &[],
                         Some("Denied by user in ZeroCode Bots"),
                     )?;
                     continue;
                 }
-                Ok("take_control") => {
-                    let _ = session.interrupt();
-                    // No words of the bot's: the transcript keeps a handoff (`reply_kind`).
-                    return Ok(String::new());
+                PersonReply::TakeControl => {
+                    port.interrupt();
+                    return Ok(WireEnd::TakenOver);
                 }
-                _ => {
-                    let _ = session.interrupt();
-                    return Err(format!("bot `{}` approval timed out after 300s", bot.id).into());
+                PersonReply::Cancelled => {
+                    let _ = port.answer(ask, None, &[], Some("Stopped by user in ZeroCode Bots"));
+                    port.interrupt();
+                    return Err(WireStop::Cancelled);
+                }
+                PersonReply::Unanswered => {
+                    port.interrupt();
+                    return Err(WireStop::CardTimedOut {
+                        secs: APPROVAL_LIMIT.as_secs(),
+                    });
                 }
             }
         }
         if matches!(log.status, "failed" | "ended") || (saw_active && log.status == "idle") {
-            return wire_turn_answer(&bot.id, log.status, &log.turns).map_err(TurnError::from);
+            return Ok(WireEnd::Finished {
+                status: log.status,
+                turns: log.turns,
+            });
         }
-        if Instant::now() >= deadline {
-            let _ = session.interrupt();
-            return Err(format!("bot `{}` wire turn timed out after 120s", bot.id).into());
+        if port.now() >= deadline {
+            port.interrupt();
+            return Err(WireStop::TimedOut {
+                secs: turn_time.as_secs(),
+            });
         }
+        port.rest();
+    }
+}
+
+fn question_prompts(ask: &wire_runtime::WireAsk) -> Vec<BotQuestionPrompt> {
+    ask.questions
+        .iter()
+        .map(|question| BotQuestionPrompt {
+            id: question.id.clone(),
+            header: question.header.clone(),
+            question: question.question.clone(),
+            options: question
+                .options
+                .iter()
+                .map(|option| BotQuestionOption {
+                    label: option.label.clone(),
+                    description: option.description.clone(),
+                })
+                .collect(),
+            other: question.other,
+        })
+        .collect()
+}
+
+/// A running wire session as a turn's loop sees it.
+struct LiveWire<'a> {
+    app: &'a AppHandle,
+    state: &'a AppState,
+    session: &'a wire_runtime::WireSession,
+    bot: &'a BotSpec,
+    channel_id: &'a str,
+    cancel: &'a TurnCancel,
+}
+
+impl WireTurnPort for LiveWire<'_> {
+    fn log(&self) -> Result<wire_runtime::WireLog, String> {
+        wire_runtime::log_of(self.session, 0)
+    }
+
+    fn answer(
+        &self,
+        ask: &wire_runtime::WireAsk,
+        option: Option<&str>,
+        answers: &[Vec<String>],
+        note: Option<&str>,
+    ) -> Result<(), String> {
+        self.session.answer(&ask.id, option, answers, note)
+    }
+
+    fn interrupt(&self) {
+        let _ = self.session.interrupt();
+    }
+
+    fn stream(&self, live_text: &str) {
+        emit_bots_delta(
+            self.app,
+            self.state,
+            BotDeltaEvent {
+                kind: "turn_streaming",
+                bot_id: Some(self.bot.id.clone()),
+                channel_id: Some(self.channel_id.to_string()),
+                mood: Some(BotMood::Working),
+                live_text: Some(live_text.to_string()),
+                message: None,
+                approval: None,
+                runtime_budget: self.state.bots().budget_snapshot(),
+            },
+            false,
+        );
+    }
+
+    fn ask_person(&self, ask: &wire_runtime::WireAsk) -> PersonReply {
+        let now_ms = epoch_ms_now();
+        let approval = BotApproval {
+            id: format!("appr-{}", next_message_seq(now_ms)),
+            bot_id: self.bot.id.clone(),
+            channel_id: self.channel_id.to_string(),
+            tool: ask.tool.clone(),
+            summary: ask.summary.clone().unwrap_or_else(|| ask.tool.clone()),
+            created_at_ms: now_ms,
+            status: "pending".to_string(),
+            kind: if ask.kind == "question" {
+                QUESTION_CARD
+            } else {
+                APPROVAL_CARD
+            }
+            .to_string(),
+            questions: question_prompts(ask),
+        };
+        let waiting = self.state.bots().register_approval_waiter(approval.clone());
+        emit_bots_delta(
+            self.app,
+            self.state,
+            BotDeltaEvent {
+                kind: "approval_requested",
+                bot_id: Some(self.bot.id.clone()),
+                channel_id: Some(self.channel_id.to_string()),
+                mood: Some(BotMood::Waiting),
+                live_text: None,
+                message: None,
+                approval: Some(approval.clone()),
+                runtime_budget: self.state.bots().budget_snapshot(),
+            },
+            true,
+        );
+        let reply = wait_for_person(&waiting, self.cancel, APPROVAL_LIMIT);
+        if let Some(expired) = self.state.bots().clear_approval_waiter(&approval.id) {
+            emit_bots_delta(
+                self.app,
+                self.state,
+                BotDeltaEvent {
+                    kind: "approval_resolved",
+                    bot_id: Some(self.bot.id.clone()),
+                    channel_id: Some(self.channel_id.to_string()),
+                    mood: None,
+                    live_text: None,
+                    message: None,
+                    approval: Some(expired),
+                    runtime_budget: self.state.bots().budget_snapshot(),
+                },
+                true,
+            );
+        }
+        reply
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn rest(&self) {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -2079,14 +2387,26 @@ fn execute_bot_turn_for_spec(
     prompt_text: &str,
     relay_deadline_ms: Option<i64>,
 ) -> Result<String, TurnError> {
-    if bot.binding.provider.uses_custom_endpoint() {
-        return execute_endpoint_turn(app, bot, prompt_text, relay_deadline_ms);
+    let cancel = state.bots().turn_cancel(channel_id, &bot.id);
+    if cancel.is_cancelled() {
+        return Err(TurnError::cancelled());
     }
-    refuse_unselected_account(state.config_root(), bot).map_err(TurnError::account)?;
-    match bot.binding.provider {
-        BotProvider::Antigravity => execute_antigravity_turn(state, bot, prompt_text),
-        _ => execute_bot_turn_on_wire(app, state, bot, channel_id, prompt_text),
+    let turn = if bot.binding.provider.uses_custom_endpoint() {
+        execute_endpoint_turn(app, bot, prompt_text, relay_deadline_ms, &cancel)
+    } else {
+        match refuse_unselected_account(state.config_root(), bot) {
+            Err(detail) => Err(TurnError::account(detail)),
+            Ok(()) => match bot.binding.provider {
+                BotProvider::Antigravity => execute_antigravity_turn(state, bot, prompt_text),
+                _ => execute_bot_turn_on_wire(app, state, bot, channel_id, prompt_text, &cancel),
+            },
+        }
+    };
+    // A Stop that reached the turn keeps nothing of what it came to as it ended.
+    if cancel.is_cancelled() {
+        return Err(TurnError::cancelled());
     }
+    turn
 }
 
 /// An endpoint bot's turn: the isolated `zo` of the app bundle, talking to the
@@ -2097,6 +2417,7 @@ fn execute_endpoint_turn(
     bot: &BotSpec,
     prompt_text: &str,
     relay_deadline_ms: Option<i64>,
+    cancel: &TurnCancel,
 ) -> Result<String, TurnError> {
     let endpoint = bot
         .custom_endpoint
@@ -2112,6 +2433,7 @@ fn execute_endpoint_turn(
         api_key: api_key.as_deref(),
         prompt: prompt_text,
         timeout: crate::bots_zo_endpoint::turn_timeout(relay_deadline_ms, epoch_ms_now()),
+        cancel: Some(cancel.flag()),
     })
     .map_err(TurnError::endpoint)
 }
@@ -2241,7 +2563,12 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                             &action.channel_id,
                             &prompt_text,
                             None,
-                        )?;
+                        )
+                        .inspect_err(|error| {
+                            if error.is_cancelled() {
+                                finish_guard.final_mood = BotMood::Idle;
+                            }
+                        })?;
                         finish_guard.final_mood = BotMood::Responded;
                         Ok(reply)
                     });
@@ -2279,6 +2606,8 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                             );
                             schedule_human_queue_drain(&app, &state, &bot.id);
                         }
+                        // A run the person stopped is neither a success nor a failure.
+                        Some(Err(error)) if error.is_cancelled() => {}
                         // Nobody watches a routine run: why it failed stays in
                         // its record (review 1.1.200, round 2, item 5).
                         Some(Err(error)) => record_routine_failure(
@@ -2447,7 +2776,38 @@ fn run_human_message_turn(
         force_reanchor,
         Some(human_msg.seq),
     )?;
-    let reply_text = execute_bot_turn_for_spec(app, state, bot, channel_id, &prompt_text, None)?;
+    let reply_text =
+        match execute_bot_turn_for_spec(app, state, bot, channel_id, &prompt_text, None) {
+            Ok(reply) => reply,
+            Err(error) if error.is_cancelled() => {
+                // Stopped by the person: no reply is kept, no peer is asked to
+                // carry on, and what was queued in the room waits for them. The
+                // room is free again, and the bot rests. The person's own
+                // message stands, and the page is told of it here: the send
+                // that carried it back ends as an error.
+                finish_guard.final_mood = BotMood::Idle;
+                state
+                    .bots()
+                    .finish_relay_window(channel_id, relay.generation);
+                emit_bots_delta(
+                    app,
+                    state,
+                    BotDeltaEvent {
+                        kind: "turn_cancelled",
+                        bot_id: Some(bot.id.clone()),
+                        channel_id: Some(channel_id.to_string()),
+                        mood: Some(BotMood::Idle),
+                        live_text: None,
+                        message: Some(human_msg),
+                        approval: None,
+                        runtime_budget: state.bots().budget_snapshot(),
+                    },
+                    true,
+                );
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
     let binding_mode = binding_mode_summary(&bot.binding);
     let reply_now = epoch_ms_now();
     let bot_msg = ChannelMessage {
@@ -2566,6 +2926,12 @@ fn run_relay_hops(
             })();
             let (kind, text) = match turn {
                 Ok(reply) => (reply_kind(&reply, ChannelMessageKind::PeerRelay), reply),
+                Err(error) if error.is_cancelled() => {
+                    // Stopped by the person: nothing is said in the room, and
+                    // the chain ends here (`cancel_turn` closed it).
+                    finish_guard.final_mood = BotMood::Idle;
+                    return None;
+                }
                 Err(error) => failed_turn_line(state.local_data_root(), &peer_bot.id, error),
             };
             let ran = kind != ChannelMessageKind::TurnFailed;
@@ -2773,7 +3139,7 @@ fn peer_reply_turn(
     let (final_text, mut finish_guard) = if let Some((registry, peer_bot)) =
         registry.as_ref().zip(peer)
     {
-        let finish_guard = TurnFinishGuard {
+        let mut finish_guard = TurnFinishGuard {
             app: &app,
             state: &state,
             channel_id: &channel_id,
@@ -2810,6 +3176,11 @@ fn peer_reply_turn(
             &prompt,
             Some(deadline_ms),
         )
+        .inspect_err(|error| {
+            if error.is_cancelled() {
+                finish_guard.final_mood = BotMood::Idle;
+            }
+        })
         .map_err(|error| error.detail)?;
         (reply, Some(finish_guard))
     } else {
@@ -2917,6 +3288,10 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
         },
     );
     if let Err(error) = turn {
+        // A turn the person stopped leaves no failure in the room.
+        if error.is_cancelled() {
+            return;
+        }
         let (kind, text) = failed_turn_line(state.local_data_root(), bot_id, error);
         let now_ms = epoch_ms_now();
         let message = ChannelMessage {
@@ -3079,10 +3454,12 @@ pub(crate) fn bots_resolve_approval(
     hand: Hand<'_>,
     approval_id: String,
     decision: String,
+    answers: Option<Vec<Vec<String>>>,
 ) -> Result<BotApproval, String> {
-    let resolved = state
-        .bots()
-        .resolve_approval(turn_hand_of(hand), &approval_id, &decision)?;
+    let resolved =
+        state
+            .bots()
+            .resolve_approval(turn_hand_of(hand), &approval_id, &decision, answers)?;
     emit_bots_delta(
         &app,
         &state,
@@ -3104,6 +3481,63 @@ pub(crate) fn bots_resolve_approval(
         schedule_human_queue_drain(&app, &state, &resolved.bot_id);
     }
     Ok(resolved)
+}
+
+/// The person's Stop: ends the turn `bot_id` runs in `channel_id`, and only
+/// that one. Whatever it had said so far is dropped from the page, the bot
+/// rests, and nothing queued behind it runs until the person resumes it.
+/// `false` when no such turn was running — a press that came late.
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_cancel_turn(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    channel_id: String,
+    bot_id: String,
+) -> Result<bool, String> {
+    let Some(stopped) = state
+        .bots()
+        .cancel_turn(turn_hand_of(hand), &channel_id, &bot_id)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(false);
+    };
+    for card in stopped.approvals {
+        emit_bots_delta(
+            &app,
+            &state,
+            BotDeltaEvent {
+                kind: "approval_resolved",
+                bot_id: Some(bot_id.clone()),
+                channel_id: Some(channel_id.clone()),
+                mood: None,
+                live_text: None,
+                message: None,
+                approval: Some(card),
+                runtime_budget: state.bots().budget_snapshot(),
+            },
+            true,
+        );
+    }
+    emit_bots_delta(
+        &app,
+        &state,
+        BotDeltaEvent {
+            kind: "turn_cancelled",
+            bot_id: Some(bot_id.clone()),
+            channel_id: Some(channel_id),
+            mood: Some(BotMood::Idle),
+            live_text: None,
+            message: None,
+            approval: None,
+            runtime_budget: state.bots().budget_snapshot(),
+        },
+        true,
+    );
+    if stopped.queue_changed {
+        emit_queue_updated(&app, &state, Some(&bot_id));
+    }
+    Ok(true)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]

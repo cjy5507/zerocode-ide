@@ -293,6 +293,17 @@
                 <span class="bots-field-hint" id="last-compile-info" role="status"></span>
               </div>
               <div class="bots-inline-actions">
+                <button
+                  type="button"
+                  class="bots-btn bots-btn-danger"
+                  id="btn-stop-turn"
+                  hidden
+                  title="이 봇의 응답을 지금 멈춥니다. 하던 말은 남기지 않습니다"
+                  data-i18n="bots.stopTurn"
+                  data-i18n-title="bots.stopTurnHelp"
+                >
+                  중지
+                </button>
                 <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-mode="send" data-i18n="bots.sendBtn">
                   전송
                 </button>

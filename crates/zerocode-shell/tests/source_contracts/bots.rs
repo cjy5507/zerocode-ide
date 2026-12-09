@@ -46,6 +46,7 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_queue_resume",
     "bots_queue_clear",
     "bots_resolve_approval",
+    "bots_cancel_turn",
     "bots_take_control",
     "bots_routine_save",
     "bots_routine_toggle",
@@ -467,6 +468,133 @@ fn a_wire_turn_is_told_where_the_second_brain_is_and_no_other_road_is() {
         !runner.contains("second_brain") && !runner.contains("VAULT_ENV"),
         "the isolated zo's runner reaches for the second brain"
     );
+}
+
+/// The person's Stop ends a turn and leaves nothing of it behind: no reply in
+/// the room, no failure line, no peer asked to carry on, no queued message
+/// run. Every path a turn runs on asks the one dispatch for it, and each path
+/// ends the stopped turn before it would keep or start anything.
+#[test]
+fn a_stopped_turn_keeps_nothing_asks_no_peer_and_starts_nothing_queued() {
+    // Read without its line breaks: rustfmt chooses where a long call is cut.
+    let squash = |text: &str| -> String { text.split_whitespace().collect() };
+    let code = shipped_bots_cmd();
+    let dispatch = squash(block_after(&code, "fn execute_bot_turn_for_spec("));
+    assert!(
+        dispatch.contains("state.bots().turn_cancel(channel_id,&bot.id)")
+            && dispatch.matches("cancel.is_cancelled()").count() == 2,
+        "a turn is checked for a Stop before it starts and again as it ends, so a Stop that reached it keeps nothing"
+    );
+
+    let human = block_after(&code, "fn run_human_message_turn(");
+    let branch = "Err(error) if error.is_cancelled() => {";
+    let stopped = squash(block_after(human, branch));
+    assert!(
+        stopped.contains("finish_guard.final_mood=BotMood::Idle;")
+            && stopped.contains("state.bots().finish_relay_window(channel_id,relay.generation);"),
+        "a stopped human turn leaves the bot at rest and frees the room"
+    );
+    for starts in [
+        "append_channel_message(",
+        "start_relay_after_turn(",
+        "run_relay_hops(",
+        "schedule_human_queue_drain(",
+        "finish_relay_and_wake_queue(",
+    ] {
+        assert!(
+            !stopped.contains(starts),
+            "a stopped human turn reaches `{starts}`"
+        );
+    }
+    assert!(
+        stopped.matches("emit_bots_delta(").count() == 1
+            && stopped.contains("kind:\"turn_cancelled\"")
+            && stopped.contains("message:Some(human_msg)")
+            && !stopped.contains("bot_msg"),
+        "a stopped human turn tells the page one thing: the person's own message stands and nothing of the bot's does"
+    );
+    let human = squash(human);
+    let at = |needle: &str| {
+        human
+            .find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` left run_human_message_turn"))
+    };
+    assert!(
+        at(&squash(branch)) < at("append_channel_message(state.config_root(),&bot_msg)")
+            && at(&squash(branch)) < at("start_relay_after_turn("),
+        "the stop is told apart before the reply is kept and before a chain starts"
+    );
+
+    for (body, what) in [
+        (block_after(&code, "fn drain_human_queue("), "a queued turn"),
+        (block_after(&code, "fn run_relay_hops("), "a relay hop"),
+    ] {
+        let stopped = body
+            .find("error.is_cancelled()")
+            .unwrap_or_else(|| panic!("{what} never tells a Stop from a failure"));
+        let failed = body
+            .find("failed_turn_line(")
+            .unwrap_or_else(|| panic!("{what} no longer says why a turn did not run"));
+        assert!(
+            stopped < failed,
+            "{what} says a stopped turn failed in the room"
+        );
+    }
+    let routines = squash(block_after(&code, "fn spawn_bots_routine_loop("));
+    assert!(
+        routines.contains("Some(Err(error))iferror.is_cancelled()=>{}"),
+        "a routine run the person stopped is recorded as a failure"
+    );
+    let peer = squash(block_after(&code, "fn peer_reply_turn("));
+    assert!(
+        peer.contains("error.is_cancelled()")
+            && peer.contains("finish_guard.final_mood=BotMood::Idle;"),
+        "a manual peer reply the person stopped is left as a failed turn"
+    );
+
+    // The command itself: the person's press, naming the room and the bot.
+    let command = squash(block_after(&code, "fn bots_cancel_turn("));
+    assert!(
+        command.contains("channel_id:String,")
+            && command.contains("bot_id:String,")
+            && command.contains(".cancel_turn(turn_hand_of(hand),&channel_id,&bot_id)"),
+        "the Stop does not name the turn it ends by its room and its bot"
+    );
+}
+
+/// The wire turn's clock and its answers are kept in one loop that a script
+/// can drive: the 120 s are the turn's own, the 300 s a card may wait are the
+/// person's, and the one-time allow is the only allow it answers.
+#[test]
+fn the_wire_loop_keeps_the_turn_clock_apart_from_the_person_and_answers_one_time_only() {
+    let code = shipped_bots_cmd();
+    let driver = block_after(&code, "pub(crate) fn drive_wire_turn(");
+    assert!(
+        driver.contains("let waiting_since = port.now();")
+            && driver.contains("deadline += port.now().saturating_duration_since(waiting_since);"),
+        "the person's wait is counted against the turn's own clock"
+    );
+    assert!(
+        code.contains("const WIRE_TURN_LIMIT: Duration = Duration::from_secs(120);"),
+        "the turn's own clock is no longer 120 s"
+    );
+    assert!(
+        code.contains("const APPROVAL_LIMIT: Duration = Duration::from_secs(300);"),
+        "a card's wait is no longer 300 s"
+    );
+    let pick = block_after(&code, "pub(crate) fn pick_wire_option(");
+    assert!(
+        !pick.contains("starts_with(")
+            && !pick.contains("or_else(")
+            && !pick.contains("Some(\"allow\""),
+        "an allow is picked by prefix or guessed again"
+    );
+    for answer in ["port.answer(", "session.answer("] {
+        assert!(
+            !block_after(&code, "fn execute_bot_turn_on_wire(").contains(answer),
+            "the wire turn answers an ask outside the loop (`{answer}`)"
+        );
+    }
 }
 
 /// The other half of that launch (design D6): a bot that names its own

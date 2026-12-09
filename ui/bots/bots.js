@@ -67,6 +67,8 @@
     queueLoadWarning: null,
     queueActions: new Set(),
     sendingTurns: new Map(),
+    turnChannels: new Map(),
+    stopActions: new Set(),
     composerMoodOwners: new Map(),
     failedDrafts: new Map(),
     isPickingFolder: false,
@@ -172,6 +174,7 @@
     composerForm: document.getElementById("composer-form"),
     composerInput: document.getElementById("composer-input"),
     btnSend: document.getElementById("btn-send"),
+    btnStopTurn: document.getElementById("btn-stop-turn"),
     queueUsage: document.getElementById("queue-usage"),
     channelHint: document.getElementById("channel-hint"),
     reanchorCheck: document.getElementById("chk-force-reanchor"),
@@ -1170,55 +1173,179 @@
     renderEndpointCard();
   }
 
+  /* One card for each request a bot waits on. A card stays where it is while it is pending, so what the person has
+   * chosen or typed into a question survives the redraws a streaming turn causes. */
   function renderApprovals() {
     const pending = state.approvals.filter((a) => a.status === "pending");
     dom.approvalsStrip.hidden = pending.length === 0;
-    if (!pending.length) {
-      dom.approvalsStrip.innerHTML = "";
-      return;
-    }
-    const frag = document.createDocumentFragment();
-    for (const appr of pending) {
-      const card = document.createElement("div");
-      card.className = "bots-approval-card";
-      const text = document.createElement("span");
-      text.textContent = `[${appr.bot_id}] ${appr.tool}: ${appr.summary}`;
-      const actions = document.createElement("div");
-      actions.className = "bots-approval-actions";
-
-      for (const [decision, label, cls] of [
-        ["allow", t("bots.allow", "허용"), "bots-btn bots-btn-primary"],
-        ["deny", t("bots.deny", "거절"), "bots-btn bots-btn-danger"],
-        ["take_control", t("bots.takeControl", "직접 제어"), "bots-btn bots-btn-you"],
-      ]) {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = cls;
-        b.textContent = label;
-        if (decision === "take_control") b.title = t("bots.takeControlHelp", "자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다");
-        b.addEventListener("click", async (ev) => {
-          try {
-            const updated = await invokePerson(
-              "bots_resolve_approval",
-              { approval_id: appr.id, decision },
-              ev,
-            );
-            const idx = state.approvals.findIndex((x) => x.id === appr.id);
-            if (idx >= 0) state.approvals[idx] = updated;
-            if (decision === "take_control") state.takeoverByBot.add(appr.bot_id);
-            renderApprovals();
-            renderBotsRail();
-            renderStageBanner();
-          } catch (err) {
-            dom.compileInfo.textContent = plainError(err);
-          }
-        });
-        actions.appendChild(b);
+    const lang = document.documentElement.lang;
+    const kept = new Map([...dom.approvalsStrip.children].map((node) => [node.dataset.approvalId, node]));
+    for (const [id, node] of kept) {
+      if (!pending.some((appr) => appr.id === id) || node.dataset.lang !== lang) {
+        node.remove();
+        kept.delete(id);
       }
-      card.append(text, actions);
-      frag.appendChild(card);
     }
-    dom.approvalsStrip.replaceChildren(frag);
+    let cursor = dom.approvalsStrip.firstElementChild;
+    for (const appr of pending) {
+      let card = kept.get(appr.id);
+      if (!card) {
+        card = appr.kind === "question" ? buildQuestionCard(appr) : buildApprovalCard(appr);
+        card.dataset.approvalId = appr.id;
+        card.dataset.lang = lang;
+      }
+      if (card === cursor) cursor = cursor.nextElementSibling;
+      else dom.approvalsStrip.insertBefore(card, cursor);
+    }
+  }
+
+  async function resolveApproval(appr, decision, answers, ev) {
+    try {
+      const args = { approval_id: appr.id, decision };
+      if (answers) args.answers = answers;
+      const updated = await invokePerson("bots_resolve_approval", args, ev);
+      const idx = state.approvals.findIndex((x) => x.id === appr.id);
+      if (idx >= 0) state.approvals[idx] = updated;
+      if (decision === "take_control") state.takeoverByBot.add(appr.bot_id);
+      renderApprovals();
+      renderBotsRail();
+      renderStageBanner();
+    } catch (err) {
+      dom.compileInfo.textContent = plainError(err);
+    }
+  }
+
+  function buildApprovalCard(appr) {
+    const card = document.createElement("div");
+    card.className = "bots-approval-card";
+    const text = document.createElement("span");
+    text.textContent = `[${appr.bot_id}] ${appr.tool}: ${appr.summary}`;
+    const actions = document.createElement("div");
+    actions.className = "bots-approval-actions";
+
+    for (const [decision, label, cls] of [
+      ["allow", t("bots.allow", "허용"), "bots-btn bots-btn-primary"],
+      ["deny", t("bots.deny", "거절"), "bots-btn bots-btn-danger"],
+      ["take_control", t("bots.takeControl", "직접 제어"), "bots-btn bots-btn-you"],
+    ]) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = cls;
+      b.textContent = label;
+      if (decision === "take_control") b.title = t("bots.takeControlHelp", "자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다");
+      b.addEventListener("click", (ev) => void resolveApproval(appr, decision, undefined, ev));
+      actions.appendChild(b);
+    }
+    card.append(text, actions);
+    return card;
+  }
+
+  /* What a bot asks the person, not a request to allow a tool: the question, its choices, and a line for the
+   * person's own words where the question takes them. Nothing is allowed or refused here; the answers go back to the
+   * bot, and declining to answer says so. */
+  function buildQuestionCard(appr) {
+    const card = document.createElement("div");
+    card.className = "bots-approval-card bots-question-card";
+    card.setAttribute("role", "group");
+    const botName = state.registry.bots.find((bot) => bot.id === appr.bot_id)?.name || appr.bot_id;
+    const title = document.createElement("p");
+    title.className = "bots-question-title";
+    title.id = `question-title-${appr.id}`;
+    title.textContent = t("bots.questionTitle", "{{bot}}의 질문", { bot: botName });
+    card.setAttribute("aria-labelledby", title.id);
+    card.appendChild(title);
+
+    const answers = appr.questions.map(() => ({ choice: "", own: "" }));
+    const send = document.createElement("button");
+    const hint = document.createElement("span");
+    const sync = () => {
+      send.disabled = !answers.every((answer) => answer.choice || answer.own.trim());
+      hint.hidden = !send.disabled;
+    };
+
+    appr.questions.forEach((question, index) => {
+      const block = document.createElement("fieldset");
+      block.className = "bots-question";
+      const legend = document.createElement("legend");
+      legend.className = "bots-question-text";
+      if (question.header) {
+        const head = document.createElement("span");
+        head.className = "bots-question-header";
+        head.textContent = question.header;
+        legend.appendChild(head);
+      }
+      legend.append(question.question);
+      block.appendChild(legend);
+
+      let own = null;
+      const choices = question.options.map((option) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "bots-question-option";
+        button.setAttribute("aria-pressed", "false");
+        const label = document.createElement("strong");
+        label.textContent = option.label;
+        button.appendChild(label);
+        if (option.description) {
+          const note = document.createElement("span");
+          note.textContent = option.description;
+          button.appendChild(note);
+        }
+        button.addEventListener("click", () => {
+          const picked = answers[index].choice !== option.label;
+          answers[index].choice = picked ? option.label : "";
+          answers[index].own = "";
+          if (own) own.value = "";
+          for (const choice of choices) choice.button.setAttribute("aria-pressed", String(picked && choice.button === button));
+          sync();
+        });
+        return { option, button };
+      });
+      if (choices.length) {
+        const row = document.createElement("div");
+        row.className = "bots-question-options";
+        row.append(...choices.map((choice) => choice.button));
+        block.appendChild(row);
+      }
+      // A question with no choices can only be answered in the person's own words.
+      if (question.other || !choices.length) {
+        own = document.createElement("input");
+        own.type = "text";
+        own.className = "bots-input bots-question-own";
+        own.maxLength = 4000;
+        own.placeholder = t("bots.questionOwn", "직접 입력");
+        own.setAttribute("aria-label", `${question.header || question.question} — ${t("bots.questionOwn", "직접 입력")}`);
+        own.addEventListener("input", () => {
+          answers[index].own = own.value;
+          if (own.value.trim()) {
+            answers[index].choice = "";
+            for (const choice of choices) choice.button.setAttribute("aria-pressed", "false");
+          }
+          sync();
+        });
+        block.appendChild(own);
+      }
+      card.appendChild(block);
+    });
+
+    hint.className = "bots-field-hint bots-question-hint";
+    hint.textContent = t("bots.questionNeedAll", "모든 질문에 답하면 보낼 수 있습니다");
+    send.type = "button";
+    send.className = "bots-btn bots-btn-primary";
+    send.textContent = t("bots.questionSend", "답변 보내기");
+    send.addEventListener("click", (ev) => void resolveApproval(appr, "allow",
+      answers.map((answer) => [answer.own.trim() || answer.choice]), ev));
+    const skip = document.createElement("button");
+    skip.type = "button";
+    skip.className = "bots-btn bots-btn-ghost";
+    skip.textContent = t("bots.questionSkip", "답하지 않기");
+    skip.addEventListener("click", (ev) => void resolveApproval(appr, "deny", undefined, ev));
+    const actions = document.createElement("div");
+    actions.className = "bots-approval-actions";
+    actions.append(send, skip, hint);
+    card.appendChild(actions);
+    sync();
+    return card;
   }
 
   function setRoutineFeedback(message = "") {
@@ -1339,6 +1466,66 @@
     dom.btnPeerRelay.disabled = isChannelLocked(state.activeChannelId);
     paintQueueUsage();
     renderRelayCard();
+    syncStopButton();
+  }
+
+  /* A turn is on while its bot thinks, works or waits on the person for a card. */
+  function isTurnMood(mood) {
+    return isBusyMood(mood) || mood === "waiting";
+  }
+
+  /* The turn the Stop button ends: the active bot's when it runs in this room, else another bot's turn running here.
+   * A delta names the room its turn runs in; a bot already busy when the window opened is taken to run in this one,
+   * and the backend says whether anything was running there. */
+  function stoppableTurn() {
+    const channelId = state.activeChannelId;
+    const bot = [activeBot(), ...state.registry.bots].find((candidate) => candidate
+      && isTurnMood(botMood(candidate)) && (state.turnChannels.get(candidate.id) ?? channelId) === channelId);
+    return bot ? { bot, channelId } : null;
+  }
+
+  function syncStopButton() {
+    const turn = stoppableTurn();
+    dom.btnStopTurn.hidden = !turn;
+    if (!turn) return;
+    const stopping = state.stopActions.has(turn.bot.id);
+    dom.btnStopTurn.disabled = stopping;
+    dom.btnStopTurn.setAttribute("aria-busy", String(stopping));
+    dom.btnStopTurn.setAttribute("aria-label", t("bots.stopTurnNamed", "{{bot}}의 응답 중지", { bot: turn.bot.name }));
+  }
+
+  /* The person's Stop. What the bot had said so far is not kept: its stream leaves the page, the bot rests, and the
+   * backend answers whether a turn was running there at all. */
+  async function stopTurn(ev) {
+    const turn = stoppableTurn();
+    if (!turn || state.stopActions.has(turn.bot.id)) return;
+    const { bot, channelId } = turn;
+    state.stopActions.add(bot.id);
+    syncStopButton();
+    try {
+      if (await invokePerson("bots_cancel_turn", { channel_id: channelId, bot_id: bot.id }, ev)) {
+        clearChannelStream(channelId);
+        state.moods[bot.id] = "idle";
+        state.turnChannels.delete(bot.id);
+        if (state.activeChannelId === channelId) dom.compileInfo.textContent = turnStoppedNote(bot);
+      }
+    } catch (err) {
+      dom.compileInfo.textContent = plainError(err);
+    } finally {
+      state.stopActions.delete(bot.id);
+      renderBotsRail();
+      renderStageBanner();
+      syncSendButtonState();
+    }
+  }
+
+  function turnStoppedNote(bot) {
+    return t("bots.turnStopped", "{{bot}}의 응답을 중지했습니다", { bot: bot.name });
+  }
+
+  /* What the backend says of a turn the person stopped: not a failure, and the person's message stands. */
+  function isTurnCancelled(err) {
+    return errorWords(err) === "turn_cancelled";
   }
 
   /* What the queue costs is said once: under the tray while messages wait, or under the button that would add one. */
@@ -1455,6 +1642,7 @@
       case "stopped_on_restart": return t("bots.queueStoppedOnRestart", "재시작으로 멈춤 — 자동 실행 안 함");
       case "paused_takeover": return t("bots.queuePausedTakeover", "직접 제어로 일시정지");
       case "paused_turn_failed": return t("bots.queuePausedTurnFailed", "앞 턴 실패로 일시정지");
+      case "paused_stopped": return t("bots.queuePausedStopped", "중지해서 일시정지");
       default: return "";
     }
   }
@@ -2022,7 +2210,14 @@
       let queueChanged = false;
       while (queuedDeltas.length) {
         const ev = queuedDeltas.shift();
-        if (ev.bot_id && ev.mood) state.moods[ev.bot_id] = ev.mood;
+        if (ev.bot_id && ev.mood) {
+          state.moods[ev.bot_id] = ev.mood;
+          if (isTurnMood(ev.mood)) {
+            if (ev.channel_id) state.turnChannels.set(ev.bot_id, ev.channel_id);
+          } else {
+            state.turnChannels.delete(ev.bot_id);
+          }
+        }
         if (ev.channel_id && !state.channels.includes(ev.channel_id)) {
           state.channels.push(ev.channel_id);
           channelsChanged = true;
@@ -2051,7 +2246,7 @@
             state.registry.bots.find((b) => b.id === ev.bot_id)?.name || ev.bot_id || "Bot";
           state.liveStream = { channelId: ev.channel_id, botId: ev.bot_id, sender: senderName, text: ev.live_text };
         }
-        if ((ev.kind === "bot_mood" && ev.mood && !isBusyMood(ev.mood)) || ev.kind === "turn_completed" || ev.kind === "peer_reply" || ev.kind === "routine_completed" || ev.kind === "take_control") {
+        if ((ev.kind === "bot_mood" && ev.mood && !isBusyMood(ev.mood)) || ev.kind === "turn_completed" || ev.kind === "turn_cancelled" || ev.kind === "peer_reply" || ev.kind === "routine_completed" || ev.kind === "take_control") {
           const botId = ev.message?.sender_id ?? ev.bot_id;
           const channelId = ev.message?.channel_id ?? ev.channel_id ?? state.activeChannelId;
           if (state.liveStream?.botId === botId && state.liveStream?.channelId === channelId) {
@@ -2121,6 +2316,8 @@
     window.addEventListener("pagehide", () => {
       vlist.destroy();
     });
+
+    dom.btnStopTurn.addEventListener("click", (ev) => void stopTurn(ev));
 
     document.getElementById("btn-focus-ide").addEventListener("click", () => {
       void invokeCmd("focus_ide_window");
@@ -2236,9 +2433,13 @@
         if (state.composerMoodOwners.get(bot.id) === turn) {
           handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: bot.id, mood: "idle" });
         }
-        dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? plainError(err)}`;
-        state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
-        if (isActiveTarget()) restoreFailedDraft();
+        if (isTurnCancelled(err)) {
+          dom.compileInfo.textContent = turnStoppedNote(bot);
+        } else {
+          dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? plainError(err)}`;
+          state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
+          if (isActiveTarget()) restoreFailedDraft();
+        }
       } finally {
         clearChannelStream(targetChannelId);
         if (state.composerMoodOwners.get(bot.id) === turn) state.composerMoodOwners.delete(bot.id);
