@@ -8782,6 +8782,7 @@ registerI18nCatalog("en", {
     "bots.roomShareNote": "Whenever a room has 2 or more bots, each untagged message sends bounded summaries of every member's role (ROLE.md) and memory (MEMORY.md) to the chair's model so it can split the work.",
     "bots.stopDelegation": "Stop the whole split",
     "bots.stopDelegationHelp": "Stops the whole split now. The bots still to go and the result card do not run, and nothing half-said is kept.",
+    "bots.delegationStopQueuedAntigravity": "Cancelled remaining split turns. The running {{bot}} call stays active until it finishes, and its reply will not be saved.",
     "bots.errRoomTopic": "Check the room topic: one line of at most 120 characters, with no control characters.",
     "bots.errRoomMembers": "Check the room's bots: one of them does not exist, or there are more than 6.",
     "bots.errGeneric": "That didn't go through. Try again in a moment.",

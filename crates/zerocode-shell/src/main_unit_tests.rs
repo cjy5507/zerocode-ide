@@ -41621,7 +41621,7 @@ mod bots_providers {
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         };
-        let admission = rt
+        let _admission = rt
             .begin_human_turn(TurnHand::Person, "ch-late", &bot, 1_000)
             .expect("human turn admitted");
 
@@ -41632,18 +41632,17 @@ mod bots_providers {
             .expect("active turn stopped");
         assert!(stopped.bots.contains(&bot.id));
 
-        let persisted =
-            try_append_if_not_cancelled(&rt, "ch-late", &bot.id, admission.generation, || {
-                append_peer_reply(
-                    config.path(),
-                    "ch-late",
-                    &bot.id,
-                    ChannelMessageKind::Bot,
-                    "late answer that must not be saved".to_string(),
-                    None,
-                )
-            })
-            .expect("check succeeds cleanly");
+        let persisted = try_append_if_not_cancelled(&rt, "ch-late", &bot.id, || {
+            append_peer_reply(
+                config.path(),
+                "ch-late",
+                &bot.id,
+                ChannelMessageKind::Bot,
+                "late answer that must not be saved".to_string(),
+                None,
+            )
+        })
+        .expect("check succeeds cleanly");
         assert!(persisted.is_none(), "late reply must not be persisted");
 
         let final_mood = if persisted.is_some() {
@@ -41659,5 +41658,172 @@ mod bots_providers {
         );
         let page = read_channel_page(config.path(), "ch-late", None, 50).expect("read channel");
         assert!(page.messages.is_empty(), "0 lines saved to channel jsonl");
+    }
+
+    #[test]
+    fn second_human_turn_bumping_room_generation_does_not_discard_running_bots_reply() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::read_channel_page;
+        use crate::cmd::bots::{append_peer_reply, try_append_if_not_cancelled};
+        use zerocode_core::bots::{
+            BotAppearance, BotMood, BotProvider, BotRuntimeBinding, BotSpec, ChannelMessageKind,
+            TurnHand,
+        };
+
+        let config = tempfile::tempdir().expect("temp config");
+        let rt = BotsRuntime::default();
+        let make = |id: &str| BotSpec {
+            id: id.to_string(),
+            name: id.to_string(),
+            summary: String::new(),
+            appearance: BotAppearance {
+                shape: "pebble".to_string(),
+                palette: "cobalt".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider: BotProvider::Codex,
+                account_id: None,
+                model: "gpt-5".to_string(),
+                effort: None,
+            },
+            workspace_path: None,
+            custom_endpoint: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let bot_a = make("bot-a");
+        let bot_b = make("bot-b");
+        let admission_a = rt
+            .begin_human_turn(TurnHand::Person, "ch-concurrent", &bot_a, 1_000)
+            .expect("bot-a admitted");
+
+        // While bot-a is running, a second human turn for bot-b enters the same room and bumps generation.
+        let admission_b = rt
+            .begin_human_turn(TurnHand::Person, "ch-concurrent", &bot_b, 1_100)
+            .expect("bot-b admitted");
+        assert!(admission_b.generation > admission_a.generation);
+
+        // Nobody pressed Stop on bot-a, so its finished reply must still be saved.
+        assert!(!rt.turn_cancel("ch-concurrent", &bot_a.id).is_cancelled());
+        let persisted = try_append_if_not_cancelled(&rt, "ch-concurrent", &bot_a.id, || {
+            append_peer_reply(
+                config.path(),
+                "ch-concurrent",
+                &bot_a.id,
+                ChannelMessageKind::Bot,
+                "bot-a valid reply".to_string(),
+                None,
+            )
+        })
+        .expect("check succeeds cleanly");
+        assert!(
+            persisted.is_some(),
+            "bot-a reply must be saved despite generation bump from bot-b"
+        );
+        rt.finish_turn(&bot_a.id, BotMood::Responded);
+        assert_eq!(
+            rt.moods_snapshot(std::slice::from_ref(&bot_a))
+                .get(&bot_a.id),
+            Some(&BotMood::Responded)
+        );
+        let page =
+            read_channel_page(config.path(), "ch-concurrent", None, 50).expect("read channel");
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].text, "bot-a valid reply");
+    }
+
+    #[test]
+    fn stop_on_running_antigravity_bot_in_delegation_drops_late_reply_when_it_returns() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::read_channel_page;
+        use crate::cmd::bots::{append_peer_reply, try_append_if_not_cancelled};
+        use zerocode_core::bots::{
+            BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec,
+            ChannelMessageKind, TurnHand,
+        };
+
+        let config = tempfile::tempdir().expect("temp config");
+        let rt = BotsRuntime::default();
+        let make = |id: &str, provider: BotProvider| BotSpec {
+            id: id.to_string(),
+            name: id.to_string(),
+            summary: String::new(),
+            appearance: BotAppearance {
+                shape: "pebble".to_string(),
+                palette: "cobalt".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider,
+                account_id: None,
+                model: "model-x".to_string(),
+                effort: None,
+            },
+            workspace_path: None,
+            custom_endpoint: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let chair = make("bot-chair", BotProvider::Codex);
+        let agy = make("bot-agy", BotProvider::Antigravity);
+        let mut registry = BotRegistry::default();
+        registry.add_bot(chair.clone()).unwrap();
+        registry.add_bot(agy.clone()).unwrap();
+
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, "ch-agy-del", &chair, 1_000)
+            .unwrap();
+        rt.finish_turn(&chair.id, BotMood::Responded);
+        let members = vec![chair.id.clone(), agy.id.clone()];
+        let plan =
+            zerocode_core::bots::parse_delegation_plan("DELEGATE:\nbot-agy: Draft", &members)
+                .unwrap();
+        let hops = crate::bots_runtime::delegation_hops(&chair.id, &plan, "Do it", 7);
+        let window = rt
+            .start_delegation_after_turn("ch-agy-del", admission.generation, 1_500, hops, 2, 1)
+            .unwrap();
+
+        rt.run_relay_window(
+            window,
+            || 2_000,
+            || Ok(registry.clone()),
+            |_, peer_bot, _, grant| {
+                assert!(grant.admitted);
+                assert_eq!(peer_bot.id, "bot-agy");
+                // Stop arrives while Antigravity bot is running.
+                let stopped = rt
+                    .cancel_turn(TurnHand::Person, "ch-agy-del", &chair.id)
+                    .expect("stop")
+                    .expect("delegation active");
+                assert!(!stopped.bots.contains(&"bot-agy".to_string()));
+                assert_eq!(
+                    rt.moods_snapshot(std::slice::from_ref(&agy)).get("bot-agy"),
+                    Some(&BotMood::Working)
+                );
+
+                // Late return is dropped by try_append_if_not_cancelled (0 lines saved).
+                let persisted =
+                    try_append_if_not_cancelled(&rt, "ch-agy-del", &peer_bot.id, || {
+                        append_peer_reply(
+                            config.path(),
+                            "ch-agy-del",
+                            &peer_bot.id,
+                            ChannelMessageKind::Bot,
+                            "late agy output".to_string(),
+                            Some(7),
+                        )
+                    })
+                    .unwrap();
+                assert!(persisted.is_none());
+                rt.finish_turn(&peer_bot.id, BotMood::Idle);
+                None
+            },
+        );
+        let page = read_channel_page(config.path(), "ch-agy-del", None, 50).expect("read channel");
+        assert!(
+            page.messages.is_empty(),
+            "0 lines saved from cancelled Antigravity turn"
+        );
     }
 }

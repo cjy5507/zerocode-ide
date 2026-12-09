@@ -2946,6 +2946,39 @@ async function checkDelegation(page, baseUrl) {
     expect(stopped?.phase === "stopped" && await stop.isHidden(), "delegation: Stop ends the Antigravity-chair delegation cleanly");
   }, `${past}&antigravity-chair`);
 
+  await stageB2Case(page, baseUrl, "delegation: Stop while an Antigravity turn is running keeps it working and says only remaining turns cancelled", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.sendStreamOnly = true;
+      window.__TEST_STATE__.cancelResolvesSend = true;
+      window.__TEST_STATE__.antigravityStillRunning = true;
+    });
+    await composer.fill("Antigravity 호출 실행 중 중지 시험입니다.");
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
+    await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "Antigravity 호출 실행 중 중지 시험입니다.") });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    // Chair (Antigravity) is actively running its own closing/share turn when Stop is clicked.
+    await tell({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working", live_text: "" });
+    expect(await stop.isVisible(), "delegation: Stop is offered during a running Antigravity delegation turn");
+    await stop.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.cancelCalls?.length === 1);
+    await page.locator("#last-compile-info").filter({ hasText: "남은 분담 턴을 취소했습니다" }).waitFor();
+    const info = (await page.locator("#last-compile-info").textContent()).trim();
+    const chairMoodWhileRunning = await page.locator('.bots-item[aria-selected="true"] [data-mood]').getAttribute("data-mood");
+    expect(
+      info.includes("남은 분담 턴을 취소했습니다") && !info.includes("중지했습니다") && chairMoodWhileRunning === "working",
+      `delegation: running Antigravity bot stays working and notice is honest: info="${info}", mood=${chairMoodWhileRunning}`,
+    );
+    await tell({ kind: "bot_mood", bot_id: "bot-research", channel_id: "ch-main", mood: "idle" });
+    await page.evaluate(() => {
+      window.__TEST_STATE__.pendingSend?.resolve({ binding_mode: "direct", dynamic_memory_sent: false });
+    });
+    await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
+    const chairMoodAfterFinish = await page.locator('.bots-item[aria-selected="true"] [data-mood]').getAttribute("data-mood");
+    expect(chairMoodAfterFinish === "idle", `delegation: Antigravity bot returns to idle only after backend finish_turn: ${chairMoodAfterFinish}`);
+  }, `${past}&antigravity-chair`);
+
   await stageB2Case(page, baseUrl, "delegation: a tag runs one bot alone and a room's settings say what the chair is told", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
     await composer.fill("@문서봇 한마디만 해 주세요");
@@ -4608,13 +4641,17 @@ async function main() {
             const held = state.pendingSend ?? state.pendingPeer;
             if (!held) return false;
             const at = Date.now();
-            state.deltaListener({
-              kind: "turn_cancelled", bot_id: args.bot_id, channel_id: args.channel_id, mood: "idle",
-              ...(state.pendingSend && !state.cancelResolvesSend ? { message: { seq: at, channel_id: args.channel_id, sender_id: "person", kind: "human", text: state.lastSendArgs.text, reply_to_seq: null, created_at_ms: at } } : {}),
-              runtime_budget: state.bootstrap.runtime_budget,
-            });
+            if (!state.antigravityStillRunning) {
+              state.deltaListener({
+                kind: "turn_cancelled", bot_id: args.bot_id, channel_id: args.channel_id, mood: "idle",
+                ...(state.pendingSend && !state.cancelResolvesSend ? { message: { seq: at, channel_id: args.channel_id, sender_id: "person", kind: "human", text: state.lastSendArgs.text, reply_to_seq: null, created_at_ms: at } } : {}),
+                runtime_budget: state.bootstrap.runtime_budget,
+              });
+            }
             // A turn the person stops ends its send as an error; a delegation's Stop ends the chain, and the send as it was.
-            queueMicrotask(() => (state.cancelResolvesSend ? held.resolve() : held.reject("turn_cancelled")));
+            if (!state.antigravityStillRunning) {
+              queueMicrotask(() => (state.cancelResolvesSend ? held.resolve() : held.reject("turn_cancelled")));
+            }
             return true;
           }
           case "bots_routine_save": {

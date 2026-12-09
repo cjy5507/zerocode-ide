@@ -8781,6 +8781,7 @@ registerI18nCatalog("zh", {
     "bots.roomShareNote": "在成员不少于 2 个机器人的房间里，每条未带标签的消息都会将每位成员的角色（ROLE.md）与记忆（MEMORY.md）摘要（有字节上限）发送给主持人的模型以便分工。",
     "bots.stopDelegation": "停止整个分工",
     "bots.stopDelegationHelp": "立即停止整个分工。尚未开始的机器人和结果卡都不会运行，说到一半的内容也不会保留。",
+    "bots.delegationStopQueuedAntigravity": "已取消剩余分工轮次。正在运行的 {{bot}} 调用将持续到结束，其回复不会被保存。",
     "bots.errRoomTopic": "请检查房间主题：一行、不超过 120 个字符，且不能含控制字符。",
     "bots.errRoomMembers": "请检查参与的机器人：有不存在的机器人，或超过了 6 个。",
     "bots.errGeneric": "未能完成，请稍后再试。",

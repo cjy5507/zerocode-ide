@@ -8788,6 +8788,7 @@ registerI18nCatalog("es", {
     "bots.roomShareNote": "Cuando una sala tiene 2 o más bots, cada mensaje sin etiqueta envía al modelo del moderador resúmenes con límite de bytes del rol (ROLE.md) y la memoria (MEMORY.md) de cada miembro para que pueda repartir el trabajo.",
     "bots.stopDelegation": "Detener todo el reparto",
     "bots.stopDelegationHelp": "Detiene ahora todo el reparto. Los bots pendientes y la tarjeta de resultado no se ejecutan, y no se conserva nada dicho a medias.",
+    "bots.delegationStopQueuedAntigravity": "Se cancelaron los turnos restantes del reparto. La llamada en curso de {{bot}} sigue activa hasta terminar y su respuesta no se guardará.",
     "bots.errRoomTopic": "Revisa el tema: una línea de hasta 120 caracteres, sin caracteres de control.",
     "bots.errRoomMembers": "Revisa los bots de la sala: alguno no existe o hay más de 6.",
     "bots.errGeneric": "No se pudo completar. Inténtalo de nuevo en un momento.",

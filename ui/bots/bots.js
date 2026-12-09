@@ -2366,14 +2366,25 @@
     const turn = stoppableTurn();
     if (!turn || state.stopActions.has(turn.bot.id)) return;
     const { bot, channelId } = turn;
+    const delegating = Boolean(openDelegationPlan());
+    const runningAgy = delegating
+      ? state.registry.bots.find((candidate) => candidate.binding?.provider === "antigravity"
+        && isTurnMood(botMood(candidate))
+        && (state.turnChannels.get(candidate.id) ?? channelId) === channelId)
+      : null;
     state.stopActions.add(bot.id);
     syncStopButton();
     try {
       if (await invokePerson("bots_cancel_turn", { channel_id: channelId, bot_id: bot.id }, ev)) {
-        clearChannelStream(channelId, turnStoppedNote(bot));
-        state.moods[bot.id] = "idle";
-        state.turnChannels.delete(bot.id);
-        if (state.activeChannelId === channelId) dom.compileInfo.textContent = turnStoppedNote(bot);
+        const note = runningAgy
+          ? t("bots.delegationStopQueuedAntigravity", "남은 분담 턴을 취소했습니다. 실행 중인 {{bot}} 호출은 끝날 때까지 유지되며 응답은 저장하지 않습니다", { bot: runningAgy.name })
+          : turnStoppedNote(bot);
+        clearChannelStream(channelId, note);
+        if (bot.id !== runningAgy?.id) {
+          state.moods[bot.id] = "idle";
+          state.turnChannels.delete(bot.id);
+        }
+        if (state.activeChannelId === channelId) dom.compileInfo.textContent = note;
       }
     } catch (err) {
       dom.compileInfo.textContent = plainError(err);

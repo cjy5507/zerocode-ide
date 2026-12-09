@@ -130,6 +130,8 @@ pub(crate) struct ActiveBotTurn {
     pub(crate) multiplex_key: Option<String>,
     pub(crate) started_at_ms: i64,
     pub(crate) human_takeover: bool,
+    #[serde(skip)]
+    pub(crate) antigravity: bool,
 }
 
 /// What the card asks the person: to allow or refuse one request
@@ -802,20 +804,13 @@ impl BotsRuntime {
         }
     }
 
-    pub(crate) fn is_relay_generation(&self, channel_id: &str, generation: u64) -> bool {
-        self.lock_state()
-            .relays
-            .get(channel_id)
-            .is_some_and(|relay| relay.generation == generation)
-    }
-
-    pub(crate) fn has_active_delegation_or_chain(&self, channel_id: &str) -> bool {
+    pub(crate) fn has_active_delegation(&self, channel_id: &str) -> bool {
         let state = self.lock_state();
         state.running_relays.get(channel_id).is_some_and(|open| {
-            state.relays.get(channel_id).is_some_and(|relay| {
-                relay.generation == *open
-                    && (relay.delegation_cap > 0 || relay.deadline_ms.is_some())
-            })
+            state
+                .relays
+                .get(channel_id)
+                .is_some_and(|relay| relay.generation == *open && relay.delegation_cap > 0)
         })
     }
 
@@ -873,6 +868,15 @@ impl BotsRuntime {
                 .relays
                 .get(channel_id)
                 .is_some_and(|relay| relay.delegation_cap > 0);
+        // Outside a delegation, a running Antigravity call cannot be aborted early.
+        if !delegating
+            && state
+                .active_turns
+                .get(bot_id)
+                .is_some_and(|turn| turn.channel_id == channel_id && turn.antigravity)
+        {
+            return Ok(None);
+        }
         let held = (channel_id.to_string(), bot_id.to_string());
         // The turns this press ends: the named bot's, and for a delegation every one that runs in the room.
         let running: Vec<(String, TurnCancel)> = state
@@ -928,16 +932,27 @@ impl BotsRuntime {
             QueuedMessageStatus::PausedStopped,
         );
         // A bot between two turns may be at work in another room: its mood is that room's.
-        for bot in &stopped {
-            let was_running = running.iter().any(|(running_bot, _)| running_bot == bot);
-            if was_running || !state.active_turns.contains_key(bot) {
+        // A still-running Antigravity call keeps holding its slot and locks until `finish_turn`,
+        // so its mood must not be overwritten to Idle or reported as already stopped.
+        let mut emitted_stopped = Vec::with_capacity(stopped.len());
+        for bot in stopped {
+            let still_running_antigravity = state
+                .active_turns
+                .get(&bot)
+                .is_some_and(|turn| turn.channel_id == channel_id && turn.antigravity);
+            if still_running_antigravity {
+                continue;
+            }
+            let was_running = running.iter().any(|(running_bot, _)| running_bot == &bot);
+            if was_running || !state.active_turns.contains_key(&bot) {
                 state.moods.insert(bot.clone(), BotMood::Idle);
             }
+            emitted_stopped.push(bot);
         }
         Ok(Some(StoppedTurn {
             approvals,
             queue_changed,
-            bots: stopped,
+            bots: emitted_stopped,
         }))
     }
 
@@ -1591,6 +1606,7 @@ fn record_active_turn_locked(
             multiplex_key,
             started_at_ms: now_ms,
             human_takeover: false,
+            antigravity: matches!(bot.binding.provider, BotProvider::Antigravity),
         },
     );
     state.turn_cancels.insert(
@@ -5722,8 +5738,8 @@ mod tests {
         let admission = rt
             .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, chair, 1_000)
             .unwrap();
-        // During a solo/first turn before a delegation or chain starts, no chain is open yet.
-        assert!(!rt.has_active_delegation_or_chain(RELAY_CHANNEL));
+        // During a solo/first turn before a delegation starts, no delegation is open yet.
+        assert!(!rt.has_active_delegation(RELAY_CHANNEL));
         rt.finish_turn("bot-a", BotMood::Responded);
 
         let plan = zerocode_core::bots::parse_delegation_plan(
@@ -5742,7 +5758,7 @@ mod tests {
                 plan.assigned().count(),
             )
             .expect("delegation window");
-        assert!(rt.has_active_delegation_or_chain(RELAY_CHANNEL));
+        assert!(rt.has_active_delegation(RELAY_CHANNEL));
 
         let generation = window.generation;
         let begun = std::cell::RefCell::new(Vec::new());
@@ -5753,7 +5769,7 @@ mod tests {
             || {
                 // After bot-b finishes and before bot-c begins, the person clicks Stop naming the Antigravity chair.
                 if begun.borrow().len() == 1 && stopped_between.borrow().is_none() {
-                    assert!(rt.has_active_delegation_or_chain(RELAY_CHANNEL));
+                    assert!(rt.has_active_delegation(RELAY_CHANNEL));
                     *stopped_between.borrow_mut() = rt
                         .cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-a")
                         .expect("person stop");
@@ -5793,7 +5809,159 @@ mod tests {
         assert_eq!(response.peer_replies.len(), 1);
         assert!(!begun.contains(&"bot-c".to_string()));
         assert!(!begun.contains(&"bot-a".to_string()));
-        assert!(!rt.has_active_delegation_or_chain(RELAY_CHANNEL));
+        assert!(!rt.has_active_delegation(RELAY_CHANNEL));
+        assert!(guard_of(&rt).generation > generation);
+    }
+
+    #[test]
+    fn stop_on_running_antigravity_bot_in_discussion_returns_none_and_keeps_mood_unchanged() {
+        let rt = BotsRuntime::default();
+        let mut registry = BotRegistry::default();
+        let mut chair = make_bot("bot-a", BotProvider::Codex, "codex-profile");
+        chair.workspace_path = None;
+        let mut agy = make_bot("bot-b", BotProvider::Antigravity, "agy-profile");
+        agy.workspace_path = None;
+        registry.add_bot(chair).unwrap();
+        registry.add_bot(agy.clone()).unwrap();
+
+        let members = names(&["bot-a", "bot-b"]);
+        let admission = rt
+            .begin_human_turn(
+                TurnHand::Person,
+                RELAY_CHANNEL,
+                registry.get("bot-a").unwrap(),
+                1_000,
+            )
+            .unwrap();
+        rt.finish_turn("bot-a", BotMood::Responded);
+        let hops = discussion_hops(&members, "Compare two ideas?", 1, false);
+        let window = rt
+            .start_discussion_after_turn(
+                RELAY_CHANNEL,
+                admission.generation,
+                1_500,
+                hops,
+                members.len(),
+            )
+            .expect("discussion window");
+        let generation = window.generation;
+        // A normal discussion chain must NOT count as a delegation.
+        assert!(!rt.has_active_delegation(RELAY_CHANNEL));
+
+        let decision = rt
+            .try_relay_reply(
+                RELAY_CHANNEL,
+                "bot-b",
+                "Compare two ideas?",
+                2_000,
+                Some(&agy),
+                Slot::Window {
+                    generation,
+                    closing: false,
+                    unbounded_source: false,
+                },
+            )
+            .expect("admitted");
+        assert!(matches!(decision, RelayDecision::Allow { .. }));
+        assert_eq!(
+            rt.moods_snapshot(std::slice::from_ref(&agy)).get("bot-b"),
+            Some(&BotMood::Working)
+        );
+
+        // Stop on the running Antigravity bot in a discussion chain returns Ok(None) and leaves mood & turn intact.
+        assert_eq!(
+            rt.cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-b"),
+            Ok(None)
+        );
+        assert!(!rt.turn_cancel(RELAY_CHANNEL, "bot-b").is_cancelled());
+        assert_eq!(
+            rt.moods_snapshot(std::slice::from_ref(&agy)).get("bot-b"),
+            Some(&BotMood::Working)
+        );
+        assert_eq!(guard_of(&rt).generation, generation);
+    }
+
+    #[test]
+    fn stop_on_running_antigravity_bot_in_delegation_ends_chain_keeps_working_mood_and_marks_cancel()
+     {
+        let rt = BotsRuntime::default();
+        let mut registry = BotRegistry::default();
+        let mut chair = make_bot("bot-a", BotProvider::Codex, "codex-profile");
+        chair.workspace_path = None;
+        let mut agy = make_bot("bot-b", BotProvider::Antigravity, "agy-profile");
+        agy.workspace_path = None;
+        let mut member_c = make_bot("bot-c", BotProvider::Codex, "codex-profile");
+        member_c.workspace_path = None;
+        registry.add_bot(chair).unwrap();
+        registry.add_bot(agy.clone()).unwrap();
+        registry.add_bot(member_c).unwrap();
+
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        let (window, plan) = open_delegation(
+            &rt,
+            &registry,
+            &members,
+            "DELEGATE:\nbot-b: Research\nbot-c: Summarize",
+        );
+        let _plan = plan.expect("plan");
+        let generation = window.generation;
+        assert!(rt.has_active_delegation(RELAY_CHANNEL));
+
+        let begun = std::cell::RefCell::new(Vec::new());
+        let stop_result = std::cell::RefCell::new(None);
+        let response = rt.run_relay_window(
+            window,
+            || 2_000,
+            || Ok(registry.clone()),
+            |_, bot, _, grant| {
+                begun.borrow_mut().push(bot.id.clone());
+                assert!(grant.admitted);
+                assert_eq!(bot.id, "bot-b");
+                assert_eq!(
+                    rt.moods_snapshot(std::slice::from_ref(&agy)).get("bot-b"),
+                    Some(&BotMood::Working)
+                );
+
+                // Stop arrives while Antigravity bot-b is still actively executing its CLI call.
+                let stopped = rt
+                    .cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-b")
+                    .expect("person stop")
+                    .expect("delegation stopped");
+                assert!(
+                    !stopped.bots.contains(&"bot-b".to_string()),
+                    "still-running Antigravity bot must not be reported as Idle/stopped"
+                );
+                assert_eq!(
+                    rt.moods_snapshot(std::slice::from_ref(&agy)).get("bot-b"),
+                    Some(&BotMood::Working),
+                    "running Antigravity bot stays Working until finish_turn releases its slot"
+                );
+                assert!(
+                    rt.turn_cancel(RELAY_CHANNEL, "bot-b").is_cancelled(),
+                    "turn_cancel is marked so its late reply is dropped on return"
+                );
+                assert_eq!(rt.budget_snapshot().active_turns, 1);
+                *stop_result.borrow_mut() = Some(stopped);
+
+                // Late return drops the reply without saving, then finish_turn releases slot & sets Idle.
+                rt.finish_turn("bot-b", BotMood::Idle);
+                None
+            },
+        );
+        rt.finish_relay_window(RELAY_CHANNEL, generation);
+
+        assert!(stop_result.into_inner().is_some());
+        assert_eq!(
+            begun.into_inner(),
+            vec!["bot-b".to_string()],
+            "0 remaining or closing result turns ran after Stop"
+        );
+        assert!(response.peer_replies.is_empty());
+        assert_eq!(
+            rt.moods_snapshot(std::slice::from_ref(&agy)).get("bot-b"),
+            Some(&BotMood::Idle)
+        );
+        assert_eq!(rt.budget_snapshot().active_turns, 0);
         assert!(guard_of(&rt).generation > generation);
     }
 

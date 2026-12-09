@@ -8782,6 +8782,7 @@ registerI18nCatalog("ja", {
     "bots.roomShareNote": "メンバーが2体以上のルームでは、タグなしのメッセージごとに作業を分担するため、各メンバーの役割（ROLE.md）と記憶（MEMORY.md）の要約（バイト数の上限あり）が進行役のモデルに送られます。",
     "bots.stopDelegation": "分担をすべて停止",
     "bots.stopDelegationHelp": "分担のすべてを今すぐ止めます。残りのボットと結果カードは実行されず、途中の発言も残りません。",
+    "bots.delegationStopQueuedAntigravity": "残りの分担ターンを取り消しました。実行中の{{bot}}の呼び出しは終了まで維持され、応答は保存されません。",
     "bots.errRoomTopic": "ルームの話題を確認してください。1行・120文字以内で、制御文字は使えません。",
     "bots.errRoomMembers": "参加ボットを確認してください。存在しないボットがあるか、6体を超えています。",
     "bots.errGeneric": "処理できませんでした。しばらくしてからもう一度お試しください。",
