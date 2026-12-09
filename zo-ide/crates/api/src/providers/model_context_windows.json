@@ -249,9 +249,12 @@
         "max"
       ],
       "capabilities": [
+        "thinking_always_on",
+        "thinking_block_binding",
+        "rejects_forced_tool_choice",
         "per_message_effort"
       ],
-      "source": "The claude-sonnet-5 row's facts, plus per-message effort (see facts.capabilities)."
+      "source": "Anthropic 'Migrating to Claude Sonnet 5.5' (2026-11-03): thinking is always on, so a request with thinking disabled or a manual budget returns 400 (omit thinking or send adaptive); tool_choice any or tool returns 400; thinking blocks bind to the model and the prefix that produced them (thinking.block_binding, beta thinking-binding-controls-2026-08-01); supports per-message effort (beta mid-conversation-output-config-2026-07-01, with adaptive thinking). Context window, class and effort levels are the claude-sonnet-5 row's; the request byte ceiling is the 32MB figure noted on claude-fable-5-1."
     },
     {
       "provider": "anthropic",

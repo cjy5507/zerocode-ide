@@ -9922,6 +9922,32 @@ mod tests {
         }
     }
 
+    /// Sonnet 5.5 shares Opus 5.5's thinking-generation facts: thinking is
+    /// always on, forced `tool_choice` returns 400, and every thinking block
+    /// binds to the prefix that produced it. Sonnet 5 has none.
+    #[test]
+    fn sonnet_5_5_declares_the_thinking_facts_its_catalog_row_states() {
+        let model = "claude-sonnet-5-5";
+        assert!(thinking_always_on(model), "{model}");
+        assert!(rejects_forced_tool_choice(model), "{model}");
+        assert!(preserved_thinking_generation(model), "{model}");
+        for fact in [
+            "thinking_always_on",
+            "thinking_block_binding",
+            "rejects_forced_tool_choice",
+            "per_message_effort",
+        ] {
+            assert!(
+                declared_capabilities(model).iter().any(|declared| declared == fact),
+                "{model} does not declare {fact}"
+            );
+        }
+        let prev = "claude-sonnet-5";
+        assert!(!thinking_always_on(prev), "{prev}");
+        assert!(!rejects_forced_tool_choice(prev), "{prev}");
+        assert!(!preserved_thinking_generation(prev), "{prev}");
+    }
+
     /// The order `exact_model_reference` read a word in before the name went
     /// first: the connection of every row, then its names. Kept as the
     /// spelling the answers are compared against.

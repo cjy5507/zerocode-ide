@@ -1638,12 +1638,14 @@ impl AnthropicClient {
     /// `"between_tools"`) in one place before sending
     /// `mid-conversation-output-config`.
     fn body_has_thinking_on(model: &str, body: &Value) -> bool {
-        super::thinking_always_on(model)
-            || body
-                .get("thinking")
-                .and_then(|thinking| thinking.get("type"))
-                .and_then(Value::as_str)
-                .is_some_and(|kind| matches!(kind, "adaptive" | "enabled"))
+        match body
+            .get("thinking")
+            .and_then(|thinking| thinking.get("type"))
+            .and_then(Value::as_str)
+        {
+            Some(kind) => matches!(kind, "adaptive" | "enabled"),
+            None => super::thinking_always_on(model),
+        }
     }
 
     /// Carry an effort change in the conversation, when the model takes

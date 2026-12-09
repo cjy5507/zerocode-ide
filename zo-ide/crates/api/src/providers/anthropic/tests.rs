@@ -2000,6 +2000,72 @@ fn opus_5_5_binds_its_thinking_on_first_party_requests_only() {
 }
 
 #[test]
+fn a_forced_tool_choice_never_reaches_sonnet_5_5() {
+    let mut request = req("claude-sonnet-5-5", None);
+    request.tool_choice = Some(ToolChoice::Tool {
+        name: "StructuredOutput".to_string(),
+    });
+    let wire = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
+    assert_eq!(wire.tool_choice, Some(ToolChoice::Auto));
+
+    request.tool_choice = Some(ToolChoice::Any);
+    let wire = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
+    assert_eq!(wire.tool_choice, Some(ToolChoice::Auto));
+}
+
+/// Sonnet 5.5 always thinks, so with no `thinking` field on the request its
+/// replayed thinking blocks are still valid and must travel unchanged.
+#[test]
+fn sonnet_5_5_keeps_its_replayed_thinking_blocks() {
+    let mut request = req("claude-sonnet-5-5", None);
+    request.messages.push(InputMessage {
+        role: "assistant".to_string(),
+        content: vec![
+            InputContentBlock::Thinking {
+                thinking: String::new(),
+                signature: "sig".to_string(),
+            },
+            InputContentBlock::Text {
+                text: "done".to_string(),
+                cache_control: None,
+            },
+        ],
+        thought_signature: None,
+        reasoning_replay: None,
+    });
+    let kept = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&request));
+    assert!(
+        matches!(kept, std::borrow::Cow::Borrowed(_)),
+        "a Sonnet 5.5 request was rewritten"
+    );
+    assert_eq!(kept.messages[1].content.len(), 2);
+}
+
+/// Sonnet 5.5 binds its thinking on first-party requests only: direct carries
+/// `block_binding: drop_block` and `THINKING_BINDING_BETA`; a cloud gateway
+/// carries neither.
+#[test]
+fn sonnet_5_5_binds_its_thinking_on_first_party_requests_only() {
+    let request = req("claude-sonnet-5-5", None);
+    let bound = bind_thinking_for_wire(std::borrow::Cow::Borrowed(&request), true);
+    let thinking = bound.thinking.as_ref().expect("thinking attached");
+    assert_eq!(thinking.kind, "adaptive");
+    assert_eq!(thinking.block_binding, Some(BlockBinding::drop_block()));
+    assert!(
+        super::wire_beta_header("", true).contains(THINKING_BINDING_BETA),
+        "direct request must carry thinking-binding beta header"
+    );
+
+    let gateway = bind_thinking_for_wire(std::borrow::Cow::Borrowed(&request), false);
+    assert!(matches!(gateway, std::borrow::Cow::Borrowed(_)));
+    assert!(gateway.thinking.is_none(), "gateway must not attach block_binding");
+    assert!(
+        !super::wire_beta_header("", false).contains(THINKING_BINDING_BETA),
+        "gateway must not carry thinking-binding beta header"
+    );
+}
+
+#[test]
 fn the_binding_beta_joins_the_header_once() {
     assert_eq!(
         with_beta("a-1,b-2", THINKING_BINDING_BETA),
@@ -2738,11 +2804,27 @@ async fn sonnet_5_5_escalates_effort_via_per_message_system_mark_even_with_disco
         beta2.contains("mid-conversation-output-config-2026-07-01"),
         "anthropic-beta header must include mid-conversation-output-config-2026-07-01: {headers2}"
     );
+    assert!(
+        beta2.contains(THINKING_BINDING_BETA),
+        "direct Sonnet 5.5 request must also carry thinking-binding beta: {headers2}"
+    );
+    assert_eq!(
+        body1["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block",
+        "direct Sonnet 5.5 request must attach block_binding: {body1}"
+    );
 }
 
 #[test]
 fn body_has_thinking_on_rejects_omitted_disabled_and_between_tools() {
+    // Opus 5 supports per_message_effort without thinking_always_on: omitting
+    // `thinking` means thinking is off.
     assert!(!AnthropicClient::body_has_thinking_on(
+        "claude-opus-5",
+        &serde_json::json!({ "output_config": { "effort": "high" } })
+    ));
+    // Sonnet 5.5 and Opus 5.5 default to adaptive thinking when `thinking` is
+    // omitted, yet explicit `disabled` or `between_tools` must still return false.
+    assert!(AnthropicClient::body_has_thinking_on(
         "claude-sonnet-5-5",
         &serde_json::json!({ "output_config": { "effort": "high" } })
     ));
@@ -2785,7 +2867,9 @@ async fn per_message_effort_is_never_sent_when_thinking_is_off() {
         .with_base_url(format!("http://{addr}"))
         .with_prompt_cache(crate::PromptCache::new(session));
 
-    let model = "claude-sonnet-5-5";
+    // Opus 5 declares per_message_effort without thinking_always_on, so
+    // omitting `thinking` genuinely represents a thinking-off request.
+    let model = "claude-opus-5";
     {
         let req1 = MessageRequest {
             model: model.to_string(),
