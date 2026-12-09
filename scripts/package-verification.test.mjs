@@ -66,6 +66,38 @@ test("the browser legs keep each window suite's time", { skip: workflowLeftOut }
   assert.equal(upload.with["retention-days"], 14);
 });
 
+test("the Windows Computer Use acceptance step passes -SkipBuild -SkipVerifiedUnits", { skip: workflowLeftOut }, async () => {
+  const { steps } = parse(await readFile(WORKFLOW, "utf8")).jobs.verify;
+  const acceptance = steps.find(step => String(step.run ?? "").includes("computer-use-windows-acceptance.ps1"));
+  assert(acceptance, "verify must run computer-use-windows-acceptance.ps1");
+  assert.match(acceptance.run, /-SkipBuild\b/);
+  assert.match(acceptance.run, /-SkipVerifiedUnits\b/);
+  assert.equal(
+    acceptance.if,
+    "matrix.os == 'windows-latest' && matrix.shard == 'cargo' && (steps.verify.outcome == 'success' || steps.judge.outcome == 'success')",
+  );
+});
+
+test("browser jobs cache Playwright Chromium with a pinned SHA and skip install on cache hit", { skip: workflowLeftOut }, async () => {
+  const { jobs } = parse(await readFile(WORKFLOW, "utf8"));
+  for (const [name, expectedIf] of [
+    ["verify", "matrix.shard == 'browser' && steps.playwright-cache.outputs.cache-hit != 'true'"],
+    ["quality-baseline", "steps.playwright-cache.outputs.cache-hit != 'true'"],
+  ]) {
+    const steps = jobs[name].steps ?? [];
+    const cacheIndex = steps.findIndex(step => step.id === "playwright-cache");
+    const installIndex = steps.findIndex(step => step.run === "npx playwright install chromium");
+    assert(cacheIndex !== -1, `${name} must define a playwright-cache step`);
+    assert(installIndex !== -1, `${name} must run npx playwright install chromium`);
+    assert(cacheIndex < installIndex, `${name} must run playwright-cache before installing chromium`);
+    assert.match(String(steps[cacheIndex].uses ?? ""), /^actions\/cache@[0-9a-f]{40}$/);
+    if (name === "verify") {
+      assert.equal(steps[cacheIndex].if, "matrix.shard == 'browser'");
+    }
+    assert.equal(steps[installIndex].if, expectedIf);
+  }
+});
+
 const passed = { root: "success", zo: "success", quality: "success", event: "push" };
 
 test("package policy permits passed gates on a push and on a pull request", () => {

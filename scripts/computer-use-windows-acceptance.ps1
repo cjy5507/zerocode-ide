@@ -26,10 +26,16 @@
   Report folder. Created if missing; refused if it already holds a report.
 .PARAMETER SkipBuild
   Reuse an existing target directory without a separate build step.
+.PARAMETER SkipVerifiedUnits
+  Skip the three unit suites already run by `just verify` (core.contract,
+  shell.neutral, doors.restricted), while still running windows.functional
+  (so foreground-axis skips stay recorded honestly), windows.perf, and
+  doors.launch.
 #>
 param(
   [string]$Out,
-  [switch]$SkipBuild
+  [switch]$SkipBuild,
+  [switch]$SkipVerifiedUnits
 )
 
 $ErrorActionPreference = "Stop"
@@ -95,20 +101,30 @@ if (-not $SkipBuild) {
   }
 }
 
-# The platform-neutral halves and the core contract, on this host.
-$Core = Invoke-Logged "core contract tests" "cargo" @("test", "-p", "zerocode-core", "computer_use", "--", "--nocapture") $Log
-$Gates["core.contract"] = @{ passed = ($Core.ExitCode -eq 0); exitCode = $Core.ExitCode }
+if (-not $SkipVerifiedUnits) {
+  # The platform-neutral halves and the core contract, on this host.
+  $Core = Invoke-Logged "core contract tests" "cargo" @("test", "-p", "zerocode-core", "computer_use", "--", "--nocapture") $Log
+  $Gates["core.contract"] = @{ passed = ($Core.ExitCode -eq 0); exitCode = $Core.ExitCode }
 
-$Neutral = Invoke-Logged "shell platform-neutral tests" "cargo" @("test", "-p", "zerocode-shell", "computer_use::", "--", "--skip", "computer_use::windows::tests", "--nocapture") $Log
-$Gates["shell.neutral"] = @{ passed = ($Neutral.ExitCode -eq 0); exitCode = $Neutral.ExitCode }
+  $Neutral = Invoke-Logged "shell platform-neutral tests" "cargo" @("test", "-p", "zerocode-shell", "computer_use::", "--", "--skip", "computer_use::windows::tests", "--nocapture") $Log
+  $Gates["shell.neutral"] = @{ passed = ($Neutral.ExitCode -eq 0); exitCode = $Neutral.ExitCode }
 
-# The agent doors as a PowerShell host really invokes them: the bare name
-# under the default (Restricted) execution policy must resolve to the .cmd
-# wrapper, never to a .ps1 the policy refuses. This is the M5 gate.
-$Doors = Invoke-Logged "door scripts under Restricted policy" "cargo" @("test", "-p", "zerocode-shell", "hooks::tests::the_bare_door_names_run_under_a_restricted_execution_policy", "--", "--nocapture") $Log
-$Gates["doors.restricted"] = @{ passed = ($Doors.ExitCode -eq 0); exitCode = $Doors.ExitCode }
+  # The agent doors as a PowerShell host really invokes them: the bare name
+  # under the default (Restricted) execution policy must resolve to the .cmd
+  # wrapper, never to a .ps1 the policy refuses. This is the M5 gate.
+  $Doors = Invoke-Logged "door scripts under Restricted policy" "cargo" @("test", "-p", "zerocode-shell", "hooks::tests::the_bare_door_names_run_under_a_restricted_execution_policy", "--", "--nocapture") $Log
+  $Gates["doors.restricted"] = @{ passed = ($Doors.ExitCode -eq 0); exitCode = $Doors.ExitCode }
+} else {
+  $Gates["units.reused"] = @{
+    passed               = $true
+    reusedFromJustVerify = @("core.contract", "shell.neutral", "doors.restricted")
+    note                 = "core.contract, shell.neutral, and doors.restricted skipped via -SkipVerifiedUnits (already run by cargo verify)"
+  }
+}
 
-# The functional gate against the fixture window — serial, one thread.
+# The functional gate against the fixture window — serial, one thread. Kept even
+# under -SkipVerifiedUnits so foreground-axis skips (`skipping ...:`) stay
+# recorded honestly in the JSON report and verdict ("passed-partial").
 $Functional = Invoke-Logged "windows fixture tests" "cargo" @("test", "-p", "zerocode-shell", "computer_use::windows::tests", "--", "--test-threads=1", "--nocapture") $Log
 $Skipped = @([regex]::Matches($Functional.Text, "skipping ([^:]+):") | ForEach-Object { $_.Groups[1].Value })
 $Gates["windows.functional"] = @{
