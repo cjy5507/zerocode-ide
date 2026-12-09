@@ -2837,99 +2837,41 @@ fn body_has_thinking_on_rejects_disabled_and_between_tools_and_allows_omitted() 
     })));
 }
 
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn per_message_effort_is_never_sent_when_thinking_is_off() {
-    let _guard = env_lock();
-    let _reset = ResetRegistryOnDrop;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let session = format!("thinking-off-no-effort-marks-{}-{nonce}", std::process::id());
-    let home = std::env::temp_dir().join(format!("zo-{session}"));
-    let _home = EnvVarGuard::set("ZO_CONFIG_HOME", Some(home.to_str().expect("utf8 home")));
-
-    let (addr, server) = spawn_capture_server(2).await;
-    let client = AnthropicClient::new("test-key")
-        .with_base_url(format!("http://{addr}"))
-        .with_prompt_cache(crate::PromptCache::new(session));
-
-    let disabled_thinking = || {
-        Some(crate::types::ThinkingConfig {
-            kind: "disabled".to_string(),
-            budget_tokens: None,
-            display: None,
-            block_binding: None,
-        })
-    };
-
-    // Opus 5 declares per_message_effort and accepts explicit `thinking: disabled`
-    // at effort high or below; when thinking is explicitly disabled, EffortMarks
-    // must not attach per-message effort beta or an effort-only system message.
-    let model = "claude-opus-5";
-    {
-        let req1 = MessageRequest {
-            model: model.to_string(),
-            max_tokens: 64,
-            messages: vec![InputMessage::user_text(format!("hi {model}"))],
-            system: None,
-            tools: None,
-            tool_choice: None,
-            stream: false,
-            thinking: disabled_thinking(),
-            output_config: Some(crate::types::OutputConfig::new(crate::types::EffortLevel::Low)),
-            effort: None,
-            effort_band_ceiling: None,
-        };
-        let mut s1 = client.stream_message(&req1).await.expect("s1 starts");
-        while s1.next_event().await.expect("e1 parses").is_some() {}
-
-        let req2 = MessageRequest {
-            model: model.to_string(),
-            max_tokens: 64,
-            messages: vec![
-                InputMessage::user_text(format!("hi {model}")),
-                InputMessage {
-                    role: "assistant".to_string(),
-                    content: vec![InputContentBlock::Text {
-                        text: "hello".to_string(),
-                        cache_control: None,
-                    }],
-                    thought_signature: None,
-                    reasoning_replay: None,
-                },
-                InputMessage::user_text("please refactor this module"),
-            ],
-            system: None,
-            tools: None,
-            tool_choice: None,
-            stream: false,
-            thinking: disabled_thinking(),
-            output_config: Some(crate::types::OutputConfig::new(crate::types::EffortLevel::High)),
-            effort: None,
-            effort_band_ceiling: None,
-        };
-        let mut s2 = client.stream_message(&req2).await.expect("s2 starts");
-        while s2.next_event().await.expect("e2 parses").is_some() {}
-    }
-
-    let captured = server.await.unwrap();
-    let _ = std::fs::remove_dir_all(&home);
-    for (idx, (headers, body)) in captured.iter().enumerate() {
-        let beta = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("anthropic-beta:"))
-            .unwrap_or("");
+#[test]
+fn per_message_effort_is_never_sent_when_thinking_is_off() {
+    let client = AnthropicClient::new("test-key");
+    for kind in ["disabled", "between_tools"] {
+        let mut body1 = serde_json::json!({
+            "model": "claude-opus-5",
+            "thinking": { "type": kind },
+            "output_config": { "effort": "low" },
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
         assert!(
-            !beta.contains("mid-conversation-output-config-2026-07-01"),
-            "request {idx} with thinking off must not send per-message effort beta: {headers}"
+            !client.mark_effort_changes("claude-opus-5", false, &mut body1),
+            "request 1 with thinking={kind} must not activate per-message effort marks"
         );
-        let messages = body["messages"].as_array().expect("messages array");
+
+        let mut body2 = serde_json::json!({
+            "model": "claude-opus-5",
+            "thinking": { "type": kind },
+            "output_config": { "effort": "high" },
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "hello" },
+                { "role": "user", "content": "please refactor this module" }
+            ]
+        });
+        assert!(
+            !client.mark_effort_changes("claude-opus-5", false, &mut body2),
+            "request 2 with thinking={kind} must not activate per-message effort marks"
+        );
+        let messages = body2["messages"].as_array().expect("messages array");
         assert!(
             !messages
                 .iter()
                 .any(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("system")),
-            "request {idx} with thinking off must not insert effort-only system message: {body}"
+            "thinking={kind} must not insert effort-only system message: {body2}"
         );
     }
 }
