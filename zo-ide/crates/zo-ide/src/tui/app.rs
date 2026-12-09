@@ -6220,6 +6220,15 @@ impl Ui {
                 let effective_kind = result_kind
                     .as_ref()
                     .or_else(|| announced.as_ref().map(|pending| &pending.kind));
+                // A search that found nothing ends 1 (t-168942): the turn
+                // counts and draws it as a step that passed. The model's
+                // result keeps its 1, and so does the pager's record.
+                if let Some(ToolKind::Command { command, .. }) = effective_kind {
+                    if outcome.exit_code.is_some_and(|code| super::tools::search_found_nothing(command, code, &outcome.stderr)) {
+                        outcome.ok = true;
+                        outcome.exit_code = Some(0);
+                    }
+                }
                 let retried = self.turn_tally
                     .note_outcome_for_kind(effective_kind, &outcome);
                 self.complete_tool(

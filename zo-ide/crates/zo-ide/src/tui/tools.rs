@@ -1039,6 +1039,31 @@ impl ToolOutcomeKind {
     }
 }
 
+/// Whether a shell step that ended `exit_code` was a search that found
+/// nothing (t-168942): `grep`, `egrep`, `fgrep`, `rg` and `git grep` end 1,
+/// with nothing on stderr, when no line matched, and a shell ends with its
+/// last program's code. That program is the first word of the command's last
+/// piece as the permission rules cut it
+/// ([`runtime::bash_validation::split_command_segments`]: `;`, `&&`, `||`,
+/// `|`, `&` and newlines outside quotes). A command whose end does not read
+/// as one of the five — `2>&1` after it, a heredoc, a wrapper such as
+/// `timeout`, a `!` — stays a failed step.
+#[must_use]
+pub(super) fn search_found_nothing(command: &str, exit_code: i32, stderr: &str) -> bool {
+    if exit_code != 1 || !stderr.is_empty() {
+        return false;
+    }
+    let Some(last) = runtime::bash_validation::split_command_segments(command).pop() else {
+        return false;
+    };
+    let mut words = last.split_whitespace();
+    match words.next() {
+        Some("grep" | "egrep" | "fgrep" | "rg") => true,
+        Some("git") => words.next() == Some("grep"),
+        _ => false,
+    }
+}
+
 impl Outcome {
     /// Factual outcome class shared by the live cell, pager and turn tally.
     #[must_use]
@@ -4814,6 +4839,42 @@ mod tests {
         let outcome = Outcome::from_result(false, &body, "");
         assert!(!outcome.ok);
         assert_eq!(outcome.output, "boom");
+    }
+
+    /// What reads as a search that found nothing (t-168942) — a 1 with
+    /// nothing on stderr, where the command's last program is `grep`,
+    /// `egrep`, `fgrep`, `rg` or `git grep` — and what stays a failed step.
+    #[test]
+    fn only_a_search_that_ends_the_command_reads_as_one_that_found_nothing() {
+        use super::search_found_nothing;
+        for command in [
+            "grep -n turnEnd ui/shell.js",
+            "rg -n turnEnd ui",
+            "egrep 'turn|end' ui/shell.js",
+            "fgrep -x end ui/shell.js",
+            "git grep -n turnEnd",
+            "echo alpha | grep beta",
+            "cd tree && grep -n \"a;b\" ui/a.js | head -20; sed -n 1,5p ui/b.js; grep -n end ui/c.js",
+            "cargo test 2>&1 | grep FAILED",
+            "ls ui\nrg turnEnd ui",
+        ] {
+            assert!(search_found_nothing(command, 1, ""), "{command}");
+        }
+        for command in [
+            "grep -n end ui/a.js | head -5",
+            "grep -n end ui/a.js; false",
+            "grep -n end ui/a.js && ls build",
+            "! grep -n end ui/a.js",
+            "timeout 5 grep end ui/a.js",
+            "grep -n end ui/a.js 2>&1",
+            "sh -c 'grep end ui/a.js'",
+            "git log --grep end",
+            "cat <<'EOF'\ngrep end\nEOF",
+        ] {
+            assert!(!search_found_nothing(command, 1, ""), "{command}");
+        }
+        assert!(!search_found_nothing("grep -n end ui/a.js", 2, ""));
+        assert!(!search_found_nothing("grep -n end ui/a.js", 1, "grep: ui/a.js: Permission denied"));
     }
 
     #[test]
