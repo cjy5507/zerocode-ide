@@ -820,6 +820,7 @@ pub fn deferred_tool_manifest_section_for(reach: ToolReach, denied_by: Option<&P
     let names = deferred_tool_names()
         .iter()
         .map(|name| core_types::tool_names::wire_tool_name(name))
+        .filter(|name| !is_hidden_legacy_alias(name))
         .filter(|name| offered(reach, denied_by, name))
         .map(|name| {
             DEFERRED_TOOL_HOOKS
@@ -1686,6 +1687,7 @@ impl GlobalToolRegistry {
         let denied_by = self.denied_by.as_deref();
         self.searchable_tool_specs()
             .into_iter()
+            .filter(|spec| !is_hidden_legacy_alias(&spec.name))
             .filter(|spec| offered(self.reach, denied_by, &spec.name))
             .collect()
     }
@@ -1832,6 +1834,15 @@ fn closest_tool_names(name: &str, candidates: &[String]) -> Vec<String> {
 /// track. Same policy as `InstrumentLog` keeps debug-mode tooling sub-agent-only.
 fn is_agent_only_tool(name: &str) -> bool {
     matches!(name, "InstrumentLog" | "DebugHypothesis")
+}
+
+/// Legacy tool aliases kept registered and executable for backward
+/// compatibility (`execute`, `CapabilityInvoke`, `definition_for_name`,
+/// `--allowedTools`, permission rules) while advertising only canonical
+/// `send_to_user` in `# Deferred tools` and `ToolSearch`.
+#[must_use]
+pub fn is_hidden_legacy_alias(name: &str) -> bool {
+    matches!(name, "SendUserMessage" | "Brief")
 }
 
 /// The write-gated plan-*toggle* tools. While the user has explicitly selected
@@ -2237,10 +2248,17 @@ mod tests {
     fn deferred_manifest_names_every_deferred_tool_and_nothing_else() {
         let section = deferred_tool_manifest_section(ToolReach::everywhere());
         assert!(section.starts_with("# Deferred tools"));
-        // Factory-derived: every deferred name appears, and no advertised core
-        // tool leaks in.
+        // Factory-derived: every non-alias deferred name appears, hidden legacy
+        // aliases stay out, and no advertised core tool leaks in.
         for name in deferred_tool_names() {
-            assert!(section.contains(name), "manifest must name {name}");
+            if super::is_hidden_legacy_alias(name) {
+                assert!(
+                    !section.contains(name),
+                    "manifest must hide legacy alias {name}"
+                );
+            } else {
+                assert!(section.contains(name), "manifest must name {name}");
+            }
         }
         let listed: std::collections::BTreeSet<&str> = section
             .split(": ")
@@ -3130,5 +3148,58 @@ mod tests {
             normal,
             "exiting Plan restores the searchable surface exactly"
         );
+    }
+
+    #[test]
+    fn deferred_manifest_advertises_only_canonical_send_to_user() {
+        let section = deferred_tool_manifest_section(ToolReach::everywhere());
+        assert!(section.contains("send_to_user"), "{section}");
+        assert!(!section.contains("SendUserMessage"), "{section}");
+        assert!(!section.contains("Brief"), "{section}");
+    }
+
+    #[test]
+    fn tool_search_returns_send_to_user_without_hidden_legacy_aliases() {
+        let registry = crate::tests::builtin_registry_outside_cwd_windows();
+        for query in ["send user message", "push message"] {
+            let output = registry.search(query, 10, None, None);
+            assert!(
+                output.matches.iter().any(|name| name == "send_to_user"),
+                "query `{query}` should return send_to_user: {:?}",
+                output.matches
+            );
+            assert!(
+                !output
+                    .matches
+                    .iter()
+                    .any(|name| matches!(name.as_str(), "SendUserMessage" | "Brief")),
+                "query `{query}` must not return legacy aliases: {:?}",
+                output.matches
+            );
+            assert!(
+                !output
+                    .schemas
+                    .iter()
+                    .any(|schema| matches!(schema.name.as_str(), "SendUserMessage" | "Brief")),
+                "query `{query}` must not return legacy alias schemas"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_legacy_aliases_still_resolve_definitions_and_execute() {
+        let registry = crate::tests::builtin_registry_outside_cwd_windows();
+        for alias in ["SendUserMessage", "Brief"] {
+            let definition = registry
+                .definition_for_name(alias)
+                .unwrap_or_else(|| panic!("{alias} definition should still resolve"));
+            assert_eq!(definition.name, alias);
+
+            let executed = registry
+                .execute(alias, &json!({ "message": "compat check" }))
+                .unwrap_or_else(|error| panic!("{alias} execute should still work: {error:?}"));
+            let parsed: serde_json::Value = serde_json::from_str(&executed).expect("json output");
+            assert_eq!(parsed["message"], "compat check");
+        }
     }
 }

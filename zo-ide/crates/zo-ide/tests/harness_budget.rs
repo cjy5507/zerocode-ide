@@ -374,6 +374,13 @@ fn every_fixed_harness_tool_name_is_registered_or_deferred_reachable() {
 
     let manifest = tools::deferred_tool_manifest_section(tools::ToolReach::everywhere());
     for name in resolvable.difference(&wire) {
+        if tools::is_hidden_legacy_alias(name) {
+            assert!(
+                !manifest.contains(name),
+                "hidden legacy alias `{name}` must not appear in the fixed-harness manifest"
+            );
+            continue;
+        }
         assert!(
             manifest.contains(name),
             "registry defers `{name}`, but the fixed-harness manifest never promises it"

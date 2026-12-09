@@ -1172,13 +1172,17 @@ fn the_reworded_manual_keeps_its_system_and_task_rules() {
     for term in [
         "permission mode", "user chose", "automatic permission", "approval or refusal",
         "user's decision", "instead of repeating that exact call", "<system-reminder>",
-        "system information", "external sources", "prompt injection", "hooks",
+        "system information", "hooks",
         "stop or redirect", "user feedback", "compressed automatically", "summary",
         "retained context", "next window", "no reason to finish early or hand work off",
     ] {
         assert!(system.contains(term), "system rule lost {term:?}: {system}");
     }
-    assert_eq!(system.lines().filter(|line| line.starts_with(" - ")).count(), 6);
+    assert_eq!(system.lines().filter(|line| line.starts_with(" - ")).count(), 5);
+
+    let trust = super::sections::get_context_trust_label_section();
+    assert!(trust.contains("tool/web outputs"), "{trust}");
+    assert!(trust.contains("flag suspected prompt injection"), "{trust}");
 
     let tasks = super::get_simple_doing_tasks_section(api::FinishRule::Off);
     assert!(tasks.starts_with("# Task work\n"));
@@ -1191,7 +1195,7 @@ fn the_reworded_manual_keeps_its_system_and_task_rules() {
     ] {
         assert!(tasks.contains(term), "task rule lost {term:?}: {tasks}");
     }
-    assert_eq!(tasks.lines().filter(|line| line.starts_with(" - ")).count(), 11);
+    assert_eq!(tasks.lines().filter(|line| line.starts_with(" - ")).count(), 10);
 }
 
 #[test]
@@ -1717,6 +1721,23 @@ fn empty_memory_index_is_ignored() {
             );
         },
     );
+}
+
+#[test]
+fn runtime_config_empty_uses_provider_neutral_wording() {
+    let _guard = env_lock();
+    let root = temp_dir();
+    fs::create_dir_all(&root).expect("root dir");
+
+    let config = ConfigLoader::new(&root, root.join("missing-home"))
+        .load()
+        .expect("empty config should load");
+    let rendered = super::sections::render_config_section(&config);
+
+    assert!(rendered.contains("No settings files loaded."), "{rendered}");
+    assert!(!rendered.contains("Claude Code"), "{rendered}");
+
+    fs::remove_dir_all(root).expect("cleanup temp dir");
 }
 
 #[test]
@@ -3286,10 +3307,11 @@ fn the_clarification_section_asks_one_specific_question_per_decision() {
 fn verification_rule_keeps_default_task_work_bytes() {
     use sha2::{Digest, Sha256};
 
-    // SHA-256 of the rendered # Task work section in 1.1.178 (d3dac0091).
+    // SHA-256 of the rendered # Task work section after removing the duplicate
+    // simplicity/cleanup bullet already carried by # Default coding harness.
     for (finish_rule, expected) in [
-        (api::FinishRule::Off, "3406cefe067d2ccfa9690de1d716c1598af9efa25a32d15873c48dc9f6958ef5"),
-        (api::FinishRule::On, "20d4d802deaa1622d92c257a6d3ff9dca15a0e2ee8a0d5341501a01d2316b6f7"),
+        (api::FinishRule::Off, "6f411b8baaca4962842d33ff7269f7a8383de71c5d87d718a42160344de84500"),
+        (api::FinishRule::On, "1846cd97fcb9c850c409f5ced5b2e0fa163f7cff24e8bb6347f3ef7012a9b936"),
     ] {
         let section = super::get_simple_doing_tasks_section(finish_rule);
         let digest = format!("{:x}", Sha256::digest(section.as_bytes()));
