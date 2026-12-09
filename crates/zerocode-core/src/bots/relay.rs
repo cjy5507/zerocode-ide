@@ -645,7 +645,7 @@ fn plan_entry(line: &str) -> Option<(&str, &str)> {
     } else {
         line
     };
-    let line = line.trim_start_matches(|glyph: char| matches!(glyph, '@' | '`' | '*' | '_'));
+    let line = line.trim_start_matches(['@', '`', '*', '_']);
     let (id, body) = line.split_once([':', '：'])?;
     let id = id
         .trim_end_matches(|glyph: char| matches!(glyph, '`' | '*' | '_') || glyph.is_whitespace());
