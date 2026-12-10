@@ -1920,6 +1920,8 @@ async function checkBubbles(page, baseUrl) {
       return Math.round(document.querySelector(`#transcript-items .bots-msg[data-seq="${seq}"]`).getBoundingClientRect().top - view.top);
     }, seq);
     expect(await gap() <= 2, `1.1.202 scroll: a window opened on a room starts at its end: ${await gap()}`);
+    const overflowAnchor = await page.evaluate(() => getComputedStyle(document.getElementById("transcript-viewport")).overflowAnchor);
+    expect(overflowAnchor === "none", `1.1.202 scroll: transcript viewport turns off native scroll anchoring (overflow-anchor: ${overflowAnchor})`);
 
     // The reader goes up to the middle and reads.
     await page.evaluate(() => {
@@ -1961,6 +1963,38 @@ async function checkBubbles(page, baseUrl) {
     const stayed = await where(reading.seq);
     expect(Math.abs(stayed - reading.top) <= 2 && Math.abs(staying.scroll - scrollBefore) <= 2 && await gap() > 100,
       `1.1.202 scroll: new words and a new reply do not pull a reader who scrolled up: ${JSON.stringify({ reading, stayed, scrollBefore, now: staying.scroll, gap: await gap() })}`);
+
+    // A partially clipped top row (top < 0) must not double-anchor when a row wholly above it grows.
+    await page.evaluate(() => {
+      const box = document.getElementById("transcript-viewport");
+      const view = box.getBoundingClientRect();
+      const row = [...document.querySelectorAll("#transcript-items .bots-msg")].find((node) => node.getBoundingClientRect().bottom > view.top + 1);
+      if (row) {
+        const rect = row.getBoundingClientRect();
+        const offset = Math.round(rect.top - view.top);
+        if (offset >= -4) box.scrollTop += Math.max(20, Math.round(rect.height / 2));
+      }
+    });
+    await frames(4);
+    await pause(page, 80);
+    const midReading = await topRow();
+    expect(midReading.top < 0, `1.1.202 scroll: mid-row scroll leaves the top visible row partially above the viewport: ${JSON.stringify(midReading)}`);
+    const midGrew = await page.evaluate(() => {
+      const view = document.getElementById("transcript-viewport").getBoundingClientRect();
+      const above = [...document.querySelectorAll("#transcript-items .bots-msg")].reverse().find((node) => node.getBoundingClientRect().bottom <= view.top - 1 && !node.querySelector("[data-anchor-filler]"));
+      if (!above) return null;
+      const filler = document.createElement("div");
+      filler.dataset.anchorFiller = "1";
+      filler.style.height = "120px";
+      above.appendChild(filler);
+      return above.dataset.seq;
+    });
+    expect(midGrew !== null, "1.1.202 scroll: a row stands wholly above the mid-row reader to grow");
+    await frames(4);
+    await pause(page, 80);
+    const midAfterGrowth = await where(midReading.seq);
+    expect(Math.abs(midAfterGrowth - midReading.top) <= 2,
+      `1.1.202 scroll: mid-row reader does not jump when a row above grows: ${midReading.top} -> ${midAfterGrowth} (scroll ${midReading.scroll} -> ${(await topRow()).scroll})`);
 
     // At the end, the reader is carried by every word that comes.
     await page.evaluate(() => {
