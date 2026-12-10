@@ -10049,18 +10049,15 @@ fn recall_resync_cancel_and_first_request_failure_unmark_rolled_back_slugs() {
 #[test]
 fn recall_resync_push_message_failure_rolls_back_newly_seen_slugs() {
     let index = "# Zo memory\n\n- [parsers](parsers.md) — syntax tree grammar notes\n";
-    let dir = std::env::temp_dir().join(format!(
-        "zo-recall-push-fail-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    // Keep the session path (and its sibling `.lock`) inside a private tempdir,
+    // never directly under `std::env::temp_dir()`.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("session-as-dir");
+    std::fs::create_dir_all(&dir).expect("session dir");
     let mut session = Session::new();
     session.push_user_text("syntax tree grammar").expect("user turn");
     // Pointing session persistence at a directory makes append fail on both Unix and Windows.
-    let session = session.with_persistence_path(dir.clone());
+    let session = session.with_persistence_path(dir);
 
     let mut rt = ConversationRuntime::new(
         session,
@@ -10075,7 +10072,6 @@ fn recall_resync_push_message_failure_rolls_back_newly_seen_slugs() {
     let reminders = rt.request_wire_reminders();
     rt.absorb_wire_reminders_into_session(&reminders);
 
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         !rt.recalled_memory_slugs.contains("parsers"),
         "push_message persistence failure must roll back newly_seen recall marks"

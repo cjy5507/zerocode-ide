@@ -282,9 +282,9 @@ where
     /// writes once.
     ///
     /// A persistence failure is logged and swallowed so a store hiccup does
-    /// not abort the turn; because [`Session::push_message`] pops the failed
+    /// not abort the turn; because `Session::push_message` pops the failed
     /// message back out of memory, `newly_seen` recall marks are rolled back
-    /// so the next turn still delivers those entries.
+    /// so the next request still delivers those entries.
     pub(super) fn absorb_wire_reminders_into_session(&mut self, reminders: &[String]) {
         if self.session.messages.is_empty() {
             // No conversation yet — a reminder-only leading message would put

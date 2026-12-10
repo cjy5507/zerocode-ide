@@ -766,11 +766,12 @@ pub struct ConversationRuntime<C, T> {
     /// back to empty whole (t-167947).
     leg_notifications: Vec<AgentNotification>,
     /// Slugs of memory entries whose full body is already persisted in this
-    /// session's transcript. A re-appearing entry collapses to a pointer line
-    /// at the absorb seam, since its body is still in context. Derived from
-    /// the transcript by [`recalled_slugs_from_session`] — at construction, on
-    /// a session swap, and after a compaction — so an entry reseeds in full
-    /// exactly when its body stops being there.
+    /// session's transcript. A plain re-appearing entry is omitted at the
+    /// absorb seam unless it carries a contradiction or supersession warning,
+    /// since its body is still in context. Derived from the transcript by
+    /// [`recalled_slugs_from_session`] — at construction, on a session swap,
+    /// after truncation or rollback, and after compaction — so an entry
+    /// reseeds in full exactly when its body stops being there.
     recalled_memory_slugs: HashSet<String>,
     /// The connected gateways (`providers[]` rows) whose content filter
     /// refused a request because of the memory recalled into it. For the rest
