@@ -62,6 +62,10 @@ pub(super) fn render_second_brain_section(vault: &SecondBrain, rules_loaded: boo
         .join("\n")
 }
 
+/// Render the `# Runtime config` operating index: source files, effective
+/// scalar values, and only the names of non-empty compound settings. Nested
+/// values, secrets, empty containers, and opaque counts (`N entries` /
+/// `N items`) stay out of the prompt; the runtime holds the full merged value.
 pub(super) fn render_config_section(config: &RuntimeConfig) -> String {
     let mut lines = vec!["# Runtime config".to_string()];
     if config.loaded_entries().is_empty() {
@@ -84,22 +88,33 @@ pub(super) fn render_config_section(config: &RuntimeConfig) -> String {
     }));
     let merged = config.as_json();
     if let Some(settings) = merged.as_object() {
-        lines.extend(settings.iter().map(|(name, value)| {
-            format!("| setting | `{name}` | {} |", summarize_config_value(value))
-        }));
+        let mut compound_keys = Vec::new();
+        for (name, value) in settings {
+            match value {
+                JsonValue::Array(items) => {
+                    if !items.is_empty() {
+                        compound_keys.push(format!("`{}`", name.replace('|', "\\|")));
+                    }
+                }
+                JsonValue::Object(entries) => {
+                    if !entries.is_empty() {
+                        compound_keys.push(format!("`{}`", name.replace('|', "\\|")));
+                    }
+                }
+                scalar => {
+                    let summary = format!("`{}`", scalar.render().replace('|', "\\|"));
+                    lines.push(format!("| setting | `{name}` | {summary} |"));
+                }
+            }
+        }
+        if !compound_keys.is_empty() {
+            lines.push(format!(
+                "| setting | objects and lists | {} (values in the source files) |",
+                compound_keys.join(", ")
+            ));
+        }
     }
     lines.join("\n")
-}
-
-/// The model needs effective scalar settings and the shape of compound config,
-/// not nested provider commands, catalogs, or credentials. The runtime itself
-/// has the complete merged value; this prompt row is only an operating index.
-fn summarize_config_value(value: &JsonValue) -> String {
-    match value {
-        JsonValue::Array(items) => format!("{} items", items.len()),
-        JsonValue::Object(settings) => format!("{} entries", settings.len()),
-        scalar => format!("`{}`", scalar.render().replace('|', "\\|")),
-    }
 }
 
 /// What the manual says the model does, after the identity line.
