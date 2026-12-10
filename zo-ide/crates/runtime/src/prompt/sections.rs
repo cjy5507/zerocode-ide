@@ -84,21 +84,22 @@ pub(super) fn render_config_section(config: &RuntimeConfig) -> String {
     }));
     let merged = config.as_json();
     if let Some(settings) = merged.as_object() {
-        lines.extend(settings.iter().map(|(name, value)| {
-            format!("| setting | `{name}` | {} |", summarize_config_value(value))
+        lines.extend(settings.iter().filter_map(|(name, value)| {
+            summarize_scalar_config_value(value)
+                .map(|summary| format!("| setting | `{name}` | {summary} |"))
         }));
     }
     lines.join("\n")
 }
 
-/// The model needs effective scalar settings and the shape of compound config,
-/// not nested provider commands, catalogs, or credentials. The runtime itself
-/// has the complete merged value; this prompt row is only an operating index.
-fn summarize_config_value(value: &JsonValue) -> String {
+/// The model needs effective scalar settings, not opaque compound counts
+/// (`N entries` / `N items`) or nested provider commands, catalogs, or
+/// credentials. The runtime itself has the complete merged value; this prompt
+/// row is only an operating index.
+fn summarize_scalar_config_value(value: &JsonValue) -> Option<String> {
     match value {
-        JsonValue::Array(items) => format!("{} items", items.len()),
-        JsonValue::Object(settings) => format!("{} entries", settings.len()),
-        scalar => format!("`{}`", scalar.render().replace('|', "\\|")),
+        JsonValue::Array(_) | JsonValue::Object(_) => None,
+        scalar => Some(format!("`{}`", scalar.render().replace('|', "\\|"))),
     }
 }
 

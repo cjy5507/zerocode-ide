@@ -1741,6 +1741,15 @@ fn runtime_config_empty_uses_provider_neutral_wording() {
 }
 
 #[test]
+fn runtime_config_empty_renders_byte_for_byte_unchanged() {
+    let config = crate::config::RuntimeConfig::empty();
+    let rendered = super::sections::render_config_section(&config);
+    let expected = "# Runtime config\n - No settings files loaded.";
+    assert_eq!(rendered, expected);
+    assert_eq!(rendered.len(), 45);
+}
+
+#[test]
 fn runtime_config_is_a_compact_table_without_nested_values() {
     let _guard = env_lock();
     let root = temp_dir();
@@ -1758,8 +1767,113 @@ fn runtime_config_is_a_compact_table_without_nested_values() {
 
     assert!(rendered.starts_with("# Runtime config\n| Kind | Name | Value |"));
     assert!(rendered.contains("`permissionMode` | `\"acceptEdits\"`"));
-    assert!(rendered.contains("`mcpServers` | 1 entries"));
+    assert!(!rendered.contains("mcpServers"));
+    assert!(!rendered.contains("entries"));
     assert!(!rendered.contains("must-not-reach-prompt"));
+
+    fs::remove_dir_all(root).expect("cleanup temp dir");
+}
+
+#[test]
+fn runtime_config_omits_opaque_compound_rows_and_reduces_bytes() {
+    let _guard = env_lock();
+    let root = temp_dir();
+    let user_home = root.join("user-home");
+    fs::create_dir_all(&user_home).expect("user home dir");
+    let settings_json = r#"{
+        "advisorModel": {"model": "demo-advisor", "effort": "high"},
+        "cache": {"ttl": 300},
+        "deskGuard": false,
+        "helperModel": {"model": "demo-helper", "effort": "low"},
+        "mcpServers": {"demo": {"command": "echo", "env": {"TOKEN": "must-not-reach-prompt"}}, "fs": {"command": "cat"}},
+        "model": "demo-model",
+        "modelCatalog": {"alpha": {"limit": 100}, "beta": {"limit": 200}},
+        "modelMigrations": ["old-a", "old-b", "old-c"],
+        "modelRouter": {"policy": "auto"},
+        "providers": [
+            {"name": "acme-llm", "base_url": "http://192.0.2.1/v1", "models": ["demo-model"]},
+            {"name": "backup-llm", "base_url": "http://198.51.100.2/v1", "models": ["demo-backup"]}
+        ],
+        "reasoningEffort": "smart",
+        "smart": {"autoClassifier": "off", "enabled": false, "policy": "classic"},
+        "theme": "tokyo-night",
+        "workspaceTrust": "always-full"
+    }"#;
+    let user_settings_path = user_home.join("settings.json");
+    fs::write(&user_settings_path, settings_json).expect("write user settings");
+
+    let config = ConfigLoader::new(&root, &user_home)
+        .load()
+        .expect("realistic config should load");
+
+    let source_row = format!("| source | User | `{}` |", user_settings_path.display());
+    let omitted_rows = [
+        "| setting | `advisorModel` | 2 entries |",
+        "| setting | `cache` | 1 entries |",
+        "| setting | `helperModel` | 2 entries |",
+        "| setting | `mcpServers` | 2 entries |",
+        "| setting | `modelCatalog` | 2 entries |",
+        "| setting | `modelMigrations` | 3 items |",
+        "| setting | `modelRouter` | 1 entries |",
+        "| setting | `providers` | 2 items |",
+        "| setting | `smart` | 3 entries |",
+    ];
+    let kept_scalar_rows = [
+        "| setting | `deskGuard` | `false` |",
+        "| setting | `model` | `\"demo-model\"` |",
+        "| setting | `reasoningEffort` | `\"smart\"` |",
+        "| setting | `theme` | `\"tokyo-night\"` |",
+        "| setting | `workspaceTrust` | `\"always-full\"` |",
+    ];
+    let before = [
+        "# Runtime config",
+        "| Kind | Name | Value |",
+        "|---|---|---|",
+        &source_row,
+        omitted_rows[0],
+        omitted_rows[1],
+        kept_scalar_rows[0],
+        omitted_rows[2],
+        omitted_rows[3],
+        kept_scalar_rows[1],
+        omitted_rows[4],
+        omitted_rows[5],
+        omitted_rows[6],
+        omitted_rows[7],
+        kept_scalar_rows[2],
+        omitted_rows[8],
+        kept_scalar_rows[3],
+        kept_scalar_rows[4],
+    ]
+    .join("\n");
+
+    let after = super::sections::render_config_section(&config);
+    assert!(after.starts_with("# Runtime config\n| Kind | Name | Value |"));
+    assert!(after.contains(&source_row), "{after}");
+    for row in kept_scalar_rows {
+        assert!(after.contains(row), "missing kept scalar row {row}: {after}");
+    }
+    for key in [
+        "advisorModel", "cache", "helperModel", "mcpServers", "modelCatalog",
+        "modelMigrations", "modelRouter", "providers", "smart",
+    ] {
+        assert!(!after.contains(&format!("| setting | `{key}` |")), "leaked `{key}`: {after}");
+    }
+    for opaque in ["entries", "items", "must-not-reach-prompt"] {
+        assert!(!after.contains(opaque), "opaque token `{opaque}` leaked: {after}");
+    }
+
+    let expected_omitted_bytes: usize = omitted_rows.iter().map(|row| 1 + row.len()).sum();
+    let byte_delta = before.len() - after.len();
+    assert_eq!(byte_delta, expected_omitted_bytes);
+    assert_eq!(byte_delta, 347);
+    println!("loaded_config_bytes: before={} after={} delta=-{byte_delta}", before.len(), after.len());
+
+    let without_config = SystemPromptBuilder::new().build();
+    let with_config = SystemPromptBuilder::new().with_runtime_config(config).build();
+    assert_eq!(with_config.len(), without_config.len() + 1);
+    assert_eq!(&with_config[..without_config.len()], &without_config[..]);
+    assert_eq!(with_config.last(), Some(&after));
 
     fs::remove_dir_all(root).expect("cleanup temp dir");
 }
