@@ -62,6 +62,10 @@ pub(super) fn render_second_brain_section(vault: &SecondBrain, rules_loaded: boo
         .join("\n")
 }
 
+/// Render the `# Runtime config` operating index: source files, effective
+/// scalar values, and only the names of non-empty compound settings. Nested
+/// values, secrets, empty containers, and opaque counts (`N entries` /
+/// `N items`) stay out of the prompt; the runtime holds the full merged value.
 pub(super) fn render_config_section(config: &RuntimeConfig) -> String {
     let mut lines = vec!["# Runtime config".to_string()];
     if config.loaded_entries().is_empty() {
@@ -105,7 +109,7 @@ pub(super) fn render_config_section(config: &RuntimeConfig) -> String {
         }
         if !compound_keys.is_empty() {
             lines.push(format!(
-                "| setting | objects and lists | {} — read the source files |",
+                "| setting | objects and lists | {} (values in the source files) |",
                 compound_keys.join(", ")
             ));
         }

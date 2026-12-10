@@ -1769,9 +1769,17 @@ fn runtime_config_is_a_compact_table_without_nested_values() {
     assert!(rendered.contains("`permissionMode` | `\"acceptEdits\"`"));
     assert!(
         rendered.contains(
-            "| setting | objects and lists | `mcpServers` — read the source files |"
+            "| setting | objects and lists | `mcpServers` (values in the source files) |"
         ),
         "{rendered}"
+    );
+    let summary_row = rendered
+        .lines()
+        .find(|line| line.starts_with("| setting | objects and lists |"))
+        .expect("objects and lists summary row");
+    assert!(
+        !summary_row.to_ascii_lowercase().contains("read"),
+        "summary row must not use imperative 'read': {summary_row}"
     );
     assert!(!rendered.contains("entries"));
     assert!(!rendered.contains("items"));
@@ -1848,7 +1856,7 @@ fn runtime_config_folds_non_empty_compounds_into_one_row_and_omits_empty_ones() 
     .join("\n");
 
     let after = super::sections::render_config_section(&config);
-    let expected_summary = "| setting | objects and lists | `advisorModel`, `cache`, `helperModel`, `mcpServers`, `modelCatalog`, `modelMigrations`, `modelRouter`, `providers`, `smart` — read the source files |";
+    let expected_summary = "| setting | objects and lists | `advisorModel`, `cache`, `helperModel`, `mcpServers`, `modelCatalog`, `modelMigrations`, `modelRouter`, `providers`, `smart` (values in the source files) |";
 
     assert!(after.starts_with("# Runtime config\n| Kind | Name | Value |"));
     assert!(after.contains(&source_row), "{after}");
@@ -1856,6 +1864,14 @@ fn runtime_config_folds_non_empty_compounds_into_one_row_and_omits_empty_ones() 
         assert!(after.contains(row), "missing kept scalar row {row}: {after}");
     }
     assert!(after.contains(expected_summary), "missing folded row:\n{after}");
+    let summary_row = after
+        .lines()
+        .find(|line| line.starts_with("| setting | objects and lists |"))
+        .expect("objects and lists summary row");
+    assert!(
+        !summary_row.to_ascii_lowercase().contains("read"),
+        "summary row must not use imperative 'read': {summary_row}"
+    );
     for key in [
         "advisorModel", "cache", "helperModel", "mcpServers", "modelCatalog",
         "modelMigrations", "modelRouter", "providers", "smart",
