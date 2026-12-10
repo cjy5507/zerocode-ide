@@ -1517,11 +1517,19 @@ where
         self.session = session;
     }
 
+    pub(super) fn resync_recalled_memory_slugs(&mut self) {
+        self.recalled_memory_slugs = super::recalled_slugs_from_session(&self.session);
+    }
+
     /// Remove the last `steps` assistant turns from the conversation.
     /// Returns the number of messages removed.
     pub fn rewind_turns(&mut self, steps: usize) -> usize {
         self.reset_surface_repetition_state();
-        self.session.rewind_turns(steps)
+        let removed = self.session.rewind_turns(steps);
+        if removed > 0 {
+            self.resync_recalled_memory_slugs();
+        }
+        removed
     }
 
     #[must_use]

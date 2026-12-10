@@ -795,6 +795,12 @@ where
         Ok((turn_start_output_tokens, message_count_before))
     }
 
+    fn rollback_session_messages(&mut self, message_count_before: usize) {
+        Arc::make_mut(&mut self.session.messages).truncate(message_count_before);
+        self.session.mark_transcript_dirty();
+        self.resync_recalled_memory_slugs();
+    }
+
     pub(super) fn cancel_streaming_turn(
         &mut self,
         iteration: usize,
@@ -802,8 +808,7 @@ where
         message_count_before: usize,
     ) -> StreamingTurnError {
         let error = self.cancel_turn(iteration, reason);
-        Arc::make_mut(&mut self.session.messages).truncate(message_count_before);
-        self.session.mark_transcript_dirty();
+        self.rollback_session_messages(message_count_before);
         error
     }
 
@@ -956,8 +961,7 @@ where
             return cancelled;
         }
         self.record_turn_host_failure(iteration, "refusal question abandoned");
-        Arc::make_mut(&mut self.session.messages).truncate(message_count_before);
-        self.session.mark_transcript_dirty();
+        self.rollback_session_messages(message_count_before);
         StreamingTurnError::Permission(error)
     }
 
@@ -1857,9 +1861,7 @@ where
                             self.clear_empty_retry_reminder(empty_retries);
                             self.record_turn_failed(iterations, &error);
                             if iterations == 1 {
-                                Arc::make_mut(&mut self.session.messages)
-                                    .truncate(message_count_before);
-                                self.session.mark_transcript_dirty();
+                                self.rollback_session_messages(message_count_before);
                             }
                             return Err(StreamingTurnError::from(error));
                         }
@@ -2000,9 +2002,7 @@ where
                             self.clear_empty_retry_reminder(empty_retries);
                             self.record_turn_failed(iterations, &error);
                             if iterations == 1 {
-                                Arc::make_mut(&mut self.session.messages)
-                                    .truncate(message_count_before);
-                                self.session.mark_transcript_dirty();
+                                self.rollback_session_messages(message_count_before);
                             }
                             return Err(StreamingTurnError::from(error));
                         }
@@ -2802,9 +2802,7 @@ where
                                             iterations,
                                             "permission prompt abandoned",
                                         );
-                                        Arc::make_mut(&mut self.session.messages)
-                                            .truncate(message_count_before);
-                                        self.session.mark_transcript_dirty();
+                                        self.rollback_session_messages(message_count_before);
                                         return Err(StreamingTurnError::Permission(error));
                                     }
                                     None => None,
