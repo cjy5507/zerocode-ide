@@ -1987,22 +1987,25 @@ pub fn collect_recalled_full_entry_slugs(
     }
 }
 
-/// Collapse entries already injected earlier this session to pointer-only
-/// lines, keeping first appearances (and their snippets) intact. Runs at the
-/// absorb choke point both turn paths share, so the sync and streaming
-/// renders stay byte-identical before absorption.
+/// Omit entries already injected earlier this session, keeping first
+/// appearances (and their snippets) intact — plus any re-appearance that
+/// carries a new contradiction (`⚠ contradicts`) or supersession
+/// (`superseded by [[...]]`) warning. When every entry in a recalled section
+/// was already seen, returns an empty string so no dangling header is emitted.
+/// Runs at the absorb choke point both turn paths share, so the sync and
+/// streaming renders stay byte-identical before absorption.
 ///
-/// Returns the collapsed section plus the slugs this call newly marked as
-/// seen. The caller needs that list because collapsing must be undone when it
-/// then decides not to persist the result — otherwise an entry would be
-/// recorded as delivered by a message that never reached the transcript.
+/// Returns the filtered section plus the slugs this call newly marked as seen.
+/// The caller needs that list because marks must be undone when it then decides
+/// not to persist the result — otherwise an entry would be recorded as
+/// delivered by a message that never reached the transcript.
 ///
 /// Text-shape coupling: this walks the section
 /// [`render_recalled_memory_section`] produced, via
 /// `parse_recall_entry_line`; indented lines under an entry belong to it.
 /// The co-located test locks that round-trip so a renderer format change fails
-/// here, not silently in live sessions. A pointer line is strictly shorter
-/// than the full entry it replaces, so the preflight reserve bound still holds.
+/// here, not silently in live sessions. Removing duplicate entries is strictly
+/// shorter than the full entry it omits, so the preflight reserve bound holds.
 #[must_use]
 #[allow(clippy::implicit_hasher)]
 pub fn dedup_recalled_section_for_session(
@@ -2014,33 +2017,39 @@ pub fn dedup_recalled_section_for_session(
     };
     let mut out = String::from(RECALL_SECTION_HEADER);
     let mut newly_seen = Vec::new();
+    let mut saw_entry = false;
+    let mut emitted_any_entry = false;
     let mut skip_entry_body = false;
     for line in body.lines() {
-        if let Some((slug, path, _summary)) = parse_recall_entry_line(line) {
+        if let Some((slug, _path, summary)) = parse_recall_entry_line(line) {
+            saw_entry = true;
+            let carries_warning =
+                summary.contains(RECALL_CONTRADICTS_MARK) || is_collapsed_recall_summary(summary);
             if seen.insert(slug.to_string()) {
                 newly_seen.push(slug.to_string());
                 out.push_str(line);
                 out.push('\n');
+                emitted_any_entry = true;
+                skip_entry_body = false;
+            } else if carries_warning {
+                out.push_str(line);
+                out.push('\n');
+                emitted_any_entry = true;
                 skip_entry_body = false;
             } else {
-                // Re-appearance: the full body already sits in the transcript.
-                out.push_str("- [");
-                out.push_str(slug);
-                out.push_str("](");
-                out.push_str(path);
-                out.push(')');
-                out.push_str(RECALL_SUMMARY_SEPARATOR);
-                out.push_str(RECALL_POINTER_SUMMARY);
-                out.push('\n');
+                // Re-appearance with no new warning: full body already sits in the transcript.
                 skip_entry_body = true;
             }
         } else if skip_entry_body && (line.starts_with(' ') || line.is_empty()) {
-            // Indented snippet/continuation lines of a collapsed entry.
+            // Indented snippet/continuation lines of an omitted duplicate entry.
         } else {
             out.push_str(line);
             out.push('\n');
             skip_entry_body = false;
         }
+    }
+    if saw_entry && !emitted_any_entry {
+        return (String::new(), Vec::new());
     }
     (out, newly_seen)
 }
@@ -2593,27 +2602,25 @@ mod tests {
         );
 
         let (second, newly_seen) = super::dedup_recalled_section_for_session(&section, &mut seen);
-        assert!(super::recalled_section_is_pointer_only(&second));
+        assert!(
+            second.is_empty(),
+            "all-seen section must omit entries and header alike: {second}"
+        );
         assert!(!super::recalled_section_is_pointer_only(&first));
-        assert!(second.contains("- [alpha](/m/alpha.md) — already recalled this session"));
-        assert!(
-            !second.contains("secret detail line"),
-            "snippet must be dropped on re-appearance: {second}"
-        );
-        assert!(
-            !second.contains("first summary"),
-            "summary must be dropped on re-appearance: {second}"
-        );
-        assert!(second.contains("- [beta](/m/beta.md) — already recalled this session"));
         assert!(
             newly_seen.is_empty(),
             "a re-appearance marks nothing new: {newly_seen:?}"
         );
 
-        // A collapsed section reads back as pointers, never as bodies — this is
-        // what lets a resumed or compacted transcript be re-scanned for state.
+        // Legacy collapsed pointer sections read back as pointers, never as
+        // bodies — this keeps resumed older transcripts free to reseed in full.
+        let legacy_pointer = format!(
+            "{header}- [alpha](/m/alpha.md) — already recalled this session\n- [beta](/m/beta.md) — already recalled this session\n",
+            header = super::RECALL_SECTION_HEADER
+        );
+        assert!(super::recalled_section_is_pointer_only(&legacy_pointer));
         let mut reseeded = std::collections::HashSet::new();
-        super::collect_recalled_full_entry_slugs(&second, &mut reseeded);
+        super::collect_recalled_full_entry_slugs(&legacy_pointer, &mut reseeded);
         assert!(
             reseeded.is_empty(),
             "pointer lines carry no body, so they must not count as seen: {reseeded:?}"
@@ -2640,6 +2647,62 @@ mod tests {
             super::parse_recall_entry_line("- [slug](path) — text"),
             Some(("slug", "path", "text"))
         );
+    }
+
+    #[test]
+    fn mixed_recall_omits_already_seen_entries_keeps_new_entries_and_preserves_warnings() {
+        let mut seen = std::collections::HashSet::new();
+        let first_section = format!(
+            "{header}- [alpha](/m/alpha.md) — first summary\n  snippet (untrusted excerpt):\n  > alpha detail\n",
+            header = super::RECALL_SECTION_HEADER
+        );
+        let (first, newly_seen) = super::dedup_recalled_section_for_session(&first_section, &mut seen);
+        assert_eq!(first, first_section);
+        assert_eq!(newly_seen, vec!["alpha".to_string()]);
+
+        let mixed_section = format!(
+            "{header}- [alpha](/m/alpha.md) — first summary\n  snippet (untrusted excerpt):\n  > alpha detail\n- [beta](/m/beta.md) — second summary\n  snippet (untrusted excerpt):\n  > beta detail\n",
+            header = super::RECALL_SECTION_HEADER
+        );
+        let (mixed, newly_seen) = super::dedup_recalled_section_for_session(&mixed_section, &mut seen);
+        println!(
+            "mixed_recall_bytes: raw={} deduped={} saved={}",
+            mixed_section.len(),
+            mixed.len(),
+            mixed_section.len().saturating_sub(mixed.len())
+        );
+        assert_eq!(newly_seen, vec!["beta".to_string()]);
+        assert!(mixed.contains("- [beta](/m/beta.md) — second summary"), "{mixed}");
+        assert!(mixed.contains("beta detail"), "{mixed}");
+        assert!(!mixed.contains("alpha"), "already-seen entry must be omitted from mixed block:\n{mixed}");
+        assert!(
+            !mixed.contains("already recalled this session"),
+            "pointer stub must not be emitted in mixed block:\n{mixed}"
+        );
+
+        // When every entry was already seen, return empty string (no dangling header).
+        let (all_seen, newly_seen) = super::dedup_recalled_section_for_session(&mixed_section, &mut seen);
+        assert!(all_seen.is_empty(), "all-seen section must return empty, got:\n{all_seen}");
+        assert!(newly_seen.is_empty());
+
+        // New contradiction or supersession warnings on a previously-seen slug must stay visible.
+        let warning_section = format!(
+            "{header}- [alpha](/m/alpha.md) — updated note (⚠ contradicts [[gamma]])\n- [beta](/m/beta.md) — superseded by [[beta-v2]]\n",
+            header = super::RECALL_SECTION_HEADER
+        );
+        let (warned, newly_seen) = super::dedup_recalled_section_for_session(&warning_section, &mut seen);
+        assert!(newly_seen.is_empty());
+        assert!(warned.contains("⚠ contradicts [[gamma]]"), "contradiction warning must survive:\n{warned}");
+        assert!(warned.contains("superseded by [[beta-v2]]"), "supersession notice must survive:\n{warned}");
+
+        // Legacy persisted transcripts containing historical pointer lines must still reseed in full.
+        let legacy_pointer = format!(
+            "{header}- [alpha](/m/alpha.md) — already recalled this session\n",
+            header = super::RECALL_SECTION_HEADER
+        );
+        let mut reseeded = std::collections::HashSet::new();
+        super::collect_recalled_full_entry_slugs(&legacy_pointer, &mut reseeded);
+        assert!(reseeded.is_empty(), "legacy pointer line must not count as seen: {reseeded:?}");
     }
 
     #[test]

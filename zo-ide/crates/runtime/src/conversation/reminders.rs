@@ -315,10 +315,11 @@ where
         let told: Vec<String> = told.into_iter().map(|notice| notice.text.clone()).collect();
         let untold: Vec<String> = untold.into_iter().map(|notice| notice.text.clone()).collect();
         // Session-scope recall dedup at the one choke point both the sync and
-        // streaming paths share: a re-appearing memory entry collapses to a
-        // pointer line, its full body already being in the transcript.
-        // Non-recall reminders pass through untouched, and the pre-absorb
-        // renders stay pure and byte-identical across both paths.
+        // streaming paths share: a plain re-appearing memory entry is omitted
+        // because its full body already sits earlier in the transcript, while
+        // contradiction/supersession warnings survive. Non-recall reminders
+        // pass through untouched, and the pre-absorb renders stay pure and
+        // byte-identical across both paths.
         let mut newly_seen: Vec<String> = Vec::new();
         let blocks: Vec<crate::ContentBlock> = reminders
             .iter()
@@ -329,7 +330,9 @@ where
                     &mut self.recalled_memory_slugs,
                 );
                 newly_seen.extend(marked);
-                if crate::memory::recall::recalled_section_is_pointer_only(&reminder) {
+                if reminder.trim().is_empty()
+                    || crate::memory::recall::recalled_section_is_pointer_only(&reminder)
+                {
                     return None;
                 }
                 Some(crate::ContentBlock::Text {

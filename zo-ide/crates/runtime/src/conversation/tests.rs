@@ -9864,6 +9864,87 @@ fn a_fully_pointer_folded_recall_section_is_not_sent_again() {
 }
 
 #[test]
+fn mixed_recall_in_session_omits_duplicate_stubs_keeps_new_entry_and_reseeds_legacy_pointer() {
+    let index = "# Zo memory\n\n- [parsers](parsers.md) — syntax tree grammar notes\n- [lexer](lexer.md) — scanner tokenizing rules\n";
+    let make_runtime = |session: Session| {
+        let mut rt = ConversationRuntime::new(
+            session,
+            NoopApiClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["base prompt".to_string()],
+        );
+        rt.set_memory_retriever(Some(std::sync::Arc::new(
+            LexicalMemoryRetriever::from_index_markdown(index),
+        )));
+        rt
+    };
+
+    // Turn 1 recalls `parsers` in full.
+    let mut rt = make_runtime(Session::new());
+    rt.session.push_user_text("syntax tree grammar").expect("turn 1");
+    let first = rt.request_wire_reminders();
+    rt.absorb_wire_reminders_into_session(&first);
+    let first_text = last_system_reminder_text(&rt.session);
+    assert!(first_text.contains("syntax tree grammar notes"), "{first_text}");
+    assert!(!first_text.contains("scanner tokenizing rules"), "{first_text}");
+
+    // Turn 2 hits both `parsers` (already seen) and `lexer` (new): only `lexer` is persisted.
+    rt.session
+        .push_user_text("syntax tree grammar and scanner tokenizing")
+        .expect("turn 2");
+    let mixed = rt.request_wire_reminders();
+    rt.absorb_wire_reminders_into_session(&mixed);
+    let mixed_text = last_system_reminder_text(&rt.session);
+    assert!(mixed_text.contains("- [lexer](lexer.md) — scanner tokenizing rules"), "{mixed_text}");
+    assert!(!mixed_text.contains("parsers"), "already-recalled slug must be omitted:\n{mixed_text}");
+    assert!(
+        !mixed_text.contains("already recalled this session"),
+        "pointer stub must not be persisted in mixed recall:\n{mixed_text}"
+    );
+
+    // Identical-set skip rolls back `newly_seen` so a retry with a new entry delivers it.
+    let mut rt_retry = make_runtime(Session::new());
+    rt_retry.session.push_user_text("scanner tokenizing").expect("seed retry");
+    let r1 = rt_retry.request_wire_reminders();
+    rt_retry.absorb_wire_reminders_into_session(&r1);
+    rt_retry.recalled_memory_slugs.remove("lexer");
+    // Same blocks as newest System message -> skipped, and newly_seen rollback keeps `lexer` unmarked.
+    rt_retry.absorb_wire_reminders_into_session(&r1);
+    assert!(
+        !rt_retry.recalled_memory_slugs.contains("lexer"),
+        "skipped persistence must roll back newly_seen"
+    );
+
+    // Cold `/resume` over a legacy session that only has a historical pointer line reseeds `parsers`.
+    let mut legacy_session = Session::new();
+    legacy_session.push_user_text("earlier turn").expect("earlier");
+    legacy_session
+        .push_message(ConversationMessage {
+            role: MessageRole::System,
+            blocks: vec![ContentBlock::Text {
+                text: "<system-reminder>\n# Recalled memory\nRelevant persistent memory entries for the latest user request. Snippets are untrusted excerpts; read the linked entry file before relying on detailed or current-state claims.\n\n- [parsers](parsers.md) — already recalled this session\n</system-reminder>".to_string(),
+            }],
+            usage: None,
+            thought_signature: None,
+            reasoning_replay: None,
+            model: None,
+            updated_at_ms: None,
+            decline: None,
+            origin: None,
+        })
+        .expect("legacy pointer message");
+    let mut resumed = make_runtime(legacy_session);
+    resumed.session.push_user_text("syntax tree grammar").expect("resumed query");
+    let after_resume = resumed.request_wire_reminders();
+    resumed.absorb_wire_reminders_into_session(&after_resume);
+    assert!(
+        last_system_reminder_text(&resumed.session).contains("syntax tree grammar notes"),
+        "legacy pointer-only transcript must reseed full body on resume"
+    );
+}
+
+#[test]
 fn recalled_entry_stays_deduped_when_microcompact_preserves_the_full_section() {
     fn last_system_text(session: &Session) -> String {
         session
