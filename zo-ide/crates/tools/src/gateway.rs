@@ -386,7 +386,7 @@ impl ToolFamily {
             "Workflow" | "WorkflowValidate" | "WorkflowLibrary" | "WorkflowRuns"
             | "WorkflowSkillProject" => Self::Workflow,
             "Skill" | "SkillDistill" | "SkillReview" | "ToolSearch" | "NotebookEdit" | "Sleep"
-            | "SendUserMessage" | "Brief" | "SyntheticOutput" | "SpawnMultiAgent" | "Council"
+            | "send_to_user" | "SendUserMessage" | "Brief" | "SyntheticOutput" | "SpawnMultiAgent" | "Council"
             | "Config" | "StructuredOutput" | "AskUserQuestion" | "MemoryWrite"
             | "RemoteTrigger" | "Monitor" | "SendMessage" | "ListAgents" | "PushNotification"
             | "ScheduleWakeup" | "session_recall" | "Audit" | "StopAgent" | "Advisor" => Self::Misc,
@@ -558,5 +558,16 @@ mod tests {
         // Empty collections are omitted.
         assert!(value.get("denials").is_none());
         assert!(value.get("artifacts").is_none());
+    }
+
+    #[test]
+    fn send_to_user_and_legacy_aliases_classify_as_misc() {
+        for name in ["send_to_user", "SendUserMessage", "Brief"] {
+            assert_eq!(
+                ToolFamily::for_tool(name),
+                ToolFamily::Misc,
+                "{name} must classify as ToolFamily::Misc"
+            );
+        }
     }
 }
