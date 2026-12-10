@@ -1634,11 +1634,41 @@ fn collect_recent_role_summaries(
         .collect()
 }
 
+fn is_state_distill_reminder_block(message: &ConversationMessage, block: &ContentBlock) -> bool {
+    if message.role != MessageRole::System {
+        return false;
+    }
+    let ContentBlock::Text { text } = block else {
+        return false;
+    };
+    let body = text
+        .strip_prefix(crate::session::REMINDER_TAG_OPEN)
+        .map_or(text.as_str(), |rest| rest.trim_start_matches('\n'));
+    body.starts_with(crate::conversation::STATE_DISTILL_REMINDER_PREFIX)
+}
+
+fn first_non_distill_text_block(message: &ConversationMessage) -> Option<&str> {
+    message.blocks.iter().find_map(|block| {
+        if is_state_distill_reminder_block(message, block) {
+            return None;
+        }
+        match block {
+            ContentBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+            ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. }
+            | ContentBlock::Text { .. }
+            | ContentBlock::Image { .. }
+            | ContentBlock::Thinking { .. }
+            | ContentBlock::RedactedThinking { .. } => None,
+        }
+    })
+}
+
 fn infer_pending_work(messages: &[ConversationMessage]) -> Vec<String> {
     messages
         .iter()
         .rev()
-        .filter_map(first_text_block)
+        .filter_map(first_non_distill_text_block)
         .filter(|text| {
             let lowered = text.to_ascii_lowercase();
             lowered.contains("todo")
@@ -1658,7 +1688,12 @@ fn infer_pending_work(messages: &[ConversationMessage]) -> Vec<String> {
 fn collect_key_files(messages: &[ConversationMessage]) -> Vec<String> {
     let mut files = messages
         .iter()
-        .flat_map(|message| message.blocks.iter())
+        .flat_map(|message| {
+            message
+                .blocks
+                .iter()
+                .filter(move |block| !is_state_distill_reminder_block(message, block))
+        })
         .map(|block| match block {
             ContentBlock::Text { text } => text.as_str(),
             ContentBlock::ToolUse { input, .. } => input.as_str(),
@@ -1678,7 +1713,7 @@ fn infer_current_work(messages: &[ConversationMessage]) -> Option<String> {
     messages
         .iter()
         .rev()
-        .filter_map(first_text_block)
+        .filter_map(first_non_distill_text_block)
         .find(|text| !text.trim().is_empty())
         .map(|text| truncate_summary(text, 200))
 }
