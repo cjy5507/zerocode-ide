@@ -276,6 +276,28 @@
     {
       "provider": "anthropic",
       "ids": [
+        "claude-haiku-5-5"
+      ],
+      "context_window": 1000000,
+      "max_request_bytes": 33554432,
+      "class": "fast",
+      "effort_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "capabilities": [
+        "thinking_always_on",
+        "thinking_block_binding",
+        "per_message_effort"
+      ],
+      "source": "Anthropic bundled skill docs claude-api/shared/model-migration.md ('Migrating to Claude Haiku 5.5') and models.md (read 2026-12-09): 1M context window (128K max output; pricing increases 5x above 100K input tokens); effort levels low/medium/high/xhigh/max (default medium); adaptive thinking only, on by default (manual budget_tokens returns 400; explicit disabled is accepted at low/medium/high, and zo never sends disabled, so zo requests with omitted thinking still think and keep replayed thinking blocks); accepts forced tool_choice any or tool (rejects_forced_tool_choice is not set); thinking blocks bind to the account and the conversation prefix that produced them (thinking.block_binding, beta thinking-binding-controls-2026-08-01, with adaptive thinking); supports per-message effort (beta mid-conversation-output-config-2026-07-01, with adaptive thinking). class and the 32MB max_request_bytes ceiling are not in the migration doc and are carried over from the claude-haiku-4-5-20251001 row."
+    },
+    {
+      "provider": "anthropic",
+      "ids": [
         "claude-haiku-4-5-20251001"
       ],
       "context_window": 258000,
