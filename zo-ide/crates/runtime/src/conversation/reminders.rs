@@ -35,7 +35,7 @@ pub(super) const TODO_PROGRESS_REMINDER_PREFIX: &str = "[zo:todo-progress]";
 /// Prefix marking the transient distilled working-state reminder. It is
 /// refreshed by threshold-driven state distillation and cleared at turn start
 /// so stale snapshots never accumulate across turns or compaction rounds.
-pub(super) const STATE_DISTILL_REMINDER_PREFIX: &str = "[zo:state-distill]";
+pub(crate) const STATE_DISTILL_REMINDER_PREFIX: &str = "[zo:state-distill]";
 /// Transient reminder carrying `SessionStart` hook `additionalContext`.
 pub(super) const SESSION_START_HOOK_CONTEXT_REMINDER_PREFIX: &str =
     "[zo:session-start-hook-context]";

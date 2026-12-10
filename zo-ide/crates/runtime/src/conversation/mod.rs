@@ -118,10 +118,10 @@ use turn_end::{
     changed_files_snapshot_async, deadline_notice,
 };
 // Reminder items the staying prompt-submit/hook code + `compaction` still reference.
+pub(crate) use reminders::STATE_DISTILL_REMINDER_PREFIX;
 use reminders::{
     build_user_prompt_hook_context_reminder, escape_low_trust_reminder_body,
-    STATE_DISTILL_REMINDER_PREFIX, TODO_PROGRESS_REMINDER_PREFIX,
-    USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX,
+    TODO_PROGRESS_REMINDER_PREFIX, USER_PROMPT_HOOK_CONTEXT_REMINDER_PREFIX,
 };
 // Reminder seams the `#[cfg(test)] mod tests` reaches through `super::`.
 #[cfg(test)]
