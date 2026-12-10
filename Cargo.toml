@@ -18,7 +18,6 @@ members = [
     "crates/zerocode-shell-cmd-jira",
     "crates/zerocode-shell-cmd-linear",
     "crates/zerocode-shell",
-    "tools/asar-reader",
 ]
 
 [workspace.package]
