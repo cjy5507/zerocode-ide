@@ -150,7 +150,7 @@ impl DigestHealth {
         Self(AtomicU32::new(0))
     }
 
-    fn given_up(&self) -> bool {
+    pub(crate) fn given_up(&self) -> bool {
         self.0.load(Ordering::Relaxed) >= GIVE_UP_AFTER_FAILURES
     }
 
