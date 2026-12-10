@@ -1729,6 +1729,30 @@ fn haiku_keeps_legacy_thinking_and_never_carries_display() {
 }
 
 #[test]
+fn haiku_5_5_uses_adaptive_thinking_not_manual_budget() {
+    let mut request = req("claude-haiku-5-5", None);
+    request.effort = Some(crate::types::EffortLevel::Medium);
+    let normalized = normalize_thinking_for_wire(&request);
+    let thinking = normalized.thinking.as_ref().expect("adaptive thinking set");
+    assert_eq!(thinking.kind, "adaptive");
+    assert_eq!(thinking.display.as_deref(), Some("summarized"));
+    assert!(thinking.budget_tokens.is_none(), "no manual budget on Haiku 5.5");
+    assert_eq!(
+        normalized.output_config.as_ref().expect("effort set").effort.anthropic(),
+        "medium"
+    );
+
+    let mut legacy = req("claude-haiku-4-5-20251001", Some(ThinkingConfig::enabled(4_096)));
+    legacy.effort = Some(crate::types::EffortLevel::Medium);
+    let legacy_norm = normalize_thinking_for_wire(&legacy);
+    assert!(matches!(legacy_norm, std::borrow::Cow::Borrowed(_)));
+    let legacy_thinking = legacy_norm.thinking.as_ref().expect("legacy thinking kept");
+    assert_eq!(legacy_thinking.kind, "enabled");
+    assert_eq!(legacy_thinking.budget_tokens, Some(4_096));
+    assert!(legacy_norm.output_config.is_none());
+}
+
+#[test]
 fn explicit_effort_wins_over_budget_on_adaptive_model() {
     let mut request = req("claude-opus-4-8", Some(ThinkingConfig::enabled(1_000)));
     request.effort = Some(crate::types::EffortLevel::Max);
@@ -2063,6 +2087,76 @@ fn sonnet_5_5_binds_its_thinking_on_first_party_requests_only() {
         !super::wire_beta_header("", false).contains(THINKING_BINDING_BETA),
         "gateway must not carry thinking-binding beta header"
     );
+}
+
+#[test]
+fn haiku_5_5_binds_thinking_on_first_party_requests_and_keeps_forced_tool_choice() {
+    let mut request = req("claude-haiku-5-5", None);
+    let bound = bind_thinking_for_wire(std::borrow::Cow::Borrowed(&request), true);
+    let thinking = bound.thinking.as_ref().expect("thinking attached");
+    assert_eq!(thinking.kind, "adaptive");
+    assert_eq!(thinking.block_binding, Some(BlockBinding::drop_block()));
+    assert!(
+        super::wire_beta_header("", true).contains(THINKING_BINDING_BETA),
+        "direct request must carry thinking-binding beta header"
+    );
+
+    let gateway = bind_thinking_for_wire(std::borrow::Cow::Borrowed(&request), false);
+    assert!(matches!(gateway, std::borrow::Cow::Borrowed(_)));
+    assert!(gateway.thinking.is_none(), "gateway must not attach block_binding");
+    assert!(
+        !super::wire_beta_header("", false).contains(THINKING_BINDING_BETA),
+        "gateway must not carry thinking-binding beta header"
+    );
+
+    request.tool_choice = Some(ToolChoice::Tool {
+        name: "StructuredOutput".to_string(),
+    });
+    let wire_tool = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
+    assert!(matches!(wire_tool, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(
+        wire_tool.tool_choice,
+        Some(ToolChoice::Tool {
+            name: "StructuredOutput".to_string(),
+        })
+    );
+
+    request.tool_choice = Some(ToolChoice::Any);
+    let wire_any = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
+    assert!(matches!(wire_any, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(wire_any.tool_choice, Some(ToolChoice::Any));
+}
+
+#[test]
+fn haiku_5_5_keeps_its_replayed_thinking_blocks() {
+    let mut request = req("claude-haiku-5-5", None);
+    request.messages = vec![
+        InputMessage::user_text("hi"),
+        InputMessage {
+            role: "assistant".to_string(),
+            content: vec![
+                InputContentBlock::Thinking {
+                    thinking: "step".to_string(),
+                    signature: "sig".to_string(),
+                },
+                InputContentBlock::Text {
+                    text: "hello".to_string(),
+                    cache_control: None,
+                },
+            ],
+            thought_signature: None,
+            reasoning_replay: None,
+        },
+        InputMessage::user_text("next"),
+    ];
+    let kept = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&request));
+    assert!(matches!(kept, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(kept.messages[1].content.len(), 2);
+
+    let mut legacy = request.clone();
+    legacy.model = "claude-haiku-4-5-20251001".to_string();
+    let stripped = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&legacy));
+    assert_eq!(stripped.messages[1].content.len(), 1);
 }
 
 #[test]

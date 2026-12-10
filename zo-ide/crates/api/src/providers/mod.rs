@@ -4429,9 +4429,13 @@ fn adaptive_thinking_for_canonical(canonical_lower: &str) -> bool {
     if canonical_lower.contains("fable") {
         return true;
     }
-    // Opus/Sonnet 4.6+ are adaptive; 4.5 and earlier are not. Match the
-    // generation digits in the canonical id (e.g. `claude-opus-4-6`).
-    if canonical_lower.contains("opus") || canonical_lower.contains("sonnet") {
+    // Opus/Sonnet 4.6+ and Haiku 5.5+ are adaptive; 4.5 and earlier are not.
+    // Match the generation digits in the canonical id (e.g. `claude-opus-4-6`,
+    // `claude-haiku-5-5`).
+    if canonical_lower.contains("opus")
+        || canonical_lower.contains("sonnet")
+        || canonical_lower.contains("haiku")
+    {
         return !is_legacy_anthropic_generation(canonical_lower);
     }
     false
@@ -5821,7 +5825,7 @@ mod tests {
             let models = expected["models"].as_array().expect("model rows");
             let aliases = expected["aliases"].as_array().expect("alias rows");
             // The fixture freezes the 20 model rows and 40 aliases shipped in
-            // v1.1.155; the catalog may add newer model rows (currently 21), so
+            // v1.1.155; the catalog may add newer model rows (currently 22), so
             // check every frozen row by id and every shipped row against the
             // v155 edit-tool rule, while keeping the alias count exact.
             assert_eq!(models.len(), 20);
@@ -9946,6 +9950,26 @@ mod tests {
         assert!(!thinking_always_on(prev), "{prev}");
         assert!(!rejects_forced_tool_choice(prev), "{prev}");
         assert!(!preserved_thinking_generation(prev), "{prev}");
+    }
+
+    #[test]
+    fn haiku_5_5_declares_adaptive_thinking_and_binding_while_allowing_forced_tool_choice() {
+        let model = "claude-haiku-5-5";
+        assert!(uses_adaptive_thinking(model), "{model}");
+        assert_eq!(context_window_for_model(model), 1_000_000);
+        assert!(model_supports_xhigh(model), "{model}");
+        assert!(thinking_always_on(model), "{model}");
+        assert!(preserved_thinking_generation(model), "{model}");
+        assert!(model_has_capability(model, "per_message_effort"), "{model}");
+        assert!(!rejects_forced_tool_choice(model), "{model}");
+
+        let legacy = "claude-haiku-4-5-20251001";
+        assert!(!uses_adaptive_thinking(legacy), "{legacy}");
+        assert!(!uses_adaptive_thinking("claude-haiku-4-5"), "claude-haiku-4-5");
+        assert!(!uses_adaptive_thinking("haiku"), "haiku alias");
+        assert!(!thinking_always_on(legacy), "{legacy}");
+        assert!(!preserved_thinking_generation(legacy), "{legacy}");
+        assert!(!model_has_capability(legacy, "per_message_effort"), "{legacy}");
     }
 
     /// The order `exact_model_reference` read a word in before the name went
