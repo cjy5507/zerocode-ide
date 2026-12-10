@@ -281,10 +281,10 @@ where
     /// it — all but its turn notices ([`Self::set_turn_notice`]), which a turn
     /// writes once.
     ///
-    /// A persistence failure is logged and swallowed: the message is already
-    /// in the in-memory session (it rides this request either way), and a
-    /// store hiccup must not abort the turn — the cost is one cache break
-    /// after a later `/resume`.
+    /// A persistence failure is logged and swallowed so a store hiccup does
+    /// not abort the turn; because `Session::push_message` pops the failed
+    /// message back out of memory, `newly_seen` recall marks are rolled back
+    /// so the next request still delivers those entries.
     pub(super) fn absorb_wire_reminders_into_session(&mut self, reminders: &[String]) {
         if self.session.messages.is_empty() {
             // No conversation yet — a reminder-only leading message would put
@@ -385,8 +385,11 @@ where
         };
         let at = self.session.messages.len();
         if let Err(error) = self.session.push_message(message) {
+            for slug in newly_seen {
+                self.recalled_memory_slugs.remove(&slug);
+            }
             eprintln!(
-                "zo: failed to persist reminder message ({error}); it rides this request in memory only"
+                "zo: failed to persist reminder message ({error}); message was not kept in session"
             );
             return;
         }

@@ -1754,8 +1754,10 @@ impl<'a, C, T> DeepSubturnPermissionGuard<'a, C, T> {
         // sentence, so "now make the hero darker" reached the writer with no
         // referent for either "the hero" or "darker". Isolation is right for a
         // judge and wrong for an author.
-        let saved_isolated_messages = (client == SubturnClient::Verify)
-            .then(|| std::mem::replace(&mut runtime.session.messages, Arc::new(Vec::new())));
+        let saved_isolated_messages = (client == SubturnClient::Verify).then(|| {
+            runtime.recalled_memory_slugs.clear();
+            std::mem::replace(&mut runtime.session.messages, Arc::new(Vec::new()))
+        });
         let saved_steering = (client == SubturnClient::Verify)
             .then(|| (std::mem::take(&mut runtime.steering), std::mem::take(&mut runtime.window_notices)));
         // The turn's notices are that conversation too. They stay set, with
@@ -1903,6 +1905,8 @@ impl<C, T> Drop for DeepSubturnPermissionGuard<'_, C, T> {
                 Arc::make_mut(&mut prior).extend(leg_messages.iter().cloned());
             }
             self.runtime.session.messages = prior;
+            self.runtime.recalled_memory_slugs =
+                super::recalled_slugs_from_session(&self.runtime.session);
             // The agent notifications the leg folded are the main turn's, and
             // they went with its messages. A leg that joins carries them into
             // the transcript. For one that joins nothing — its cleaned retry
@@ -9593,5 +9597,75 @@ mod tests {
             assert_eq!(said(&run.transcript, FINISHED), 1, "the notice joins with the leg");
             assert_eq!(run.reopened, run.transcript, "after the turn-end persist the session file holds what memory holds");
         }
+    }
+
+    #[test]
+    fn recall_resync_isolated_verify_leg_clears_and_restores_recalled_slugs() {
+        struct NoopApiClient;
+        impl crate::conversation::ApiClient for NoopApiClient {
+            fn stream(
+                &mut self,
+                _request: crate::conversation::ApiRequest,
+            ) -> Result<Vec<crate::conversation::AssistantEvent>, crate::RuntimeError> {
+                Ok(Vec::new())
+            }
+        }
+        let index = "# Zo memory\n\n- [parsers](parsers.md) — syntax tree grammar notes\n- [lexer](lexer.md) — scanner tokenizing rules\n";
+        let mut rt = ConversationRuntime::new(
+            crate::Session::new(),
+            NoopApiClient,
+            crate::StaticToolExecutor::new(),
+            crate::PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["base prompt".to_string()],
+        );
+        rt.set_memory_retriever(Some(Arc::new(
+            crate::memory::recall::LexicalMemoryRetriever::from_index_markdown(index),
+        )));
+
+        // Main conversation recalls `parsers`.
+        rt.session.push_user_text("syntax tree grammar").expect("main user");
+        let first = rt.request_wire_reminders();
+        rt.absorb_wire_reminders_into_session(&first);
+        assert!(rt.recalled_memory_slugs.contains("parsers"));
+
+        // Inside an isolated VERIFY leg, the transcript is empty so `recalled_memory_slugs`
+        // must also start empty (letting the verifier see `parsers` again).
+        {
+            let guard = DeepSubturnPermissionGuard::new(
+                &mut rt,
+                PermissionMode::ReadOnly,
+                SubturnClient::Verify,
+                DeepSubturnPhase::Verify,
+            );
+            assert!(
+                guard.runtime.recalled_memory_slugs.is_empty(),
+                "isolated VERIFY leg must not inherit main recalled_memory_slugs"
+            );
+            guard.runtime.session.push_user_text("scanner tokenizing").expect("verify user");
+            let leg_rem = guard.runtime.request_wire_reminders();
+            guard.runtime.absorb_wire_reminders_into_session(&leg_rem);
+            assert!(guard.runtime.recalled_memory_slugs.contains("lexer"));
+        }
+
+        // After Drop joins the VERIFY leg onto the main transcript, both slugs are in session.
+        assert!(rt.recalled_memory_slugs.contains("parsers"));
+        assert!(rt.recalled_memory_slugs.contains("lexer"));
+
+        // If a VERIFY leg is discarded (`refusal_context_clean_used`), its recall must NOT leak.
+        {
+            let guard = DeepSubturnPermissionGuard::new(
+                &mut rt,
+                PermissionMode::ReadOnly,
+                SubturnClient::Verify,
+                DeepSubturnPhase::Verify,
+            );
+            guard.runtime.recalled_memory_slugs.insert("discarded-only".to_string());
+            guard.runtime.refusal_context_clean_used = true;
+        }
+        assert!(rt.recalled_memory_slugs.contains("parsers"));
+        assert!(
+            !rt.recalled_memory_slugs.contains("discarded-only"),
+            "discarded VERIFY leg must not leave stale recalled_memory_slugs"
+        );
     }
 }

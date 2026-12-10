@@ -396,7 +396,7 @@ where
         if self.session.messages.len() > keep {
             Arc::make_mut(&mut self.session.messages).truncate(keep);
             self.session.mark_transcript_dirty();
-            self.recalled_memory_slugs = super::recalled_slugs_from_session(&self.session);
+            self.resync_recalled_memory_slugs();
         }
     }
 

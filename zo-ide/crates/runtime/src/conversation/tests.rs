@@ -9945,6 +9945,140 @@ fn mixed_recall_in_session_omits_duplicate_stubs_keeps_new_entry_and_reseeds_leg
 }
 
 #[test]
+fn recall_resync_rewind_turns_unmarks_rewound_recalled_slugs() {
+    let index = "# Zo memory\n\n- [parsers](parsers.md) — syntax tree grammar notes\n";
+    let mut rt = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base prompt".to_string()],
+    );
+    rt.set_memory_retriever(Some(std::sync::Arc::new(
+        LexicalMemoryRetriever::from_index_markdown(index),
+    )));
+
+    rt.session.push_user_text("syntax tree grammar").expect("turn 1 user");
+    let first = rt.request_wire_reminders();
+    rt.absorb_wire_reminders_into_session(&first);
+    rt.session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "fixed parser".to_string(),
+        }]))
+        .expect("turn 1 assistant");
+    assert!(rt.recalled_memory_slugs.contains("parsers"));
+
+    assert!(rt.rewind_turns(1) > 0, "rewind must remove turn 1");
+    assert!(
+        !rt.recalled_memory_slugs.contains("parsers"),
+        "rewind_turns must resync recalled_memory_slugs after truncating the turn"
+    );
+
+    rt.session.push_user_text("syntax tree grammar").expect("retry user");
+    let retried = rt.request_wire_reminders();
+    rt.absorb_wire_reminders_into_session(&retried);
+    assert!(
+        last_system_reminder_text(&rt.session).contains("syntax tree grammar notes"),
+        "retried turn after rewind must re-deliver full recalled memory"
+    );
+}
+
+#[test]
+fn recall_resync_cancel_and_first_request_failure_unmark_rolled_back_slugs() {
+    struct FailOnceApi;
+    impl ApiClient for FailOnceApi {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            Err(RuntimeError::new("503 service unavailable"))
+        }
+    }
+
+    let index = "# Zo memory\n\n- [parsers](parsers.md) — syntax tree grammar notes\n";
+    let mut rt = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base prompt".to_string()],
+    );
+    rt.set_memory_retriever(Some(std::sync::Arc::new(
+        LexicalMemoryRetriever::from_index_markdown(index),
+    )));
+
+    let before = rt.session.messages.len();
+    rt.session.push_user_text("syntax tree grammar").expect("turn user");
+    let reminders = rt.request_wire_reminders();
+    rt.absorb_wire_reminders_into_session(&reminders);
+    assert!(rt.recalled_memory_slugs.contains("parsers"));
+
+    let _ = rt.cancel_streaming_turn(1, "cancelled before reply", before);
+    assert!(
+        !rt.recalled_memory_slugs.contains("parsers"),
+        "cancel_streaming_turn must resync recalled_memory_slugs"
+    );
+
+    // Also verify first-iteration streaming provider failure rolls back recalled_memory_slugs.
+    let mut failing = ConversationRuntime::new(
+        Session::new(),
+        FailOnceApi,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base prompt".to_string()],
+    );
+    failing.set_memory_retriever(Some(std::sync::Arc::new(
+        LexicalMemoryRetriever::from_index_markdown(index),
+    )));
+    let rt_tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let (tx, _rx) = tokio::sync::mpsc::channel(32);
+    let prompter = std::sync::Arc::new(AllowAsyncPrompterForOverflow);
+    let err = rt_tokio.block_on(failing.run_turn_streaming_with_images(
+        "syntax tree grammar",
+        Vec::new(),
+        tx,
+        prompter,
+    ));
+    assert!(err.is_err(), "first request must fail");
+    assert!(
+        !failing.recalled_memory_slugs.contains("parsers"),
+        "first-request failure rollback must resync recalled_memory_slugs"
+    );
+}
+
+#[test]
+fn recall_resync_push_message_failure_rolls_back_newly_seen_slugs() {
+    let index = "# Zo memory\n\n- [parsers](parsers.md) — syntax tree grammar notes\n";
+    // Keep the session path (and its sibling `.lock`) inside a private tempdir,
+    // never directly under `std::env::temp_dir()`.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("session-as-dir");
+    std::fs::create_dir_all(&dir).expect("session dir");
+    let mut session = Session::new();
+    session.push_user_text("syntax tree grammar").expect("user turn");
+    // Pointing session persistence at a directory makes append fail on both Unix and Windows.
+    let session = session.with_persistence_path(dir);
+
+    let mut rt = ConversationRuntime::new(
+        session,
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base prompt".to_string()],
+    );
+    rt.set_memory_retriever(Some(std::sync::Arc::new(
+        LexicalMemoryRetriever::from_index_markdown(index),
+    )));
+    let reminders = rt.request_wire_reminders();
+    rt.absorb_wire_reminders_into_session(&reminders);
+
+    assert!(
+        !rt.recalled_memory_slugs.contains("parsers"),
+        "push_message persistence failure must roll back newly_seen recall marks"
+    );
+}
+
+#[test]
 fn recalled_entry_stays_deduped_when_microcompact_preserves_the_full_section() {
     fn last_system_text(session: &Session) -> String {
         session
