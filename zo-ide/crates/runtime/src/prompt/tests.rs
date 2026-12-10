@@ -1780,54 +1780,42 @@ fn runtime_config_is_a_compact_table_without_nested_values() {
     fs::remove_dir_all(root).expect("cleanup temp dir");
 }
 
+const REALISTIC_SETTINGS_JSON: &str = r#"{
+    "advisorModel": {"model": "demo-advisor", "effort": "high"},
+    "cache": {"ttl": 300},
+    "deskGuard": false,
+    "emptyList": [],
+    "emptyObject": {},
+    "helperModel": {"model": "demo-helper", "effort": "low"},
+    "mcpServers": {"demo": {"command": "echo", "env": {"TOKEN": "must-not-reach-prompt"}}, "fs": {"command": "cat"}},
+    "model": "demo-model",
+    "modelCatalog": {"alpha": {"limit": 100}, "beta": {"limit": 200}},
+    "modelMigrations": ["old-a", "old-b", "old-c"],
+    "modelRouter": {"policy": "auto"},
+    "providers": [
+        {"name": "acme-llm", "base_url": "http://192.0.2.1/v1", "models": ["demo-model"]},
+        {"name": "backup-llm", "base_url": "http://198.51.100.2/v1", "models": ["demo-backup"]}
+    ],
+    "reasoningEffort": "smart",
+    "smart": {"autoClassifier": "off", "enabled": false, "policy": "classic"},
+    "theme": "tokyo-night",
+    "workspaceTrust": "always-full"
+}"#;
+
 #[test]
 fn runtime_config_folds_non_empty_compounds_into_one_row_and_omits_empty_ones() {
     let _guard = env_lock();
     let root = temp_dir();
     let user_home = root.join("user-home");
     fs::create_dir_all(&user_home).expect("user home dir");
-    let settings_json = r#"{
-        "advisorModel": {"model": "demo-advisor", "effort": "high"},
-        "cache": {"ttl": 300},
-        "deskGuard": false,
-        "emptyList": [],
-        "emptyObject": {},
-        "helperModel": {"model": "demo-helper", "effort": "low"},
-        "mcpServers": {"demo": {"command": "echo", "env": {"TOKEN": "must-not-reach-prompt"}}, "fs": {"command": "cat"}},
-        "model": "demo-model",
-        "modelCatalog": {"alpha": {"limit": 100}, "beta": {"limit": 200}},
-        "modelMigrations": ["old-a", "old-b", "old-c"],
-        "modelRouter": {"policy": "auto"},
-        "providers": [
-            {"name": "acme-llm", "base_url": "http://192.0.2.1/v1", "models": ["demo-model"]},
-            {"name": "backup-llm", "base_url": "http://198.51.100.2/v1", "models": ["demo-backup"]}
-        ],
-        "reasoningEffort": "smart",
-        "smart": {"autoClassifier": "off", "enabled": false, "policy": "classic"},
-        "theme": "tokyo-night",
-        "workspaceTrust": "always-full"
-    }"#;
     let user_settings_path = user_home.join("settings.json");
-    fs::write(&user_settings_path, settings_json).expect("write user settings");
+    fs::write(&user_settings_path, REALISTIC_SETTINGS_JSON).expect("write user settings");
 
     let config = ConfigLoader::new(&root, &user_home)
         .load()
         .expect("realistic config should load");
 
     let source_row = format!("| source | User | `{}` |", user_settings_path.display());
-    let old_compound_rows = [
-        "| setting | `advisorModel` | 2 entries |",
-        "| setting | `cache` | 1 entries |",
-        "| setting | `emptyList` | 0 items |",
-        "| setting | `emptyObject` | 0 entries |",
-        "| setting | `helperModel` | 2 entries |",
-        "| setting | `mcpServers` | 2 entries |",
-        "| setting | `modelCatalog` | 2 entries |",
-        "| setting | `modelMigrations` | 3 items |",
-        "| setting | `modelRouter` | 1 entries |",
-        "| setting | `providers` | 2 items |",
-        "| setting | `smart` | 3 entries |",
-    ];
     let kept_scalar_rows = [
         "| setting | `deskGuard` | `false` |",
         "| setting | `model` | `\"demo-model\"` |",
@@ -1840,60 +1828,46 @@ fn runtime_config_folds_non_empty_compounds_into_one_row_and_omits_empty_ones() 
         "| Kind | Name | Value |",
         "|---|---|---|",
         &source_row,
-        old_compound_rows[0],
-        old_compound_rows[1],
+        "| setting | `advisorModel` | 2 entries |",
+        "| setting | `cache` | 1 entries |",
         kept_scalar_rows[0],
-        old_compound_rows[2],
-        old_compound_rows[3],
-        old_compound_rows[4],
-        old_compound_rows[5],
+        "| setting | `emptyList` | 0 items |",
+        "| setting | `emptyObject` | 0 entries |",
+        "| setting | `helperModel` | 2 entries |",
+        "| setting | `mcpServers` | 2 entries |",
         kept_scalar_rows[1],
-        old_compound_rows[6],
-        old_compound_rows[7],
-        old_compound_rows[8],
-        old_compound_rows[9],
+        "| setting | `modelCatalog` | 2 entries |",
+        "| setting | `modelMigrations` | 3 items |",
+        "| setting | `modelRouter` | 1 entries |",
+        "| setting | `providers` | 2 items |",
         kept_scalar_rows[2],
-        old_compound_rows[10],
+        "| setting | `smart` | 3 entries |",
         kept_scalar_rows[3],
         kept_scalar_rows[4],
     ]
     .join("\n");
 
     let after = super::sections::render_config_section(&config);
-    let expected_summary_row = "| setting | objects and lists | `advisorModel`, `cache`, `helperModel`, `mcpServers`, `modelCatalog`, `modelMigrations`, `modelRouter`, `providers`, `smart` — read the source files |";
+    let expected_summary = "| setting | objects and lists | `advisorModel`, `cache`, `helperModel`, `mcpServers`, `modelCatalog`, `modelMigrations`, `modelRouter`, `providers`, `smart` — read the source files |";
 
     assert!(after.starts_with("# Runtime config\n| Kind | Name | Value |"));
     assert!(after.contains(&source_row), "{after}");
     for row in kept_scalar_rows {
         assert!(after.contains(row), "missing kept scalar row {row}: {after}");
     }
-    assert!(
-        after.contains(expected_summary_row),
-        "missing folded non-empty compound row:\n{after}"
-    );
-    for non_empty in [
+    assert!(after.contains(expected_summary), "missing folded row:\n{after}");
+    for key in [
         "advisorModel", "cache", "helperModel", "mcpServers", "modelCatalog",
         "modelMigrations", "modelRouter", "providers", "smart",
     ] {
-        assert!(after.contains(&format!("`{non_empty}`")), "missing `{non_empty}`: {after}");
-        assert!(
-            !after.contains(&format!("| setting | `{non_empty}` |")),
-            "per-key compound row leaked for `{non_empty}`: {after}"
-        );
+        assert!(after.contains(&format!("`{key}`")), "missing `{key}`: {after}");
+        assert!(!after.contains(&format!("| setting | `{key}` |")), "leaked `{key}`: {after}");
     }
-    for empty_key in ["emptyList", "emptyObject"] {
-        assert!(
-            !after.contains(empty_key),
-            "empty compound key `{empty_key}` must be omitted: {after}"
-        );
+    for banned in ["emptyList", "emptyObject", "entries", "items", "must-not-reach-prompt"] {
+        assert!(!after.contains(banned), "banned `{banned}` leaked: {after}");
     }
-    for opaque in ["entries", "items", "must-not-reach-prompt"] {
-        assert!(!after.contains(opaque), "opaque token `{opaque}` leaked: {after}");
-    }
-
-    assert!(after.len() < before.len(), "expected byte reduction: before={} after={}", before.len(), after.len());
-    let byte_delta = before.len() - after.len();
-    println!("loaded_config_bytes: before={} after={} delta=-{byte_delta}", before.len(), after.len());
+    assert!(after.len() < before.len(), "before={} after={}", before.len(), after.len());
+    println!("loaded_config_bytes: before={} after={} delta=-{}", before.len(), after.len(), before.len() - after.len());
 
     let without_config = SystemPromptBuilder::new().build();
     let with_config = SystemPromptBuilder::new().with_runtime_config(config).build();
@@ -1901,22 +1875,29 @@ fn runtime_config_folds_non_empty_compounds_into_one_row_and_omits_empty_ones() 
     assert_eq!(&with_config[..without_config.len()], &without_config[..]);
     assert_eq!(with_config.last(), Some(&after));
 
-    // When every compound value is empty, the summary row itself is omitted.
-    let only_empty_root = root.join("only-empty");
-    fs::create_dir_all(only_empty_root.join(".zo")).expect("only-empty zo dir");
+    fs::remove_dir_all(root).expect("cleanup temp dir");
+}
+
+#[test]
+fn runtime_config_omits_summary_row_when_all_compounds_are_empty() {
+    let _guard = env_lock();
+    let root = temp_dir();
+    fs::create_dir_all(root.join(".zo")).expect("only-empty zo dir");
     fs::write(
-        only_empty_root.join(".zo").join("settings.json"),
+        root.join(".zo").join("settings.json"),
         r#"{"theme":"tokyo-night","hooks":{},"providers":[]}"#,
     )
     .expect("write only-empty settings");
-    let only_empty = ConfigLoader::new(&only_empty_root, root.join("missing-home"))
+    let only_empty = ConfigLoader::new(&root, root.join("missing-home"))
         .load()
         .expect("only-empty config should load");
-    let rendered_only_empty = super::sections::render_config_section(&only_empty);
-    assert!(rendered_only_empty.contains("| setting | `theme` | `\"tokyo-night\"` |"));
-    assert!(!rendered_only_empty.contains("objects and lists"), "{rendered_only_empty}");
-    assert!(!rendered_only_empty.contains("hooks"), "{rendered_only_empty}");
-    assert!(!rendered_only_empty.contains("providers"), "{rendered_only_empty}");
+    let rendered = super::sections::render_config_section(&only_empty);
+    assert!(rendered.contains("| setting | `theme` | `\"tokyo-night\"` |"));
+    assert!(!rendered.contains("objects and lists"), "{rendered}");
+    assert!(!rendered.contains("hooks"), "{rendered}");
+    assert!(!rendered.contains("providers"), "{rendered}");
+    assert!(!rendered.contains("entries"), "{rendered}");
+    assert!(!rendered.contains("items"), "{rendered}");
 
     fs::remove_dir_all(root).expect("cleanup temp dir");
 }
