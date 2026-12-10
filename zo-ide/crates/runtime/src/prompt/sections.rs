@@ -84,23 +84,33 @@ pub(super) fn render_config_section(config: &RuntimeConfig) -> String {
     }));
     let merged = config.as_json();
     if let Some(settings) = merged.as_object() {
-        lines.extend(settings.iter().filter_map(|(name, value)| {
-            summarize_scalar_config_value(value)
-                .map(|summary| format!("| setting | `{name}` | {summary} |"))
-        }));
+        let mut compound_keys = Vec::new();
+        for (name, value) in settings {
+            match value {
+                JsonValue::Array(items) => {
+                    if !items.is_empty() {
+                        compound_keys.push(format!("`{}`", name.replace('|', "\\|")));
+                    }
+                }
+                JsonValue::Object(entries) => {
+                    if !entries.is_empty() {
+                        compound_keys.push(format!("`{}`", name.replace('|', "\\|")));
+                    }
+                }
+                scalar => {
+                    let summary = format!("`{}`", scalar.render().replace('|', "\\|"));
+                    lines.push(format!("| setting | `{name}` | {summary} |"));
+                }
+            }
+        }
+        if !compound_keys.is_empty() {
+            lines.push(format!(
+                "| setting | objects and lists | {} — read the source files |",
+                compound_keys.join(", ")
+            ));
+        }
     }
     lines.join("\n")
-}
-
-/// The model needs effective scalar settings, not opaque compound counts
-/// (`N entries` / `N items`) or nested provider commands, catalogs, or
-/// credentials. The runtime itself has the complete merged value; this prompt
-/// row is only an operating index.
-fn summarize_scalar_config_value(value: &JsonValue) -> Option<String> {
-    match value {
-        JsonValue::Array(_) | JsonValue::Object(_) => None,
-        scalar => Some(format!("`{}`", scalar.render().replace('|', "\\|"))),
-    }
 }
 
 /// What the manual says the model does, after the identity line.

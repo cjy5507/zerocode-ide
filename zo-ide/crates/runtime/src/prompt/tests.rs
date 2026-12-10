@@ -1767,15 +1767,21 @@ fn runtime_config_is_a_compact_table_without_nested_values() {
 
     assert!(rendered.starts_with("# Runtime config\n| Kind | Name | Value |"));
     assert!(rendered.contains("`permissionMode` | `\"acceptEdits\"`"));
-    assert!(!rendered.contains("mcpServers"));
+    assert!(
+        rendered.contains(
+            "| setting | objects and lists | `mcpServers` — read the source files |"
+        ),
+        "{rendered}"
+    );
     assert!(!rendered.contains("entries"));
+    assert!(!rendered.contains("items"));
     assert!(!rendered.contains("must-not-reach-prompt"));
 
     fs::remove_dir_all(root).expect("cleanup temp dir");
 }
 
 #[test]
-fn runtime_config_omits_opaque_compound_rows_and_reduces_bytes() {
+fn runtime_config_folds_non_empty_compounds_into_one_row_and_omits_empty_ones() {
     let _guard = env_lock();
     let root = temp_dir();
     let user_home = root.join("user-home");
@@ -1784,6 +1790,8 @@ fn runtime_config_omits_opaque_compound_rows_and_reduces_bytes() {
         "advisorModel": {"model": "demo-advisor", "effort": "high"},
         "cache": {"ttl": 300},
         "deskGuard": false,
+        "emptyList": [],
+        "emptyObject": {},
         "helperModel": {"model": "demo-helper", "effort": "low"},
         "mcpServers": {"demo": {"command": "echo", "env": {"TOKEN": "must-not-reach-prompt"}}, "fs": {"command": "cat"}},
         "model": "demo-model",
@@ -1807,9 +1815,11 @@ fn runtime_config_omits_opaque_compound_rows_and_reduces_bytes() {
         .expect("realistic config should load");
 
     let source_row = format!("| source | User | `{}` |", user_settings_path.display());
-    let omitted_rows = [
+    let old_compound_rows = [
         "| setting | `advisorModel` | 2 entries |",
         "| setting | `cache` | 1 entries |",
+        "| setting | `emptyList` | 0 items |",
+        "| setting | `emptyObject` | 0 entries |",
         "| setting | `helperModel` | 2 entries |",
         "| setting | `mcpServers` | 2 entries |",
         "| setting | `modelCatalog` | 2 entries |",
@@ -1830,43 +1840,59 @@ fn runtime_config_omits_opaque_compound_rows_and_reduces_bytes() {
         "| Kind | Name | Value |",
         "|---|---|---|",
         &source_row,
-        omitted_rows[0],
-        omitted_rows[1],
+        old_compound_rows[0],
+        old_compound_rows[1],
         kept_scalar_rows[0],
-        omitted_rows[2],
-        omitted_rows[3],
+        old_compound_rows[2],
+        old_compound_rows[3],
+        old_compound_rows[4],
+        old_compound_rows[5],
         kept_scalar_rows[1],
-        omitted_rows[4],
-        omitted_rows[5],
-        omitted_rows[6],
-        omitted_rows[7],
+        old_compound_rows[6],
+        old_compound_rows[7],
+        old_compound_rows[8],
+        old_compound_rows[9],
         kept_scalar_rows[2],
-        omitted_rows[8],
+        old_compound_rows[10],
         kept_scalar_rows[3],
         kept_scalar_rows[4],
     ]
     .join("\n");
 
     let after = super::sections::render_config_section(&config);
+    let expected_summary_row = "| setting | objects and lists | `advisorModel`, `cache`, `helperModel`, `mcpServers`, `modelCatalog`, `modelMigrations`, `modelRouter`, `providers`, `smart` — read the source files |";
+
     assert!(after.starts_with("# Runtime config\n| Kind | Name | Value |"));
     assert!(after.contains(&source_row), "{after}");
     for row in kept_scalar_rows {
         assert!(after.contains(row), "missing kept scalar row {row}: {after}");
     }
-    for key in [
+    assert!(
+        after.contains(expected_summary_row),
+        "missing folded non-empty compound row:\n{after}"
+    );
+    for non_empty in [
         "advisorModel", "cache", "helperModel", "mcpServers", "modelCatalog",
         "modelMigrations", "modelRouter", "providers", "smart",
     ] {
-        assert!(!after.contains(&format!("| setting | `{key}` |")), "leaked `{key}`: {after}");
+        assert!(after.contains(&format!("`{non_empty}`")), "missing `{non_empty}`: {after}");
+        assert!(
+            !after.contains(&format!("| setting | `{non_empty}` |")),
+            "per-key compound row leaked for `{non_empty}`: {after}"
+        );
+    }
+    for empty_key in ["emptyList", "emptyObject"] {
+        assert!(
+            !after.contains(empty_key),
+            "empty compound key `{empty_key}` must be omitted: {after}"
+        );
     }
     for opaque in ["entries", "items", "must-not-reach-prompt"] {
         assert!(!after.contains(opaque), "opaque token `{opaque}` leaked: {after}");
     }
 
-    let expected_omitted_bytes: usize = omitted_rows.iter().map(|row| 1 + row.len()).sum();
+    assert!(after.len() < before.len(), "expected byte reduction: before={} after={}", before.len(), after.len());
     let byte_delta = before.len() - after.len();
-    assert_eq!(byte_delta, expected_omitted_bytes);
-    assert_eq!(byte_delta, 347);
     println!("loaded_config_bytes: before={} after={} delta=-{byte_delta}", before.len(), after.len());
 
     let without_config = SystemPromptBuilder::new().build();
@@ -1874,6 +1900,23 @@ fn runtime_config_omits_opaque_compound_rows_and_reduces_bytes() {
     assert_eq!(with_config.len(), without_config.len() + 1);
     assert_eq!(&with_config[..without_config.len()], &without_config[..]);
     assert_eq!(with_config.last(), Some(&after));
+
+    // When every compound value is empty, the summary row itself is omitted.
+    let only_empty_root = root.join("only-empty");
+    fs::create_dir_all(only_empty_root.join(".zo")).expect("only-empty zo dir");
+    fs::write(
+        only_empty_root.join(".zo").join("settings.json"),
+        r#"{"theme":"tokyo-night","hooks":{},"providers":[]}"#,
+    )
+    .expect("write only-empty settings");
+    let only_empty = ConfigLoader::new(&only_empty_root, root.join("missing-home"))
+        .load()
+        .expect("only-empty config should load");
+    let rendered_only_empty = super::sections::render_config_section(&only_empty);
+    assert!(rendered_only_empty.contains("| setting | `theme` | `\"tokyo-night\"` |"));
+    assert!(!rendered_only_empty.contains("objects and lists"), "{rendered_only_empty}");
+    assert!(!rendered_only_empty.contains("hooks"), "{rendered_only_empty}");
+    assert!(!rendered_only_empty.contains("providers"), "{rendered_only_empty}");
 
     fs::remove_dir_all(root).expect("cleanup temp dir");
 }
