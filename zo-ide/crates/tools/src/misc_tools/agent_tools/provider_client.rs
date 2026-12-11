@@ -2341,6 +2341,7 @@ mod tests {
             tool_choice: None,
             effort_override: None,
             effort_step: None,
+            effort_ceiling: None,
             model_override: None,
             picture_cap: None,
             compaction_summary: false,
