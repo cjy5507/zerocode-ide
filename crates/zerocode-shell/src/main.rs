@@ -3410,6 +3410,10 @@ fn main() -> ExitCode {
             bots_routine_resume,
             bots_routine_toggle,
             bots_routine_delete,
+            cmd::bots::bots_append_memory,
+            cmd::bots::bots_workspace_context,
+            cmd::bots::bots_retry_turn,
+            cmd::bots::bots_pick_context_files,
             ack_board_agent,
             reveal_board_agent,
             set_watched_terms,
@@ -4252,6 +4256,13 @@ fn main() -> ExitCode {
                 event: tauri::WindowEvent::Destroyed,
                 ..
             } => {
+                if label == cmd::bots::BOTS_WINDOW_LABEL {
+                    let state = handle.state::<AppState>();
+                    cmd::bots::stop_warm_sessions(
+                        &state.shell_runtime().wires,
+                        state.bots().drain_all_warm_sessions(),
+                    );
+                }
                 webview_memory::forget_window(&label);
                 note_window_event(
                     handle.state::<AppState>().local_data_root(),
@@ -4314,6 +4325,10 @@ impl exit_runtime::Terminating for ExitSteps<'_> {
         // the lane ends its child (`PtyLane`'s own drop). Their seats are
         // asleep by now, so the ledger settles nothing as they go.
         let state = self.0.state::<AppState>();
+        cmd::bots::stop_warm_sessions(
+            &state.shell_runtime().wires,
+            state.bots().drain_all_warm_sessions(),
+        );
         for term in state.terminals().terms() {
             drop(state.terminals().remove(&term));
         }

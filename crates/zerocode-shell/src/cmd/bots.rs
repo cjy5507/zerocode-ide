@@ -1,10 +1,10 @@
 //! Tauri commands and warm window lifecycle for ZeroCode Bots.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -12,12 +12,16 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use zerocode_core::agent::AgentKind;
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
-    BotAppearance, BotCustomEndpoint, BotMood, BotProvider, BotRegistry, BotRuntimeBinding,
-    BotSpec, ChannelMessage, ChannelMessageKind, DiscussionRole, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
-    MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, QueuedHumanMessage, QueuedMessageStatus,
-    RelayDecision, RoleDocument, RoutineRecord, RoutineSpec, TurnFailure, TurnHand,
-    compile_turn_context_for_session, delegation_input, delegation_ledger, delegation_member_kind,
-    delegation_outcomes, discussion_input, discussion_reply, parse_delegation_plan,
+    BotActivityKind, BotAppearance, BotCustomEndpoint, BotMessageAttachmentMeta, BotMood,
+    BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotTurnErrorKind, BotTurnMetrics,
+    BotWorkspaceBrief, ChannelMessage, ChannelMessageKind, ComposerAttachmentInput,
+    DiscussionPhase, DiscussionRole, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN, MAX_MEMORY_BYTES,
+    MAX_ROLE_BYTES, MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RelayDecision,
+    RoleDocument, RosterMember, RoutineRecord, RoutineSpec, TurnFailure, TurnHand,
+    build_compact_member_roster, chair_triage_input, compile_turn_context_for_session,
+    delegation_input, delegation_ledger, delegation_member_kind, delegation_outcomes,
+    discussion_input, discussion_reply, is_pass_reply, parallel_opening_input,
+    parse_delegation_plan, rebuttal_input, select_rebuttal_speakers, strip_solo_marker,
 };
 use zerocode_core::capabilities::OneShotRoad;
 use zerocode_core::explain::{self, OneShotPrompt};
@@ -28,15 +32,16 @@ use crate::bots_runtime::{
     APPROVAL_CARD, ApprovalReply, BotApproval, BotQuestionOption, BotQuestionPrompt,
     BotsRelayContinueResponse, BotsRuntime, HumanQueueError, HumanRelayAdmission, PendingRelayHop,
     PendingRelaySummary, QUESTION_CARD, QueuedHumanTurn, RelayWindow, RuntimeBudgetSnapshot,
-    TurnCancel, binding_mode_summary, clamp_bounds_to_primary_monitor, discussion_hops,
-    format_channel_history, opens_discussion, peer_hops_after_reply, room_members,
+    TurnCancel, WarmPoolKey, WarmSessionFingerprint, binding_mode_summary,
+    clamp_bounds_to_primary_monitor, delegation_hops, discussion_hops, format_channel_history,
+    opens_discussion, peer_hops_after_reply, room_members,
 };
 use crate::bots_store::{
     BotChannelInfo, BotDocsPayload, ChannelPage, QueueLoadWarning, append_channel_message,
     bot_workspace_dir, clear_channel, count_channel_messages, create_room, delete_channel,
-    ensure_bot_docs, list_channel_infos, load_registry, load_routines, read_bot_docs,
-    read_channel_page, remove_bot_dir, room_discussion, save_bot_docs, save_registry,
-    save_routines, update_channel_meta,
+    ensure_bot_docs, find_channel_message_by_seq, list_channel_infos, load_registry, load_routines,
+    read_bot_docs, read_channel_messages_since_seq, read_channel_page, remove_bot_dir,
+    room_discussion, save_bot_docs, save_registry, save_routines, update_channel_meta,
 };
 use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
@@ -199,7 +204,87 @@ pub(crate) struct BotDeltaEvent {
     pub(crate) message: Option<ChannelMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) approval: Option<BotApproval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) activity: Option<BotActivityKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) activity_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error_kind: Option<BotTurnErrorKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) trigger_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) discussion_phase: Option<DiscussionPhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) discussion_completed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) discussion_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) active_bot_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) doc_kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source_seq: Option<u64>,
     pub(crate) runtime_budget: RuntimeBudgetSnapshot,
+}
+
+impl BotDeltaEvent {
+    fn new(kind: &'static str, runtime_budget: RuntimeBudgetSnapshot) -> Self {
+        Self {
+            kind,
+            bot_id: None,
+            channel_id: None,
+            mood: None,
+            live_text: None,
+            message: None,
+            approval: None,
+            activity: None,
+            activity_target: None,
+            error_kind: None,
+            trigger_seq: None,
+            discussion_phase: None,
+            discussion_completed: None,
+            discussion_total: None,
+            active_bot_ids: None,
+            doc_kind: None,
+            source_seq: None,
+            runtime_budget,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct PickedContextFile {
+    pub(crate) path: String,
+    pub(crate) display_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) line_start: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) line_end: Option<u32>,
+    pub(crate) byte_len: usize,
+    pub(crate) truncated: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TurnResult {
+    text: String,
+    metrics: BotTurnMetrics,
+}
+
+struct TurnPromptSpec<'a> {
+    bots: &'a [BotSpec],
+    input_text: &'a str,
+    attachments_block: Option<&'a str>,
+    force_reanchor: bool,
+    exclude_seq: Option<u64>,
+    is_discussion: bool,
+}
+
+pub(crate) fn stop_warm_sessions(wires: &crate::wire_runtime::WireRuntime, ids: Vec<u64>) {
+    for id in ids {
+        if let Ok(wire_id) = crate::wire_runtime::WireId::try_from(id) {
+            let _ = wires.stop(wire_id);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -974,13 +1059,20 @@ pub(crate) struct ChannelDeletePreview {
     pub(crate) queued_count: usize,
     pub(crate) routine_count: usize,
     pub(crate) queue_unavailable: bool,
+    pub(crate) routines_unavailable: bool,
     pub(crate) can_delete: bool,
 }
 
 fn hydrate_room_runtime_for_checks(config_root: &Path, runtime: &BotsRuntime) {
     let _ = runtime.hydrate_human_queue(config_root);
-    if let Ok(disk_routines) = load_routines(config_root) {
-        runtime.hydrate_routines_if_empty(disk_routines);
+    match load_routines(config_root) {
+        Ok(disk_routines) => {
+            runtime.hydrate_routines_if_empty(disk_routines);
+            runtime.set_routines_unavailable(false);
+        }
+        Err(_) => {
+            runtime.set_routines_unavailable(true);
+        }
     }
 }
 
@@ -1005,7 +1097,8 @@ pub(crate) fn channel_delete_preview(
         && !activity.relay_active
         && activity.queued_count == 0
         && activity.routine_count == 0
-        && !activity.queue_unavailable;
+        && !activity.queue_unavailable
+        && !activity.routines_unavailable;
     Ok(ChannelDeletePreview {
         channel_id: info.id,
         display_name: info.display_name,
@@ -1017,6 +1110,7 @@ pub(crate) fn channel_delete_preview(
         queued_count: activity.queued_count,
         routine_count: activity.routine_count,
         queue_unavailable: activity.queue_unavailable,
+        routines_unavailable: activity.routines_unavailable,
         can_delete,
     })
 }
@@ -1088,14 +1182,8 @@ pub(crate) fn bots_create_room(
         &app,
         &state,
         BotDeltaEvent {
-            kind: "channel_created",
-            bot_id: None,
             channel_id: Some(info.id.clone()),
-            mood: None,
-            live_text: None,
-            message: None,
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
+            ..BotDeltaEvent::new("channel_created", state.bots().budget_snapshot())
         },
         true,
     );
@@ -1151,18 +1239,16 @@ pub(crate) fn bots_delete_channel(
         turn_hand_of(hand),
         &channel_id,
     )?;
+    stop_warm_sessions(
+        &state.shell_runtime().wires,
+        state.bots().evict_warm_for_channel(&channel_id),
+    );
     emit_bots_delta(
         &app,
         &state,
         BotDeltaEvent {
-            kind: "channel_deleted",
-            bot_id: None,
             channel_id: Some(channel_id),
-            mood: None,
-            live_text: None,
-            message: None,
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
+            ..BotDeltaEvent::new("channel_deleted", state.bots().budget_snapshot())
         },
         true,
     );
@@ -1182,18 +1268,16 @@ pub(crate) fn bots_clear_channel(
         turn_hand_of(hand),
         &channel_id,
     )?;
+    stop_warm_sessions(
+        &state.shell_runtime().wires,
+        state.bots().evict_warm_for_channel(&channel_id),
+    );
     emit_bots_delta(
         &app,
         &state,
         BotDeltaEvent {
-            kind: "channel_cleared",
-            bot_id: None,
             channel_id: Some(channel_id),
-            mood: None,
-            live_text: None,
-            message: None,
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
+            ..BotDeltaEvent::new("channel_cleared", state.bots().budget_snapshot())
         },
         true,
     );
@@ -1606,14 +1690,9 @@ pub(crate) fn bots_create(
         &app,
         &state,
         BotDeltaEvent {
-            kind: "bot_created",
             bot_id: Some(spec.id.clone()),
-            channel_id: None,
             mood: Some(spec.appearance.mood),
-            live_text: None,
-            message: None,
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
+            ..BotDeltaEvent::new("bot_created", state.bots().budget_snapshot())
         },
         true,
     );
@@ -1661,18 +1740,17 @@ pub(crate) fn bots_update(
     )?;
     save_registry(state.config_root(), &registry)?;
     settle_endpoint_key(state.local_data_root(), before.as_ref(), &spec);
+    stop_warm_sessions(
+        &state.shell_runtime().wires,
+        state.bots().evict_warm_for_bot(&spec.id),
+    );
     emit_bots_delta(
         &app,
         &state,
         BotDeltaEvent {
-            kind: "bot_updated",
             bot_id: Some(spec.id.clone()),
-            channel_id: None,
             mood: Some(spec.appearance.mood),
-            live_text: None,
-            message: None,
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
+            ..BotDeltaEvent::new("bot_updated", state.bots().budget_snapshot())
         },
         true,
     );
@@ -1713,18 +1791,16 @@ pub(crate) fn bots_delete(
         forget_endpoint_key(state.local_data_root(), &bot_id);
     }
     state.bots().finish_turn(&bot_id, BotMood::Idle);
+    stop_warm_sessions(
+        &state.shell_runtime().wires,
+        state.bots().evict_warm_for_bot(&bot_id),
+    );
     emit_bots_delta(
         &app,
         &state,
         BotDeltaEvent {
-            kind: "bot_deleted",
             bot_id: Some(bot_id),
-            channel_id: None,
-            mood: None,
-            live_text: None,
-            message: None,
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
+            ..BotDeltaEvent::new("bot_deleted", state.bots().budget_snapshot())
         },
         true,
     );
@@ -1968,7 +2044,12 @@ pub(crate) fn bots_save_docs(
     if turn_hand_of(hand) != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
-    save_bot_docs(state.config_root(), &bot_id, &role_md, memory_md.as_deref())
+    let saved = save_bot_docs(state.config_root(), &bot_id, &role_md, memory_md.as_deref())?;
+    stop_warm_sessions(
+        &state.shell_runtime().wires,
+        state.bots().evict_warm_for_bot(&bot_id),
+    );
+    Ok(saved)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -2006,10 +2087,7 @@ impl Drop for TurnFinishGuard<'_> {
                 bot_id: Some(self.bot_id.clone()),
                 channel_id: Some(self.channel_id.to_string()),
                 mood: Some(self.final_mood),
-                live_text: None,
-                message: None,
-                approval: None,
-                runtime_budget: self.state.bots().budget_snapshot(),
+                ..BotDeltaEvent::new("bot_mood", self.state.bots().budget_snapshot())
             },
             true,
         );
@@ -2040,15 +2118,239 @@ impl Drop for ReservedSlotGuard<'_> {
     }
 }
 
-struct WireStopGuard<'a> {
+struct WarmWireLeaseGuard<'a> {
+    runtime: &'a BotsRuntime,
     wires: &'a wire_runtime::WireRuntime,
-    id: wire_runtime::WireId,
+    key: WarmPoolKey,
+    session_id: wire_runtime::WireId,
+    parked_in_pool: bool,
+    keep_warm: bool,
 }
 
-impl Drop for WireStopGuard<'_> {
+impl Drop for WarmWireLeaseGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.wires.stop(self.id);
+        if !self.keep_warm {
+            if self.parked_in_pool {
+                let _ = self
+                    .runtime
+                    .discard_warm_session(&self.key, u64::from(self.session_id));
+            }
+            let _ = self.wires.stop(self.session_id);
+        }
     }
+}
+
+fn hash_bytes_fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn sanitize_activity_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn is_forbidden_secret_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" || lower.starts_with(".env.") || lower == "id_rsa" || lower == "id_ed25519" {
+        return true;
+    }
+    lower.ends_with(".pem") || lower.ends_with(".key")
+}
+
+fn maybe_spawn_warm_reaper(app: &AppHandle, state: &AppState) {
+    if state.bots().idle_warm_count() == 0 || !state.bots().try_start_warm_reaper() {
+        return;
+    }
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("zerocode-bots-warm-reaper".to_string())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            loop {
+                std::thread::sleep(Duration::from_secs(15));
+                let expired = state.bots().reap_expired_warm_sessions(Instant::now());
+                stop_warm_sessions(&state.shell_runtime().wires, expired);
+                if state.bots().idle_warm_count() == 0 {
+                    state.bots().finish_warm_reaper();
+                    if state.bots().idle_warm_count() > 0 && state.bots().try_start_warm_reaper() {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        })
+        .ok();
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AgyStreamAccumulator {
+    pub(crate) live_text: String,
+    pub(crate) final_response: Option<String>,
+    pub(crate) raw_fallback: Vec<String>,
+    pub(crate) activity: BotActivityKind,
+    pub(crate) activity_target: Option<String>,
+    pub(crate) finished_reason: Option<String>,
+    pub(crate) status: Option<String>,
+    pub(crate) input_tokens: Option<u64>,
+    pub(crate) output_tokens: Option<u64>,
+    pub(crate) cached_tokens: Option<u64>,
+}
+
+impl AgyStreamAccumulator {
+    pub(crate) fn ingest_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            self.raw_fallback.push(trimmed.to_string());
+            return;
+        };
+        let Some(event) = value.get("event").and_then(|v| v.as_str()) else {
+            return;
+        };
+        match event {
+            "init" => {
+                self.activity = BotActivityKind::Thinking;
+                self.activity_target = None;
+            }
+            "step_update" => {
+                let step_type = value
+                    .get("step_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let tool_name = value
+                    .get("tool_name")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        value
+                            .pointer("/tool_info/tool_name")
+                            .or_else(|| value.pointer("/tool_info/name"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("");
+                if !tool_name.is_empty()
+                    || (!step_type.is_empty()
+                        && !matches!(step_type, "text" | "assistant" | "response"))
+                {
+                    self.activity = BotActivityKind::from_tool_signal(step_type, tool_name);
+                    let raw_target = value
+                        .pointer("/tool_info/parameters/path")
+                        .or_else(|| value.pointer("/tool_info/parameters/file_path"))
+                        .or_else(|| value.pointer("/parameters/path"))
+                        .or_else(|| value.pointer("/parameters/file_path"))
+                        .and_then(|v| v.as_str());
+                    self.activity_target = raw_target.and_then(sanitize_activity_target);
+                }
+
+                if let Some(delta) = value.get("delta").and_then(|v| v.as_str())
+                    && !delta.is_empty()
+                {
+                    self.live_text.push_str(delta);
+                    self.activity = BotActivityKind::WritingReply;
+                    self.activity_target = None;
+                } else if let Some(resp) = value.get("response").and_then(|v| v.as_str())
+                    && !resp.trim().is_empty()
+                {
+                    if resp.len() >= self.live_text.len() || !self.live_text.ends_with(resp) {
+                        self.live_text = resp.to_string();
+                    }
+                    self.activity = BotActivityKind::WritingReply;
+                    self.activity_target = None;
+                }
+            }
+            "result" => {
+                self.status = value
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                self.finished_reason = value
+                    .get("finished_reason")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                if let Some(resp) = value.get("response").and_then(|v| v.as_str())
+                    && !resp.trim().is_empty()
+                {
+                    self.final_response = Some(resp.to_string());
+                }
+                if let Some(usage) = value.get("usage") {
+                    self.input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64());
+                    self.output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64());
+                    self.cached_tokens = usage
+                        .get("cache_read_tokens")
+                        .or_else(|| usage.get("cached_tokens"))
+                        .and_then(|v| v.as_u64());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finish_reply(&self) -> Result<String, String> {
+        if self.finished_reason.as_deref() == Some("print_timeout") {
+            return Err("agy turn timed out (print_timeout)".to_string());
+        }
+        if matches!(self.status.as_deref(), Some("error" | "failed")) {
+            return Err(format!(
+                "agy turn failed ({})",
+                self.status.as_deref().unwrap_or("error")
+            ));
+        }
+        if let Some(final_resp) = self
+            .final_response
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(final_resp.to_string());
+        }
+        if !self.live_text.trim().is_empty() {
+            return Ok(self.live_text.trim().to_string());
+        }
+        let fallback = self.raw_fallback.join("\n");
+        let trimmed = fallback.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+        Err("agy turn completed with empty response".to_string())
+    }
+}
+
+fn kill_child_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let _ = crate::proc::quiet_command("taskkill")
+            .args(["/T", "/F", "/PID", &pid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = child.kill();
+    }
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        let _ = crate::codex_queue::signal_process_group(pid, libc::SIGKILL);
+        let _ = child.kill();
+    }
+    let _ = child.wait();
 }
 
 fn wire_agent_for_provider(provider: BotProvider) -> Result<&'static str, String> {
@@ -2185,6 +2487,18 @@ impl TurnError {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled
+    }
+
+    pub(crate) fn error_kind(&self) -> BotTurnErrorKind {
+        let Self {
+            failure, detail, ..
+        } = self;
+        BotTurnErrorKind::classify(detail, *failure == TurnFailure::Account)
+    }
+
+    pub(crate) fn into_detail(self) -> String {
+        let Self { detail, .. } = self;
+        detail
     }
 }
 
@@ -2370,11 +2684,46 @@ fn assemble_turn_prompt(
     prompt
 }
 
+fn assemble_warm_incremental_prompt(
+    dynamic_memory_delta: Option<&str>,
+    channel_history: &str,
+    user_text: &str,
+) -> String {
+    let mut prompt = String::with_capacity(
+        dynamic_memory_delta.map_or(0, str::len) + channel_history.len() + user_text.len() + 64,
+    );
+    if let Some(delta) = dynamic_memory_delta
+        && !delta.trim().is_empty()
+    {
+        prompt.push_str("[MEMORY]\n");
+        prompt.push_str(delta);
+        prompt.push_str("\n\n");
+    }
+    if !channel_history.trim().is_empty() {
+        prompt.push_str(channel_history);
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str("[USER]\n");
+    prompt.push_str(user_text);
+    prompt
+}
+
+fn user_text_with_attachments(input_text: &str, attachments_block: Option<&str>) -> String {
+    match attachments_block {
+        Some(block) if !block.trim().is_empty() => format!("{input_text}\n\n{block}"),
+        _ => input_text.to_string(),
+    }
+}
+
 fn execute_antigravity_turn(
+    app: &AppHandle,
     state: &AppState,
     bot: &BotSpec,
+    channel_id: &str,
     prompt_text: &str,
-) -> Result<String, TurnError> {
+    cancel: &TurnCancel,
+) -> Result<TurnResult, TurnError> {
+    let started_at = Instant::now();
     let _slot_guard = state
         .bots()
         .antigravity_slot()
@@ -2394,8 +2743,11 @@ fn execute_antigravity_turn(
     let cwd = bot_cwd(state.config_root(), bot)?;
     let mut command = crate::proc::quiet_command_on_path(&binary, path);
     command
-        .args(["--output-format", "text", "--print-timeout", "120s"])
-        .current_dir(&cwd);
+        .args(["--output-format", "stream-json", "--print-timeout", "120s"])
+        .current_dir(&cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     if !bot.binding.model.trim().is_empty() && bot.binding.model != "auto" {
         command.args(["--model", bot.binding.model.trim()]);
     }
@@ -2410,23 +2762,136 @@ fn execute_antigravity_turn(
     }
     // `-p`/`--print` consumes its immediate next token as the prompt value.
     command.args(["--print", prompt_text]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
 
-    let run = crate::resource_usage::run_bounded(command, Duration::from_secs(120))?;
-    let out_buf = String::from_utf8_lossy(&run.stdout.bytes);
-    let err_buf = String::from_utf8_lossy(&run.stderr.bytes);
-    let trimmed_out = out_buf.trim();
-    if !run.status.success() {
-        let reason = if err_buf.trim().is_empty() {
-            trimmed_out.to_string()
+    let mut child = std::process::Command::spawn(&mut command)
+        .map_err(|error| TurnError::from(format!("failed starting agy: {error}")))?;
+    struct ChildReapGuard(Option<std::process::Child>);
+    impl Drop for ChildReapGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                kill_child_process_tree(&mut c);
+            }
+        }
+    }
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| TurnError::from("agy stdout pipe unavailable".to_string()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| TurnError::from("agy stderr pipe unavailable".to_string()))?;
+    let mut child_guard = ChildReapGuard(Some(child));
+
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    if line_tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        const MAX_STDERR_BYTES: usize = 32 * 1024;
+        let mut out = Vec::new();
+        let mut limited = stderr.take(MAX_STDERR_BYTES as u64);
+        let _ = limited.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).trim().to_string()
+    });
+
+    let mut acc = AgyStreamAccumulator::default();
+    let deadline = Instant::now() + Duration::from_secs(125);
+    loop {
+        if cancel.is_cancelled() {
+            drop(child_guard);
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(TurnError::cancelled());
+        }
+        if Instant::now() >= deadline {
+            drop(child_guard);
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err("agy turn timed out after 125s".to_string().into());
+        }
+        match line_rx.recv_timeout(Duration::from_millis(40)) {
+            Ok(line) => {
+                let prev_activity = acc.activity;
+                let prev_target = acc.activity_target.clone();
+                let prev_len = acc.live_text.len();
+                acc.ingest_line(&line);
+                let activity_changed =
+                    acc.activity != prev_activity || acc.activity_target != prev_target;
+                let text_changed = acc.live_text.len() != prev_len;
+                if activity_changed || text_changed {
+                    emit_bots_delta(
+                        app,
+                        state,
+                        BotDeltaEvent {
+                            kind: "turn_streaming",
+                            bot_id: Some(bot.id.clone()),
+                            channel_id: Some(channel_id.to_string()),
+                            mood: Some(BotMood::Working),
+                            live_text: (!acc.live_text.is_empty()).then(|| acc.live_text.clone()),
+                            activity: Some(acc.activity),
+                            activity_target: acc.activity_target.clone(),
+                            ..BotDeltaEvent::new("turn_streaming", state.bots().budget_snapshot())
+                        },
+                        activity_changed,
+                    );
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let status = child_guard
+        .0
+        .take()
+        .expect("child present")
+        .wait()
+        .map_err(|error| TurnError::from(format!("failed waiting on agy: {error}")))?;
+    let _ = stdout_handle.join();
+    let err_buf = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let reason = if !err_buf.is_empty() {
+            err_buf
         } else {
-            err_buf.trim().to_string()
+            acc.finish_reply().err().unwrap_or_default()
         };
-        return Err(format!("agy exited with status {}: {reason}", run.status).into());
+        return Err(format!("agy exited with status {status}: {reason}").into());
     }
-    if trimmed_out.is_empty() {
-        return Err("agy turn completed with empty response".to_string().into());
-    }
-    Ok(trimmed_out.to_string())
+    let reply = acc.finish_reply().map_err(TurnError::from)?;
+
+    let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(TurnResult {
+        text: reply,
+        metrics: BotTurnMetrics {
+            duration_ms,
+            model: bot.binding.model.clone(),
+            warm: false,
+            input_tokens: acc.input_tokens,
+            output_tokens: acc.output_tokens,
+            cached_tokens: acc.cached_tokens,
+        },
+    })
 }
 
 fn execute_bot_turn_on_wire(
@@ -2434,74 +2899,196 @@ fn execute_bot_turn_on_wire(
     state: &AppState,
     bot: &BotSpec,
     channel_id: &str,
-    prompt_text: &str,
+    spec: &TurnPromptSpec<'_>,
     cancel: &TurnCancel,
-) -> Result<String, TurnError> {
+) -> Result<TurnResult, TurnError> {
+    let started_at = Instant::now();
     let agent = wire_agent_for_provider(bot.binding.provider)?;
-    let found = scm_runtime::detected_agents(false)
-        .into_iter()
-        .find(|row| row.id == agent)
-        .ok_or_else(|| format!("{agent} is not in the ZeroCode agent catalog"))?;
-    let name = found
-        .found_as
-        .ok_or_else(|| format!("{} CLI is not installed on this machine", found.name))?;
-    let path = shell_path::launch_path();
-    let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
-        .ok_or_else(|| format!("{name} was not found on PATH"))?;
-    let launch_env = bot_launch_env(state.config_root(), bot, agent).map_err(TurnError::account)?;
-    let launch_env = with_second_brain(
-        launch_env,
-        bot.binding.provider,
-        crate::hooks::second_brain_vault().as_deref(),
-    );
     let cwd = bot_cwd(state.config_root(), bot)?;
+    let wires = &state.shell_runtime().wires;
+    let pool_key = WarmPoolKey {
+        channel_id: channel_id.to_string(),
+        bot_id: bot.id.clone(),
+    };
+
+    let docs = read_bot_docs(state.config_root(), &bot.id)?;
+    let role_doc = RoleDocument::parse(&docs.role_md).map_err(|e| e.to_string())?;
+    let mut mem_doc = MemoryDocument::parse(&docs.memory_md);
+    mem_doc.compact_to_budget(MAX_MEMORY_BYTES);
+    let role_hash = hash_bytes_fnv1a(docs.role_md.as_bytes());
+    let memory_hash = hash_bytes_fnv1a(mem_doc.render().as_bytes());
+    let mut docs_cursor = docs.cursor;
+
+    let fingerprint = WarmSessionFingerprint {
+        provider: bot.binding.provider,
+        account_id: bot.binding.account_id.clone(),
+        model: bot.binding.model.clone(),
+        effort: bot.binding.effort.clone(),
+        workspace_path: cwd.clone(),
+        role_hash,
+    };
+
+    let mut warm_hit = None;
+    {
+        let (acquired, evicted) =
+            state
+                .bots()
+                .acquire_warm_session(pool_key.clone(), &fingerprint, Instant::now());
+        stop_warm_sessions(wires, evicted);
+        if let Some(acq) = acquired {
+            let healthy = acq.session.running()
+                && wire_runtime::log_of(&acq.session, acq.log_after)
+                    .is_ok_and(|log| !matches!(log.status, "ended" | "failed"));
+            if healthy {
+                warm_hit = Some(acq);
+            } else {
+                let _ = wires.stop(acq.session.id);
+            }
+        }
+    }
 
     let model_opt = (!bot.binding.model.trim().is_empty() && bot.binding.model != "auto")
         .then_some(bot.binding.model.as_str());
-    let effort_opt = bot
-        .binding
-        .effort
-        .as_deref()
-        .filter(|e| !e.trim().is_empty());
-    let tuning = if zerocode_core::agent::wire_road(agent)
-        .is_some_and(|road| road.protocol == "claude-stream")
-    {
-        zerocode_core::orchestration::tuning_words(agent, model_opt, effort_opt)?
-    } else {
-        Vec::new()
+
+    let (session, parked_in_pool, is_warm, log_after, last_seen_seq, last_memory_hash) =
+        if let Some(acq) = warm_hit {
+            (
+                acq.session,
+                true,
+                true,
+                acq.log_after,
+                acq.last_seen_seq,
+                acq.last_memory_hash,
+            )
+        } else {
+            let found = scm_runtime::detected_agents(false)
+                .into_iter()
+                .find(|row| row.id == agent)
+                .ok_or_else(|| format!("{agent} is not in the ZeroCode agent catalog"))?;
+            let name = found
+                .found_as
+                .ok_or_else(|| format!("{} CLI is not installed on this machine", found.name))?;
+            let path = shell_path::launch_path();
+            let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
+                .ok_or_else(|| format!("{name} was not found on PATH"))?;
+            let launch_env =
+                bot_launch_env(state.config_root(), bot, agent).map_err(TurnError::account)?;
+            let launch_env = with_second_brain(
+                launch_env,
+                bot.binding.provider,
+                crate::hooks::second_brain_vault().as_deref(),
+            );
+            let effort_opt = bot
+                .binding
+                .effort
+                .as_deref()
+                .filter(|e| !e.trim().is_empty());
+            let tuning = if zerocode_core::agent::wire_road(agent)
+                .is_some_and(|road| road.protocol == "claude-stream")
+            {
+                zerocode_core::orchestration::tuning_words(agent, model_opt, effort_opt)?
+            } else {
+                Vec::new()
+            };
+            let session = wires.start(
+                agent,
+                &binary,
+                &cwd,
+                env!("CARGO_PKG_VERSION"),
+                None,
+                None,
+                &tuning,
+                &launch_env,
+                wire_runtime::WireNews {
+                    changed: Box::new(|_| {}),
+                    acted: Box::new(|_, _| {}),
+                },
+            )?;
+            let (parked, evicted) = state.bots().register_cold_warm_session(
+                pool_key.clone(),
+                Arc::clone(&session),
+                fingerprint,
+                Instant::now(),
+            );
+            stop_warm_sessions(wires, evicted);
+            (session, parked, false, 0, 0, 0)
+        };
+
+    let mut lease_guard = WarmWireLeaseGuard {
+        runtime: state.bots(),
+        wires,
+        key: pool_key.clone(),
+        session_id: session.id,
+        parked_in_pool,
+        keep_warm: false,
     };
 
-    let wires = &state.shell_runtime().wires;
-    let session = wires.start(
-        agent,
-        &binary,
-        &cwd,
-        env!("CARGO_PKG_VERSION"),
-        None,
-        None,
-        &tuning,
-        &launch_env,
-        wire_runtime::WireNews {
-            changed: Box::new(|_| {}),
-            acted: Box::new(|_, _| {}),
-        },
-    )?;
-    // Keep idle bots at 0 OS child processes once the turn finishes or fails.
-    let _stop_guard = WireStopGuard {
-        wires,
-        id: session.id,
-    };
     // A Stop that came while the CLI started leaves the prompt unsent.
     if cancel.is_cancelled() {
         return Err(TurnError::cancelled());
     }
 
-    if matches!(bot.binding.provider, BotProvider::Codex)
+    let user_text = user_text_with_attachments(spec.input_text, spec.attachments_block);
+    let (prompt_text, highest_seq) = if is_warm {
+        let (since_msgs, omitted) =
+            read_channel_messages_since_seq(state.config_root(), channel_id, last_seen_seq, 24)?;
+        let filtered: Vec<ChannelMessage> = since_msgs
+            .into_iter()
+            .filter(|m| spec.exclude_seq != Some(m.seq))
+            .collect();
+        let newest_seq = last_seen_seq
+            .max(filtered.iter().map(|m| m.seq).max().unwrap_or(0))
+            .max(spec.exclude_seq.unwrap_or(0));
+        let mut history = format_channel_history(channel_id, &filtered, spec.bots, 12_288);
+        if omitted > 0 && !history.trim().is_empty() {
+            history = format!("[{omitted} earlier messages omitted]\n{history}");
+        }
+        let mem_delta = if memory_hash != last_memory_hash || spec.force_reanchor {
+            let rendered = mem_doc.render();
+            (!rendered.trim().is_empty()).then_some(rendered)
+        } else {
+            None
+        };
+        let prompt = assemble_warm_incremental_prompt(mem_delta.as_deref(), &history, &user_text);
+        (prompt, newest_seq)
+    } else {
+        let compiled = compile_turn_context_for_session(
+            &role_doc,
+            &mem_doc,
+            &mut docs_cursor,
+            spec.force_reanchor,
+            true,
+        );
+        let recent = read_channel_page(state.config_root(), channel_id, None, 24)?;
+        let filtered: Vec<ChannelMessage> = recent
+            .messages
+            .into_iter()
+            .filter(|m| spec.exclude_seq != Some(m.seq))
+            .collect();
+        let newest_seq = filtered
+            .iter()
+            .map(|m| m.seq)
+            .max()
+            .unwrap_or(0)
+            .max(spec.exclude_seq.unwrap_or(0));
+        let history = format_channel_history(channel_id, &filtered, spec.bots, 12_288);
+        let prompt = assemble_turn_prompt(
+            &compiled.static_role_prefix,
+            compiled.dynamic_memory_delta.as_deref(),
+            &history,
+            &user_text,
+            spec.is_discussion,
+        );
+        (prompt, newest_seq)
+    };
+
+    if !is_warm
+        && matches!(bot.binding.provider, BotProvider::Codex)
         && let Some(model) = model_opt
     {
         let _ = session.set_model(model);
     }
-    session.send(prompt_text)?;
+    session.send(&prompt_text)?;
 
     let port = LiveWire {
         app,
@@ -2510,16 +3097,58 @@ fn execute_bot_turn_on_wire(
         bot,
         channel_id,
         cancel,
+        log_after,
+        current_activity: Mutex::new((BotActivityKind::Thinking, None)),
     };
-    match drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT)
+    let reply_text = match drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT)
         .map_err(|stop| stop.into_turn_error(&bot.id))?
     {
         WireEnd::Finished { status, turns } => {
-            wire_turn_answer(&bot.id, status, &turns).map_err(TurnError::from)
+            wire_turn_answer(&bot.id, status, &turns).map_err(TurnError::from)?
         }
         // No words of the bot's: the transcript keeps a handoff (`reply_kind`).
-        WireEnd::TakenOver => Ok(String::new()),
+        WireEnd::TakenOver => {
+            return Ok(TurnResult {
+                text: String::new(),
+                metrics: BotTurnMetrics {
+                    duration_ms: u64::try_from(started_at.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                    model: bot.binding.model.clone(),
+                    warm: is_warm,
+                    ..BotTurnMetrics::default()
+                },
+            });
+        }
+    };
+
+    if lease_guard.parked_in_pool && !cancel.is_cancelled() {
+        let new_log_after = wire_runtime::log_of(&session, log_after).map_or(log_after, |l| l.next);
+        let evicted = state.bots().park_warm_session(
+            &pool_key,
+            u64::from(session.id),
+            highest_seq,
+            memory_hash,
+            new_log_after,
+            Instant::now(),
+        );
+        let was_evicted = evicted.contains(&u64::from(session.id));
+        stop_warm_sessions(wires, evicted);
+        if !was_evicted {
+            lease_guard.keep_warm = true;
+            maybe_spawn_warm_reaper(app, state);
+        }
     }
+
+    let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(TurnResult {
+        text: reply_text,
+        metrics: BotTurnMetrics {
+            duration_ms,
+            model: bot.binding.model.clone(),
+            warm: is_warm,
+            ..BotTurnMetrics::default()
+        },
+    })
 }
 
 /// How long a wire turn may run on its own clock, counted from its prompt.
@@ -2610,6 +3239,8 @@ pub(crate) trait WireTurnPort {
     fn interrupt(&self);
     /// Tells the page the words said so far; `false` when it was not told.
     fn stream(&self, live_text: &str) -> bool;
+    /// Tells the page what tool or phase the bot is currently running.
+    fn stream_activity(&self, _activity: BotActivityKind, _target: Option<&str>) {}
     /// Puts one ask to the person and waits for their reply.
     fn ask_person(&self, ask: &wire_runtime::WireAsk) -> PersonReply;
     fn now(&self) -> Instant;
@@ -2671,6 +3302,7 @@ pub(crate) fn drive_wire_turn(
     let mut deadline = port.now() + turn_time;
     let mut saw_active = false;
     let mut last_live_text = String::new();
+    let mut last_activity: Option<(BotActivityKind, Option<String>)> = None;
     let mut handled_asks: HashSet<String> = HashSet::new();
     loop {
         if cancel.is_cancelled() {
@@ -2680,6 +3312,38 @@ pub(crate) fn drive_wire_turn(
         let log = port.log()?;
         if matches!(log.status, "working" | "starting") {
             saw_active = true;
+        }
+        let current_activity = if !log.asks.is_empty() {
+            Some((BotActivityKind::WaitingApproval, None))
+        } else if log
+            .live
+            .iter()
+            .any(|seg| seg.role == "assistant" && !seg.text.trim().is_empty())
+        {
+            Some((BotActivityKind::WritingReply, None))
+        } else if let Some(tool_turn) = log.turns.iter().rev().find(|t| t.tool.is_some()) {
+            let tool = tool_turn.tool.as_ref().expect("checked");
+            let kind = BotActivityKind::from_tool_signal(&tool.kind, &tool.name);
+            let target = tool
+                .file
+                .as_ref()
+                .and_then(|f| sanitize_activity_target(&f.path));
+            Some((kind, target))
+        } else if log
+            .live
+            .iter()
+            .any(|seg| seg.role == "thinking" && !seg.text.trim().is_empty())
+            || matches!(log.status, "working" | "starting")
+        {
+            Some((BotActivityKind::Thinking, None))
+        } else {
+            None
+        };
+        if let Some(next_act) = current_activity
+            && last_activity.as_ref() != Some(&next_act)
+        {
+            port.stream_activity(next_act.0, next_act.1.as_deref());
+            last_activity = Some(next_act);
         }
         // Only what the bot says to the room is streamed — never its thinking.
         // The words are remembered as told only once the page has them: one the
@@ -2797,11 +3461,13 @@ struct LiveWire<'a> {
     bot: &'a BotSpec,
     channel_id: &'a str,
     cancel: &'a TurnCancel,
+    log_after: u64,
+    current_activity: Mutex<(BotActivityKind, Option<String>)>,
 }
 
 impl WireTurnPort for LiveWire<'_> {
     fn log(&self) -> Result<wire_runtime::WireLog, String> {
-        wire_runtime::log_of(self.session, 0)
+        wire_runtime::log_of(self.session, self.log_after)
     }
 
     fn answer(
@@ -2819,6 +3485,11 @@ impl WireTurnPort for LiveWire<'_> {
     }
 
     fn stream(&self, live_text: &str) -> bool {
+        let (activity, activity_target) = self
+            .current_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         emit_bots_delta(
             self.app,
             self.state,
@@ -2828,12 +3499,37 @@ impl WireTurnPort for LiveWire<'_> {
                 channel_id: Some(self.channel_id.to_string()),
                 mood: Some(BotMood::Working),
                 live_text: Some(live_text.to_string()),
-                message: None,
-                approval: None,
-                runtime_budget: self.state.bots().budget_snapshot(),
+                activity: Some(activity),
+                activity_target,
+                ..BotDeltaEvent::new("turn_streaming", self.state.bots().budget_snapshot())
             },
             false,
         )
+    }
+
+    fn stream_activity(&self, activity: BotActivityKind, target: Option<&str>) {
+        let target_owned = target.map(str::to_string);
+        {
+            let mut guard = self
+                .current_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = (activity, target_owned.clone());
+        }
+        emit_bots_delta(
+            self.app,
+            self.state,
+            BotDeltaEvent {
+                kind: "turn_streaming",
+                bot_id: Some(self.bot.id.clone()),
+                channel_id: Some(self.channel_id.to_string()),
+                mood: Some(BotMood::Working),
+                activity: Some(activity),
+                activity_target: target_owned,
+                ..BotDeltaEvent::new("turn_streaming", self.state.bots().budget_snapshot())
+            },
+            true,
+        );
     }
 
     fn ask_person(&self, ask: &wire_runtime::WireAsk) -> PersonReply {
@@ -2859,14 +3555,11 @@ impl WireTurnPort for LiveWire<'_> {
             self.app,
             self.state,
             BotDeltaEvent {
-                kind: "approval_requested",
                 bot_id: Some(self.bot.id.clone()),
                 channel_id: Some(self.channel_id.to_string()),
                 mood: Some(BotMood::Waiting),
-                live_text: None,
-                message: None,
                 approval: Some(approval.clone()),
-                runtime_budget: self.state.bots().budget_snapshot(),
+                ..BotDeltaEvent::new("approval_requested", self.state.bots().budget_snapshot())
             },
             true,
         );
@@ -2876,14 +3569,10 @@ impl WireTurnPort for LiveWire<'_> {
                 self.app,
                 self.state,
                 BotDeltaEvent {
-                    kind: "approval_resolved",
                     bot_id: Some(self.bot.id.clone()),
                     channel_id: Some(self.channel_id.to_string()),
-                    mood: None,
-                    live_text: None,
-                    message: None,
                     approval: Some(expired),
-                    runtime_budget: self.state.bots().budget_snapshot(),
+                    ..BotDeltaEvent::new("approval_resolved", self.state.bots().budget_snapshot())
                 },
                 true,
             );
@@ -2963,6 +3652,26 @@ pub(crate) fn append_peer_reply(
     text: String,
     reply_to_seq: Option<u64>,
 ) -> Result<ChannelMessage, String> {
+    append_peer_reply_with_metrics(
+        config_root,
+        channel_id,
+        bot_id,
+        kind,
+        text,
+        reply_to_seq,
+        None,
+    )
+}
+
+pub(crate) fn append_peer_reply_with_metrics(
+    config_root: &Path,
+    channel_id: &str,
+    bot_id: &str,
+    kind: ChannelMessageKind,
+    text: String,
+    reply_to_seq: Option<u64>,
+    metrics: Option<BotTurnMetrics>,
+) -> Result<ChannelMessage, String> {
     let now_ms = epoch_ms_now();
     let message = ChannelMessage {
         seq: next_message_seq(now_ms),
@@ -2972,9 +3681,31 @@ pub(crate) fn append_peer_reply(
         text,
         reply_to_seq,
         created_at_ms: now_ms,
+        metrics,
+        attachments: None,
     };
     append_channel_message(config_root, &message)?;
     Ok(message)
+}
+
+fn resolve_prompt_text_for_non_wire(
+    config_root: &Path,
+    channel_id: &str,
+    bot_id: &str,
+    spec: &TurnPromptSpec<'_>,
+) -> Result<String, TurnError> {
+    let user_text = user_text_with_attachments(spec.input_text, spec.attachments_block);
+    let (prompt, _, _) = compile_prompt_for_turn(
+        config_root,
+        channel_id,
+        spec.bots,
+        bot_id,
+        &user_text,
+        spec.force_reanchor,
+        spec.exclude_seq,
+        spec.is_discussion,
+    )?;
+    Ok(prompt)
 }
 
 fn execute_bot_turn_for_spec(
@@ -2982,9 +3713,9 @@ fn execute_bot_turn_for_spec(
     state: &AppState,
     bot: &BotSpec,
     channel_id: &str,
-    prompt_text: &str,
+    spec: &TurnPromptSpec<'_>,
     relay_deadline_ms: Option<i64>,
-) -> Result<String, TurnError> {
+) -> Result<TurnResult, TurnError> {
     let cancel = state.bots().turn_cancel(channel_id, &bot.id);
     if cancel.is_cancelled() {
         return Err(TurnError::cancelled());
@@ -3000,19 +3731,20 @@ fn execute_bot_turn_for_spec(
             channel_id: Some(channel_id.to_string()),
             mood: Some(BotMood::Working),
             live_text: None,
-            message: None,
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
+            activity: Some(BotActivityKind::Thinking),
+            ..BotDeltaEvent::new("turn_streaming", state.bots().budget_snapshot())
         },
         true,
     );
     let turn = if bot.binding.provider.uses_custom_endpoint() {
+        let prompt_text =
+            resolve_prompt_text_for_non_wire(state.config_root(), channel_id, &bot.id, spec)?;
         execute_endpoint_turn(
             app,
             state,
             bot,
             channel_id,
-            prompt_text,
+            &prompt_text,
             relay_deadline_ms,
             &cancel,
         )
@@ -3020,8 +3752,16 @@ fn execute_bot_turn_for_spec(
         match refuse_unselected_account(state.config_root(), bot) {
             Err(detail) => Err(TurnError::account(detail)),
             Ok(()) => match bot.binding.provider {
-                BotProvider::Antigravity => execute_antigravity_turn(state, bot, prompt_text),
-                _ => execute_bot_turn_on_wire(app, state, bot, channel_id, prompt_text, &cancel),
+                BotProvider::Antigravity => {
+                    let prompt_text = resolve_prompt_text_for_non_wire(
+                        state.config_root(),
+                        channel_id,
+                        &bot.id,
+                        spec,
+                    )?;
+                    execute_antigravity_turn(app, state, bot, channel_id, &prompt_text, &cancel)
+                }
+                _ => execute_bot_turn_on_wire(app, state, bot, channel_id, spec, &cancel),
             },
         }
     };
@@ -3043,7 +3783,8 @@ fn execute_endpoint_turn(
     prompt_text: &str,
     relay_deadline_ms: Option<i64>,
     cancel: &TurnCancel,
-) -> Result<String, TurnError> {
+) -> Result<TurnResult, TurnError> {
+    let started_at = Instant::now();
     let endpoint = bot
         .custom_endpoint
         .as_ref()
@@ -3062,14 +3803,13 @@ fn execute_endpoint_turn(
                 channel_id: Some(channel_id.to_string()),
                 mood: Some(BotMood::Working),
                 live_text: Some(live.to_string()),
-                message: None,
-                approval: None,
-                runtime_budget: state.bots().budget_snapshot(),
+                activity: Some(BotActivityKind::WritingReply),
+                ..BotDeltaEvent::new("turn_streaming", state.bots().budget_snapshot())
             },
-            false,
+            true,
         );
     };
-    crate::bots_zo_endpoint::run_endpoint_bot_turn(
+    let text = crate::bots_zo_endpoint::run_endpoint_bot_turn(
         &EndpointTurn {
             zo_binary: &zo_binary,
             parent: &crate::bots_zo_endpoint::bot_zo_parent(),
@@ -3081,7 +3821,17 @@ fn execute_endpoint_turn(
         },
         Some(&mut on_live),
     )
-    .map_err(TurnError::endpoint)
+    .map_err(TurnError::endpoint)?;
+    let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(TurnResult {
+        text,
+        metrics: BotTurnMetrics {
+            duration_ms,
+            model: bot.binding.model.clone(),
+            warm: false,
+            ..BotTurnMetrics::default()
+        },
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3126,6 +3876,7 @@ pub(crate) fn compile_prompt_for_turn(
     ))
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests"))]
 pub(crate) fn compile_prompt_for_bot(
     config_root: &Path,
     channel_id: &str,
@@ -3205,7 +3956,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                     let prompt = state
                         .bots()
                         .try_begin_routine_turn(&action, &bot, epoch_ms_now());
-                    let outcome = prompt.map(|prompt_raw| -> Result<String, TurnError> {
+                    let outcome = prompt.map(|prompt_raw| -> Result<TurnResult, TurnError> {
                         let mut finish_guard = TurnFinishGuard {
                             app: &app,
                             state: &state,
@@ -3214,21 +3965,20 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                             final_mood: BotMood::Failed,
                             primary_relay_generation: None,
                         };
-                        let (prompt_text, _, _) = compile_prompt_for_bot(
-                            state.config_root(),
-                            &action.channel_id,
-                            &registry.bots,
-                            &bot.id,
-                            &prompt_raw,
-                            false,
-                            None,
-                        )?;
-                        let reply = execute_bot_turn_for_spec(
+                        let prompt_input = TurnPromptSpec {
+                            bots: &registry.bots,
+                            input_text: &prompt_raw,
+                            attachments_block: None,
+                            force_reanchor: false,
+                            exclude_seq: None,
+                            is_discussion: false,
+                        };
+                        let result = execute_bot_turn_for_spec(
                             &app,
                             &state,
                             &bot,
                             &action.channel_id,
-                            &prompt_text,
+                            &prompt_input,
                             None,
                         )
                         .inspect_err(|error| {
@@ -3237,11 +3987,11 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                             }
                         })?;
                         finish_guard.final_mood = BotMood::Responded;
-                        Ok(reply)
+                        Ok(result)
                     });
 
                     match outcome {
-                        Some(Ok(reply)) => {
+                        Some(Ok(result)) => {
                             let _ = state
                                 .bots()
                                 .record_routine_outcome(&action.routine_id, Ok(()));
@@ -3250,24 +4000,26 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                                 seq: next_message_seq(now_ms),
                                 channel_id: action.channel_id.clone(),
                                 sender_id: bot.id.clone(),
-                                kind: reply_kind(&reply, ChannelMessageKind::Bot),
-                                text: reply,
+                                kind: reply_kind(&result.text, ChannelMessageKind::Bot),
+                                text: result.text,
                                 reply_to_seq: None,
                                 created_at_ms: now_ms,
+                                metrics: Some(result.metrics),
+                                attachments: None,
                             };
                             let _ = append_channel_message(state.config_root(), &msg);
                             emit_bots_delta(
                                 &app,
                                 &state,
                                 BotDeltaEvent {
-                                    kind: "routine_completed",
                                     bot_id: Some(bot.id.clone()),
                                     channel_id: Some(action.channel_id),
                                     mood: Some(BotMood::Responded),
-                                    live_text: None,
                                     message: Some(msg),
-                                    approval: None,
-                                    runtime_budget: state.bots().budget_snapshot(),
+                                    ..BotDeltaEvent::new(
+                                        "routine_completed",
+                                        state.bots().budget_snapshot(),
+                                    )
                                 },
                                 true,
                             );
@@ -3295,11 +4047,139 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
         });
 }
 
+const MAX_COMPOSER_ATTACHMENTS: usize = 3;
+const MAX_ATTACHMENT_BYTES: usize = 24 * 1024;
+const MAX_ATTACHMENT_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+fn truncate_utf8_to_bytes(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+fn display_path_for_attachment(canonical: &Path, canon_root: Option<&Path>) -> String {
+    if let Some(root) = canon_root
+        && let Ok(rel) = canonical.strip_prefix(root)
+    {
+        return rel.to_string_lossy().into_owned();
+    }
+    canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or_else(|| "file".to_string(), str::to_string)
+}
+
+pub(crate) fn resolve_composer_attachments(
+    inputs: &[ComposerAttachmentInput],
+    workspace_root: Option<&Path>,
+    is_picked: impl Fn(&Path) -> bool,
+) -> Result<(String, Vec<BotMessageAttachmentMeta>), String> {
+    if inputs.is_empty() {
+        return Ok((String::new(), Vec::new()));
+    }
+    let canon_root = workspace_root.and_then(|root| std::fs::canonicalize(root).ok());
+    let mut block = String::from("[ATTACHED FILES]");
+    let mut metas = Vec::new();
+
+    for input in inputs.iter().take(MAX_COMPOSER_ATTACHMENTS) {
+        let raw_trimmed = input.path.trim();
+        if raw_trimmed.is_empty() {
+            continue;
+        }
+        let raw_path = PathBuf::from(raw_trimmed);
+        if is_forbidden_secret_file(&raw_path) {
+            return Err("attachment_forbidden_secret".to_string());
+        }
+        let candidate = if raw_path.is_relative() {
+            match workspace_root {
+                Some(root) => root.join(&raw_path),
+                None => raw_path,
+            }
+        } else {
+            raw_path
+        };
+        let canonical = std::fs::canonicalize(&candidate)
+            .map_err(|_| format!("attachment not found: {}", candidate.display()))?;
+        if is_forbidden_secret_file(&canonical) {
+            return Err("attachment_forbidden_secret".to_string());
+        }
+        let inside_workspace = canon_root
+            .as_ref()
+            .is_some_and(|root| canonical.starts_with(root));
+        if !inside_workspace && !is_picked(&canonical) {
+            return Err("attachment_outside_workspace".to_string());
+        }
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("cannot read attachment metadata: {e}"))?;
+        if !meta.is_file() {
+            return Err("attachment_not_a_file".to_string());
+        }
+        if meta.len() > MAX_ATTACHMENT_READ_BYTES {
+            return Err("attachment_too_large".to_string());
+        }
+        let raw_bytes =
+            std::fs::read(&canonical).map_err(|e| format!("cannot read attachment: {e}"))?;
+        if raw_bytes.contains(&0) {
+            return Err("attachment_binary_unsupported".to_string());
+        }
+        let raw_text = String::from_utf8_lossy(&raw_bytes);
+        let sliced = match (input.line_start, input.line_end) {
+            (Some(start), Some(end)) if start > 0 && end >= start => {
+                let skip = usize::try_from(start.saturating_sub(1)).unwrap_or(0);
+                let take =
+                    usize::try_from(end.saturating_sub(start).saturating_add(1)).unwrap_or(1);
+                raw_text
+                    .lines()
+                    .skip(skip)
+                    .take(take)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            (Some(start), None) if start > 0 => {
+                let skip = usize::try_from(start.saturating_sub(1)).unwrap_or(0);
+                raw_text.lines().skip(skip).collect::<Vec<_>>().join("\n")
+            }
+            _ => raw_text.into_owned(),
+        };
+        let masked = zerocode_core::private_data::mask(&sliced).text;
+        let (capped, truncated) = truncate_utf8_to_bytes(&masked, MAX_ATTACHMENT_BYTES);
+        let display_path = display_path_for_attachment(&canonical, canon_root.as_deref());
+        let header = match (input.line_start, input.line_end) {
+            (Some(s), Some(e)) => format!("\n--- {display_path} (lines {s}-{e}) ---\n"),
+            (Some(s), None) => format!("\n--- {display_path} (from line {s}) ---\n"),
+            _ => format!("\n--- {display_path} ---\n"),
+        };
+        block.push_str(&header);
+        block.push_str(capped);
+        if !capped.ends_with('\n') {
+            block.push('\n');
+        }
+        metas.push(BotMessageAttachmentMeta {
+            display_path,
+            line_start: input.line_start,
+            line_end: input.line_end,
+            byte_len: capped.len(),
+            truncated,
+        });
+    }
+
+    if metas.is_empty() {
+        return Ok((String::new(), Vec::new()));
+    }
+    Ok((block, metas))
+}
+
 /// A bot's turn runs for minutes — a 120 s wire turn, up to 300 s more for each
 /// approval, two collaboration turns after it — so it runs on the blocking
 /// pool, as the usage reads do (`cmd/usage.rs`), and never holds one of the
 /// async runtime's few threads (review 1.1.200, item 4).
 #[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn bots_send_message(
     app: AppHandle,
     hand: Hand<'_>,
@@ -3308,6 +4188,7 @@ pub(crate) async fn bots_send_message(
     text: String,
     force_reanchor: Option<bool>,
     discuss: Option<bool>,
+    attachments: Option<Vec<ComposerAttachmentInput>>,
 ) -> Result<SendTurnOutcome, String> {
     let verified_hand = turn_hand_of(hand);
     tauri::async_runtime::spawn_blocking(move || {
@@ -3320,6 +4201,7 @@ pub(crate) async fn bots_send_message(
             text,
             force_reanchor,
             discuss,
+            attachments,
         )
     })
     .await
@@ -3336,6 +4218,7 @@ fn send_message_turn(
     text: String,
     force_reanchor: Option<bool>,
     discuss: Option<bool>,
+    attachments: Option<Vec<ComposerAttachmentInput>>,
 ) -> Result<SendTurnOutcome, String> {
     if verified_hand != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
@@ -3349,8 +4232,8 @@ fn send_message_turn(
     let bot = registry
         .get(&bot_id)
         .ok_or_else(|| format!("bot `{bot_id}` not found"))?;
-    // Only explicit topic discussions (`discuss = Some(true)`) in an untagged multi-bot room
-    // open a discussion; normal sends go only to the selected or tagged bot.
+    // Untagged messages in a >=2 member room route through single-turn chair triage
+    // unless `discuss = Some(true)` forces direct 2-wave parallel discussion.
     let RoomTurn {
         discussion,
         discusses,
@@ -3359,12 +4242,27 @@ fn send_message_turn(
         &registry,
         &channel_id,
         trimmed,
-        discuss.unwrap_or(false),
+        discuss,
     );
     let bot = discussion
         .as_ref()
         .and_then(|run| registry.get(&run.members[0]))
         .unwrap_or(bot);
+    let workspace_root = bot
+        .workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(state.active_root()));
+    let (attachments_block, attachment_metas) = match attachments.as_deref() {
+        Some(inputs) if !inputs.is_empty() => {
+            resolve_composer_attachments(inputs, workspace_root.as_deref(), |canon| {
+                state.bots().is_picked_context_file_allowed(canon)
+            })?
+        }
+        _ => (String::new(), Vec::new()),
+    };
     let relay = state
         .bots()
         .begin_human_turn(verified_hand, &channel_id, bot, epoch_ms_now())?;
@@ -3376,6 +4274,8 @@ fn send_message_turn(
         HumanMessageTurn {
             channel_id: &channel_id,
             text: trimmed,
+            attachments_block: (!attachments_block.is_empty()).then_some(&attachments_block),
+            attachment_metas,
             force_reanchor: force_reanchor.unwrap_or(false),
             relay,
             queued: false,
@@ -3391,6 +4291,7 @@ fn send_message_turn(
 pub(crate) struct DiscussionRun {
     pub(crate) topic: Option<String>,
     pub(crate) members: Vec<String>,
+    pub(crate) force_discuss: bool,
 }
 
 /// How a room takes a person's message: the discussion it opens, if any, and
@@ -3401,34 +4302,844 @@ pub(crate) struct RoomTurn {
     pub(crate) discusses: bool,
 }
 
-/// How the room takes a person's message: the discussion it opens — the room's
-/// own topic and members when `discuss` is enabled, it lists two bots or more that
-/// exist, and the message tags none — and whether the room discusses at all.
+/// How the room takes a person's message: any untagged message in a room with at
+/// least two existing member bots opens chair triage (or forced discussion when
+/// `discuss == Some(true)`), while tagged messages go to the tagged bot alone.
 pub(crate) fn room_discussion_for(
     config_root: &Path,
     registry: &BotRegistry,
     channel_id: &str,
     text: &str,
-    discuss: bool,
+    discuss: Option<bool>,
 ) -> RoomTurn {
     let (topic, member_ids) = room_discussion(config_root, channel_id);
     let members = room_members(registry, &member_ids);
     let discusses = members.len() >= 2;
+    let force_discuss = discuss == Some(true);
     RoomTurn {
-        discussion: (discuss && opens_discussion(registry, &members, text))
-            .then_some(DiscussionRun { topic, members }),
+        discussion: opens_discussion(registry, &members, text).then_some(DiscussionRun {
+            topic,
+            members,
+            force_discuss,
+        }),
         discusses,
     }
+}
+
+pub(crate) fn compact_member_roster(
+    config_root: &Path,
+    registry: &BotRegistry,
+    member_ids: &[String],
+) -> String {
+    let docs: Vec<(&BotSpec, String, String)> = member_ids
+        .iter()
+        .filter_map(|id| registry.get(id))
+        .map(|bot| {
+            let (role_md, memory_md) = read_bot_docs(config_root, &bot.id).map_or_else(
+                |_| (String::new(), String::new()),
+                |d| (d.role_md, d.memory_md),
+            );
+            (bot, role_md, memory_md)
+        })
+        .collect();
+    let members: Vec<RosterMember<'_>> = docs
+        .iter()
+        .map(|(bot, role_md, memory_md)| RosterMember {
+            id: &bot.id,
+            name: &bot.name,
+            role_md,
+            memory_md,
+        })
+        .collect();
+    build_compact_member_roster(&members)
 }
 
 struct HumanMessageTurn<'a> {
     channel_id: &'a str,
     text: &'a str,
+    attachments_block: Option<&'a str>,
+    attachment_metas: Vec<BotMessageAttachmentMeta>,
     force_reanchor: bool,
     relay: HumanRelayAdmission,
     queued: bool,
     discussion: Option<DiscussionRun>,
     room_discusses: bool,
+}
+
+struct ConcurrencyGate {
+    avail: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl ConcurrencyGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            avail: Mutex::new(limit.max(1)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> ConcurrencyPermit<'_> {
+        let mut avail = self
+            .avail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *avail == 0 {
+            avail = self
+                .cv
+                .wait(avail)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *avail -= 1;
+        ConcurrencyPermit(self)
+    }
+}
+
+struct ConcurrencyPermit<'a>(&'a ConcurrencyGate);
+
+impl Drop for ConcurrencyPermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self
+            .0
+            .avail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *avail += 1;
+        self.0.cv.notify_one();
+    }
+}
+
+struct DiscussionActiveGuard<'a> {
+    app: &'a AppHandle,
+    state: &'a AppState,
+    channel_id: &'a str,
+    relay_generation: u64,
+}
+
+impl Drop for DiscussionActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.state.bots().finish_discussion(self.channel_id);
+        finish_relay_and_wake_queue(self.app, self.state, self.channel_id, self.relay_generation);
+    }
+}
+
+fn emit_discussion_progress(
+    app: &AppHandle,
+    state: &AppState,
+    channel_id: &str,
+    phase: DiscussionPhase,
+    completed: usize,
+    total: usize,
+    active_bot_ids: Vec<String>,
+) {
+    emit_bots_delta(
+        app,
+        state,
+        BotDeltaEvent {
+            channel_id: Some(channel_id.to_string()),
+            discussion_phase: Some(phase),
+            discussion_completed: Some(completed),
+            discussion_total: Some(total),
+            active_bot_ids: Some(active_bot_ids),
+            ..BotDeltaEvent::new("discussion_progress", state.bots().budget_snapshot())
+        },
+        true,
+    );
+}
+
+fn acquire_discussion_slot_with_wait(
+    runtime: &BotsRuntime,
+    channel_id: &str,
+    bot: &BotSpec,
+    disc_cancel: &TurnCancel,
+) -> Result<TurnCancel, TurnError> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if disc_cancel.is_cancelled() {
+            return Err(TurnError::cancelled());
+        }
+        match runtime.begin_discussion_member_turn(channel_id, bot, epoch_ms_now()) {
+            Ok(cancel) => return Ok(cancel),
+            Err(reason) => {
+                if Instant::now() >= deadline {
+                    return Err(TurnError::from(reason));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_parallel_discussion_after_chair(
+    app: &AppHandle,
+    state: &AppState,
+    registry: &BotRegistry,
+    chair_bot: &BotSpec,
+    channel_id: &str,
+    text: &str,
+    relay: HumanRelayAdmission,
+    human_msg: ChannelMessage,
+    chair_msg: ChannelMessage,
+    run: DiscussionRun,
+) -> Result<SendTurnOutcome, TurnError> {
+    let Some(disc_cancel) = state
+        .bots()
+        .begin_discussion_if_generation(channel_id, relay.generation)
+    else {
+        finish_relay_and_wake_queue(app, state, channel_id, relay.generation);
+        return Err(TurnError::cancelled());
+    };
+    let _disc_guard = DiscussionActiveGuard {
+        app,
+        state,
+        channel_id,
+        relay_generation: relay.generation,
+    };
+    let budget_cap = crate::bots_runtime::worker_process_budget().clamp(2, 4);
+    let gate = ConcurrencyGate::new(budget_cap);
+    let total_w1 = run.members.len();
+    let remaining_members = &run.members[1..];
+    let active_w1: Mutex<Vec<String>> = Mutex::new(remaining_members.to_vec());
+    let completed_w1 = std::sync::atomic::AtomicUsize::new(1);
+    let wave1_spoken: Mutex<Vec<(String, String)>> =
+        Mutex::new(vec![(chair_bot.id.clone(), chair_msg.text.clone())]);
+    let last_msg: Mutex<Option<ChannelMessage>> = Mutex::new(Some(chair_msg));
+    let any_cancelled = std::sync::atomic::AtomicBool::new(false);
+
+    emit_discussion_progress(
+        app,
+        state,
+        channel_id,
+        DiscussionPhase::Opening,
+        1,
+        total_w1,
+        remaining_members.to_vec(),
+    );
+
+    std::thread::scope(|scope| {
+        for member_id in remaining_members {
+            let gate_ref = &gate;
+            let active_ref = &active_w1;
+            let completed_ref = &completed_w1;
+            let spoken_ref = &wave1_spoken;
+            let last_msg_ref = &last_msg;
+            let any_cancelled_ref = &any_cancelled;
+            let disc_cancel_ref = &disc_cancel;
+            let run_topic = run.topic.as_deref();
+            let trigger_seq = human_msg.seq;
+            scope.spawn(move || {
+                let _permit = gate_ref.acquire();
+                let Some(member_bot) = registry.get(member_id) else {
+                    let mut active = active_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    active.retain(|id| id != member_id);
+                    let remaining = active.clone();
+                    drop(active);
+                    let done = completed_ref.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    emit_discussion_progress(
+                        app,
+                        state,
+                        channel_id,
+                        DiscussionPhase::Opening,
+                        done,
+                        total_w1,
+                        remaining,
+                    );
+                    return;
+                };
+
+                if let Ok(_cancel) = acquire_discussion_slot_with_wait(
+                    state.bots(),
+                    channel_id,
+                    member_bot,
+                    disc_cancel_ref,
+                ) {
+                    let mut finish_guard = TurnFinishGuard {
+                        app,
+                        state,
+                        channel_id,
+                        bot_id: member_bot.id.clone(),
+                        final_mood: BotMood::Failed,
+                        primary_relay_generation: None,
+                    };
+                    if disc_cancel_ref.is_cancelled() {
+                        finish_guard.final_mood = BotMood::Idle;
+                        any_cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                    } else {
+                        let asked =
+                            parallel_opening_input(run_topic, text, &member_bot.name, false);
+                        let prompt_input = TurnPromptSpec {
+                            bots: &registry.bots,
+                            input_text: &asked,
+                            attachments_block: None,
+                            force_reanchor: false,
+                            exclude_seq: Some(trigger_seq),
+                            is_discussion: true,
+                        };
+                        match execute_bot_turn_for_spec(
+                            app,
+                            state,
+                            member_bot,
+                            channel_id,
+                            &prompt_input,
+                            None,
+                        ) {
+                            Ok(result) => {
+                                let is_pass = is_pass_reply(&result.text);
+                                let (msg_kind, msg_text) = if is_pass {
+                                    (ChannelMessageKind::DiscussionSkip, String::new())
+                                } else {
+                                    (ChannelMessageKind::Bot, result.text.clone())
+                                };
+                                let reply_now = epoch_ms_now();
+                                let candidate = ChannelMessage {
+                                    seq: next_message_seq(reply_now),
+                                    channel_id: channel_id.to_string(),
+                                    sender_id: member_bot.id.clone(),
+                                    kind: msg_kind,
+                                    text: msg_text,
+                                    reply_to_seq: Some(trigger_seq),
+                                    created_at_ms: reply_now,
+                                    metrics: Some(result.metrics),
+                                    attachments: None,
+                                };
+                                if let Ok(Some(saved_msg)) = try_append_if_not_cancelled(
+                                    state.bots(),
+                                    channel_id,
+                                    &member_bot.id,
+                                    || {
+                                        append_channel_message(state.config_root(), &candidate)?;
+                                        Ok(candidate)
+                                    },
+                                ) {
+                                    finish_guard.final_mood = BotMood::Responded;
+                                    if !is_pass {
+                                        spoken_ref
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .push((member_bot.id.clone(), result.text));
+                                    }
+                                    *last_msg_ref
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                        Some(saved_msg.clone());
+                                    emit_bots_delta(
+                                        app,
+                                        state,
+                                        BotDeltaEvent {
+                                            bot_id: Some(member_bot.id.clone()),
+                                            channel_id: Some(channel_id.to_string()),
+                                            mood: Some(BotMood::Responded),
+                                            message: Some(saved_msg),
+                                            ..BotDeltaEvent::new(
+                                                "turn_completed",
+                                                state.bots().budget_snapshot(),
+                                            )
+                                        },
+                                        true,
+                                    );
+                                } else {
+                                    finish_guard.final_mood = BotMood::Idle;
+                                    any_cancelled_ref
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                }
+                            }
+                            Err(err) if err.is_cancelled() || disc_cancel_ref.is_cancelled() => {
+                                finish_guard.final_mood = BotMood::Idle;
+                                any_cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            Err(err) => {
+                                let err_kind = err.error_kind();
+                                let (kind, fail_text) =
+                                    failed_turn_line(state.local_data_root(), &member_bot.id, err);
+                                let now_ms = epoch_ms_now();
+                                let fail_msg = ChannelMessage {
+                                    seq: next_message_seq(now_ms),
+                                    channel_id: channel_id.to_string(),
+                                    sender_id: member_bot.id.clone(),
+                                    kind,
+                                    text: fail_text,
+                                    reply_to_seq: Some(trigger_seq),
+                                    created_at_ms: now_ms,
+                                    metrics: None,
+                                    attachments: None,
+                                };
+                                let _ = append_channel_message(state.config_root(), &fail_msg);
+                                emit_bots_delta(
+                                    app,
+                                    state,
+                                    BotDeltaEvent {
+                                        bot_id: Some(member_bot.id.clone()),
+                                        channel_id: Some(channel_id.to_string()),
+                                        mood: Some(BotMood::Failed),
+                                        message: Some(fail_msg),
+                                        error_kind: Some(err_kind),
+                                        trigger_seq: Some(trigger_seq),
+                                        ..BotDeltaEvent::new(
+                                            "turn_failed",
+                                            state.bots().budget_snapshot(),
+                                        )
+                                    },
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    any_cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                }
+
+                let mut active = active_ref
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                active.retain(|id| id != member_id);
+                let remaining = active.clone();
+                drop(active);
+                let done = completed_ref.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                emit_discussion_progress(
+                    app,
+                    state,
+                    channel_id,
+                    DiscussionPhase::Opening,
+                    done,
+                    total_w1,
+                    remaining,
+                );
+            });
+        }
+    });
+
+    if disc_cancel.is_cancelled() || any_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        emit_discussion_progress(
+            app,
+            state,
+            channel_id,
+            DiscussionPhase::Stopped,
+            completed_w1.load(std::sync::atomic::Ordering::Acquire),
+            total_w1,
+            Vec::new(),
+        );
+        return Err(TurnError::cancelled());
+    }
+
+    let mut w1_ordered = wave1_spoken
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    w1_ordered.sort_by_key(|(id, _)| {
+        run.members
+            .iter()
+            .position(|m| m == id)
+            .unwrap_or(usize::MAX)
+    });
+
+    // Wave 2 (Targeted Cross-Reaction — naturally skipped when fewer than 2 spoke in Wave 1).
+    let selected = select_rebuttal_speakers(&run.members, &w1_ordered, 2);
+    if !selected.is_empty() && !disc_cancel.is_cancelled() {
+        let total_w2 = selected.len();
+        let active_w2: Mutex<Vec<String>> = Mutex::new(selected.clone());
+        let completed_w2 = std::sync::atomic::AtomicUsize::new(0);
+
+        emit_discussion_progress(
+            app,
+            state,
+            channel_id,
+            DiscussionPhase::Rebuttal,
+            0,
+            total_w2,
+            selected.clone(),
+        );
+
+        std::thread::scope(|scope| {
+            for speaker_id in &selected {
+                let gate_ref = &gate;
+                let active_ref = &active_w2;
+                let completed_ref = &completed_w2;
+                let w1_ref = &w1_ordered;
+                let last_msg_ref = &last_msg;
+                let any_cancelled_ref = &any_cancelled;
+                let disc_cancel_ref = &disc_cancel;
+                let run_topic = run.topic.as_deref();
+                let trigger_seq = human_msg.seq;
+                scope.spawn(move || {
+                    let _permit = gate_ref.acquire();
+                    if let Some(speaker_bot) = registry.get(speaker_id)
+                        && let Ok(_cancel) = acquire_discussion_slot_with_wait(
+                            state.bots(),
+                            channel_id,
+                            speaker_bot,
+                            disc_cancel_ref,
+                        )
+                    {
+                        let mut finish_guard = TurnFinishGuard {
+                            app,
+                            state,
+                            channel_id,
+                            bot_id: speaker_bot.id.clone(),
+                            final_mood: BotMood::Failed,
+                            primary_relay_generation: None,
+                        };
+                        if disc_cancel_ref.is_cancelled() {
+                            finish_guard.final_mood = BotMood::Idle;
+                            any_cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                        } else {
+                            let prior_other: Vec<(String, String)> = w1_ref
+                                .iter()
+                                .filter(|(id, _)| id != speaker_id)
+                                .map(|(id, reply)| {
+                                    let name = registry
+                                        .get(id)
+                                        .map_or_else(|| id.clone(), |b| b.name.clone());
+                                    (name, reply.clone())
+                                })
+                                .collect();
+                            let reb_prompt = rebuttal_input(run_topic, text, &prior_other);
+                            let prompt_input = TurnPromptSpec {
+                                bots: &registry.bots,
+                                input_text: &reb_prompt,
+                                attachments_block: None,
+                                force_reanchor: false,
+                                exclude_seq: Some(trigger_seq),
+                                is_discussion: true,
+                            };
+                            match execute_bot_turn_for_spec(
+                                app,
+                                state,
+                                speaker_bot,
+                                channel_id,
+                                &prompt_input,
+                                None,
+                            ) {
+                                Ok(result) => {
+                                    if is_pass_reply(&result.text) {
+                                        finish_guard.final_mood = BotMood::Responded;
+                                    } else {
+                                        let reply_now = epoch_ms_now();
+                                        let candidate = ChannelMessage {
+                                            seq: next_message_seq(reply_now),
+                                            channel_id: channel_id.to_string(),
+                                            sender_id: speaker_bot.id.clone(),
+                                            kind: ChannelMessageKind::Bot,
+                                            text: result.text,
+                                            reply_to_seq: Some(trigger_seq),
+                                            created_at_ms: reply_now,
+                                            metrics: Some(result.metrics),
+                                            attachments: None,
+                                        };
+                                        if let Ok(Some(saved_msg)) = try_append_if_not_cancelled(
+                                            state.bots(),
+                                            channel_id,
+                                            &speaker_bot.id,
+                                            || {
+                                                append_channel_message(
+                                                    state.config_root(),
+                                                    &candidate,
+                                                )?;
+                                                Ok(candidate)
+                                            },
+                                        ) {
+                                            finish_guard.final_mood = BotMood::Responded;
+                                            *last_msg_ref.lock().unwrap_or_else(
+                                                std::sync::PoisonError::into_inner,
+                                            ) = Some(saved_msg.clone());
+                                            emit_bots_delta(
+                                                app,
+                                                state,
+                                                BotDeltaEvent {
+                                                    bot_id: Some(speaker_bot.id.clone()),
+                                                    channel_id: Some(channel_id.to_string()),
+                                                    mood: Some(BotMood::Responded),
+                                                    message: Some(saved_msg),
+                                                    ..BotDeltaEvent::new(
+                                                        "turn_completed",
+                                                        state.bots().budget_snapshot(),
+                                                    )
+                                                },
+                                                true,
+                                            );
+                                        } else {
+                                            finish_guard.final_mood = BotMood::Idle;
+                                            any_cancelled_ref
+                                                .store(true, std::sync::atomic::Ordering::Release);
+                                        }
+                                    }
+                                }
+                                Err(err)
+                                    if err.is_cancelled() || disc_cancel_ref.is_cancelled() =>
+                                {
+                                    finish_guard.final_mood = BotMood::Idle;
+                                    any_cancelled_ref
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                Err(err) => {
+                                    let err_kind = err.error_kind();
+                                    let (kind, fail_text) = failed_turn_line(
+                                        state.local_data_root(),
+                                        &speaker_bot.id,
+                                        err,
+                                    );
+                                    let now_ms = epoch_ms_now();
+                                    let fail_msg = ChannelMessage {
+                                        seq: next_message_seq(now_ms),
+                                        channel_id: channel_id.to_string(),
+                                        sender_id: speaker_bot.id.clone(),
+                                        kind,
+                                        text: fail_text,
+                                        reply_to_seq: Some(trigger_seq),
+                                        created_at_ms: now_ms,
+                                        metrics: None,
+                                        attachments: None,
+                                    };
+                                    let _ = append_channel_message(state.config_root(), &fail_msg);
+                                    emit_bots_delta(
+                                        app,
+                                        state,
+                                        BotDeltaEvent {
+                                            bot_id: Some(speaker_bot.id.clone()),
+                                            channel_id: Some(channel_id.to_string()),
+                                            mood: Some(BotMood::Failed),
+                                            message: Some(fail_msg),
+                                            error_kind: Some(err_kind),
+                                            trigger_seq: Some(trigger_seq),
+                                            ..BotDeltaEvent::new(
+                                                "turn_failed",
+                                                state.bots().budget_snapshot(),
+                                            )
+                                        },
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let mut active = active_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    active.retain(|id| id != speaker_id);
+                    let remaining = active.clone();
+                    drop(active);
+                    let done = completed_ref.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    emit_discussion_progress(
+                        app,
+                        state,
+                        channel_id,
+                        DiscussionPhase::Rebuttal,
+                        done,
+                        total_w2,
+                        remaining,
+                    );
+                });
+            }
+        });
+    }
+
+    if disc_cancel.is_cancelled() || any_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        emit_discussion_progress(
+            app,
+            state,
+            channel_id,
+            DiscussionPhase::Stopped,
+            total_w1,
+            total_w1,
+            Vec::new(),
+        );
+        return Err(TurnError::cancelled());
+    }
+
+    // Wave 3 (Chair Synthesis — always runs at the end of Round 1 so every discussion
+    // closes with a conclusion card and `+1 round` remains available).
+    if !disc_cancel.is_cancelled() {
+        let chair_id = &run.members[0];
+        if let Some(synth_bot) = registry.get(chair_id) {
+            emit_discussion_progress(
+                app,
+                state,
+                channel_id,
+                DiscussionPhase::Synthesizing,
+                total_w1,
+                total_w1,
+                vec![synth_bot.id.clone()],
+            );
+            if let Ok(_cancel) =
+                acquire_discussion_slot_with_wait(state.bots(), channel_id, synth_bot, &disc_cancel)
+            {
+                let mut finish_guard = TurnFinishGuard {
+                    app,
+                    state,
+                    channel_id,
+                    bot_id: synth_bot.id.clone(),
+                    final_mood: BotMood::Failed,
+                    primary_relay_generation: None,
+                };
+                let conclude_input = discussion_input(
+                    DiscussionRole::Conclude { all_passed: false },
+                    run.topic.as_deref(),
+                    text,
+                );
+                let prompt_input = TurnPromptSpec {
+                    bots: &registry.bots,
+                    input_text: &conclude_input,
+                    attachments_block: None,
+                    force_reanchor: false,
+                    exclude_seq: Some(human_msg.seq),
+                    is_discussion: true,
+                };
+                match execute_bot_turn_for_spec(
+                    app,
+                    state,
+                    synth_bot,
+                    channel_id,
+                    &prompt_input,
+                    None,
+                ) {
+                    Ok(result) => {
+                        let reply_now = epoch_ms_now();
+                        let candidate = ChannelMessage {
+                            seq: next_message_seq(reply_now),
+                            channel_id: channel_id.to_string(),
+                            sender_id: synth_bot.id.clone(),
+                            kind: reply_kind(
+                                &result.text,
+                                ChannelMessageKind::DiscussionConclusion,
+                            ),
+                            text: result.text,
+                            reply_to_seq: Some(human_msg.seq),
+                            created_at_ms: reply_now,
+                            metrics: Some(result.metrics),
+                            attachments: None,
+                        };
+                        if let Ok(Some(saved_msg)) = try_append_if_not_cancelled(
+                            state.bots(),
+                            channel_id,
+                            &synth_bot.id,
+                            || {
+                                append_channel_message(state.config_root(), &candidate)?;
+                                Ok(candidate)
+                            },
+                        ) {
+                            finish_guard.final_mood = BotMood::Responded;
+                            *last_msg
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(saved_msg.clone());
+                            emit_bots_delta(
+                                app,
+                                state,
+                                BotDeltaEvent {
+                                    bot_id: Some(synth_bot.id.clone()),
+                                    channel_id: Some(channel_id.to_string()),
+                                    mood: Some(BotMood::Responded),
+                                    message: Some(saved_msg),
+                                    ..BotDeltaEvent::new(
+                                        "turn_completed",
+                                        state.bots().budget_snapshot(),
+                                    )
+                                },
+                                true,
+                            );
+                        } else {
+                            finish_guard.final_mood = BotMood::Idle;
+                        }
+                    }
+                    Err(err) if err.is_cancelled() || disc_cancel.is_cancelled() => {
+                        finish_guard.final_mood = BotMood::Idle;
+                        emit_discussion_progress(
+                            app,
+                            state,
+                            channel_id,
+                            DiscussionPhase::Stopped,
+                            total_w1,
+                            total_w1,
+                            Vec::new(),
+                        );
+                        return Err(TurnError::cancelled());
+                    }
+                    Err(err) => {
+                        let err_kind = err.error_kind();
+                        let (kind, fail_text) =
+                            failed_turn_line(state.local_data_root(), &synth_bot.id, err);
+                        let now_ms = epoch_ms_now();
+                        let fail_msg = ChannelMessage {
+                            seq: next_message_seq(now_ms),
+                            channel_id: channel_id.to_string(),
+                            sender_id: synth_bot.id.clone(),
+                            kind,
+                            text: fail_text,
+                            reply_to_seq: Some(human_msg.seq),
+                            created_at_ms: now_ms,
+                            metrics: None,
+                            attachments: None,
+                        };
+                        let _ = append_channel_message(state.config_root(), &fail_msg);
+                        emit_bots_delta(
+                            app,
+                            state,
+                            BotDeltaEvent {
+                                bot_id: Some(synth_bot.id.clone()),
+                                channel_id: Some(channel_id.to_string()),
+                                mood: Some(BotMood::Failed),
+                                message: Some(fail_msg),
+                                error_kind: Some(err_kind),
+                                trigger_seq: Some(human_msg.seq),
+                                ..BotDeltaEvent::new("turn_failed", state.bots().budget_snapshot())
+                            },
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if disc_cancel.is_cancelled() {
+        emit_discussion_progress(
+            app,
+            state,
+            channel_id,
+            DiscussionPhase::Stopped,
+            total_w1,
+            total_w1,
+            Vec::new(),
+        );
+        return Err(TurnError::cancelled());
+    }
+
+    emit_discussion_progress(
+        app,
+        state,
+        channel_id,
+        DiscussionPhase::Done,
+        total_w1,
+        total_w1,
+        Vec::new(),
+    );
+
+    let bot_message = last_msg
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(|| ChannelMessage {
+            seq: next_message_seq(epoch_ms_now()),
+            channel_id: channel_id.to_string(),
+            sender_id: chair_bot.id.clone(),
+            kind: ChannelMessageKind::DiscussionSkip,
+            text: String::new(),
+            reply_to_seq: Some(human_msg.seq),
+            created_at_ms: epoch_ms_now(),
+            metrics: None,
+            attachments: None,
+        });
+    Ok(SendTurnOutcome {
+        human_message: human_msg,
+        bot_message,
+        binding_mode: binding_mode_summary(&chair_bot.binding),
+        reanchored: false,
+        dynamic_memory_sent: false,
+        pending_relay: None,
+        discarded_relay_peers: relay.discarded_relay_peers.clone(),
+        relay_discard_reason: (!relay.discarded_relay_peers.is_empty())
+            .then_some(RelayDiscardReason::NewMessage),
+    })
 }
 
 fn run_human_message_turn(
@@ -3441,6 +5152,8 @@ fn run_human_message_turn(
     let HumanMessageTurn {
         channel_id,
         text,
+        attachments_block,
+        attachment_metas,
         force_reanchor,
         relay,
         queued,
@@ -3475,6 +5188,8 @@ fn run_human_message_turn(
         text: text.to_string(),
         reply_to_seq: None,
         created_at_ms: now_ms,
+        metrics: None,
+        attachments: (!attachment_metas.is_empty()).then_some(attachment_metas),
     };
     append_channel_message(state.config_root(), &human_msg)?;
     if queued {
@@ -3482,14 +5197,11 @@ fn run_human_message_turn(
             app,
             state,
             BotDeltaEvent {
-                kind: "queued_turn_started",
                 bot_id: Some(bot.id.clone()),
                 channel_id: Some(channel_id.to_string()),
                 mood: Some(BotMood::Working),
-                live_text: None,
                 message: Some(human_msg.clone()),
-                approval: None,
-                runtime_budget: state.bots().budget_snapshot(),
+                ..BotDeltaEvent::new("queued_turn_started", state.bots().budget_snapshot())
             },
             true,
         );
@@ -3501,45 +5213,35 @@ fn run_human_message_turn(
                 kind: "human_message",
                 bot_id: Some(bot.id.clone()),
                 channel_id: Some(channel_id.to_string()),
-                mood: None,
-                live_text: None,
                 message: Some(human_msg.clone()),
-                approval: None,
-                runtime_budget: state.bots().budget_snapshot(),
+                ..BotDeltaEvent::new("human_message", state.bots().budget_snapshot())
             },
             true,
         );
     }
 
-    let is_discussion = discussion.is_some();
-    let asked = discussion.as_ref().map_or_else(
-        || text.to_string(),
-        |run| {
-            let members = u8::try_from(run.members.len()).unwrap_or(u8::MAX);
-            discussion_input(
-                DiscussionRole::Speak {
-                    index: 1,
-                    of: members,
-                    may_pass: false,
-                },
-                run.topic.as_deref(),
-                text,
-            )
-        },
-    );
-    let (prompt_text, reanchored, dynamic_memory_sent) = compile_prompt_for_turn(
-        state.config_root(),
-        channel_id,
-        &registry.bots,
-        &bot.id,
-        &asked,
+    let (input_text, is_discussion) = if let Some(ref run) = discussion {
+        let chair_input = if run.force_discuss {
+            parallel_opening_input(run.topic.as_deref(), text, &bot.name, true)
+        } else {
+            let roster = compact_member_roster(state.config_root(), registry, &run.members);
+            chair_triage_input(run.topic.as_deref(), &roster, text)
+        };
+        (chair_input, true)
+    } else {
+        (text.to_string(), false)
+    };
+    let prompt_input = TurnPromptSpec {
+        bots: &registry.bots,
+        input_text: &input_text,
+        attachments_block,
         force_reanchor,
-        Some(human_msg.seq),
+        exclude_seq: Some(human_msg.seq),
         is_discussion,
-    )?;
-    let reply_text =
-        match execute_bot_turn_for_spec(app, state, bot, channel_id, &prompt_text, None) {
-            Ok(reply) => reply,
+    };
+    let turn_result =
+        match execute_bot_turn_for_spec(app, state, bot, channel_id, &prompt_input, None) {
+            Ok(result) => result,
             Err(error) if error.is_cancelled() => {
                 // Stopped by the person: no reply is kept, no peer is asked to
                 // carry on, and what was queued in the room waits for them. The
@@ -3558,27 +5260,70 @@ fn run_human_message_turn(
                         bot_id: Some(bot.id.clone()),
                         channel_id: Some(channel_id.to_string()),
                         mood: Some(BotMood::Idle),
-                        live_text: None,
                         message: Some(human_msg),
-                        approval: None,
-                        runtime_budget: state.bots().budget_snapshot(),
+                        ..BotDeltaEvent::new("turn_cancelled", state.bots().budget_snapshot())
                     },
                     true,
                 );
                 return Err(error);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                let err_kind = error.error_kind();
+                emit_bots_delta(
+                    app,
+                    state,
+                    BotDeltaEvent {
+                        bot_id: Some(bot.id.clone()),
+                        channel_id: Some(channel_id.to_string()),
+                        mood: Some(BotMood::Failed),
+                        error_kind: Some(err_kind),
+                        trigger_seq: Some(human_msg.seq),
+                        ..BotDeltaEvent::new("turn_failed", state.bots().budget_snapshot())
+                    },
+                    true,
+                );
+                return Err(error);
+            }
         };
     let binding_mode = binding_mode_summary(&bot.binding);
+    let solo_reply = discussion
+        .as_ref()
+        .filter(|run| !run.force_discuss)
+        .and_then(|_| strip_solo_marker(&turn_result.text))
+        .filter(|clean| !clean.is_empty());
+    let delegation_plan = if solo_reply.is_none() {
+        discussion
+            .as_ref()
+            .filter(|run| !run.force_discuss)
+            .and_then(|run| parse_delegation_plan(&turn_result.text, &run.members))
+    } else {
+        None
+    };
+    let is_solo = solo_reply.is_some();
+    let (msg_kind, msg_text) = if let Some(clean) = solo_reply {
+        (reply_kind(&clean, ChannelMessageKind::Bot), clean)
+    } else if delegation_plan.is_some() {
+        (
+            reply_kind(&turn_result.text, ChannelMessageKind::DelegationPlan),
+            turn_result.text,
+        )
+    } else {
+        (
+            reply_kind(&turn_result.text, ChannelMessageKind::Bot),
+            turn_result.text,
+        )
+    };
     let reply_now = epoch_ms_now();
     let bot_msg = ChannelMessage {
         seq: next_message_seq(reply_now),
         channel_id: channel_id.to_string(),
         sender_id: bot.id.clone(),
-        kind: reply_kind(&reply_text, ChannelMessageKind::Bot),
-        text: reply_text,
+        kind: msg_kind,
+        text: msg_text,
         reply_to_seq: Some(human_msg.seq),
         created_at_ms: reply_now,
+        metrics: Some(turn_result.metrics),
+        attachments: None,
     };
     let Some(bot_msg) = try_append_if_not_cancelled(state.bots(), channel_id, &bot.id, || {
         append_channel_message(state.config_root(), &bot_msg)?;
@@ -3597,10 +5342,8 @@ fn run_human_message_turn(
                 bot_id: Some(bot.id.clone()),
                 channel_id: Some(channel_id.to_string()),
                 mood: Some(BotMood::Idle),
-                live_text: None,
                 message: Some(human_msg),
-                approval: None,
-                runtime_budget: state.bots().budget_snapshot(),
+                ..BotDeltaEvent::new("turn_cancelled", state.bots().budget_snapshot())
             },
             true,
         );
@@ -3612,40 +5355,87 @@ fn run_human_message_turn(
         app,
         state,
         BotDeltaEvent {
-            kind: "turn_completed",
             bot_id: Some(bot.id.clone()),
             channel_id: Some(channel_id.to_string()),
             mood: Some(BotMood::Responded),
-            live_text: None,
             message: Some(bot_msg.clone()),
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
+            ..BotDeltaEvent::new("turn_completed", state.bots().budget_snapshot())
         },
         true,
     );
 
-    let window = if let Some(run) = &discussion {
-        let hops = discussion_hops(&run.members, text, human_msg.seq, false);
-        state.bots().start_discussion_after_turn(
-            channel_id,
-            relay.generation,
-            epoch_ms_now(),
-            hops,
-            run.members.len(),
-        )
-    } else {
-        let hops = peer_hops_after_reply(
-            room_discusses,
-            text,
-            &bot_msg.text,
-            &registry.bots,
-            &bot.id,
-            bot_msg.seq,
+    if let Some(run) = discussion {
+        if is_solo {
+            finish_relay_and_wake_queue(app, state, channel_id, relay.generation);
+            let relay_discard_reason =
+                (!relay.discarded_relay_peers.is_empty()).then_some(RelayDiscardReason::NewMessage);
+            return Ok(SendTurnOutcome {
+                human_message: human_msg,
+                bot_message: bot_msg,
+                binding_mode,
+                reanchored: force_reanchor,
+                dynamic_memory_sent: false,
+                pending_relay: None,
+                discarded_relay_peers: relay.discarded_relay_peers,
+                relay_discard_reason,
+            });
+        }
+        if let Some(plan) = delegation_plan {
+            let hops = delegation_hops(&bot.id, &plan, text, bot_msg.seq);
+            let window = state.bots().start_delegation_after_turn(
+                channel_id,
+                relay.generation,
+                epoch_ms_now(),
+                hops,
+                run.members.len(),
+                plan.assigned().count(),
+            );
+            schedule_human_queue_drain(app, state, &bot.id);
+            let response = if let Some(window) = window {
+                run_relay_hops(app, state, channel_id, window)
+            } else {
+                finish_relay_and_wake_queue(app, state, channel_id, relay.generation);
+                BotsRelayContinueResponse::default()
+            };
+            let (discarded_relay_peers, relay_discard_reason) =
+                if response.discarded_relay_peers.is_empty() {
+                    let reason = (!relay.discarded_relay_peers.is_empty())
+                        .then_some(RelayDiscardReason::NewMessage);
+                    (relay.discarded_relay_peers, reason)
+                } else {
+                    (
+                        response.discarded_relay_peers,
+                        Some(RelayDiscardReason::DeadlineExpired),
+                    )
+                };
+            return Ok(SendTurnOutcome {
+                human_message: human_msg,
+                bot_message: bot_msg,
+                binding_mode,
+                reanchored: force_reanchor,
+                dynamic_memory_sent: false,
+                pending_relay: response.pending_relay,
+                discarded_relay_peers,
+                relay_discard_reason,
+            });
+        }
+        return run_parallel_discussion_after_chair(
+            app, state, registry, bot, channel_id, text, relay, human_msg, bot_msg, run,
         );
+    }
+
+    let hops = peer_hops_after_reply(
+        room_discusses,
+        text,
+        &bot_msg.text,
+        &registry.bots,
+        &bot.id,
+        bot_msg.seq,
+    );
+    let window =
         state
             .bots()
-            .start_relay_after_turn(channel_id, relay.generation, epoch_ms_now(), hops)
-    };
+            .start_relay_after_turn(channel_id, relay.generation, epoch_ms_now(), hops);
     // Queued messages for another room can run while peers reply here.
     schedule_human_queue_drain(app, state, &bot.id);
     let response = if let Some(window) = window {
@@ -3670,8 +5460,8 @@ fn run_human_message_turn(
         human_message: human_msg,
         bot_message: bot_msg,
         binding_mode,
-        reanchored,
-        dynamic_memory_sent,
+        reanchored: force_reanchor,
+        dynamic_memory_sent: false,
         pending_relay: response.pending_relay,
         discarded_relay_peers,
         relay_discard_reason,
@@ -3758,14 +5548,12 @@ fn unrun_share_line(
         app,
         state,
         BotDeltaEvent {
-            kind: "peer_turn_failed",
             bot_id: Some(peer_bot.id.clone()),
             channel_id: Some(channel_id.to_string()),
-            mood: None,
-            live_text: None,
             message: Some(message.clone()),
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
+            error_kind: Some(BotTurnErrorKind::ExecutionFailed),
+            trigger_seq: Some(hop.reply_to_seq),
+            ..BotDeltaEvent::new("peer_turn_failed", state.bots().budget_snapshot())
         },
         true,
     );
@@ -3808,32 +5596,38 @@ fn run_relay_hops(
                 input.push_str("\n\n[RELAY LIMIT]\n");
                 input.push_str(hint);
             }
-            let turn = (|| -> Result<String, TurnError> {
+            let turn = {
                 let is_discussion = hop.role.is_some();
                 let exclude_seq = hop.role.map(|_| hop.reply_to_seq);
-                let (prompt, _, _) = compile_prompt_for_turn(
-                    state.config_root(),
-                    channel_id,
-                    &saved.bots,
-                    &peer_bot.id,
-                    &input,
-                    false,
+                let prompt_input = TurnPromptSpec {
+                    bots: &saved.bots,
+                    input_text: &input,
+                    attachments_block: None,
+                    force_reanchor: false,
                     exclude_seq,
                     is_discussion,
-                )?;
+                };
                 execute_bot_turn_for_spec(
                     app,
                     state,
                     peer_bot,
                     channel_id,
-                    &prompt,
+                    &prompt_input,
                     Some(grant.deadline_ms),
                 )
-            })();
-            let (kind, text) = match turn {
-                Ok(reply) => match hop.role {
-                    Some(role) => discussion_reply(role, reply),
-                    None => (reply_kind(&reply, ChannelMessageKind::PeerRelay), reply),
+            };
+            let (kind, text, metrics, err_kind) = match turn {
+                Ok(result) => match hop.role {
+                    Some(role) => {
+                        let (k, t) = discussion_reply(role, result.text);
+                        (k, t, Some(result.metrics), None)
+                    }
+                    None => (
+                        reply_kind(&result.text, ChannelMessageKind::PeerRelay),
+                        result.text,
+                        Some(result.metrics),
+                        None,
+                    ),
                 },
                 Err(error) if error.is_cancelled() => {
                     // Stopped by the person: nothing is said in the room, and
@@ -3841,7 +5635,11 @@ fn run_relay_hops(
                     finish_guard.final_mood = BotMood::Idle;
                     return None;
                 }
-                Err(error) => failed_turn_line(state.local_data_root(), &peer_bot.id, error),
+                Err(error) => {
+                    let err_kind = error.error_kind();
+                    let (k, t) = failed_turn_line(state.local_data_root(), &peer_bot.id, error);
+                    (k, t, None, Some(err_kind))
+                }
             };
             // A share whose turn went on to ask the person for something that was not granted is kept
             // as waiting on the person, its words as they were.
@@ -3853,13 +5651,14 @@ fn run_relay_hops(
             let ran = kind != ChannelMessageKind::TurnFailed;
             let message =
                 match try_append_if_not_cancelled(state.bots(), channel_id, &peer_bot.id, || {
-                    append_peer_reply(
+                    append_peer_reply_with_metrics(
                         state.config_root(),
                         channel_id,
                         &peer_bot.id,
                         kind,
                         text,
                         Some(hop.reply_to_seq),
+                        metrics,
                     )
                 }) {
                     Ok(Some(message)) => message,
@@ -3878,18 +5677,20 @@ fn run_relay_hops(
                 app,
                 state,
                 BotDeltaEvent {
-                    kind: if ran {
-                        "peer_reply"
-                    } else {
-                        "peer_turn_failed"
-                    },
                     bot_id: Some(peer_bot.id.clone()),
                     channel_id: Some(channel_id.to_string()),
                     mood: Some(mood),
-                    live_text: None,
                     message: Some(message.clone()),
-                    approval: None,
-                    runtime_budget: state.bots().budget_snapshot(),
+                    error_kind: (!ran).then_some(err_kind).flatten(),
+                    trigger_seq: (!ran).then_some(hop.reply_to_seq),
+                    ..BotDeltaEvent::new(
+                        if ran {
+                            "peer_reply"
+                        } else {
+                            "peer_turn_failed"
+                        },
+                        state.bots().budget_snapshot(),
+                    )
                 },
                 true,
             );
@@ -3963,9 +5764,17 @@ pub(crate) async fn bots_continue_relay(
     .map_err(|error| error.to_string())?
 }
 
+pub(crate) fn last_discussion_conclusion(messages: &[ChannelMessage]) -> Option<&ChannelMessage> {
+    messages
+        .iter()
+        .rev()
+        .find(|line| line.kind != ChannelMessageKind::DiscussionSkip)
+        .filter(|line| line.kind == ChannelMessageKind::DiscussionConclusion)
+}
+
 /// The person's `+1 round` under a room's conclusion: its members speak once more,
 /// each free to stand aside with one word, and the chair concludes again. It runs
-/// only in a room of two bots or more whose last line is a conclusion.
+/// only in a room of two bots or more whose last non-skip line is a conclusion.
 #[tauri::command(rename_all = "snake_case")]
 pub(crate) async fn bots_discussion_round(
     app: AppHandle,
@@ -3985,7 +5794,7 @@ pub(crate) async fn bots_discussion_round(
             return Err("this room has no discussion to continue".to_string());
         }
         let recent = read_channel_page(state.config_root(), &channel_id, None, 200)?.messages;
-        if recent.last().map(|line| line.kind) != Some(ChannelMessageKind::DiscussionConclusion) {
+        if last_discussion_conclusion(&recent).is_none() {
             return Err("there is no conclusion to continue from".to_string());
         }
         let asked = recent
@@ -4105,7 +5914,7 @@ fn peer_reply_turn(
                 });
             }
         };
-    let (final_text, mut finish_guard) = if let Some((registry, peer_bot)) =
+    let (final_text, final_metrics, mut finish_guard) = if let Some((registry, peer_bot)) =
         registry.as_ref().zip(peer)
     {
         let mut finish_guard = TurnFinishGuard {
@@ -4128,21 +5937,20 @@ fn peer_reply_turn(
             ask_text.push_str("\n\n[RELAY LIMIT]\n");
             ask_text.push_str(hint);
         }
-        let (prompt, _, _) = compile_prompt_for_bot(
-            state.config_root(),
-            &channel_id,
-            &registry.bots,
-            &peer_bot.id,
-            &ask_text,
-            false,
-            None,
-        )?;
-        let reply = execute_bot_turn_for_spec(
+        let prompt_input = TurnPromptSpec {
+            bots: &registry.bots,
+            input_text: &ask_text,
+            attachments_block: None,
+            force_reanchor: false,
+            exclude_seq: None,
+            is_discussion: false,
+        };
+        let result = execute_bot_turn_for_spec(
             &app,
             &state,
             peer_bot,
             &channel_id,
-            &prompt,
+            &prompt_input,
             Some(deadline_ms),
         )
         .inspect_err(|error| {
@@ -4151,17 +5959,18 @@ fn peer_reply_turn(
             }
         })
         .map_err(|error| error.detail)?;
-        (reply, Some(finish_guard))
+        (result.text, Some(result.metrics), Some(finish_guard))
     } else {
-        (trimmed.to_string(), None)
+        (trimmed.to_string(), None, None)
     };
-    let msg = append_peer_reply(
+    let msg = append_peer_reply_with_metrics(
         state.config_root(),
         &channel_id,
         &speaker_bot_id,
         reply_kind(&final_text, ChannelMessageKind::PeerRelay),
         final_text,
         None,
+        final_metrics,
     )?;
     if let Some(guard) = &mut finish_guard {
         guard.final_mood = BotMood::Responded;
@@ -4171,14 +5980,11 @@ fn peer_reply_turn(
         &app,
         &state,
         BotDeltaEvent {
-            kind: "peer_reply",
             bot_id: Some(speaker_bot_id.clone()),
             channel_id: Some(channel_id),
             mood: Some(BotMood::Responded),
-            live_text: None,
             message: Some(msg.clone()),
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
+            ..BotDeltaEvent::new("peer_reply", state.bots().budget_snapshot())
         },
         true,
     );
@@ -4245,8 +6051,7 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
         return;
     };
     emit_queue_updated(app, state, Some(bot_id));
-    // Queued human messages default to direct sends (discuss = false) so they do not
-    // unexpectedly fan out into multi-bot rounds.
+    // Queued messages for the chair triage normally unless explicitly sent as direct.
     let RoomTurn {
         discussion,
         discusses,
@@ -4255,7 +6060,7 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
         &registry,
         &item.channel_id,
         &item.text,
-        false,
+        None,
     );
     let discussion = discussion.filter(|run| run.members.first() == Some(&bot.id));
     let turn = run_human_message_turn(
@@ -4266,6 +6071,8 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
         HumanMessageTurn {
             channel_id: &item.channel_id,
             text: &item.text,
+            attachments_block: None,
+            attachment_metas: Vec::new(),
             force_reanchor: item.force_reanchor,
             relay,
             queued: true,
@@ -4288,20 +6095,19 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
             text,
             reply_to_seq: None,
             created_at_ms: now_ms,
+            metrics: None,
+            attachments: None,
         };
         let _ = append_channel_message(state.config_root(), &message);
         emit_bots_delta(
             app,
             state,
             BotDeltaEvent {
-                kind: "turn_completed",
                 bot_id: Some(bot_id.to_string()),
                 channel_id: Some(message.channel_id.clone()),
                 mood: Some(BotMood::Failed),
-                live_text: None,
                 message: Some(message),
-                approval: None,
-                runtime_budget: state.bots().budget_snapshot(),
+                ..BotDeltaEvent::new("turn_completed", state.bots().budget_snapshot())
             },
             true,
         );
@@ -4450,14 +6256,10 @@ pub(crate) fn bots_resolve_approval(
         &app,
         &state,
         BotDeltaEvent {
-            kind: "approval_resolved",
             bot_id: Some(resolved.bot_id.clone()),
             channel_id: Some(resolved.channel_id.clone()),
-            mood: None,
-            live_text: None,
-            message: None,
             approval: Some(resolved.clone()),
-            runtime_budget: state.bots().budget_snapshot(),
+            ..BotDeltaEvent::new("approval_resolved", state.bots().budget_snapshot())
         },
         true,
     );
@@ -4483,12 +6285,6 @@ pub(crate) fn bots_cancel_turn(
     channel_id: String,
     bot_id: String,
 ) -> Result<bool, String> {
-    let antigravity = load_registry(state.config_root())?
-        .get(&bot_id)
-        .is_some_and(|bot| matches!(bot.binding.provider, BotProvider::Antigravity));
-    if antigravity && !state.bots().has_active_delegation(&channel_id) {
-        return Ok(false);
-    }
     let Some(stopped) = state
         .bots()
         .cancel_turn(turn_hand_of(hand), &channel_id, &bot_id)
@@ -4501,32 +6297,28 @@ pub(crate) fn bots_cancel_turn(
             &app,
             &state,
             BotDeltaEvent {
-                kind: "approval_resolved",
                 bot_id: Some(card.bot_id.clone()),
                 channel_id: Some(channel_id.clone()),
-                mood: None,
-                live_text: None,
-                message: None,
                 approval: Some(card),
-                runtime_budget: state.bots().budget_snapshot(),
+                ..BotDeltaEvent::new("approval_resolved", state.bots().budget_snapshot())
             },
             true,
         );
     }
     // A delegation's Stop ends every turn of the room's chain, so each bot it ended is told as stopped.
     for stopped_bot in stopped.bots {
+        stop_warm_sessions(
+            &state.shell_runtime().wires,
+            state.bots().evict_warm_for_bot(&stopped_bot),
+        );
         emit_bots_delta(
             &app,
             &state,
             BotDeltaEvent {
-                kind: "turn_cancelled",
                 bot_id: Some(stopped_bot),
                 channel_id: Some(channel_id.clone()),
                 mood: Some(BotMood::Idle),
-                live_text: None,
-                message: None,
-                approval: None,
-                runtime_budget: state.bots().budget_snapshot(),
+                ..BotDeltaEvent::new("turn_cancelled", state.bots().budget_snapshot())
             },
             true,
         );
@@ -4553,14 +6345,9 @@ pub(crate) fn bots_take_control(
         &app,
         &state,
         BotDeltaEvent {
-            kind: "take_control",
             bot_id: Some(bot_id.clone()),
-            channel_id: None,
             mood: Some(mood),
-            live_text: None,
-            message: None,
-            approval: None,
-            runtime_budget: state.bots().budget_snapshot(),
+            ..BotDeltaEvent::new("take_control", state.bots().budget_snapshot())
         },
         true,
     );
@@ -4660,4 +6447,377 @@ pub(crate) fn bots_routine_delete(
         &state.bots().routines_scheduler_snapshot(),
     )?;
     Ok(updated)
+}
+
+pub(crate) fn append_memory_to_bot_docs(
+    config_root: &Path,
+    bot_id: &str,
+    heading: &str,
+    items: &[String],
+) -> Result<BotDocsPayload, String> {
+    let docs = read_bot_docs(config_root, bot_id)?;
+    let mut mem_doc = MemoryDocument::parse(&docs.memory_md);
+    mem_doc.append_proposal_dedup(heading, items, MAX_MEMORY_BYTES);
+    let rendered = mem_doc.render();
+    save_bot_docs(config_root, bot_id, &docs.role_md, Some(&rendered))
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_append_memory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    bot_id: String,
+    heading: String,
+    items: Vec<String>,
+    source_seq: Option<u64>,
+) -> Result<BotDocsPayload, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    let payload = append_memory_to_bot_docs(state.config_root(), &bot_id, &heading, &items)?;
+    emit_bots_delta(
+        &app,
+        &state,
+        BotDeltaEvent {
+            bot_id: Some(bot_id),
+            doc_kind: Some("memory"),
+            source_seq,
+            ..BotDeltaEvent::new("doc_saved", state.bots().budget_snapshot())
+        },
+        true,
+    );
+    Ok(payload)
+}
+
+pub(crate) fn parse_git_workspace_brief(
+    workspace_name: &str,
+    porcelain: &str,
+) -> BotWorkspaceBrief {
+    let mut branch: Option<String> = None;
+    let mut modified_count = 0_usize;
+    let mut untracked_count = 0_usize;
+    let mut hot_files = Vec::new();
+
+    for (idx, line) in porcelain.lines().enumerate() {
+        if idx == 0
+            && let Some(header) = line.strip_prefix("## ")
+        {
+            let trimmed = header.trim();
+            if let Some(after) = trimmed.strip_prefix("No commits yet on ") {
+                let b = after.trim();
+                if !b.is_empty() {
+                    branch = Some(b.to_string());
+                }
+            } else if trimmed == "HEAD (no branch)" {
+                branch = Some("HEAD".to_string());
+            } else {
+                let raw_branch = trimmed
+                    .split("...")
+                    .next()
+                    .unwrap_or(trimmed)
+                    .split(" [")
+                    .next()
+                    .unwrap_or(trimmed)
+                    .trim();
+                if !raw_branch.is_empty() {
+                    branch = Some(raw_branch.to_string());
+                }
+            }
+            continue;
+        }
+        if line.len() < 4 {
+            continue;
+        }
+        let status = &line[..2];
+        let raw_path = line[3..].trim();
+        let file_path = raw_path
+            .rsplit_once(" -> ")
+            .map_or(raw_path, |(_, next)| next)
+            .trim_matches('\x22');
+        if status == "??" {
+            untracked_count += 1;
+        } else {
+            modified_count += 1;
+        }
+        if hot_files.len() < 5 && !file_path.is_empty() {
+            hot_files.push(file_path.to_string());
+        }
+    }
+
+    BotWorkspaceBrief {
+        workspace_name: workspace_name.to_string(),
+        branch,
+        modified_count,
+        untracked_count,
+        hot_files,
+    }
+}
+
+fn resolve_workspace_root_for_channel(
+    state: &AppState,
+    channel_id: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(ch) = channel_id
+        && let Ok(registry) = load_registry(state.config_root())
+    {
+        let (_, member_ids) = room_discussion(state.config_root(), ch);
+        for member_id in &member_ids {
+            if let Some(bot) = registry.get(member_id)
+                && let Some(ws) = bot
+                    .workspace_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let path = PathBuf::from(ws);
+                if path.is_dir() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    let active = state.active_root();
+    active.is_dir().then_some(active)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn bots_workspace_context(
+    app: AppHandle,
+    channel_id: Option<String>,
+) -> Result<Option<BotWorkspaceBrief>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let Some(root) = resolve_workspace_root_for_channel(&state, channel_id.as_deref()) else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        if let Some(cached) = state.bots().get_cached_workspace_brief(&root, now) {
+            return Ok(cached);
+        }
+        let host = zerocode_core::host::Host::for_workspace(&root);
+        let brief = host
+            .vcs()
+            .text_within(
+                &root,
+                &["--no-optional-locks", "status", "--porcelain=v1", "-b"],
+                Duration::from_secs(3),
+            )
+            .map(|stdout| {
+                let workspace_name = root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("workspace");
+                parse_git_workspace_brief(workspace_name, &stdout)
+            });
+        state
+            .bots()
+            .set_cached_workspace_brief(root, brief.clone(), Instant::now());
+        Ok(brief)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn bots_retry_turn(
+    app: AppHandle,
+    hand: Hand<'_>,
+    channel_id: String,
+    bot_id: String,
+    trigger_seq: Option<u64>,
+) -> Result<ChannelMessage, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let registry = load_registry(state.config_root())?;
+        let bot = registry
+            .get(&bot_id)
+            .ok_or_else(|| format!("bot `{bot_id}` not found"))?;
+        let trigger = match trigger_seq {
+            Some(seq) => find_channel_message_by_seq(state.config_root(), &channel_id, seq)?,
+            None => read_channel_page(state.config_root(), &channel_id, None, 50)?
+                .messages
+                .into_iter()
+                .rev()
+                .find(|m| m.kind == ChannelMessageKind::Human),
+        }
+        .ok_or_else(|| "trigger message not found".to_string())?;
+
+        let relay =
+            state
+                .bots()
+                .begin_human_turn(TurnHand::Person, &channel_id, bot, epoch_ms_now())?;
+        let mut finish_guard = TurnFinishGuard {
+            app: &app,
+            state: &state,
+            channel_id: &channel_id,
+            bot_id: bot.id.clone(),
+            final_mood: BotMood::Failed,
+            primary_relay_generation: Some(relay.generation),
+        };
+        let prompt_input = TurnPromptSpec {
+            bots: &registry.bots,
+            input_text: &trigger.text,
+            attachments_block: None,
+            force_reanchor: false,
+            exclude_seq: Some(trigger.seq),
+            is_discussion: false,
+        };
+        let turn_result =
+            match execute_bot_turn_for_spec(&app, &state, bot, &channel_id, &prompt_input, None) {
+                Ok(result) => result,
+                Err(error) if error.is_cancelled() => {
+                    finish_guard.final_mood = BotMood::Idle;
+                    state
+                        .bots()
+                        .finish_relay_window(&channel_id, relay.generation);
+                    emit_bots_delta(
+                        &app,
+                        &state,
+                        BotDeltaEvent {
+                            bot_id: Some(bot.id.clone()),
+                            channel_id: Some(channel_id.clone()),
+                            mood: Some(BotMood::Idle),
+                            ..BotDeltaEvent::new("turn_cancelled", state.bots().budget_snapshot())
+                        },
+                        true,
+                    );
+                    return Err(TURN_CANCELLED.to_string());
+                }
+                Err(error) => {
+                    let err_kind = error.error_kind();
+                    emit_bots_delta(
+                        &app,
+                        &state,
+                        BotDeltaEvent {
+                            bot_id: Some(bot.id.clone()),
+                            channel_id: Some(channel_id.clone()),
+                            mood: Some(BotMood::Failed),
+                            error_kind: Some(err_kind),
+                            trigger_seq: Some(trigger.seq),
+                            ..BotDeltaEvent::new("turn_failed", state.bots().budget_snapshot())
+                        },
+                        true,
+                    );
+                    return Err(error.into_detail());
+                }
+            };
+
+        let reply_now = epoch_ms_now();
+        let candidate = ChannelMessage {
+            seq: next_message_seq(reply_now),
+            channel_id: channel_id.clone(),
+            sender_id: bot.id.clone(),
+            kind: reply_kind(&turn_result.text, ChannelMessageKind::Bot),
+            text: turn_result.text,
+            reply_to_seq: Some(trigger.seq),
+            created_at_ms: reply_now,
+            metrics: Some(turn_result.metrics),
+            attachments: None,
+        };
+        let Some(bot_msg) =
+            try_append_if_not_cancelled(state.bots(), &channel_id, &bot.id, || {
+                append_channel_message(state.config_root(), &candidate)?;
+                Ok(candidate)
+            })?
+        else {
+            finish_guard.final_mood = BotMood::Idle;
+            state
+                .bots()
+                .finish_relay_window(&channel_id, relay.generation);
+            emit_bots_delta(
+                &app,
+                &state,
+                BotDeltaEvent {
+                    bot_id: Some(bot.id.clone()),
+                    channel_id: Some(channel_id.clone()),
+                    mood: Some(BotMood::Idle),
+                    ..BotDeltaEvent::new("turn_cancelled", state.bots().budget_snapshot())
+                },
+                true,
+            );
+            return Err(TURN_CANCELLED.to_string());
+        };
+
+        finish_guard.final_mood = BotMood::Responded;
+        drop(finish_guard);
+        emit_bots_delta(
+            &app,
+            &state,
+            BotDeltaEvent {
+                bot_id: Some(bot.id.clone()),
+                channel_id: Some(channel_id.clone()),
+                mood: Some(BotMood::Responded),
+                message: Some(bot_msg.clone()),
+                ..BotDeltaEvent::new("turn_completed", state.bots().budget_snapshot())
+            },
+            true,
+        );
+        finish_relay_and_wake_queue(&app, &state, &channel_id, relay.generation);
+        Ok(bot_msg)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn bots_pick_context_files(
+    app: AppHandle,
+    hand: Hand<'_>,
+    channel_id: Option<String>,
+) -> Result<Vec<PickedContextFile>, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    let workspace_root = {
+        let state = app.state::<AppState>();
+        resolve_workspace_root_for_channel(&state, channel_id.as_deref())
+    };
+    let paths = crate::bots_runtime::pick_context_file_paths(&app, workspace_root.clone()).await?;
+    let state = app.state::<AppState>();
+    let canon_root = workspace_root.and_then(|root| std::fs::canonicalize(root).ok());
+    let mut picked = Vec::new();
+    let mut allowed_canon = Vec::new();
+
+    for raw in paths {
+        if picked.len() >= MAX_COMPOSER_ATTACHMENTS {
+            break;
+        }
+        if is_forbidden_secret_file(&raw) {
+            continue;
+        }
+        let Ok(canonical) = std::fs::canonicalize(&raw) else {
+            continue;
+        };
+        if is_forbidden_secret_file(&canonical) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&canonical) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_ATTACHMENT_READ_BYTES {
+            continue;
+        }
+        let raw_len = usize::try_from(meta.len()).unwrap_or(MAX_ATTACHMENT_BYTES);
+        let truncated = raw_len > MAX_ATTACHMENT_BYTES;
+        let byte_len = raw_len.min(MAX_ATTACHMENT_BYTES);
+        let display_path = display_path_for_attachment(&canonical, canon_root.as_deref());
+        allowed_canon.push(canonical.clone());
+        picked.push(PickedContextFile {
+            path: canonical.to_string_lossy().into_owned(),
+            display_path,
+            line_start: None,
+            line_end: None,
+            byte_len,
+            truncated,
+        });
+    }
+    if !allowed_canon.is_empty() {
+        state.bots().allow_picked_context_files(&allowed_canon);
+    }
+    Ok(picked)
 }

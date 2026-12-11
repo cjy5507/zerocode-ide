@@ -40,6 +40,7 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_send_message",
     "bots_continue_relay",
     "bots_stop_relay",
+    "bots_peer_reply",
     "bots_queue_enqueue",
     "bots_queue_cancel",
     "bots_queue_resume",
@@ -60,6 +61,9 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_clear_endpoint_api_key",
     "bots_copy_saved_api_key",
     "bots_saved_api_key_present",
+    "bots_append_memory",
+    "bots_retry_turn",
+    "bots_pick_context_files",
 ];
 
 /// `cmd/bots.rs` as it ships: its tests and its prose cut away, its strings kept.
@@ -139,7 +143,8 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
         );
         assert!(
             !pressed.contains(&format!("invokeCmd(\"{command}\""))
-                && pressed.contains(&format!("invokePerson(\"{command}\"")),
+                && (command == "bots_peer_reply"
+                    || pressed.contains(&format!("invokePerson(\"{command}\""))),
             "ui/bots/bots.js must press `{command}` through `invokePerson`, with the person's hand"
         );
     }
@@ -241,6 +246,8 @@ fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
         "bots_queue_resume",
         "bots_queue_clear",
         "bots_auto_generate_draft",
+        "bots_retry_turn",
+        "bots_workspace_context",
     ] {
         let opens = format!("pub(crate) async fn {command}(");
         assert!(
@@ -663,8 +670,13 @@ fn only_the_bots_own_words_stream_and_none_are_lost_or_leaked() {
     );
     let stop = squash(block_after(&code, "fn bots_cancel_turn("));
     assert!(
-        stop.contains("BotProvider::Antigravity") && stop.contains("returnOk(false);"),
-        "an Antigravity turn is claimed stopped though nothing can end it"
+        !stop.contains("BotProvider::Antigravity"),
+        "bots_cancel_turn must allow stopping Antigravity stream-json turns"
+    );
+    let agy = squash(block_after(&code, "fn execute_antigravity_turn("));
+    assert!(
+        agy.contains("cancel.is_cancelled()") && agy.contains("kill_child_process_tree("),
+        "execute_antigravity_turn must poll cancel and kill the child process tree"
     );
 }
 
@@ -808,7 +820,9 @@ fn an_antigravity_turn_checks_the_login_it_runs_as_after_the_wait() {
     let checked = turn
         .find("require_signed_in_as(")
         .expect("an Antigravity turn never checks the login agy runs as");
-    let started = turn.find("run_bounded(").expect("the turn starts agy here");
+    let started = turn
+        .find("Command::spawn(")
+        .expect("the turn starts agy here");
     assert!(
         waited < checked && checked < started,
         "the login agy runs as is checked before the wait for the slot, or after agy starts"
@@ -966,7 +980,7 @@ fn bots_css_collapses_hidden_inspector_and_uses_defined_tokens() {
             .expect("token name")
             .trim();
         assert!(
-            tokens.contains(&format!("{name}:")) || css.contains(&format!("{name}:")),
+            tokens.contains(&format!("{name}:")),
             "undefined Bots CSS token {name}"
         );
     }
@@ -1691,7 +1705,7 @@ fn the_windows_failure_words_are_the_backends_tokens() {
         );
     }
     let js = strip_comments(BOTS_JS);
-    let note = block_after(&js, "function turnFailedNote(reason) {");
+    let note = block_after(&js, "function turnFailedNote(reason");
     assert!(
         note.contains("endpointFailureNote(reason)"),
         "a failed turn in the room does not say its endpoint's host"
@@ -1758,14 +1772,13 @@ fn a_rooms_delegation_runs_on_the_one_guard_and_hands_each_member_data_not_a_gra
 
     let runtime = shipped_source(BOTS_RUNTIME);
     assert!(
-        block_after(BOTS_RUNTIME, "pub(crate) fn start_delegation_after_turn(")
+        block_after(&runtime, "pub(crate) fn start_delegation_after_turn(")
             .contains("start_delegation_chain("),
         "the delegation's window is the guard's own"
     );
     assert_eq!(runtime.matches("fn run_relay_window(").count(), 1);
     assert!(
-        !block_after(BOTS_RUNTIME, "pub(crate) fn delegation_hops(")
-            .contains("bounded_relay_text("),
+        !block_after(&runtime, "pub(crate) fn delegation_hops(").contains("bounded_relay_text("),
         "the person's words reach each member whole: the bound on a peer's reply is not theirs"
     );
     let stop = block_after(&runtime, "pub(crate) fn cancel_turn(");
@@ -1782,12 +1795,21 @@ fn a_rooms_delegation_runs_on_the_one_guard_and_hands_each_member_data_not_a_gra
     let human = block_after(&code, "fn run_human_message_turn(");
     for (call, why) in [
         (
-            "discussion_input(",
-            "topic discussion opens with lightweight discussion framing without a forced 12KB roster",
+            "compact_member_roster(",
+            "chair triage passes a compact 1.5KB roster rather than a 12KB dump",
         ),
+        ("chair_triage_input(", "single-turn 3-way chair triage"),
+        ("strip_solo_marker(", "solo fast-path detection"),
+        ("parse_delegation_plan(", "delegation plan detection"),
+        ("delegation_hops(", "delegation hop construction"),
         (
-            "start_discussion_after_turn(",
-            "an explicit topic discussion starts the room's discussion window",
+            "start_delegation_after_turn(",
+            "delegation starts on the one relay guard",
+        ),
+        ("run_relay_hops(", "delegation shares run in the relay loop"),
+        (
+            "run_parallel_discussion_after_chair(",
+            "2-wave parallel discussion runs after the chair opening turn",
         ),
     ] {
         assert!(
@@ -1795,8 +1817,25 @@ fn a_rooms_delegation_runs_on_the_one_guard_and_hands_each_member_data_not_a_gra
             "{why}: `{call}` left run_human_message_turn"
         );
     }
+    let parallel = block_after(&code, "fn run_parallel_discussion_after_chair(");
+    for (call, why) in [
+        (
+            "parallel_opening_input(",
+            "wave 1 opens remaining members in parallel without a forced 12KB roster",
+        ),
+        ("rebuttal_input(", "wave 2 runs targeted cross-reaction"),
+        (
+            "discussion_input(",
+            "wave 3 synthesizes chair conclusion at the end of Round 1",
+        ),
+    ] {
+        assert!(
+            parallel.contains(call),
+            "{why}: `{call}` left run_parallel_discussion_after_chair"
+        );
+    }
     assert!(
-        !human.contains("member_roster("),
+        !human.contains(" member_roster(") && !human.contains("bots_store::member_roster("),
         "run_human_message_turn must not force a 12KB member_roster onto normal/topic turns"
     );
     let hop = block_after(&code, "fn hop_input(");
@@ -1890,32 +1929,34 @@ fn a_rooms_discussion_widens_the_one_relay_guard_and_starts_nothing_on_its_own()
     );
     let send = block_after(&code, "fn send_message_turn(");
     assert!(
-        send.contains("room_discussion_for(") && send.contains("discuss.unwrap_or(false)"),
-        "a message sent to a room asks the room whether it opens an explicit discussion"
+        send.contains("room_discussion_for(") && !send.contains("discuss.unwrap_or(false)"),
+        "a message sent to a room passes `discuss: Option<bool>` straight to room_discussion_for"
     );
+    let room_for = block_after(&code, "fn room_discussion_for(");
     assert!(
-        block_after(&code, "fn room_discussion_for(")
-            .contains("discuss && opens_discussion(registry, &members, text)"),
-        "only an explicit discuss send opens the room's discussion; a tagged or normal one does not"
+        room_for.contains("opens_discussion(registry, &members, text)")
+            && room_for.contains("force_discuss"),
+        "an untagged message in a >=2 member room opens chair triage or forced discussion; a tagged one does not"
     );
     let drain = block_after(&code, "fn drain_human_queue(");
     assert!(
         drain.contains("room_discussion_for(")
-            && drain.contains("false")
+            && drain.contains("None,")
             && drain.contains("run.members.first() == Some(&bot.id)"),
-        "a queued message defaults to discuss=false and opens discussion only if explicitly routed to the chair"
+        "a queued message uses triage only when queued for the chair"
     );
     let round = block_after(&code, "pub(crate) async fn bots_discussion_round(");
     assert!(
         round.contains(".continue_discussion(")
             && round.contains("run_relay_hops(")
-            && round.contains("ChannelMessageKind::DiscussionConclusion"),
-        "an extra round runs through the one relay loop, and only under a conclusion"
+            && round.contains("last_discussion_conclusion("),
+        "an extra round runs through the one relay loop, and finds the standing conclusion past trailing skips"
     );
     let human = block_after(&code, "fn run_human_message_turn(");
     assert!(
-        human.contains("start_discussion_after_turn(") && human.contains("start_relay_after_turn("),
-        "the first turn opens the discussion's window, or the relay's when a bot was tagged"
+        human.contains("run_parallel_discussion_after_chair(")
+            && human.contains("start_relay_after_turn("),
+        "the chair's first turn opens the discussion's window, or the relay's when a bot was tagged"
     );
     assert!(
         human.contains("peer_hops_after_reply(") && !human.contains("relay_hops_from_mentions("),
@@ -2013,5 +2054,36 @@ fn room_crud_zero_resurrection_and_person_only_contracts() {
             && js.contains("invokeCmd(\"bots_channel_delete_preview\"")
             && js.contains("\"channel_cleared\""),
         "UI must call bots_create_room, bots_clear_channel, and bots_delete_channel via invokePerson, preview via invokeCmd, and handle channel_cleared"
+    );
+}
+
+#[test]
+fn bots_v2_warm_pool_stream_json_and_workspace_context_contracts() {
+    let cmd = shipped_bots_cmd();
+    let main = shipped_source(SHELL_MAIN);
+
+    let wire = block_after(&cmd, "fn execute_bot_turn_on_wire(");
+    assert!(
+        wire.contains("WarmWireLeaseGuard"),
+        "execute_bot_turn_on_wire must manage warm sessions through WarmWireLeaseGuard"
+    );
+    assert!(
+        main.contains("drain_all_warm_sessions"),
+        "main.rs must drain all warm sessions on shutdown/window destroy"
+    );
+
+    let agy = block_after(&cmd, "fn execute_antigravity_turn(");
+    assert!(
+        agy.contains("\"stream-json\""),
+        "execute_antigravity_turn must run agy with --output-format stream-json"
+    );
+
+    assert!(
+        cmd.contains("pub(crate) async fn bots_workspace_context(")
+            && main.contains("bots_workspace_context")
+            && main.contains("bots_append_memory")
+            && main.contains("bots_retry_turn")
+            && main.contains("bots_pick_context_files"),
+        "all 4 Bots v2 IPC commands must be defined in cmd/bots.rs and registered in main.rs"
     );
 }

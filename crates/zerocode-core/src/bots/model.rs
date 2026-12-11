@@ -410,6 +410,212 @@ pub struct QueuedHumanMessage {
     pub status: QueuedMessageStatus,
 }
 
+/// Live activity state reported while a Bot turn is executing tools or thinking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotActivityKind {
+    #[default]
+    Thinking,
+    ReadingFile,
+    Searching,
+    EditingFile,
+    RunningCommand,
+    WaitingApproval,
+    WritingReply,
+}
+
+impl BotActivityKind {
+    /// Classifies a tool event (`kind`, `tool_name`) into a [`BotActivityKind`].
+    #[must_use]
+    pub fn from_tool_signal(kind: &str, tool_name: &str) -> Self {
+        Self::classify_signal(tool_name)
+            .or_else(|| Self::classify_signal(kind))
+            .unwrap_or(Self::Thinking)
+    }
+
+    fn classify_signal(signal: &str) -> Option<Self> {
+        let s = signal.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            return None;
+        }
+        let has_token = |tokens: &[&str]| {
+            s.split(|c: char| !c.is_alphanumeric())
+                .any(|tok| tokens.contains(&tok))
+        };
+
+        if has_token(&["read", "cat", "ls", "readfile", "viewfile", "listdir"])
+            || s.contains("read_file")
+            || s.contains("view_file")
+            || s.contains("list_dir")
+        {
+            return Some(Self::ReadingFile);
+        }
+        if has_token(&["search", "web", "grep", "glob", "find", "fetch"])
+            || s.contains("search")
+            || s.contains("grep")
+            || s.contains("glob")
+            || s.contains("fetch")
+            || s.starts_with("web")
+        {
+            return Some(Self::Searching);
+        }
+        if has_token(&["edit", "write", "patch", "createfile", "applypatch"])
+            || s.contains("create_file")
+            || s.contains("apply_patch")
+            || s.contains("patch")
+            || s.contains("write")
+            || s.starts_with("edit")
+            || s.ends_with("edit")
+        {
+            return Some(Self::EditingFile);
+        }
+        if has_token(&["command", "bash", "sh", "pwsh", "powershell", "exec"])
+            || s.contains("run_command")
+            || s.contains("command")
+            || s.contains("bash")
+            || s.contains("pwsh")
+            || s.contains("powershell")
+            || s.contains("exec")
+        {
+            return Some(Self::RunningCommand);
+        }
+        None
+    }
+}
+
+/// Actionable failure category classified from a Bot turn error detail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotTurnErrorKind {
+    AuthRequired,
+    RateLimited,
+    CliMissing,
+    EndpointUnreachable,
+    TimedOut,
+    ExecutionFailed,
+}
+
+impl BotTurnErrorKind {
+    /// Classifies an error detail string (and account-mismatch flag) into a [`BotTurnErrorKind`].
+    #[must_use]
+    pub fn classify(detail: &str, is_account: bool) -> Self {
+        let lower = detail.to_ascii_lowercase();
+        if is_account
+            || [
+                "auth",
+                "login",
+                "unauthorized",
+                "401",
+                "403",
+                "signed in",
+                "account",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            return Self::AuthRequired;
+        }
+        if [
+            "rate limit",
+            "429",
+            "too many requests",
+            "quota",
+            "overloaded",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            return Self::RateLimited;
+        }
+        if ["not found on path", "not installed", "no such file"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            return Self::CliMissing;
+        }
+        if ["timed out", "timeout", "print_timeout"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            return Self::TimedOut;
+        }
+        if [
+            "connection refused",
+            "dns",
+            "connect",
+            "unreachable",
+            "endpoint",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            return Self::EndpointUnreachable;
+        }
+        Self::ExecutionFailed
+    }
+}
+
+/// Phase of a 2-wave room discussion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscussionPhase {
+    Opening,
+    Rebuttal,
+    Synthesizing,
+    Done,
+    Stopped,
+}
+
+/// File or line-range attachment sent from the composer into a Bot turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerAttachmentInput {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<u32>,
+}
+
+/// Persisted attachment metadata stored on a [`ChannelMessage`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMessageAttachmentMeta {
+    pub display_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_end: Option<u32>,
+    pub byte_len: usize,
+    pub truncated: bool,
+}
+
+/// Timing and token metrics recorded for a completed Bot turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotTurnMetrics {
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+}
+
+/// Compact workspace snapshot surfaced alongside a Bot channel header.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotWorkspaceBrief {
+    pub workspace_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub modified_count: usize,
+    pub untracked_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_files: Vec<String>,
+}
+
 /// Single persisted event inside a channel transcript (`channels/<id>.jsonl`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelMessage {
@@ -421,6 +627,10 @@ pub struct ChannelMessage {
     #[serde(default)]
     pub reply_to_seq: Option<u64>,
     pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<BotTurnMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<Vec<BotMessageAttachmentMeta>>,
 }
 
 #[cfg(test)]
@@ -725,5 +935,211 @@ mod tests {
     #[test]
     fn the_endpoint_turn_timeout_is_a_five_minute_constant() {
         assert_eq!(ZO_BOT_TURN_TIMEOUT_SECS, 300);
+    }
+
+    #[test]
+    fn activity_kind_classifies_tool_signals_without_false_positives() {
+        for tool in [
+            "read",
+            "read_file",
+            "view_file",
+            "cat",
+            "ls",
+            "list_dir",
+            "Read",
+        ] {
+            assert_eq!(
+                BotActivityKind::from_tool_signal("tool_use", tool),
+                BotActivityKind::ReadingFile,
+                "{tool}"
+            );
+        }
+        for tool in [
+            "search",
+            "web",
+            "grep",
+            "glob",
+            "find",
+            "fetch",
+            "WebSearch",
+            "WebFetch",
+        ] {
+            assert_eq!(
+                BotActivityKind::from_tool_signal("tool_use", tool),
+                BotActivityKind::Searching,
+                "{tool}"
+            );
+        }
+        for tool in [
+            "edit",
+            "write",
+            "patch",
+            "create_file",
+            "apply_patch",
+            "MultiEdit",
+        ] {
+            assert_eq!(
+                BotActivityKind::from_tool_signal("tool_use", tool),
+                BotActivityKind::EditingFile,
+                "{tool}"
+            );
+        }
+        for tool in [
+            "command",
+            "bash",
+            "sh",
+            "pwsh",
+            "powershell",
+            "run_command",
+            "exec",
+        ] {
+            assert_eq!(
+                BotActivityKind::from_tool_signal("tool_use", tool),
+                BotActivityKind::RunningCommand,
+                "{tool}"
+            );
+        }
+        assert_eq!(
+            BotActivityKind::from_tool_signal("command", ""),
+            BotActivityKind::RunningCommand
+        );
+        for fallback in ["", "list_tools", "show_status", "category", "thread"] {
+            assert_eq!(
+                BotActivityKind::from_tool_signal("thinking", fallback),
+                BotActivityKind::Thinking,
+                "{fallback}"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_error_kind_classifies_actionable_failures() {
+        assert_eq!(
+            BotTurnErrorKind::classify("unknown error", true),
+            BotTurnErrorKind::AuthRequired
+        );
+        for msg in [
+            "HTTP 401 unauthorized",
+            "Please login to continue",
+            "403 Forbidden",
+            "Not signed in",
+            "account mismatch",
+        ] {
+            assert_eq!(
+                BotTurnErrorKind::classify(msg, false),
+                BotTurnErrorKind::AuthRequired,
+                "{msg}"
+            );
+        }
+        for msg in [
+            "HTTP 429 Too Many Requests",
+            "rate limit exceeded",
+            "quota exhausted",
+            "server overloaded",
+        ] {
+            assert_eq!(
+                BotTurnErrorKind::classify(msg, false),
+                BotTurnErrorKind::RateLimited,
+                "{msg}"
+            );
+        }
+        for msg in [
+            "codex not found on PATH",
+            "claude CLI not installed",
+            "no such file or directory",
+        ] {
+            assert_eq!(
+                BotTurnErrorKind::classify(msg, false),
+                BotTurnErrorKind::CliMissing,
+                "{msg}"
+            );
+        }
+        for msg in ["turn timed out", "request timeout", "print_timeout 300s"] {
+            assert_eq!(
+                BotTurnErrorKind::classify(msg, false),
+                BotTurnErrorKind::TimedOut,
+                "{msg}"
+            );
+        }
+        for msg in [
+            "connection refused",
+            "DNS lookup failed",
+            "failed to connect",
+            "host unreachable",
+            "bad endpoint",
+        ] {
+            assert_eq!(
+                BotTurnErrorKind::classify(msg, false),
+                BotTurnErrorKind::EndpointUnreachable,
+                "{msg}"
+            );
+        }
+        assert_eq!(
+            BotTurnErrorKind::classify("exit code 1", false),
+            BotTurnErrorKind::ExecutionFailed
+        );
+    }
+
+    #[test]
+    fn channel_message_preserves_backward_compat_and_skips_none_fields() {
+        let old_jsonl = r#"{"seq":7,"channel_id":"room-1","sender_id":"bot-a","kind":"bot","text":"hello","reply_to_seq":6,"created_at_ms":123456}"#;
+        let parsed: ChannelMessage = serde_json::from_str(old_jsonl).expect("old jsonl parses");
+        assert_eq!(parsed.metrics, None);
+        assert_eq!(parsed.attachments, None);
+
+        let reserialized = serde_json::to_value(&parsed).expect("serialize");
+        assert!(reserialized.get("metrics").is_none());
+        assert!(reserialized.get("attachments").is_none());
+
+        let with_meta = ChannelMessage {
+            seq: 8,
+            channel_id: "room-1".to_string(),
+            sender_id: "bot-a".to_string(),
+            kind: ChannelMessageKind::Bot,
+            text: "checked /Users/dev/acme".to_string(),
+            reply_to_seq: None,
+            created_at_ms: 123_457,
+            metrics: Some(BotTurnMetrics {
+                duration_ms: 950,
+                model: "gpt-6.2-astra".to_string(),
+                warm: true,
+                input_tokens: Some(120),
+                output_tokens: Some(45),
+                cached_tokens: Some(80),
+            }),
+            attachments: Some(vec![BotMessageAttachmentMeta {
+                display_path: "/Users/dev/acme/src/lib.rs".to_string(),
+                line_start: Some(10),
+                line_end: Some(25),
+                byte_len: 512,
+                truncated: false,
+            }]),
+        };
+        let json = serde_json::to_value(&with_meta).expect("serialize with meta");
+        assert_eq!(json["metrics"]["duration_ms"], 950);
+        assert_eq!(json["metrics"]["warm"], true);
+        assert_eq!(
+            json["attachments"][0]["display_path"],
+            "/Users/dev/acme/src/lib.rs"
+        );
+        let round_trip: ChannelMessage = serde_json::from_value(json).expect("round trip");
+        assert_eq!(round_trip, with_meta);
+
+        let phase_json = serde_json::to_string(&DiscussionPhase::Synthesizing).expect("phase");
+        assert_eq!(phase_json, "\"synthesizing\"");
+        let brief = BotWorkspaceBrief {
+            workspace_name: "acme".to_string(),
+            branch: Some("main".to_string()),
+            modified_count: 2,
+            untracked_count: 1,
+            hot_files: vec!["src/lib.rs".to_string()],
+        };
+        assert_eq!(
+            serde_json::from_value::<BotWorkspaceBrief>(
+                serde_json::to_value(&brief).expect("brief")
+            )
+            .expect("brief back"),
+            brief
+        );
     }
 }

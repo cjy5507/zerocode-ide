@@ -10,16 +10,18 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::relay::DEFAULT_RESOURCE_LEASE_MS;
 use zerocode_core::bots::{
-    BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotsError, ChainClock,
-    ChannelMessage, ChannelMessageKind, DiscussionRole, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS,
-    MAX_QUEUED_HUMAN_MESSAGES_PER_BOT, QueuedHumanMessage, QueuedMessageStatus, RelayDecision,
-    RelayDenyReason, RelayGuardState, ResourceKey, ResourceLockTable, RoutineRecord,
-    RoutineScheduler, RoutineSpec, RoutineTickAction, TurnFailure, TurnHand, discussion_turns,
+    BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotWorkspaceBrief, BotsError,
+    ChainClock, ChannelMessage, ChannelMessageKind, DelegationPlan, DiscussionRole,
+    MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT, QueuedHumanMessage,
+    QueuedMessageStatus, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
+    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction,
+    TurnFailure, TurnHand, discussion_turns,
 };
 
 use crate::bots_store::{QueueLoadWarning, load_pending_human_queue, save_pending_human_queue};
@@ -27,6 +29,271 @@ use crate::bots_store::{QueueLoadWarning, load_pending_human_queue, save_pending
 pub(crate) const MAX_PENDING_APPROVALS: usize = 64;
 pub(crate) const LIVE_NOTIFY_GAP_MS: i64 = 33;
 pub(crate) const DEFAULT_CHAIN_BUDGET_MS: i64 = 120_000;
+pub(crate) const WARM_WIRE_IDLE_TTL: Duration = Duration::from_secs(120);
+pub(crate) const WORKSPACE_BRIEF_CACHE_TTL: Duration = Duration::from_secs(10);
+const MAX_PICKED_CONTEXT_ALLOWLIST: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WarmPoolKey {
+    pub(crate) channel_id: String,
+    pub(crate) bot_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WarmSessionFingerprint {
+    pub(crate) provider: BotProvider,
+    pub(crate) account_id: Option<String>,
+    pub(crate) model: String,
+    pub(crate) effort: Option<String>,
+    pub(crate) workspace_path: PathBuf,
+    pub(crate) role_hash: u64,
+}
+
+pub(crate) trait WarmSessionHandle {
+    fn session_id(&self) -> u64;
+    fn is_alive(&self) -> bool;
+}
+
+impl WarmSessionHandle for Arc<crate::wire_runtime::WireSession> {
+    fn session_id(&self) -> u64 {
+        u64::from(self.id)
+    }
+
+    fn is_alive(&self) -> bool {
+        self.running()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmSlotState {
+    Leased,
+    Idle {
+        parked_at: Instant,
+        expires_at: Instant,
+    },
+}
+
+struct WarmSlot<S> {
+    session: S,
+    fingerprint: WarmSessionFingerprint,
+    last_seen_seq: u64,
+    last_memory_hash: u64,
+    log_after: u64,
+    state: WarmSlotState,
+    stale: bool,
+}
+
+pub(crate) struct AcquiredWarmSession<S = Arc<crate::wire_runtime::WireSession>> {
+    pub(crate) session: S,
+    pub(crate) last_seen_seq: u64,
+    pub(crate) last_memory_hash: u64,
+    pub(crate) log_after: u64,
+}
+
+struct WarmWirePoolState<S> {
+    slots: HashMap<WarmPoolKey, WarmSlot<S>>,
+}
+
+impl<S> Default for WarmWirePoolState<S> {
+    fn default() -> Self {
+        Self {
+            slots: HashMap::new(),
+        }
+    }
+}
+
+impl<S: WarmSessionHandle + Clone> WarmWirePoolState<S> {
+    fn idle_count(&self) -> usize {
+        self.slots
+            .values()
+            .filter(|slot| matches!(slot.state, WarmSlotState::Idle { .. }))
+            .count()
+    }
+
+    fn reap_expired(&mut self, now: Instant) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        self.slots.retain(|_, slot| {
+            let expired = matches!(
+                slot.state,
+                WarmSlotState::Idle { expires_at, .. } if now >= expires_at
+            );
+            let dead_idle =
+                matches!(slot.state, WarmSlotState::Idle { .. }) && !slot.session.is_alive();
+            if expired || dead_idle {
+                evicted.push(slot.session.session_id());
+                false
+            } else {
+                true
+            }
+        });
+        evicted
+    }
+
+    fn evict_lru_idle_until_within(&mut self, max_slots: usize, evicted: &mut Vec<u64>) {
+        while self.slots.len() > max_slots {
+            let oldest_idle = self
+                .slots
+                .iter()
+                .filter_map(|(k, slot)| match slot.state {
+                    WarmSlotState::Idle { parked_at, .. } => Some((k.clone(), parked_at)),
+                    WarmSlotState::Leased => None,
+                })
+                .min_by_key(|(_, parked_at)| *parked_at)
+                .map(|(k, _)| k);
+            let Some(victim_key) = oldest_idle else {
+                break;
+            };
+            if let Some(victim) = self.slots.remove(&victim_key) {
+                evicted.push(victim.session.session_id());
+            }
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        key: WarmPoolKey,
+        fingerprint: &WarmSessionFingerprint,
+        now: Instant,
+        cap: usize,
+    ) -> (Option<AcquiredWarmSession<S>>, Vec<u64>) {
+        let mut evicted = self.reap_expired(now);
+        let mut acquired = None;
+        if let Some(slot) = self.slots.get_mut(&key) {
+            match slot.state {
+                WarmSlotState::Leased => {
+                    // Never steal an actively leased slot.
+                }
+                WarmSlotState::Idle { .. } => {
+                    if !slot.stale && slot.fingerprint == *fingerprint && slot.session.is_alive() {
+                        slot.state = WarmSlotState::Leased;
+                        acquired = Some(AcquiredWarmSession {
+                            session: slot.session.clone(),
+                            last_seen_seq: slot.last_seen_seq,
+                            last_memory_hash: slot.last_memory_hash,
+                            log_after: slot.log_after,
+                        });
+                    } else if let Some(removed) = self.slots.remove(&key) {
+                        evicted.push(removed.session.session_id());
+                    }
+                }
+            }
+        }
+        self.evict_lru_idle_until_within(cap, &mut evicted);
+        (acquired, evicted)
+    }
+
+    fn register_cold(
+        &mut self,
+        key: WarmPoolKey,
+        session: S,
+        fingerprint: WarmSessionFingerprint,
+        now: Instant,
+        cap: usize,
+    ) -> (bool, Vec<u64>) {
+        let mut evicted = self.reap_expired(now);
+        if let Some(existing) = self.slots.get(&key) {
+            if matches!(existing.state, WarmSlotState::Leased) {
+                return (false, evicted);
+            }
+            if let Some(removed) = self.slots.remove(&key) {
+                evicted.push(removed.session.session_id());
+            }
+        }
+        if cap == 0 {
+            return (false, evicted);
+        }
+        self.evict_lru_idle_until_within(cap.saturating_sub(1), &mut evicted);
+        if self.slots.len() >= cap {
+            return (false, evicted);
+        }
+        self.slots.insert(
+            key,
+            WarmSlot {
+                session,
+                fingerprint,
+                last_seen_seq: 0,
+                last_memory_hash: 0,
+                log_after: 0,
+                state: WarmSlotState::Leased,
+                stale: false,
+            },
+        );
+        (true, evicted)
+    }
+
+    fn park(
+        &mut self,
+        key: &WarmPoolKey,
+        session_id: u64,
+        cursor: (u64, u64, u64),
+        now: Instant,
+        cap: usize,
+    ) -> Vec<u64> {
+        let (last_seen_seq, last_memory_hash, log_after) = cursor;
+        let mut evicted = self.reap_expired(now);
+        let should_evict_stale = self.slots.get(key).is_some_and(|slot| {
+            slot.session.session_id() == session_id && (slot.stale || !slot.session.is_alive())
+        });
+        if should_evict_stale {
+            if let Some(removed) = self.slots.remove(key) {
+                evicted.push(removed.session.session_id());
+            }
+            return evicted;
+        }
+        if let Some(slot) = self.slots.get_mut(key)
+            && slot.session.session_id() == session_id
+        {
+            slot.last_seen_seq = last_seen_seq;
+            slot.last_memory_hash = last_memory_hash;
+            slot.log_after = log_after;
+            slot.state = WarmSlotState::Idle {
+                parked_at: now,
+                expires_at: now + WARM_WIRE_IDLE_TTL,
+            };
+        }
+        self.evict_lru_idle_until_within(cap, &mut evicted);
+        evicted
+    }
+
+    fn discard(&mut self, key: &WarmPoolKey, session_id: u64) -> Option<u64> {
+        if self
+            .slots
+            .get(key)
+            .is_some_and(|slot| slot.session.session_id() == session_id)
+        {
+            self.slots.remove(key).map(|slot| slot.session.session_id())
+        } else {
+            None
+        }
+    }
+
+    fn evict_where(&mut self, mut predicate: impl FnMut(&WarmPoolKey) -> bool) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        self.slots.retain(|key, slot| {
+            if !predicate(key) {
+                return true;
+            }
+            match slot.state {
+                WarmSlotState::Idle { .. } => {
+                    evicted.push(slot.session.session_id());
+                    false
+                }
+                WarmSlotState::Leased => {
+                    slot.stale = true;
+                    true
+                }
+            }
+        });
+        evicted
+    }
+
+    fn drain_all(&mut self) -> Vec<u64> {
+        self.slots
+            .drain()
+            .map(|(_, slot)| slot.session.session_id())
+            .collect()
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HumanRelayAdmission {
@@ -85,6 +352,7 @@ struct PendingRelayState {
     /// when all did, the chair is told nothing was added.
     passable_turns: u8,
     skipped_turns: u8,
+    extra_round: bool,
 }
 
 impl PendingRelayState {
@@ -231,6 +499,7 @@ pub(crate) struct ChannelRuntimeActivity {
     pub(crate) queued_count: usize,
     pub(crate) routine_count: usize,
     pub(crate) queue_unavailable: bool,
+    pub(crate) routines_unavailable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -304,12 +573,17 @@ struct BotsRuntimeState {
     queue_takeovers: HashSet<String>,
     locks: ResourceLockTable,
     routines: RoutineScheduler,
+    routines_unavailable: bool,
     deferred_routines: VecDeque<RoutineTickAction>,
     approvals: Vec<BotApproval>,
     approval_waiters: HashMap<String, mpsc::Sender<ApprovalReply>>,
     /// The stop signal of every turn that is running, by room and bot.
     turn_cancels: HashMap<(String, String), TurnCancel>,
+    /// Active 2-wave parallel discussions by `channel_id`, and their shared stop signal.
+    active_discussions: HashMap<String, TurnCancel>,
     last_emit_ms: HashMap<(String, String), i64>,
+    workspace_brief_cache: HashMap<PathBuf, (Instant, Option<BotWorkspaceBrief>)>,
+    picked_context_files: HashSet<PathBuf>,
 }
 
 impl BotsRuntimeState {
@@ -383,6 +657,8 @@ struct TurnSlotBusy(String);
 /// Shared host runtime state for ZeroCode Bots.
 pub(crate) struct BotsRuntime {
     state: Mutex<BotsRuntimeState>,
+    warm_pool: Mutex<WarmWirePoolState<Arc<crate::wire_runtime::WireSession>>>,
+    warm_reaper_running: AtomicBool,
     /// Antigravity uses `ProfileIsolation::NativeSlotSwap`, so concurrent turns with
     /// Antigravity accounts serialize safely across one OS credential slot.
     antigravity_slot_lock: Mutex<()>,
@@ -392,6 +668,8 @@ impl Default for BotsRuntime {
     fn default() -> Self {
         Self {
             state: Mutex::new(BotsRuntimeState::default()),
+            warm_pool: Mutex::new(WarmWirePoolState::default()),
+            warm_reaper_running: AtomicBool::new(false),
             antigravity_slot_lock: Mutex::new(()),
         }
     }
@@ -426,6 +704,192 @@ impl BotsRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn lock_warm_pool(
+        &self,
+    ) -> std::sync::MutexGuard<'_, WarmWirePoolState<Arc<crate::wire_runtime::WireSession>>> {
+        self.warm_pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn warm_pool_cap() -> usize {
+        crate::low_memory::boot_conversation_budget()
+            .unwrap_or(4)
+            .clamp(1, 4)
+    }
+
+    pub(crate) fn acquire_warm_session(
+        &self,
+        key: WarmPoolKey,
+        fingerprint: &WarmSessionFingerprint,
+        now: Instant,
+    ) -> (Option<AcquiredWarmSession>, Vec<u64>) {
+        self.lock_warm_pool()
+            .acquire(key, fingerprint, now, Self::warm_pool_cap())
+    }
+
+    pub(crate) fn register_cold_warm_session(
+        &self,
+        key: WarmPoolKey,
+        session: Arc<crate::wire_runtime::WireSession>,
+        fingerprint: WarmSessionFingerprint,
+        now: Instant,
+    ) -> (bool, Vec<u64>) {
+        self.lock_warm_pool()
+            .register_cold(key, session, fingerprint, now, Self::warm_pool_cap())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn park_warm_session(
+        &self,
+        key: &WarmPoolKey,
+        session_id: u64,
+        last_seen_seq: u64,
+        last_memory_hash: u64,
+        log_after: u64,
+        now: Instant,
+    ) -> Vec<u64> {
+        self.lock_warm_pool().park(
+            key,
+            session_id,
+            (last_seen_seq, last_memory_hash, log_after),
+            now,
+            Self::warm_pool_cap(),
+        )
+    }
+
+    pub(crate) fn discard_warm_session(&self, key: &WarmPoolKey, session_id: u64) -> Option<u64> {
+        self.lock_warm_pool().discard(key, session_id)
+    }
+
+    pub(crate) fn evict_warm_for_bot(&self, bot_id: &str) -> Vec<u64> {
+        self.lock_warm_pool().evict_where(|k| k.bot_id == bot_id)
+    }
+
+    pub(crate) fn evict_warm_for_channel(&self, channel_id: &str) -> Vec<u64> {
+        self.lock_warm_pool()
+            .evict_where(|k| k.channel_id == channel_id)
+    }
+
+    pub(crate) fn reap_expired_warm_sessions(&self, now: Instant) -> Vec<u64> {
+        self.lock_warm_pool().reap_expired(now)
+    }
+
+    pub(crate) fn drain_all_warm_sessions(&self) -> Vec<u64> {
+        self.lock_warm_pool().drain_all()
+    }
+
+    pub(crate) fn idle_warm_count(&self) -> usize {
+        self.lock_warm_pool().idle_count()
+    }
+
+    pub(crate) fn try_start_warm_reaper(&self) -> bool {
+        !self.warm_reaper_running.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn finish_warm_reaper(&self) {
+        self.warm_reaper_running.store(false, Ordering::Release);
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests"))]
+    pub(crate) fn begin_discussion(&self, channel_id: &str) -> TurnCancel {
+        let cancel = TurnCancel::default();
+        self.lock_state()
+            .active_discussions
+            .insert(channel_id.to_string(), cancel.clone());
+        cancel
+    }
+
+    pub(crate) fn begin_discussion_if_generation(
+        &self,
+        channel_id: &str,
+        generation: u64,
+    ) -> Option<TurnCancel> {
+        let mut state = self.lock_state();
+        let current = state.relays.get(channel_id).map(|relay| relay.generation)?;
+        if current != generation || state.running_relays.get(channel_id) != Some(&generation) {
+            return None;
+        }
+        let cancel = TurnCancel::default();
+        state
+            .active_discussions
+            .insert(channel_id.to_string(), cancel.clone());
+        Some(cancel)
+    }
+
+    pub(crate) fn finish_discussion(&self, channel_id: &str) {
+        self.lock_state().active_discussions.remove(channel_id);
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests"))]
+    pub(crate) fn has_active_discussion(&self, channel_id: &str) -> bool {
+        self.lock_state()
+            .active_discussions
+            .contains_key(channel_id)
+    }
+
+    pub(crate) fn begin_discussion_member_turn(
+        &self,
+        channel_id: &str,
+        bot: &BotSpec,
+        now_ms: i64,
+    ) -> Result<TurnCancel, String> {
+        let mut state = self.lock_state();
+        begin_system_turn_locked(&mut state, channel_id, bot, now_ms).map_err(|busy| busy.0)?;
+        Ok(state
+            .turn_cancels
+            .get(&(channel_id.to_string(), bot.id.clone()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn get_cached_workspace_brief(
+        &self,
+        root: &Path,
+        now: Instant,
+    ) -> Option<Option<BotWorkspaceBrief>> {
+        let state = self.lock_state();
+        state
+            .workspace_brief_cache
+            .get(root)
+            .and_then(|(at, brief)| {
+                (now.saturating_duration_since(*at) < WORKSPACE_BRIEF_CACHE_TTL)
+                    .then(|| brief.clone())
+            })
+    }
+
+    pub(crate) fn set_cached_workspace_brief(
+        &self,
+        root: PathBuf,
+        brief: Option<BotWorkspaceBrief>,
+        now: Instant,
+    ) {
+        let mut state = self.lock_state();
+        state
+            .workspace_brief_cache
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < WORKSPACE_BRIEF_CACHE_TTL);
+        if state.workspace_brief_cache.len() >= 16 {
+            state.workspace_brief_cache.clear();
+        }
+        state.workspace_brief_cache.insert(root, (now, brief));
+    }
+
+    pub(crate) fn allow_picked_context_files(&self, paths: &[PathBuf]) {
+        let mut state = self.lock_state();
+        for path in paths {
+            if state.picked_context_files.len() >= MAX_PICKED_CONTEXT_ALLOWLIST {
+                state.picked_context_files.clear();
+            }
+            state.picked_context_files.insert(path.clone());
+        }
+    }
+
+    pub(crate) fn is_picked_context_file_allowed(&self, canonical_path: &Path) -> bool {
+        self.lock_state()
+            .picked_context_files
+            .contains(canonical_path)
+    }
+
     pub(crate) fn antigravity_slot(&self) -> &Mutex<()> {
         &self.antigravity_slot_lock
     }
@@ -445,8 +909,12 @@ impl BotsRuntime {
     }
 
     pub(crate) fn budget_snapshot(&self) -> RuntimeBudgetSnapshot {
-        let state = self.lock_state();
-        budget_from_state(&state, worker_process_budget())
+        let mut snap = {
+            let state = self.lock_state();
+            budget_from_state(&state, worker_process_budget())
+        };
+        snap.idle_processes = self.idle_warm_count();
+        snap
     }
 
     pub(crate) fn should_emit_live_delta(
@@ -511,6 +979,7 @@ impl BotsRuntime {
     /// Starts the room's discussion once the chair's first turn has ended: every
     /// other member, then the chair's conclusion, is `members` replies after it
     /// (`members - 1` and the conclusion), each on a clock of its own.
+    #[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests"))]
     pub(crate) fn start_discussion_after_turn(
         &self,
         channel_id: &str,
@@ -527,6 +996,30 @@ impl BotsRuntime {
                 ChainClock::PerTurn {
                     turn_ms: DEFAULT_CHAIN_BUDGET_MS,
                 },
+            )
+        })
+    }
+
+    /// Starts a delegation once the chair's split — the first turn — has ended:
+    /// each of the `assigned` members once and then the chair's result, each on a
+    /// clock of its own, so the person's message takes at most `members + 2`
+    /// turns in all on the one guard.
+    pub(crate) fn start_delegation_after_turn(
+        &self,
+        channel_id: &str,
+        generation: u64,
+        now_ms: i64,
+        hops: VecDeque<PendingRelayHop>,
+        members: usize,
+        assigned: usize,
+    ) -> Option<RelayWindow> {
+        self.start_window(channel_id, generation, hops, |relay| {
+            relay.start_delegation_chain(
+                now_ms,
+                DEFAULT_CHAIN_BUDGET_MS,
+                DEFAULT_CHAIN_BUDGET_MS,
+                members,
+                assigned,
             )
         })
     }
@@ -553,6 +1046,7 @@ impl BotsRuntime {
                 max_replies,
                 passable_turns: 0,
                 skipped_turns: 0,
+                extra_round: false,
             },
         })
     }
@@ -601,6 +1095,7 @@ impl BotsRuntime {
                 max_replies: u64::from(turns),
                 passable_turns: 0,
                 skipped_turns: 0,
+                extra_round: true,
             },
         })
     }
@@ -684,8 +1179,9 @@ impl BotsRuntime {
             if hop.bot_id == hop.triggered_by_bot_id {
                 continue;
             }
-            // Skip the closing conclusion turn when every passable speaker stood aside.
-            if matches!(hop.role, Some(DiscussionRole::Conclude { .. }))
+            // Skip the closing conclusion turn only in an extra round when every passable speaker stood aside.
+            if window.pending.extra_round
+                && matches!(hop.role, Some(DiscussionRole::Conclude { .. }))
                 && window.pending.passable_turns > 0
                 && window.pending.skipped_turns >= window.pending.passable_turns
             {
@@ -699,10 +1195,7 @@ impl BotsRuntime {
                 hop.role,
                 Some(DiscussionRole::Conclude { .. } | DiscussionRole::Report)
             );
-            let unbounded_source = matches!(
-                hop.role,
-                Some(DiscussionRole::Assigned { .. } | DiscussionRole::Report)
-            );
+            let unbounded_source = hop.role.is_some();
             let decision = self.try_relay_reply(
                 channel_id,
                 &hop.bot_id,
@@ -745,15 +1238,6 @@ impl BotsRuntime {
                                 window.pending.skipped_turns =
                                     window.pending.skipped_turns.saturating_add(1);
                             }
-                        }
-                        // A discussion's turns are its own; what they mention asks no one.
-                        if hop.role.is_none() && message.kind != ChannelMessageKind::TurnFailed {
-                            window.pending.hops.extend(relay_hops_from_mentions(
-                                &message.text,
-                                &saved.bots,
-                                &bot.id,
-                                message.seq,
-                            ));
                         }
                         response.peer_replies.push(message);
                     }
@@ -808,6 +1292,7 @@ impl BotsRuntime {
         }
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests"))]
     pub(crate) fn has_active_delegation(&self, channel_id: &str) -> bool {
         let state = self.lock_state();
         state.running_relays.get(channel_id).is_some_and(|open| {
@@ -872,21 +1357,17 @@ impl BotsRuntime {
                 .relays
                 .get(channel_id)
                 .is_some_and(|relay| relay.delegation_cap > 0);
-        // Outside a delegation, a running Antigravity call cannot be aborted early.
-        if !delegating
-            && state
-                .active_turns
-                .get(bot_id)
-                .is_some_and(|turn| turn.channel_id == channel_id && turn.antigravity)
-        {
-            return Ok(None);
+        let discussing = state.active_discussions.contains_key(channel_id);
+        let room_wide = delegating || discussing;
+        if let Some(disc_cancel) = state.active_discussions.get(channel_id) {
+            disc_cancel.cancel();
         }
         let held = (channel_id.to_string(), bot_id.to_string());
-        // The turns this press ends: the named bot's, and for a delegation every one that runs in the room.
+        // The turns this press ends: the named bot's, and for a delegation/discussion every one that runs in the room.
         let running: Vec<(String, TurnCancel)> = state
             .turn_cancels
             .iter()
-            .filter(|((room, bot), _)| room == channel_id && (delegating || **bot == held.1))
+            .filter(|((room, bot), _)| room == channel_id && (room_wide || **bot == held.1))
             .map(|((_, bot), turn)| (bot.clone(), turn.clone()))
             .collect();
         let mut stopped: Vec<String> = Vec::new();
@@ -896,6 +1377,7 @@ impl BotsRuntime {
             }
         }
         let ends_chain = delegating
+            || discussing
             || (!running.is_empty() && !stopped.is_empty())
             || (running.is_empty() && state.chain_waits_after(channel_id, bot_id));
         if !ends_chain {
@@ -1513,6 +1995,10 @@ impl BotsRuntime {
         Ok(state.routines.list().to_vec())
     }
 
+    pub(crate) fn set_routines_unavailable(&self, unavailable: bool) {
+        self.lock_state().routines_unavailable = unavailable;
+    }
+
     pub(crate) fn channel_activity(&self, channel_id: &str) -> ChannelRuntimeActivity {
         let state = self.lock_state();
         ChannelRuntimeActivity {
@@ -1542,6 +2028,7 @@ impl BotsRuntime {
                 .filter(|record| record.spec.channel_id == channel_id)
                 .count(),
             queue_unavailable: state.human_queue.is_none(),
+            routines_unavailable: state.routines_unavailable,
         }
     }
 
@@ -1555,6 +2042,9 @@ impl BotsRuntime {
         }
         if activity.queue_unavailable {
             return Err("queue_unavailable".to_string());
+        }
+        if activity.routines_unavailable {
+            return Err("routines_unavailable".to_string());
         }
         if activity.queued_count > 0 {
             return Err(format!(
@@ -1935,7 +2425,7 @@ pub(crate) fn discussion_hops(
         return VecDeque::new();
     };
     let of = u8::try_from(members.len()).unwrap_or(u8::MAX);
-    let source = bounded_relay_text(person_text);
+    let source = person_text;
     let hop = |bot_id: &str, from: &str, role: DiscussionRole| PendingRelayHop {
         bot_id: bot_id.to_string(),
         triggered_by_bot_id: from.to_string(),
@@ -1965,6 +2455,35 @@ pub(crate) fn discussion_hops(
         previous,
         DiscussionRole::Conclude { all_passed: false },
     ));
+    hops
+}
+
+/// The turns that follow the chair's split, in the plan's order.
+pub(crate) fn delegation_hops(
+    chair: &str,
+    plan: &DelegationPlan,
+    person_text: &str,
+    reply_to_seq: u64,
+) -> VecDeque<PendingRelayHop> {
+    let source = person_text;
+    let of = u8::try_from(plan.assigned().count()).unwrap_or(u8::MAX);
+    let hop = |bot_id: &str, role: DiscussionRole, share: Option<&str>| PendingRelayHop {
+        bot_id: bot_id.to_string(),
+        triggered_by_bot_id: "person".to_string(),
+        source_text: source.to_string(),
+        reply_to_seq,
+        role: Some(role),
+        share: share.map(str::to_string),
+    };
+    let mut hops: VecDeque<PendingRelayHop> = plan
+        .assigned()
+        .enumerate()
+        .map(|(at, (bot_id, share))| {
+            let index = u8::try_from(at + 1).unwrap_or(u8::MAX);
+            hop(bot_id, DiscussionRole::Assigned { index, of }, Some(share))
+        })
+        .collect();
+    hops.push_back(hop(chair, DiscussionRole::Report, None));
     hops
 }
 
@@ -2046,6 +2565,19 @@ pub(crate) fn clamp_bounds_to_primary_monitor(
     let x = bounds.0.clamp(px, max_x);
     let y = bounds.1.clamp(py, max_y);
     (x, y, w, h)
+}
+
+/// Opens the out-of-process file picker (`zerocode-pick`) for Bot context attachments.
+pub(crate) async fn pick_context_file_paths(
+    app: &tauri::AppHandle,
+    start_dir: Option<PathBuf>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut request = zerocode_core::pick::PickRequest::new(zerocode_core::pick::PickKind::Files);
+    if let Some(dir) = start_dir {
+        request = request.starting_at(dir);
+    }
+    let pick = crate::pick_paths;
+    pick(app, request).await
 }
 
 #[cfg(test)]
@@ -2276,6 +2808,8 @@ mod tests {
                 text: "First check security".to_string(),
                 reply_to_seq: None,
                 created_at_ms: 1_000,
+                metrics: None,
+                attachments: None,
             },
             ChannelMessage {
                 seq: 2,
@@ -2285,6 +2819,8 @@ mod tests {
                 text: "Token TOKEN-77 verified".to_string(),
                 reply_to_seq: Some(1),
                 created_at_ms: 2_000,
+                metrics: None,
+                attachments: None,
             },
             ChannelMessage {
                 seq: 3,
@@ -2294,6 +2830,8 @@ mod tests {
                 text: "Agreed with @bot-research".to_string(),
                 reply_to_seq: Some(2),
                 created_at_ms: 3_000,
+                metrics: None,
+                attachments: None,
             },
         ];
 
@@ -2324,6 +2862,8 @@ mod tests {
             text: text.to_string(),
             reply_to_seq: None,
             created_at_ms: 1_000,
+            metrics: None,
+            attachments: None,
         };
         let msgs = vec![
             failed(1, zerocode_core::bots::TurnFailure::Account.word()),
@@ -2486,6 +3026,8 @@ mod tests {
                     text: reply.to_string(),
                     reply_to_seq: Some(hop.reply_to_seq),
                     created_at_ms: now_ms,
+                    metrics: None,
+                    attachments: None,
                 })
             },
         );
@@ -2497,24 +3039,25 @@ mod tests {
     #[test]
     fn bots_relay_follows_replies_and_continues_for_two_more_with_a_fresh_deadline() {
         let rt = BotsRuntime::default();
-        let registry = relay_registry();
-        let window = first_relay_window(&rt, &registry, "@bot-b inspect");
+        let mut registry = relay_registry();
+        let mut bot_e = make_bot("bot-e", BotProvider::Codex, "profile-a");
+        bot_e.workspace_path = None;
+        registry.add_bot(bot_e).unwrap();
+        let window = first_relay_window(&rt, &registry, "@bot-b @bot-c @bot-d @bot-e inspect");
         let response = run_fake_relay(
             &rt,
             &registry,
             window,
             152_000,
             &[
-                ("bot-b", "bot-a", "@bot-c confirm"),
-                ("bot-c", "bot-b", "@bot-a decide"),
+                ("bot-b", "bot-a", "@bot-a confirm"),
+                ("bot-c", "bot-a", "@bot-a decide"),
             ],
         );
-        assert_eq!(
-            response.peer_replies[1].reply_to_seq,
-            Some(response.peer_replies[0].seq)
-        );
+        assert_eq!(response.peer_replies.len(), 2);
+        assert_eq!(response.peer_replies[1].reply_to_seq, Some(1));
         let pending = response.pending_relay.unwrap();
-        assert_eq!(pending.waiting_peer_ids, ["bot-a"]);
+        assert_eq!(pending.waiting_peer_ids, ["bot-d", "bot-e"]);
         assert_eq!((pending.total_replies_used, pending.max_replies), (2, 2));
         assert_eq!(rt.pending_relays_snapshot(), [pending]);
 
@@ -2534,7 +3077,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            rt.peek_peer_reply(RELAY_CHANNEL, "bot-a", "Decide", clicked_ms + 120_000),
+            rt.peek_peer_reply(RELAY_CHANNEL, "bot-d", "Decide", clicked_ms + 120_000),
             RelayDecision::Deny(RelayDenyReason::DeadlineExpired)
         );
         let response = run_fake_relay(
@@ -2543,13 +3086,14 @@ mod tests {
             window,
             clicked_ms + 119_999,
             &[
-                ("bot-a", "bot-c", "@bot-b confirm"),
-                ("bot-b", "bot-a", "@bot-c finish"),
+                ("bot-d", "bot-a", "@bot-a confirm"),
+                ("bot-e", "bot-a", "@bot-c finish"),
             ],
         );
-        let pending = response.pending_relay.unwrap();
-        assert_eq!(pending.waiting_peer_ids, ["bot-c"]);
-        assert_eq!((pending.total_replies_used, pending.max_replies), (4, 4));
+        assert!(
+            response.pending_relay.is_none(),
+            "bot replies mentioning @bot-a or @bot-c must never enqueue additional peers"
+        );
         rt.stop_relay(TurnHand::Person, RELAY_CHANNEL).unwrap();
         assert!(rt.pending_relays_snapshot().is_empty());
         assert!(
@@ -2563,21 +3107,18 @@ mod tests {
     fn bots_relay_appends_new_mentions_after_waiting_peers_and_discards_them_on_new_send() {
         let rt = BotsRuntime::default();
         let registry = relay_registry();
-        let window = first_relay_window(&rt, &registry, "@bot-a @bot-b @bot-d");
+        let window = first_relay_window(&rt, &registry, "@bot-a @bot-b @bot-c @bot-d");
         let response = run_fake_relay(
             &rt,
             &registry,
             window,
             152_000,
             &[
-                ("bot-b", "bot-a", "@bot-b @bot-c look next"),
-                ("bot-d", "bot-a", "@bot-a your turn"),
+                ("bot-b", "bot-a", "@bot-a look next"),
+                ("bot-c", "bot-a", "@bot-a your turn"),
             ],
         );
-        assert_eq!(
-            response.pending_relay.unwrap().waiting_peer_ids,
-            ["bot-c", "bot-a"]
-        );
+        assert_eq!(response.pending_relay.unwrap().waiting_peer_ids, ["bot-d"]);
         let bot = registry.get("bot-a").unwrap();
         let other_channel = rt
             .begin_human_turn(TurnHand::Person, "ch-other", bot, 153_000)
@@ -2587,7 +3128,7 @@ mod tests {
         let admission = rt
             .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, bot, 154_000)
             .unwrap();
-        assert_eq!(admission.discarded_relay_peers, ["bot-c", "bot-a"]);
+        assert_eq!(admission.discarded_relay_peers, ["bot-d"]);
         assert!(rt.pending_relays_snapshot().is_empty());
         assert!(
             rt.continue_relay(TurnHand::Person, RELAY_CHANNEL, 155_000)
@@ -2657,8 +3198,9 @@ mod tests {
     fn bots_relay_forwards_only_a_bounded_excerpt_but_finds_tags_in_the_full_reply() {
         let rt = BotsRuntime::default();
         let registry = relay_registry();
-        let window = first_relay_window(&rt, &registry, "@bot-b start");
-        let reply = format!("{} @bot-c", "é".repeat(2_600));
+        let seed = format!("@bot-b {} @bot-c", "é".repeat(2_600));
+        let expected_excerpt = format!("@bot-b {}", "é".repeat(1_993));
+        let window = first_relay_window(&rt, &registry, &seed);
         let mut ran = Vec::new();
         rt.run_relay_window(
             window,
@@ -2667,18 +3209,20 @@ mod tests {
             |_, bot, hop, _| {
                 ran.push(bot.id.clone());
                 rt.finish_turn(&bot.id, BotMood::Responded);
+                assert_eq!(hop.source_text, expected_excerpt);
                 if bot.id == "bot-b" {
                     Some(ChannelMessage {
                         seq: 2,
                         channel_id: RELAY_CHANNEL.to_string(),
                         sender_id: bot.id.clone(),
                         kind: ChannelMessageKind::PeerRelay,
-                        text: reply.clone(),
+                        text: "Reply mentioning @bot-d must not spawn bot-d".to_string(),
                         reply_to_seq: Some(hop.reply_to_seq),
                         created_at_ms: 152_000,
+                        metrics: None,
+                        attachments: None,
                     })
                 } else {
-                    assert_eq!(hop.source_text, "é".repeat(2_000));
                     None
                 }
             },
@@ -2709,6 +3253,8 @@ mod tests {
                     text: "Reviewed".to_string(),
                     reply_to_seq: Some(hop.reply_to_seq),
                     created_at_ms: now_ms.get(),
+                    metrics: None,
+                    attachments: None,
                 })
             },
         );
@@ -2746,6 +3292,8 @@ mod tests {
                     text: "Reviewed".to_string(),
                     reply_to_seq: Some(hop.reply_to_seq),
                     created_at_ms: now_ms.get(),
+                    metrics: None,
+                    attachments: None,
                 })
             },
         );
@@ -2849,6 +3397,8 @@ mod tests {
                     text: text.to_string(),
                     reply_to_seq: Some(hop.reply_to_seq),
                     created_at_ms: 152_000,
+                    metrics: None,
+                    attachments: None,
                 })
             },
         );
@@ -2925,8 +3475,8 @@ mod tests {
     #[test]
     fn two_endpoint_bots_asking_each_other_make_two_calls_and_then_wait_for_a_person() {
         let rt = BotsRuntime::default();
-        let registry = mixed_registry(&["bot-a", "bot-b"]);
-        let window = first_relay_window(&rt, &registry, "@bot-b start");
+        let registry = mixed_registry(&["bot-a", "bot-b", "bot-c", "bot-d"]);
+        let window = first_relay_window(&rt, &registry, "@bot-b @bot-c @bot-d review");
         let generation = window.generation;
         let mut calls = Vec::new();
         let response = rt.run_relay_window(
@@ -2936,22 +3486,23 @@ mod tests {
             |_, bot, hop, _| {
                 calls.push(bot.id.clone());
                 rt.finish_turn(&bot.id, BotMood::Responded);
-                let other = if bot.id == "bot-b" { "bot-a" } else { "bot-b" };
                 Some(ChannelMessage {
                     seq: 10 + calls.len() as u64,
                     channel_id: RELAY_CHANNEL.to_string(),
                     sender_id: bot.id.clone(),
                     kind: ChannelMessageKind::PeerRelay,
-                    text: format!("@{other} what do you think?"),
+                    text: "@bot-a what do you think?".to_string(),
                     reply_to_seq: Some(hop.reply_to_seq),
                     created_at_ms: 152_000,
+                    metrics: None,
+                    attachments: None,
                 })
             },
         );
         rt.finish_relay_window(RELAY_CHANNEL, generation);
-        assert_eq!(calls, ["bot-b", "bot-a"]);
+        assert_eq!(calls, ["bot-b", "bot-c"]);
         let pending = response.pending_relay.expect("the third ask waits");
-        assert_eq!(pending.waiting_peer_ids, ["bot-b"]);
+        assert_eq!(pending.waiting_peer_ids, ["bot-d"]);
         assert_eq!(guard_of(&rt).replies_used, 2);
     }
 
@@ -3058,9 +3609,11 @@ mod tests {
     fn an_endpoint_peers_long_reply_goes_on_as_a_bounded_excerpt_and_stays_whole_in_the_room() {
         let rt = BotsRuntime::default();
         let registry = mixed_registry(&["bot-b", "bot-c"]);
-        let window = first_relay_window(&rt, &registry, "@bot-b start");
+        let seed = format!("@bot-b {} @bot-c", "é".repeat(2_600));
+        let expected_excerpt = format!("@bot-b {}", "é".repeat(1_993));
+        let window = first_relay_window(&rt, &registry, &seed);
         let generation = window.generation;
-        let reply = format!("{} @bot-c", "é".repeat(2_600));
+        let reply = format!("{} @bot-d", "é".repeat(2_600));
         let mut ran = Vec::new();
         let response = rt.run_relay_window(
             window,
@@ -3069,6 +3622,7 @@ mod tests {
             |_, bot, hop, _| {
                 ran.push(bot.id.clone());
                 rt.finish_turn(&bot.id, BotMood::Responded);
+                assert_eq!(hop.source_text, expected_excerpt);
                 if bot.id == "bot-b" {
                     Some(ChannelMessage {
                         seq: 2,
@@ -3078,9 +3632,10 @@ mod tests {
                         text: reply.clone(),
                         reply_to_seq: Some(hop.reply_to_seq),
                         created_at_ms: 152_000,
+                        metrics: None,
+                        attachments: None,
                     })
                 } else {
-                    assert_eq!(hop.source_text, "é".repeat(2_000));
                     None
                 }
             },
@@ -3089,7 +3644,7 @@ mod tests {
         assert_eq!(
             ran,
             ["bot-b", "bot-c"],
-            "the tag past the bound is still found"
+            "human tags past the bound are found; bot reply tags do not spawn bot-d"
         );
         let [kept] = response.peer_replies.as_slice() else {
             panic!("one reply is kept: {:?}", response.peer_replies)
@@ -3603,25 +4158,25 @@ mod tests {
     fn bots_human_queue_discards_a_waiting_relay_when_the_message_is_dispatched() {
         let (_root, rt) = human_queue_runtime();
         let registry = relay_registry();
-        let window = first_relay_window(&rt, &registry, "@bot-b compare");
+        let window = first_relay_window(&rt, &registry, "@bot-b @bot-c @bot-d compare");
         let response = run_fake_relay(
             &rt,
             &registry,
             window,
             152_000,
             &[
-                ("bot-b", "bot-a", "@bot-c look next"),
-                ("bot-c", "bot-b", "@bot-a your turn"),
+                ("bot-b", "bot-a", "checked"),
+                ("bot-c", "bot-a", "checked too"),
             ],
         );
-        assert_eq!(response.pending_relay.unwrap().waiting_peer_ids, ["bot-a"]);
+        assert_eq!(response.pending_relay.unwrap().waiting_peer_ids, ["bot-d"]);
         enqueue(&rt, "bot-a", "first");
         assert_eq!(rt.pending_relays_snapshot().len(), 1);
         let queued = rt
             .take_next_pending_human_message(registry.get("bot-a").unwrap(), 153_000)
             .unwrap()
             .unwrap();
-        assert_eq!(queued.relay.discarded_relay_peers, ["bot-a"]);
+        assert_eq!(queued.relay.discarded_relay_peers, ["bot-d"]);
         assert!(rt.pending_relays_snapshot().is_empty());
     }
 
@@ -4155,6 +4710,8 @@ mod tests {
                     text,
                     reply_to_seq: Some(hop.reply_to_seq),
                     created_at_ms: clock.get(),
+                    metrics: None,
+                    attachments: None,
                 };
                 kept.push(message.clone());
                 Some(message)
@@ -4544,6 +5101,8 @@ mod tests {
                     text: "a view".to_string(),
                     reply_to_seq: Some(hop.reply_to_seq),
                     created_at_ms: 2_000,
+                    metrics: None,
+                    attachments: None,
                 })
             },
         );
@@ -4786,30 +5345,31 @@ mod tests {
     }
 
     #[test]
-    fn round_one_all_pass_skips_conclude_while_partial_contribution_runs_conclude() {
+    fn round_one_all_pass_still_runs_conclude_while_extra_round_skips() {
         let rt = BotsRuntime::default();
         let registry = mixed_registry(&[]);
         let members = names(&["bot-a", "bot-b", "bot-c"]);
         let text = "Should we split this crate?";
         let clock = std::cell::Cell::new(2_000);
 
-        // Round 1 where all subsequent speakers pass -> Conclude is skipped.
+        // Round 1 where all subsequent speakers pass -> Conclude STILL runs so the topic ends with a conclusion card.
         let window = open_discussion(&rt, &registry, &members, text);
         let (asked, kept, _) =
             run_discussion(&rt, &registry, window, &clock, |bot, role| match role {
                 DiscussionRole::Speak { .. } if bot == "bot-b" => Some("PASS".to_string()),
                 DiscussionRole::Speak { .. } => Some("없음".to_string()),
                 DiscussionRole::Conclude { .. } => {
-                    panic!("round 1 conclude must be skipped when every other speaker passed")
+                    Some("CONCLUSION: keep as one crate\nNEXT: revisit later".to_string())
                 }
                 other => panic!("unexpected {other:?}"),
             });
-        assert_eq!(asked.len(), 2);
+        assert_eq!(asked.len(), 3);
         assert_eq!(
             kept.iter().map(|line| line.kind).collect::<Vec<_>>(),
             [
                 ChannelMessageKind::DiscussionSkip,
                 ChannelMessageKind::DiscussionSkip,
+                ChannelMessageKind::DiscussionConclusion,
             ]
         );
 
@@ -4964,6 +5524,8 @@ mod tests {
                         text,
                         reply_to_seq: Some(hop.reply_to_seq),
                         created_at_ms: clock.get(),
+                        metrics: None,
+                        attachments: None,
                     };
                     kept.push(message.clone());
                     Some(message)
@@ -5333,6 +5895,8 @@ mod tests {
                         text: "done".to_string(),
                         reply_to_seq: Some(hop.reply_to_seq),
                         created_at_ms: 2_000,
+                        metrics: None,
+                        attachments: None,
                     })
                 },
             );
@@ -5762,13 +6326,37 @@ mod tests {
             assert_eq!(hop.triggered_by_bot_id, "person");
             assert_eq!(hop.reply_to_seq, PLAN_SEQ);
         }
-        // The discussion's relay hops keep the bound a peer's words have.
-        let bounded = discussion_hops(&members, &long, 1, false);
-        assert!(
-            bounded
-                .iter()
-                .all(|hop| hop.source_text.chars().count() == MAX_PEER_REPLY_CHARS)
-        );
+        // Discussion hops also preserve the person's full instruction without truncating at MAX_PEER_REPLY_CHARS.
+        let full_discussion = discussion_hops(&members, &long, 1, false);
+        assert!(full_discussion.iter().all(|hop| hop.source_text == long));
+    }
+
+    #[test]
+    fn a_2400_char_discussion_instruction_reaches_speaker_2_intact_through_run_relay_window() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&["bot-c"]);
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        let tail_condition = "TAIL_CONDITION: keep exact error code.";
+        let long = format!("{}\n{}", "a".repeat(2_400), tail_condition);
+        assert!(long.chars().count() > 2_400);
+        let window = open_discussion(&rt, &registry, &members, &long);
+        let clock = std::cell::Cell::new(2_000);
+        let (asked, kept, _) =
+            run_discussion(&rt, &registry, window, &clock, |bot, role| match role {
+                DiscussionRole::Speak { .. } => Some(format!("{bot} reviewed")),
+                DiscussionRole::Conclude { .. } => {
+                    Some("CONCLUSION: aligned\nNEXT: proceed".to_string())
+                }
+                other => panic!("unexpected {other:?}"),
+            });
+        assert_eq!(asked.len(), 3);
+        let speaker2 = asked
+            .iter()
+            .find(|turn| turn.bot == "bot-b")
+            .expect("speaker 2 ran");
+        assert!(speaker2.prompt.ends_with(&long));
+        assert!(speaker2.prompt.contains(tail_condition));
+        assert_eq!(kept.len(), 3);
     }
 
     #[test]
@@ -5915,6 +6503,8 @@ mod tests {
                     text: format!("{} finished", bot.id),
                     reply_to_seq: Some(hop.reply_to_seq),
                     created_at_ms: 2_000,
+                    metrics: None,
+                    attachments: None,
                 })
             },
         );
@@ -5937,7 +6527,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_on_running_antigravity_bot_in_discussion_returns_none_and_keeps_mood_unchanged() {
+    fn stop_on_running_antigravity_bot_in_discussion_cancels_turn_and_clears_relay() {
         let rt = BotsRuntime::default();
         let mut registry = BotRegistry::default();
         let mut chair = make_bot("bot-a", BotProvider::Codex, "codex-profile");
@@ -5981,7 +6571,7 @@ mod tests {
                 Slot::Window {
                     generation,
                     closing: false,
-                    unbounded_source: false,
+                    unbounded_source: true,
                 },
             )
             .expect("admitted");
@@ -5991,17 +6581,22 @@ mod tests {
             Some(&BotMood::Working)
         );
 
-        // Stop on the running Antigravity bot in a discussion chain returns Ok(None) and leaves mood & turn intact.
-        assert_eq!(
-            rt.cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-b"),
-            Ok(None)
-        );
-        assert!(!rt.turn_cancel(RELAY_CHANNEL, "bot-b").is_cancelled());
+        // Stop on a running Antigravity bot cancels the turn and advances the relay generation.
+        let stopped = rt
+            .cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-b")
+            .expect("cancel result")
+            .expect("stopped turn");
+        assert!(rt.turn_cancel(RELAY_CHANNEL, "bot-b").is_cancelled());
+        assert!(stopped.bots.is_empty());
+        assert!(guard_of(&rt).generation > generation);
+
+        // Once finish_turn runs on process exit, mood settles to Idle.
+        rt.finish_turn("bot-b", BotMood::Idle);
         assert_eq!(
             rt.moods_snapshot(std::slice::from_ref(&agy)).get("bot-b"),
-            Some(&BotMood::Working)
+            Some(&BotMood::Idle)
         );
-        assert_eq!(guard_of(&rt).generation, generation);
+        assert_eq!(rt.budget_snapshot().active_turns, 0);
     }
 
     #[test]
@@ -6296,59 +6891,6 @@ mod tests {
                 .map_err(|busy| busy.0)
         }
 
-        /// Starts a delegation once the chair's split — the first turn — has ended:
-        /// each of the `assigned` members once and then the chair's result, each on a
-        /// clock of its own, so the person's message takes at most `members + 2`
-        /// turns in all on the one guard.
-        pub(crate) fn start_delegation_after_turn(
-            &self,
-            channel_id: &str,
-            generation: u64,
-            now_ms: i64,
-            hops: VecDeque<PendingRelayHop>,
-            members: usize,
-            assigned: usize,
-        ) -> Option<RelayWindow> {
-            self.start_window(channel_id, generation, hops, |relay| {
-                relay.start_delegation_chain(
-                    now_ms,
-                    DEFAULT_CHAIN_BUDGET_MS,
-                    DEFAULT_CHAIN_BUDGET_MS,
-                    members,
-                    assigned,
-                )
-            })
-        }
-
-        /// The turns that follow the chair's split, in the plan's order.
-        pub(crate) fn delegation_hops(
-            chair: &str,
-            plan: &DelegationPlan,
-            person_text: &str,
-            reply_to_seq: u64,
-        ) -> VecDeque<PendingRelayHop> {
-            let source = person_text;
-            let of = u8::try_from(plan.assigned().count()).unwrap_or(u8::MAX);
-            let hop = |bot_id: &str, role: DiscussionRole, share: Option<&str>| PendingRelayHop {
-                bot_id: bot_id.to_string(),
-                triggered_by_bot_id: "person".to_string(),
-                source_text: source.to_string(),
-                reply_to_seq,
-                role: Some(role),
-                share: share.map(str::to_string),
-            };
-            let mut hops: VecDeque<PendingRelayHop> = plan
-                .assigned()
-                .enumerate()
-                .map(|(at, (bot_id, share))| {
-                    let index = u8::try_from(at + 1).unwrap_or(u8::MAX);
-                    hop(bot_id, DiscussionRole::Assigned { index, of }, Some(share))
-                })
-                .collect();
-            hops.push_back(hop(chair, DiscussionRole::Report, None));
-            hops
-        }
-
         /// Checks whether a peer-to-peer reply turn is allowed without consuming relay budget.
         pub(crate) fn peek_peer_reply(
             &self,
@@ -6365,12 +6907,194 @@ mod tests {
         }
     }
 
-    fn delegation_hops(
-        chair: &str,
-        plan: &DelegationPlan,
-        person_text: &str,
-        reply_to_seq: u64,
-    ) -> VecDeque<PendingRelayHop> {
-        BotsRuntime::delegation_hops(chair, plan, person_text, reply_to_seq)
+    #[derive(Clone)]
+    struct MockWarmSession {
+        id: u64,
+        alive: Arc<AtomicBool>,
+    }
+
+    impl WarmSessionHandle for MockWarmSession {
+        fn session_id(&self) -> u64 {
+            self.id
+        }
+
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+    }
+
+    fn fp(model: &str, role_hash: u64) -> WarmSessionFingerprint {
+        WarmSessionFingerprint {
+            provider: BotProvider::Claude,
+            account_id: Some("profile-a1".to_string()),
+            model: model.to_string(),
+            effort: Some("high".to_string()),
+            workspace_path: PathBuf::from("/Users/dev/acme"),
+            role_hash,
+        }
+    }
+
+    #[test]
+    fn warm_wire_pool_reuses_evicts_expires_and_drains_cleanly() {
+        let mut pool = WarmWirePoolState::<MockWarmSession>::default();
+        let t0 = Instant::now();
+        let key1 = WarmPoolKey {
+            channel_id: "ch-1".to_string(),
+            bot_id: "bot-a".to_string(),
+        };
+        let fp1 = fp("claude-sonnet", 111);
+
+        // Cold register + park + warm hit on matching fingerprint.
+        let s1 = MockWarmSession {
+            id: 101,
+            alive: Arc::new(AtomicBool::new(true)),
+        };
+        let (parked, evicted) = pool.register_cold(key1.clone(), s1, fp1.clone(), t0, 2);
+        assert!(parked && evicted.is_empty());
+        assert_eq!(pool.idle_count(), 0);
+        let evicted = pool.park(&key1, 101, (10, 222, 4), t0 + Duration::from_secs(1), 2);
+        assert!(evicted.is_empty());
+        assert_eq!(pool.idle_count(), 1);
+
+        let (hit, evicted) = pool.acquire(key1.clone(), &fp1, t0 + Duration::from_secs(10), 2);
+        assert!(evicted.is_empty());
+        let hit = hit.expect("warm hit");
+        assert_eq!(hit.session.id, 101);
+        assert_eq!(hit.last_seen_seq, 10);
+        assert_eq!(hit.last_memory_hash, 222);
+        assert_eq!(hit.log_after, 4);
+
+        // Failed / cancelled turn discards instead of parking.
+        assert_eq!(pool.discard(&key1, 101), Some(101));
+        assert_eq!(pool.idle_count(), 0);
+
+        // Role hash change evicts the parked session.
+        let s2 = MockWarmSession {
+            id: 102,
+            alive: Arc::new(AtomicBool::new(true)),
+        };
+        assert!(pool.register_cold(key1.clone(), s2, fp1.clone(), t0, 2).0);
+        pool.park(&key1, 102, (12, 333, 8), t0, 2);
+        let fp_changed = fp("claude-sonnet", 999);
+        let (miss, evicted) =
+            pool.acquire(key1.clone(), &fp_changed, t0 + Duration::from_secs(5), 2);
+        assert!(miss.is_none());
+        assert_eq!(evicted, vec![102]);
+
+        // LRU eviction when cap=2 and 3rd distinct key registers.
+        let key2 = WarmPoolKey {
+            channel_id: "ch-2".to_string(),
+            bot_id: "bot-b".to_string(),
+        };
+        let key3 = WarmPoolKey {
+            channel_id: "ch-3".to_string(),
+            bot_id: "bot-c".to_string(),
+        };
+        assert!(
+            pool.register_cold(
+                key1.clone(),
+                MockWarmSession {
+                    id: 201,
+                    alive: Arc::new(AtomicBool::new(true)),
+                },
+                fp1.clone(),
+                t0,
+                2,
+            )
+            .0
+        );
+        pool.park(&key1, 201, (1, 1, 1), t0 + Duration::from_secs(1), 2);
+        assert!(
+            pool.register_cold(
+                key2.clone(),
+                MockWarmSession {
+                    id: 202,
+                    alive: Arc::new(AtomicBool::new(true)),
+                },
+                fp1.clone(),
+                t0,
+                2,
+            )
+            .0
+        );
+        pool.park(&key2, 202, (2, 2, 2), t0 + Duration::from_secs(2), 2);
+        let (parked3, evicted) = pool.register_cold(
+            key3.clone(),
+            MockWarmSession {
+                id: 203,
+                alive: Arc::new(AtomicBool::new(true)),
+            },
+            fp1.clone(),
+            t0 + Duration::from_secs(3),
+            2,
+        );
+        assert!(parked3);
+        assert_eq!(evicted, vec![201]);
+
+        // When all cap slots are actively leased, a 3rd session runs ephemeral (parked_in_pool = false).
+        pool.park(&key3, 203, (3, 3, 3), t0 + Duration::from_secs(4), 2);
+        assert!(
+            pool.acquire(key2.clone(), &fp1, t0 + Duration::from_secs(5), 2)
+                .0
+                .is_some()
+        );
+        assert!(
+            pool.acquire(key3.clone(), &fp1, t0 + Duration::from_secs(5), 2)
+                .0
+                .is_some()
+        );
+        let (parked_full, evicted_full) = pool.register_cold(
+            key1.clone(),
+            MockWarmSession {
+                id: 204,
+                alive: Arc::new(AtomicBool::new(true)),
+            },
+            fp1.clone(),
+            t0 + Duration::from_secs(6),
+            2,
+        );
+        assert!(!parked_full);
+        assert!(evicted_full.is_empty());
+
+        // TTL expiry reaps idle sessions past WARM_WIRE_IDLE_TTL, and drain_all clears the rest.
+        pool.park(&key2, 202, (4, 4, 4), t0 + Duration::from_secs(10), 2);
+        let reaped = pool.reap_expired(t0 + Duration::from_secs(10) + WARM_WIRE_IDLE_TTL);
+        assert_eq!(reaped, vec![202]);
+
+        let drained = pool.drain_all();
+        assert_eq!(drained, vec![203]);
+        assert_eq!(pool.idle_count(), 0);
+    }
+
+    #[test]
+    fn active_discussion_cancel_stops_all_running_bots_in_channel() {
+        let rt = BotsRuntime::default();
+        let bot_a = make_bot("bot-a", BotProvider::Claude, "acc-a");
+        let mut bot_b = make_bot("bot-b", BotProvider::Codex, "acc-b");
+        bot_b.workspace_path = Some("/Users/dev/acme-b".to_string());
+
+        let disc_cancel = rt.begin_discussion("ch-disc");
+        assert!(rt.has_active_discussion("ch-disc"));
+        let cancel_a = rt
+            .begin_discussion_member_turn("ch-disc", &bot_a, 1_000)
+            .expect("bot-a turn");
+        let cancel_b = rt
+            .begin_discussion_member_turn("ch-disc", &bot_b, 1_000)
+            .expect("bot-b turn");
+
+        let stopped = rt
+            .cancel_turn(TurnHand::Person, "ch-disc", "bot-a")
+            .expect("person stop")
+            .expect("stopped turns");
+        assert!(disc_cancel.is_cancelled());
+        assert!(cancel_a.is_cancelled());
+        assert!(cancel_b.is_cancelled());
+        assert!(stopped.bots.contains(&"bot-a".to_string()));
+        assert!(stopped.bots.contains(&"bot-b".to_string()));
+
+        rt.finish_turn(&bot_a.id, BotMood::Idle);
+        rt.finish_turn(&bot_b.id, BotMood::Idle);
+        rt.finish_discussion("ch-disc");
+        assert!(!rt.has_active_discussion("ch-disc"));
     }
 }

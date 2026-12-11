@@ -13,25 +13,29 @@ pub mod routine;
 pub mod zo_isolation;
 
 pub use memory::{
-    CompiledTurnContext, MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, RoleDocument,
-    SECTION_DECISIONS, SECTION_FACTS, SECTION_OPEN_THREADS, TurnContextCursor,
-    compile_turn_context, compile_turn_context_for_session,
+    CompiledTurnContext, MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, MemoryProposal,
+    RoleDocument, SECTION_DECISIONS, SECTION_FACTS, SECTION_OPEN_THREADS, TurnContextCursor,
+    compile_turn_context, compile_turn_context_for_session, extract_memory_proposal,
 };
 pub use model::{
-    BotAppearance, BotCustomEndpoint, BotMood, BotProvider, BotRegistry, BotRuntimeBinding,
-    BotSpec, BotWireKind, ChannelMessage, ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
-    MAX_BOTS, MAX_ENDPOINT_MODEL_ID_LEN, MAX_ENDPOINT_URL_LEN, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT,
-    QueuedHumanMessage, QueuedMessageStatus, TurnFailure, ZO_BOT_TURN_TIMEOUT_SECS,
+    BotActivityKind, BotAppearance, BotCustomEndpoint, BotMessageAttachmentMeta, BotMood,
+    BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotTurnErrorKind, BotTurnMetrics,
+    BotWireKind, BotWorkspaceBrief, ChannelMessage, ChannelMessageKind, ComposerAttachmentInput,
+    DiscussionPhase, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN, MAX_BOTS, MAX_ENDPOINT_MODEL_ID_LEN,
+    MAX_ENDPOINT_URL_LEN, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT, QueuedHumanMessage,
+    QueuedMessageStatus, TurnFailure, ZO_BOT_TURN_TIMEOUT_SECS,
 };
 pub use relay::{
     ChainClock, DEFAULT_RESOURCE_LEASE_MS, DelegationOutcome, DelegationPlan, DelegationStatus,
-    DiscussionRole, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_RESOURCE_LOCKS, MAX_ROOM_MEMBERS,
-    MAX_ROOM_TOPIC_CHARS, MAX_ROSTER_MEMORY_BYTES, MAX_ROSTER_ROLE_BYTES, MAX_ROSTER_TOTAL_BYTES,
-    MAX_SHARE_CHARS, PlannedShare, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
-    ResourceLease, ResourceLockTable, RosterMember, TurnHand, WINDING_DOWN_DIRECTIVE,
-    build_member_roster, delegation_input, delegation_ledger, delegation_member_kind,
+    DiscussionRole, MAX_COMPACT_ROSTER_BYTES, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS,
+    MAX_RESOURCE_LOCKS, MAX_ROOM_MEMBERS, MAX_ROOM_TOPIC_CHARS, MAX_ROSTER_MEMORY_BYTES,
+    MAX_ROSTER_ROLE_BYTES, MAX_ROSTER_TOTAL_BYTES, MAX_SHARE_CHARS, PlannedShare, RelayDecision,
+    RelayDenyReason, RelayGuardState, ResourceKey, ResourceLease, ResourceLockTable, RosterMember,
+    TurnHand, WINDING_DOWN_DIRECTIVE, build_compact_member_roster, build_member_roster,
+    chair_triage_input, delegation_input, delegation_ledger, delegation_member_kind,
     delegation_outcomes, delegation_split_input, delegation_turns, discussion_input,
-    discussion_reply, discussion_turns, parse_delegation_plan,
+    discussion_reply, discussion_turns, is_pass_reply, parallel_opening_input,
+    parse_delegation_plan, rebuttal_input, select_rebuttal_speakers, strip_solo_marker,
 };
 pub use routine::{
     FATIGUE_FAILURE_LIMIT, MAX_ACTIVE_ROUTINES, MAX_ROUTINES_TOTAL, MIN_INTERVAL_MS, RoutineRecord,

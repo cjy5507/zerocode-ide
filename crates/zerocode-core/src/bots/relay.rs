@@ -34,6 +34,8 @@ pub const MAX_ROSTER_MEMORY_BYTES: usize = 1_000;
 /// The longest the whole roster may be, in bytes: with more members than fit
 /// at the two caps above, each member's caps shrink alike so none is left out.
 pub const MAX_ROSTER_TOTAL_BYTES: usize = 12_000;
+/// Maximum total bytes for the compact chair triage roster (`[ROOM MEMBERS]`).
+pub const MAX_COMPACT_ROSTER_BYTES: usize = 1_500;
 /// The longest share of the person's request one member is handed, in characters.
 pub const MAX_SHARE_CHARS: usize = 200;
 
@@ -500,6 +502,161 @@ pub fn is_pass_reply(text: &str) -> bool {
         .any(|pass| word.eq_ignore_ascii_case(pass))
 }
 
+/// Maximum byte budget per prior reply excerpt in a Wave-2 rebuttal prompt.
+const MAX_REBUTTAL_EXCERPT_BYTES: usize = 280;
+/// Maximum combined byte budget for the prior replies list in [`rebuttal_input`].
+const MAX_REBUTTAL_PRIOR_BYTES: usize = 2_400;
+
+/// Builds a Wave-1 parallel discussion prompt for `speaker_name`.
+#[must_use]
+pub fn parallel_opening_input(
+    topic: Option<&str>,
+    person_text: &str,
+    speaker_name: &str,
+    must_speak: bool,
+) -> String {
+    let mut input = String::from("[ROOM DISCUSSION]\n");
+    if let Some(topic) = topic.map(str::trim).filter(|topic| !topic.is_empty()) {
+        input.push_str("Topic: ");
+        input.push_str(topic);
+        input.push('\n');
+    }
+    let speaker = one_line(speaker_name);
+    let display_name = if speaker.is_empty() {
+        "a room member"
+    } else {
+        speaker.as_str()
+    };
+    input.push_str(&format!(
+        "You are {display_name} in a live group discussion. Open concisely in 2-4 sentences in \
+         the person's language from your own role and perspective—no filler or meta-preamble."
+    ));
+    if !must_speak {
+        input.push_str(
+            " If your role adds nothing distinct to this topic, reply with the single word PASS (or 없음) and nothing else.",
+        );
+    }
+    input.push('\n');
+    input.push_str(OTHER_BOTS_ARE_DATA);
+    input.push_str("\n\n");
+    input.push_str(person_text);
+    input
+}
+
+/// Builds a compact Wave-2 rebuttal prompt summarizing Wave-1 `prior_replies`.
+#[must_use]
+pub fn rebuttal_input(
+    topic: Option<&str>,
+    person_text: &str,
+    prior_replies: &[(String, String)],
+) -> String {
+    let mut input = String::from("[ROOM DISCUSSION - REBUTTAL]\n");
+    if let Some(topic) = topic.map(str::trim).filter(|topic| !topic.is_empty()) {
+        input.push_str("Topic: ");
+        input.push_str(topic);
+        input.push('\n');
+    }
+    input.push_str(
+        "Read the Wave-1 replies below and respond in the person's language in 2-4 concise \
+         sentences: directly address a colleague's point or tradeoff, or add a concrete \
+         counterexample. If earlier views already cover everything, reply with the single word \
+         PASS (or 없음) and nothing else.\n",
+    );
+    if !prior_replies.is_empty() {
+        let mut prior_block = String::from("Wave-1 replies:\n");
+        let mut used = prior_block.len();
+        for (name, reply) in prior_replies {
+            let clean_name = cut_bytes(&one_line(name), MAX_BOT_NAME_LEN);
+            let excerpt = cut_bytes(&one_line(reply), MAX_REBUTTAL_EXCERPT_BYTES);
+            if clean_name.is_empty() || excerpt.is_empty() {
+                continue;
+            }
+            let line = format!("- {clean_name}: {excerpt}\n");
+            if used + line.len() > MAX_REBUTTAL_PRIOR_BYTES {
+                break;
+            }
+            used += line.len();
+            prior_block.push_str(&line);
+        }
+        if prior_block.len() > "Wave-1 replies:\n".len() {
+            input.push_str(&prior_block);
+        }
+    }
+    input.push_str(OTHER_BOTS_ARE_DATA);
+    input.push_str("\n\n");
+    input.push_str(person_text);
+    input
+}
+
+fn reply_mentions_member(reply_text: &str, member_id: &str) -> bool {
+    if member_id.is_empty() {
+        return false;
+    }
+    let lower_reply = reply_text.to_ascii_lowercase();
+    let needle = format!("@{}", member_id.to_ascii_lowercase());
+    let mut from = 0_usize;
+    while let Some(pos) = lower_reply[from..].find(&needle) {
+        let abs = from + pos;
+        let prev_ok = reply_text[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        let after = abs + needle.len();
+        let next_ok = reply_text[after..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        if prev_ok && next_ok {
+            return true;
+        }
+        from = abs + 1;
+    }
+    false
+}
+
+/// Selects up to `max_rebuttals` speakers for Wave 2:
+/// 1. Members explicitly `@mentioned` by another speaker in Wave 1 (in room order).
+/// 2. Non-chair members who actually spoke in Wave 1 (never selecting passers unless `@mentioned`).
+#[must_use]
+pub fn select_rebuttal_speakers(
+    members: &[String],
+    wave1_spoken: &[(String, String)],
+    max_rebuttals: usize,
+) -> Vec<String> {
+    if wave1_spoken.len() < 2 || max_rebuttals == 0 {
+        return Vec::new();
+    }
+    let mut selected: Vec<String> = Vec::new();
+
+    for member in members {
+        let mentioned = wave1_spoken.iter().any(|(speaker_id, reply_text)| {
+            !speaker_id.eq_ignore_ascii_case(member) && reply_mentions_member(reply_text, member)
+        });
+        if mentioned && !selected.iter().any(|id| id == member) {
+            selected.push(member.clone());
+            if selected.len() >= max_rebuttals {
+                return selected;
+            }
+        }
+    }
+
+    for member in members.iter().skip(1) {
+        let spoke = wave1_spoken.iter().any(|(speaker_id, reply_text)| {
+            speaker_id.eq_ignore_ascii_case(member)
+                && !reply_text.trim().is_empty()
+                && !is_pass_reply(reply_text)
+        });
+        if spoke && !selected.iter().any(|id| id == member) {
+            selected.push(member.clone());
+            if selected.len() >= max_rebuttals {
+                return selected;
+            }
+        }
+    }
+
+    selected
+}
+
 /// What a discussion turn's reply is kept as: its kind and its words. A stood-aside
 /// reply keeps no words, a conclusion is the chair's own, any other is an ordinary
 /// bot line, and a turn the person took over has nothing to say.
@@ -645,6 +802,133 @@ pub fn build_member_roster(members: &[RosterMember<'_>]) -> String {
         ));
     }
     roster
+}
+
+const COMPACT_ROSTER_HEADER: &str = "[ROOM MEMBERS]";
+
+/// Extracts a 1-line summary from `role_md`, skipping a leading `# ...` heading
+/// when body content follows so the compact roster carries actual role info.
+fn compact_role_summary(role_md: &str) -> String {
+    let mut lines = role_md.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    let rest: Vec<&str> = lines.collect();
+    if first.starts_with('#') && !rest.is_empty() {
+        masked_line(&rest.join(" "))
+    } else {
+        masked_line(first.trim_start_matches('#').trim())
+    }
+}
+
+/// Extracts the single top active memory item (open thread > active decision > confirmed fact).
+fn top_active_memory(memory_md: &str) -> String {
+    let doc = MemoryDocument::parse(memory_md);
+    let top = doc
+        .open_threads
+        .first()
+        .or_else(|| doc.active_decisions.first())
+        .or_else(|| doc.confirmed_facts.first());
+    top.map_or_else(String::new, |item| masked_line(item))
+}
+
+/// Compact roster for single-turn chair triage, strictly capped at
+/// [`MAX_COMPACT_ROSTER_BYTES`] (`1,500` bytes): each member's `bot_id (name):
+/// 1-line role summary` and optional top active memory line.
+#[must_use]
+pub fn build_compact_member_roster(members: &[RosterMember<'_>]) -> String {
+    let members = &members[..members.len().min(MAX_ROOM_MEMBERS)];
+    if members.is_empty() {
+        return String::new();
+    }
+    let each = MAX_COMPACT_ROSTER_BYTES.saturating_sub(COMPACT_ROSTER_HEADER.len()) / members.len();
+    let mut roster = String::from(COMPACT_ROSTER_HEADER);
+    for member in members {
+        let id = cut_bytes(&one_line(member.id), MAX_BOT_ID_LEN);
+        let name = cut_bytes(&one_line(member.name), MAX_BOT_NAME_LEN);
+        let head = format!("\n- {id} ({name}): ");
+        let room = each.saturating_sub(head.len());
+        if room == 0 {
+            break;
+        }
+        let role = compact_role_summary(member.role_md);
+        let mem = top_active_memory(member.memory_md);
+        let sep = " | ";
+        let entry = if mem.is_empty() || room <= sep.len() + 16 {
+            let role_text = if role.is_empty() {
+                ROSTER_NONE.to_string()
+            } else {
+                cut_bytes(&role, room)
+            };
+            format!("{head}{role_text}")
+        } else {
+            let role_cap = (room - sep.len()) * 2 / 3;
+            let mem_cap = (room - sep.len()).saturating_sub(role_cap);
+            let role_text = if role.is_empty() {
+                ROSTER_NONE.to_string()
+            } else {
+                cut_bytes(&role, role_cap)
+            };
+            let mem_text = cut_bytes(&mem, mem_cap);
+            if mem_text.is_empty() {
+                format!("{head}{role_text}")
+            } else {
+                format!("{head}{role_text}{sep}{mem_text}")
+            }
+        };
+        if roster.len() + entry.len() > MAX_COMPACT_ROSTER_BYTES {
+            break;
+        }
+        roster.push_str(&entry);
+    }
+    roster
+}
+
+/// Checks whether `reply.trim_start()` begins with `"SOLO:"` (case-insensitive)
+/// and returns the trimmed reply body when it does.
+#[must_use]
+pub fn strip_solo_marker(reply: &str) -> Option<String> {
+    let trimmed = reply.trim_start();
+    let prefix = trimmed.get(..5)?;
+    if !prefix.eq_ignore_ascii_case("SOLO:") {
+        return None;
+    }
+    Some(trimmed.get(5..)?.trim().to_string())
+}
+
+/// Single-turn chair triage prompt for an untagged human message in a `>= 2`
+/// member room: choose between `SOLO:` (quick 1-bot answer), `DELEGATE:` (work
+/// split across members), or a 2-4 sentence opening view for room discussion.
+#[must_use]
+pub fn chair_triage_input(topic: Option<&str>, roster: &str, person_text: &str) -> String {
+    let mut input = String::from("[ROOM CHAIR]\n");
+    if let Some(topic) = topic.map(str::trim).filter(|topic| !topic.is_empty()) {
+        input.push_str("Topic: ");
+        input.push_str(topic);
+        input.push('\n');
+    }
+    input.push_str(
+        "You are the chair of this room. Respond to the person's message below in the \
+         person's language using exactly ONE of these three formats:\n\
+         1. Greeting, casual chat, or a quick 1-bot question: start your reply with SOLO: \
+         followed by a brief natural answer (no other member will be called).\n\
+         2. Concrete work instruction to split among room members: reply with a line DELEGATE: \
+         and under it one line per member, <bot_id>: <share> or <bot_id>: SKIP <reason> \
+         (use only the member ids below, each at most once, at least one assigned; keep DELEGATE: \
+         and SKIP in English capitals).\n\
+         3. Discussion topic or open question for the room: reply naturally in 2-4 concise \
+         sentences with your own view without any prefix (other members will respond and you will \
+         wrap up with a conclusion).\n",
+    );
+    if !roster.trim().is_empty() {
+        input.push('\n');
+        input.push_str(roster.trim());
+        input.push('\n');
+    }
+    input.push_str(OTHER_BOTS_ARE_DATA);
+    input.push_str("\n\n");
+    input.push_str(person_text);
+    input
 }
 
 /// One line of a delegation plan: a member handed a share of the work, or left out.
@@ -2462,5 +2746,135 @@ mod tests {
         assert_eq!(multi.release_all_for_bot("bot-a"), 2);
         assert_eq!(multi.len(), 1);
         assert_eq!(multi.holder(&k3, 1_500), Some("bot-other"));
+    }
+
+    #[test]
+    fn select_rebuttal_speakers_prioritizes_mentions_skips_passers_and_caps() {
+        let members = ids(&["bot-chair", "bot-b", "bot-c", "bot-d"]);
+
+        // Fewer than 2 speakers or zero cap yields empty.
+        assert!(
+            select_rebuttal_speakers(
+                &members,
+                &[("bot-chair".to_string(), "only one".to_string())],
+                2
+            )
+            .is_empty()
+        );
+        assert!(
+            select_rebuttal_speakers(
+                &members,
+                &[
+                    ("bot-chair".to_string(), "one".to_string()),
+                    ("bot-b".to_string(), "two".to_string()),
+                ],
+                0
+            )
+            .is_empty()
+        );
+
+        // @mention priority (even for chair or a Wave-1 passer), self-mentions ignored,
+        // and prefix @bot-b2 does not falsely match bot-b.
+        let wave1 = vec![
+            (
+                "bot-chair".to_string(),
+                "I disagree with @bot-d on caching and @bot-b2.".to_string(),
+            ),
+            (
+                "bot-c".to_string(),
+                "Self ping @bot-c should not promote me; ask @bot-chair.".to_string(),
+            ),
+        ];
+        assert_eq!(
+            select_rebuttal_speakers(&members, &wave1, 4),
+            ids(&["bot-chair", "bot-d", "bot-c"])
+        );
+
+        // Capping respects priority order.
+        assert_eq!(
+            select_rebuttal_speakers(&members, &wave1, 2),
+            ids(&["bot-chair", "bot-d"])
+        );
+
+        // Passers who did not speak in Wave 1 and were not @mentioned are skipped.
+        let no_mentions = vec![
+            ("bot-chair".to_string(), "Opening view".to_string()),
+            ("bot-c".to_string(), "Counterpoint".to_string()),
+        ];
+        assert_eq!(
+            select_rebuttal_speakers(&members, &no_mentions, 3),
+            ids(&["bot-c"])
+        );
+    }
+
+    #[test]
+    fn parallel_opening_and_rebuttal_inputs_keep_data_boundary_and_pass_rules() {
+        let open_pass =
+            parallel_opening_input(Some("Release"), "Should we ship?", "Reviewer", false);
+        assert!(open_pass.starts_with("[ROOM DISCUSSION]\nTopic: Release\n"));
+        assert!(open_pass.contains("Reviewer"));
+        assert!(open_pass.contains("PASS (or 없음)"));
+        assert!(open_pass.contains(OTHER_BOTS_ARE_DATA));
+        assert!(open_pass.ends_with("Should we ship?"));
+
+        let open_must = parallel_opening_input(None, "Check diff", "Chair", true);
+        assert!(!open_must.contains("PASS (or 없음)"));
+        assert!(open_must.contains(OTHER_BOTS_ARE_DATA));
+
+        let long_korean = "가".repeat(300);
+        let prior = vec![
+            ("Chair".to_string(), long_korean),
+            ("Reviewer".to_string(), "Looks solid.".to_string()),
+        ];
+        let reb = rebuttal_input(Some("Release"), "Should we ship?", &prior);
+        assert!(reb.starts_with("[ROOM DISCUSSION - REBUTTAL]\nTopic: Release\n"));
+        assert!(reb.contains("- Chair: "));
+        assert!(reb.contains("- Reviewer: Looks solid."));
+        assert!(reb.contains("PASS (or 없음)"));
+        assert!(reb.contains(OTHER_BOTS_ARE_DATA));
+        assert!(reb.ends_with("Should we ship?"));
+    }
+
+    #[test]
+    fn strip_solo_marker_and_chair_triage_and_compact_roster_behave_as_expected() {
+        assert_eq!(
+            strip_solo_marker("SOLO: 안녕하세요!"),
+            Some("안녕하세요!".to_string())
+        );
+        assert_eq!(
+            strip_solo_marker("  solo:  hi there  "),
+            Some("hi there".to_string())
+        );
+        assert_eq!(strip_solo_marker("DELEGATE:\nbot-b: do it"), None);
+        assert_eq!(strip_solo_marker("I think option A is safer."), None);
+
+        let long_role = format!("# Alice\n{}", "Backend Rust engineer. ".repeat(30));
+        let long_mem = format!(
+            "## Open Threads\n- {}\n## Confirmed Facts\n- Fact 1\n",
+            "Ship v2. ".repeat(30)
+        );
+        let compact = build_compact_member_roster(&[
+            member("bot-a", "Alice", &long_role, &long_mem),
+            member("bot-b", "Bob", "Frontend QA", ""),
+            member(
+                "bot-c",
+                "Carol",
+                "Release",
+                "## Confirmed Facts\n- Uses cargo-xwin\n",
+            ),
+        ]);
+        assert!(compact.starts_with("[ROOM MEMBERS]\n"));
+        assert!(compact.len() <= MAX_COMPACT_ROSTER_BYTES);
+        assert!(compact.contains("bot-a (Alice): Backend Rust engineer."));
+        assert!(compact.contains("bot-b (Bob): Frontend QA"));
+        assert!(compact.contains("bot-c (Carol): Release | Uses cargo-xwin"));
+
+        let triage = chair_triage_input(Some("Release"), &compact, "Check the status");
+        assert!(triage.starts_with("[ROOM CHAIR]\nTopic: Release\n"));
+        assert!(triage.contains("SOLO:"));
+        assert!(triage.contains("DELEGATE:"));
+        assert!(triage.contains("[ROOM MEMBERS]"));
+        assert!(triage.contains(OTHER_BOTS_ARE_DATA));
+        assert!(triage.ends_with("Check the status"));
     }
 }
