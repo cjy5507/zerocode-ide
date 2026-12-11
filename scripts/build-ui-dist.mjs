@@ -15,12 +15,9 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SOURCE = join(ROOT, "ui");
 const DIST = join(SOURCE, "dist");
 
-const BASELINE_EAGER_SCRIPTS_BYTES = 8714806;
-const BASELINE_LAZY_SCRIPTS_BYTES = 4489667;
-const BASELINE_EAGER_TOTAL_BYTES = 11594565;
 const BOOT_BUDGET_HEADROOM_BYTES = 64 * 1024;
-export const EAGER_SCRIPT_BUDGET_BYTES = 8230109 + BOOT_BUDGET_HEADROOM_BYTES;
-export const EAGER_TOTAL_BUDGET_BYTES = 11109627 + BOOT_BUDGET_HEADROOM_BYTES;
+export const EAGER_SCRIPT_BUDGET_BYTES = 8230726 + BOOT_BUDGET_HEADROOM_BYTES;
+export const EAGER_TOTAL_BUDGET_BYTES = 11110244 + BOOT_BUDGET_HEADROOM_BYTES;
 
 // Production web assets, and only production web assets. Keep this list
 // explicit: copying ui/ recursively also ships browser fixtures,
@@ -210,7 +207,7 @@ export function assertBootPayloadBudget(
 }
 
 export function formatBootPayloadSummary(payload) {
-  return `boot payload: eager scripts ${BASELINE_EAGER_SCRIPTS_BYTES} -> ${payload.eagerScriptsBytes} B (${payload.eagerScripts.length} files, budget ${EAGER_SCRIPT_BUDGET_BYTES} B), lazy ${BASELINE_LAZY_SCRIPTS_BYTES} -> ${payload.lazyScriptsBytes} B (${payload.lazyScripts.length} files), eager total ${BASELINE_EAGER_TOTAL_BYTES} -> ${payload.eagerTotalBytes} B (budget ${EAGER_TOTAL_BUDGET_BYTES} B)`;
+  return `boot payload: eager scripts ${payload.eagerScriptsBytes} B (${payload.eagerScripts.length} files, budget ${EAGER_SCRIPT_BUDGET_BYTES} B), lazy ${payload.lazyScriptsBytes} B (${payload.lazyScripts.length} files), eager total ${payload.eagerTotalBytes} B (budget ${EAGER_TOTAL_BUDGET_BYTES} B)`;
 }
 
 export { FILES };

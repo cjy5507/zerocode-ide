@@ -695,9 +695,10 @@ let agentBoardMode = "tasks";
 const BOARD_RELATIONS_VIEW_KEY = "zerocode.board-relations-view.v1";
 const BOARD_RELATIONS_ORBIT = "orbit";
 const BOARD_RELATIONS_CARDS = "cards";
+const BOARD_RELATIONS_REDUCED_QUERY = "(prefers-reduced-motion: reduce)";
 const AGENT_GRAPH_FAMILIES = Object.freeze({ claude: "claude", codex: "codex", other: "other" });
 const agentOrbitMotion = typeof window.matchMedia === "function"
-  ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  ? window.matchMedia(BOARD_RELATIONS_REDUCED_QUERY) : null;
 let agentOrbitHeld = null;
 
 function agentOrbitReduced() {

@@ -523,35 +523,41 @@ function idlePoller({ wanted, every, tick, onResume }) {
   return { sync };
 }
 
-const vendorLoads = new Map();
+const dynamicScriptLoads = new Map();
 let vendorCm6Failed = false;
 let vendorThreeFailed = false;
 
-function loadVendorScript(src, globalName) {
-  if (typeof window[globalName] === "object" && window[globalName] !== null) {
-    return Promise.resolve(window[globalName]);
-  }
-  let pending = vendorLoads.get(src);
+function loadDynamicScript(src, isReady, label = "expected readiness") {
+  if (isReady()) return Promise.resolve();
+  let pending = dynamicScriptLoads.get(src);
   if (pending) return pending;
   pending = new Promise((resolve, reject) => {
     const script = document.createElement("script");
     script.src = src;
     script.onload = () => {
-      if (typeof window[globalName] === "object" && window[globalName] !== null) {
-        resolve(window[globalName]);
+      if (isReady()) {
+        resolve();
       } else {
-        vendorLoads.delete(src);
-        reject(new Error(`${src} loaded without window.${globalName}`));
+        dynamicScriptLoads.delete(src);
+        reject(new Error(`${src} loaded without ${label}`));
       }
     };
     script.onerror = () => {
-      vendorLoads.delete(src);
+      dynamicScriptLoads.delete(src);
       reject(new Error(`failed to load ${src}`));
     };
     document.head.appendChild(script);
   });
-  vendorLoads.set(src, pending);
+  dynamicScriptLoads.set(src, pending);
   return pending;
+}
+
+function loadVendorScript(src, globalName) {
+  return loadDynamicScript(
+    src,
+    () => typeof window[globalName] === "object" && window[globalName] !== null,
+    `window.${globalName}`,
+  ).then(() => window[globalName]);
 }
 
 function ensureVendorCm6() {
@@ -568,31 +574,8 @@ function ensureVendorThree() {
   });
 }
 
-const shellLoads = new Map();
-
 function loadShellScript(src, isReady) {
-  if (isReady()) return Promise.resolve();
-  let pending = shellLoads.get(src);
-  if (pending) return pending;
-  pending = new Promise((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = src;
-    script.onload = () => {
-      if (isReady()) {
-        resolve();
-      } else {
-        shellLoads.delete(src);
-        reject(new Error(`${src} loaded without expected readiness`));
-      }
-    };
-    script.onerror = () => {
-      shellLoads.delete(src);
-      reject(new Error(`failed to load ${src}`));
-    };
-    document.head.appendChild(script);
-  });
-  shellLoads.set(src, pending);
-  return pending;
+  return loadDynamicScript(src, isReady);
 }
 
 function ensureKnowledge3d() {

@@ -88,11 +88,11 @@
 const ORBIT = Object.freeze({
   /* 고른 보기가 남는 로컬 설정 한 키와 그 값 둘. 값 `orbit`은 사람이 이미 저장한 선택이라
    * 보기의 이름이 바뀌어도 그대로 읽는다. */
-  store: "zerocode.board-relations-view.v1",
-  orbit: "orbit",
-  cards: "cards",
+  store: BOARD_RELATIONS_VIEW_KEY,
+  orbit: BOARD_RELATIONS_ORBIT,
+  cards: BOARD_RELATIONS_CARDS,
   /* 움직임을 줄이라는 판을 묻는 미디어 질의 — CSS의 같은 질의가 전이와 말풍선을 끈다. */
-  reduced: "(prefers-reduced-motion: reduce)",
+  reduced: BOARD_RELATIONS_REDUCED_QUERY,
   second: 1000,
   /* 그림의 박자. 초점이 있는 창 60, 없는 창 30 — rAF가 이보다 잦게 와도(120 Hz 화면) 그림은
    * 이 수를 넘지 않는다. `slackMs`는 반 박자 일찍 온 rAF를 건너뛰지 않게 하는 여유다. */
@@ -277,7 +277,7 @@ const ORBIT = Object.freeze({
   bubbles: Object.freeze({ attention: "{{word}} !", done: "✓ {{word}}", failed: "✕ {{word}}", idle: "z z" }),
   /* 모델의 계열: 카드의 `agent`가 이 이름이면 그 계열, 아니면 무채. 톤은 셋(머리·몸·귀와
    * 손)이고, 계열마다 두 끝(`a`·`b`) 사이에서 에이전트 키의 해시가 자리를 고른다. */
-  families: Object.freeze({ claude: "claude", codex: "codex", other: "other" }),
+  families: AGENT_GRAPH_FAMILIES,
   /* 해시(FNV-1a, 32비트)를 0..1로 펴는 몫. */
   hashSpan: 4294967296,
   /* 한국어 조사를 고르는 한글 음절의 범위와 종성의 수 — 받침이 있으면 앞의 것. */

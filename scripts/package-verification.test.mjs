@@ -304,7 +304,7 @@ test("boot payload budget guard passes on the repository ui tree and rejects ove
   assert(payload.lazyScripts.includes("shell-knowledge-supply.js"));
   assert(payload.lazyScripts.includes("shell-knowledge-universe.js"));
   assert(payload.lazyScripts.includes("shell-board-orbit.js"));
-  assert.match(formatBootPayloadSummary(payload), /^boot payload: eager scripts \d+ -> \d+ B/);
+  assert.match(formatBootPayloadSummary(payload), /^boot payload: eager scripts \d+ B/);
 
   assert.throws(
     () => assertBootPayloadBudget({ ...payload, eagerScriptsBytes: EAGER_SCRIPT_BUDGET_BYTES + 1 }),

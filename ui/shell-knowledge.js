@@ -978,6 +978,30 @@ function knowledgeLegendShape(kind, shape) {
   return mark;
 }
 
+function buildKnowledgeLegendNodeRow(row) {
+  const item = document.createElement("li");
+  item.dataset.nodeKind = row.kind;
+  const mark = knowledgeLegendShape(row.kind, row.shape ?? knowledgeShapeOf(row.kind));
+  for (const [name, value] of Object.entries(row.words ?? {})) mark.dataset[name] = value;
+  const word = document.createElement("span");
+  if (row.key === undefined) {
+    word.textContent = row.label;
+  } else {
+    word.dataset.i18n = row.key;
+    word.textContent = t(row.key, row.word);
+  }
+  if (row.code) {
+    item.dataset.legendCode = "true";
+    item.hidden = true;
+  }
+  if (row.supply) {
+    item.dataset.legendSupply = "true";
+    item.hidden = true;
+  }
+  item.append(mark, word);
+  return item;
+}
+
 function buildKnowledgeView() {
   const root = document.createElement("section");
   root.className = "file-view knowledge-view";
@@ -1460,23 +1484,7 @@ function buildKnowledgeView() {
     { kind: "code_file", key: "knowledge.nodeCodeFile", word: "코드 파일", code: true },
     { kind: "code_symbol", key: "knowledge.nodeCodeSymbol", word: "코드 정의", code: true },
   ]) {
-    const item = document.createElement("li");
-    item.dataset.nodeKind = row.kind;
-    const mark = knowledgeLegendShape(row.kind, row.shape ?? knowledgeShapeOf(row.kind));
-    for (const [name, value] of Object.entries(row.words ?? {})) mark.dataset[name] = value;
-    const word = document.createElement("span");
-    if (row.key === undefined) {
-      word.textContent = row.label;
-    } else {
-      word.dataset.i18n = row.key;
-      word.textContent = t(row.key, row.word);
-    }
-    if (row.code) {
-      item.dataset.legendCode = "true";
-      item.hidden = true;
-    }
-    item.append(mark, word);
-    legendList.appendChild(item);
+    legendList.appendChild(buildKnowledgeLegendNodeRow(row));
   }
   for (const row of [
     { kind: "mentions", key: "knowledge.edgeMentions", word: "mentions" },
@@ -9107,21 +9115,7 @@ function dressKnowledgeViewParts(view) {
       { kind: "vulnerability", key: "knowledge.supplyInformational", word: "정보성 권고",
         words: { severity: "unknown", informational: "unmaintained" } },
     ]) {
-      const item = document.createElement("li");
-      item.dataset.nodeKind = row.kind;
-      const mark = knowledgeLegendShape(row.kind, knowledgeShapeOf(row.kind));
-      for (const [name, value] of Object.entries(row.words ?? {})) mark.dataset[name] = value;
-      const word = document.createElement("span");
-      if (row.key === undefined) {
-        word.textContent = row.label;
-      } else {
-        word.dataset.i18n = row.key;
-        word.textContent = t(row.key, row.word);
-      }
-      item.dataset.legendSupply = "true";
-      item.hidden = true;
-      item.append(mark, word);
-      legendList.insertBefore(item, before);
+      legendList.insertBefore(buildKnowledgeLegendNodeRow({ ...row, supply: true }), before);
     }
     changed = true;
   }
@@ -9129,12 +9123,12 @@ function dressKnowledgeViewParts(view) {
     appendKnowledgeUniverseLegend(legendList);
     changed = true;
   }
-  const overview = view.querySelector(".knowledge-inspector-overview");
+  const overview = view.querySelector(".knowledge-overview");
   if (overview && !overview.querySelector(".knowledge-overview-supply")) {
     overview.insertBefore(buildKnowledgeSupplyOverview(), overview.querySelector(".knowledge-overview-health"));
     changed = true;
   }
-  const card = view.querySelector(".knowledge-inspector-card");
+  const card = view.querySelector(".knowledge-card");
   if (card && !card.querySelector(".knowledge-inspector-supply")) {
     card.insertBefore(buildKnowledgeSupplyCard(), card.querySelector(".knowledge-inspector-acts"));
     changed = true;
