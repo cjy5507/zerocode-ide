@@ -561,8 +561,8 @@ fn ranked(graph: &VaultGraph, left: &Found, right: &Found) -> Ordering {
 }
 
 /// Active-project lexical boost numerator paired with [`PROJECT_MATCH_BOOST_DEN`]
-/// so active-project pages outrank untagged pages whose lexical score is within
-/// ~13% (not benchmark-tuned).
+/// (multiplicative ratio `NUM / DEN` applied to active-project scores; not
+/// benchmark-tuned).
 pub const PROJECT_MATCH_BOOST_NUM: u32 = 115;
 /// Denominator for [`PROJECT_MATCH_BOOST_NUM`].
 pub const PROJECT_MATCH_BOOST_DEN: u32 = 100;
@@ -570,23 +570,20 @@ pub const PROJECT_MATCH_BOOST_DEN: u32 = 100;
 /// Frontmatter key tagging a vault page to a specific project or workspace name.
 pub const PROJECT_FIELD: &str = "project";
 
-/// Normalize a frontmatter or workspace `project` key: trim whitespace,
-/// strip one pair of matching surrounding single or double quotes, trim
-/// again, lowercase, and drop empty values.
+/// Normalize an already-unquoted project or workspace name: trim whitespace,
+/// lowercase, and drop empty values.
+#[must_use]
+pub fn normalized_project_name(raw: &str) -> Option<String> {
+    let normalized = raw.trim().to_lowercase();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+/// Normalize a frontmatter `project` value: strip one pair of matching
+/// surrounding quotes via [`crate::second_brain_graph::unquote`], then apply
+/// [`normalized_project_name`].
 #[must_use]
 pub fn normalized_project(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| {
-            trimmed
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-        })
-        .unwrap_or(trimmed);
-    let normalized = unquoted.trim().to_lowercase();
-    (!normalized.is_empty()).then_some(normalized)
+    normalized_project_name(crate::second_brain_graph::unquote(raw.trim()))
 }
 
 /// Generic scratch directory names excluded from vault project scoping even if
@@ -599,8 +596,8 @@ pub const IGNORED_PROJECT_DIR_NAMES: &[&str] = &["tmp", "temp"];
 #[must_use]
 pub fn active_project_from_cwd(cwd: &Path) -> Option<String> {
     let checkout = crate::git_dir::owning_checkout_of(cwd)?;
-    let name = checkout.file_name()?.to_str()?.trim().to_lowercase();
-    (!name.is_empty() && !IGNORED_PROJECT_DIR_NAMES.contains(&name.as_str())).then_some(name)
+    let name = normalized_project_name(checkout.file_name()?.to_str()?)?;
+    (!IGNORED_PROJECT_DIR_NAMES.contains(&name.as_str())).then_some(name)
 }
 
 fn is_ascii_ident(ch: char) -> bool {
