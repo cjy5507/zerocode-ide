@@ -133,12 +133,12 @@ pub(crate) use usage::{
 
 pub(crate) use appearance::{
     apply_ghostty_import, apply_ui_zoom, boot_after_restart, busy_census, computer_awake_status,
-    leave_cancel, leave_hold, leave_now, leave_when_idle, listening_ports, log_window_error,
-    patch_left_sidebar_appearance, patch_terminal_prefs, preview_ghostty_import,
+    leave_cancel, leave_hold, leave_now, leave_when_idle, list_ide_themes, listening_ports,
+    log_window_error, patch_left_sidebar_appearance, patch_terminal_prefs, preview_ghostty_import,
     preview_warp_terminal_themes, process_memory, report_terminal_colors, resource_snapshot,
     set_agent_activity_display, set_app_font_family, set_chat_font_size, set_chat_list_sidebar,
-    set_chat_wide_blocks, set_compact_worktree_cards, set_computer_awake_mode, set_locale,
-    set_minimize_to_tray_on_close, set_refresh_local_base_ref_on_worktree_create,
+    set_chat_wide_blocks, set_compact_worktree_cards, set_computer_awake_mode, set_ide_theme,
+    set_locale, set_minimize_to_tray_on_close, set_refresh_local_base_ref_on_worktree_create,
     set_setup_script_launch_mode, set_show_git_ignored_files, set_show_menu_bar_icon,
     set_show_titlebar_app_name, set_source_control_compare_base, set_source_control_group_order,
     set_status_bar_item, set_terminal_opacity, set_terminal_prefs, set_terminal_shortcut_policy,

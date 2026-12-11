@@ -43786,3 +43786,90 @@ mod bots_providers {
         rt.finish_relay_window(&info.id, admission.generation);
     }
 }
+
+#[test]
+fn custom_ide_theme_setting_is_backward_compatible_and_validates_selection() {
+    let defaults = SettingsDocument::default();
+    assert_eq!(defaults.custom_theme, None);
+    assert_eq!(setting_key::CUSTOM_THEME, "custom_theme");
+
+    let legacy_doc: SettingsDocument =
+        serde_json::from_value(serde_json::json!({ "theme": "dark" }))
+            .expect("legacy settings document without custom_theme");
+    assert_eq!(legacy_doc.theme, "dark");
+    assert_eq!(legacy_doc.custom_theme, None);
+
+    let invalid_normalized = SettingsDocument {
+        custom_theme: Some("../evil".to_string()),
+        ..SettingsDocument::default()
+    }
+    .normalized();
+    assert_eq!(invalid_normalized.custom_theme, None);
+
+    let temp = tempfile::tempdir().expect("temp config root");
+    let themes_dir = temp.path().join("themes");
+    std::fs::create_dir_all(&themes_dir).expect("themes dir");
+    std::fs::write(
+        themes_dir.join("ocean.json"),
+        serde_json::json!({
+            "id": "ocean",
+            "name": "Ocean",
+            "appearance": "dark",
+            "tokens": { "--surface-deck": "#0f172a" }
+        })
+        .to_string(),
+    )
+    .expect("write user theme");
+
+    assert_eq!(
+        cmd::appearance::validate_ide_theme_selection(&themes_dir, None),
+        Ok(None)
+    );
+    assert_eq!(
+        cmd::appearance::validate_ide_theme_selection(&themes_dir, Some("tokyo-night")),
+        Ok(Some("tokyo-night".to_string()))
+    );
+    assert_eq!(
+        cmd::appearance::validate_ide_theme_selection(&themes_dir, Some("ocean")),
+        Ok(Some("ocean".to_string()))
+    );
+    assert!(
+        cmd::appearance::validate_ide_theme_selection(&themes_dir, Some("unknown-theme")).is_err()
+    );
+    assert!(cmd::appearance::validate_ide_theme_selection(&themes_dir, Some("../evil")).is_err());
+
+    let repository = settings::SettingsRepository::new(temp.path());
+    let saved = mutate_settings(&repository, |doc| {
+        doc.custom_theme =
+            cmd::appearance::validate_ide_theme_selection(&themes_dir, Some("catppuccin-mocha"))?;
+        Ok(())
+    })
+    .expect("save custom theme");
+    assert_eq!(
+        saved.document.custom_theme.as_deref(),
+        Some("catppuccin-mocha")
+    );
+    let cleared = mutate_settings(&repository, |doc| {
+        doc.custom_theme = cmd::appearance::validate_ide_theme_selection(&themes_dir, None)?;
+        Ok(())
+    })
+    .expect("clear custom theme");
+    assert_eq!(cleared.document.custom_theme, None);
+
+    let tokens_css = include_str!("../../../ui/tokens.css");
+    for theme in zerocode_core::ide_theme::builtin_themes() {
+        for token in theme.tokens.keys() {
+            assert!(
+                tokens_css.contains(&format!("{token}:")),
+                "built-in theme `{}` references unknown token `{token}` missing from ui/tokens.css",
+                theme.id
+            );
+        }
+    }
+
+    let backend = shipped_backend();
+    assert!(
+        backend.contains("list_ide_themes,") && backend.contains("set_ide_theme,"),
+        "IDE theme commands are not registered in generate_handler!"
+    );
+}

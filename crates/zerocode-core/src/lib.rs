@@ -79,6 +79,7 @@ pub mod hook;
 pub mod hook_continuation;
 pub mod hook_guard;
 pub mod host;
+pub mod ide_theme;
 pub mod interrupt;
 pub mod jev;
 pub mod jira;
