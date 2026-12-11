@@ -43790,7 +43790,7 @@ mod bots_providers {
 mod scm_git_blame_tests {
     use super::*;
     use crate::cmd::scm::git_blame_for_file;
-    use zerocode_core::git_blame::GitBlameResult;
+    use zerocode_core::git_blame::{CommitIndex, GitBlameResult};
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let output = crate::proc::quiet_command("git")
@@ -43828,7 +43828,7 @@ mod scm_git_blame_tests {
         assert_eq!(data.commits.len(), 1);
         assert_eq!(data.commits[0].author, "Hana");
         assert_eq!(data.commits[0].summary, "Initial commit");
-        assert_eq!(data.line_commits, vec![Some(0), Some(0)]);
+        assert_eq!(data.line_commits, vec![CommitIndex(0), CommitIndex(0)]);
 
         let unchanged =
             git_blame_for_file(repo.path(), "src/lib.rs", Some(&data.head_oid)).expect("unchanged");
@@ -43836,7 +43836,73 @@ mod scm_git_blame_tests {
 
         let cached =
             git_blame_for_file(repo.path(), "src/lib.rs", Some("stale-oid")).expect("cached blame");
-        assert_eq!(cached, GitBlameResult::Ready { data });
+        assert_eq!(
+            cached,
+            GitBlameResult::Ready {
+                data: std::sync::Arc::clone(&data),
+            }
+        );
+
+        // Working-tree edit on disk invalidates fingerprint and emits uncommitted line + shifted committed lines.
+        let lib_path = repo.path().join("src/lib.rs");
+        std::fs::write(&lib_path, "uncommitted line\nline 1\nline 2\n").expect("rewrite");
+        let modified = git_blame_for_file(repo.path(), "src/lib.rs", Some(&data.head_oid))
+            .expect("working tree blame");
+        let GitBlameResult::Ready { data: updated } = modified else {
+            panic!("expected Ready after disk edit, got {modified:?}");
+        };
+        assert_ne!(updated.head_oid, data.head_oid);
+        assert_eq!(updated.line_commits.len(), 3);
+        let idx0 = usize::try_from(updated.line_commits[0].0).expect("commit index");
+        let idx1 = usize::try_from(updated.line_commits[1].0).expect("commit index");
+        let idx2 = usize::try_from(updated.line_commits[2].0).expect("commit index");
+        let line1_commit = &updated.commits[idx0];
+        let line2_commit = &updated.commits[idx1];
+        let line3_commit = &updated.commits[idx2];
+        assert!(line1_commit.uncommitted);
+        assert!(!line2_commit.uncommitted);
+        assert_eq!(line2_commit.author, "Hana");
+        assert!(!line3_commit.uncommitted);
+        assert_eq!(line3_commit.author, "Hana");
+    }
+
+    #[test]
+    fn git_blame_coalesces_concurrent_requests_for_same_file_state() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.name", "Hana"]);
+        git(repo.path(), &["config", "user.email", "hana@example.com"]);
+        git(repo.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.path().join("shared.rs"), "a\nb\n").expect("write");
+        git(repo.path(), &["add", "shared.rs"]);
+        git(repo.path(), &["commit", "-q", "-m", "init"]);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let b = std::sync::Arc::clone(&barrier);
+                    let root = repo.path();
+                    scope.spawn(move || {
+                        b.wait();
+                        git_blame_for_file(root, "shared.rs", None)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("join").expect("blame"))
+                .collect()
+        });
+        let GitBlameResult::Ready { data: first } = &results[0] else {
+            panic!("expected Ready");
+        };
+        for item in &results[1..] {
+            let GitBlameResult::Ready { data } = item else {
+                panic!("expected Ready");
+            };
+            assert!(std::sync::Arc::ptr_eq(first, data));
+        }
     }
 
     #[test]

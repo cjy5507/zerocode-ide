@@ -2335,8 +2335,32 @@ function editorTyped(tab, typed) {
   if (was !== isDirty(tab) || glanced) renderTabs();
 }
 
+const MAX_GIT_BLAME_CACHE = 64;
 const gitBlameCache = new Map();
 const gitBlameInFlight = new Map();
+
+function getGitBlameCache(path) {
+  if (!gitBlameCache.has(path)) return undefined;
+  const held = gitBlameCache.get(path);
+  gitBlameCache.delete(path);
+  gitBlameCache.set(path, held);
+  return held;
+}
+
+function setGitBlameCache(path, value) {
+  if (gitBlameCache.has(path)) gitBlameCache.delete(path);
+  while (gitBlameCache.size >= MAX_GIT_BLAME_CACHE) {
+    const oldest = gitBlameCache.keys().next().value;
+    if (oldest === undefined) break;
+    gitBlameCache.delete(oldest);
+  }
+  gitBlameCache.set(path, value);
+}
+
+function dropGitBlameCache(path) {
+  if (!path) return;
+  gitBlameCache.delete(path);
+}
 
 function ensureBlamePill(view) {
   const head = view?.querySelector(".file-view-head");
@@ -2393,11 +2417,11 @@ function formatBlameTitle(commit) {
 function paintGitBlameForEditor(editor, tab, viewOverride = null) {
   const view = viewOverride ?? editor?.dom?.closest(".file-view");
   if (!view) return;
-  if (!tab || tab.kind !== "file" || tab.readOnly || tab.gone) {
+  if (!tab || tab.kind !== "file" || tab.readOnly || tab.gone || isDirty(tab)) {
     hideGitBlame(view);
     return;
   }
-  const blame = gitBlameCache.get(tab.path);
+  const blame = getGitBlameCache(tab.path);
   if (!blame || !Array.isArray(blame.lineCommits) || !Array.isArray(blame.commits)) {
     hideGitBlame(view);
     return;
@@ -2441,21 +2465,22 @@ async function onBlamePillClick(tab, pill) {
 }
 
 function fetchGitBlame(tab, { force = false } = {}) {
-  if (!tab || tab.kind !== "file" || tab.readOnly || tab.gone || !tab.path) {
+  if (!tab || tab.kind !== "file" || tab.readOnly || tab.gone || !tab.path || isDirty(tab)) {
     return Promise.resolve();
   }
   const path = tab.path;
   if (!force && gitBlameInFlight.has(path)) {
     return gitBlameInFlight.get(path);
   }
-  const cached = force ? null : gitBlameCache.get(path);
+  const cached = force ? null : getGitBlameCache(path);
   const pending = invoke("scm_git_blame", {
     path,
     knownHeadOid: cached?.headOid ?? null,
   })
     .then((result) => {
       if (result?.kind === "ready") {
-        gitBlameCache.set(path, {
+        if (!tabs.some((one) => one.kind === "file" && one.path === path)) return;
+        setGitBlameCache(path, {
           headOid: result.headOid,
           commits: result.commits ?? [],
           lineCommits: result.lineCommits ?? [],
@@ -3018,7 +3043,7 @@ async function rereadFile(tab) {
   }
   const said = docHost(tab.pane, "file").querySelector(".file-view-note");
   said.textContent = t("file.reloaded", "디스크에서 다시 읽었습니다.");
-  void fetchGitBlame(tab, { force: true });
+  void fetchGitBlame(tab);
   return true;
 }
 
@@ -3520,6 +3545,7 @@ async function saveFile(tab) {
     if (stillShowing(tab)) {
       paintSaveNote(tab);
     }
+    if (tab.kind === "file") void fetchGitBlame(tab);
     // 저장된 글자는 다른 판이 보고 있는 그 파일이기도 하다 — 나란히 선 판이
     // 있으면 방금 쓴 것을 다시 읽어 온다(1-g36·1-g39).
     refreshDerivedViewsOf(tab.path);

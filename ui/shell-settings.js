@@ -16790,19 +16790,25 @@ el("gh-item-merge").addEventListener("click", () => {
   sep.className = "note-pop-rule";
   sep.setAttribute("role", "separator");
   host.appendChild(sep);
+  const autoMergeImmediate =
+    gate.can ||
+    ["CLEAN", "HAS_HOOKS", "UNSTABLE"].includes(ghItem.told?.merge_state_status);
   for (const row of [
     menuRow(host, {
       said: t("task.github.autoMergeSquash", "스쿼시 자동 병합 켜기"),
+      disabled: autoMergeImmediate,
       close: closeGhMergeMenu,
       run: () => void setGhAutoMerge("squash", true),
     }),
     menuRow(host, {
       said: t("task.github.autoMergeCommit", "병합 커밋 자동 병합 켜기"),
+      disabled: autoMergeImmediate,
       close: closeGhMergeMenu,
       run: () => void setGhAutoMerge("merge", true),
     }),
     menuRow(host, {
       said: t("task.github.autoMergeRebase", "리베이스 자동 병합 켜기"),
+      disabled: autoMergeImmediate,
       close: closeGhMergeMenu,
       run: () => void setGhAutoMerge("rebase", true),
     }),

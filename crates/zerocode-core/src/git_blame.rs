@@ -1,18 +1,77 @@
 //! Incremental `git blame` parser and wire types for editor blame annotations.
 //!
-//! `git blame --incremental HEAD -- <file>` emits commit metadata only the first
+//! `git blame --incremental -- <file>` emits commit metadata only the first
 //! time a commit OID appears in the stream; later hunks for the same OID omit
 //! the metadata lines. [`parse_incremental`] interns each commit once in a
 //! compact table (`commits`) and maps 1-based lines to 0-based commit indices
 //! (`line_commits`), avoiding per-line string duplication on large files.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 /// Hard ceiling on parsed line count to prevent unbounded allocation on
 /// corrupted or pathological output.
 pub const MAX_BLAME_LINES: usize = 200_000;
+
+/// Sentinel value in [`CommitIndex`] meaning a line has no assigned commit.
+pub const UNASSIGNED_COMMIT: u32 = u32::MAX;
+
+/// Compact 4-byte per-line index into [`GitBlameData::commits`], using
+/// [`UNASSIGNED_COMMIT`] for unassigned lines while serializing identically to
+/// `Option<u32>` (`number | null`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct CommitIndex(pub u32);
+
+impl CommitIndex {
+    pub const UNASSIGNED: Self = Self(UNASSIGNED_COMMIT);
+
+    #[must_use]
+    pub const fn from_option(index: Option<u32>) -> Self {
+        match index {
+            Some(value) if value < UNASSIGNED_COMMIT => Self(value),
+            _ => Self::UNASSIGNED,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_option(self) -> Option<u32> {
+        if self.0 == UNASSIGNED_COMMIT {
+            None
+        } else {
+            Some(self.0)
+        }
+    }
+}
+
+impl From<Option<u32>> for CommitIndex {
+    fn from(index: Option<u32>) -> Self {
+        Self::from_option(index)
+    }
+}
+
+impl From<CommitIndex> for Option<u32> {
+    fn from(index: CommitIndex) -> Self {
+        index.as_option()
+    }
+}
+
+impl Serialize for CommitIndex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.as_option() {
+            Some(index) => serializer.serialize_u32(index),
+            None => serializer.serialize_none(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CommitIndex {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::from_option(Option::<u32>::deserialize(deserializer)?))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,18 +91,57 @@ pub struct BlameCommit {
 pub struct GitBlameData {
     pub head_oid: String,
     pub commits: Vec<BlameCommit>,
-    pub line_commits: Vec<Option<u32>>,
+    pub line_commits: Vec<CommitIndex>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitBlameResult {
-    Ready {
-        #[serde(flatten)]
-        data: GitBlameData,
-    },
+    Ready { data: Arc<GitBlameData> },
     Unchanged,
     Unavailable,
+}
+
+impl Serialize for GitBlameResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(tag = "kind", rename_all = "camelCase")]
+        enum Wire<'a> {
+            Ready {
+                #[serde(flatten)]
+                data: &'a GitBlameData,
+            },
+            Unchanged,
+            Unavailable,
+        }
+        let wire = match self {
+            Self::Ready { data } => Wire::Ready { data },
+            Self::Unchanged => Wire::Unchanged,
+            Self::Unavailable => Wire::Unavailable,
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for GitBlameResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "camelCase")]
+        enum Wire {
+            Ready {
+                #[serde(flatten)]
+                data: GitBlameData,
+            },
+            Unchanged,
+            Unavailable,
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Ready { data } => Self::Ready {
+                data: Arc::new(data),
+            },
+            Wire::Unchanged => Self::Unchanged,
+            Wire::Unavailable => Self::Unavailable,
+        })
+    }
 }
 
 fn parse_hunk_header(line: &str) -> Option<(&str, usize, usize)> {
@@ -77,7 +175,7 @@ fn is_uncommitted_oid(oid: &str) -> bool {
 pub fn parse_incremental(stdout: &str, head_oid: String) -> GitBlameData {
     let mut commits: Vec<BlameCommit> = Vec::new();
     let mut oid_to_idx: HashMap<String, usize> = HashMap::new();
-    let mut line_commits: Vec<Option<u32>> = Vec::new();
+    let mut line_commits: Vec<CommitIndex> = Vec::new();
     let mut current_commit_idx: Option<usize> = None;
 
     for line in stdout.lines() {
@@ -104,15 +202,16 @@ pub fn parse_incremental(stdout: &str, head_oid: String) -> GitBlameData {
             if final_line > 0
                 && num_lines > 0
                 && let Ok(commit_u32) = u32::try_from(idx)
+                && commit_u32 < UNASSIGNED_COMMIT
             {
                 let start = final_line - 1;
                 let end = start.saturating_add(num_lines).min(MAX_BLAME_LINES);
                 if start < MAX_BLAME_LINES && end > start {
                     if line_commits.len() < end {
-                        line_commits.resize(end, None);
+                        line_commits.resize(end, CommitIndex::UNASSIGNED);
                     }
                     for slot in &mut line_commits[start..end] {
-                        *slot = Some(commit_u32);
+                        *slot = CommitIndex(commit_u32);
                     }
                 }
             }
@@ -221,7 +320,14 @@ filename src/lib.rs
         );
         assert_eq!(
             parsed.line_commits,
-            vec![Some(1), Some(1), Some(1), Some(0), Some(0), Some(1),]
+            vec![
+                CommitIndex(1),
+                CommitIndex(1),
+                CommitIndex(1),
+                CommitIndex(0),
+                CommitIndex(0),
+                CommitIndex(1),
+            ]
         );
     }
 
@@ -256,7 +362,10 @@ filename src/main.rs
         assert!(!parsed.commits[1].uncommitted);
         assert!(parsed.commits[1].boundary);
         assert_eq!(parsed.commits[1].author_mail, "root@example.com");
-        assert_eq!(parsed.line_commits, vec![Some(0), Some(1), Some(1)]);
+        assert_eq!(
+            parsed.line_commits,
+            vec![CommitIndex(0), CommitIndex(1), CommitIndex(1)]
+        );
     }
 
     #[test]
@@ -322,15 +431,16 @@ filename big.txt
         );
         let parsed2 = parse_incremental(&output2, OID_A.to_string());
         assert_eq!(parsed2.line_commits.len(), MAX_BLAME_LINES);
-        assert_eq!(parsed2.line_commits[MAX_BLAME_LINES - 2], Some(0));
-        assert_eq!(parsed2.line_commits[MAX_BLAME_LINES - 1], Some(0));
-        assert_eq!(parsed2.line_commits[0], None);
+        assert_eq!(parsed2.line_commits[MAX_BLAME_LINES - 2], CommitIndex(0));
+        assert_eq!(parsed2.line_commits[MAX_BLAME_LINES - 1], CommitIndex(0));
+        assert_eq!(parsed2.line_commits[0], CommitIndex::UNASSIGNED);
     }
 
     #[test]
-    fn result_serializes_with_tagged_camel_case_wire_shape() {
+    fn commit_index_uses_four_bytes_and_roundtrips_json_wire_shape() {
+        assert_eq!(std::mem::size_of::<CommitIndex>(), 4);
         let ready = GitBlameResult::Ready {
-            data: GitBlameData {
+            data: Arc::new(GitBlameData {
                 head_oid: OID_A.to_string(),
                 commits: vec![BlameCommit {
                     oid: OID_A.to_string(),
@@ -342,14 +452,18 @@ filename big.txt
                     boundary: false,
                     uncommitted: false,
                 }],
-                line_commits: vec![Some(0)],
-            },
+                line_commits: vec![CommitIndex::UNASSIGNED, CommitIndex(0)],
+            }),
         };
         let value = serde_json::to_value(&ready).expect("serialize ready");
         assert_eq!(value["kind"], "ready");
         assert_eq!(value["headOid"], OID_A);
         assert_eq!(value["commits"][0]["authorMail"], "hana@example.com");
-        assert_eq!(value["lineCommits"][0], 0);
+        assert_eq!(value["lineCommits"][0], serde_json::Value::Null);
+        assert_eq!(value["lineCommits"][1], 0);
+
+        let decoded: GitBlameResult = serde_json::from_value(value).expect("deserialize ready");
+        assert_eq!(decoded, ready);
 
         let unchanged = serde_json::to_value(&GitBlameResult::Unchanged).expect("unchanged");
         assert_eq!(unchanged["kind"], "unchanged");

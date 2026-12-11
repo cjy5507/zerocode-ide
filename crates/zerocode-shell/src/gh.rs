@@ -128,6 +128,8 @@ pub enum GhError {
     Missing,
     /// `gh` ran and refused — not signed in, no access, no such repository.
     Refused(String),
+    /// PR is already ready to merge, so `--auto` would merge immediately.
+    AlreadyClean(String),
     /// `gh` answered something that is not the JSON its API returns.
     Unreadable(String),
     Fetch(zerocode_core::scm_observer::Failure),
@@ -154,6 +156,7 @@ impl GhError {
         match self {
             Self::Missing => "missing",
             Self::Refused(_) | Self::Fetch(_) | Self::Budget => "refused",
+            Self::AlreadyClean(_) => "already_clean",
             Self::Unreadable(_) => "unreadable",
         }
     }
@@ -162,7 +165,9 @@ impl GhError {
         match self {
             Self::Missing | Self::Fetch(_) => None,
             Self::Budget => Some("SCM tick call budget exhausted"),
-            Self::Refused(text) | Self::Unreadable(text) => Some(text.as_str()),
+            Self::Refused(text) | Self::AlreadyClean(text) | Self::Unreadable(text) => {
+                Some(text.as_str())
+            }
         }
     }
 
@@ -170,7 +175,7 @@ impl GhError {
         use zerocode_core::scm_observer::FailureKind;
         match self {
             Self::Missing => Some(FailureKind::MissingTool.into()),
-            Self::Refused(_) => Some(FailureKind::Refused.into()),
+            Self::Refused(_) | Self::AlreadyClean(_) => Some(FailureKind::Refused.into()),
             Self::Unreadable(_) => Some(FailureKind::InvalidResponse.into()),
             Self::Fetch(failure) => Some(*failure),
             Self::Budget => None,
@@ -2330,6 +2335,29 @@ pub fn is_auto_merge_already_clean(message: &str) -> bool {
     message.to_ascii_lowercase().contains("in clean status")
 }
 
+fn pr_view_merge_state_args(item: u64) -> Vec<String> {
+    vec![
+        "pr".to_string(),
+        "view".to_string(),
+        item.to_string(),
+        "--json".to_string(),
+        "mergeStateStatus".to_string(),
+    ]
+}
+
+fn parse_pr_merge_state_status(raw: &str) -> Result<String, GhError> {
+    let value = parse_json(raw)?;
+    text(&value, "mergeStateStatus")
+        .ok_or_else(|| GhError::Unreadable("pull request view has no mergeStateStatus".into()))
+}
+
+fn is_immediate_merge_state(status: &str) -> bool {
+    matches!(
+        status.to_ascii_uppercase().as_str(),
+        "CLEAN" | "HAS_HOOKS" | "UNSTABLE"
+    )
+}
+
 /// # Errors
 ///
 /// Returns an error if auto-merge is enabled without a merge method.
@@ -2361,8 +2389,9 @@ pub fn set_pr_auto_merge_args(
 ///
 /// # Errors
 ///
-/// Whatever `gh` refused with (including `"in clean status"` when the PR can
-/// already merge immediately).
+/// Returns [`GhError::AlreadyClean`] when `mergeStateStatus` is already `CLEAN`,
+/// `HAS_HOOKS`, or `UNSTABLE` (where `gh pr merge --auto` would merge
+/// immediately), or whatever `gh` refused with.
 pub fn set_pr_auto_merge(
     cwd: &Path,
     item: u64,
@@ -2383,8 +2412,23 @@ fn set_pr_auto_merge_with(
     enabled: bool,
 ) -> Result<(), GhError> {
     let args = set_pr_auto_merge_args(item, method, enabled).map_err(GhError::Refused)?;
-    checked(call_gh(runner, Some(cwd), &args, None, None)?)?;
-    Ok(())
+    if enabled {
+        let view_args = pr_view_merge_state_args(item);
+        let raw = checked(call_gh(runner, Some(cwd), &view_args, None, None)?)?;
+        let status = parse_pr_merge_state_status(&raw)?;
+        if is_immediate_merge_state(&status) {
+            return Err(GhError::AlreadyClean(format!(
+                "pull request #{item} is already in {status} status"
+            )));
+        }
+    }
+    match checked(call_gh(runner, Some(cwd), &args, None, None)?) {
+        Ok(_) => Ok(()),
+        Err(GhError::Refused(msg)) if is_auto_merge_already_clean(&msg) => {
+            Err(GhError::AlreadyClean(msg))
+        }
+        Err(other) => Err(other),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4518,9 +4562,51 @@ mod tests {
     }
 
     #[test]
-    fn set_pr_auto_merge_invokes_gh_and_propagates_refusal() {
+    fn set_pr_auto_merge_refuses_immediate_merge_states_before_calling_merge() {
+        for status in ["CLEAN", "HAS_HOOKS", "UNSTABLE"] {
+            let runner =
+                FakeRunner::with([success(&format!(r#"{{"mergeStateStatus":"{status}"}}"#))]);
+            let refused = set_pr_auto_merge_with(
+                &runner,
+                Path::new("/w/repo"),
+                99,
+                Some(PrMergeMethod::Squash),
+                true,
+            )
+            .expect_err("immediate merge state must refuse");
+            assert!(
+                matches!(refused, GhError::AlreadyClean(_)),
+                "expected AlreadyClean for {status}, got {refused:?}"
+            );
+            let calls = runner.calls();
+            assert_eq!(calls.len(), 1, "must not call gh pr merge for {status}");
+            assert_eq!(
+                calls[0].args,
+                vec!["pr", "view", "99", "--json", "mergeStateStatus"]
+            );
+        }
+
+        // Unreadable mergeStateStatus fails closed without calling gh pr merge.
+        let bad_runner = FakeRunner::with([success("{}")]);
+        let unreadable = set_pr_auto_merge_with(
+            &bad_runner,
+            Path::new("/w/repo"),
+            99,
+            Some(PrMergeMethod::Squash),
+            true,
+        )
+        .expect_err("missing mergeStateStatus must fail");
+        assert!(matches!(unreadable, GhError::Unreadable(_)));
+        assert_eq!(bad_runner.calls().len(), 1);
+    }
+
+    #[test]
+    fn set_pr_auto_merge_proceeds_on_blocked_and_supports_disable_without_view() {
         let runner = FakeRunner::with([
+            success(r#"{"mergeStateStatus":"BLOCKED"}"#),
             success(""),
+            success(""),
+            success(r#"{"mergeStateStatus":"BLOCKED"}"#),
             failure(
                 "",
                 "GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)",
@@ -4533,20 +4619,38 @@ mod tests {
             Some(PrMergeMethod::Squash),
             true,
         )
-        .expect("enable auto-merge");
-        let refused = set_pr_auto_merge_with(&runner, Path::new("/w/repo"), 99, None, false)
-            .expect_err("clean refusal");
-        assert!(matches!(
-            refused,
-            GhError::Refused(ref msg) if is_auto_merge_already_clean(msg)
-        ));
+        .expect("enable auto-merge when BLOCKED");
+        set_pr_auto_merge_with(&runner, Path::new("/w/repo"), 99, None, false)
+            .expect("disable auto-merge");
+        let raced = set_pr_auto_merge_with(
+            &runner,
+            Path::new("/w/repo"),
+            99,
+            Some(PrMergeMethod::Merge),
+            true,
+        )
+        .expect_err("clean race refusal");
+        assert!(matches!(raced, GhError::AlreadyClean(_)));
+
         let calls = runner.calls();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 5);
         assert_eq!(
             calls[0].args,
+            vec!["pr", "view", "99", "--json", "mergeStateStatus"]
+        );
+        assert_eq!(
+            calls[1].args,
             vec!["pr", "merge", "99", "--auto", "--squash"]
         );
-        assert_eq!(calls[1].args, vec!["pr", "merge", "99", "--disable-auto"]);
+        assert_eq!(calls[2].args, vec!["pr", "merge", "99", "--disable-auto"]);
+        assert_eq!(
+            calls[3].args,
+            vec!["pr", "view", "99", "--json", "mergeStateStatus"]
+        );
+        assert_eq!(
+            calls[4].args,
+            vec!["pr", "merge", "99", "--auto", "--merge"]
+        );
     }
 
     #[test]

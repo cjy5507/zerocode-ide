@@ -61549,40 +61549,65 @@ suite("p6-blame-pr", async ({ browser, origin, ok }) => {
       await new Promise((done) => setTimeout(done, 40));
       seen.copiedSha = window.__CLIPBOARD_WRITES__.at(-1) ?? null;
 
-      // Re-open with unchanged preserves cached blame.
-      for (const held of [...tabs]) dropTab(held.id);
+      // Dirty edits hide the blame pill; saving clears dirty and refreshes blame.
+      window.__ANSWER__.write_text_file = () => "b2";
+      editor.dispatch({ changes: { from: 0, to: 0, insert: "edited " } });
+      await new Promise((done) => setTimeout(done, 40));
+      seen.dirtyHidden = document.querySelector("#file-view .file-view-blame")?.hidden === true;
+      const openTabRef = tabs.find((one) => one.path === "src/blame.rs");
+      await saveFile(openTabRef);
+      await new Promise((done) => setTimeout(done, 120));
+      seen.savedShown = document.querySelector("#file-view .file-view-blame")?.hidden === false;
+
+      // Reload from disk while open sends knownHeadOid (no force) and keeps cached blame on unchanged.
       blameMode = "unchanged";
-      await openFile("src/blame.rs");
+      await rereadFile(openTabRef);
       await new Promise((done) => setTimeout(done, 120));
       seen.unchangedKnown = asked.at(-1)?.knownHeadOid;
       seen.unchangedKept =
         document.querySelector("#file-view .file-view-blame")?.hidden === false &&
         document.querySelector("#file-view .file-view-blame")?.textContent.includes("Alice") === true;
 
-      // Unavailable hides the pill and clears cache.
+      // Closing the tab clears gitBlameCache so re-open starts fresh (knownHeadOid === null).
       for (const held of [...tabs]) dropTab(held.id);
+      seen.clearedOnClose = !gitBlameCache.has("src/blame.rs");
       blameMode = "unavailable";
       await openFile("src/blame.rs");
       await new Promise((done) => setTimeout(done, 120));
+      seen.reopenKnownAfterClose = asked.at(-1)?.knownHeadOid;
       seen.unavailableHidden = document.querySelector("#file-view .file-view-blame")?.hidden === true;
+
+      // UI cache is LRU-bounded at MAX_GIT_BLAME_CACHE.
+      gitBlameCache.clear();
+      for (let i = 0; i < MAX_GIT_BLAME_CACHE + 5; i += 1) {
+        setGitBlameCache(`src/lru-${i}.rs`, { headOid: `oid-${i}`, commits: [], lineCommits: [] });
+      }
+      seen.lruBounded = gitBlameCache.size === MAX_GIT_BLAME_CACHE && !gitBlameCache.has("src/lru-0.rs");
+      gitBlameCache.clear();
 
       for (const held of [...tabs]) dropTab(held.id);
       delete window.__ANSWER__.read_text_file;
+      delete window.__ANSWER__.write_text_file;
       delete window.__ANSWER__.file_version;
       delete window.__ANSWER__.scm_git_blame;
       return seen;
     });
     ok(
-      "git blame pill fetches asynchronously, updates per cursor line, copies short SHA, and handles unchanged/unavailable",
+      "git blame pill updates per line, hides while dirty, refreshes on save, preserves unchanged on reload, and bounds cache",
       blame.askedFirst?.path === "src/blame.rs" &&
         blame.askedFirst?.knownHeadOid === null &&
         blame.line1Text === "Alice · 1234567 · Add initial module" &&
         blame.line1Title.includes("alice@example.com") &&
         blame.line2Text === blame.expectedUncommitted &&
         blame.copiedSha === "1234567" &&
+        blame.dirtyHidden &&
+        blame.savedShown &&
         blame.unchangedKnown === "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" &&
         blame.unchangedKept &&
-        blame.unavailableHidden,
+        blame.clearedOnClose &&
+        blame.reopenKnownAfterClose === null &&
+        blame.unavailableHidden &&
+        blame.lruBounded,
       JSON.stringify(blame),
     );
 
@@ -61595,6 +61620,8 @@ suite("p6-blame-pr", async ({ browser, origin, ok }) => {
       const asked = { autoMerge: [], review: [], detail: 0 };
       let currentKind = "issue";
       let autoMergeRefuse = null;
+      let prMergeStateStatus = "BLOCKED";
+      let prReviewDecision = "REVIEW_REQUIRED";
 
       window.__ANSWER__.github_work_items = () => [
         {
@@ -61621,8 +61648,8 @@ suite("p6-blame-pr", async ({ browser, origin, ok }) => {
           body: "",
           comments: [],
           mergeable: "MERGEABLE",
-          merge_state_status: "BLOCKED",
-          review_decision: "REVIEW_REQUIRED",
+          merge_state_status: prMergeStateStatus,
+          review_decision: prReviewDecision,
         };
       };
       window.__ANSWER__.github_set_pr_auto_merge = (args) => {
@@ -61716,6 +61743,24 @@ suite("p6-blame-pr", async ({ browser, origin, ok }) => {
         el("gh-item-comment-field").value === "" &&
         asked.detail > detailsBefore;
 
+      // When gate.can is true (CLEAN + APPROVED), enable auto-merge buttons are disabled while direct merge and disable remain enabled.
+      prMergeStateStatus = "CLEAN";
+      prReviewDecision = "APPROVED";
+      await readGithubItem();
+      await wait(80);
+      el("gh-item-merge").click();
+      await wait(80);
+      const cleanDirect = [...el("gh-merge-menu-body").querySelectorAll('.note-pop-row[data-merge-kind="direct"]')];
+      const cleanAuto = [...el("gh-merge-menu-body").querySelectorAll('.note-pop-row[data-merge-kind="auto"]')];
+      seen.cleanDisablesAutoEnable =
+        cleanDirect.length === 3 &&
+        cleanDirect.every((btn) => btn.disabled === false) &&
+        cleanAuto.length === 4 &&
+        cleanAuto.slice(0, 3).every((btn) => btn.disabled === true) &&
+        cleanAuto[3].disabled === false;
+      closeGhMergeMenu();
+      await wait(40);
+
       el("gh-item-shut").click();
       delete window.__ANSWER__.github_work_items;
       delete window.__ANSWER__.github_work_item_detail;
@@ -61731,7 +61776,8 @@ suite("p6-blame-pr", async ({ browser, origin, ok }) => {
       ghPr.hiddenOnIssue && ghPr.shownOnPr && ghPr.autoRowCount === 4 &&
         ghPr.hasSeparator && ghPr.autoSquashSent && ghPr.autoDisableSent &&
         ghPr.alreadyCleanShown && ghPr.emptyChangesBlocked &&
-        ghPr.approveEmptySent && ghPr.requestChangesSent,
+        ghPr.approveEmptySent && ghPr.requestChangesSent &&
+        ghPr.cleanDisablesAutoEnable,
       JSON.stringify(ghPr),
     );
   } finally {

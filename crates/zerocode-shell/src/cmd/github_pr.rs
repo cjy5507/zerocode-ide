@@ -85,14 +85,13 @@ pub(crate) async fn github_set_pr_auto_merge(
     project: Option<String>,
     number: Option<u64>,
     method: Option<String>,
-    enabled: Option<bool>,
+    enabled: bool,
 ) -> Result<(), GhFailure> {
     let orchestrator =
         known_project_orchestrator(state.config_root(), &project.unwrap_or_default())
             .map_err(GhFailure::ours)?;
     let root = orchestrator.repo_root().to_path_buf();
     let item = number.ok_or_else(|| GhFailure::ours("작업 항목 번호가 없습니다".to_string()))?;
-    let enabled = enabled.unwrap_or(true);
     let method = if enabled {
         Some(
             gh::PrMergeMethod::parse(method.as_deref().unwrap_or_default())
@@ -107,17 +106,12 @@ pub(crate) async fn github_set_pr_auto_merge(
             .map_err(GhFailure::ours)?
     };
     tauri::async_runtime::spawn_blocking(move || {
-        gh::set_pr_auto_merge(&root, item, method, enabled).map_err(|error| {
-            if let gh::GhError::Refused(ref message) = error
-                && gh::is_auto_merge_already_clean(message)
-            {
-                GhFailure {
-                    kind: "already_clean",
-                    message: message.clone(),
-                }
-            } else {
-                GhFailure::from(error)
-            }
+        gh::set_pr_auto_merge(&root, item, method, enabled).map_err(|error| match error {
+            gh::GhError::AlreadyClean(message) => GhFailure {
+                kind: "already_clean",
+                message,
+            },
+            other => GhFailure::from(other),
         })
     })
     .await
