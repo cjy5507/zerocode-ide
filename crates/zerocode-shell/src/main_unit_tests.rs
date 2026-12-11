@@ -38459,6 +38459,7 @@ mod bot_turns {
                 model: "auto".to_string(),
                 effort: None,
                 acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: workspace_path.map(str::to_string),
             custom_endpoint: None,
@@ -40865,6 +40866,7 @@ mod bot_turns {
                 model: "qwen2.5-coder:14b".to_string(),
                 effort: None,
                 acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             custom_endpoint: Some(zerocode_core::bots::BotCustomEndpoint {
                 base_url: base_url.to_string(),
@@ -42896,6 +42898,7 @@ mod bots_providers {
                 model: "acme-large".to_string(),
                 effort: None,
                 acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: Some(BotCustomEndpoint {
@@ -43072,6 +43075,7 @@ mod bots_providers {
                 model: "gpt-5".to_string(),
                 effort: None,
                 acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43154,6 +43158,7 @@ mod bots_providers {
                 model: "gpt-5".to_string(),
                 effort: None,
                 acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43238,6 +43243,7 @@ mod bots_providers {
                 model: "model-x".to_string(),
                 effort: None,
                 acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43357,14 +43363,17 @@ mod bots_providers {
 
     #[test]
     fn composer_attachments_reject_secrets_and_unpicked_outside_paths_and_mask_tokens() {
-        use crate::cmd::bots::resolve_composer_attachments;
+        use crate::cmd::bots::resolve_composer_attachments_with_images;
         use zerocode_core::bots::ComposerAttachmentInput;
 
+        let cfg = tempfile::tempdir().expect("cfg");
         let ws = tempfile::tempdir().expect("workspace");
         let outside = tempfile::tempdir().expect("outside");
 
         std::fs::write(ws.path().join(".env"), "SECRET=123").expect("write env");
-        let err = resolve_composer_attachments(
+        let err = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-main",
             &[ComposerAttachmentInput {
                 path: ws.path().join(".env").to_string_lossy().into_owned(),
                 line_start: None,
@@ -43378,7 +43387,9 @@ mod bots_providers {
 
         let outside_file = outside.path().join("notes.txt");
         std::fs::write(&outside_file, "outside secret").expect("write outside");
-        let err_outside = resolve_composer_attachments(
+        let err_outside = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-main",
             &[ComposerAttachmentInput {
                 path: outside_file.to_string_lossy().into_owned(),
                 line_start: None,
@@ -43393,7 +43404,9 @@ mod bots_providers {
         let ws_file = ws.path().join("config.txt");
         let fake_tok = format!("sk-ant-api03-{}", "A".repeat(32));
         std::fs::write(&ws_file, format!("line1\nkey={fake_tok}\nline3\n")).expect("write ws");
-        let (block, metas) = resolve_composer_attachments(
+        let (block, metas, images) = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-main",
             &[ComposerAttachmentInput {
                 path: "config.txt".to_string(),
                 line_start: Some(2),
@@ -43403,6 +43416,7 @@ mod bots_providers {
             |_| false,
         )
         .expect("workspace attachment ok");
+        assert!(images.is_empty());
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].display_path, "config.txt");
         assert_eq!(metas[0].line_start, Some(2));
@@ -43435,6 +43449,7 @@ mod bots_providers {
                 model: "claude-sonnet".to_string(),
                 effort: None,
                 acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -44702,6 +44717,7 @@ mod scm_git_blame_tests {
                 model: "auto".to_string(),
                 effort: None,
                 acp_agent_id: Some("bash".to_string()),
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -44712,5 +44728,90 @@ mod scm_git_blame_tests {
             reg.add_bot(bad).unwrap_err().to_string(),
             "acp_agent_not_allowed"
         );
+    }
+
+    #[test]
+    fn remote_bot_approval_enforces_only_allow_once_and_reject_once() {
+        use crate::bots_runtime::{BotApproval, BotsRuntime};
+        use crate::cmd::bots::resolve_bot_approval_remote_in;
+
+        let rt = BotsRuntime::default();
+        let card = BotApproval {
+            id: "appr-remote-1".to_string(),
+            bot_id: "bot-1".to_string(),
+            channel_id: "ch-main".to_string(),
+            tool: "bash".to_string(),
+            summary: "Run tests".to_string(),
+            created_at_ms: 1_000,
+            status: "pending".to_string(),
+            kind: "approval".to_string(),
+            questions: Vec::new(),
+        };
+        let _waiter = rt.register_approval_waiter(card);
+
+        for forbidden in ["allow_always", "allow_session", "allow", "take_control", ""] {
+            assert_eq!(
+                resolve_bot_approval_remote_in(&rt, "appr-remote-1", forbidden).unwrap_err(),
+                "remote_only_allows_once",
+                "`{forbidden}` must be refused remotely"
+            );
+        }
+
+        let resolved =
+            resolve_bot_approval_remote_in(&rt, "appr-remote-1", "allow_once").expect("allow_once");
+        assert_eq!(resolved.status, "allow");
+
+        let card2 = BotApproval {
+            id: "appr-remote-2".to_string(),
+            bot_id: "bot-1".to_string(),
+            channel_id: "ch-main".to_string(),
+            tool: "bash".to_string(),
+            summary: "Run rm".to_string(),
+            created_at_ms: 1_001,
+            status: "pending".to_string(),
+            kind: "approval".to_string(),
+            questions: Vec::new(),
+        };
+        let _waiter2 = rt.register_approval_waiter(card2);
+        let denied = resolve_bot_approval_remote_in(&rt, "appr-remote-2", "reject_once")
+            .expect("reject_once");
+        assert_eq!(denied.status, "deny");
+    }
+
+    #[test]
+    fn resolve_composer_attachments_with_images_recognizes_staged_channel_images() {
+        use crate::bots_attachments::stage_image_bytes;
+        use crate::cmd::bots::resolve_composer_attachments_with_images;
+        use crate::computer_use::screenshot_png::RgbaImage;
+        use zerocode_core::bots::ComposerAttachmentInput;
+
+        let cfg = tempfile::tempdir().expect("config");
+        let png = RgbaImage::new(64, 48, vec![128u8; 64 * 48 * 4])
+            .expect("rgba")
+            .encode()
+            .expect("png");
+        let staged = stage_image_bytes(cfg.path(), "ch-img", &png, "clip.png").expect("stage");
+
+        let (block, metas, images) = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-img",
+            &[ComposerAttachmentInput {
+                path: staged.path.clone(),
+                line_start: None,
+                line_end: None,
+            }],
+            None,
+            |_| false,
+        )
+        .expect("resolve staged image");
+
+        assert!(block.is_empty());
+        assert_eq!(images.len(), 1);
+        assert_eq!(metas.len(), 1);
+        assert!(metas[0].is_image);
+        assert_eq!(metas[0].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(metas[0].width, Some(64));
+        assert_eq!(metas[0].height, Some(48));
+        assert_eq!(metas[0].stored_rel_path, staged.stored_rel_path);
     }
 }

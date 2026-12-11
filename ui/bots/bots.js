@@ -10,6 +10,9 @@
   const MAX_BOT_ID_LEN = 48;
   const MAX_ROLE_BYTES = 16_384;
   const MAX_QUEUED_PER_BOT = 5;
+  const MAX_COMPOSER_ATTACHMENTS = 4;
+  const MAX_COMPOSER_VAULT_NOTES = 3;
+  const MAX_BACKUP_ACCOUNTS = 3;
   const AUTOGEN_WALL_SECONDS = 45;
   /* The form fields generation may replace (the ones asked about first) and the run settings it leaves alone. */
   const AUTOGEN_WRITTEN_FIELDS = ["name", "id", "summary", "roleMd"];
@@ -103,6 +106,10 @@
     failedTurnsByChannel: new Map(),
     composerAttachments: [],
     maxComposerAttachments: null,
+    composerVaultNotes: [],
+    handedOffIdeKeys: new Set(),
+    handingOffIdeKeys: new Set(),
+    backgroundActiveByChannel: new Map(),
   };
 
   const deletedChannelIds = new Set();
@@ -135,6 +142,13 @@
   let narrowInspectorOpen = false;
   let modalAccountId = "";
   let modalAcpAgentId = "";
+  let modalBackupAccountIds = [];
+  const attachmentPreviewCache = new Map();
+  const attachmentPreviewInflight = new Map();
+  let vaultSearchTimer = null;
+  let vaultSearchSeq = 0;
+  let lastRehydrateAt = 0;
+  let rehydrateDebounceTimer = null;
   let sendComposerMessageImpl = null;
   /* The saved API connection the form was filled from, while the form still holds its address. */
   let modalSavedApiId = "";
@@ -283,6 +297,7 @@
     roomProgress: document.getElementById("room-discussion-progress"),
     roomProgressText: document.getElementById("room-discussion-progress-text"),
     roomProgressFill: document.getElementById("room-discussion-progress-fill"),
+    roomBgIndicator: document.getElementById("room-bg-indicator"),
     btnClearRoom: document.getElementById("btn-clear-room"),
     roomClearPanel: document.getElementById("room-clear-panel"),
     roomClearTitle: document.getElementById("room-clear-title"),
@@ -363,6 +378,11 @@
     liveStreamStatus: document.getElementById("live-stream-status"),
     failedTurnStrip: document.getElementById("failed-turn-strip"),
     composerForm: document.getElementById("composer-form"),
+    btnAttachVault: document.getElementById("btn-attach-vault"),
+    vaultPickerPopover: document.getElementById("vault-picker-popover"),
+    vaultSearchInput: document.getElementById("vault-search-input"),
+    vaultSearchResults: document.getElementById("vault-search-results"),
+    vaultSearchEmpty: document.getElementById("vault-search-empty"),
     btnAttachFiles: document.getElementById("btn-attach-files"),
     composerAttachments: document.getElementById("composer-attachments"),
     composerInput: document.getElementById("composer-input"),
@@ -382,6 +402,8 @@
     modalTitle: document.getElementById("modal-title"),
     modalPreview: document.getElementById("modal-avatar-preview"),
     modalAccountStatus: document.getElementById("modal-account-status"),
+    botBackupAccountsWrap: document.getElementById("bot-backup-accounts-wrap"),
+    botBackupAccountsList: document.getElementById("bot-backup-accounts-list"),
     btnRefreshContext: document.getElementById("btn-refresh-context"),
     btnSubmitBot: document.getElementById("btn-submit-bot"),
     btnCloseModal: document.getElementById("btn-close-modal"),
@@ -813,6 +835,12 @@
     for (const key of [...state.savingMemoryKeys]) {
       if (key.startsWith(prefix)) state.savingMemoryKeys.delete(key);
     }
+    for (const key of [...state.handedOffIdeKeys]) {
+      if (key.startsWith(prefix)) state.handedOffIdeKeys.delete(key);
+    }
+    for (const key of [...state.handingOffIdeKeys]) {
+      if (key.startsWith(prefix)) state.handingOffIdeKeys.delete(key);
+    }
     const room = state.rooms.get(channelId);
     if (room) room.saved_memory_seqs = [];
   }
@@ -858,13 +886,14 @@
     const shape = [msg.seq, msg.kind, facts.first ? 1 : 0, facts.last ? 1 : 0, facts.divider ? 1 : 0, facts.replyTo];
     if (msg.kind === "human") {
       const editingSig = !msg._live && !msg._optimistic && isEditingHumanMsg(ch, msg.seq) ? 1 : 0;
-      return [...shape, msg.text?.length || 0, msg.attachments?.length || 0, editingSig, afterSig, lockedSig].join("|");
+      const attSig = (msg.attachments || []).map((a) => `${a.stored_rel_path || a.display_path || a.path}:${a.is_image ? 1 : 0}`).join(",");
+      return [...shape, msg.text?.length || 0, msg.attachments?.length || 0, attSig, editingSig, afterSig, lockedSig].join("|");
     }
     const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
     const mood = facts.first ? state.moods[msg.sender_id] || sender?.appearance?.mood || "idle" : "";
     const standing = msg.kind === "delegation_plan" ? delegationSignature(msg) : "";
     const memorySaved = (msg.kind === "discussion_conclusion" || msg.kind === "delegation_result")
-      ? `${isMemorySeqSaved(ch, msg.seq) ? 1 : 0}:${state.savingMemoryKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}`
+      ? `${isMemorySeqSaved(ch, msg.seq) ? 1 : 0}:${state.savingMemoryKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}:${state.handedOffIdeKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}:${state.handingOffIdeKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}`
       : "";
     const metricsSig = msg.metrics ? `${msg.metrics.duration_ms ?? ""}:${msg.metrics.model ?? ""}:${msg.metrics.warm ? 1 : 0}` : "";
     const errSig = msg.kind === "turn_failed"
@@ -1074,16 +1103,7 @@
       const attList = document.createElement("div");
       attList.className = "bots-msg-attachments";
       for (const att of msg.attachments) {
-        const chip = document.createElement("span");
-        chip.className = "bots-msg-attachment-chip";
-        chip.textContent = formatAttachmentLabel(att);
-        if (att.truncated) {
-          const trunc = document.createElement("span");
-          trunc.className = "bots-msg-attachment-trunc";
-          trunc.textContent = t("bots.attachmentTruncated", "일부만 포함됨");
-          chip.appendChild(trunc);
-        }
-        attList.appendChild(chip);
+        attList.appendChild(buildAttachmentChip(att, { removable: false, channelId: msgChannelId }));
       }
       bubble.appendChild(attList);
     }
@@ -1272,48 +1292,108 @@
     updateDocByteLabels();
   }
 
-  function buildMemoryProposalBar(msg, items) {
-    if (!items.length || msg.seq == null) return null;
+  function extractVaultRefsFromText(text) {
+    return [...new Set(Array.from(String(text || "").matchAll(/\[\[([^\]]+)\]\]/g), (m) => m[1].trim()).filter(Boolean))];
+  }
+
+  function collectChannelVaultRefs(msg) {
+    const refs = new Set(extractVaultRefsFromText(msg?.text));
+    if (msg?.reply_to_seq != null) {
+      const parentIdx = state.indexBySeq.get(msg.reply_to_seq);
+      if (parentIdx != null) {
+        for (const ref of extractVaultRefsFromText(state.messages[parentIdx]?.text)) refs.add(ref);
+      }
+    }
+    for (const note of state.composerVaultNotes) {
+      if (note?.slug) refs.add(note.slug);
+    }
+    return [...refs];
+  }
+
+  function buildMemoryProposalBar(msg, items, handoffSpec = null) {
+    if (msg?.seq == null || (!items.length && !handoffSpec)) return null;
     const channelId = msg.channel_id || state.activeChannelId;
     const key = memoryKey(channelId, msg.seq);
     const bar = document.createElement("div");
     bar.className = "bots-memory-proposal-bar";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "bots-btn bots-btn-secondary bots-btn-memory-save";
-    const saved = isMemorySeqSaved(channelId, msg.seq);
-    const saving = state.savingMemoryKeys.has(key);
-    btn.disabled = saved || saving;
-    if (saved) {
-      btn.dataset.saved = "true";
-      btn.textContent = t("bots.addedToMemory", "기억에 저장됨");
-    } else {
-      btn.textContent = t("bots.addToMemory", "기억에 추가");
-    }
-    if (saving) btn.setAttribute("aria-busy", "true");
-    btn.addEventListener("click", async (ev) => {
-      const targetBotId = msg.sender_id || state.activeBotId;
-      if (!targetBotId || isMemorySeqSaved(channelId, msg.seq) || state.savingMemoryKeys.has(key)) return;
-      state.savingMemoryKeys.add(key);
-      vlist.refreshNow();
-      try {
-        const docs = await invokePerson("bots_append_memory", {
-          bot_id: targetBotId,
-          channel_id: channelId,
-          heading: "## Active Decisions",
-          items,
-          source_seq: msg.seq,
-        }, ev);
-        recordSavedMemorySeq(channelId, msg.seq);
-        syncInspectorMemoryDocs(targetBotId, docs);
-      } catch (err) {
-        dom.compileInfo.textContent = plainError(err);
-      } finally {
-        state.savingMemoryKeys.delete(key);
-        vlist.refreshNow();
+    if (items.length) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bots-btn bots-btn-secondary bots-btn-memory-save";
+      const saved = isMemorySeqSaved(channelId, msg.seq);
+      const saving = state.savingMemoryKeys.has(key);
+      btn.disabled = saved || saving;
+      if (saved) {
+        btn.dataset.saved = "true";
+        btn.textContent = t("bots.addedToMemory", "기억에 저장됨");
+      } else {
+        btn.textContent = t("bots.addToMemory", "기억에 추가");
       }
-    });
-    bar.appendChild(btn);
+      if (saving) btn.setAttribute("aria-busy", "true");
+      btn.addEventListener("click", async (ev) => {
+        const targetBotId = msg.sender_id || state.activeBotId;
+        if (!targetBotId || isMemorySeqSaved(channelId, msg.seq) || state.savingMemoryKeys.has(key)) return;
+        state.savingMemoryKeys.add(key);
+        vlist.refreshNow();
+        try {
+          const docs = await invokePerson("bots_append_memory", {
+            bot_id: targetBotId,
+            channel_id: channelId,
+            heading: "## Active Decisions",
+            items,
+            source_seq: msg.seq,
+          }, ev);
+          recordSavedMemorySeq(channelId, msg.seq);
+          syncInspectorMemoryDocs(targetBotId, docs);
+        } catch (err) {
+          dom.compileInfo.textContent = plainError(err);
+        } finally {
+          state.savingMemoryKeys.delete(key);
+          vlist.refreshNow();
+        }
+      });
+      bar.appendChild(btn);
+    }
+    if (handoffSpec) {
+      const handoffBtn = document.createElement("button");
+      handoffBtn.type = "button";
+      handoffBtn.className = "bots-btn bots-btn-secondary bots-btn-ide-handoff";
+      const handedOff = state.handedOffIdeKeys.has(key);
+      const handingOff = state.handingOffIdeKeys.has(key);
+      handoffBtn.disabled = handedOff || handingOff;
+      if (handedOff) {
+        handoffBtn.dataset.handedOff = "true";
+        handoffBtn.textContent = t("bots.handedOffToIde", "IDE로 보냄");
+      } else {
+        handoffBtn.textContent = t("bots.handoffToIde", "IDE 작업으로 보내기");
+      }
+      if (handingOff) handoffBtn.setAttribute("aria-busy", "true");
+      handoffBtn.addEventListener("click", async (ev) => {
+        if (state.handedOffIdeKeys.has(key) || state.handingOffIdeKeys.has(key)) return;
+        state.handingOffIdeKeys.add(key);
+        vlist.refreshNow();
+        try {
+          const out = await invokePerson("bots_handoff_to_ide", {
+            channel_id: channelId,
+            source_seq: msg.seq,
+            title: handoffSpec.title,
+            conclusion: handoffSpec.conclusion,
+            next_items: handoffSpec.nextItems,
+            vault_notes: collectChannelVaultRefs(msg),
+          }, ev);
+          state.handedOffIdeKeys.add(key);
+          dom.compileInfo.textContent = t("bots.handedOffToIdeNotice", "IDE 작업으로 보냈습니다: {{title}}", {
+            title: out?.title || handoffSpec.title,
+          });
+        } catch (err) {
+          dom.compileInfo.textContent = plainError(err);
+        } finally {
+          state.handingOffIdeKeys.delete(key);
+          vlist.refreshNow();
+        }
+      });
+      bar.appendChild(handoffBtn);
+    }
     return bar;
   }
 
@@ -1343,7 +1423,13 @@
       dissent.append(label, ` ${parts.dissent}`);
     }
     const items = extractMemoryItems(parts.conclusion, parts.next);
-    const proposalBar = typeof msg === "object" && msg ? buildMemoryProposalBar(msg, items) : null;
+    const chId = typeof msg === "object" && msg ? (msg.channel_id || state.activeChannelId) : state.activeChannelId;
+    const handoffSpec = typeof msg === "object" && msg ? {
+      title: activeChannelInfo(chId)?.topic?.trim() || channelLabel(chId),
+      conclusion: parts.conclusion || parts.dissent || msg.text || "",
+      nextItems: extractMemoryItems(parts.next),
+    } : null;
+    const proposalBar = typeof msg === "object" && msg ? buildMemoryProposalBar(msg, items, handoffSpec) : null;
     host.className = "bots-conclusion-cells";
     host.replaceChildren(...[
       cell(t("bots.conclusionLabel", "결론"), parts.conclusion, dissent),
@@ -1595,7 +1681,12 @@
     host.setAttribute("aria-label", t("bots.resultTitle", "결과 카드"));
     const said = nothingLeft ? "" : parts.remaining;
     const items = extractMemoryItems(parts.result, parts.next);
-    const proposalBar = buildMemoryProposalBar(msg, items);
+    const chId = msg.channel_id || state.activeChannelId;
+    const proposalBar = buildMemoryProposalBar(msg, items, {
+      title: activeChannelInfo(chId)?.topic?.trim() || channelLabel(chId),
+      conclusion: parts.result || msg.text || "",
+      nextItems: extractMemoryItems(parts.next),
+    });
     host.replaceChildren(...[
       cell(t("bots.resultCellResult", "결과"), parts.result),
       cell(t("bots.resultCellWho", "누가 무엇을 했나"), parts.who),
@@ -2578,6 +2669,91 @@
     dom.roomProgress.hidden = false;
   }
 
+  function renderBackgroundIndicator() {
+    if (!dom.roomBgIndicator) return;
+    dom.roomBgIndicator.hidden = !Boolean(state.backgroundActiveByChannel.get(state.activeChannelId));
+  }
+
+  async function rehydrateActiveChannelSnapshot(channelId = state.activeChannelId) {
+    if (!channelId) return;
+    lastRehydrateAt = Date.now();
+    const snap = await invokeCmd("bots_active_turns_snapshot", { channel_id: channelId }).catch(() => null);
+    if (!snap || typeof snap !== "object" || state.activeChannelId !== channelId) return;
+
+    if (Array.isArray(snap.streams)) {
+      deleteChannelStreams(channelId);
+      for (const s of snap.streams) {
+        if (!s?.bot_id) continue;
+        const ch = s.channel_id || channelId;
+        if (s.mood) {
+          state.moods[s.bot_id] = s.mood;
+          if (isTurnMood(s.mood)) state.turnChannels.set(s.bot_id, ch);
+          else state.turnChannels.delete(s.bot_id);
+        }
+        state.liveStreams.set(streamKey(ch, s.bot_id), {
+          channelId: ch,
+          botId: s.bot_id,
+          text: s.live_text || "",
+          activity: s.activity || null,
+          activityTarget: s.activity_target || null,
+          rested: false,
+        });
+      }
+    }
+
+    if ("discussion_progress" in snap) {
+      const dp = snap.discussion_progress;
+      if (dp?.discussion_phase && !["done", "stopped"].includes(dp.discussion_phase)) {
+        state.discussionProgressByChannel.set(channelId, {
+          phase: dp.discussion_phase,
+          completed: dp.discussion_completed ?? 0,
+          total: dp.discussion_total ?? 0,
+          activeBotIds: dp.active_bot_ids ?? [],
+        });
+      } else {
+        state.discussionProgressByChannel.delete(channelId);
+      }
+    }
+
+    if (Array.isArray(snap.pending_approvals)) {
+      const others = state.approvals.filter((a) => (a.channel_id || "ch-main") !== channelId);
+      state.approvals = [...others, ...snap.pending_approvals];
+    }
+
+    if ("background_active" in snap) {
+      state.backgroundActiveByChannel.set(channelId, Boolean(snap.background_active));
+    }
+
+    if (!document.hidden) {
+      syncLiveStreamBanner();
+      renderDiscussionProgress();
+      renderBackgroundIndicator();
+      renderApprovals();
+      renderBotsRail();
+      renderStageBanner();
+      syncSendButtonState();
+    } else {
+      state.dirtyWhileHidden = true;
+    }
+  }
+
+  function scheduleRehydrateActiveChannel(channelId = state.activeChannelId) {
+    if (!channelId) return;
+    if (rehydrateDebounceTimer) {
+      clearTimeout(rehydrateDebounceTimer);
+      rehydrateDebounceTimer = null;
+    }
+    const elapsed = Date.now() - lastRehydrateAt;
+    if (elapsed >= 120) {
+      void rehydrateActiveChannelSnapshot(channelId);
+      return;
+    }
+    rehydrateDebounceTimer = setTimeout(() => {
+      rehydrateDebounceTimer = null;
+      if (!document.hidden) void rehydrateActiveChannelSnapshot(state.activeChannelId);
+    }, 120);
+  }
+
   function formatRollupUsd(value) {
     if (!Number.isFinite(value)) return "";
     return value > 0 && value < 0.01 ? value.toFixed(4) : value.toFixed(2);
@@ -2697,6 +2873,7 @@
     renderWorkspaceChip();
     renderRoomUsageRollup();
     renderDiscussionProgress();
+    renderBackgroundIndicator();
     const room = state.rooms.get(state.activeChannelId);
     const members = roomMembers();
     const sig = [state.activeChannelId, room?.topic ?? "", document.documentElement.lang,
@@ -2990,6 +3167,7 @@
     }
     state.usageRollupByChannel.delete(channelId);
     state.undoRewindChannels.delete(channelId);
+    state.backgroundActiveByChannel.delete(channelId);
     clearChannelStream(channelId);
     if (state.editingHumanMsg?.channelId === channelId) state.editingHumanMsg = null;
     if (channelId === pendingClearRoomId) {
@@ -3010,6 +3188,7 @@
         vlist.setItems([]);
         renderTranscriptEmpty();
         renderDiscussionProgress();
+        renderBackgroundIndicator();
         renderFailedTurnStrip();
         renderUndoRewindBar();
         renderRoomUsageRollup(channelId);
@@ -3192,6 +3371,7 @@
     state.failedTurnsByChannel.delete(channelId);
     state.usageRollupByChannel.delete(channelId);
     state.undoRewindChannels.delete(channelId);
+    state.backgroundActiveByChannel.delete(channelId);
     state.roundActions.delete(channelId);
     state.sendingTurns.delete(channelId);
     deleteChannelStreams(channelId);
@@ -3207,6 +3387,7 @@
       closeRewindPanel();
       syncLiveStreamBanner();
       renderDiscussionProgress();
+      renderBackgroundIndicator();
       renderFailedTurnStrip();
       renderUndoRewindBar();
     }
@@ -3323,6 +3504,7 @@
     state.unread.delete(channelId);
     syncLiveStreamBanner();
     renderDiscussionProgress();
+    renderBackgroundIndicator();
     renderFailedTurnStrip();
     renderUndoRewindBar();
     renderChannels();
@@ -3332,6 +3514,7 @@
     void refreshWorkspaceContext(channelId);
     void refreshChannelUsageRollup(channelId);
     await loadChannelTranscript(channelId);
+    void rehydrateActiveChannelSnapshot(channelId);
   }
 
   function botAccountDisplay(bot) {
@@ -3997,41 +4180,137 @@
       : t("bots.attachFilesTitleNoCap", "작업 공간 파일을 맥락으로 첨부합니다");
   }
 
-  function renderComposerAttachments() {
-    if (!dom.composerAttachments) return;
-    paintAttachFilesTitle();
-    const list = state.composerAttachments;
+  function attachmentDedupeKey(att) {
+    return att?.stored_rel_path || att?.path || "";
+  }
+
+  function addComposerAttachment(att) {
+    const key = attachmentDedupeKey(att);
+    if (!key) return false;
+    if (state.composerAttachments.some((item) => attachmentDedupeKey(item) === key)) return false;
     const limit = composerAttachmentLimit();
-    dom.composerAttachments.hidden = list.length === 0;
-    if (dom.btnAttachFiles) dom.btnAttachFiles.disabled = limit !== null && list.length >= limit;
-    if (!list.length) {
-      dom.composerAttachments.replaceChildren();
+    if (limit !== null && state.composerAttachments.length >= limit) {
+      dom.compileInfo.textContent = t("bots.attachmentLimitReached", "첨부는 최대 {{max}}개까지 넣을 수 있습니다.", {
+        max: limit,
+      });
+      return false;
+    }
+    state.composerAttachments.push(att);
+    return true;
+  }
+
+  function loadAttachmentPreview(imgEl, channelId, relPath) {
+    if (!imgEl || !relPath) return;
+    const ch = channelId || state.activeChannelId;
+    const cacheKey = `${ch}:${relPath}`;
+    if (attachmentPreviewCache.has(cacheKey)) {
+      imgEl.src = attachmentPreviewCache.get(cacheKey);
       return;
     }
-    const frag = document.createDocumentFragment();
-    for (const att of list) {
-      const chip = document.createElement("span");
-      chip.className = "bots-attachment-chip";
-      chip.setAttribute("role", "listitem");
-      const name = document.createElement("span");
-      name.className = "bots-attachment-name";
-      const label = formatAttachmentLabel(att);
-      name.textContent = label;
-      if (att.path && att.path !== label) name.title = att.path;
-      chip.appendChild(name);
-      if (att.truncated) {
-        const trunc = document.createElement("span");
-        trunc.className = "bots-attachment-trunc";
-        trunc.textContent = t("bots.attachmentTruncated", "일부만 포함됨");
-        chip.appendChild(trunc);
+    let req = attachmentPreviewInflight.get(cacheKey);
+    if (!req) {
+      req = invokeCmd("bots_read_attachment_preview", {
+        channel_id: ch,
+        rel_path: relPath,
+      }).then((dataUrl) => {
+        if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
+          attachmentPreviewCache.set(cacheKey, dataUrl);
+          return dataUrl;
+        }
+        return "";
+      }).catch(() => "").finally(() => {
+        attachmentPreviewInflight.delete(cacheKey);
+      });
+      attachmentPreviewInflight.set(cacheKey, req);
+    }
+    void req.then((url) => {
+      if (url) imgEl.src = url;
+    });
+  }
+
+  function buildAttachmentChip(att, { removable = false, channelId = state.activeChannelId } = {}) {
+    const chip = document.createElement("span");
+    chip.className = removable ? "bots-attachment-chip" : "bots-msg-attachment-chip";
+    if (removable) chip.setAttribute("role", "listitem");
+    const label = formatAttachmentLabel(att);
+    if (att?.is_image === true) {
+      chip.classList.add("is-image");
+      const thumb = document.createElement("img");
+      thumb.className = "bots-attachment-thumb";
+      thumb.alt = label || "image";
+      if (att.stored_rel_path) {
+        loadAttachmentPreview(thumb, channelId, att.stored_rel_path);
+      } else if (typeof att.preview_url === "string" && att.preview_url.startsWith("data:")) {
+        thumb.src = att.preview_url;
       }
+      chip.appendChild(thumb);
+    }
+    const name = document.createElement("span");
+    name.className = "bots-attachment-name";
+    name.textContent = label;
+    if (att?.path && att.path !== label) name.title = att.path;
+    chip.appendChild(name);
+    if (att?.is_image === true && att.width != null && att.height != null) {
+      const dims = document.createElement("span");
+      dims.className = "bots-attachment-dims";
+      dims.textContent = `${att.width}×${att.height}`;
+      chip.appendChild(dims);
+    }
+    if (att?.truncated) {
+      const trunc = document.createElement("span");
+      trunc.className = removable ? "bots-attachment-trunc" : "bots-msg-attachment-trunc";
+      trunc.textContent = t("bots.attachmentTruncated", "일부만 포함됨");
+      chip.appendChild(trunc);
+    }
+    if (removable) {
+      const key = attachmentDedupeKey(att);
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "bots-attachment-remove";
       remove.textContent = "×";
       remove.setAttribute("aria-label", t("bots.removeAttachment", "{{name}} 첨부 제거", { name: label }));
       remove.addEventListener("click", () => {
-        state.composerAttachments = state.composerAttachments.filter((item) => item.path !== att.path);
+        state.composerAttachments = state.composerAttachments.filter((item) => attachmentDedupeKey(item) !== key);
+        renderComposerAttachments();
+        syncSendButtonState();
+      });
+      chip.appendChild(remove);
+    }
+    return chip;
+  }
+
+  function renderComposerAttachments() {
+    if (!dom.composerAttachments) return;
+    paintAttachFilesTitle();
+    const list = state.composerAttachments;
+    const vaultNotes = state.composerVaultNotes;
+    const limit = composerAttachmentLimit();
+    dom.composerAttachments.hidden = list.length === 0 && vaultNotes.length === 0;
+    if (dom.btnAttachFiles) dom.btnAttachFiles.disabled = limit !== null && list.length >= limit;
+    if (!list.length && !vaultNotes.length) {
+      dom.composerAttachments.replaceChildren();
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const att of list) {
+      frag.appendChild(buildAttachmentChip(att, { removable: true, channelId: state.activeChannelId }));
+    }
+    for (const note of vaultNotes) {
+      const chip = document.createElement("span");
+      chip.className = "bots-vault-chip";
+      chip.setAttribute("role", "listitem");
+      chip.dataset.vaultSlug = note.slug;
+      const name = document.createElement("span");
+      name.className = "bots-attachment-name";
+      name.textContent = `[[${note.slug}]]${note.title && note.title !== note.slug ? ` · ${note.title}` : ""}`;
+      chip.appendChild(name);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "bots-attachment-remove";
+      remove.textContent = "×";
+      remove.setAttribute("aria-label", t("bots.removeVaultNote", "{{name}} 볼트 참고 제거", { name: note.title || note.slug }));
+      remove.addEventListener("click", () => {
+        state.composerVaultNotes = state.composerVaultNotes.filter((item) => item.slug !== note.slug);
         renderComposerAttachments();
         syncSendButtonState();
       });
@@ -4039,6 +4318,78 @@
       frag.appendChild(chip);
     }
     dom.composerAttachments.replaceChildren(frag);
+  }
+
+  function setVaultPickerOpen(open) {
+    if (!dom.vaultPickerPopover || !dom.btnAttachVault) return;
+    const next = Boolean(open);
+    dom.vaultPickerPopover.hidden = !next;
+    dom.btnAttachVault.setAttribute("aria-expanded", String(next));
+    if (next) {
+      dom.vaultSearchInput?.focus();
+      void runVaultSearch(dom.vaultSearchInput?.value || "");
+    }
+  }
+
+  async function runVaultSearch(query = "") {
+    if (!dom.vaultSearchResults || !dom.vaultSearchEmpty) return;
+    const seq = ++vaultSearchSeq;
+    try {
+      const matches = await invokeCmd("bots_search_vault", {
+        query: String(query || "").trim(),
+        limit: 8,
+      });
+      if (seq !== vaultSearchSeq) return;
+      const rows = Array.isArray(matches) ? matches : [];
+      dom.vaultSearchEmpty.hidden = rows.length > 0;
+      const frag = document.createDocumentFragment();
+      for (const row of rows) {
+        if (!row?.slug) continue;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "bots-vault-result";
+        btn.setAttribute("role", "option");
+        btn.dataset.vaultSlug = row.slug;
+        const head = document.createElement("span");
+        head.className = "bots-vault-result-head";
+        const title = document.createElement("span");
+        title.className = "bots-vault-result-title";
+        title.textContent = row.title || row.slug;
+        const slug = document.createElement("span");
+        slug.className = "bots-vault-result-slug";
+        slug.textContent = `[[${row.slug}]]`;
+        head.append(title, slug);
+        btn.appendChild(head);
+        if (row.snippet) {
+          const snippet = document.createElement("span");
+          snippet.className = "bots-vault-result-snippet";
+          snippet.textContent = row.snippet;
+          btn.appendChild(snippet);
+        }
+        btn.addEventListener("click", () => {
+          if (!state.composerVaultNotes.some((n) => n.slug === row.slug)) {
+            if (state.composerVaultNotes.length >= MAX_COMPOSER_VAULT_NOTES) {
+              dom.compileInfo.textContent = t("bots.vaultLimitReached", "볼트 노트는 최대 {{max}}개까지 참고할 수 있습니다.", {
+                max: MAX_COMPOSER_VAULT_NOTES,
+              });
+            } else {
+              state.composerVaultNotes.push({ slug: row.slug, title: row.title || row.slug });
+              renderComposerAttachments();
+              syncSendButtonState();
+            }
+          }
+          setVaultPickerOpen(false);
+          dom.composerInput?.focus();
+        });
+        frag.appendChild(btn);
+      }
+      dom.vaultSearchResults.replaceChildren(frag);
+    } catch (err) {
+      if (seq !== vaultSearchSeq) return;
+      dom.vaultSearchResults.replaceChildren();
+      dom.vaultSearchEmpty.hidden = false;
+      dom.compileInfo.textContent = plainError(err);
+    }
   }
 
   function renderFailedTurnStrip() {
@@ -4538,6 +4889,68 @@
     paintEndpointKey();
   }
 
+  function isBackupProvider(provider) {
+    return provider === "claude" || provider === "codex";
+  }
+
+  function renderModalBackupAccounts() {
+    if (!dom.botBackupAccountsWrap || !dom.botBackupAccountsList) return;
+    const provider = dom.formProvider.value;
+    const accounts = state.accounts.filter((a) => a.provider === provider && a.id !== "" && !a.is_system);
+    if (!isBackupProvider(provider) || accounts.length < 2) {
+      dom.botBackupAccountsWrap.hidden = true;
+      dom.botBackupAccountsList.replaceChildren();
+      modalBackupAccountIds = [];
+      return;
+    }
+    const primaryId = dom.formAccount.value || activeIdeAccount(accounts)?.id || "";
+    const candidates = accounts.filter((a) => a.id !== primaryId);
+    if (!candidates.length) {
+      dom.botBackupAccountsWrap.hidden = true;
+      dom.botBackupAccountsList.replaceChildren();
+      modalBackupAccountIds = [];
+      return;
+    }
+    const candidateIds = new Set(candidates.map((a) => a.id));
+    modalBackupAccountIds = modalBackupAccountIds.filter((id) => candidateIds.has(id)).slice(0, MAX_BACKUP_ACCOUNTS);
+    const atLimit = modalBackupAccountIds.length >= MAX_BACKUP_ACCOUNTS;
+    const frag = document.createDocumentFragment();
+    for (const account of candidates) {
+      const checked = modalBackupAccountIds.includes(account.id);
+      const disabled = !checked && atLimit;
+      const row = document.createElement("label");
+      row.className = disabled ? "bots-backup-option is-disabled" : "bots-backup-option";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.value = account.id;
+      checkbox.checked = checked;
+      checkbox.disabled = disabled;
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) {
+          if (!modalBackupAccountIds.includes(account.id) && modalBackupAccountIds.length < MAX_BACKUP_ACCOUNTS) {
+            modalBackupAccountIds.push(account.id);
+          }
+        } else {
+          modalBackupAccountIds = modalBackupAccountIds.filter((id) => id !== account.id);
+        }
+        modalTouched.add("backupAccounts");
+        renderModalBackupAccounts();
+      });
+      const text = document.createElement("span");
+      text.textContent = accountOptionLabel(account);
+      row.append(checkbox, text);
+      frag.appendChild(row);
+    }
+    dom.botBackupAccountsList.replaceChildren(frag);
+    dom.botBackupAccountsWrap.hidden = false;
+  }
+
+  function failoverAccountName(accountId) {
+    if (!accountId) return "";
+    const acc = state.accounts.find((a) => a.id === accountId);
+    return acc ? accountLabel(acc, { withId: false }) : accountId;
+  }
+
   function refreshModalCascade({ model = dom.formModel.value, effort = dom.formEffort.value, acpAgentId = modalAcpAgentId } = {}) {
     const provider = dom.formProvider.value;
     const meta = providerMeta(provider);
@@ -4546,6 +4959,7 @@
     paintEndpointFields(endpoint, isAcp);
     if (endpoint) {
       dom.modalWireHint.textContent = "";
+      renderModalBackupAccounts();
       return;
     }
     dom.formEffortField.hidden = meta ? !meta.supports_effort : isAcp;
@@ -4602,6 +5016,7 @@
     dom.formModel.replaceChildren(...modelOptions);
     if (modelOptions.some((opt) => opt.value === model)) dom.formModel.value = model;
     refreshEffortOptions(effort);
+    renderModalBackupAccounts();
   }
 
   function updateModalAvatar() {
@@ -4846,6 +5261,7 @@
       summary: dom.formSummary.value,
       provider: dom.formProvider.value,
       account: dom.formAccount.value,
+      backupAccounts: [...modalBackupAccountIds],
       acpAgent: dom.formAcpAgent?.value || "",
       model: dom.formModel.value,
       effort: dom.formEffortField.hidden ? "" : dom.formEffort.value,
@@ -4876,6 +5292,7 @@
     modalTouched = new Set();
     modalAccountId = bot?.binding.account_id ?? "";
     modalAcpAgentId = bot?.binding?.acp_agent_id ?? bot?.acp_agent_id ?? preset?.acpAgentId ?? "";
+    modalBackupAccountIds = Array.isArray(bot?.binding?.backup_account_ids) ? [...bot.binding.backup_account_ids] : [];
     modalSavedApiId = "";
     savedApiKeyProbes = new Map();
     modalLoadedDocs = null;
@@ -4940,6 +5357,8 @@
           void invokeCmd("cancel_folder_panel").catch(() => {});
         }
         dom.formEndpointKey.value = "";
+        modalBackupAccountIds = [];
+        renderModalBackupAccounts();
         modalSavedApiId = "";
         modalLoadedDocs = null;
         modalInitialRoleMd = "";
@@ -5268,6 +5687,14 @@
           setPendingRelay(ev.channel_id, null);
           if (ev.kind === "relay_discarded") setDiscardedRelay(ev.channel_id, ev.discarded_relay_peers, ev.reason);
         }
+        if (ev.kind === "account_failover") {
+          if (!ev.channel_id || ev.channel_id === state.activeChannelId) {
+            const from = failoverAccountName(ev.from_account);
+            const to = failoverAccountName(ev.to_account);
+            dom.compileInfo.textContent = t("bots.accountFailoverNotice", "계정 전환됨: {{from}} → {{to}}", { from, to });
+          }
+          continue;
+        }
         if (ev.kind === "discussion_progress" && ev.channel_id) {
           if (ev.discussion_phase === "done" || ev.discussion_phase === "stopped") {
             state.discussionProgressByChannel.delete(ev.channel_id);
@@ -5432,6 +5859,7 @@
         vlist.setItems(state.messages, { scrollToBottom: false });
         syncLiveStreamBanner();
         renderDiscussionProgress();
+        renderBackgroundIndicator();
         renderFailedTurnStrip();
         renderBotsRail();
         renderChannels();
@@ -5440,9 +5868,40 @@
         syncSendButtonState();
         renderQueueTray();
       }
+      scheduleRehydrateActiveChannel(state.activeChannelId);
+    });
+    window.addEventListener("focus", () => {
+      if (!document.hidden) scheduleRehydrateActiveChannel(state.activeChannelId);
     });
     window.addEventListener("pagehide", () => {
       vlist.destroy();
+    });
+
+    dom.btnAttachVault?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      setVaultPickerOpen(Boolean(dom.vaultPickerPopover?.hidden));
+    });
+    dom.vaultSearchInput?.addEventListener("input", () => {
+      if (vaultSearchTimer) clearTimeout(vaultSearchTimer);
+      vaultSearchTimer = setTimeout(() => {
+        vaultSearchTimer = null;
+        void runVaultSearch(dom.vaultSearchInput.value);
+      }, 80);
+    });
+    dom.vaultPickerPopover?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setVaultPickerOpen(false);
+        dom.btnAttachVault?.focus();
+      }
+    });
+    document.addEventListener("click", (ev) => {
+      if (!dom.vaultPickerPopover || dom.vaultPickerPopover.hidden) return;
+      const target = ev.target;
+      if (target instanceof Node && !dom.vaultPickerPopover.contains(target) && target !== dom.btnAttachVault && !dom.btnAttachVault?.contains(target)) {
+        setVaultPickerOpen(false);
+      }
     });
 
     dom.btnAttachFiles?.addEventListener("click", async (ev) => {
@@ -5452,10 +5911,9 @@
         if (!Array.isArray(picked) || !picked.length) return;
         const limit = composerAttachmentLimit();
         for (const file of picked) {
-          if (!file?.path) continue;
-          if (state.composerAttachments.some((item) => item.path === file.path)) continue;
-          if (limit !== null && state.composerAttachments.length >= limit) break;
-          state.composerAttachments.push(file);
+          if (!addComposerAttachment(file)) {
+            if (limit !== null && state.composerAttachments.length >= limit) break;
+          }
         }
         renderComposerAttachments();
         syncSendButtonState();
@@ -5626,16 +6084,26 @@
       state.sendingTurns.set(targetChannelId, turn);
       if (bot.id !== state.activeBotId) void selectBot(bot.id);
       const savedAttachments = fromOverride ? [] : [...state.composerAttachments];
-      const pickedAttachments = savedAttachments.slice(0, 3);
+      const savedVaultNotes = fromOverride ? [] : [...state.composerVaultNotes];
+      const pickedAttachments = savedAttachments.slice(0, MAX_COMPOSER_ATTACHMENTS);
+      const vaultPrefix = savedVaultNotes.map((note) => `[[${note.slug}]]`).join(" ");
+      const sendText = vaultPrefix ? `${vaultPrefix}\n${text}` : text;
       const attachmentsArg = pickedAttachments.map((att) => ({
         path: att.path,
         ...(att.line_start != null ? { line_start: att.line_start } : {}),
         ...(att.line_end != null ? { line_end: att.line_end } : {}),
+        ...(att.stored_rel_path ? { stored_rel_path: att.stored_rel_path } : {}),
+        ...(att.mime_type ? { mime_type: att.mime_type } : {}),
+        ...(att.is_image ? { is_image: true } : {}),
+        ...(att.width != null ? { width: att.width } : {}),
+        ...(att.height != null ? { height: att.height } : {}),
       }));
       if (!fromOverride) {
         dom.composerInput.value = "";
         state.composerAttachments = [];
+        state.composerVaultNotes = [];
         renderComposerAttachments();
+        setVaultPickerOpen(false);
         closeMentionPopup();
       }
       const optimisticMsg = {
@@ -5644,12 +6112,17 @@
         channel_id: targetChannelId,
         sender_id: "person",
         kind: "human",
-        text,
+        text: sendText,
         ...(pickedAttachments.length ? {
           attachments: pickedAttachments.map((att) => ({
             display_path: att.display_path || att.path,
             line_start: att.line_start ?? null,
             line_end: att.line_end ?? null,
+            stored_rel_path: att.stored_rel_path ?? null,
+            mime_type: att.mime_type ?? null,
+            is_image: Boolean(att.is_image),
+            width: att.width ?? null,
+            height: att.height ?? null,
             byte_len: att.byte_len ?? 0,
             truncated: Boolean(att.truncated),
           })),
@@ -5670,7 +6143,7 @@
           {
             channel_id: targetChannelId,
             bot_id: bot.id,
-            text,
+            text: sendText,
             discuss: Boolean(discuss),
             ...(attachmentsArg.length ? { attachments: attachmentsArg } : {}),
           },
@@ -5717,8 +6190,9 @@
           });
           if (state.activeChannelId === targetChannelId) renderFailedTurnStrip();
           if (isActiveTarget()) {
-            if (dom.composerInput.value === "" && savedAttachments.length && !state.composerAttachments.length) {
-              state.composerAttachments = savedAttachments;
+            if (dom.composerInput.value === "" && ((savedAttachments.length && !state.composerAttachments.length) || (savedVaultNotes.length && !state.composerVaultNotes.length))) {
+              if (savedAttachments.length && !state.composerAttachments.length) state.composerAttachments = savedAttachments;
+              if (savedVaultNotes.length && !state.composerVaultNotes.length) state.composerVaultNotes = savedVaultNotes;
               renderComposerAttachments();
             }
             restoreFailedDraft();
@@ -5740,6 +6214,56 @@
       if (!ev.isComposing) {
         renderMentionPopup();
         syncSendButtonState();
+      }
+    });
+    dom.composerInput.addEventListener("paste", async (ev) => {
+      const items = Array.from(ev.clipboardData?.items || []);
+      const hasImage = items.some((item) => item?.type?.startsWith("image/"));
+      if (!hasImage) return;
+      ev.preventDefault();
+      if (ev.isTrusted === false && window.__ALLOW_SYNTHETIC_TESTS__ !== true) return;
+      try {
+        const staged = await invokePerson("bots_paste_clipboard_image", { channel_id: state.activeChannelId }, ev);
+        if (staged && addComposerAttachment(staged)) {
+          renderComposerAttachments();
+          syncSendButtonState();
+        }
+      } catch (err) {
+        dom.compileInfo.textContent = plainError(err);
+      }
+    });
+    dom.composerForm.addEventListener("dragover", (ev) => {
+      const types = Array.from(ev.dataTransfer?.types || []);
+      if (!types.includes("Files") && !(ev.dataTransfer?.files?.length)) return;
+      ev.preventDefault();
+      dom.composerForm.classList.add("is-dragover");
+    });
+    dom.composerForm.addEventListener("dragleave", (ev) => {
+      if (!ev.relatedTarget || !dom.composerForm.contains(ev.relatedTarget)) {
+        dom.composerForm.classList.remove("is-dragover");
+      }
+    });
+    dom.composerForm.addEventListener("drop", async (ev) => {
+      dom.composerForm.classList.remove("is-dragover");
+      const files = Array.from(ev.dataTransfer?.files || []);
+      const paths = files.map((f) => f.path).filter(Boolean);
+      if (!files.length && !paths.length) return;
+      ev.preventDefault();
+      if (ev.isTrusted === false && window.__ALLOW_SYNTHETIC_TESTS__ !== true) return;
+      if (!paths.length) return;
+      try {
+        const staged = await invokePerson("bots_stage_dropped_files", { channel_id: state.activeChannelId, paths }, ev);
+        if (Array.isArray(staged)) {
+          for (const item of staged) {
+            if (!addComposerAttachment(item)) {
+              if (state.composerAttachments.length >= MAX_COMPOSER_ATTACHMENTS) break;
+            }
+          }
+          renderComposerAttachments();
+          syncSendButtonState();
+        }
+      } catch (err) {
+        dom.compileInfo.textContent = plainError(err);
       }
     });
     dom.composerInput.addEventListener("click", () => renderMentionPopup());
@@ -5838,6 +6362,7 @@
       modalTouched.add("account");
       modalAccountId = dom.formAccount.value;
       renderModalAccountStatus();
+      renderModalBackupAccounts();
     });
     dom.formModel.addEventListener("change", () => {
       modalTouched.add("model");
@@ -5864,6 +6389,9 @@
         return;
       }
       const endpointModel = dom.formEndpointModel.value.trim();
+      const existingBot = state.editingBotId ? state.registry.bots.find((b) => b.id === state.editingBotId) : null;
+      const includeBackups = isBackupProvider(dom.formProvider.value)
+        && (modalBackupAccountIds.length > 0 || Array.isArray(existingBot?.binding?.backup_account_ids));
       const draft = {
         id: dom.formId.value.trim(),
         name,
@@ -5888,6 +6416,7 @@
               account_id: dom.formAccount.value || null,
               model: dom.formModel.value,
               effort: dom.formEffortField.hidden ? null : dom.formEffort.value || null,
+              ...(includeBackups ? { backup_account_ids: [...modalBackupAccountIds] } : {}),
             },
         workspace_path: endpoint ? null : dom.formWorkspacePath?.value.trim() || null,
         ...(isAcp ? { acp_agent_id: acpAgentId } : {}),
@@ -6300,6 +6829,7 @@
     vlist.clearCache();
     vlist.refreshNow();
     renderComposerAttachments();
+    renderBackgroundIndicator();
     renderFailedTurnStrip();
     for (const slot of dom.liveStreamBanner?.children || []) slot._liveShell = "";
     syncLiveStreamBanner();
@@ -6343,8 +6873,12 @@
     paintAttachFilesTitle();
     state.savedMemoryKeys.clear();
     state.savingMemoryKeys.clear();
+    state.handedOffIdeKeys.clear();
+    state.handingOffIdeKeys.clear();
+    state.backgroundActiveByChannel.clear();
     state.usageRollupByChannel.clear();
     state.undoRewindChannels.clear();
+    state.composerVaultNotes = [];
     state.editingHumanMsg = null;
     pendingRewind = null;
     state.registry = snap.registry || { schema_version: 1, bots: [] };
@@ -6386,6 +6920,7 @@
     else renderBotsRail();
     void refreshWorkspaceContext(state.activeChannelId);
     void refreshChannelUsageRollup(state.activeChannelId);
+    void rehydrateActiveChannelSnapshot(state.activeChannelId);
     if (sharedContextQueued) void refreshSharedContext();
 
     window.__BOTS_DEBUG__ = {

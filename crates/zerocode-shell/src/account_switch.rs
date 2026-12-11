@@ -368,6 +368,83 @@ impl SwitchDoors for WindowDoors<'_> {
     }
 }
 
+/// Returns account IDs currently held by live IDE workers that must not have
+/// the shared runtime home rotated underneath them during Bot failover.
+pub(crate) fn blocked_ide_worker_accounts(
+    state: &AppState,
+    provider: zerocode_core::bots::BotProvider,
+) -> Vec<String> {
+    let mut blocked = Vec::new();
+    if provider == zerocode_core::bots::BotProvider::Claude {
+        let seated = crate::orchestration::claude_workers_seated();
+        if !seated.is_empty() {
+            let pane_accounts = state.pane_accounts();
+            for seat in &seated {
+                if let Some(login) = pane_accounts.get(&seat.term)
+                    && !blocked.contains(&login.account)
+                {
+                    blocked.push(login.account.clone());
+                }
+            }
+            drop(pane_accounts);
+            let store = accounts::read_store(state.config_root());
+            if let Some(active) = zerocode_core::active_account(&store.accounts, &store.selection)
+                && !blocked.contains(&active.id)
+            {
+                blocked.push(active.id.clone());
+            }
+        }
+    }
+    blocked
+}
+
+/// Rotates the shared runtime home to an opt-in backup account for a Bot turn
+/// under [`SWITCH_LINE`], refusing if an active IDE worker holds the home.
+pub(crate) fn failover_for_bot(
+    state: &AppState,
+    provider: zerocode_core::bots::BotProvider,
+    to_account: &str,
+) -> Result<(), String> {
+    let _line = match SWITCH_LINE.try_lock() {
+        Ok(line) => line,
+        Err(std::sync::TryLockError::Poisoned(line)) => line.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err("account_switch_in_flight".to_string());
+        }
+    };
+    match provider {
+        zerocode_core::bots::BotProvider::Claude => {
+            if !crate::orchestration::claude_workers_seated().is_empty() {
+                return Err("ide_worker_active".to_string());
+            }
+            let program = claude_program()
+                .ok_or_else(|| "claude CLI is not installed on this machine".to_string())?;
+            accounts::select_account(state.config_root(), &program, to_account).map(|_| ())?;
+            announce_account_switch(state, zerocode_core::account::Provider::Anthropic);
+            Ok(())
+        }
+        zerocode_core::bots::BotProvider::Codex => {
+            let store = codex_accounts::read_store(state.config_root());
+            if !store
+                .accounts
+                .iter()
+                .any(|account| account.id == to_account)
+            {
+                return Err(format!("backup codex account `{to_account}` not found"));
+            }
+            codex_accounts::select_account(
+                state.config_root(),
+                state.local_data_root(),
+                Some(to_account),
+            )
+            .map(|_| ())?;
+            announce_account_switch(state, zerocode_core::account::Provider::OpenAi);
+            Ok(())
+        }
+        _ => Err("backup_accounts_unsupported_for_provider".to_string()),
+    }
+}
+
 /// The conversation a Claude pane is in and what it runs right now, read
 /// off its own transcript — the authoritative current values, including a
 /// person's `/model`, `/effort` and Shift+Tab inside the pane (astra B4),

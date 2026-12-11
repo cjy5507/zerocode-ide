@@ -7,6 +7,8 @@ use super::support::{block_after, strip_comments, strip_rust_comments};
 
 const BOTS_CMD: &str = include_str!("../../src/cmd/bots.rs");
 const BOTS_USAGE: &str = include_str!("../../src/bots_usage.rs");
+const BOTS_ATTACHMENTS: &str = include_str!("../../src/bots_attachments.rs");
+const BOTS_BRIDGE: &str = include_str!("../../src/bots_bridge.rs");
 const BOTS_RUNTIME: &str = include_str!("../../src/bots_runtime.rs");
 const BOTS_STORE: &str = include_str!("../../src/bots_store.rs");
 const BOTS_ZO_ENDPOINT: &str = include_str!("../../src/bots_zo_endpoint.rs");
@@ -70,17 +72,22 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_append_memory",
     "bots_retry_turn",
     "bots_pick_context_files",
+    "bots_paste_clipboard_image",
+    "bots_stage_dropped_files",
+    "bots_handoff_to_ide",
 ];
 
-/// `cmd/bots.rs` and `bots_usage.rs` as they ship: tests and prose cut away, strings kept.
+/// `cmd/bots.rs`, `bots_usage.rs`, `bots_attachments.rs`, and `bots_bridge.rs` as they ship: tests and prose cut away, strings kept.
 fn shipped_bots_cmd() -> String {
     let shipped = BOTS_CMD
         .split_once("#[cfg(test)]")
         .map_or(BOTS_CMD, |(head, _)| head);
     format!(
-        "{}\n{}",
+        "{}\n{}\n{}\n{}",
         strip_rust_comments(shipped),
-        shipped_source(BOTS_USAGE)
+        shipped_source(BOTS_USAGE),
+        shipped_source(BOTS_ATTACHMENTS),
+        shipped_source(BOTS_BRIDGE),
     )
 }
 
@@ -131,7 +138,12 @@ fn hex_colours(source: &str) -> Vec<&str> {
 
 #[test]
 fn person_only_bots_commands_carry_hand_and_check_person() {
-    let code = code_only(BOTS_CMD);
+    let code = format!(
+        "{}\n{}\n{}",
+        code_only(BOTS_CMD),
+        code_only(BOTS_ATTACHMENTS),
+        code_only(BOTS_BRIDGE),
+    );
     let person_only = block_after(
         SELF_SURFACE,
         "pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[",
@@ -1149,17 +1161,23 @@ fn bots_window_words_come_from_the_shell_catalogs() {
 #[test]
 fn all_bots_tauri_commands_use_snake_case_ipc_args() {
     let mut attrs = 0_usize;
-    for line in BOTS_CMD.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("#[tauri::command") {
-            attrs += 1;
-            assert!(
-                trimmed.contains(r#"rename_all = "snake_case""#),
-                "every #[tauri::command] in cmd/bots.rs must use rename_all = \"snake_case\": found `{trimmed}`"
-            );
+    for (name, src) in [
+        ("cmd/bots.rs", BOTS_CMD),
+        ("bots_attachments.rs", BOTS_ATTACHMENTS),
+        ("bots_bridge.rs", BOTS_BRIDGE),
+    ] {
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("#[tauri::command") {
+                attrs += 1;
+                assert!(
+                    trimmed.contains(r#"rename_all = "snake_case""#),
+                    "every #[tauri::command] in {name} must use rename_all = \"snake_case\": found `{trimmed}`"
+                );
+            }
         }
     }
-    assert!(attrs >= 15, "expected all bots commands to be checked");
+    assert!(attrs >= 20, "expected all bots commands to be checked");
 }
 
 #[test]
@@ -2172,6 +2190,85 @@ fn bots_v3_phase1_acp_agy_stream_and_usage_contracts() {
         "bots_rewind_channel",
         "bots_undo_rewind_channel",
         "bots_channel_usage_rollup",
+    ] {
+        assert!(
+            main.contains(command),
+            "`{command}` must be registered in main.rs"
+        );
+    }
+}
+
+#[test]
+fn bots_v3_phase2_failover_attachments_bridge_and_remote_contracts() {
+    for (name, src) in [
+        ("bots_attachments.rs", BOTS_ATTACHMENTS),
+        ("bots_bridge.rs", BOTS_BRIDGE),
+    ] {
+        assert!(
+            !src.chars().any(is_hangul),
+            "{name} must contain zero Hangul characters"
+        );
+        let fence = src
+            .find("#[cfg(test)]")
+            .unwrap_or_else(|| panic!("{name} keeps its unit tests under #[cfg(test)]"));
+        assert!(
+            src[fence..]
+                .lines()
+                .nth(1)
+                .is_some_and(|line| line.trim() == "mod tests {"),
+            "{name} shipped code must sit strictly above #[cfg(test)]\\nmod tests {{"
+        );
+    }
+
+    let core_model = include_str!("../../../zerocode-core/src/bots/model.rs");
+    let binding_validate = block_after(core_model, "impl BotRuntimeBinding {");
+    assert!(
+        binding_validate.contains("backup_account_ids")
+            && binding_validate.contains("MAX_BOT_BACKUP_ACCOUNTS")
+            && binding_validate.contains("too_many_backup_accounts")
+            && binding_validate.contains("backup_matches_primary"),
+        "BotRuntimeBinding::validate must enforce backup_account_ids cap, dedup, provider, and primary exclusion"
+    );
+
+    let att_shipped = shipped_source(BOTS_ATTACHMENTS);
+    let stage = block_after(&att_shipped, "pub(crate) fn stage_image_bytes(");
+    assert!(
+        stage.contains("MAX_IMAGE_EDGE_PX")
+            || att_shipped.contains("const MAX_IMAGE_EDGE_PX: u32 = 2048;"),
+        "bots_attachments.rs must cap Retina image edges at 2048px"
+    );
+    assert!(
+        att_shipped.contains("const MAX_IMAGE_BYTES: usize = 4_500_000;"),
+        "bots_attachments.rs must cap staged images at 4.5 MiB"
+    );
+
+    let bridge_shipped = shipped_source(BOTS_BRIDGE);
+    let search = block_after(&bridge_shipped, "pub(crate) fn search_vault_in(");
+    assert!(
+        search.contains("WIKI_DIR") && !search.contains("RAW_DIR"),
+        "bots_search_vault must search strictly read-only under wiki/ and never raw/"
+    );
+
+    let cmd_shipped = shipped_source(BOTS_CMD);
+    let remote = block_after(
+        &cmd_shipped,
+        "pub(crate) fn resolve_bot_approval_remote_in(",
+    );
+    assert!(
+        remote.contains("\"allow_once\"")
+            && remote.contains("\"reject_once\"")
+            && remote.contains("remote_only_allows_once"),
+        "resolve_bot_approval_remote must enforce ONLY allow_once or reject_once"
+    );
+
+    let main = shipped_source(SHELL_MAIN);
+    for command in [
+        "bots_paste_clipboard_image",
+        "bots_stage_dropped_files",
+        "bots_read_attachment_preview",
+        "bots_handoff_to_ide",
+        "bots_search_vault",
+        "bots_active_turns_snapshot",
     ] {
         assert!(
             main.contains(command),

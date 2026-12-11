@@ -66,7 +66,7 @@ pub(crate) struct BotDocsPayload {
     pub(crate) cursor: TurnContextCursor,
 }
 
-fn bots_root(config_root: &Path) -> PathBuf {
+pub(crate) fn bots_root(config_root: &Path) -> PathBuf {
     config_root.join(BOTS_DIR)
 }
 
@@ -122,7 +122,7 @@ fn ensure_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|err| format!("failed creating {}: {err}", dir.display()))
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1634,6 +1634,7 @@ mod tests {
                 model: "gpt-6.2-astra".to_string(),
                 effort: Some("high".to_string()),
                 acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: Some("/Users/dev/acme".to_string()),
             custom_endpoint: None,

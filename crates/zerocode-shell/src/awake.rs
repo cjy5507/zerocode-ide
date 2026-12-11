@@ -82,6 +82,9 @@ struct Inner {
     /// When each WORKING pane was last heard from. A pane in any other
     /// state has no row here — leaving is what releases the lid.
     working_heard_at: HashMap<TermId, Instant>,
+    /// Scoped active-turn holds (e.g. `"zerocode-bots-active-turn"`).
+    /// Dropped immediately when active turns reach zero.
+    bot_holds: HashMap<String, Instant>,
     /// What the keeper is currently asserting, so status() answers what IS,
     /// not what was asked for.
     active: bool,
@@ -114,6 +117,7 @@ impl Default for AwakeService {
             Mutex::new(Inner {
                 mode: ComputerAwakeMode::default(),
                 working_heard_at: HashMap::new(),
+                bot_holds: HashMap::new(),
                 active: false,
                 requested_revision: 0,
                 applied_revision: 0,
@@ -127,7 +131,57 @@ impl Default for AwakeService {
     }
 }
 
+/// Shareable handle to [`AwakeService`] for acquiring scoped active-turn holds.
+#[derive(Clone)]
+pub(crate) struct AwakeHandle {
+    shared: Arc<(Mutex<Inner>, Condvar)>,
+}
+
+/// RAII keep-awake hold released automatically on drop.
+pub(crate) struct AwakeHoldGuard {
+    shared: Arc<(Mutex<Inner>, Condvar)>,
+    key: String,
+}
+
+impl Drop for AwakeHoldGuard {
+    fn drop(&mut self) {
+        let (lock, nudge) = &*self.shared;
+        let mut inner = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.bot_holds.remove(&self.key).is_some() {
+            inner.request_update();
+            drop(inner);
+            nudge.notify_all();
+        }
+    }
+}
+
+impl AwakeHandle {
+    pub(crate) fn hold(&self, key: impl Into<String>) -> AwakeHoldGuard {
+        let key = key.into();
+        let (lock, nudge) = &*self.shared;
+        let mut inner = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.bot_holds.insert(key.clone(), Instant::now());
+        inner.request_update();
+        drop(inner);
+        nudge.notify_all();
+        AwakeHoldGuard {
+            shared: Arc::clone(&self.shared),
+            key,
+        }
+    }
+}
+
 impl AwakeService {
+    pub(crate) fn handle(&self) -> AwakeHandle {
+        AwakeHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// The person's choice, applied now — a change takes effect on the
     /// keeper's next breath, which the nudge makes immediate.
     pub fn set_mode(&self, mode: ComputerAwakeMode) {
@@ -218,7 +272,11 @@ fn keeper_loop(shared: &Arc<(Mutex<Inner>, Condvar)>) {
         }
         let now = Instant::now();
         let heard: Vec<Instant> = inner.working_heard_at.values().copied().collect();
-        let wanted = should_block(inner.mode, &heard, now);
+        let bots_held = inner
+            .bot_holds
+            .values()
+            .any(|at| now.saturating_duration_since(*at) <= STALE_AFTER);
+        let wanted = should_block(inner.mode, &heard, now) || bots_held;
         let requested_revision = inner.requested_revision;
         // Enforcement happens OUTSIDE the lock: spawning a process while
         // holding the state would stall every note_pane behind execvp.

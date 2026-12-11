@@ -23,9 +23,16 @@ pub const ZO_BOT_TURN_TIMEOUT_SECS: u64 = 300;
 pub const MAX_ENDPOINT_URL_LEN: usize = 512;
 /// Longest endpoint model name a bot may keep.
 pub const MAX_ENDPOINT_MODEL_ID_LEN: usize = 128;
+/// Maximum backup accounts a person may authorize on one BotBinding.
+/// Chosen, not measured: 3 backups allow primary + 3 fallbacks (4 accounts total)
+/// while bounding configuration validation and UI list height.
+pub const MAX_BOT_BACKUP_ACCOUNTS: usize = 3;
+/// Maximum automatic account failover transitions permitted within one bot turn.
+/// Chosen, not measured: 1 hop (at most 2 total attempts) avoids spin loops during outages.
+pub const MAX_ACCOUNT_FAILOVER_HOPS_PER_TURN: usize = 1;
 
 /// Backing agent provider bound to a Bot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotProvider {
     Claude,
@@ -121,6 +128,59 @@ pub struct BotRuntimeBinding {
     /// Cataloged ACP agent slug (`"opencode"`, `"gemini"`, `"goose"`) when `provider == Acp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agent_id: Option<String>,
+    /// Opt-in same-provider backup account IDs for automatic `RateLimited` failover.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_account_ids: Vec<String>,
+}
+
+impl BotRuntimeBinding {
+    /// Validates binding model, provider-specific backup accounts, and deduplication.
+    ///
+    /// # Errors
+    /// Returns [`BotsError`] if the model is empty or `backup_account_ids` violates provider/count/uniqueness rules.
+    pub fn validate(&self) -> Result<(), BotsError> {
+        if self.model.trim().is_empty() {
+            return Err(BotsError::InvalidBindingModel(self.model.clone()));
+        }
+        if !matches!(self.provider, BotProvider::Claude | BotProvider::Codex) {
+            if !self.backup_account_ids.is_empty() {
+                return Err(BotsError::InvalidBackupAccounts(
+                    "backup_accounts_unsupported_for_provider".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        if self.backup_account_ids.len() > MAX_BOT_BACKUP_ACCOUNTS {
+            return Err(BotsError::InvalidBackupAccounts(
+                "too_many_backup_accounts".to_string(),
+            ));
+        }
+        let primary = self
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let mut seen = HashSet::with_capacity(self.backup_account_ids.len());
+        for raw in &self.backup_account_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(BotsError::InvalidBackupAccounts(
+                    "empty_backup_account_id".to_string(),
+                ));
+            }
+            if primary == Some(trimmed) {
+                return Err(BotsError::InvalidBackupAccounts(
+                    "backup_matches_primary".to_string(),
+                ));
+            }
+            if !seen.insert(trimmed) {
+                return Err(BotsError::InvalidBackupAccounts(
+                    "duplicate_backup_account".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The one endpoint a [`BotProvider::ZoEndpoint`] bot talks to. It holds no API
@@ -196,9 +256,7 @@ impl BotSpec {
         if trimmed_name.is_empty() || self.name.len() > MAX_BOT_NAME_LEN {
             return Err(BotsError::InvalidBotName(self.name.clone()));
         }
-        if self.binding.model.trim().is_empty() {
-            return Err(BotsError::InvalidBindingModel(self.binding.model.clone()));
-        }
+        self.binding.validate()?;
         self.validate_acp_binding()?;
         self.validate_endpoint_binding()
     }
@@ -602,7 +660,7 @@ pub struct ComposerAttachmentInput {
 }
 
 /// Persisted attachment metadata stored on a [`ChannelMessage`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotMessageAttachmentMeta {
     pub display_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -611,6 +669,16 @@ pub struct BotMessageAttachmentMeta {
     pub line_end: Option<u32>,
     pub byte_len: usize,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_image: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 /// Timing and token metrics recorded for a completed Bot turn.
@@ -727,6 +795,7 @@ mod tests {
                 model: "gpt-6.2-astra".to_string(),
                 effort: Some("high".to_string()),
                 acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: Some("/Users/dev/acme".to_string()),
             custom_endpoint: None,
@@ -743,6 +812,7 @@ mod tests {
                 model: model_id.to_string(),
                 effort: None,
                 acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             custom_endpoint: Some(BotCustomEndpoint {
                 base_url: base_url.to_string(),
@@ -1189,6 +1259,7 @@ mod tests {
                 line_end: Some(25),
                 byte_len: 512,
                 truncated: false,
+                ..BotMessageAttachmentMeta::default()
             }]),
         };
         let json = serde_json::to_value(&with_meta).expect("serialize with meta");
@@ -1267,6 +1338,7 @@ mod tests {
             model: "auto".to_string(),
             effort: None,
             acp_agent_id: Some("opencode".to_string()),
+            backup_account_ids: Vec::new(),
         };
         assert!(bot.validate().is_ok());
 
@@ -1279,6 +1351,72 @@ mod tests {
             bot.binding.acp_agent_id = denied.map(str::to_string);
             let err = bot.validate().expect_err("denied acp agent must fail");
             assert_eq!(err.to_string(), "acp_agent_not_allowed");
+        }
+    }
+
+    #[test]
+    fn backup_account_ids_enforce_provider_cap_dedup_and_primary_exclusion() {
+        let mut claude_bot = sample_bot("bot-claude-failover");
+        claude_bot.binding.provider = BotProvider::Claude;
+        claude_bot.binding.account_id = Some("acct-1".to_string());
+        claude_bot.binding.backup_account_ids = vec![
+            "acct-2".to_string(),
+            "acct-3".to_string(),
+            "acct-4".to_string(),
+        ];
+        assert!(claude_bot.validate().is_ok());
+
+        let mut too_many = claude_bot.clone();
+        too_many
+            .binding
+            .backup_account_ids
+            .push("acct-5".to_string());
+        assert_eq!(
+            too_many.validate().unwrap_err().to_string(),
+            "too_many_backup_accounts"
+        );
+
+        let mut dup = claude_bot.clone();
+        dup.binding.backup_account_ids = vec!["acct-2".to_string(), "acct-2".to_string()];
+        assert_eq!(
+            dup.validate().unwrap_err().to_string(),
+            "duplicate_backup_account"
+        );
+
+        let mut same_primary = claude_bot.clone();
+        same_primary.binding.backup_account_ids = vec!["acct-1".to_string()];
+        assert_eq!(
+            same_primary.validate().unwrap_err().to_string(),
+            "backup_matches_primary"
+        );
+
+        let mut codex_bot = sample_bot("bot-codex-failover");
+        codex_bot.binding.provider = BotProvider::Codex;
+        codex_bot.binding.backup_account_ids = vec!["profile-b1".to_string()];
+        assert!(codex_bot.validate().is_ok());
+
+        for unsupported in [
+            BotProvider::Antigravity,
+            BotProvider::Acp,
+            BotProvider::ZoEndpoint,
+        ] {
+            let mut other = sample_bot("bot-unsupported");
+            other.binding.provider = unsupported;
+            other.binding.account_id = None;
+            other.binding.effort = None;
+            other.binding.acp_agent_id =
+                (unsupported == BotProvider::Acp).then(|| "opencode".to_string());
+            other.custom_endpoint =
+                (unsupported == BotProvider::ZoEndpoint).then(|| BotCustomEndpoint {
+                    base_url: "http://127.0.0.1:11434/v1".to_string(),
+                    model_id: "gpt-6.2-astra".to_string(),
+                });
+            other.binding.backup_account_ids = vec!["acct-2".to_string()];
+            assert_eq!(
+                other.validate().unwrap_err().to_string(),
+                "backup_accounts_unsupported_for_provider",
+                "{unsupported:?} must reject backup_account_ids"
+            );
         }
     }
 }

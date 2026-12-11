@@ -266,6 +266,8 @@ pub(crate) struct WireState {
     pub(crate) live: Vec<WireLive>,
     /// ACP: the ways the agent can be authenticated, from `initialize`.
     pub(crate) auth_methods: Vec<String>,
+    /// ACP: whether the agent advertised `promptCapabilities.image` during `initialize`.
+    pub(crate) acp_supports_images: bool,
     /// How full the session's context is, when the CLI says — the composer's
     /// meter. `None` for a wire that never reports one (ACP says nothing
     /// about tokens), and the meter then does not stand.
@@ -2384,6 +2386,117 @@ impl WireSession {
         self.tell_tools();
     }
 
+    pub(crate) fn send_with_images(
+        &self,
+        text: &str,
+        image_paths: &[std::path::PathBuf],
+    ) -> Result<(), String> {
+        if image_paths.is_empty() {
+            return self.send(text);
+        }
+        let encoded = load_wire_images(image_paths)?;
+        let (thread, protocol, acp_supports_images) = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "wire state lock".to_string())?;
+            (
+                state.thread.clone(),
+                self.protocol,
+                state.acp_supports_images,
+            )
+        };
+        let thread = if protocol.json_rpc() {
+            thread.ok_or("the wire has no thread yet")?
+        } else {
+            thread.unwrap_or_default()
+        };
+        match protocol {
+            Protocol::AppServer => {
+                let mut input = vec![serde_json::json!({ "type": "text", "text": text })];
+                for image in &encoded {
+                    input.push(serde_json::json!({ "type": "localImage", "path": image.path }));
+                }
+                let mut params = serde_json::json!({ "threadId": thread, "input": input });
+                if let Some(model) = self.state.lock().ok().and_then(|state| state.model.clone()) {
+                    params["model"] = serde_json::Value::String(model);
+                }
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "wire state lock".to_string())?;
+                state.last_turn_usage = None;
+                state.say("user", text);
+                state.becomes("working");
+                drop(state);
+                self.settled();
+                let turn = self
+                    .ask("turn/start", params, REPLY_WAIT)
+                    .map_err(start_word)?;
+                if let Ok(mut state) = self.state.lock() {
+                    state.turn = turn
+                        .get("turn")
+                        .and_then(|turn| turn.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
+                }
+                Ok(())
+            }
+            Protocol::Acp => {
+                let prompt = build_acp_prompt_blocks(text, &encoded, acp_supports_images);
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "wire state lock".to_string())?;
+                state.last_turn_usage = None;
+                state.say("user", text);
+                state.becomes("working");
+                drop(state);
+                self.settled();
+                let id = self.send_request(
+                    "session/prompt",
+                    serde_json::json!({ "sessionId": thread, "prompt": prompt }),
+                    None,
+                )?;
+                if let Ok(mut state) = self.state.lock() {
+                    state.prompt_request = Some(serde_json::Value::from(id));
+                }
+                Ok(())
+            }
+            Protocol::ClaudeStream => {
+                let content = build_claude_content_blocks(text, &encoded);
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "wire state lock".to_string())?;
+                state.last_turn_usage = None;
+                state.say("user", text);
+                state.becomes("working");
+                state.live.clear();
+                drop(state);
+                self.settled();
+                self.write(&serde_json::json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": content }
+                }))
+            }
+            Protocol::AgyStream => {
+                let fallback = append_image_note(text, &encoded, "Attached images");
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "wire state lock".to_string())?;
+                state.last_turn_usage = None;
+                state.say("user", text);
+                state.becomes("working");
+                state.live.clear();
+                drop(state);
+                self.settled();
+                self.write(&serde_json::json!({ "type": "user", "content": fallback }))
+            }
+        }
+    }
+
     pub(crate) fn send(&self, text: &str) -> Result<(), String> {
         let (thread, protocol) = {
             let state = self
@@ -3324,6 +3437,10 @@ fn handshake(
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string);
                 state.auth_methods.clone_from(&methods);
+                state.acp_supports_images = opened
+                    .pointer("/agentCapabilities/promptCapabilities/image")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
             }
             let new_session = serde_json::json!({ "cwd": cwd, "mcpServers": [] });
             let result = match session.request("session/new", new_session.clone(), HANDSHAKE_WAIT) {
@@ -3543,6 +3660,94 @@ pub(crate) fn superseded_line(
 /// How much of a session id the log line carries — enough to tell sessions
 /// apart, not the whole uuid on every line.
 const SESSION_LOG_PREFIX_CHARS: usize = 8;
+
+struct EncodedWireImage {
+    path: String,
+    name: String,
+    mime: &'static str,
+    b64: String,
+}
+
+fn load_wire_images(image_paths: &[std::path::PathBuf]) -> Result<Vec<EncodedWireImage>, String> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+
+    let mut out = Vec::with_capacity(image_paths.len());
+    for path in image_paths {
+        let meta =
+            std::fs::metadata(path).map_err(|err| format!("wire_image_unreadable: {err}"))?;
+        if !meta.is_file() {
+            return Err("wire_image_not_file".to_string());
+        }
+        if meta.len() > crate::bots_attachments::MAX_IMAGE_PREVIEW_BYTES {
+            return Err("wire_image_too_large".to_string());
+        }
+        let file =
+            std::fs::File::open(path).map_err(|err| format!("wire_image_unreadable: {err}"))?;
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        file.take(crate::bots_attachments::MAX_IMAGE_PREVIEW_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("wire_image_unreadable: {err}"))?;
+        let fmt = crate::bots_attachments::sniff_image_format(&bytes)
+            .ok_or_else(|| "unsupported_image_format".to_string())?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+            .to_string();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        out.push(EncodedWireImage {
+            path: path.to_string_lossy().into_owned(),
+            name,
+            mime: fmt.mime(),
+            b64,
+        });
+    }
+    Ok(out)
+}
+
+fn append_image_note(text: &str, images: &[EncodedWireImage], label: &str) -> String {
+    if images.is_empty() {
+        return text.to_string();
+    }
+    let names: Vec<&str> = images.iter().map(|img| img.name.as_str()).collect();
+    format!("{text}\n\n[{label}: {}]", names.join(", "))
+}
+
+fn build_claude_content_blocks(text: &str, images: &[EncodedWireImage]) -> serde_json::Value {
+    let mut blocks = vec![serde_json::json!({ "type": "text", "text": text })];
+    for image in images {
+        blocks.push(serde_json::json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": image.mime,
+                "data": image.b64,
+            }
+        }));
+    }
+    serde_json::Value::Array(blocks)
+}
+
+fn build_acp_prompt_blocks(
+    text: &str,
+    images: &[EncodedWireImage],
+    acp_supports_images: bool,
+) -> serde_json::Value {
+    if !acp_supports_images {
+        let fallback = append_image_note(text, images, "Attached images (text-only ACP agent)");
+        return serde_json::json!([{ "type": "text", "text": fallback }]);
+    }
+    let mut blocks = vec![serde_json::json!({ "type": "text", "text": text })];
+    for image in images {
+        blocks.push(serde_json::json!({
+            "type": "image",
+            "data": image.b64,
+            "mimeType": image.mime,
+        }));
+    }
+    serde_json::Value::Array(blocks)
+}
 
 #[cfg(test)]
 mod tests {
@@ -5474,5 +5679,26 @@ mod tests {
             acp_answer(None),
             serde_json::json!({ "outcome": { "outcome": "cancelled" } })
         );
+    }
+
+    #[test]
+    fn multimodal_payload_builders_respect_claude_and_acp_image_capabilities() {
+        let img = EncodedWireImage {
+            path: "/tmp/shot.png".to_string(),
+            name: "shot.png".to_string(),
+            mime: "image/png",
+            b64: "AAAA".to_string(),
+        };
+        let claude = build_claude_content_blocks("describe", std::slice::from_ref(&img));
+        assert_eq!(claude[1]["type"], "image");
+        assert_eq!(claude[1]["source"]["media_type"], "image/png");
+
+        let acp_yes = build_acp_prompt_blocks("describe", std::slice::from_ref(&img), true);
+        assert_eq!(acp_yes[1]["type"], "image");
+        assert_eq!(acp_yes[1]["mimeType"], "image/png");
+
+        let acp_no = build_acp_prompt_blocks("describe", std::slice::from_ref(&img), false);
+        assert_eq!(acp_no.as_array().unwrap().len(), 1);
+        assert!(acp_no[0]["text"].as_str().unwrap().contains("shot.png"));
     }
 }

@@ -5419,6 +5419,207 @@ async function checkBotsV3Phase1(page, baseUrl) {
   }, "&v3-phase1");
 }
 
+async function checkBotsV3Phase2(page, baseUrl) {
+  const frames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+  await stageB2Case(page, baseUrl, "v3 phase 2: #1 backup failover, #2 paste/drop/thumbs, #4 IDE handoff & vault picker, #6A/B snapshot rehydrate", async () => {
+    await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
+
+    // 1. Pillar #1: Backup account opt-in selector in #bot-modal + account_failover delta
+    await page.click("#btn-new-bot");
+    await page.locator("#bot-modal").waitFor({ state: "visible" });
+    await page.selectOption("#form-provider", "claude");
+    await page.locator("#bot-backup-accounts-wrap").waitFor({ state: "visible" });
+    const backupCheckboxes = page.locator('#bot-backup-accounts-list input[type="checkbox"]');
+    expect(await backupCheckboxes.count() === 2, `expected 2 backup account candidates excluding primary, got ${await backupCheckboxes.count()}`);
+    await backupCheckboxes.first().check();
+    await page.fill("#form-bot-name", "백업 봇");
+    await page.fill("#form-bot-summary", "한도 전환 테스트");
+    await page.click("#btn-submit-bot");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+
+    const createdBackupBot = await page.evaluate(() => window.__TEST_STATE__.createdPayloads.at(-1));
+    assert(
+      Array.isArray(createdBackupBot?.binding?.backup_account_ids) && createdBackupBot.binding.backup_account_ids.length === 1 && createdBackupBot.binding.backup_account_ids[0] === "profile-c2",
+      `backup_account_ids mismatch: ${JSON.stringify(createdBackupBot?.binding)}`,
+    );
+
+    // Non-claude/codex provider (antigravity) must hide backup account wrap
+    await page.click("#btn-new-bot");
+    await page.selectOption("#form-provider", "antigravity");
+    expect(await page.locator("#bot-backup-accounts-wrap").isHidden(), "backup account selector must hide for antigravity");
+    await page.click("#btn-cancel-modal");
+    await page.click("#btn-bot-discard-close");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+
+    // account_failover delta notice
+    await page.evaluate(() => {
+      window.__TEST_STATE__.deltaListener({
+        kind: "account_failover",
+        bot_id: "bot-research",
+        channel_id: "ch-main",
+        from_account: "a",
+        to_account: "b",
+      });
+    });
+    await page.waitForFunction(() => document.getElementById("last-compile-info").textContent.includes("계정 전환됨: a → b"));
+
+    // 2. Pillar #2: Cmd+V clipboard image paste + thumbnail preview + drag-drop + human bubble image thumb
+    await page.evaluate(() => {
+      const input = document.getElementById("composer-input");
+      const dt = new DataTransfer();
+      const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+      dt.items.add(new File([pngBytes], "clip.png", { type: "image/png" }));
+      const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+      input.dispatchEvent(ev);
+    });
+    await page.locator("#composer-attachments .bots-attachment-chip.is-image").first().waitFor({ state: "visible" });
+    await page.waitForFunction(() => {
+      const img = document.querySelector("#composer-attachments .bots-attachment-chip.is-image .bots-attachment-thumb");
+      return img && img.getAttribute("src")?.startsWith("data:image/png;base64,");
+    });
+    const pasteChipText = (await page.locator("#composer-attachments .bots-attachment-chip.is-image").first().textContent()) || "";
+    assert(pasteChipText.includes("320×180"), `pasted image chip must show dimensions 320×180, got ${JSON.stringify(pasteChipText)}`);
+
+    // Drag-and-drop staging + max 4 attachments check
+    await page.evaluate(() => {
+      const form = document.getElementById("composer-form");
+      const dt = new DataTransfer();
+      const fileA = new File(["hello"], "notes.txt", { type: "text/plain" });
+      Object.defineProperty(fileA, "path", { value: "/Users/dev/acme/notes.txt" });
+      dt.items.add(fileA);
+      form.dispatchEvent(new DragEvent("dragover", { dataTransfer: dt, bubbles: true, cancelable: true }));
+    });
+    expect(await page.locator("#composer-form.is-dragover").count() === 1, "dragover must highlight .bots-composer with .is-dragover");
+    await page.evaluate(() => {
+      const form = document.getElementById("composer-form");
+      const dt = new DataTransfer();
+      const fileA = new File(["hello"], "notes.txt", { type: "text/plain" });
+      Object.defineProperty(fileA, "path", { value: "/Users/dev/acme/notes.txt" });
+      dt.items.add(fileA);
+      form.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForFunction(() => document.querySelectorAll("#composer-attachments .bots-attachment-chip").length === 2);
+
+    // 3. Pillar #4: Vault picker (#btn-attach-vault) attaching [[wiki/...]] chip + 1-click IDE handoff
+    await page.click("#btn-attach-vault");
+    await page.locator("#vault-picker-popover").waitFor({ state: "visible" });
+    await page.fill("#vault-search-input", "architecture");
+    const vaultMatch = page.locator('#vault-search-results .bots-vault-result[data-vault-slug="wiki/architecture"]');
+    await vaultMatch.waitFor({ state: "visible" });
+    await vaultMatch.click();
+    await page.locator("#vault-picker-popover").waitFor({ state: "hidden" });
+    await page.locator('#composer-attachments .bots-vault-chip[data-vault-slug="wiki/architecture"]').waitFor({ state: "visible" });
+
+    await page.fill("#composer-input", "스크린샷과 볼트 참고 확인");
+    await page.click("#btn-send");
+    await page.waitForFunction(() => window.__TEST_STATE__.lastSendArgs?.text?.includes("스크린샷과 볼트 참고 확인"));
+    const sentInfo = await page.evaluate(() => ({
+      text: window.__TEST_STATE__.lastSendArgs.text,
+      attachments: window.__TEST_STATE__.lastSendArgs.attachments,
+    }));
+    assert(sentInfo.text.startsWith("[[wiki/architecture]]\n"), `sent message must prepend [[wiki/architecture]]: ${JSON.stringify(sentInfo.text)}`);
+    assert(sentInfo.attachments?.length === 2 && sentInfo.attachments[0]?.is_image === true, `sent attachments must preserve image metadata: ${JSON.stringify(sentInfo.attachments)}`);
+
+    // Human bubble must render image thumbnail from bots_read_attachment_preview
+    const msgThumb = page.locator(".bots-msg-me .bots-msg-attachments .bots-msg-attachment-chip.is-image .bots-attachment-thumb").first();
+    await msgThumb.waitFor({ state: "visible" });
+    await page.waitForFunction(() => {
+      const img = document.querySelector(".bots-msg-me .bots-msg-attachments .bots-msg-attachment-chip.is-image .bots-attachment-thumb");
+      return img && img.getAttribute("src")?.startsWith("data:image/png;base64,");
+    });
+
+    // 1-click IDE handoff on seq 5 conclusion card
+    const handoffBtn = page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-ide-handoff');
+    await handoffBtn.waitFor({ state: "visible" });
+    assert((await handoffBtn.textContent()).trim() === "IDE 작업으로 보내기", "IDE handoff button label mismatch");
+    await handoffBtn.click();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('#transcript-items .bots-msg[data-seq="5"] .bots-btn-ide-handoff');
+      return btn?.dataset.handedOff === "true" && btn.disabled === true;
+    });
+    assert((await handoffBtn.textContent()).trim() === "IDE로 보냄", "IDE handoff button must switch to IDE로 보냄");
+    const handoffCall = await page.evaluate(() => window.__TEST_STATE__.handoffCalls.at(-1));
+    assert(
+      handoffCall?.hand === "person" && handoffCall?.channel_id === "ch-main" && handoffCall?.source_seq === 5,
+      `bots_handoff_to_ide args mismatch: ${JSON.stringify(handoffCall)}`,
+    );
+
+    // 4. Pillar #6A/B: bots_active_turns_snapshot rehydrating live stream + discussion progress + #room-bg-indicator on visibility restore
+    await page.evaluate(() => {
+      window.__TEST_STATE__.activeTurnsSnapshot = {
+        streams: [
+          {
+            bot_id: "bot-research",
+            channel_id: "ch-main",
+            mood: "working",
+            activity: "writing_reply",
+            activity_target: "ui/bots/bots.js",
+            live_text: "백그라운드에서 이어서 쓰는 중",
+          },
+        ],
+        discussion_progress: {
+          discussion_phase: "rebuttal",
+          discussion_completed: 1,
+          discussion_total: 2,
+          active_bot_ids: ["bot-research"],
+        },
+        pending_approvals: [],
+        background_active: true,
+      };
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await page.locator("#live-stream-banner").getByText("백그라운드에서 이어서 쓰는 중").waitFor({ state: "visible" });
+    await page.locator("#room-discussion-progress").waitFor({ state: "visible" });
+    await page.locator("#room-bg-indicator").waitFor({ state: "visible" });
+    assert((await page.locator("#room-bg-indicator").textContent()).trim() === "백그라운드 진행 중", "background indicator text mismatch");
+
+    // 5. Reduced motion + Dark/Light screenshots + English repaint check
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const reduced = await page.evaluate(() => ({
+      composer: getComputedStyle(document.getElementById("composer-form")).transitionDuration,
+      bg: getComputedStyle(document.getElementById("room-bg-indicator")).transitionDuration,
+      handoff: getComputedStyle(document.querySelector(".bots-btn-ide-handoff")).transitionDuration,
+    }));
+    expect(
+      reduced.composer === "0s" && reduced.bg === "0s" && reduced.handoff === "0s",
+      `reduced motion must disable Phase 2 transitions: ${JSON.stringify(reduced)}`,
+    );
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-v3-phase2-dark.png"), fullPage: false });
+    await page.evaluate(() => {
+      window.__TEST_STATE__.settings.theme = "light";
+      window.__TEST_STATE__.settingsListener?.({ payload: { keys: ["theme"] } });
+    });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-v3-phase2-light.png"), fullPage: false });
+
+    await page.evaluate(() => {
+      window.__TEST_STATE__.settings.locale = "en";
+      window.__TEST_STATE__.settingsListener?.({ payload: { keys: ["locale"] } });
+    });
+    await page.waitForFunction(() => document.documentElement.lang === "en");
+    expect((await page.locator("#room-bg-indicator").textContent()).trim() === "Running in background", "en repaint for #room-bg-indicator");
+    expect((await page.locator("#btn-attach-vault span").textContent()).trim() === "Vault ref", "en repaint for #btn-attach-vault");
+
+    // Background settles -> snapshot clears #room-bg-indicator on focus
+    await pause(page, 140);
+    await page.evaluate(() => {
+      window.__TEST_STATE__.activeTurnsSnapshot = {
+        streams: [],
+        discussion_progress: null,
+        pending_approvals: [],
+        background_active: false,
+      };
+      window.dispatchEvent(new Event("focus"));
+    });
+    await page.locator("#room-bg-indicator").waitFor({ state: "hidden" });
+    await frames();
+  }, "&v3-phase1&v3-phase2");
+}
+
 async function main() {
   if (!process.env.BOTS_SHOTS_ONLY) await checkBotsCatalogs();
   await mkdir(SCREENSHOT_DIR, { recursive: true });
@@ -5823,6 +6024,13 @@ async function main() {
         ],
         "ch-empty-usage": [],
       };
+      if (query.has("v3-phase2")) {
+        state.bootstrap.accounts.push(
+          { provider: "claude", id: "profile-c2", short_id: "p…c2", label: "Personal Claude", signed_in: true, active: false },
+          { provider: "claude", id: "profile-c3", short_id: "p…c3", label: "Backup Claude", signed_in: true, active: false },
+          { provider: "codex", id: "profile-a2", short_id: "p…a2", label: "Backup Codex", signed_in: true, active: false },
+        );
+      }
       state.usageRollupsByChannel = {
         "ch-main": {
           channel_id: "ch-main",
@@ -6215,6 +6423,11 @@ async function main() {
                   display_path: att.path.split("/").slice(-2).join("/"),
                   line_start: att.line_start ?? null,
                   line_end: att.line_end ?? null,
+                  stored_rel_path: att.stored_rel_path ?? null,
+                  mime_type: att.mime_type ?? null,
+                  is_image: Boolean(att.is_image),
+                  width: att.width ?? null,
+                  height: att.height ?? null,
                   byte_len: 128,
                   truncated: false,
                 })),
@@ -6733,6 +6946,61 @@ async function main() {
             });
             return { bot_message: botMsg };
           }
+          case "bots_paste_clipboard_image": {
+            if (hand !== "person") throw "human_hand_required";
+            (state.pasteImageCalls ??= []).push({ ...args, hand });
+            const rel = `attachments/${args.channel_id || "ch-main"}/clip-1.png`;
+            return {
+              path: `/Users/dev/acme/${rel}`,
+              display_path: "clip-1.png",
+              stored_rel_path: rel,
+              mime_type: "image/png",
+              is_image: true,
+              width: 320,
+              height: 180,
+              byte_len: 4096,
+              truncated: false,
+            };
+          }
+          case "bots_stage_dropped_files": {
+            if (hand !== "person") throw "human_hand_required";
+            (state.dropFilesCalls ??= []).push({ ...args, hand });
+            return (args.paths || []).map((p) => ({
+              path: p,
+              display_path: p.split("/").slice(-1)[0],
+              stored_rel_path: null,
+              mime_type: "text/plain",
+              is_image: false,
+              width: null,
+              height: null,
+              byte_len: 64,
+              truncated: false,
+            }));
+          }
+          case "bots_read_attachment_preview": {
+            (state.previewReads ??= []).push(args);
+            return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+          }
+          case "bots_handoff_to_ide": {
+            if (hand !== "person") throw "human_hand_required";
+            (state.handoffCalls ??= []).push({ ...args, hand });
+            return {
+              mode: "task_created",
+              title: args.title || "IDE Task",
+              spec_bytes: 512,
+            };
+          }
+          case "bots_search_vault": {
+            (state.vaultSearchCalls ??= []).push(args);
+            const allNotes = [
+              { slug: "wiki/architecture", title: "Bots Architecture", snippet: "Warm wire pool & channel orchestration" },
+              { slug: "wiki/security", title: "Security Boundaries", snippet: "Person-only IPC and private data masking" },
+            ];
+            const q = String(args.query || "").toLowerCase();
+            return allNotes.filter((n) => !q || n.slug.toLowerCase().includes(q) || n.title.toLowerCase().includes(q) || n.snippet.toLowerCase().includes(q)).slice(0, args.limit ?? 8);
+          }
+          case "bots_active_turns_snapshot":
+            return state.activeTurnsSnapshot ? structuredClone(state.activeTurnsSnapshot) : null;
           case "open_ide_accounts_settings":
           case "focus_ide_window":
             return null;
@@ -7863,6 +8131,7 @@ async function main() {
   await checkBotsV2Slice3(page, baseUrl);
   await checkBots208Fixes(page, baseUrl);
   await checkBotsV3Phase1(page, baseUrl);
+  await checkBotsV3Phase2(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();

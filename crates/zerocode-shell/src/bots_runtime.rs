@@ -16,12 +16,13 @@ use serde::Serialize;
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::relay::DEFAULT_RESOURCE_LEASE_MS;
 use zerocode_core::bots::{
-    BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotWorkspaceBrief, BotsError,
-    ChainClock, ChannelMessage, ChannelMessageKind, ChannelUsageRollup, DelegationPlan,
-    DiscussionRole, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT,
-    QueuedHumanMessage, QueuedMessageStatus, RelayDecision, RelayDenyReason, RelayGuardState,
-    ResourceKey, ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec,
-    RoutineTickAction, TurnFailure, TurnHand, discussion_turns,
+    BotActivityKind, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec,
+    BotWorkspaceBrief, BotsError, ChainClock, ChannelMessage, ChannelMessageKind,
+    ChannelUsageRollup, DelegationPlan, DiscussionPhase, DiscussionRole, MAX_PEER_REPLIES,
+    MAX_PEER_REPLY_CHARS, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT, QueuedHumanMessage,
+    QueuedMessageStatus, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
+    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction,
+    TurnFailure, TurnHand, discussion_turns,
 };
 
 use crate::bots_store::{QueueLoadWarning, load_pending_human_queue, save_pending_human_queue};
@@ -40,6 +41,9 @@ const MAX_WORKSPACE_BRIEF_CACHE_ENTRIES: usize = 16;
 // Chosen, not measured: bound cached room rollups to 32 entries so switching rooms
 // avoids re-reading JSONL logs without unbounded memory growth.
 const MAX_USAGE_ROLLUP_CACHE_ENTRIES: usize = 32;
+// Chosen, not measured: avoids repeatedly hammering a rate-limited primary across consecutive turns.
+pub(crate) const ACCOUNT_FAILOVER_COOLDOWN: Duration = Duration::from_secs(900);
+const BOTS_AWAKE_HOLD_KEY: &str = "zerocode-bots-active-turn";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct WarmPoolKey {
@@ -415,6 +419,38 @@ pub(crate) struct ActiveBotTurn {
     pub(crate) antigravity: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct BotActiveTurnSnapshot {
+    pub(crate) bot_id: String,
+    pub(crate) channel_id: String,
+    pub(crate) mood: BotMood,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) activity: Option<BotActivityKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) activity_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) live_text: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct DiscussionProgressSnapshot {
+    pub(crate) channel_id: String,
+    pub(crate) phase: DiscussionPhase,
+    pub(crate) completed: usize,
+    pub(crate) total: usize,
+    pub(crate) active_bot_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ActiveChannelSnapshot {
+    pub(crate) channel_id: String,
+    pub(crate) streams: Vec<BotActiveTurnSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) discussion_progress: Option<DiscussionProgressSnapshot>,
+    pub(crate) pending_approvals: Vec<BotApproval>,
+    pub(crate) background_active: bool,
+}
+
 /// What the card asks the person: to allow or refuse one request
 /// (`approval`), or to answer the questions the agent asked (`question`).
 pub(crate) const APPROVAL_CARD: &str = "approval";
@@ -601,6 +637,11 @@ struct BotsRuntimeState {
     workspace_brief_cache: HashMap<PathBuf, (Instant, Option<BotWorkspaceBrief>)>,
     usage_rollup_cache: HashMap<(String, u64, u128), ChannelUsageRollup>,
     picked_context_files: HashSet<PathBuf>,
+    account_cooldowns: HashMap<(BotProvider, String), Instant>,
+    live_snapshots: HashMap<(String, String), BotActiveTurnSnapshot>,
+    discussion_snapshots: HashMap<String, DiscussionProgressSnapshot>,
+    awake_service: Option<crate::awake::AwakeHandle>,
+    awake_hold: Option<crate::awake::AwakeHoldGuard>,
 }
 
 impl BotsRuntimeState {
@@ -908,7 +949,187 @@ impl BotsRuntime {
     }
 
     pub(crate) fn finish_discussion(&self, channel_id: &str) {
-        self.lock_state().active_discussions.remove(channel_id);
+        let mut state = self.lock_state();
+        state.active_discussions.remove(channel_id);
+        state.discussion_snapshots.remove(channel_id);
+    }
+
+    pub(crate) fn attach_awake(&self, awake: crate::awake::AwakeHandle) {
+        self.lock_state().awake_service = Some(awake);
+    }
+
+    pub(crate) fn mark_account_rate_limited(
+        &self,
+        provider: BotProvider,
+        account_id: &str,
+        now: Instant,
+    ) {
+        let trimmed = account_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut state = self.lock_state();
+        state.account_cooldowns.insert(
+            (provider, trimmed.to_string()),
+            now + ACCOUNT_FAILOVER_COOLDOWN,
+        );
+    }
+
+    pub(crate) fn is_account_cooled(
+        &self,
+        provider: BotProvider,
+        account_id: &str,
+        now: Instant,
+    ) -> bool {
+        let trimmed = account_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.lock_state()
+            .account_cooldowns
+            .get(&(provider, trimmed.to_string()))
+            .is_some_and(|until| now < *until)
+    }
+
+    pub(crate) fn select_failover_account(
+        &self,
+        bot: &BotSpec,
+        current_account: &str,
+        blocked_accounts: &[String],
+        now: Instant,
+    ) -> Option<String> {
+        if !matches!(
+            bot.binding.provider,
+            BotProvider::Claude | BotProvider::Codex
+        ) {
+            return None;
+        }
+        let mut state = self.lock_state();
+        state.account_cooldowns.retain(|_, until| now < *until);
+        bot.binding.backup_account_ids.iter().find_map(|raw| {
+            let candidate = raw.trim();
+            if candidate.is_empty()
+                || candidate == current_account
+                || blocked_accounts.iter().any(|blocked| blocked == candidate)
+            {
+                return None;
+            }
+            let cooled = state
+                .account_cooldowns
+                .get(&(bot.binding.provider, candidate.to_string()))
+                .is_some_and(|until| now < *until);
+            (!cooled).then(|| candidate.to_string())
+        })
+    }
+
+    pub(crate) fn record_live_snapshot(
+        &self,
+        channel_id: &str,
+        bot_id: &str,
+        mood: BotMood,
+        activity: Option<BotActivityKind>,
+        activity_target: Option<String>,
+        live_text: Option<String>,
+    ) {
+        if channel_id.is_empty() || bot_id.is_empty() {
+            return;
+        }
+        let mut state = self.lock_state();
+        if !state.active_turns.contains_key(bot_id) {
+            return;
+        }
+        let key = (channel_id.to_string(), bot_id.to_string());
+        let entry = state
+            .live_snapshots
+            .entry(key)
+            .or_insert_with(|| BotActiveTurnSnapshot {
+                bot_id: bot_id.to_string(),
+                channel_id: channel_id.to_string(),
+                mood,
+                activity: None,
+                activity_target: None,
+                live_text: None,
+            });
+        entry.mood = mood;
+        if activity.is_some() {
+            entry.activity = activity;
+            entry.activity_target = activity_target;
+        }
+        if let Some(text) = live_text {
+            entry.live_text = if text.is_empty() { None } else { Some(text) };
+        }
+    }
+
+    pub(crate) fn record_discussion_progress(
+        &self,
+        channel_id: &str,
+        phase: DiscussionPhase,
+        completed: usize,
+        total: usize,
+        active_bot_ids: Vec<String>,
+    ) {
+        let mut state = self.lock_state();
+        if matches!(phase, DiscussionPhase::Done | DiscussionPhase::Stopped) {
+            state.discussion_snapshots.remove(channel_id);
+        } else {
+            state.discussion_snapshots.insert(
+                channel_id.to_string(),
+                DiscussionProgressSnapshot {
+                    channel_id: channel_id.to_string(),
+                    phase,
+                    completed,
+                    total,
+                    active_bot_ids,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn active_turns_snapshot(&self, channel_id: &str) -> ActiveChannelSnapshot {
+        let state = self.lock_state();
+        let mut streams: Vec<BotActiveTurnSnapshot> = state
+            .live_snapshots
+            .iter()
+            .filter(|((ch, _), _)| ch == channel_id)
+            .map(|(_, snap)| snap.clone())
+            .collect();
+        for turn in state.active_turns.values() {
+            if turn.channel_id == channel_id
+                && !streams.iter().any(|snap| snap.bot_id == turn.bot_id)
+            {
+                streams.push(BotActiveTurnSnapshot {
+                    bot_id: turn.bot_id.clone(),
+                    channel_id: channel_id.to_string(),
+                    mood: state
+                        .moods
+                        .get(&turn.bot_id)
+                        .copied()
+                        .unwrap_or(BotMood::Working),
+                    activity: Some(BotActivityKind::Thinking),
+                    activity_target: None,
+                    live_text: None,
+                });
+            }
+        }
+        streams.sort_by(|a, b| a.bot_id.cmp(&b.bot_id));
+        let discussion_progress = state.discussion_snapshots.get(channel_id).cloned();
+        let pending_approvals: Vec<BotApproval> = state
+            .approvals
+            .iter()
+            .filter(|card| card.channel_id == channel_id && card.status == "pending")
+            .cloned()
+            .collect();
+        let background_active = !streams.is_empty()
+            || discussion_progress.is_some()
+            || !pending_approvals.is_empty()
+            || state.running_relays.contains_key(channel_id);
+        ActiveChannelSnapshot {
+            channel_id: channel_id.to_string(),
+            streams,
+            discussion_progress,
+            pending_approvals,
+            background_active,
+        }
     }
 
     #[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests"))]
@@ -1481,8 +1702,14 @@ impl BotsRuntime {
         let mut state = self.lock_state();
         state.active_turns.remove(bot_id);
         state
+            .live_snapshots
+            .retain(|(_, turn_bot), _| turn_bot != bot_id);
+        state
             .turn_cancels
             .retain(|(_, turn_bot), _| turn_bot != bot_id);
+        if state.active_turns.is_empty() {
+            state.awake_hold = None;
+        }
         state.locks.release_all_for_bot(bot_id);
         state.moods.insert(bot_id.to_string(), final_mood);
         final_mood == BotMood::Failed
@@ -2253,6 +2480,8 @@ impl BotsRuntime {
         state
             .usage_rollup_cache
             .retain(|(ch, _, _), _| ch != channel_id);
+        state.live_snapshots.retain(|(ch, _), _| ch != channel_id);
+        state.discussion_snapshots.remove(channel_id);
     }
 }
 
@@ -2365,6 +2594,11 @@ fn record_active_turn_locked(
         TurnCancel::default(),
     );
     state.moods.insert(bot.id.clone(), BotMood::Working);
+    if state.awake_hold.is_none()
+        && let Some(awake) = state.awake_service.as_ref()
+    {
+        state.awake_hold = Some(awake.hold(BOTS_AWAKE_HOLD_KEY));
+    }
 }
 
 /// The answers a question card takes, checked against what it asked: one
@@ -2717,6 +2951,7 @@ mod tests {
                 model: "gpt-6.2-astra".to_string(),
                 effort: Some("high".to_string()),
                 acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: Some("/Users/dev/acme".to_string()),
             custom_endpoint: None,
@@ -3441,6 +3676,7 @@ mod tests {
                 model: "qwen2.5-coder:14b".to_string(),
                 effort: None,
                 acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             custom_endpoint: Some(zerocode_core::bots::BotCustomEndpoint {
                 base_url: "http://127.0.0.1:11434/v1".to_string(),
@@ -7430,5 +7666,87 @@ mod tests {
         rt.finish_turn(&bot_b.id, BotMood::Idle);
         rt.finish_discussion("ch-skip");
         rt.finish_relay_window("ch-skip", admission.generation);
+    }
+
+    #[test]
+    fn failover_cooldown_and_selection_skip_primary_cooled_and_blocked_accounts() {
+        let rt = BotsRuntime::default();
+        let mut bot = make_bot("bot-failover", BotProvider::Claude, "acct-primary");
+        bot.binding.backup_account_ids = vec![
+            "acct-b1".to_string(),
+            "acct-b2".to_string(),
+            "acct-b3".to_string(),
+        ];
+
+        let t0 = Instant::now();
+        assert!(!rt.is_account_cooled(BotProvider::Claude, "acct-primary", t0));
+        assert_eq!(
+            rt.select_failover_account(&bot, "acct-primary", &[], t0),
+            Some("acct-b1".to_string())
+        );
+
+        // Cooling acct-b1 and blocking acct-b2 selects acct-b3.
+        rt.mark_account_rate_limited(BotProvider::Claude, "acct-b1", t0);
+        assert!(rt.is_account_cooled(BotProvider::Claude, "acct-b1", t0 + Duration::from_secs(60)));
+        assert!(!rt.is_account_cooled(BotProvider::Codex, "acct-b1", t0 + Duration::from_secs(60)));
+        assert_eq!(
+            rt.select_failover_account(
+                &bot,
+                "acct-primary",
+                &["acct-b2".to_string()],
+                t0 + Duration::from_secs(60)
+            ),
+            Some("acct-b3".to_string())
+        );
+
+        // Cooldown expires after ACCOUNT_FAILOVER_COOLDOWN (15 min).
+        let after = t0 + ACCOUNT_FAILOVER_COOLDOWN + Duration::from_secs(1);
+        assert!(!rt.is_account_cooled(BotProvider::Claude, "acct-b1", after));
+        assert_eq!(
+            rt.select_failover_account(&bot, "acct-primary", &[], after),
+            Some("acct-b1".to_string())
+        );
+    }
+
+    #[test]
+    fn active_turns_snapshot_tracks_streams_discussion_and_clears_on_finish() {
+        let rt = BotsRuntime::default();
+        let bot = make_bot("bot-snap", BotProvider::Claude, "acct-1");
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, "ch-snap", &bot, 1_000)
+            .expect("begin turn");
+        rt.record_live_snapshot(
+            "ch-snap",
+            &bot.id,
+            BotMood::Working,
+            Some(BotActivityKind::EditingFile),
+            Some("lib.rs".to_string()),
+            Some("partial answer".to_string()),
+        );
+        rt.record_discussion_progress(
+            "ch-snap",
+            DiscussionPhase::Opening,
+            1,
+            3,
+            vec![bot.id.clone()],
+        );
+
+        let snap = rt.active_turns_snapshot("ch-snap");
+        assert!(snap.background_active);
+        assert_eq!(snap.streams.len(), 1);
+        assert_eq!(snap.streams[0].live_text.as_deref(), Some("partial answer"));
+        assert_eq!(snap.streams[0].activity, Some(BotActivityKind::EditingFile));
+        assert_eq!(
+            snap.discussion_progress.as_ref().map(|d| d.phase),
+            Some(DiscussionPhase::Opening)
+        );
+
+        rt.finish_turn(&bot.id, BotMood::Responded);
+        rt.finish_discussion("ch-snap");
+        rt.finish_relay_window("ch-snap", admission.generation);
+        let cleared = rt.active_turns_snapshot("ch-snap");
+        assert!(!cleared.background_active);
+        assert!(cleared.streams.is_empty());
+        assert!(cleared.discussion_progress.is_none());
     }
 }
