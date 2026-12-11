@@ -91,6 +91,9 @@ fn as_data_uri(bytes: &[u8], mime: &str) -> String {
     format!("data:{mime};base64,{encoded}")
 }
 
+/// An ICO directory header: reserved 0, then type 1 (type 2 is a cursor).
+const ICO_HEADER: [u8; 4] = [0x00, 0x00, 0x01, 0x00];
+
 /// Detect the image MIME type from leading magic bytes.
 ///
 /// The service answers 200 with an HTML error page when it is unhappy, and a
@@ -98,19 +101,8 @@ fn as_data_uri(bytes: &[u8], mime: &str) -> String {
 /// would find a file and hand the webview a broken image instead of the letter
 /// tile that at least says which agent it is.
 fn image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
-        Some("image/x-icon")
-    } else {
-        None
-    }
+    crate::jira_attachments::sniff_image(bytes)
+        .or_else(|| bytes.starts_with(&ICO_HEADER).then_some("image/x-icon"))
 }
 
 /// Ask the vendor's favicon for a mark, following redirects.
@@ -128,10 +120,7 @@ fn fetch(domain: &str) -> Option<Vec<u8>> {
         .args(["-o", "-", url.as_str()])
         .output()
         .ok()?;
-    if !output.status.success()
-        || output.stdout.len() > MAX_ICON_BYTES
-        || image_mime(&output.stdout).is_none()
-    {
+    if !output.status.success() {
         return None;
     }
     Some(output.stdout)
@@ -295,7 +284,12 @@ mod tests {
         assert_eq!(image_mime(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
         assert_eq!(image_mime(b"GIF87a\x01\x00"), Some("image/gif"));
         assert_eq!(image_mime(b"GIF89a\x01\x00"), Some("image/gif"));
-        assert_eq!(image_mime(b"RIFF\x10\x00\x00\x00WEBP"), Some("image/webp"));
+        assert_eq!(
+            image_mime(b"RIFF\x10\x00\x00\x00WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(image_mime(b"RIFF\x10\x00\x00\x00WEBP"), None);
+        assert_eq!(image_mime(b"RIFF\x10\x00"), None);
         assert_eq!(
             image_mime(&[0x00, 0x00, 0x01, 0x00, 0x01, 0x00]),
             Some("image/x-icon")
