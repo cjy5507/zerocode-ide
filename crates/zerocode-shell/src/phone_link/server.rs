@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::book::{self, Book, Pairing, PushTarget, Redeem};
+use super::view::QuestionView;
 
 /// A request line and headers bigger than this are not a phone.
 const MAX_HEAD: usize = 16 * 1024;
@@ -75,6 +76,7 @@ const ASSETS: &[Asset] = &[
 const API: &[(&str, &str)] = &[
     ("GET", "/api/status"),
     ("GET", "/api/panes"),
+    ("POST", "/api/panes/answer"),
     ("POST", "/api/push/subscribe"),
     ("POST", "/api/push/unsubscribe"),
 ];
@@ -152,6 +154,19 @@ pub(crate) struct PaneView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) waiting: Option<&'static str>,
     pub(crate) since_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) question: Option<QuestionView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AnswerOutcome {
+    Answered,
+    NotFound,
+    PermissionExcluded,
+    QuestionChanged,
+    InFlight,
+    InvalidAnswer,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -172,6 +187,14 @@ pub(crate) trait Window: Send + Sync {
     /// listener from loopback and claim the owner's login, so the person is
     /// the one who notices a phone that is not theirs.
     fn paired(&self, _name: &str, _at_ms: i64) {}
+    fn answer_question(
+        &self,
+        _pane_id: &str,
+        _question_id: &str,
+        _selections: Vec<zerocode_core::ask::AskSelection>,
+    ) -> AnswerOutcome {
+        AnswerOutcome::NotFound
+    }
 }
 
 /// Which Host headers are this machine.
@@ -316,10 +339,21 @@ impl Core {
                     }),
                 )
             }
-            "/api/panes" => Response::json(
-                200,
-                &json!({ "now": window.now_ms(), "panes": window.panes() }),
-            ),
+            "/api/panes" => {
+                let can_answer = self.device_can_answer(&device);
+                let mut panes = window.panes();
+                if !can_answer {
+                    for pane in &mut panes {
+                        pane.question = None;
+                    }
+                }
+                Response::json(
+                    200,
+                    &json!({ "now": window.now_ms(), "canAnswer": can_answer, "panes": panes }),
+                )
+            }
+            "/api/panes/answer" if !json_body(request) => Response::error(415, "json"),
+            "/api/panes/answer" => self.answer(&device, window, request),
             "/api/push/subscribe" if !json_body(request) => Response::error(415, "json"),
             "/api/push/subscribe" => self.subscribe(&device, request),
             "/api/push/unsubscribe" => self.unsubscribe(&device),
@@ -454,6 +488,44 @@ impl Core {
         self.save();
         Response::json(200, &json!({ "push": false }))
     }
+
+    fn device_can_answer(&self, device: &str) -> bool {
+        self.book
+            .lock()
+            .ok()
+            .is_some_and(|book| book.can_answer(device))
+    }
+
+    fn answer(&self, device: &str, window: &dyn Window, request: &Request) -> Response {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AnswerRequest {
+            pane_id: String,
+            question_id: String,
+            selections: Vec<zerocode_core::ask::AskSelection>,
+        }
+        if !self.device_can_answer(device) {
+            return Response::error(403, "read-only");
+        }
+        let Ok(req) = serde_json::from_slice::<AnswerRequest>(&request.body) else {
+            return Response::error(400, "body");
+        };
+        if req.pane_id.trim().is_empty()
+            || req.question_id.trim().is_empty()
+            || req.selections.is_empty()
+        {
+            return Response::error(400, "body");
+        }
+        match window.answer_question(&req.pane_id, &req.question_id, req.selections) {
+            AnswerOutcome::Answered => Response::json(200, &json!({ "answered": true })),
+            AnswerOutcome::NotFound => Response::error(404, "not-found"),
+            AnswerOutcome::PermissionExcluded => Response::error(403, "permission-not-allowed"),
+            AnswerOutcome::QuestionChanged => Response::error(409, "question-changed"),
+            AnswerOutcome::InFlight => Response::error(409, "answer-in-flight"),
+            AnswerOutcome::InvalidAnswer => Response::error(400, "invalid-answer"),
+            AnswerOutcome::Failed(_) => Response::error(500, "answer-failed"),
+        }
+    }
 }
 
 /// A body declared as JSON. A page on another origin can send a plain-text
@@ -504,6 +576,7 @@ pub(crate) fn reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         410 => "Gone",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
@@ -582,7 +655,13 @@ pub(crate) async fn serve_connection(
     let (response, head_only) = match outcome {
         Ok(Ok(request)) => {
             let head_only = request.method == "HEAD";
-            (core.handle(window.as_ref(), &request), head_only)
+            let core = std::sync::Arc::clone(&core);
+            let window = std::sync::Arc::clone(&window);
+            let response =
+                tokio::task::spawn_blocking(move || core.handle(window.as_ref(), &request))
+                    .await
+                    .unwrap_or_else(|_| Response::error(500, "internal"));
+            (response, head_only)
         }
         Ok(Err(status)) => (Response::error(status, "request"), false),
         Err(_) => return,
@@ -638,6 +717,7 @@ mod tests {
                 group: "attention",
                 waiting: Some("permission"),
                 since_ms: 900,
+                question: None,
             }],
             told: Mutex::new(Vec::new()),
         }
@@ -1079,5 +1159,511 @@ mod tests {
         assert!(full.ends_with(b"hello"));
         assert!(!head.ends_with(b"hello"));
         assert!(String::from_utf8_lossy(&head).contains("Content-Length: 5"));
+    }
+
+    fn sample_question(id: &str, text: &str) -> QuestionView {
+        use super::super::view::{QuestionItemView, QuestionOptionView};
+        QuestionView {
+            question_id: id.into(),
+            questions: vec![QuestionItemView {
+                question: text.into(),
+                header: Some("Mode".into()),
+                multi_select: false,
+                options: vec![
+                    QuestionOptionView {
+                        label: "Option A".into(),
+                        description: None,
+                    },
+                    QuestionOptionView {
+                        label: "Option B".into(),
+                        description: Some("Second".into()),
+                    },
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn read_only_device_strips_question_and_refuses_answer_with_403() {
+        let core = core();
+        let mut window = window();
+        window.panes = vec![PaneView {
+            id: "term-7".into(),
+            agent: "claude".into(),
+            name: "checkout-a".into(),
+            task: None,
+            group: "attention",
+            waiting: Some("question"),
+            since_ms: 900,
+            question: Some(sample_question("0123456789abcdef", "Pick one?")),
+        }];
+        let token = paired(&core, &window);
+        let bearer = format!("Bearer {token}");
+
+        let panes = core.handle(
+            &window,
+            &from_tailnet("GET", "/api/panes", &[("authorization", &bearer)], ""),
+        );
+        assert_eq!(panes.status, 200);
+        let value: serde_json::Value = serde_json::from_slice(&panes.body).unwrap();
+        assert_eq!(value["canAnswer"], false);
+        assert!(value["panes"][0].get("question").is_none());
+
+        let answer = core.handle(
+            &window,
+            &from_tailnet(
+                "POST",
+                "/api/panes/answer",
+                &[("authorization", &bearer)],
+                r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[0],"other":""}]}"#,
+            ),
+        );
+        assert_eq!(answer.status, 403);
+        let err: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(err["error"], "read-only");
+    }
+
+    #[test]
+    fn authorized_device_gets_question_and_permission_pane_is_excluded() {
+        struct OutcomeWindow {
+            panes: Vec<PaneView>,
+        }
+        impl Window for OutcomeWindow {
+            fn now_ms(&self) -> i64 {
+                1_000
+            }
+            fn status(&self) -> StatusView {
+                StatusView {
+                    version: "9.9.9".into(),
+                    name: "Fixture".into(),
+                }
+            }
+            fn panes(&self) -> Vec<PaneView> {
+                self.panes.clone()
+            }
+            fn answer_question(
+                &self,
+                pane_id: &str,
+                _question_id: &str,
+                _selections: Vec<zerocode_core::ask::AskSelection>,
+            ) -> AnswerOutcome {
+                match pane_id {
+                    "term-3" => AnswerOutcome::PermissionExcluded,
+                    "term-7" => AnswerOutcome::Answered,
+                    "term-8" => AnswerOutcome::InFlight,
+                    "term-9" => AnswerOutcome::InvalidAnswer,
+                    "term-10" => AnswerOutcome::Failed("pty".into()),
+                    _ => AnswerOutcome::NotFound,
+                }
+            }
+        }
+
+        let core = core();
+        let fake = window();
+        let token = paired(&core, &fake);
+        let device_id = core.book.lock().unwrap().devices[0].id.clone();
+        assert!(core.book.lock().unwrap().set_can_answer(&device_id, true));
+        let bearer = format!("Bearer {token}");
+
+        let win = OutcomeWindow {
+            panes: vec![
+                PaneView {
+                    id: "term-3".into(),
+                    agent: "claude".into(),
+                    name: "checkout-a".into(),
+                    task: None,
+                    group: "attention",
+                    waiting: Some("permission"),
+                    since_ms: 900,
+                    question: None,
+                },
+                PaneView {
+                    id: "term-7".into(),
+                    agent: "claude".into(),
+                    name: "checkout-b".into(),
+                    task: None,
+                    group: "attention",
+                    waiting: Some("question"),
+                    since_ms: 950,
+                    question: Some(sample_question("0123456789abcdef", "Pick one?")),
+                },
+            ],
+        };
+
+        let panes = core.handle(
+            &win,
+            &from_tailnet("GET", "/api/panes", &[("authorization", &bearer)], ""),
+        );
+        assert_eq!(panes.status, 200);
+        let value: serde_json::Value = serde_json::from_slice(&panes.body).unwrap();
+        assert_eq!(value["canAnswer"], true);
+        assert!(value["panes"][0].get("question").is_none());
+        assert_eq!(
+            value["panes"][1]["question"]["questionId"],
+            "0123456789abcdef"
+        );
+
+        let perm = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/panes/answer",
+                &[("authorization", &bearer)],
+                r#"{"paneId":"term-3","questionId":"0123456789abcdef","selections":[{"indices":[0],"other":""}]}"#,
+            ),
+        );
+        assert_eq!(perm.status, 403);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&perm.body).unwrap()["error"],
+            "permission-not-allowed"
+        );
+
+        let not_json = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/panes/answer",
+                &[("authorization", &bearer), ("content-type", "text/plain")],
+                "{}",
+            ),
+        );
+        assert_eq!(not_json.status, 415);
+
+        let bad_body = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/panes/answer",
+                &[("authorization", &bearer)],
+                r#"{"paneId":" ","questionId":"q","selections":[{"indices":[0]}]}"#,
+            ),
+        );
+        assert_eq!(bad_body.status, 400);
+
+        let empty_sel = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/panes/answer",
+                &[("authorization", &bearer)],
+                r#"{"paneId":"term-7","questionId":"q","selections":[]}"#,
+            ),
+        );
+        assert_eq!(empty_sel.status, 400);
+
+        for (pane_id, status, err) in [
+            ("term-99", 404, "not-found"),
+            ("term-8", 409, "answer-in-flight"),
+            ("term-9", 400, "invalid-answer"),
+            ("term-10", 500, "answer-failed"),
+        ] {
+            let body = format!(
+                r#"{{"paneId":"{pane_id}","questionId":"0123456789abcdef","selections":[{{"indices":[0],"other":""}}]}}"#
+            );
+            let resp = core.handle(
+                &win,
+                &from_tailnet(
+                    "POST",
+                    "/api/panes/answer",
+                    &[("authorization", &bearer)],
+                    &body,
+                ),
+            );
+            assert_eq!(resp.status, status, "{pane_id}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["error"],
+                err
+            );
+        }
+
+        let ok = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/panes/answer",
+                &[("authorization", &bearer)],
+                r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[0],"other":""}]}"#,
+            ),
+        );
+        assert_eq!(ok.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ok.body).unwrap()["answered"],
+            true
+        );
+    }
+
+    #[test]
+    fn desktop_and_phone_racing_same_question_accepts_only_first_valid_answer() {
+        use std::sync::{Arc, Barrier};
+
+        struct RaceState {
+            active_question: Option<QuestionView>,
+            delivered: Vec<(String, String)>,
+        }
+
+        struct RacingWindow {
+            state: Mutex<RaceState>,
+        }
+
+        impl RacingWindow {
+            fn answer_from(&self, who: &str, pane_id: &str, question_id: &str) -> AnswerOutcome {
+                if pane_id != "term-7" {
+                    return AnswerOutcome::NotFound;
+                }
+                let mut state = self.state.lock().unwrap();
+                let Some(active) = state.active_question.as_ref() else {
+                    return AnswerOutcome::QuestionChanged;
+                };
+                if active.question_id != question_id {
+                    return AnswerOutcome::QuestionChanged;
+                }
+                state
+                    .delivered
+                    .push((who.to_string(), question_id.to_string()));
+                state.active_question = None;
+                AnswerOutcome::Answered
+            }
+        }
+
+        impl Window for RacingWindow {
+            fn now_ms(&self) -> i64 {
+                1_000
+            }
+            fn status(&self) -> StatusView {
+                StatusView {
+                    version: "9.9.9".into(),
+                    name: "Fixture".into(),
+                }
+            }
+            fn panes(&self) -> Vec<PaneView> {
+                let state = self.state.lock().unwrap();
+                vec![PaneView {
+                    id: "term-7".into(),
+                    agent: "claude".into(),
+                    name: "checkout-a".into(),
+                    task: None,
+                    group: if state.active_question.is_some() {
+                        "attention"
+                    } else {
+                        "working"
+                    },
+                    waiting: state.active_question.as_ref().map(|_| "question"),
+                    since_ms: 900,
+                    question: state.active_question.clone(),
+                }]
+            }
+            fn answer_question(
+                &self,
+                pane_id: &str,
+                question_id: &str,
+                _selections: Vec<zerocode_core::ask::AskSelection>,
+            ) -> AnswerOutcome {
+                self.answer_from("phone", pane_id, question_id)
+            }
+        }
+
+        let core = Arc::new(core());
+        let win = Arc::new(RacingWindow {
+            state: Mutex::new(RaceState {
+                active_question: Some(sample_question("1111111111111111", "First question?")),
+                delivered: Vec::new(),
+            }),
+        });
+        let token = paired(&core, &window());
+        let device_id = core.book.lock().unwrap().devices[0].id.clone();
+        assert!(core.book.lock().unwrap().set_can_answer(&device_id, true));
+        let bearer = format!("Bearer {token}");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let phone_core = Arc::clone(&core);
+        let phone_win = Arc::clone(&win);
+        let phone_barrier = Arc::clone(&barrier);
+        let phone_bearer = bearer.clone();
+        let phone_thread = std::thread::spawn(move || {
+            phone_barrier.wait();
+            phone_core.handle(
+                phone_win.as_ref(),
+                &from_tailnet(
+                    "POST",
+                    "/api/panes/answer",
+                    &[("authorization", &phone_bearer)],
+                    r#"{"paneId":"term-7","questionId":"1111111111111111","selections":[{"indices":[0],"other":""}]}"#,
+                ),
+            )
+        });
+
+        let desktop_win = Arc::clone(&win);
+        let desktop_barrier = Arc::clone(&barrier);
+        let desktop_thread = std::thread::spawn(move || {
+            desktop_barrier.wait();
+            desktop_win.answer_from("desktop", "term-7", "1111111111111111")
+        });
+
+        let phone_resp = phone_thread.join().unwrap();
+        let desktop_outcome = desktop_thread.join().unwrap();
+
+        let phone_won = phone_resp.status == 200;
+        let desktop_won = desktop_outcome == AnswerOutcome::Answered;
+        assert_ne!(phone_won, desktop_won, "exactly one answer must win");
+        if !phone_won {
+            assert_eq!(phone_resp.status, 409);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&phone_resp.body).unwrap()["error"],
+                "question-changed"
+            );
+        }
+        if !desktop_won {
+            assert_eq!(desktop_outcome, AnswerOutcome::QuestionChanged);
+        }
+        assert_eq!(win.state.lock().unwrap().delivered.len(), 1);
+
+        // Both desktop and phone observe the question cleared.
+        assert!(win.panes()[0].question.is_none());
+        let phone_panes = core.handle(
+            win.as_ref(),
+            &from_tailnet("GET", "/api/panes", &[("authorization", &bearer)], ""),
+        );
+        assert_eq!(phone_panes.status, 200);
+        let panes_json: serde_json::Value = serde_json::from_slice(&phone_panes.body).unwrap();
+        assert!(panes_json["panes"][0].get("question").is_none());
+
+        // A new question appears; a late retry carrying the old questionId
+        // is rejected with 409 and never delivered to the new question.
+        win.state.lock().unwrap().active_question =
+            Some(sample_question("2222222222222222", "Second question?"));
+        let late_retry = core.handle(
+            win.as_ref(),
+            &from_tailnet(
+                "POST",
+                "/api/panes/answer",
+                &[("authorization", &bearer)],
+                r#"{"paneId":"term-7","questionId":"1111111111111111","selections":[{"indices":[1],"other":""}]}"#,
+            ),
+        );
+        assert_eq!(late_retry.status, 409);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&late_retry.body).unwrap()["error"],
+            "question-changed"
+        );
+        let state = win.state.lock().unwrap();
+        assert_eq!(state.delivered.len(), 1);
+        assert_eq!(
+            state
+                .active_question
+                .as_ref()
+                .map(|q| q.question_id.as_str()),
+            Some("2222222222222222")
+        );
+    }
+
+    #[test]
+    fn invalid_phone_selections_return_400_invalid_answer() {
+        use super::super::view::{MAX_PHONE_OTHER_BYTES, validate_phone_selections};
+        use zerocode_core::ask::{AskOption, AskPrompt, AskQuestion};
+
+        struct ValidatingWindow {
+            prompt: AskPrompt,
+            qid: String,
+        }
+        impl Window for ValidatingWindow {
+            fn now_ms(&self) -> i64 {
+                1_000
+            }
+            fn status(&self) -> StatusView {
+                StatusView {
+                    version: "9.9.9".into(),
+                    name: "Fixture".into(),
+                }
+            }
+            fn panes(&self) -> Vec<PaneView> {
+                Vec::new()
+            }
+            fn answer_question(
+                &self,
+                pane_id: &str,
+                question_id: &str,
+                selections: Vec<zerocode_core::ask::AskSelection>,
+            ) -> AnswerOutcome {
+                if pane_id != "term-7" {
+                    return AnswerOutcome::NotFound;
+                }
+                if question_id != self.qid {
+                    return AnswerOutcome::QuestionChanged;
+                }
+                if !validate_phone_selections(&self.prompt, &selections) {
+                    return AnswerOutcome::InvalidAnswer;
+                }
+                AnswerOutcome::Answered
+            }
+        }
+
+        let core = core();
+        let token = paired(&core, &window());
+        let device_id = core.book.lock().unwrap().devices[0].id.clone();
+        assert!(core.book.lock().unwrap().set_can_answer(&device_id, true));
+        let bearer = format!("Bearer {token}");
+
+        let win = ValidatingWindow {
+            prompt: AskPrompt {
+                questions: vec![AskQuestion {
+                    question: "Pick one?".into(),
+                    header: None,
+                    multi_select: false,
+                    options: vec![
+                        AskOption {
+                            label: "A".into(),
+                            description: None,
+                        },
+                        AskOption {
+                            label: "B".into(),
+                            description: None,
+                        },
+                    ],
+                }],
+            },
+            qid: "0123456789abcdef".into(),
+        };
+
+        let over_other = format!(
+            r#"{{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{{"indices":[],"other":"{}"}}]}}"#,
+            "x".repeat(MAX_PHONE_OTHER_BYTES + 1)
+        );
+        for payload in [
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[4000000000],"other":""}]}"#.to_string(),
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[2],"other":""}]}"#.to_string(),
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[0],"other":""},{"indices":[1],"other":""}]}"#.to_string(),
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[0,1],"other":""}]}"#.to_string(),
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[],"other":"\u0003"}]}"#.to_string(),
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[],"other":"\u001b[A"}]}"#.to_string(),
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[],"other":"\u0000"}]}"#.to_string(),
+            over_other,
+        ] {
+            let resp = core.handle(
+                &win,
+                &from_tailnet(
+                    "POST",
+                    "/api/panes/answer",
+                    &[("authorization", &bearer)],
+                    &payload,
+                ),
+            );
+            assert_eq!(resp.status, 400, "{payload}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["error"],
+                "invalid-answer",
+                "{payload}"
+            );
+        }
+
+        let valid = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/panes/answer",
+                &[("authorization", &bearer)],
+                r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[1],"other":"line 1\nline 2"}]}"#,
+            ),
+        );
+        assert_eq!(valid.status, 200);
     }
 }

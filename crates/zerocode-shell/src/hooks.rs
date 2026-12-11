@@ -6128,6 +6128,7 @@ pub(crate) mod tests {
             said: None,
             ask: report.ask.clone(),
             ask_prompt: report.ask_prompt.clone(),
+            ask_from_hook: report.ask_prompt.is_some(),
             approval: None,
             autonomy: None,
         };
