@@ -315,7 +315,11 @@ impl PumpScheduler {
 }
 
 /// Whether the pump runs every 15 ms on its own, or sleeps until CEF asks
-/// for work.
+/// for work. It runs while a browser is open or being born (t-175865): CEF's
+/// own pump ends a turn after 10 ms whatever work is left and does not ask
+/// again, so a birth begun with no browser open stood still until the next
+/// birth woke the pump. With nothing open and nothing being born it sleeps,
+/// as 185928bf3 made it.
 fn keeps_pumping() -> bool {
     pumps_unasked(
         OPEN_BROWSERS.load(Ordering::Acquire),
@@ -325,8 +329,8 @@ fn keeps_pumping() -> bool {
 }
 
 /// [`keeps_pumping`] on its three counts.
-fn pumps_unasked(open_browsers: usize, _births: usize, exit_pending: bool) -> bool {
-    open_browsers > 0 || exit_pending
+fn pumps_unasked(open_browsers: usize, births: usize, exit_pending: bool) -> bool {
+    open_browsers > 0 || births > 0 || exit_pending
 }
 
 wrap_browser_process_handler! {
