@@ -80,7 +80,9 @@
     queueActions: new Set(),
     sendingTurns: new Map(),
     turnChannels: new Map(),
+    hasTurnChannelsSnapshot: false,
     stopActions: new Set(),
+    stoppingBots: new Set(),
     composerMoodOwners: new Map(),
     failedDrafts: new Map(),
     isPickingFolder: false,
@@ -276,6 +278,7 @@
     btnClearRoom: document.getElementById("btn-clear-room"),
     roomClearPanel: document.getElementById("room-clear-panel"),
     roomClearTitle: document.getElementById("room-clear-title"),
+    roomClearError: document.getElementById("room-clear-error"),
     btnConfirmClearRoom: document.getElementById("btn-confirm-clear-room"),
     btnCancelClearRoom: document.getElementById("btn-cancel-clear-room"),
     btnRoomSettings: document.getElementById("btn-room-settings"),
@@ -1206,7 +1209,7 @@
       else replies.push(line);
     }
     const bots = plan.shares.map((share) => state.registry.bots.find((bot) => bot.id.toLowerCase() === share.id.toLowerCase()));
-    const turnOn = (bot) => Boolean(bot) && isTurnMood(botMood(bot)) && (state.turnChannels.get(bot.id) ?? channelId) === channelId;
+    const turnOn = (bot) => isBotRunningInChannel(bot, channelId);
     const live = !result && (isChannelLocked(channelId) || bots.some(turnOn));
     const members = plan.shares.map((share, at) => {
       const bot = bots[at];
@@ -1506,6 +1509,7 @@
       [/^channels_meta_unreadable$/i, () => t("bots.errChannelsMetaUnreadable", "대화방 설정 파일을 읽을 수 없어 변경을 중단했습니다.")],
       [/^channel_not_found$/i, () => t("bots.errChannelNotFound", "이미 삭제되었거나 찾을 수 없는 대화방입니다.")],
       [/^queue_unavailable$/i, () => t("bots.errQueueUnavailable", "대기 줄 상태를 확인할 수 없어 지금은 처리할 수 없습니다.")],
+      [/^routines_unavailable$/i, () => t("bots.roomDeleteBlockedRoutinesUnavailable", "루틴 상태를 확인할 수 없어 삭제할 수 없습니다")],
       // What the form's own fields can be refused for (core `BotsError`): each says which field to fix and how.
       [/invalid bot endpoint.*too long/i, () => t("bots.errEndpointLong", "끝점 주소나 모델 이름이 너무 깁니다. 줄여서 다시 입력하세요.")],
       [/invalid bot endpoint.*model/i, () => t("bots.errEndpointModel", "끝점의 모델 이름을 확인하세요. 비워 둘 수 없고, 공백이나 주소(://)가 들어 있으면 안 됩니다.")],
@@ -1515,6 +1519,12 @@
       [/invalid binding model/i, () => t("bots.errBindingModel", "모델을 확인하세요. 비워 둘 수 없고, 끝점 봇은 끝점에 적은 모델 이름과 같아야 합니다.")],
     ].find(([pattern]) => pattern.test(words));
     return known ? known[1]() : t("bots.errGeneric", "처리하지 못했습니다. 잠시 뒤에 다시 시도하세요.");
+  }
+
+  function plainClearRoomError(err) {
+    return /^channel_busy$/i.test(errorWords(err).trim())
+      ? t("bots.clearRoomBusy", "진행 중인 차례나 승인이 끝난 뒤에 대화를 비울 수 있습니다.")
+      : plainError(err);
   }
 
   function providerMeta(provider) {
@@ -2458,6 +2468,7 @@
     dom.btnRoomModalDelete.disabled = open;
     dom.btnRoomModalCancel.disabled = open;
     dom.btnRoomModalSave.disabled = open;
+    if (open) dom.roomDeletePanel?.scrollIntoView({ block: "nearest" });
   }
 
   function closeRoomDeleteStrip(restoreFocus = false) {
@@ -2505,6 +2516,9 @@
         }
         if (preview?.queue_unavailable) {
           reasons.push(t("bots.roomDeleteBlockedQueueUnavailable", "대기 줄 상태를 확인할 수 없어 삭제할 수 없습니다"));
+        }
+        if (preview?.routines_unavailable) {
+          reasons.push(t("bots.roomDeleteBlockedRoutinesUnavailable", "루틴 상태를 확인할 수 없어 삭제할 수 없습니다"));
         }
         dom.roomDeletePanel.dataset.tone = "warn";
         dom.roomDeleteTitle.textContent = t("bots.roomDeleteBlockedTitle", "지금은 이 방을 삭제할 수 없습니다");
@@ -2585,9 +2599,16 @@
     state.channelClearGen.set(channelId, (state.channelClearGen.get(channelId) || 0) + 1);
   }
 
+  function clearRoomClearError() {
+    if (!dom.roomClearError) return;
+    dom.roomClearError.textContent = "";
+    dom.roomClearError.hidden = true;
+  }
+
   function closeClearRoomPanel() {
     pendingClearRoomId = null;
     pendingClearRoomName = "";
+    clearRoomClearError();
     dom.roomClearPanel.hidden = true;
   }
 
@@ -2602,6 +2623,7 @@
     if (!targetId || targetId !== state.activeChannelId) return;
     pendingClearRoomId = targetId;
     pendingClearRoomName = channelLabel(targetId);
+    clearRoomClearError();
     paintClearRoomTitle();
     dom.roomClearPanel.hidden = false;
     dom.btnCancelClearRoom.focus();
@@ -2617,6 +2639,13 @@
     state.discussionProgressByChannel.delete(channelId);
     state.activeDiscussionChannels.delete(channelId);
     state.failedTurnsByChannel.delete(channelId);
+    for (const botId of [...state.stoppingBots]) {
+      const mapped = state.turnChannels.get(botId);
+      if (!mapped || mapped === channelId) state.stoppingBots.delete(botId);
+    }
+    for (const [botId, mapped] of [...state.turnChannels.entries()]) {
+      if (mapped === channelId) state.turnChannels.delete(botId);
+    }
     clearChannelStream(channelId);
     if (channelId === pendingClearRoomId) {
       closeClearRoomPanel();
@@ -3169,9 +3198,16 @@
     return isBusyMood(mood) || mood === "waiting";
   }
 
+  function isBotRunningInChannel(bot, channelId) {
+    if (!bot || !isTurnMood(botMood(bot))) return false;
+    if (state.turnChannels.has(bot.id)) {
+      return state.turnChannels.get(bot.id) === channelId;
+    }
+    return !state.hasTurnChannelsSnapshot && state.turnChannels.size === 0;
+  }
+
   function activeTurnBotsInChannel(channelId) {
-    return state.registry.bots.filter((candidate) =>
-      isTurnMood(botMood(candidate)) && (state.turnChannels.get(candidate.id) ?? channelId) === channelId);
+    return state.registry.bots.filter((candidate) => isBotRunningInChannel(candidate, channelId));
   }
 
   function isActiveRoomDiscussion(channelId) {
@@ -3184,12 +3220,16 @@
   /* The turn the Stop button ends: the active bot's when it runs in this room, else another bot's turn running here.
    * A delta names the room its turn runs in; a bot already busy when the window opened is taken to run in this one,
    * and the backend says whether anything was running there. */
-  function stoppableTurn() {
-    const channelId = state.activeChannelId;
+  function stoppableTurn(channelId = state.activeChannelId) {
     const active = activeBot();
     const running = activeTurnBotsInChannel(channelId);
     const bot = (active && running.find((candidate) => candidate.id === active.id)) || running[0];
     if (bot) return { bot, channelId };
+    const pendingSend = state.sendingTurns.get(channelId);
+    if (pendingSend && !pendingSend.ended) {
+      const sendingBot = state.registry.bots.find((candidate) => candidate.id === pendingSend.botId);
+      if (sendingBot) return { bot: sendingBot, channelId };
+    }
     // Between two turns of a delegation or discussion nothing runs, yet the chain is open: the person's Stop
     // stays available, naming the chair, and ends the remaining hops.
     const plan = isChannelLocked(channelId) ? openDelegationPlan() : null;
@@ -3206,7 +3246,7 @@
     const turn = stoppableTurn();
     dom.btnStopTurn.hidden = !turn;
     if (!turn) return;
-    const stopping = state.stopActions.has(turn.bot.id);
+    const stopping = state.stopActions.has(turn.bot.id) || state.stoppingBots.has(turn.bot.id);
     dom.btnStopTurn.disabled = stopping;
     dom.btnStopTurn.setAttribute("aria-busy", String(stopping));
     // In a delegation the one Stop ends all of it, whichever bot is at work, and its words say so.
@@ -3227,17 +3267,18 @@
         : t("bots.stopTurnHelp", "이 봇의 응답을 지금 멈춥니다. 하던 말은 남기지 않습니다");
   }
 
-  /* The person's Stop. What the bot had said so far is not kept: its stream leaves the page, the bot rests, and the
-   * backend answers whether a turn was running there at all. */
+  /* The person's Stop. What the bot had said so far is not kept: its stream leaves the page, and the backend
+   * turn_cancelled / bot_mood(idle) delta unwinds the bot's busy state. */
   async function stopTurn(ev) {
     const turn = stoppableTurn();
-    if (!turn || state.stopActions.has(turn.bot.id)) return;
+    if (!turn || state.stopActions.has(turn.bot.id) || state.stoppingBots.has(turn.bot.id)) return;
     const { bot, channelId } = turn;
     const delegating = Boolean(openDelegationPlan());
     const runningAgy = delegating
       ? activeTurnBotsInChannel(channelId).find((candidate) => candidate.binding?.provider === "antigravity")
       : null;
     state.stopActions.add(bot.id);
+    state.stoppingBots.add(bot.id);
     syncStopButton();
     try {
       if (await invokePerson("bots_cancel_turn", { channel_id: channelId, bot_id: bot.id }, ev)) {
@@ -3250,13 +3291,12 @@
           state.cancelledStreams.add(streamKey(channelId, runningAgy.id));
           clearBotStream(channelId, runningAgy.id, note);
         }
-        if (bot.id !== runningAgy?.id) {
-          state.moods[bot.id] = "idle";
-          state.turnChannels.delete(bot.id);
-        }
         if (state.activeChannelId === channelId) dom.compileInfo.textContent = note;
+      } else {
+        state.stoppingBots.delete(bot.id);
       }
     } catch (err) {
+      state.stoppingBots.delete(bot.id);
       dom.compileInfo.textContent = plainError(err);
     } finally {
       state.stopActions.delete(bot.id);
@@ -4526,7 +4566,7 @@
       }
     }
     // Track ownership at receipt, even if the failed invoke settles before the next frame.
-    if (delta.bot_id && delta.mood) {
+    if (delta.bot_id && (delta.mood || delta.kind === "turn_cancelled" || delta.kind === "turn_completed" || delta.kind === "turn_failed")) {
       const turn = state.sendingTurns.get(delta.channel_id);
       state.composerMoodOwners.delete(delta.bot_id);
       if (turn?.botId === delta.bot_id) {
@@ -4588,7 +4628,12 @@
             if (ev.channel_id) state.turnChannels.set(ev.bot_id, ev.channel_id);
           } else {
             state.turnChannels.delete(ev.bot_id);
+            state.stoppingBots.delete(ev.bot_id);
           }
+        } else if (ev.kind === "turn_cancelled" && ev.bot_id) {
+          state.moods[ev.bot_id] = "idle";
+          state.turnChannels.delete(ev.bot_id);
+          state.stoppingBots.delete(ev.bot_id);
         }
         if (ev.channel_id && !deletedChannelIds.has(ev.channel_id) && !state.channels.includes(ev.channel_id)) {
           state.channels.push(ev.channel_id);
@@ -4666,6 +4711,9 @@
         if (atRest || ev.kind === "turn_completed" || ev.kind === "turn_cancelled" || ev.kind === "turn_failed" || ev.kind === "peer_reply" || ev.kind === "routine_completed" || ev.kind === "take_control") {
           const botId = ev.message?.sender_id ?? ev.bot_id;
           const channelId = ev.message?.channel_id ?? ev.channel_id ?? state.activeChannelId;
+          if (botId && (ev.kind === "turn_cancelled" || ev.kind === "turn_completed" || ev.kind === "turn_failed" || (atRest && !isTurnMood(ev.mood)))) {
+            state.stoppingBots.delete(botId);
+          }
           if (ev.kind === "turn_completed" && channelId) {
             const activeFail = state.failedTurnsByChannel.get(channelId);
             if (activeFail && (!botId || activeFail.botId === botId)) {
@@ -5019,6 +5067,7 @@
           handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: bot.id, mood: "idle" });
         }
         if (isTurnCancelled(err)) {
+          state.stoppingBots.delete(bot.id);
           state.cancelledStreams.add(streamKey(targetChannelId, bot.id));
           dom.compileInfo.textContent = turnStoppedNote(bot);
           clearBotStream(targetChannelId, bot.id, turnStoppedNote(bot));
@@ -5330,16 +5379,19 @@
         closeClearRoomPanel();
         return;
       }
+      clearRoomClearError();
       dom.btnConfirmClearRoom.disabled = true;
       dom.btnConfirmClearRoom.setAttribute("aria-busy", "true");
       try {
         await invokePerson("bots_clear_channel", { channel_id: targetId }, ev);
         applyChannelCleared(targetId);
       } catch (err) {
-        closeClearRoomPanel();
-        dom.compileInfo.textContent = /^channel_busy$/i.test(errorWords(err).trim())
-          ? t("bots.clearRoomBusy", "진행 중인 차례나 승인이 끝난 뒤에 대화를 비울 수 있습니다.")
-          : plainError(err);
+        const msg = plainClearRoomError(err);
+        if (dom.roomClearError) {
+          dom.roomClearError.textContent = msg;
+          dom.roomClearError.hidden = false;
+        }
+        dom.compileInfo.textContent = msg;
       } finally {
         dom.btnConfirmClearRoom.disabled = false;
         dom.btnConfirmClearRoom.setAttribute("aria-busy", "false");
@@ -5398,6 +5450,7 @@
         }
       } catch (err) {
         showRoomHint(errorWords(err) || "channel_busy");
+        dom.roomModalHint?.scrollIntoView({ block: "nearest" });
       }
     });
     dom.roomModalForm.addEventListener("submit", async (ev) => {
@@ -5621,6 +5674,14 @@
       if (room?.id) rememberChannel(room);
     }
     state.moods = snap.moods || {};
+    state.stoppingBots.clear();
+    state.turnChannels.clear();
+    state.hasTurnChannelsSnapshot = Boolean(snap.turn_channels && typeof snap.turn_channels === "object");
+    if (state.hasTurnChannelsSnapshot) {
+      for (const [botId, chId] of Object.entries(snap.turn_channels)) {
+        if (chId) state.turnChannels.set(botId, chId);
+      }
+    }
     state.approvals = snap.approvals || [];
     for (const pending of snap.pending_relays ?? []) setPendingRelay(pending.channel_id, pending);
     state.queuedMessages = snap.queued_messages ?? [];

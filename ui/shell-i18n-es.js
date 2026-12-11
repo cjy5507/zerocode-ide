@@ -8821,6 +8821,7 @@ registerI18nCatalog("es", {
     "bots.roomDeleteBlockedQueued": "{{count}} mensaje(s) en cola",
     "bots.roomDeleteBlockedRoutines": "{{count}} rutina(s) vinculada(s)",
     "bots.roomDeleteBlockedQueueUnavailable": "No se puede comprobar el estado de la cola ahora mismo",
+    "bots.roomDeleteBlockedRoutinesUnavailable": "No se puede comprobar el estado de las rutinas ahora mismo",
     "bots.sectionBasic": "Información básica",
     "bots.sectionConnection": "Conexión · Modelo",
     "bots.sectionSoul": "Alma · Rol",

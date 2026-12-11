@@ -40,7 +40,8 @@ use crate::bots_runtime::{
 use crate::bots_store::{
     BotChannelInfo, BotDocsPayload, ChannelPage, QueueLoadWarning, append_channel_message,
     bot_workspace_dir, clear_channel, count_channel_messages, create_room, delete_channel,
-    ensure_bot_docs, list_channel_infos, load_registry, load_routines, read_bot_docs,
+    effective_channel_members, ensure_bot_docs, list_channel_infos,
+    list_channel_infos_for_registry, load_registry, load_routines, read_bot_docs,
     read_channel_messages_since_seq, read_channel_page, remove_bot_dir, room_discussion,
     save_bot_docs, save_registry, save_routines, update_channel_meta,
 };
@@ -189,6 +190,8 @@ pub(crate) struct BotsBootstrapPayload {
     pub(crate) runtime_budget: RuntimeBudgetSnapshot,
     pub(crate) endpoint_key_present: HashMap<String, bool>,
     pub(crate) max_composer_attachments: usize,
+    #[serde(default)]
+    pub(crate) turn_channels: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1020,7 +1023,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             lineup,
             endpoint_key_present,
         } = collect_shared_context(&state, &registry);
-        let channel_infos = list_channel_infos(state.config_root());
+        let channel_infos = list_channel_infos_for_registry(state.config_root(), &registry);
         let channels: Vec<String> = channel_infos.iter().map(|info| info.id.clone()).collect();
         Ok(BotsBootstrapPayload {
             registry,
@@ -1044,6 +1047,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             runtime_budget: state.bots().budget_snapshot(),
             endpoint_key_present,
             max_composer_attachments: MAX_COMPOSER_ATTACHMENTS,
+            turn_channels: state.bots().turn_channels_snapshot(),
         })
     })
     .await
@@ -2146,8 +2150,33 @@ struct WarmWireLeaseGuard<'a> {
     keep_warm: bool,
 }
 
+impl<'a> WarmWireLeaseGuard<'a> {
+    fn new(
+        runtime: &'a BotsRuntime,
+        wires: &'a wire_runtime::WireRuntime,
+        key: WarmPoolKey,
+        session_id: wire_runtime::WireId,
+        parked_in_pool: bool,
+    ) -> Self {
+        runtime.register_active_wire(&key.channel_id, &key.bot_id, u64::from(session_id));
+        Self {
+            runtime,
+            wires,
+            key,
+            session_id,
+            parked_in_pool,
+            keep_warm: false,
+        }
+    }
+}
+
 impl Drop for WarmWireLeaseGuard<'_> {
     fn drop(&mut self) {
+        self.runtime.unregister_active_wire(
+            &self.key.channel_id,
+            &self.key.bot_id,
+            u64::from(self.session_id),
+        );
         if !self.keep_warm {
             if self.parked_in_pool {
                 let _ = self
@@ -3064,14 +3093,13 @@ fn execute_bot_turn_on_wire(
             (session, parked, false, 0, 0, 0)
         };
 
-    let mut lease_guard = WarmWireLeaseGuard {
-        runtime: state.bots(),
+    let mut lease_guard = WarmWireLeaseGuard::new(
+        state.bots(),
         wires,
-        key: pool_key.clone(),
-        session_id: session.id,
+        pool_key.clone(),
+        session.id,
         parked_in_pool,
-        keep_warm: false,
-    };
+    );
 
     // A Stop that came while the CLI started leaves the prompt unsent.
     if cancel.is_cancelled() {
@@ -3207,6 +3235,9 @@ const WIRE_TURN_LIMIT: Duration = Duration::from_secs(120);
 
 /// How long the person has to answer a card before the turn is given up.
 const APPROVAL_LIMIT: Duration = Duration::from_secs(300);
+
+// chosen, not measured: short grace for cooperative CLI interrupt before hard process kill on user stop/take-control
+pub(crate) const BOT_INTERRUPT_WAIT: Duration = Duration::from_secs(2);
 
 /// What the person did with a card a turn waited on.
 #[derive(Debug, PartialEq, Eq)]
@@ -3451,6 +3482,8 @@ pub(crate) fn drive_wire_turn(
                     continue;
                 }
                 PersonReply::TakeControl => {
+                    let _ =
+                        port.answer(ask, None, &[], Some("Person took control in ZeroCode Bots"));
                     port.interrupt();
                     return Ok(WireEnd::TakenOver);
                 }
@@ -3531,7 +3564,9 @@ impl WireTurnPort for LiveWire<'_> {
     }
 
     fn interrupt(&self) {
-        let _ = self.session.interrupt();
+        if self.session.interrupt_within(BOT_INTERRUPT_WAIT).is_err() {
+            let _ = self.state.shell_runtime().wires.stop(self.session.id);
+        }
     }
 
     fn stream(&self, live_text: &str) -> bool {
@@ -4361,7 +4396,7 @@ pub(crate) fn room_discussion_for(
     text: &str,
     discuss: Option<bool>,
 ) -> RoomTurn {
-    let (topic, member_ids) = room_discussion(config_root, channel_id);
+    let (topic, member_ids) = effective_channel_members(config_root, channel_id, registry);
     let members = room_members(registry, &member_ids);
     let discusses = members.len() >= 2;
     let force_discuss = discuss == Some(true);
@@ -5638,6 +5673,22 @@ fn run_human_message_turn(
         }
     }
 
+    if bot_msg.kind == ChannelMessageKind::SystemHandoff {
+        finish_relay_and_wake_queue(app, state, channel_id, relay.generation);
+        let relay_discard_reason =
+            (!relay.discarded_relay_peers.is_empty()).then_some(RelayDiscardReason::NewMessage);
+        return Ok(SendTurnOutcome {
+            human_message: human_msg,
+            bot_message: bot_msg,
+            binding_mode,
+            reanchored: force_reanchor,
+            dynamic_memory_sent: false,
+            pending_relay: None,
+            discarded_relay_peers: relay.discarded_relay_peers,
+            relay_discard_reason,
+        });
+    }
+
     let hops = peer_hops_after_reply(
         room_discusses,
         text,
@@ -5746,27 +5797,27 @@ fn unrun_share_line(
     app: &AppHandle,
     state: &AppState,
     channel_id: &str,
-    peer_bot: &BotSpec,
-    hop: &PendingRelayHop,
+    peer_bot_id: &str,
+    reply_to_seq: u64,
 ) -> Option<ChannelMessage> {
     let message = append_peer_reply(
         state.config_root(),
         channel_id,
-        &peer_bot.id,
+        peer_bot_id,
         ChannelMessageKind::TurnFailed,
         TurnFailure::Run.word().to_string(),
-        Some(hop.reply_to_seq),
+        Some(reply_to_seq),
     )
     .ok()?;
     emit_bots_delta(
         app,
         state,
         BotDeltaEvent {
-            bot_id: Some(peer_bot.id.clone()),
+            bot_id: Some(peer_bot_id.to_string()),
             channel_id: Some(channel_id.to_string()),
             message: Some(message.clone()),
             error_kind: Some(BotTurnErrorKind::ExecutionFailed),
-            trigger_seq: Some(hop.reply_to_seq),
+            trigger_seq: Some(reply_to_seq),
             ..BotDeltaEvent::new("peer_turn_failed", state.bots().budget_snapshot())
         },
         true,
@@ -5788,7 +5839,7 @@ fn run_relay_hops(
         || load_registry(state.config_root()),
         |saved, peer_bot, hop, grant| {
             if !grant.admitted {
-                return unrun_share_line(app, state, channel_id, peer_bot, hop);
+                return unrun_share_line(app, state, channel_id, &peer_bot.id, hop.reply_to_seq);
             }
             let began_ms = epoch_ms_now();
             let mut finish_guard = TurnFinishGuard {
@@ -5925,6 +5976,9 @@ fn run_relay_hops(
             },
         );
     }
+    for (skipped_bot_id, reply_to_seq) in &response.skipped_mentions {
+        unrun_share_line(app, state, channel_id, skipped_bot_id, *reply_to_seq);
+    }
     if !response.discarded_relay_peers.is_empty() {
         emit_relay_delta(
             app,
@@ -6002,7 +6056,8 @@ pub(crate) async fn bots_discussion_round(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let registry = load_registry(state.config_root())?;
-        let (_, member_ids) = room_discussion(state.config_root(), &channel_id);
+        let (_, member_ids) =
+            effective_channel_members(state.config_root(), &channel_id, &registry);
         let members = room_members(&registry, &member_ids);
         if members.len() < 2 {
             return Err("this room has no discussion to continue".to_string());
@@ -6520,11 +6575,16 @@ pub(crate) fn bots_cancel_turn(
         );
     }
     // A delegation's Stop ends every turn of the room's chain, so each bot it ended is told as stopped.
+    let mut session_ids_to_stop = Vec::new();
     for stopped_bot in stopped.bots {
-        stop_warm_sessions(
-            &state.shell_runtime().wires,
-            state.bots().evict_warm_for_bot(&stopped_bot),
-        );
+        for id in state
+            .bots()
+            .stop_session_ids_for_bot_in_channel(&channel_id, &stopped_bot)
+        {
+            if !session_ids_to_stop.contains(&id) {
+                session_ids_to_stop.push(id);
+            }
+        }
         emit_bots_delta(
             &app,
             &state,
@@ -6540,6 +6600,7 @@ pub(crate) fn bots_cancel_turn(
     if stopped.queue_changed {
         emit_queue_updated(&app, &state, Some(&bot_id));
     }
+    stop_warm_sessions(&state.shell_runtime().wires, session_ids_to_stop);
     Ok(true)
 }
 
@@ -6775,7 +6836,7 @@ fn resolve_workspace_root_for_channel(
     if let Some(ch) = channel_id
         && let Ok(registry) = load_registry(state.config_root())
     {
-        let (_, member_ids) = room_discussion(state.config_root(), ch);
+        let (_, member_ids) = effective_channel_members(state.config_root(), ch, &registry);
         for member_id in &member_ids {
             if let Some(bot) = registry.get(member_id)
                 && let Some(ws) = bot
@@ -6920,7 +6981,8 @@ pub(crate) async fn bots_retry_turn(
             .get(&bot_id)
             .ok_or_else(|| format!("bot `{bot_id}` not found"))?;
         let messages = read_channel_page(state.config_root(), &channel_id, None, 500)?.messages;
-        let (topic, member_ids) = room_discussion(state.config_root(), &channel_id);
+        let (topic, member_ids) =
+            effective_channel_members(state.config_root(), &channel_id, &registry);
         let mut members = room_members(&registry, &member_ids);
         if members.is_empty() {
             members = registry.bots.iter().map(|b| b.id.clone()).collect();

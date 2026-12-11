@@ -43926,3 +43926,481 @@ mod bots_providers {
         rt.finish_relay_window(&info.id, admission.generation);
     }
 }
+
+mod bots_208_fixes {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    use crate::bots_runtime::{BotsRuntime, TurnCancel, peer_hops_after_reply};
+    use crate::bots_store::{
+        create_room, effective_channel_members, list_channel_infos_for_registry,
+        update_channel_meta,
+    };
+    use crate::cmd::bots::{
+        PersonReply, WireEnd, WireTurnPort, clear_channel_for_app_state,
+        delete_channel_for_app_state, drive_wire_turn, room_discussion_for,
+    };
+    use crate::wire_runtime::{WireAsk, WireLog, WireOption};
+    use zerocode_core::bots::{
+        BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, TurnHand,
+        delegation_turns, extra_round_max_turns, parallel_discussion_max_turns,
+    };
+
+    fn test_bot(id: &str, provider: BotProvider) -> BotSpec {
+        BotSpec {
+            id: id.to_string(),
+            name: format!("Bot {id}"),
+            summary: String::new(),
+            appearance: BotAppearance {
+                shape: "pebble".to_string(),
+                palette: "cobalt".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider,
+                account_id: None,
+                model: "claude-sonnet-4-5".to_string(),
+                effort: None,
+            },
+            workspace_path: None,
+            custom_endpoint: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn bots_stop_and_take_control_kill_refusing_wire_process_without_30s_hang() {
+        struct TakeControlPort {
+            asks: RefCell<Vec<WireAsk>>,
+            calls: RefCell<Vec<&'static str>>,
+            answered_note: RefCell<Option<String>>,
+        }
+
+        impl WireTurnPort for TakeControlPort {
+            fn log(&self) -> Result<WireLog, String> {
+                Ok(WireLog {
+                    found: true,
+                    skipped: false,
+                    next: 0,
+                    turns: Vec::new(),
+                    status: "working",
+                    asks: self.asks.borrow().clone(),
+                    live: Vec::new(),
+                    agent: "claude".to_string(),
+                    protocol: "claude-stream",
+                    model: None,
+                    models: Vec::new(),
+                    mode: None,
+                    modes: Vec::new(),
+                    commands: Vec::new(),
+                    version: None,
+                    usage: None,
+                    tasks: Vec::new(),
+                    steer: false,
+                    session: None,
+                    continued_in: None,
+                })
+            }
+
+            fn answer(
+                &self,
+                ask: &WireAsk,
+                _option: Option<&str>,
+                _answers: &[Vec<String>],
+                note: Option<&str>,
+            ) -> Result<(), String> {
+                self.calls.borrow_mut().push("answer");
+                *self.answered_note.borrow_mut() = note.map(str::to_string);
+                self.asks.borrow_mut().retain(|open| open.id != ask.id);
+                Ok(())
+            }
+
+            fn interrupt(&self) {
+                self.calls.borrow_mut().push("interrupt");
+            }
+
+            fn stream(&self, _live_text: &str) -> bool {
+                true
+            }
+
+            fn ask_person(&self, _ask: &WireAsk) -> PersonReply {
+                PersonReply::TakeControl
+            }
+
+            fn now(&self) -> Instant {
+                Instant::now()
+            }
+
+            fn rest(&self) {}
+        }
+
+        // (a) TakeControl answers the pending ask BEFORE calling interrupt().
+        let port = TakeControlPort {
+            asks: RefCell::new(vec![WireAsk {
+                id: serde_json::json!(1),
+                kind: "approval",
+                method: "can_use_tool".to_string(),
+                tool: "Bash".to_string(),
+                summary: Some("Run command".to_string()),
+                plan: None,
+                edits: Vec::new(),
+                options: vec![WireOption {
+                    id: "allow".to_string(),
+                    kind: "allow_once".to_string(),
+                    label: None,
+                }],
+                questions: Vec::new(),
+                grant: None,
+            }]),
+            calls: RefCell::new(Vec::new()),
+            answered_note: RefCell::new(None),
+        };
+        let end = drive_wire_turn(&port, &TurnCancel::default(), Duration::from_secs(120))
+            .expect("TakeControl completes");
+        assert!(matches!(end, WireEnd::TakenOver));
+        assert_eq!(*port.calls.borrow(), ["answer", "interrupt"]);
+        assert_eq!(
+            port.answered_note.borrow().as_deref(),
+            Some("Person took control in ZeroCode Bots")
+        );
+
+        // Cross-platform active wire tracking sanity check.
+        let rt_cross = BotsRuntime::default();
+        rt_cross.register_active_wire("ch-main", "bot-1", 99);
+        assert_eq!(
+            rt_cross.stop_session_ids_for_bot_in_channel("ch-main", "bot-1"),
+            vec![99]
+        );
+        assert!(
+            rt_cross
+                .stop_session_ids_for_bot_in_channel("ch-main", "bot-1")
+                .is_empty()
+        );
+
+        // (b) Real refusing subprocess: interrupt_within finishes quickly (< 10s, not 30s)
+        // and stop_session_ids_for_bot_in_channel + wires.stop kills the leased process immediately.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::sync::Arc;
+
+            use crate::bots_runtime::{WarmPoolKey, WarmSessionFingerprint};
+            use crate::cmd::bots::{BOT_INTERRUPT_WAIT, stop_warm_sessions};
+            use crate::wire_runtime::{WireNews, WireRuntime};
+
+            let here = tempfile::tempdir().expect("temp wire dir");
+            let cli = here.path().join("claude");
+            std::fs::write(
+                &cli,
+                "#!/bin/sh\ncase \"$1\" in\n  --help) echo '  --permission-mode <mode>  (choices: \"default\", \"plan\")'; exit 0;;\n  --version) echo '9.9.9 (Claude Code)'; exit 0;;\nesac\nexec cat >/dev/null\n",
+            )
+            .expect("write stand-in cli");
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stand-in cli");
+
+            let wires = WireRuntime::default();
+            let session = wires
+                .start(
+                    "claude",
+                    &cli,
+                    here.path(),
+                    "test",
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    WireNews {
+                        changed: Box::new(|_| {}),
+                        acted: Box::new(|_, _| {}),
+                    },
+                )
+                .expect("start stand-in wire");
+            assert!(session.running());
+
+            let started = Instant::now();
+            let interrupt_result = session.interrupt_within(BOT_INTERRUPT_WAIT);
+            assert!(
+                interrupt_result.is_err(),
+                "refusing process must fail bounded interrupt"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "interrupt_within took {:?}, expected ~{:?} instead of 30s",
+                started.elapsed(),
+                BOT_INTERRUPT_WAIT
+            );
+            assert!(session.running(), "stubborn child stays alive until stop");
+
+            let rt = BotsRuntime::default();
+            let b1 = test_bot("bot-1", BotProvider::Claude);
+            let admission = rt
+                .begin_human_turn(TurnHand::Person, "ch-main", &b1, 1_000)
+                .expect("begin turn");
+            let key = WarmPoolKey {
+                channel_id: "ch-main".to_string(),
+                bot_id: b1.id.clone(),
+            };
+            let fp = WarmSessionFingerprint {
+                provider: BotProvider::Claude,
+                account_id: None,
+                model: b1.binding.model.clone(),
+                effort: None,
+                workspace_path: here.path().to_path_buf(),
+                role_hash: 1,
+            };
+            let (parked, _) =
+                rt.register_cold_warm_session(key, Arc::clone(&session), fp, Instant::now());
+            assert!(parked);
+            rt.register_active_wire("ch-main", &b1.id, u64::from(session.id));
+
+            assert!(
+                rt.evict_warm_for_bot_in_channel("ch-main", &b1.id)
+                    .is_empty(),
+                "evict_warm_for_bot_in_channel must not return an actively leased slot"
+            );
+            let stop_ids = rt.stop_session_ids_for_bot_in_channel("ch-main", &b1.id);
+            assert_eq!(stop_ids, vec![u64::from(session.id)]);
+
+            let stopped = rt
+                .cancel_turn(TurnHand::Person, "ch-main", &b1.id)
+                .expect("cancel turn");
+            assert!(stopped.is_some());
+            stop_warm_sessions(&wires, stop_ids);
+
+            let wait_dead = Instant::now() + Duration::from_secs(3);
+            while session.running() && Instant::now() < wait_dead {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !session.running(),
+                "wires.stop must kill the refusing process immediately"
+            );
+
+            rt.finish_turn(&b1.id, BotMood::Idle);
+            rt.finish_relay_window("ch-main", admission.generation);
+            assert_eq!(rt.check_channel_clearable("ch-main"), Ok(()));
+        }
+    }
+
+    #[test]
+    fn bots_clear_and_delete_discard_idle_pending_relays() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let rt = BotsRuntime::default();
+        rt.hydrate_human_queue(root).expect("hydrate queue");
+
+        let room = create_room(root, TurnHand::Person, "Relay Room", "", &[], &[], 1_000)
+            .expect("create room");
+        let mut registry = BotRegistry::default();
+        for id in ["bot-a", "bot-b", "bot-c", "bot-d"] {
+            registry
+                .add_bot(test_bot(id, BotProvider::Codex))
+                .expect("add bot");
+        }
+
+        let park_pending_relay = |now_ms: i64| {
+            let admission = rt
+                .begin_human_turn(TurnHand::Person, &room.id, &registry.bots[0], now_ms)
+                .expect("begin turn");
+            let hops = peer_hops_after_reply(
+                false,
+                "@bot-b @bot-c @bot-d check",
+                "",
+                &registry.bots,
+                "bot-a",
+                1,
+            );
+            assert_eq!(hops.len(), 3);
+            let window = rt
+                .start_relay_after_turn(&room.id, admission.generation, now_ms + 10, hops)
+                .expect("start relay");
+            let response = rt.run_relay_window(
+                window,
+                || now_ms + 20,
+                || Ok(registry.clone()),
+                |_, bot, _, _| {
+                    rt.finish_turn(&bot.id, BotMood::Responded);
+                    None
+                },
+            );
+            assert!(
+                response.pending_relay.is_some(),
+                "3rd mention pauses in pending_relays"
+            );
+            rt.finish_turn("bot-a", BotMood::Responded);
+            rt.finish_relay_window(&room.id, admission.generation);
+        };
+
+        park_pending_relay(1_000);
+        assert_eq!(rt.pending_relays_snapshot().len(), 1);
+        assert_eq!(rt.check_channel_clearable(&room.id), Ok(()));
+        assert_eq!(rt.check_channel_deletable(&room.id), Ok(()));
+
+        clear_channel_for_app_state(root, &rt, TurnHand::Person, &room.id)
+            .expect("clear room discards paused pending_relay");
+        assert!(rt.pending_relays_snapshot().is_empty());
+
+        park_pending_relay(2_000);
+        assert_eq!(rt.pending_relays_snapshot().len(), 1);
+        delete_channel_for_app_state(root, &rt, TurnHand::Person, &room.id)
+            .expect("delete room discards paused pending_relay");
+        assert!(rt.pending_relays_snapshot().is_empty());
+    }
+
+    #[test]
+    fn bots_main_room_defaults_to_registered_bots_and_explicit_multi_mention_relays() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let mut registry = BotRegistry::default();
+        for id in ["bot-1", "bot-2", "bot-3"] {
+            registry
+                .add_bot(test_bot(id, BotProvider::Codex))
+                .expect("add bot");
+        }
+        let ids: Vec<String> = registry.bots.iter().map(|b| b.id.clone()).collect();
+
+        // With no channels_meta.json, ch-main defaults to all registered bots.
+        assert_eq!(
+            effective_channel_members(root, "ch-main", &registry),
+            (None, ids.clone())
+        );
+        let infos = list_channel_infos_for_registry(root, &registry);
+        let main_info = infos
+            .iter()
+            .find(|info| info.id == "ch-main")
+            .expect("ch-main listed");
+        assert_eq!(main_info.member_bot_ids, ids);
+        assert_eq!(
+            main_info.discussion_max_turns,
+            parallel_discussion_max_turns(3)
+        );
+        assert_eq!(main_info.extra_round_max_turns, extra_round_max_turns(3));
+        assert_eq!(
+            main_info.delegation_max_turns,
+            usize::from(delegation_turns(3))
+        );
+
+        let room_turn = room_discussion_for(root, &registry, "ch-main", "Analyze together", None);
+        assert!(room_turn.discusses);
+        assert!(room_turn.discussion.is_some());
+
+        // Explicit multi-mention in a 2+ member room produces peer hops for the other tagged bots.
+        let multi_hops = peer_hops_after_reply(
+            true,
+            "@bot-1 @bot-2 analyze together",
+            "bot-1 reply",
+            &registry.bots,
+            "bot-1",
+            1,
+        );
+        assert_eq!(multi_hops.len(), 1);
+        assert_eq!(multi_hops[0].bot_id, "bot-2");
+
+        // Single tag never triggers unsolicited peer hops from bot reply text.
+        assert!(
+            peer_hops_after_reply(
+                true,
+                "@bot-1 solo",
+                "mentions @bot-2",
+                &registry.bots,
+                "bot-1",
+                1
+            )
+            .is_empty()
+        );
+
+        // Explicit save of empty member_bot_ids for ch-main is respected.
+        update_channel_meta(root, TurnHand::Person, "ch-main", None, "", &[], &ids)
+            .expect("save empty ch-main members");
+        assert_eq!(
+            effective_channel_members(root, "ch-main", &registry),
+            (None, Vec::new())
+        );
+        let after_clear = list_channel_infos_for_registry(root, &registry);
+        let main_after = after_clear
+            .iter()
+            .find(|info| info.id == "ch-main")
+            .expect("ch-main listed");
+        assert!(main_after.member_bot_ids.is_empty());
+
+        // turn_channels_snapshot reflects active bot_id -> channel_id turns.
+        let rt = BotsRuntime::default();
+        assert!(rt.turn_channels_snapshot().is_empty());
+        let adm1 = rt
+            .begin_human_turn(TurnHand::Person, "ch-main", &registry.bots[0], 3_000)
+            .expect("begin 1");
+        assert_eq!(
+            rt.turn_channels_snapshot().get("bot-1").map(String::as_str),
+            Some("ch-main")
+        );
+
+        // Blocked @mention hop on TransientBusy records skipped_mentions.
+        let _adm2 = rt
+            .begin_human_turn(TurnHand::Person, "other-room", &registry.bots[1], 3_000)
+            .expect("begin 2");
+        let hops =
+            peer_hops_after_reply(true, "@bot-1 @bot-2 check", "", &registry.bots, "bot-1", 2);
+        let window = rt
+            .start_relay_after_turn("ch-main", adm1.generation, 3_100, hops)
+            .expect("start relay");
+        let resp =
+            rt.run_relay_window(window, || 3_200, || Ok(registry.clone()), |_, _, _, _| None);
+        assert_eq!(resp.skipped_mentions, vec![("bot-2".to_string(), 2)]);
+
+        rt.finish_turn("bot-1", BotMood::Idle);
+        rt.finish_turn("bot-2", BotMood::Idle);
+        rt.finish_relay_window("ch-main", adm1.generation);
+        assert!(rt.turn_channels_snapshot().is_empty());
+    }
+
+    #[test]
+    fn bots_stop_session_ids_are_scoped_to_channel_and_bot() {
+        let rt = BotsRuntime::default();
+        rt.register_active_wire("ch-main", "bot-chair", 101);
+        rt.register_active_wire("ch-other", "bot-chair", 202);
+
+        assert_eq!(
+            rt.stop_session_ids_for_bot_in_channel("ch-main", "bot-chair"),
+            vec![101]
+        );
+        assert_eq!(
+            rt.take_active_wires_for_bot_in_channel("ch-other", "bot-chair"),
+            vec![202]
+        );
+    }
+
+    #[test]
+    fn bots_relay_chain_not_started_after_cancel_breaks_without_skipped_mentions() {
+        let mut registry = BotRegistry::default();
+        for id in ["bot-a", "bot-b", "bot-c"] {
+            registry
+                .add_bot(test_bot(id, BotProvider::Codex))
+                .expect("add bot");
+        }
+        let rt = BotsRuntime::default();
+        let adm = rt
+            .begin_human_turn(TurnHand::Person, "ch-main", &registry.bots[0], 1_000)
+            .expect("begin primary turn");
+        rt.finish_turn("bot-a", BotMood::Responded);
+
+        let hops =
+            peer_hops_after_reply(false, "@bot-b @bot-c check", "", &registry.bots, "bot-a", 1);
+        assert_eq!(hops.len(), 2);
+        let window = rt
+            .start_relay_after_turn("ch-main", adm.generation, 1_100, hops)
+            .expect("start relay");
+
+        let stopped = rt
+            .cancel_turn(TurnHand::Person, "ch-main", "bot-a")
+            .expect("cancel turn");
+        assert!(stopped.is_some());
+
+        let response =
+            rt.run_relay_window(window, || 1_200, || Ok(registry.clone()), |_, _, _, _| None);
+        assert!(response.skipped_mentions.is_empty());
+        assert!(response.peer_replies.is_empty());
+
+        rt.finish_relay_window("ch-main", adm.generation);
+    }
+}

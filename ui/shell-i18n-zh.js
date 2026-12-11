@@ -8814,6 +8814,7 @@ registerI18nCatalog("zh", {
     "bots.roomDeleteBlockedQueued": "{{count}} 条排队消息",
     "bots.roomDeleteBlockedRoutines": "{{count}} 个关联的例行任务",
     "bots.roomDeleteBlockedQueueUnavailable": "无法确认队列状态，暂不能删除",
+    "bots.roomDeleteBlockedRoutinesUnavailable": "无法确认例行任务状态，暂不能删除",
     "bots.sectionBasic": "基本信息",
     "bots.sectionConnection": "连接 · 模型",
     "bots.sectionSoul": "灵魂 · 角色",

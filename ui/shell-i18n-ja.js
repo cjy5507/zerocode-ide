@@ -8815,6 +8815,7 @@ registerI18nCatalog("ja", {
     "bots.roomDeleteBlockedQueued": "待機メッセージ {{count}} 件",
     "bots.roomDeleteBlockedRoutines": "連携中のルーチン {{count}} 件",
     "bots.roomDeleteBlockedQueueUnavailable": "待機列の状態を確認できないため削除できません",
+    "bots.roomDeleteBlockedRoutinesUnavailable": "ルーチンの状態を確認できないため削除できません",
     "bots.sectionBasic": "基本情報",
     "bots.sectionConnection": "接続 · モデル",
     "bots.sectionSoul": "ソウル · 役割",
