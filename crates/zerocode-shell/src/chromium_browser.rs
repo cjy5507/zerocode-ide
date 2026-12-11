@@ -1861,6 +1861,12 @@ impl Birth {
     }
 }
 
+impl Drop for Birth {
+    fn drop(&mut self) {
+        BIRTHS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Starts a pane's birth, and says what Chromium will see of the pane as it is
 /// born (t-169218).
 fn begin_create_pane(
@@ -1938,9 +1944,6 @@ fn begin_create_pane(
         Some(&mut request_context),
     ) != 1
     {
-        let _ = BIRTHS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            count.checked_sub(1)
-        });
         return Err("Chromium child browser creation was rejected".to_string());
     }
     if let Some(pump) = PUMP.get() {
@@ -2519,7 +2522,8 @@ wrap_life_span_handler! {
                 if let Some(host) = browser.host() { host.close_browser(1); }
                 return;
             };
-            let _ = BIRTHS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| count.checked_sub(1));
+            // Counted open above, so the birth goes only now (`pumps_unasked`).
+            drop(pending.birth);
             let result = if EXIT_PENDING.load(Ordering::Acquire) {
                 Err("Chromium is shutting down".to_string())
             } else {
