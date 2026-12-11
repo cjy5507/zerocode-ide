@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { parse } from "yaml";
+import {
+  EAGER_SCRIPT_BUDGET_BYTES,
+  EAGER_TOTAL_BUDGET_BYTES,
+  assertBootPayloadBudget,
+  formatBootPayloadSummary,
+  measureBootPayload,
+} from "./build-ui-dist.mjs";
 import { laneMaxSoloJudged, requirePackageVerification, requireSoloJudgedWithinBound } from "./package-verification.mjs";
 
 // A public source snapshot leaves the workflow out, and lists the folders it left out, one a line, in .public-snapshot
@@ -286,4 +293,70 @@ test("a red verify step passes only through a solo judgment that ran and passed"
     delete unseen.jobs[name].outputs[Object.keys(unseen.jobs[name].outputs).at(-1)];
     assert.notDeepEqual(soloJudgeProblems(unseen), [], `${name}: a leg with no output must be refused`);
   }
+});
+
+test("verify cargo shard skips npm cache, quality-baseline skips just, and install-action uses a Windows-safe pinned SHA", { skip: workflowLeftOut }, async () => {
+  const { jobs } = parse(await readFile(WORKFLOW, "utf8"));
+
+  const verifySetupNode = (jobs.verify.steps ?? []).filter(step => String(step.uses ?? "").startsWith("actions/setup-node@"));
+  assert(verifySetupNode.length > 0, "verify must run actions/setup-node");
+  for (const step of verifySetupNode) {
+    if (step.with?.cache !== undefined && step.with.cache !== "") {
+      const gatedOnBrowser = String(step.if ?? "").includes("matrix.shard == 'browser'") ||
+        String(step.with.cache).includes("matrix.shard == 'browser'");
+      assert(gatedOnBrowser, "verify actions/setup-node must not enable npm cache on the cargo shard");
+      assert.notEqual(step.with.cache, "npm", "verify actions/setup-node must not enable cache: npm unconditionally");
+    }
+  }
+
+  const qualitySteps = jobs["quality-baseline"].steps ?? [];
+  assert.equal(
+    qualitySteps.some(step => String(step.uses ?? "").startsWith("taiki-e/install-action@")),
+    false,
+    "quality-baseline must not install just",
+  );
+  assert.equal(
+    qualitySteps.some(step => /\bjust\b/.test(String(step.run ?? ""))),
+    false,
+    "quality-baseline must not invoke just",
+  );
+  assert(
+    qualitySteps.some(step => step.run === "node fixtures/quality-baseline/runner.mjs --lane a --repeat 2"),
+    "quality-baseline must invoke fixtures/quality-baseline/runner.mjs directly",
+  );
+
+  for (const [name, job] of Object.entries(jobs)) {
+    for (const step of job.steps ?? []) {
+      const uses = String(step.uses ?? "");
+      if (!uses.startsWith("taiki-e/install-action@")) continue;
+      assert.match(uses, /^taiki-e\/install-action@[0-9a-f]{40}$/, `${name}: taiki-e/install-action must be pinned to a 40-char SHA`);
+      assert.notEqual(
+        uses.split("@")[1],
+        "9d3c324c3d96aa345b0602e11b7ca196bcd2d282",
+        `${name}: must not use the old taiki-e/install-action SHA that fails on Windows without unzip`,
+      );
+      assert.equal(step.with?.tool, "just", `${name}: taiki-e/install-action must explicitly specify tool: just`);
+    }
+  }
+});
+
+test("boot payload budget guard passes on the repository ui tree and rejects over-budget payloads", async () => {
+  const payload = await measureBootPayload();
+  assert.doesNotThrow(() => assertBootPayloadBudget(payload));
+  assert(payload.eagerScriptsBytes > 0 && payload.eagerScriptsBytes <= EAGER_SCRIPT_BUDGET_BYTES);
+  assert(payload.eagerTotalBytes > payload.eagerScriptsBytes && payload.eagerTotalBytes <= EAGER_TOTAL_BUDGET_BYTES);
+  assert(payload.lazyScripts.includes("shell-knowledge-3d.js"));
+  assert(payload.lazyScripts.includes("shell-knowledge-supply.js"));
+  assert(payload.lazyScripts.includes("shell-knowledge-universe.js"));
+  assert(payload.lazyScripts.includes("shell-board-orbit.js"));
+  assert.match(formatBootPayloadSummary(payload), /^boot payload: eager scripts \d+ B/);
+
+  assert.throws(
+    () => assertBootPayloadBudget({ ...payload, eagerScriptsBytes: EAGER_SCRIPT_BUDGET_BYTES + 1 }),
+    /eager scripts \d+ B exceed budget/,
+  );
+  assert.throws(
+    () => assertBootPayloadBudget({ ...payload, eagerTotalBytes: EAGER_TOTAL_BUDGET_BYTES + 1 }),
+    /eager total \d+ B exceed budget/,
+  );
 });

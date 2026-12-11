@@ -2450,44 +2450,37 @@ fn run_ask_user_question_with_terminal_state(
     channel: Option<&dyn crate::UserQuestionChannel>,
     stdin_is_terminal: bool,
 ) -> Result<String, ToolError> {
-    use runtime::message_stream::questions::{answered_payload, unanswered_payload};
+    use runtime::message_stream::questions::{unanswered_payload, QuestionRound};
     let questions = input.questions;
     if channel.is_none() && !stdin_is_terminal {
         return to_pretty_json(unanswered_payload(&questions));
     }
-    let headers: Vec<String> = questions
-        .iter()
-        .map(|question| question.header.clone().unwrap_or_default())
-        .collect();
-    let mut answers: Vec<Vec<String>> = Vec::with_capacity(questions.len());
-    for (index, question) in questions.iter().enumerate() {
+    // This road cannot move between questions: each is answered in turn.
+    let mut round = QuestionRound::new(&questions);
+    loop {
+        let question = round.question();
         let multi_select = question.is_multi();
-        let raw: Vec<String> = match channel {
-            Some(ch) if questions.len() == 1 => {
+        let step = round.step();
+        let raw: Vec<String> = match (channel, step) {
+            (Some(ch), None) => {
                 ch.ask(&question.question, question.header.as_deref(), &question.options, multi_select)?
             }
-            Some(ch) => ch.ask_in_step(
+            (Some(ch), Some(step)) => ch.ask_in_step(
                 &question.question,
                 question.header.as_deref(),
                 &question.options,
                 multi_select,
-                &runtime::message_stream::QuestionStep {
-                    index,
-                    headers: headers.clone(),
-                    answered: questions
-                        .iter()
-                        .map(|asked| asked.question.clone())
-                        .zip(answers.iter().cloned())
-                        .collect(),
-                },
+                &step,
             )?,
-            None => ask_user_question_stdio(&question.question, &question.options, multi_select)?,
+            (None, _) => ask_user_question_stdio(&question.question, &question.options, multi_select)?,
         };
         // Numeric picks (the stdio "type 2" form) become labels; the TUI
         // already returns labels.
-        answers.push(raw.iter().map(|answer| resolve_option_choice(answer, &question.options)).collect());
+        if round.answer(&raw) {
+            break;
+        }
     }
-    to_pretty_json(answered_payload(&questions, &answers))
+    to_pretty_json(round.payload())
 }
 
 /// Whether stdin is a terminal, measured once for the process (t-78118). On
@@ -2722,6 +2715,8 @@ fn normalize_memory_slug(input: &str) -> Result<String, ToolError> {
 
 /// Resolve a raw response against an options list (numeric index → label).
 /// Anything that is not a valid index passes through as a free-form answer.
+/// The ask loop resolves through its round now; the tests still pin it here.
+#[cfg(test)]
 fn resolve_option_choice(
     response: &str,
     options: &[runtime::message_stream::QuestionOption],

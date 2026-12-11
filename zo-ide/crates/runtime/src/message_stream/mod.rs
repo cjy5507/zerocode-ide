@@ -42,7 +42,7 @@ pub use projection::{ProjectedRenderBlock, project_render_block};
 pub use provider::{
     ProviderId, ProviderRegistry, ProviderRequest, ProviderStream, StreamError, TurnSummary,
 };
-pub use questions::{AskedQuestion, QuestionStep};
+pub use questions::{AskedQuestion, QuestionMove, QuestionRound, QuestionStep};
 pub use types::{
     ActiveModel, AgentResultStatus, BashResult, BlockId, BlockIdGen, DiffHunk, DiffLine,
     DiffLineKind, DiffView, NotificationRoad, PermissionChoice, PermissionDecision,

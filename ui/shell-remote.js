@@ -1914,10 +1914,25 @@ function remoteLinkDeviceNode(device) {
     device.push
       ? t("settings.remoteLink.pushOn", "알림 켜짐")
       : t("settings.remoteLink.pushOff", "알림 꺼짐"),
+    device.canAnswer
+      ? t("settings.remoteLink.canAnswerOn", "질문 답 허용")
+      : t("settings.remoteLink.canAnswerOff", "읽기 전용"),
   ].join(" · "));
   row.appendChild(summary);
   const actions = document.createElement("div");
   actions.className = "integration-site-actions";
+  actions.appendChild(integrationActionButton(
+    "remote-link-can-answer",
+    device.canAnswer
+      ? t("settings.remoteLink.disallowAnswer", "읽기 전용으로")
+      : t("settings.remoteLink.allowAnswer", "질문 답 허용"),
+    remoteLinkBusy,
+    () => void remoteLinkPress(
+      "phone_link_set_device_can_answer",
+      { id: device.id, canAnswer: !device.canAnswer },
+      handNow(),
+    ),
+  ));
   actions.appendChild(integrationActionButton(
     "btn--halt remote-link-revoke",
     t("settings.remoteLink.revoke", "철회"),

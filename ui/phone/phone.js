@@ -16,6 +16,8 @@
   let vapidKey = null;
   let pollTimer = null;
   let lastPanes = null;
+  let pendingPaint = null;
+  const drafts = new Map();
 
   function readToken() {
     try { return localStorage.getItem(TOKEN_KEY); } catch { return null; }
@@ -198,7 +200,7 @@
     return t("time.days", { n: Math.floor(hours / 24) });
   }
 
-  function row(pane, nowMs) {
+  function row(pane, nowMs, canAnswer) {
     const item = document.createElement("li");
     item.className = "phone-row";
     item.dataset.group = pane.group;
@@ -218,13 +220,224 @@
     if (when) words.push(when);
     sub.textContent = words.filter(Boolean).join(" · ");
     text.append(title, sub);
+    if (canAnswer && pane.group === "attention" && pane.question && drafts.has(pane.id)) {
+      text.append(questionCard(pane));
+    }
     item.append(mark, text);
     return item;
   }
 
+  function hasDraftAnswer(draft) {
+    return draft.selections.some((sel) => sel.indices.length > 0 || sel.other.trim().length > 0);
+  }
+
+  function syncDrafts(answer) {
+    if (!answer?.canAnswer) {
+      drafts.clear();
+      return;
+    }
+    const panes = Array.isArray(answer.panes) ? answer.panes : [];
+    const active = new Set();
+    for (const pane of panes) {
+      const q = pane.question;
+      if (pane.group !== "attention" || !q || !Array.isArray(q.questions) || !q.questions.length) {
+        continue;
+      }
+      active.add(pane.id);
+      const held = drafts.get(pane.id);
+      if (!held || held.questionId !== q.questionId) {
+        drafts.set(pane.id, {
+          questionId: q.questionId,
+          selections: q.questions.map(() => ({ indices: [], other: "" })),
+          submitting: false,
+          error: "",
+        });
+      }
+    }
+    for (const id of drafts.keys()) {
+      if (!active.has(id)) drafts.delete(id);
+    }
+  }
+
+  function isEditingActiveQuestion(answer) {
+    const active = document.activeElement;
+    if (!active || active.tagName !== "INPUT") return false;
+    const card = active.closest(".phone-answer");
+    if (!card || !answer?.canAnswer) return false;
+    const panes = Array.isArray(answer.panes) ? answer.panes : [];
+    return panes.some((pane) => pane.id === card.dataset.paneId
+      && pane.question?.questionId === card.dataset.questionId);
+  }
+
+  function questionCard(pane) {
+    const draft = drafts.get(pane.id);
+    const qView = pane.question;
+    const card = document.createElement("div");
+    card.className = "phone-answer";
+    card.dataset.paneId = pane.id;
+    card.dataset.questionId = qView.questionId;
+
+    const submit = document.createElement("button");
+    submit.type = "button";
+    submit.className = "phone-button phone-button--primary phone-answer-submit";
+    const err = document.createElement("p");
+    err.className = "phone-error phone-answer-error";
+    err.setAttribute("role", "alert");
+
+    const syncControls = () => {
+      submit.disabled = draft.submitting || !hasDraftAnswer(draft);
+      submit.textContent = draft.submitting ? t("answer.sending") : t("answer.submit");
+      err.textContent = draft.error || "";
+      err.hidden = !draft.error;
+    };
+
+    qView.questions.forEach((item, qi) => {
+      const sel = draft.selections[qi];
+      const block = document.createElement("div");
+      block.className = "phone-answer-item";
+      if (item.header) {
+        const header = document.createElement("span");
+        header.className = "phone-answer-header";
+        header.textContent = item.header;
+        block.append(header);
+      }
+      if (item.question) {
+        const prompt = document.createElement("p");
+        prompt.className = "phone-answer-question";
+        prompt.textContent = item.question;
+        block.append(prompt);
+      }
+      if (Array.isArray(item.options) && item.options.length) {
+        const list = document.createElement("div");
+        list.className = "phone-answer-options";
+        const optionButtons = [];
+        item.options.forEach((opt, oi) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "phone-answer-option";
+          btn.disabled = draft.submitting;
+          btn.setAttribute("aria-pressed", String(sel.indices.includes(oi)));
+          const label = document.createElement("span");
+          label.className = "phone-answer-option-label";
+          label.textContent = opt.label;
+          btn.append(label);
+          if (opt.description) {
+            const desc = document.createElement("span");
+            desc.className = "phone-answer-option-desc";
+            desc.textContent = opt.description;
+            btn.append(desc);
+          }
+          btn.addEventListener("click", () => {
+            if (draft.submitting) return;
+            draft.error = "";
+            if (item.multiSelect) {
+              const at = sel.indices.indexOf(oi);
+              if (at >= 0) sel.indices.splice(at, 1);
+              else {
+                sel.indices.push(oi);
+                sel.indices.sort((a, b) => a - b);
+              }
+            } else {
+              sel.indices = sel.indices[0] === oi ? [] : [oi];
+            }
+            optionButtons.forEach((otherBtn, idx) => {
+              otherBtn.setAttribute("aria-pressed", String(sel.indices.includes(idx)));
+            });
+            syncControls();
+          });
+          optionButtons.push(btn);
+          list.append(btn);
+        });
+        block.append(list);
+      }
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "phone-answer-other";
+      input.placeholder = t("answer.other");
+      input.value = sel.other;
+      input.disabled = draft.submitting;
+      input.addEventListener("input", () => {
+        sel.other = input.value;
+        draft.error = "";
+        syncControls();
+      });
+      input.addEventListener("blur", () => {
+        setTimeout(() => {
+          if (pendingPaint && !isEditingActiveQuestion(pendingPaint)) {
+            const next = pendingPaint;
+            pendingPaint = null;
+            paintList(next);
+          }
+        }, 0);
+      });
+      block.append(input);
+      card.append(block);
+    });
+
+    const actions = document.createElement("div");
+    actions.className = "phone-answer-actions";
+    submit.addEventListener("click", () => void submitAnswer(pane, draft));
+    actions.append(submit);
+    card.append(actions, err);
+    syncControls();
+    return card;
+  }
+
+  async function submitAnswer(pane, draft) {
+    if (draft.submitting || !hasDraftAnswer(draft)) return;
+    draft.submitting = true;
+    draft.error = "";
+    pendingPaint = null;
+    if (lastPanes) paintList(lastPanes);
+    try {
+      const { status, value } = await api("POST", "/api/panes/answer", {
+        paneId: pane.id,
+        questionId: draft.questionId,
+        selections: draft.selections,
+      });
+      if (status === 401) {
+        writeToken(null);
+        showPairing();
+        return;
+      }
+      if (status === 200) {
+        drafts.delete(pane.id);
+        await refresh();
+        return;
+      }
+      draft.submitting = false;
+      const code = value?.error;
+      if (status === 409) {
+        draft.error = code === "answer-in-flight" ? t("answer.inFlight") : t("answer.changed");
+        await refresh();
+        return;
+      }
+      if (code === "read-only") {
+        draft.error = t("answer.readOnly");
+        await refresh();
+        return;
+      }
+      draft.error = t("answer.failed");
+      if (lastPanes) paintList(lastPanes);
+    } catch {
+      draft.submitting = false;
+      draft.error = t("answer.failed");
+      if (lastPanes) paintList(lastPanes);
+    }
+  }
+
   function paintList(answer) {
-    const groups = el("phone-groups");
+    syncDrafts(answer);
     const nowMs = answer.now || Date.now();
+    const time = new Date(nowMs).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
+    el("phone-updated").textContent = t("list.updated", { time });
+    if (isEditingActiveQuestion(answer)) {
+      pendingPaint = answer;
+      return;
+    }
+    pendingPaint = null;
+    const groups = el("phone-groups");
+    const canAnswer = answer.canAnswer === true;
     const panes = Array.isArray(answer.panes) ? answer.panes : [];
     const sections = [];
     for (const group of ["attention", "working", "done"]) {
@@ -245,14 +458,12 @@
       head.append(label, count);
       const list = document.createElement("ul");
       list.className = "phone-rows";
-      list.append(...members.map((pane) => row(pane, nowMs)));
+      list.append(...members.map((pane) => row(pane, nowMs, canAnswer)));
       section.append(head, list);
       sections.push(section);
     }
     groups.replaceChildren(...sections);
     show("phone-list-empty", sections.length === 0);
-    const time = new Date(nowMs).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
-    el("phone-updated").textContent = t("list.updated", { time });
   }
 
   async function refresh() {

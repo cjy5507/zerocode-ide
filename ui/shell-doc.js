@@ -1223,6 +1223,10 @@ async function openFile(path, opts = {}) {
   // extension hands its host the new string as `searchText`).
   const line = opts.line ?? lineOfText(opened.text, opts.search);
   if (line !== undefined) revealLine(`file:${path}`, line);
+  if (!opts.readOnly && opened.missing !== true) {
+    const openedTab = tabs.find((one) => one.id === `file:${path}`);
+    if (openedTab) void fetchGitBlame(openedTab);
+  }
 }
 
 /* The 1-based line where `search` first stands in `text`, or nothing. */
@@ -1392,6 +1396,7 @@ function paintFileView(tab) {
   else if (showing === "notebook") paintNotebook(body, tab.text);
   else if (showing === "mermaid") paintMermaid(body, tab.text);
   else paintEditor(view, tab);
+  if (snapshot || showing !== "source") hideGitBlame(view);
 
   const mode = view.querySelector(".file-view-mode");
   mode.hidden = tab.mode === "text";
@@ -2330,6 +2335,187 @@ function editorTyped(tab, typed) {
   if (was !== isDirty(tab) || glanced) renderTabs();
 }
 
+const MAX_GIT_BLAME_CACHE = 64;
+const gitBlameCache = new Map();
+const gitBlameInFlight = new Map();
+
+function getGitBlameCache(path) {
+  if (!gitBlameCache.has(path)) return undefined;
+  const held = gitBlameCache.get(path);
+  gitBlameCache.delete(path);
+  gitBlameCache.set(path, held);
+  return held;
+}
+
+function setGitBlameCache(path, value) {
+  if (gitBlameCache.has(path)) gitBlameCache.delete(path);
+  while (gitBlameCache.size >= MAX_GIT_BLAME_CACHE) {
+    const oldest = gitBlameCache.keys().next().value;
+    if (oldest === undefined) break;
+    gitBlameCache.delete(oldest);
+  }
+  gitBlameCache.set(path, value);
+}
+
+function dropGitBlameCache(path) {
+  if (!path) return;
+  gitBlameCache.delete(path);
+}
+
+function ensureBlamePill(view) {
+  const head = view?.querySelector(".file-view-head");
+  if (!head) return null;
+  let pill = head.querySelector(".file-view-blame");
+  if (!pill) {
+    pill = document.createElement("span");
+    pill.className = "file-view-blame";
+    pill.hidden = true;
+    pill.setAttribute("role", "button");
+    pill.tabIndex = 0;
+    const note = head.querySelector(".file-view-note");
+    if (note) head.insertBefore(pill, note);
+    else head.appendChild(pill);
+  }
+  pill.onclick = () => {
+    const tab = tabs.find((one) => one.id === view.dataset.tab);
+    if (tab) void onBlamePillClick(tab, pill);
+  };
+  pill.onkeydown = (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      pill.click();
+    }
+  };
+  return pill;
+}
+
+function hideGitBlame(view) {
+  const pill = view?.querySelector(".file-view-blame");
+  if (pill) {
+    pill.hidden = true;
+    pill.textContent = "";
+    delete pill.dataset.tip;
+    delete pill.dataset.shortOid;
+  }
+}
+
+function formatBlameTitle(commit) {
+  if (commit.uncommitted) return t("doc.blame.uncommitted", "커밋 전");
+  const shortOid = (commit.oid ?? "").slice(0, 7);
+  const who = commit.authorMail
+    ? `${commit.author} <${commit.authorMail}>`
+    : commit.author;
+  let when = "";
+  if (Number.isFinite(commit.authorTime) && commit.authorTime > 0) {
+    const date = new Date(commit.authorTime * 1000);
+    if (!Number.isNaN(date.getTime())) when = date.toISOString().slice(0, 10);
+  }
+  const head = [who, shortOid, when].filter(Boolean).join(" · ");
+  return commit.summary ? `${head}\n${commit.summary}` : head;
+}
+
+function paintGitBlameForEditor(editor, tab, viewOverride = null) {
+  const view = viewOverride ?? editor?.dom?.closest(".file-view");
+  if (!view) return;
+  if (!tab || tab.kind !== "file" || tab.readOnly || tab.gone || isDirty(tab)) {
+    hideGitBlame(view);
+    return;
+  }
+  const blame = getGitBlameCache(tab.path);
+  if (!blame || !Array.isArray(blame.lineCommits) || !Array.isArray(blame.commits)) {
+    hideGitBlame(view);
+    return;
+  }
+  const line = editor.state.doc.lineAt(editor.state.selection.main.head).number;
+  const commitIdx = blame.lineCommits[line - 1];
+  const commit = commitIdx == null ? null : blame.commits[commitIdx];
+  if (!commit) {
+    hideGitBlame(view);
+    return;
+  }
+  const pill = ensureBlamePill(view);
+  if (!pill) return;
+  if (commit.uncommitted) {
+    pill.textContent = t("doc.blame.uncommitted", "커밋 전");
+    pill.dataset.tip = pill.textContent;
+    delete pill.dataset.shortOid;
+  } else {
+    const shortOid = (commit.oid ?? "").slice(0, 7);
+    pill.textContent = [commit.author, shortOid, commit.summary].filter(Boolean).join(" · ");
+    pill.dataset.tip = formatBlameTitle(commit);
+    pill.dataset.shortOid = shortOid;
+  }
+  pill.hidden = false;
+}
+
+async function onBlamePillClick(tab, pill) {
+  const shortOid = pill.dataset.shortOid;
+  if (shortOid) {
+    const copied = await clipboardText.write(shortOid);
+    if (!copied) return;
+    pill.textContent = t("doc.blame.copied", "SHA 복사됨");
+    window.setTimeout(() => {
+      if (!stillShowing(tab)) return;
+      const editor = editorShowing(tab);
+      if (editor) paintGitBlameForEditor(editor, tab);
+    }, 1200);
+    return;
+  }
+  await fetchGitBlame(tab, { force: true });
+}
+
+function fetchGitBlame(tab, { force = false } = {}) {
+  if (!tab || tab.kind !== "file" || tab.readOnly || tab.gone || !tab.path || isDirty(tab)) {
+    return Promise.resolve();
+  }
+  const path = tab.path;
+  if (!force && gitBlameInFlight.has(path)) {
+    return gitBlameInFlight.get(path);
+  }
+  const cached = force ? null : getGitBlameCache(path);
+  const pending = invoke("scm_git_blame", {
+    path,
+    knownHeadOid: cached?.headOid ?? null,
+  })
+    .then((result) => {
+      if (result?.kind === "ready") {
+        if (!tabs.some((one) => one.kind === "file" && one.path === path)) return;
+        setGitBlameCache(path, {
+          headOid: result.headOid,
+          commits: result.commits ?? [],
+          lineCommits: result.lineCommits ?? [],
+        });
+      } else if (result?.kind === "unchanged") {
+        // Keep existing cached blame data.
+      } else {
+        gitBlameCache.delete(path);
+      }
+    })
+    .catch(() => {
+      gitBlameCache.delete(path);
+    })
+    .finally(() => {
+      if (gitBlameInFlight.get(path) === pending) {
+        gitBlameInFlight.delete(path);
+      }
+      const current = tabs.find((one) => one.id === tab.id);
+      if (!current || !stillShowing(current)) return;
+      const view = docHost(current.pane, "file");
+      const showing = current.mode !== "text" && !current.raw ? current.mode : "source";
+      const snapshot = current.artifact?.snapshot ?? (current.readOnly ? { text: current.text } : null);
+      if (snapshot || showing !== "source") {
+        hideGitBlame(view);
+        return;
+      }
+      const held = editorViews.get(current.pane);
+      if (held && held.showing === current.id) {
+        paintGitBlameForEditor(held.editor, current, view);
+      }
+    });
+  gitBlameInFlight.set(path, pending);
+  return pending;
+}
+
 function onEditorUpdate(update) {
   const held = editorEntryOf(update.view);
   const owner = held && tabs.find((tab) => tab.id === held.showing);
@@ -2347,7 +2533,10 @@ function onEditorUpdate(update) {
     owner.cmText = owner.draft;
     refreshEditorMinimapDocument(held);
   }
-  if (update.docChanged || update.selectionSet) rememberEditorPlace(update.view, owner);
+  if (update.docChanged || update.selectionSet) {
+    rememberEditorPlace(update.view, owner);
+    paintGitBlameForEditor(update.view, owner);
+  }
   // 마크다운 툴바의 등은 캐럿을 따라다닌다 — 켜져 있을 때만 잰다.
   if ((update.docChanged || update.selectionSet) && owner.mode === "markdown") {
     const view = held.editor.dom.closest(".file-view");
@@ -2458,6 +2647,8 @@ function paintEditor(view, tab) {
   const seen = scrollCache.get(scrollKeyOf(tab));
   if (seen?.at) restoreEditorPlace(held, tab, seen.at);
   syncEditorMinimap(held);
+  paintGitBlameForEditor(editor, tab, view);
+  void fetchGitBlame(tab);
 }
 
 /* What the header says about this file's edits.
@@ -2852,6 +3043,7 @@ async function rereadFile(tab) {
   }
   const said = docHost(tab.pane, "file").querySelector(".file-view-note");
   said.textContent = t("file.reloaded", "디스크에서 다시 읽었습니다.");
+  void fetchGitBlame(tab);
   return true;
 }
 
@@ -3353,6 +3545,7 @@ async function saveFile(tab) {
     if (stillShowing(tab)) {
       paintSaveNote(tab);
     }
+    if (tab.kind === "file") void fetchGitBlame(tab);
     // 저장된 글자는 다른 판이 보고 있는 그 파일이기도 하다 — 나란히 선 판이
     // 있으면 방금 쓴 것을 다시 읽어 온다(1-g36·1-g39).
     refreshDerivedViewsOf(tab.path);

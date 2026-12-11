@@ -655,7 +655,7 @@ async function checkAuditChat(page, baseUrl) {
     const busy = await button();
     expect(busy.same && busy.label === "대기 줄에 올리기" && busy.mode === "queue" && busy.type === "button" && busy.described === "queue-usage", `audit item 8: a busy bot must turn the one button into Add to queue: ${JSON.stringify(busy)}`);
     expect(busy.disabled, "audit item 8: with nothing typed there is nothing to queue");
-    expect(await primary() === 1 && await bar.getByRole("button").count() === 1 && await bar.getByText("전송 중...").count() === 0, "audit item 8: a busy composer must not show a second, disabled Sending button");
+    expect(await primary() === 1 && await bar.locator("button:not(#btn-stop-turn):visible").count() === 1 && await bar.getByText("전송 중...").count() === 0, "audit item 8: a busy composer must not show a second, disabled Sending button");
     expect(await notices() === 1 && await page.getByText(usage, { exact: true }).isVisible(), "audit item 8: a busy composer says what the queue costs, once");
     expect(await page.getByText(usage, { exact: true }).count() === 1, "audit item 8: the usage sentence must stand in the page once");
 
@@ -5067,6 +5067,175 @@ async function checkBotsV2Slice3(page, baseUrl) {
   }, "&bubbles&stage-c2");
 }
 
+async function checkBots208Fixes(page, baseUrl) {
+  const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  // (a) Bug #4: Busy room Clear Room failure keeps #room-clear-panel open and renders error inline in #room-clear-error (role="alert")
+  await stageB2Case(page, baseUrl, "bots-208 #4: clear room failure stays open with inline role=alert error", async () => {
+    await page.locator("#btn-clear-room").click();
+    await page.locator("#room-clear-panel").waitFor();
+    await page.evaluate(() => { window.__TEST_STATE__.clearChannelError = "channel_busy"; });
+    await page.locator("#btn-confirm-clear-room").click();
+    const inlineErr = page.locator("#room-clear-error");
+    await inlineErr.waitFor();
+    expect(await page.locator("#room-clear-panel").isVisible(), "bots-208 #4: #room-clear-panel must stay open on failure");
+    expect((await inlineErr.getAttribute("role")) === "alert", "bots-208 #4: #room-clear-error must carry role=alert");
+    expect((await inlineErr.textContent()).includes("대화를 비울 수 있습니다"), `bots-208 #4: inline clear error must explain reason: ${await inlineErr.textContent()}`);
+    expect((await page.locator("#last-compile-info").textContent()).includes("대화를 비울 수 있습니다"), "bots-208 #4: #last-compile-info must also preserve clear error text");
+
+    // Canceling closes panel and resets inline error for the next open
+    await page.locator("#btn-cancel-clear-room").click();
+    await page.locator("#room-clear-panel").waitFor({ state: "hidden" });
+    await page.locator("#btn-clear-room").click();
+    await page.locator("#room-clear-panel").waitFor();
+    expect(await inlineErr.isHidden() && (await inlineErr.textContent()) === "", "bots-208 #4: reopening #room-clear-panel must clear stale inline error");
+  });
+
+  // (b) Bug #9: Delete Room preview with routines_unavailable, scroll-into-view error, and visible sidebar delete icon
+  await stageB2Case(page, baseUrl, "bots-208 #9: routines_unavailable reason, visible delete icon, and scroll-into-view error", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const designDelete = page.locator('.bots-row-delete[data-channel-delete="ch-design"]');
+    await designDelete.waitFor();
+    const unselectedOpacity = await designDelete.evaluate((el) => parseFloat(getComputedStyle(el).opacity));
+    expect(unselectedOpacity > 0, `bots-208 #9: unselected room delete icon must have opacity > 0, got ${unselectedOpacity}`);
+
+    await page.evaluate(() => {
+      window.__TEST_STATE__.previewOverrides = {
+        "ch-design": {
+          channel_id: "ch-design",
+          display_name: "ch-design",
+          is_main: false,
+          message_count: 1,
+          active_turn_count: 0,
+          pending_approval_count: 0,
+          relay_active: false,
+          queued_count: 0,
+          routine_count: 0,
+          queue_unavailable: false,
+          routines_unavailable: true,
+          can_delete: false,
+        },
+      };
+    });
+    await designDelete.click();
+    await page.locator("#room-delete-panel").waitFor();
+    expect(await page.locator("#btn-room-confirm-delete").isDisabled(), "bots-208 #9: routines_unavailable must disable confirm delete");
+    const reasonKo = (await page.locator("#room-delete-desc").textContent()).trim();
+    expect(reasonKo.includes("루틴 상태를 확인할 수 없어"), `bots-208 #9: routines_unavailable must render localized reason (ko): ${reasonKo}`);
+
+    await page.locator("#btn-room-cancel-delete").click();
+    await page.locator("#btn-room-modal-close").click();
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+
+    // Confirm delete error scrolls #room-modal-hint into view in compact modal
+    try {
+      await page.setViewportSize({ width: 900, height: 380 });
+      await page.evaluate(() => {
+        window.__TEST_STATE__.previewOverrides = {
+          "ch-design": {
+            channel_id: "ch-design",
+            display_name: "ch-design",
+            is_main: false,
+            message_count: 1,
+            active_turn_count: 0,
+            pending_approval_count: 0,
+            relay_active: false,
+            queued_count: 0,
+            routine_count: 0,
+            queue_unavailable: false,
+            routines_unavailable: false,
+            can_delete: true,
+          },
+        };
+        window.__TEST_STATE__.deleteChannelError = "channel_busy";
+      });
+      await designDelete.click();
+      await page.locator("#room-delete-panel").waitFor();
+      await page.locator("#btn-room-confirm-delete").click();
+      const modalHint = page.locator("#room-modal-hint");
+      await modalHint.waitFor();
+      const hintVisibleInBody = await page.evaluate(() => {
+        const body = document.querySelector("#room-modal-form .bots-modal-body");
+        const hint = document.getElementById("room-modal-hint");
+        if (!body || !hint) return false;
+        const br = body.getBoundingClientRect();
+        const hr = hint.getBoundingClientRect();
+        return hr.bottom <= br.bottom + 2 && hr.top >= br.top - 2;
+      });
+      expect(hintVisibleInBody, "bots-208 #9: #room-modal-hint must be scrolled into view inside .bots-modal-body");
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
+  });
+
+  // (c) Bug #5: #ch-main receiving default participating bots renders chips, chair badge, #btn-discuss, and @bot-A @bot-B replies
+  await stageB2Case(page, baseUrl, "bots-208 #5: #ch-main default participating bots UX and multi-mention replies", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const chips = page.locator("#room-members .bots-room-chip");
+    await chips.first().waitFor();
+    expect((await chips.count()) === 2, `bots-208 #5: #ch-main must render 2 member chips, got ${await chips.count()}`);
+    expect(await chips.nth(0).evaluate((el) => el.classList.contains("is-chair")), "bots-208 #5: first member chip on #ch-main must wear .is-chair");
+    expect((await chips.nth(0).locator(".bots-room-chair").textContent()).trim() === "진행자 · 맺는 이", "bots-208 #5: chair badge must render on #ch-main");
+    expect(await page.locator("#btn-discuss").isVisible() && await page.locator("#btn-discuss").isEnabled(), "bots-208 #5: #btn-discuss must be visible and enabled on #ch-main");
+
+    await page.evaluate(() => { window.__TEST_STATE__.emitMentionPeers = true; });
+    await page.fill("#composer-input", "@기획봇 @디자이너 두 봇 모두 답해 주세요");
+    await page.click("#btn-send");
+    await page.locator("#transcript-items .bots-msg").filter({ hasText: "live wire reply" }).waitFor();
+    await page.locator("#transcript-items .bots-msg").filter({ hasText: "Peer reply from bot-reviewer" }).waitFor();
+    const transcriptText = await page.locator("#transcript-items").textContent();
+    expect(
+      transcriptText.includes("live wire reply") && transcriptText.includes("Peer reply from bot-reviewer"),
+      `bots-208 #5: sending @bot-A @bot-B must render both bots' replies cleanly: ${transcriptText}`,
+    );
+  }, "&main-members");
+
+  // (d) Bug #8: Bootstrap with turn_channels maps busy bot strictly to its active room
+  await stageB2Case(page, baseUrl, "bots-208 #8: bootstrap turn_channels scopes Stop to active room", async () => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const stop = page.locator("#btn-stop-turn");
+    expect(await stop.isHidden(), "bots-208 #8: #btn-stop-turn must stay hidden on #ch-main when bot-reviewer runs in ch-design");
+
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    await stop.waitFor();
+    expect(await stop.isVisible() && await stop.isEnabled(), "bots-208 #8: #btn-stop-turn must be visible and enabled when viewing #ch-design");
+    const ariaLabel = (await stop.getAttribute("aria-label")) || "";
+    expect(ariaLabel.includes("디자이너"), `bots-208 #8: Stop on #ch-design must name bot-reviewer (디자이너), got ${ariaLabel}`);
+  }, "&turn-channels");
+
+  // (e) Bug #1: Stop UX clickable immediately on send startup & stays stopping until terminal delta
+  await stageB2Case(page, baseUrl, "bots-208 #1: Stop is clickable during startup and waits for terminal delta to set idle", async () => {
+    const stop = page.locator("#btn-stop-turn");
+    await page.evaluate(() => {
+      window.__TEST_STATE__.holdSendForBot = "bot-research";
+      window.__TEST_STATE__.deferCancelDelta = true;
+    });
+    await page.fill("#composer-input", "시작 직후 중지 테스트");
+    await page.click("#btn-send");
+    await stop.waitFor();
+    expect(await stop.isEnabled(), "bots-208 #1: #btn-stop-turn must be clickable immediately on send startup before turn_streaming arrives");
+
+    await page.evaluate(() => {
+      window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-research", mood: "working", live_text: "" });
+    });
+    await frames();
+    await stop.click();
+    await page.waitForFunction(() => (window.__TEST_STATE__.cancelCalls?.length || 0) === 1);
+    await frames();
+    expect(await stop.isVisible() && await stop.isDisabled(), "bots-208 #1: #btn-stop-turn must remain disabled while backend is unwinding cancel");
+    const moodDuringCancel = await page.locator('.bots-item[aria-selected="true"] [data-mood]').getAttribute("data-mood");
+    expect(moodDuringCancel === "working", `bots-208 #1: bot mood must not prematurely flip to idle before terminal delta, got ${moodDuringCancel}`);
+
+    await page.evaluate(() => {
+      window.__TEST_STATE__.deltaListener({ kind: "turn_cancelled", channel_id: "ch-main", bot_id: "bot-research", mood: "idle" });
+      window.__TEST_STATE__.pendingSend?.reject("turn_cancelled");
+    });
+    await stop.waitFor({ state: "hidden" });
+    const moodAfterCancel = await page.locator('.bots-item[aria-selected="true"] [data-mood]').getAttribute("data-mood");
+    expect(moodAfterCancel === "idle", `bots-208 #1: bot mood must become idle after turn_cancelled delta, got ${moodAfterCancel}`);
+  });
+}
+
 async function main() {
   if (!process.env.BOTS_SHOTS_ONLY) await checkBotsCatalogs();
   await mkdir(SCREENSHOT_DIR, { recursive: true });
@@ -5420,6 +5589,16 @@ async function main() {
       state.bootstrap.approvals = [];
       state.bootstrap.routines = [];
     }
+    if (query.has("main-members")) {
+      state.bootstrap.channel_infos = [
+        { id: "ch-main", display_name: null, topic: null, member_bot_ids: ["bot-research", "bot-reviewer"] },
+        { id: "ch-design", display_name: "디자인 리뷰", topic: null, member_bot_ids: ["bot-reviewer"] },
+      ];
+    }
+    if (query.has("turn-channels")) {
+      state.bootstrap.moods["bot-reviewer"] = "working";
+      state.bootstrap.turn_channels = { "bot-reviewer": "ch-design" };
+    }
     window.__TEST_STATE__ = state;
     const reservedBotIds = () => [...new Set([
       ...state.bootstrap.registry.bots.map((bot) => bot.id),
@@ -5675,6 +5854,28 @@ async function main() {
                 message: botMsg,
                 runtime_budget: state.bootstrap.runtime_budget,
               });
+              if (state.emitMentionPeers) {
+                for (const candidate of state.bootstrap.registry.bots) {
+                  if (candidate.id === args.bot_id) continue;
+                  if (args.text.includes(`@${candidate.name}`) || args.text.includes(`@${candidate.id}`)) {
+                    state.deltaListener({
+                      kind: "peer_reply",
+                      channel_id: args.channel_id,
+                      bot_id: candidate.id,
+                      mood: "responded",
+                      message: {
+                        seq: now + 10 + state.bootstrap.registry.bots.indexOf(candidate),
+                        channel_id: args.channel_id,
+                        sender_id: candidate.id,
+                        kind: "bot",
+                        text: `Peer reply from ${candidate.id}`,
+                        reply_to_seq: now,
+                        created_at_ms: now + 10,
+                      },
+                    });
+                  }
+                }
+              }
               if (relayToReviewer) {
                 state.deltaListener({
                   kind: "turn_streaming",
@@ -5864,6 +6065,11 @@ async function main() {
             (state.deleteChannelCalls ??= []).push({ ...args, hand });
             if (hand !== "person") throw "human_hand_required";
             if (args.channel_id === "ch-main") throw "cannot_delete_main_channel";
+            if (state.deleteChannelError) {
+              const failure = state.deleteChannelError;
+              state.deleteChannelError = null;
+              throw failure;
+            }
             const override = state.previewOverrides?.[args.channel_id];
             if (override && !override.can_delete) {
               if (override.queue_unavailable) throw "queue_unavailable";
@@ -5993,7 +6199,7 @@ async function main() {
             const held = state.pendingSend ?? state.pendingPeer;
             if (!held) return false;
             const at = Date.now();
-            if (!state.antigravityStillRunning) {
+            if (!state.antigravityStillRunning && !state.deferCancelDelta) {
               state.deltaListener({
                 kind: "turn_cancelled", bot_id: args.bot_id, channel_id: args.channel_id, mood: "idle",
                 ...(state.pendingSend && !state.cancelResolvesSend ? { message: { seq: at, channel_id: args.channel_id, sender_id: "person", kind: "human", text: state.lastSendArgs.text, reply_to_seq: null, created_at_ms: at } } : {}),
@@ -6001,7 +6207,7 @@ async function main() {
               });
             }
             // A turn the person stops ends its send as an error; a delegation's Stop ends the chain, and the send as it was.
-            if (!state.antigravityStillRunning) {
+            if (!state.antigravityStillRunning && !state.deferCancelDelta) {
               queueMicrotask(() => (state.cancelResolvesSend ? held.resolve() : held.reject("turn_cancelled")));
             }
             return true;
@@ -7244,6 +7450,7 @@ async function main() {
   await checkCrudModals(page, baseUrl);
   await checkBotsEfficiencySlice2(page, baseUrl);
   await checkBotsV2Slice3(page, baseUrl);
+  await checkBots208Fixes(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();

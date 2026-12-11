@@ -18277,7 +18277,7 @@ fn a_session_is_shown_a_vault_page_once_and_another_session_is_shown_it_again() 
     let knowledge = crate::cmd::second_brain::VaultKnowledge::default();
     let prompt = "how does the hook bridge work";
     let block = knowledge
-        .block_for(vault.path(), "claude:session:a", "term-7", prompt)
+        .block_for_in(vault.path(), "claude:session:a", "term-7", prompt, None)
         .expect("the vault has a page for the prompt");
     assert!(block.contains("[[wiki/hook-bridge]]"), "{block}");
     assert!(block.starts_with(zerocode_core::second_brain_related::RELATED_HEADING));
@@ -18286,7 +18286,7 @@ fn a_session_is_shown_a_vault_page_once_and_another_session_is_shown_it_again() 
         "an unrelated page is not named: {block}"
     );
 
-    let again = knowledge.block_for(vault.path(), "claude:session:a", "term-7", prompt);
+    let again = knowledge.block_for_in(vault.path(), "claude:session:a", "term-7", prompt, None);
     assert!(
         again
             .as_deref()
@@ -18294,7 +18294,7 @@ fn a_session_is_shown_a_vault_page_once_and_another_session_is_shown_it_again() 
         "the same session is not shown the page twice: {again:?}"
     );
     let other = knowledge
-        .block_for(vault.path(), "codex:session:b", "", prompt)
+        .block_for_in(vault.path(), "codex:session:b", "", prompt, None)
         .expect("another session is shown it afresh");
     assert!(other.contains("[[wiki/hook-bridge]]"));
     // Every injection left one line in the vault's recall trace (t-2931):
@@ -32950,17 +32950,23 @@ mod browser_form_fill {
         }
     }
 
-    fn answer(asked: &[FillEntry], status: impl Fn(&str) -> FillStatus) -> FillPass {
-        FillPass {
-            results: asked
-                .iter()
-                .map(|entry| FillResult {
-                    handle: entry.handle.clone(),
-                    status: status(&entry.handle),
-                    ..FillResult::default()
-                })
-                .collect(),
-            ..FillPass::default()
+    fn answer(
+        asked: &[FillEntry],
+        status: impl Fn(&str) -> FillStatus,
+    ) -> cmd::browser::form::SettledFillPass {
+        cmd::browser::form::SettledFillPass {
+            pass: FillPass {
+                results: asked
+                    .iter()
+                    .map(|entry| FillResult {
+                        handle: entry.handle.clone(),
+                        status: status(&entry.handle),
+                        ..FillResult::default()
+                    })
+                    .collect(),
+                ..FillPass::default()
+            },
+            epoch: String::new(),
         }
     }
 
@@ -32977,7 +32983,7 @@ mod browser_form_fill {
             None,
             Duration::from_millis(BROWSER_FILL_PENDING_MS),
             POLL,
-            move |asked, _| {
+            move |asked, _, _| {
                 log.lock()
                     .unwrap()
                     .push(asked.iter().map(|e| e.handle.clone()).collect());
@@ -33010,7 +33016,7 @@ mod browser_form_fill {
     /// passes or its wait — whichever runs out first.
     #[tokio::test(start_paused = true)]
     async fn a_field_that_never_comes_is_said_once_the_wait_is_spent() {
-        let never = |asked: Vec<FillEntry>, _: Option<String>| async move {
+        let never = |asked: Vec<FillEntry>, _: Option<String>, _: Option<String>| async move {
             Ok(answer(&asked, |_| FillStatus::NotFound))
         };
         let pending = Duration::from_millis(BROWSER_FILL_PENDING_MS);
@@ -33035,7 +33041,7 @@ mod browser_form_fill {
         )
         .await
         .expect("answered");
-        assert_eq!(slow.passes, 3, "the wait ran out first: 0, 1 and 2 s");
+        assert_eq!(slow.passes, 2, "the wait ran out first: 0 and 1 s");
         assert!(began.elapsed() <= pending);
         assert!(!slow.all_took());
     }
@@ -33048,7 +33054,7 @@ mod browser_form_fill {
             None,
             Duration::from_millis(BROWSER_FILL_PENDING_MS),
             POLL,
-            |_, _| async { Err(cmd::browser::PAGE_TIMED_OUT.to_string()) },
+            |_, _, _| async { Err(cmd::browser::PAGE_TIMED_OUT.to_string()) },
         )
         .await;
         assert_eq!(refused, Err(cmd::browser::PAGE_TIMED_OUT.to_string()));
@@ -33179,7 +33185,7 @@ mod browser_form_fill {
             Some("9:read".into()),
             Duration::from_millis(BROWSER_FILL_PENDING_MS),
             POLL,
-            move |asked, expect| {
+            move |asked, expect, _| {
                 let first = seen.lock().unwrap().is_empty();
                 seen.lock().unwrap().push(expect);
                 async move {
@@ -33205,11 +33211,14 @@ mod browser_form_fill {
             Some("9:read".into()),
             Duration::from_millis(BROWSER_FILL_PENDING_MS),
             POLL,
-            |_, _| async {
-                Ok(FillPass {
-                    stale: true,
-                    fingerprint: "12:other".into(),
-                    ..FillPass::default()
+            |_, _, _| async {
+                Ok(cmd::browser::form::SettledFillPass {
+                    pass: FillPass {
+                        stale: true,
+                        fingerprint: "12:other".into(),
+                        ..FillPass::default()
+                    },
+                    epoch: String::new(),
                 })
             },
         )
@@ -33250,7 +33259,10 @@ mod browser_form_fill {
     async fn pass_through(
         first: cmd::browser::form::FillWritten,
         ending: zerocode_core::agent_browser::Settle,
-    ) -> (Result<FillPass, String>, Vec<String>) {
+    ) -> (
+        Result<cmd::browser::form::SettledFillPass, String>,
+        Vec<String>,
+    ) {
         let log: Arc<Mutex<Vec<String>>> = Arc::default();
         let (on_write, on_settle, on_read) = (log.clone(), log.clone(), log.clone());
         let pass = cmd::browser::form::settled_pass(
@@ -33290,7 +33302,7 @@ mod browser_form_fill {
             ],
             "{log:?}"
         );
-        assert_eq!(pass.expect("a pass").moving, Some(false));
+        assert_eq!(pass.expect("a pass").pass.moving, Some(false));
     }
 
     /// A pass that wrote nothing has nothing to wait for.
@@ -33303,7 +33315,11 @@ mod browser_form_fill {
             ["write", r##"read 1760000000000 [{"handle":"#a"}]"##],
             "{log:?}"
         );
-        assert_eq!(pass.expect("a pass").moving, None, "no settle was heard");
+        assert_eq!(
+            pass.expect("a pass").pass.moving,
+            None,
+            "no settle was heard"
+        );
     }
 
     /// A form that is not the one read is answered at once: nothing was
@@ -33316,7 +33332,7 @@ mod browser_form_fill {
         first.fingerprint = "12:other".into();
         let (pass, log) = pass_through(first, Settle::Ready).await;
         assert_eq!(log, ["write"], "{log:?}");
-        let pass = pass.expect("a pass");
+        let pass = pass.expect("a pass").pass;
         assert!(pass.stale && pass.fingerprint == "12:other", "{pass:?}");
     }
 
@@ -33327,7 +33343,7 @@ mod browser_form_fill {
         use zerocode_core::agent_browser::Settle;
         for ending in [Settle::NotReady, Settle::Invalidated] {
             let (pass, _) = pass_through(written(true), ending).await;
-            assert_eq!(pass.expect("a pass").moving, Some(true), "{ending:?}");
+            assert_eq!(pass.expect("a pass").pass.moving, Some(true), "{ending:?}");
         }
     }
 
@@ -33615,6 +33631,130 @@ mod browser_form_fill {
             !plain.contains("const zcFormFields") && !plain.contains("const zcFill"),
             "an eval that reads no form carries none of it"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fill_passes_does_not_start_second_write_when_budget_expires_during_poll() {
+        let calls: Arc<Mutex<usize>> = Arc::default();
+        let calls_seen = calls.clone();
+        let report = cmd::browser::form::fill_passes(
+            vec![entry("#a"), entry("#b")],
+            None,
+            Duration::from_millis(1_000),
+            Duration::from_millis(250),
+            move |asked, _, _| {
+                let calls = calls_seen.clone();
+                async move {
+                    *calls.lock().unwrap() += 1;
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    Ok(answer(&asked, |handle| {
+                        if handle == "#a" {
+                            FillStatus::Set
+                        } else {
+                            FillStatus::NotFound
+                        }
+                    }))
+                }
+            },
+        )
+        .await
+        .expect("answered");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(!report.stale);
+        assert_eq!(report.results[0].handle, "#a");
+        assert_eq!(report.results[0].status, FillStatus::Set);
+        assert_eq!(report.results[1].handle, "#b");
+        assert_eq!(report.results[1].status, FillStatus::NotFound);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fill_passes_carries_first_epoch_and_marks_replaced_without_stale_on_document_change() {
+        use crate::browser_workspace::{Dispatch, Mode, Workspaces};
+        let calls: Arc<Mutex<usize>> = Arc::default();
+        let calls_seen = calls.clone();
+        let report = cmd::browser::form::fill_passes(
+            vec![entry("#a"), entry("#b")],
+            None,
+            Duration::from_millis(BROWSER_FILL_PENDING_MS),
+            POLL,
+            move |asked, _, expect_epoch| {
+                let calls = calls_seen.clone();
+                async move {
+                    let pass_num = {
+                        let mut count = calls.lock().unwrap();
+                        *count += 1;
+                        *count
+                    };
+                    if pass_num == 1 {
+                        assert_eq!(expect_epoch, None);
+                        let mut out = answer(&asked, |handle| {
+                            if handle == "#a" {
+                                FillStatus::Set
+                            } else {
+                                FillStatus::NotFound
+                            }
+                        });
+                        out.epoch = "epoch-1".into();
+                        Ok(out)
+                    } else {
+                        assert_eq!(expect_epoch.as_deref(), Some("epoch-1"));
+                        Ok(cmd::browser::form::SettledFillPass {
+                            pass: FillPass {
+                                results: asked
+                                    .iter()
+                                    .map(|item| FillResult {
+                                        handle: item.handle.clone(),
+                                        status: FillStatus::Replaced,
+                                        ..FillResult::default()
+                                    })
+                                    .collect(),
+                                stale: false,
+                                ..FillPass::default()
+                            },
+                            epoch: "epoch-1".into(),
+                        })
+                    }
+                }
+            },
+        )
+        .await
+        .expect("answered");
+        assert_eq!(*calls.lock().unwrap(), 2);
+        assert!(!report.stale);
+        assert_eq!(report.results[0].status, FillStatus::Set);
+        assert_eq!(report.results[1].status, FillStatus::Replaced);
+
+        let workspaces = Workspaces::default();
+        for label in ["browser-1", "browser-2"] {
+            workspaces.register(label, Some("term-1"), false).unwrap();
+            let revision = workspaces.snapshot(label).unwrap().unwrap().revision;
+            workspaces
+                .begin_at(label, Some("term-1"), "read", Some(revision))
+                .unwrap()
+                .unwrap()
+                .finish_observation()
+                .unwrap();
+        }
+        let revision = workspaces.snapshot("browser-1").unwrap().unwrap().revision;
+        let operation = workspaces
+            .begin_at("browser-1", Some("term-1"), "fill", Some(revision))
+            .unwrap()
+            .unwrap();
+        let actor = workspaces
+            .begin_actor_target(Some("term-1"), "fill", Some("browser-1"))
+            .unwrap()
+            .unwrap();
+        let mut dispatched = Dispatch::Uncertain;
+        let _ = fill_answer(&mut dispatched, "browser-1", &report);
+        assert_eq!(dispatched, Dispatch::Uncertain);
+        operation.settle(dispatched);
+        actor.settle(dispatched);
+        for label in ["browser-1", "browser-2"] {
+            assert_eq!(
+                workspaces.snapshot(label).unwrap().unwrap().mode,
+                Mode::Paused
+            );
+        }
     }
 }
 
@@ -44240,5 +44380,714 @@ mod live_account_switch_tests {
         assert!(resumed.is_some(), "dropping guard must release the slot");
         drop(resumed);
         on_pane_closed(term);
+    }
+}
+
+mod bots_208_fixes {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    use crate::bots_runtime::{BotsRuntime, TurnCancel, peer_hops_after_reply};
+    use crate::bots_store::{
+        create_room, effective_channel_members, list_channel_infos_for_registry,
+        update_channel_meta,
+    };
+    use crate::cmd::bots::{
+        PersonReply, WireEnd, WireTurnPort, clear_channel_for_app_state,
+        delete_channel_for_app_state, drive_wire_turn, room_discussion_for,
+    };
+    use crate::wire_runtime::{WireAsk, WireLog, WireOption};
+    use zerocode_core::bots::{
+        BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, TurnHand,
+        delegation_turns, extra_round_max_turns, parallel_discussion_max_turns,
+    };
+
+    fn test_bot(id: &str, provider: BotProvider) -> BotSpec {
+        BotSpec {
+            id: id.to_string(),
+            name: format!("Bot {id}"),
+            summary: String::new(),
+            appearance: BotAppearance {
+                shape: "pebble".to_string(),
+                palette: "cobalt".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider,
+                account_id: None,
+                model: "claude-sonnet-4-5".to_string(),
+                effort: None,
+            },
+            workspace_path: None,
+            custom_endpoint: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn bots_stop_and_take_control_kill_refusing_wire_process_without_30s_hang() {
+        struct TakeControlPort {
+            asks: RefCell<Vec<WireAsk>>,
+            calls: RefCell<Vec<&'static str>>,
+            answered_note: RefCell<Option<String>>,
+        }
+
+        impl WireTurnPort for TakeControlPort {
+            fn log(&self) -> Result<WireLog, String> {
+                Ok(WireLog {
+                    found: true,
+                    skipped: false,
+                    next: 0,
+                    turns: Vec::new(),
+                    status: "working",
+                    asks: self.asks.borrow().clone(),
+                    live: Vec::new(),
+                    agent: "claude".to_string(),
+                    protocol: "claude-stream",
+                    model: None,
+                    models: Vec::new(),
+                    mode: None,
+                    modes: Vec::new(),
+                    commands: Vec::new(),
+                    version: None,
+                    usage: None,
+                    tasks: Vec::new(),
+                    steer: false,
+                    session: None,
+                    continued_in: None,
+                })
+            }
+
+            fn answer(
+                &self,
+                ask: &WireAsk,
+                _option: Option<&str>,
+                _answers: &[Vec<String>],
+                note: Option<&str>,
+            ) -> Result<(), String> {
+                self.calls.borrow_mut().push("answer");
+                *self.answered_note.borrow_mut() = note.map(str::to_string);
+                self.asks.borrow_mut().retain(|open| open.id != ask.id);
+                Ok(())
+            }
+
+            fn interrupt(&self) {
+                self.calls.borrow_mut().push("interrupt");
+            }
+
+            fn stream(&self, _live_text: &str) -> bool {
+                true
+            }
+
+            fn ask_person(&self, _ask: &WireAsk) -> PersonReply {
+                PersonReply::TakeControl
+            }
+
+            fn now(&self) -> Instant {
+                Instant::now()
+            }
+
+            fn rest(&self) {}
+        }
+
+        // (a) TakeControl answers the pending ask BEFORE calling interrupt().
+        let port = TakeControlPort {
+            asks: RefCell::new(vec![WireAsk {
+                id: serde_json::json!(1),
+                kind: "approval",
+                method: "can_use_tool".to_string(),
+                tool: "Bash".to_string(),
+                summary: Some("Run command".to_string()),
+                plan: None,
+                edits: Vec::new(),
+                options: vec![WireOption {
+                    id: "allow".to_string(),
+                    kind: "allow_once".to_string(),
+                    label: None,
+                }],
+                questions: Vec::new(),
+                grant: None,
+            }]),
+            calls: RefCell::new(Vec::new()),
+            answered_note: RefCell::new(None),
+        };
+        let end = drive_wire_turn(&port, &TurnCancel::default(), Duration::from_secs(120))
+            .expect("TakeControl completes");
+        assert!(matches!(end, WireEnd::TakenOver));
+        assert_eq!(*port.calls.borrow(), ["answer", "interrupt"]);
+        assert_eq!(
+            port.answered_note.borrow().as_deref(),
+            Some("Person took control in ZeroCode Bots")
+        );
+
+        // Cross-platform active wire tracking sanity check.
+        let rt_cross = BotsRuntime::default();
+        rt_cross.register_active_wire("ch-main", "bot-1", 99);
+        assert_eq!(
+            rt_cross.stop_session_ids_for_bot_in_channel("ch-main", "bot-1"),
+            vec![99]
+        );
+        assert!(
+            rt_cross
+                .stop_session_ids_for_bot_in_channel("ch-main", "bot-1")
+                .is_empty()
+        );
+
+        // (b) Real refusing subprocess: interrupt_within finishes quickly (< 10s, not 30s)
+        // and stop_session_ids_for_bot_in_channel + wires.stop kills the leased process immediately.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::sync::Arc;
+
+            use crate::bots_runtime::{WarmPoolKey, WarmSessionFingerprint};
+            use crate::cmd::bots::{BOT_INTERRUPT_WAIT, stop_warm_sessions};
+            use crate::wire_runtime::{WireNews, WireRuntime};
+
+            let here = tempfile::tempdir().expect("temp wire dir");
+            let cli = here.path().join("claude");
+            std::fs::write(
+                &cli,
+                "#!/bin/sh\ncase \"$1\" in\n  --help) echo '  --permission-mode <mode>  (choices: \"default\", \"plan\")'; exit 0;;\n  --version) echo '9.9.9 (Claude Code)'; exit 0;;\nesac\nexec cat >/dev/null\n",
+            )
+            .expect("write stand-in cli");
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stand-in cli");
+
+            let wires = WireRuntime::default();
+            let session = wires
+                .start(
+                    "claude",
+                    &cli,
+                    here.path(),
+                    "test",
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    WireNews {
+                        changed: Box::new(|_| {}),
+                        acted: Box::new(|_, _| {}),
+                    },
+                )
+                .expect("start stand-in wire");
+            assert!(session.running());
+
+            let started = Instant::now();
+            let interrupt_result = session.interrupt_within(BOT_INTERRUPT_WAIT);
+            assert!(
+                interrupt_result.is_err(),
+                "refusing process must fail bounded interrupt"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "interrupt_within took {:?}, expected ~{:?} instead of 30s",
+                started.elapsed(),
+                BOT_INTERRUPT_WAIT
+            );
+            assert!(session.running(), "stubborn child stays alive until stop");
+
+            let rt = BotsRuntime::default();
+            let b1 = test_bot("bot-1", BotProvider::Claude);
+            let admission = rt
+                .begin_human_turn(TurnHand::Person, "ch-main", &b1, 1_000)
+                .expect("begin turn");
+            let key = WarmPoolKey {
+                channel_id: "ch-main".to_string(),
+                bot_id: b1.id.clone(),
+            };
+            let fp = WarmSessionFingerprint {
+                provider: BotProvider::Claude,
+                account_id: None,
+                model: b1.binding.model.clone(),
+                effort: None,
+                workspace_path: here.path().to_path_buf(),
+                role_hash: 1,
+            };
+            let (parked, _) =
+                rt.register_cold_warm_session(key, Arc::clone(&session), fp, Instant::now());
+            assert!(parked);
+            rt.register_active_wire("ch-main", &b1.id, u64::from(session.id));
+
+            assert!(
+                rt.evict_warm_for_bot_in_channel("ch-main", &b1.id)
+                    .is_empty(),
+                "evict_warm_for_bot_in_channel must not return an actively leased slot"
+            );
+            let stop_ids = rt.stop_session_ids_for_bot_in_channel("ch-main", &b1.id);
+            assert_eq!(stop_ids, vec![u64::from(session.id)]);
+
+            let stopped = rt
+                .cancel_turn(TurnHand::Person, "ch-main", &b1.id)
+                .expect("cancel turn");
+            assert!(stopped.is_some());
+            stop_warm_sessions(&wires, stop_ids);
+
+            let wait_dead = Instant::now() + Duration::from_secs(3);
+            while session.running() && Instant::now() < wait_dead {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !session.running(),
+                "wires.stop must kill the refusing process immediately"
+            );
+
+            rt.finish_turn(&b1.id, BotMood::Idle);
+            rt.finish_relay_window("ch-main", admission.generation);
+            assert_eq!(rt.check_channel_clearable("ch-main"), Ok(()));
+        }
+    }
+
+    #[test]
+    fn bots_clear_and_delete_discard_idle_pending_relays() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let rt = BotsRuntime::default();
+        rt.hydrate_human_queue(root).expect("hydrate queue");
+
+        let room = create_room(root, TurnHand::Person, "Relay Room", "", &[], &[], 1_000)
+            .expect("create room");
+        let mut registry = BotRegistry::default();
+        for id in ["bot-a", "bot-b", "bot-c", "bot-d"] {
+            registry
+                .add_bot(test_bot(id, BotProvider::Codex))
+                .expect("add bot");
+        }
+
+        let park_pending_relay = |now_ms: i64| {
+            let admission = rt
+                .begin_human_turn(TurnHand::Person, &room.id, &registry.bots[0], now_ms)
+                .expect("begin turn");
+            let hops = peer_hops_after_reply(
+                false,
+                "@bot-b @bot-c @bot-d check",
+                "",
+                &registry.bots,
+                "bot-a",
+                1,
+            );
+            assert_eq!(hops.len(), 3);
+            let window = rt
+                .start_relay_after_turn(&room.id, admission.generation, now_ms + 10, hops)
+                .expect("start relay");
+            let response = rt.run_relay_window(
+                window,
+                || now_ms + 20,
+                || Ok(registry.clone()),
+                |_, bot, _, _| {
+                    rt.finish_turn(&bot.id, BotMood::Responded);
+                    None
+                },
+            );
+            assert!(
+                response.pending_relay.is_some(),
+                "3rd mention pauses in pending_relays"
+            );
+            rt.finish_turn("bot-a", BotMood::Responded);
+            rt.finish_relay_window(&room.id, admission.generation);
+        };
+
+        park_pending_relay(1_000);
+        assert_eq!(rt.pending_relays_snapshot().len(), 1);
+        assert_eq!(rt.check_channel_clearable(&room.id), Ok(()));
+        assert_eq!(rt.check_channel_deletable(&room.id), Ok(()));
+
+        clear_channel_for_app_state(root, &rt, TurnHand::Person, &room.id)
+            .expect("clear room discards paused pending_relay");
+        assert!(rt.pending_relays_snapshot().is_empty());
+
+        park_pending_relay(2_000);
+        assert_eq!(rt.pending_relays_snapshot().len(), 1);
+        delete_channel_for_app_state(root, &rt, TurnHand::Person, &room.id)
+            .expect("delete room discards paused pending_relay");
+        assert!(rt.pending_relays_snapshot().is_empty());
+    }
+
+    #[test]
+    fn bots_main_room_defaults_to_registered_bots_and_explicit_multi_mention_relays() {
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let mut registry = BotRegistry::default();
+        for id in ["bot-1", "bot-2", "bot-3"] {
+            registry
+                .add_bot(test_bot(id, BotProvider::Codex))
+                .expect("add bot");
+        }
+        let ids: Vec<String> = registry.bots.iter().map(|b| b.id.clone()).collect();
+
+        // With no channels_meta.json, ch-main defaults to all registered bots.
+        assert_eq!(
+            effective_channel_members(root, "ch-main", &registry),
+            (None, ids.clone())
+        );
+        let infos = list_channel_infos_for_registry(root, &registry);
+        let main_info = infos
+            .iter()
+            .find(|info| info.id == "ch-main")
+            .expect("ch-main listed");
+        assert_eq!(main_info.member_bot_ids, ids);
+        assert_eq!(
+            main_info.discussion_max_turns,
+            parallel_discussion_max_turns(3)
+        );
+        assert_eq!(main_info.extra_round_max_turns, extra_round_max_turns(3));
+        assert_eq!(
+            main_info.delegation_max_turns,
+            usize::from(delegation_turns(3))
+        );
+
+        let room_turn = room_discussion_for(root, &registry, "ch-main", "Analyze together", None);
+        assert!(room_turn.discusses);
+        assert!(room_turn.discussion.is_some());
+
+        // Explicit multi-mention in a 2+ member room produces peer hops for the other tagged bots.
+        let multi_hops = peer_hops_after_reply(
+            true,
+            "@bot-1 @bot-2 analyze together",
+            "bot-1 reply",
+            &registry.bots,
+            "bot-1",
+            1,
+        );
+        assert_eq!(multi_hops.len(), 1);
+        assert_eq!(multi_hops[0].bot_id, "bot-2");
+
+        // Single tag never triggers unsolicited peer hops from bot reply text.
+        assert!(
+            peer_hops_after_reply(
+                true,
+                "@bot-1 solo",
+                "mentions @bot-2",
+                &registry.bots,
+                "bot-1",
+                1
+            )
+            .is_empty()
+        );
+
+        // Explicit save of empty member_bot_ids for ch-main is respected.
+        update_channel_meta(root, TurnHand::Person, "ch-main", None, "", &[], &ids)
+            .expect("save empty ch-main members");
+        assert_eq!(
+            effective_channel_members(root, "ch-main", &registry),
+            (None, Vec::new())
+        );
+        let after_clear = list_channel_infos_for_registry(root, &registry);
+        let main_after = after_clear
+            .iter()
+            .find(|info| info.id == "ch-main")
+            .expect("ch-main listed");
+        assert!(main_after.member_bot_ids.is_empty());
+
+        // turn_channels_snapshot reflects active bot_id -> channel_id turns.
+        let rt = BotsRuntime::default();
+        assert!(rt.turn_channels_snapshot().is_empty());
+        let adm1 = rt
+            .begin_human_turn(TurnHand::Person, "ch-main", &registry.bots[0], 3_000)
+            .expect("begin 1");
+        assert_eq!(
+            rt.turn_channels_snapshot().get("bot-1").map(String::as_str),
+            Some("ch-main")
+        );
+
+        // Blocked @mention hop on TransientBusy records skipped_mentions.
+        let _adm2 = rt
+            .begin_human_turn(TurnHand::Person, "other-room", &registry.bots[1], 3_000)
+            .expect("begin 2");
+        let hops =
+            peer_hops_after_reply(true, "@bot-1 @bot-2 check", "", &registry.bots, "bot-1", 2);
+        let window = rt
+            .start_relay_after_turn("ch-main", adm1.generation, 3_100, hops)
+            .expect("start relay");
+        let resp =
+            rt.run_relay_window(window, || 3_200, || Ok(registry.clone()), |_, _, _, _| None);
+        assert_eq!(resp.skipped_mentions, vec![("bot-2".to_string(), 2)]);
+
+        rt.finish_turn("bot-1", BotMood::Idle);
+        rt.finish_turn("bot-2", BotMood::Idle);
+        rt.finish_relay_window("ch-main", adm1.generation);
+        assert!(rt.turn_channels_snapshot().is_empty());
+    }
+
+    #[test]
+    fn bots_stop_session_ids_are_scoped_to_channel_and_bot() {
+        let rt = BotsRuntime::default();
+        rt.register_active_wire("ch-main", "bot-chair", 101);
+        rt.register_active_wire("ch-other", "bot-chair", 202);
+
+        assert_eq!(
+            rt.stop_session_ids_for_bot_in_channel("ch-main", "bot-chair"),
+            vec![101]
+        );
+        assert_eq!(
+            rt.take_active_wires_for_bot_in_channel("ch-other", "bot-chair"),
+            vec![202]
+        );
+    }
+
+    #[test]
+    fn bots_relay_chain_not_started_after_cancel_breaks_without_skipped_mentions() {
+        let mut registry = BotRegistry::default();
+        for id in ["bot-a", "bot-b", "bot-c"] {
+            registry
+                .add_bot(test_bot(id, BotProvider::Codex))
+                .expect("add bot");
+        }
+        let rt = BotsRuntime::default();
+        let adm = rt
+            .begin_human_turn(TurnHand::Person, "ch-main", &registry.bots[0], 1_000)
+            .expect("begin primary turn");
+        rt.finish_turn("bot-a", BotMood::Responded);
+
+        let hops =
+            peer_hops_after_reply(false, "@bot-b @bot-c check", "", &registry.bots, "bot-a", 1);
+        assert_eq!(hops.len(), 2);
+        let window = rt
+            .start_relay_after_turn("ch-main", adm.generation, 1_100, hops)
+            .expect("start relay");
+
+        let stopped = rt
+            .cancel_turn(TurnHand::Person, "ch-main", "bot-a")
+            .expect("cancel turn");
+        assert!(stopped.is_some());
+
+        let response =
+            rt.run_relay_window(window, || 1_200, || Ok(registry.clone()), |_, _, _, _| None);
+        assert!(response.skipped_mentions.is_empty());
+        assert!(response.peer_replies.is_empty());
+
+        rt.finish_relay_window("ch-main", adm.generation);
+    }
+}
+
+#[test]
+fn custom_ide_theme_setting_is_backward_compatible_and_validates_selection() {
+    let defaults = SettingsDocument::default();
+    assert_eq!(defaults.custom_theme, None);
+    assert_eq!(setting_key::CUSTOM_THEME, "custom_theme");
+
+    let legacy_doc: SettingsDocument =
+        serde_json::from_value(serde_json::json!({ "theme": "dark" }))
+            .expect("legacy settings document without custom_theme");
+    assert_eq!(legacy_doc.theme, "dark");
+    assert_eq!(legacy_doc.custom_theme, None);
+
+    let invalid_normalized = SettingsDocument {
+        custom_theme: Some("../evil".to_string()),
+        ..SettingsDocument::default()
+    }
+    .normalized();
+    assert_eq!(invalid_normalized.custom_theme, None);
+
+    let temp = tempfile::tempdir().expect("temp config root");
+    let themes_dir = temp.path().join("themes");
+    std::fs::create_dir_all(&themes_dir).expect("themes dir");
+    std::fs::write(
+        themes_dir.join("ocean.json"),
+        serde_json::json!({
+            "id": "ocean",
+            "name": "Ocean",
+            "appearance": "dark",
+            "tokens": { "--surface-deck": "#0f172a" }
+        })
+        .to_string(),
+    )
+    .expect("write user theme");
+
+    assert_eq!(
+        cmd::appearance::validate_ide_theme_selection(&themes_dir, None),
+        Ok(None)
+    );
+    assert_eq!(
+        cmd::appearance::validate_ide_theme_selection(&themes_dir, Some("tokyo-night")),
+        Ok(Some("tokyo-night".to_string()))
+    );
+    assert_eq!(
+        cmd::appearance::validate_ide_theme_selection(&themes_dir, Some("ocean")),
+        Ok(Some("ocean".to_string()))
+    );
+    assert!(
+        cmd::appearance::validate_ide_theme_selection(&themes_dir, Some("unknown-theme")).is_err()
+    );
+    assert!(cmd::appearance::validate_ide_theme_selection(&themes_dir, Some("../evil")).is_err());
+
+    let repository = settings::SettingsRepository::new(temp.path());
+    let saved = mutate_settings(&repository, |doc| {
+        doc.custom_theme =
+            cmd::appearance::validate_ide_theme_selection(&themes_dir, Some("catppuccin-mocha"))?;
+        Ok(())
+    })
+    .expect("save custom theme");
+    assert_eq!(
+        saved.document.custom_theme.as_deref(),
+        Some("catppuccin-mocha")
+    );
+    let cleared = mutate_settings(&repository, |doc| {
+        doc.custom_theme = cmd::appearance::validate_ide_theme_selection(&themes_dir, None)?;
+        Ok(())
+    })
+    .expect("clear custom theme");
+    assert_eq!(cleared.document.custom_theme, None);
+
+    let tokens_css = include_str!("../../../ui/tokens.css");
+    for theme in zerocode_core::ide_theme::builtin_themes() {
+        for token in theme.tokens.keys() {
+            assert!(
+                tokens_css.contains(&format!("{token}:")),
+                "built-in theme `{}` references unknown token `{token}` missing from ui/tokens.css",
+                theme.id
+            );
+        }
+    }
+
+    let backend = shipped_backend();
+    assert!(
+        backend.contains("list_ide_themes,") && backend.contains("set_ide_theme,"),
+        "IDE theme commands are not registered in generate_handler!"
+    );
+}
+
+mod scm_git_blame_tests {
+    use super::*;
+    use crate::cmd::scm::git_blame_for_file;
+    use zerocode_core::git_blame::{CommitIndex, GitBlameResult};
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = crate::proc::quiet_command("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn git_blame_reads_commits_hits_cache_and_detects_unchanged_head() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.name", "Hana"]);
+        git(repo.path(), &["config", "user.email", "hana@example.com"]);
+        git(repo.path(), &["config", "commit.gpgsign", "false"]);
+
+        std::fs::create_dir_all(repo.path().join("src")).expect("mkdir");
+        std::fs::write(repo.path().join("src/lib.rs"), "line 1\nline 2\n").expect("write");
+        git(repo.path(), &["add", "src/lib.rs"]);
+        git(repo.path(), &["commit", "-q", "-m", "Initial commit"]);
+
+        let first = git_blame_for_file(repo.path(), "src/lib.rs", None).expect("first blame");
+        let GitBlameResult::Ready { data } = first else {
+            panic!("expected Ready, got {first:?}");
+        };
+        assert_eq!(data.commits.len(), 1);
+        assert_eq!(data.commits[0].author, "Hana");
+        assert_eq!(data.commits[0].summary, "Initial commit");
+        assert_eq!(data.line_commits, vec![CommitIndex(0), CommitIndex(0)]);
+
+        let unchanged =
+            git_blame_for_file(repo.path(), "src/lib.rs", Some(&data.head_oid)).expect("unchanged");
+        assert_eq!(unchanged, GitBlameResult::Unchanged);
+
+        let cached =
+            git_blame_for_file(repo.path(), "src/lib.rs", Some("stale-oid")).expect("cached blame");
+        assert_eq!(
+            cached,
+            GitBlameResult::Ready {
+                data: std::sync::Arc::clone(&data),
+            }
+        );
+
+        // Working-tree edit on disk invalidates fingerprint and emits uncommitted line + shifted committed lines.
+        let lib_path = repo.path().join("src/lib.rs");
+        std::fs::write(&lib_path, "uncommitted line\nline 1\nline 2\n").expect("rewrite");
+        let modified = git_blame_for_file(repo.path(), "src/lib.rs", Some(&data.head_oid))
+            .expect("working tree blame");
+        let GitBlameResult::Ready { data: updated } = modified else {
+            panic!("expected Ready after disk edit, got {modified:?}");
+        };
+        assert_ne!(updated.head_oid, data.head_oid);
+        assert_eq!(updated.line_commits.len(), 3);
+        let idx0 = usize::try_from(updated.line_commits[0].0).expect("commit index");
+        let idx1 = usize::try_from(updated.line_commits[1].0).expect("commit index");
+        let idx2 = usize::try_from(updated.line_commits[2].0).expect("commit index");
+        let line1_commit = &updated.commits[idx0];
+        let line2_commit = &updated.commits[idx1];
+        let line3_commit = &updated.commits[idx2];
+        assert!(line1_commit.uncommitted);
+        assert!(!line2_commit.uncommitted);
+        assert_eq!(line2_commit.author, "Hana");
+        assert!(!line3_commit.uncommitted);
+        assert_eq!(line3_commit.author, "Hana");
+    }
+
+    #[test]
+    fn git_blame_coalesces_concurrent_requests_for_same_file_state() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.name", "Hana"]);
+        git(repo.path(), &["config", "user.email", "hana@example.com"]);
+        git(repo.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.path().join("shared.rs"), "a\nb\n").expect("write");
+        git(repo.path(), &["add", "shared.rs"]);
+        git(repo.path(), &["commit", "-q", "-m", "init"]);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let b = std::sync::Arc::clone(&barrier);
+                    let root = repo.path();
+                    scope.spawn(move || {
+                        b.wait();
+                        git_blame_for_file(root, "shared.rs", None)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("join").expect("blame"))
+                .collect()
+        });
+        let GitBlameResult::Ready { data: first } = &results[0] else {
+            panic!("expected Ready");
+        };
+        for item in &results[1..] {
+            let GitBlameResult::Ready { data } = item else {
+                panic!("expected Ready");
+            };
+            assert!(std::sync::Arc::ptr_eq(first, data));
+        }
+    }
+
+    #[test]
+    fn git_blame_rejects_escape_and_marks_untracked_or_missing_unavailable() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.name", "Hana"]);
+        git(repo.path(), &["config", "user.email", "hana@example.com"]);
+        git(repo.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.path().join("tracked.txt"), "hi\n").expect("write");
+        git(repo.path(), &["add", "tracked.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "init"]);
+
+        std::fs::write(repo.path().join("untracked.txt"), "new\n").expect("write");
+
+        assert!(git_blame_for_file(repo.path(), "", None).is_err());
+        assert!(git_blame_for_file(repo.path(), "../../etc/passwd", None).is_err());
+        assert_eq!(
+            git_blame_for_file(repo.path(), "missing.txt", None).expect("missing"),
+            GitBlameResult::Unavailable
+        );
+        assert_eq!(
+            git_blame_for_file(repo.path(), "untracked.txt", None).expect("untracked"),
+            GitBlameResult::Unavailable
+        );
     }
 }

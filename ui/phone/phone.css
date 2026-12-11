@@ -265,6 +265,114 @@ body {
   font: var(--type-label-13);
 }
 
+.phone-answer {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: var(--rule-width) solid var(--edge-rule);
+}
+
+.phone-answer-item {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.phone-answer-header {
+  justify-self: start;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--gray-alpha-200);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.phone-answer-question {
+  margin: 0;
+  color: var(--ink-chalk);
+  font: var(--type-label-14);
+}
+
+.phone-answer-options {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.phone-answer-option {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--surface-well);
+  color: var(--ink-chalk);
+  box-shadow: var(--shadow-border);
+  font: var(--type-label-14);
+  text-align: left;
+  cursor: pointer;
+}
+
+.phone-answer-option[aria-pressed="true"] {
+  background: var(--ink-chalk);
+  color: var(--surface-abyss);
+  box-shadow: none;
+}
+
+.phone-answer-option[aria-pressed="true"] .phone-answer-option-desc {
+  color: var(--surface-deck);
+}
+
+.phone-answer-option:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.phone-answer-option:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.phone-answer-option-label {
+  font: var(--type-heading-14);
+}
+
+.phone-answer-option-desc {
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.phone-answer-other {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: var(--surface-well);
+  color: var(--ink-chalk);
+  box-shadow: var(--shadow-border);
+  font: var(--type-label-14);
+}
+
+.phone-answer-other:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 0;
+}
+
+.phone-answer-other:disabled {
+  opacity: 0.6;
+}
+
+.phone-answer-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.phone-answer-submit {
+  width: 100%;
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;

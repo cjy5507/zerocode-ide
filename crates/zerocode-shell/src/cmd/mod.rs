@@ -135,12 +135,12 @@ pub(crate) use usage::{
 
 pub(crate) use appearance::{
     apply_ghostty_import, apply_ui_zoom, boot_after_restart, busy_census, computer_awake_status,
-    leave_cancel, leave_hold, leave_now, leave_when_idle, listening_ports, log_window_error,
-    patch_left_sidebar_appearance, patch_terminal_prefs, preview_ghostty_import,
+    leave_cancel, leave_hold, leave_now, leave_when_idle, list_ide_themes, listening_ports,
+    log_window_error, patch_left_sidebar_appearance, patch_terminal_prefs, preview_ghostty_import,
     preview_warp_terminal_themes, process_memory, report_terminal_colors, resource_snapshot,
     set_agent_activity_display, set_app_font_family, set_chat_font_size, set_chat_list_sidebar,
-    set_chat_wide_blocks, set_compact_worktree_cards, set_computer_awake_mode, set_locale,
-    set_minimize_to_tray_on_close, set_refresh_local_base_ref_on_worktree_create,
+    set_chat_wide_blocks, set_compact_worktree_cards, set_computer_awake_mode, set_ide_theme,
+    set_locale, set_minimize_to_tray_on_close, set_refresh_local_base_ref_on_worktree_create,
     set_setup_script_launch_mode, set_show_git_ignored_files, set_show_menu_bar_icon,
     set_show_titlebar_app_name, set_source_control_compare_base, set_source_control_group_order,
     set_status_bar_item, set_terminal_opacity, set_terminal_prefs, set_terminal_shortcut_policy,
@@ -219,7 +219,9 @@ pub(crate) use worker_room::{judge_worker_room, note_worker_room_change, note_wo
 pub(crate) mod term_detach;
 pub(crate) use term_detach::note_term_detached;
 
-pub(crate) use github_pr::{github_pr_file_diff, github_set_reviewers};
+pub(crate) use github_pr::{
+    github_pr_file_diff, github_set_pr_auto_merge, github_set_reviewers, github_submit_pr_review,
+};
 
 pub(crate) use repo_policy::{
     archive_trust_standing, default_tabs, dismiss_external_worktree_prompt,
@@ -264,10 +266,10 @@ pub(crate) use scm::{
     abort_conflict_operation, commit_failure_card, commit_file_diff, commit_files, commit_staged,
     conflict_card, create_pull_request, delete_untracked, discard_paths, file_diff,
     generate_branch_name, generate_commit_message, generate_pull_request, git_history,
-    hosted_review_eligibility, open_commit_remote, pull_request_seed, scm_fetch, scm_numstat,
-    scm_observer_dismiss, scm_observer_health, scm_observer_retry, scm_observer_shown, scm_pull,
-    scm_push, scm_status, set_worktree_compare_base, source_control_compare_context, stage_path,
-    stage_paths, submodule_status, unstage_path, unstage_paths, upstream_status,
+    hosted_review_eligibility, open_commit_remote, pull_request_seed, scm_fetch, scm_git_blame,
+    scm_numstat, scm_observer_dismiss, scm_observer_health, scm_observer_retry, scm_observer_shown,
+    scm_pull, scm_push, scm_status, set_worktree_compare_base, source_control_compare_context,
+    stage_path, stage_paths, submodule_status, unstage_path, unstage_paths, upstream_status,
     worktree_committed_diff,
 };
 

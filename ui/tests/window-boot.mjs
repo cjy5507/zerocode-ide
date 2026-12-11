@@ -1179,6 +1179,7 @@ const stubBackend = ({ boot, pollers }) => {
     },
     // The tree's scoped question after an agent's write ends (t-31715): nothing changed.
     scm_numstat: () => [],
+    scm_git_blame: () => ({ kind: "unavailable" }),
     scm_tree_rows: (args) => scmTreeRows(args.area, args.paths, args.folded ?? []),
     // 토큰 원장 둘 — 스캔 전 상태가 이 스텁의 기본값이다(게이지의 답과
     // 모양이 다르다: 원장은 report·scanning·scanned_at을 준다).
@@ -1979,6 +1980,8 @@ const stubBackend = ({ boot, pollers }) => {
       const needle = (args.query ?? "").trim().toLowerCase();
       return needle ? rows.filter((row) => row.title.toLowerCase().includes(needle)) : rows;
     },
+    github_set_pr_auto_merge: () => null,
+    github_submit_pr_review: () => null,
     resolve_pr_base: (args) => {
       window.__PR_BASE_ASKED__ = args;
       if (window.__PR_BASE_REFUSES__) throw new Error("could not fetch the PR head");

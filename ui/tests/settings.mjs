@@ -1027,7 +1027,7 @@ class StatefulBackend {
       exposure: "absent",
       pushReady: false,
       devices: [
-        { id: "phone-1", name: "Fixture phone", pairedMs: 1, lastSeenMs: 1, push: true },
+        { id: "phone-1", name: "Fixture phone", pairedMs: 1, lastSeenMs: 1, push: true, canAnswer: false },
       ],
     };
     this.nextRemoteTerm = 900;
@@ -2592,6 +2592,13 @@ class StatefulBackend {
         this.phoneLink = {
           ...this.phoneLink,
           devices: this.phoneLink.devices.filter((device) => device.id !== args.id),
+        };
+        return clone(this.phoneLink);
+      case "phone_link_set_device_can_answer":
+        this.phoneLink = {
+          ...this.phoneLink,
+          devices: this.phoneLink.devices.map((device) =>
+            device.id === args.id ? { ...device, canAnswer: Boolean(args.canAnswer) } : device),
         };
         return clone(this.phoneLink);
       case "phone_link_test_push": return { sent: 1, gone: 0, failed: 0 };
@@ -11503,6 +11510,22 @@ await test("Remote link turns the phone link on, shows a one-time QR, and revoke
   await pageA.locator("#remote-link-test").click();
   await backend.waitForCall("A", "phone_link_test_push", testAt);
   await pageA.locator("#remote-link-test-result").waitFor({ state: "visible" });
+
+  const allowAt = backend.calls.length;
+  await pageA.locator("#remote-link-devices .remote-link-can-answer").click();
+  const allowed = await backend.waitForCall("A", "phone_link_set_device_can_answer", allowAt);
+  assertEqual(allowed.args, { id: "phone-1", canAnswer: true }, "allowing answers did not pass phone id and flag");
+  await pageA.waitForFunction(() =>
+    document.querySelector("#remote-link-devices [data-device-id='phone-1'] .integration-site-summary")
+      ?.textContent.includes("질문 답 허용"));
+
+  const disallowAt = backend.calls.length;
+  await pageA.locator("#remote-link-devices .remote-link-can-answer").click();
+  const disallowed = await backend.waitForCall("A", "phone_link_set_device_can_answer", disallowAt);
+  assertEqual(disallowed.args, { id: "phone-1", canAnswer: false }, "disallowing answers did not toggle flag back to false");
+  await pageA.waitForFunction(() =>
+    document.querySelector("#remote-link-devices [data-device-id='phone-1'] .integration-site-summary")
+      ?.textContent.includes("읽기 전용"));
 
   const revokedAt = backend.calls.length;
   await pageA.locator("#remote-link-devices .remote-link-revoke").click();

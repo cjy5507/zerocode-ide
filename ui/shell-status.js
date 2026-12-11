@@ -6262,6 +6262,13 @@ function dropTab(id, { closed = false, nativeClosed = false } = {}) {
   // side now, not at the next toast (t-85293, t-84136 r1 P3-e).
   sayDrawersDocked();
   tabs.splice(at, 1);
+  if (
+    removed.kind === "file" &&
+    removed.path &&
+    !tabs.some((other) => other.kind === "file" && other.path === removed.path)
+  ) {
+    dropGitBlameCache(removed.path);
+  }
   // A question about a tab that has left is a question nobody can answer, so
   // it leaves too. (The answered one arrives here one shift later and finds
   // nothing, which is what makes this safe to call on every close.)

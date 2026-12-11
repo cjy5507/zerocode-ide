@@ -88,11 +88,11 @@
 const ORBIT = Object.freeze({
   /* 고른 보기가 남는 로컬 설정 한 키와 그 값 둘. 값 `orbit`은 사람이 이미 저장한 선택이라
    * 보기의 이름이 바뀌어도 그대로 읽는다. */
-  store: "zerocode.board-relations-view.v1",
-  orbit: "orbit",
-  cards: "cards",
+  store: BOARD_RELATIONS_VIEW_KEY,
+  orbit: BOARD_RELATIONS_ORBIT,
+  cards: BOARD_RELATIONS_CARDS,
   /* 움직임을 줄이라는 판을 묻는 미디어 질의 — CSS의 같은 질의가 전이와 말풍선을 끈다. */
-  reduced: "(prefers-reduced-motion: reduce)",
+  reduced: BOARD_RELATIONS_REDUCED_QUERY,
   second: 1000,
   /* 그림의 박자. 초점이 있는 창 60, 없는 창 30 — rAF가 이보다 잦게 와도(120 Hz 화면) 그림은
    * 이 수를 넘지 않는다. `slackMs`는 반 박자 일찍 온 rAF를 건너뛰지 않게 하는 여유다. */
@@ -277,7 +277,7 @@ const ORBIT = Object.freeze({
   bubbles: Object.freeze({ attention: "{{word}} !", done: "✓ {{word}}", failed: "✕ {{word}}", idle: "z z" }),
   /* 모델의 계열: 카드의 `agent`가 이 이름이면 그 계열, 아니면 무채. 톤은 셋(머리·몸·귀와
    * 손)이고, 계열마다 두 끝(`a`·`b`) 사이에서 에이전트 키의 해시가 자리를 고른다. */
-  families: Object.freeze({ claude: "claude", codex: "codex", other: "other" }),
+  families: AGENT_GRAPH_FAMILIES,
   /* 해시(FNV-1a, 32비트)를 0..1로 펴는 몫. */
   hashSpan: 4294967296,
   /* 한국어 조사를 고르는 한글 음절의 범위와 종성의 수 — 받침이 있으면 앞의 것. */
@@ -322,40 +322,11 @@ const ORBIT = Object.freeze({
 
 /* ---- 고른 보기 ------------------------------------------------------------- */
 
-/* 움직임을 줄이라는 판인가 — 한 번 묻고 바뀔 때 듣는다. */
-const agentOrbitMotion = typeof window.matchMedia === "function" ? window.matchMedia(ORBIT.reduced) : null;
-
-function agentOrbitReduced() {
-  return agentOrbitMotion?.matches === true;
-}
-
-/* 사람이 고른 보기. `null`은 아직 저장소를 읽지 않았다는 뜻이다 — 보드를 처음 그릴
- * 때 한 번 읽는다. */
-let agentOrbitHeld = null;
-
 /* 입체를 그릴 수 없는 까닭 — `null`(그릴 수 있다), `unsupported`(WebGL2나 three.js가 없는
  * 창), `lost`(그래픽 장치가 컨텍스트를 놓았다). 까닭이 서 있는 동안 판은 카드로 서고, 토글이
  * 그 까닭을 말한다. 고른 보기(저장된 선택)는 그대로다 — 돌아오면 다시 입체로 선다. */
 let agentOrbitBroken = null;
 let agentOrbitProbed = false;
-
-/* 고른 적이 없는 사람의 보기: 입체. 움직임을 줄이라는 판에서는 카드 — 움직이는 그림이
- * 기본으로 서면 그 사람이 처음 보는 것이 그 사람이 끄라고 한 움직임이다. */
-function agentOrbitDefaultChoice() {
-  return agentOrbitReduced() ? ORBIT.cards : ORBIT.orbit;
-}
-
-function agentOrbitChoice() {
-  if (agentOrbitHeld !== null) return agentOrbitHeld;
-  let kept = null;
-  try {
-    kept = localStorage.getItem(ORBIT.store);
-  } catch {
-    // 저장소를 못 읽는 판은 고른 적 없는 판이다.
-  }
-  agentOrbitHeld = kept === ORBIT.orbit || kept === ORBIT.cards ? kept : agentOrbitDefaultChoice();
-  return agentOrbitHeld;
-}
 
 /* 이 창이 입체를 그릴 수 있는가. 처음 한 번 버리는 캔버스로 WebGL2를 물어보고(그 컨텍스트는
  * 곧바로 놓는다), 답을 든다. 유실은 판의 캔버스가 알려 온다(`agentOrbitLost`). */
@@ -372,29 +343,6 @@ function agentOrbitCapable() {
     else agentOrbitBroken = "unsupported";
   }
   return agentOrbitBroken === null;
-}
-
-/* 토글의 손. 고른 것을 한 키에 적고 관계 그림을 다시 그린다 — 그림이 둘 중 무엇을
- * 세울지는 `dressAgentOrbitMode`가 정한다. 입체로 돌아오는 판은, 사람이 배율을 쥔
- * 적이 없으면 배율을 1로 둔다: 카드 그림의 맞춤이 내린 배율은 카드의 것이다. */
-function setAgentOrbitChoice(view, choice) {
-  if (choice !== ORBIT.orbit && choice !== ORBIT.cards) return;
-  if (choice === ORBIT.orbit && !agentOrbitCapable()) return;
-  if (agentOrbitChoice() === choice) return;
-  agentOrbitHeld = choice;
-  try {
-    localStorage.setItem(ORBIT.store, choice);
-  } catch {
-    // 저장하지 못해도 이 창은 고른 보기로 선다 — 다음 시작만 기본으로 돌아간다.
-  }
-  if (choice === ORBIT.orbit && !agentGraphZoomTaken) setAgentGraphZoom(view, 1);
-  agentOrbitRepaint(view);
-}
-
-function agentOrbitRepaint(view) {
-  const model = agentGraphFullModel(view);
-  if (model) paintAgentGraph(view, model);
-  else wireAgentOrbitToggle(view);
 }
 
 /* 입체를 그릴 수 없는 까닭의 말. */

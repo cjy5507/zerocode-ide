@@ -2374,6 +2374,10 @@ impl WireSession {
     }
 
     pub(crate) fn interrupt(&self) -> Result<(), String> {
+        self.interrupt_within(REPLY_WAIT)
+    }
+
+    pub(crate) fn interrupt_within(&self, wait: Duration) -> Result<(), String> {
         let (thread, turn) = {
             let state = self
                 .state
@@ -2389,7 +2393,7 @@ impl WireSession {
                 self.request(
                     "turn/interrupt",
                     serde_json::json!({ "threadId": thread, "turnId": turn }),
-                    REPLY_WAIT,
+                    wait,
                 )
                 .map(|_| ())
             }
@@ -2400,7 +2404,7 @@ impl WireSession {
                 self.notify("session/cancel", serde_json::json!({ "sessionId": thread }))
             }
             Protocol::ClaudeStream => self
-                .request("interrupt", serde_json::json!({}), REPLY_WAIT)
+                .request("interrupt", serde_json::json!({}), wait)
                 .map(|_| ()),
         }
     }

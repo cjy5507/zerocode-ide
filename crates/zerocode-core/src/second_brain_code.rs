@@ -279,6 +279,7 @@ pub fn graft(graph: &mut VaultGraph, layer: &CodeLayer, limits: &CodeLimits) -> 
             out_links: 0,
             in_links: 0,
             source: Some(node.file.clone()),
+            project: None,
             excerpt: node.detail.clone(),
             folder: String::new(),
         });
@@ -398,6 +399,7 @@ mod tests {
             out_links: 0,
             in_links: 0,
             source: None,
+            project: None,
             excerpt: String::new(),
             folder: String::new(),
         }

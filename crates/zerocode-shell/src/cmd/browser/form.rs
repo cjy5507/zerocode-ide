@@ -2004,10 +2004,20 @@ const zcTarget = (handle) => {
 // handler has returned (a microtask, a debounced check) has not yet shown what
 // the write did when this half ends. `watch`, when given, is the settle's: it
 // stands before the first write, so the pass's own changes are the first it sees.
-const zcFillWrite = (entries, expect, watch) => {
+const zcFillWrite = (entries, expect, watch, expectEpoch) => {
   const read = zcFormFields(request);
   zcSecretSet(request, read);
   if (expect && read.print !== expect) return { stale: true, fingerprint: read.print, wrote: false, held: [] };
+  const nowEpoch = zcEpoch();
+  if (expectEpoch && nowEpoch !== expectEpoch) {
+    const held = entries.map((entry) => ({
+      handle: entry.handle,
+      out: { handle: entry.handle, status: "replaced", kind: "", label: "", now: "", error: "", options: [] },
+      status: "replaced",
+      wrote: false,
+    }));
+    return { stale: false, fingerprint: "", wrote: false, epoch: expectEpoch, at: performance.now(), held, before: null };
+  }
   const before = zcTextBefore(read, request);
   if (watch) zcSettleWatch(watch);
   // A field whose list the page makes after the text is written after the others of the bundle: a field written after it would take the focus, and a page shuts the list when it goes.
@@ -2112,7 +2122,7 @@ const zcFill = (entries, expect) => {
 pub(crate) const BROWSER_FILL_BODY: &str = r#"
 const value = request.phase === "read"
   ? zcFillRead(request.held, request.epoch)
-  : zcFillWrite(request.entries, request.expect || null, request.watch);
+  : zcFillWrite(request.entries, request.expect || null, request.watch, request.expectEpoch || null);
 return zcEncode({ ok: true, value }, request.answerCap);
 "#;
 
@@ -2327,6 +2337,14 @@ pub(crate) struct FillWritten {
     pub(crate) before: serde_json::Value,
 }
 
+/// One pass of a fill once its read-back is in: the pass's results and the
+/// document epoch the write ran in.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SettledFillPass {
+    pub(crate) pass: FillPass,
+    pub(crate) epoch: String,
+}
+
 /// One pass of a fill: the write, then — when something was written — the
 /// page's settle (the one a press by number waits with, in the document the
 /// write was made in, counting from the page's clock at the last write), then
@@ -2338,7 +2356,7 @@ pub(crate) async fn settled_pass<W, WF, S, SF, R, RF>(
     write: W,
     settle: S,
     read: R,
-) -> Result<FillPass, String>
+) -> Result<SettledFillPass, String>
 where
     W: FnOnce() -> WF,
     WF: std::future::Future<Output = Result<FillWritten, String>>,
@@ -2349,10 +2367,13 @@ where
 {
     let written = write().await?;
     if written.stale {
-        return Ok(FillPass {
-            stale: true,
-            fingerprint: written.fingerprint,
-            ..FillPass::default()
+        return Ok(SettledFillPass {
+            pass: FillPass {
+                stale: true,
+                fingerprint: written.fingerprint,
+                ..FillPass::default()
+            },
+            epoch: written.epoch,
         });
     }
     let settled = if written.wrote {
@@ -2367,9 +2388,12 @@ where
     } else {
         serde_json::json!({ "held": written.held, "before": written.before })
     };
-    let mut pass = read(handed, written.epoch).await?;
+    let mut pass = read(handed, written.epoch.clone()).await?;
     pass.moving = settled.map(|settled| settled.state != Settle::Ready);
-    Ok(pass)
+    Ok(SettledFillPass {
+        pass,
+        epoch: written.epoch,
+    })
 }
 
 /// What the page says before a press by selector in a form the agent read: the
@@ -2536,9 +2560,9 @@ pub(crate) async fn automate_fill(
                 known.clone(),
                 Duration::from_millis(BROWSER_FILL_PENDING_MS),
                 BROWSER_WAIT_POLL,
-                |asked, expect| {
+                |asked, expect, expect_epoch| {
                     let pane = pane.clone();
-                    async move { fill_pass_on(&pane, asked, expect).await }
+                    async move { fill_pass_on(&pane, asked, expect, expect_epoch).await }
                 },
             )
             .await?;
@@ -2569,13 +2593,15 @@ async fn fill_pass_on(
     pane: &BrowserPane,
     asked: Vec<FillEntry>,
     expect: Option<String>,
-) -> Result<FillPass, String> {
+    expect_epoch: Option<String>,
+) -> Result<SettledFillPass, String> {
     let unreadable = |_| "브라우저 판의 채움 답을 읽을 수 없습니다".to_string();
     settled_pass(
         || async move {
             let mut request = form_request();
             request["entries"] = serde_json::to_value(&asked).unwrap_or_default();
             request["expect"] = expect.into();
+            request["expectEpoch"] = expect_epoch.into();
             request["phase"] = "write".into();
             let script = fill_script(&request, BROWSER_FILL_BODY);
             let reply = page_json(pane, script, BROWSER_CALLBACK_DEADLINE).await?;
@@ -2601,7 +2627,10 @@ async fn fill_pass_on(
 /// `pending` has passed since the start — only the fields another pass may
 /// still find (the ledger's word), so a field an earlier value brings (a
 /// time list a date loads, a box a choice turns on, a dropdown that opens on
-/// a press) is written once it is there. A pass that fails ends the fill
+/// a press) is written once it is there. Later passes also carry the first
+/// pass's document epoch so a document switch after pass 1 stops without
+/// writing to the new document, and the budget check before each next write
+/// never starts a pass at or after `until`. A pass that fails ends the fill
 /// with its refusal; a stale form ends it with nothing written.
 pub(crate) async fn fill_passes<P, F>(
     entries: Vec<FillEntry>,
@@ -2611,22 +2640,33 @@ pub(crate) async fn fill_passes<P, F>(
     mut pass: P,
 ) -> Result<FillReport, String>
 where
-    P: FnMut(Vec<FillEntry>, Option<String>) -> F,
-    F: std::future::Future<Output = Result<FillPass, String>>,
+    P: FnMut(Vec<FillEntry>, Option<String>, Option<String>) -> F,
+    F: std::future::Future<Output = Result<SettledFillPass, String>>,
 {
     let until = tokio::time::Instant::now() + pending;
     let mut ledger = FillLedger::new(entries);
+    let mut first_epoch: Option<String> = None;
     loop {
         let asked = ledger.next();
         if asked.is_empty() {
             break;
         }
-        let answered = pass(asked.clone(), expect.take()).await?;
-        ledger.record(&asked, answered);
-        if ledger.next().is_empty() || tokio::time::Instant::now() >= until {
+        let answered = pass(asked.clone(), expect.take(), first_epoch.clone()).await?;
+        if first_epoch.is_none() && !answered.epoch.is_empty() {
+            first_epoch = Some(answered.epoch);
+        }
+        ledger.record(&asked, answered.pass);
+        if ledger.next().is_empty() {
             break;
         }
-        tokio::time::sleep(poll).await;
+        let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(poll.min(remaining)).await;
+        if tokio::time::Instant::now() >= until {
+            break;
+        }
     }
     Ok(ledger.report())
 }

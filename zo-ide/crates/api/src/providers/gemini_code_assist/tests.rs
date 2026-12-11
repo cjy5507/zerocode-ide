@@ -3787,3 +3787,149 @@ fn a_code_assist_clients_debug_line_carries_no_token() {
     assert!(client.speaks_with_bearer("fixture-google-access-token"));
     assert!(!client.speaks_with_bearer("another-token"));
 }
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn eof_flushes_trailing_function_call_frame_without_blank_line() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let frame = b"data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"a.rs\"}}}]}}]}}";
+    let mut parser = crate::providers::chatgpt_backend::ResponsesSseParser::new();
+    assert!(
+        parser.push(frame).expect("push partial frame").is_empty(),
+        "frame without blank-line terminator stays buffered until EOF"
+    );
+    let flushed = parser.flush().expect("flush recovers trailing frame at EOF");
+    assert_eq!(
+        flushed["response"]["candidates"][0]["content"]["parts"][0]["functionCall"]["name"],
+        "read_file"
+    );
+    assert!(parser.flush().is_none(), "second flush on empty buffer returns None");
+
+    let _guard = env_lock();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut scratch = [0u8; 1024];
+        let _ = conn.read(&mut scratch).await;
+        conn.write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        conn.write_all(frame).await.unwrap();
+        conn.flush().await.unwrap();
+        let _ = conn.shutdown().await;
+    });
+
+    let client = GeminiCodeAssistClient::new("token").with_retry_policy(
+        1,
+        std::time::Duration::from_millis(10),
+        std::time::Duration::from_millis(50),
+    );
+    let body =
+        serde_json::to_vec(&build_generate_content_request(&streaming_request(), None)).unwrap();
+    let url = format!("http://{addr}/v1internal:streamGenerateContent?alt=sse");
+    let mut stream = open_test_stream(&client, &url, body).await;
+
+    let mut events = Vec::new();
+    while let Some(event) = stream.next_event().await.expect("eof stream ok") {
+        events.push(event);
+    }
+
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            StreamEvent::ContentBlockStart(ContentBlockStartEvent {
+                content_block: OutputContentBlock::ToolUse { name, .. },
+                ..
+            }) if name == "read_file"
+        )),
+        "EOF flush must deliver trailing functionCall ContentBlockStart: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::ContentBlockStop(_))),
+        "EOF flush must close the tool block: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, StreamEvent::MessageStop(_))),
+        "EOF must still emit MessageStop: {events:?}"
+    );
+    server.await.unwrap();
+}
+
+#[test]
+fn finish_without_finish_reason_reports_none_and_malformed_passes_through() {
+    let mut premature = GeminiStreamState::new("gemini-3.5-flash".to_string());
+    let premature_events = premature.finish();
+    let premature_stop_reason = premature_events.iter().find_map(|event| match event {
+        StreamEvent::MessageDelta(delta) => Some(delta.delta.stop_reason.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        premature_stop_reason,
+        Some(None),
+        "finish without finishReason must report stop_reason: None"
+    );
+
+    let mut malformed = GeminiStreamState::new("gemini-3.5-flash".to_string());
+    let _ = malformed.ingest(&json!({
+        "response": {
+            "candidates": [{
+                "finishReason": "MALFORMED_FUNCTION_CALL",
+                "content": { "parts": [] }
+            }]
+        }
+    }));
+    let malformed_events = malformed.finish();
+    let malformed_stop_reason = malformed_events.iter().find_map(|event| match event {
+        StreamEvent::MessageDelta(delta) => delta.delta.stop_reason.clone(),
+        _ => None,
+    });
+    assert_eq!(
+        malformed_stop_reason.as_deref(),
+        Some("MALFORMED_FUNCTION_CALL"),
+        "MALFORMED_FUNCTION_CALL finishReason must pass through unchanged"
+    );
+}
+
+#[test]
+fn usage_metadata_only_final_chunk_without_candidates_is_recorded() {
+    let mut state = GeminiStreamState::new("gemini-3.5-flash".to_string());
+    let _ = state.ingest(&json!({
+        "response": {
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": { "parts": [{ "text": "hello" }] }
+            }]
+        }
+    }));
+    let _ = state.ingest(&json!({
+        "response": {
+            "usageMetadata": {
+                "promptTokenCount": 120,
+                "cachedContentTokenCount": 40,
+                "candidatesTokenCount": 15,
+                "thoughtsTokenCount": 10
+            }
+        }
+    }));
+    let finish_events = state.finish();
+    let usage = finish_events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::MessageDelta(delta) => Some(delta.usage),
+            _ => None,
+        })
+        .expect("finish must emit MessageDelta");
+    assert_eq!(usage.input_tokens, 80);
+    assert_eq!(usage.cache_read_input_tokens, 40);
+    assert_eq!(usage.output_tokens, 25);
+}

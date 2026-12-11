@@ -71,6 +71,12 @@ pub struct ApiRequest {
     /// from the same level. Unlike `effort_override` it may LOWER effort: a
     /// routine step spends less on purpose.
     pub effort_step: Option<super::EffortStep>,
+    /// Per-request reasoning-effort **ceiling**, or `None` for no upper bound.
+    /// Unlike `effort_step`, a ceiling never raises an already-lower level,
+    /// never enables thinking when the client has none configured, and never
+    /// widens a pinned effort into a band. Set while recovering from empty
+    /// streams on providers whose prompt cache does not key on effort.
+    pub effort_ceiling: Option<::api::EffortLevel>,
     /// Per-turn wire-model override, or `None` for the client's bound model.
     /// The runtime sets it VERBATIM when an Anthropic safety classifier declines
     /// a Fable/Mythos turn (`stop_reason: "refusal"`): the turn is retried once

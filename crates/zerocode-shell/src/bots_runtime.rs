@@ -396,6 +396,8 @@ pub(crate) struct BotsRelayContinueResponse {
     pub(crate) peer_replies: Vec<ChannelMessage>,
     pub(crate) pending_relay: Option<PendingRelaySummary>,
     pub(crate) discarded_relay_peers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) skipped_mentions: Vec<(String, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -587,6 +589,8 @@ struct BotsRuntimeState {
     approval_waiters: HashMap<String, mpsc::Sender<ApprovalReply>>,
     /// The stop signal of every turn that is running, by room and bot.
     turn_cancels: HashMap<(String, String), TurnCancel>,
+    /// Active (running) wire session IDs by `(channel_id, bot_id)`, so user Stop can terminate a live CLI immediately.
+    active_wire_sessions: HashMap<(String, String), Vec<u64>>,
     /// Active 2-wave parallel discussions by `channel_id`, and their shared stop signal.
     active_discussions: HashMap<String, TurnCancel>,
     last_emit_ms: HashMap<(String, String), i64>,
@@ -783,6 +787,66 @@ impl BotsRuntime {
 
     pub(crate) fn evict_warm_for_bot(&self, bot_id: &str) -> Vec<u64> {
         self.lock_warm_pool().evict_where(|k| k.bot_id == bot_id)
+    }
+
+    pub(crate) fn evict_warm_for_bot_in_channel(&self, channel_id: &str, bot_id: &str) -> Vec<u64> {
+        self.lock_warm_pool()
+            .evict_where(|k| k.channel_id == channel_id && k.bot_id == bot_id)
+    }
+
+    pub(crate) fn register_active_wire(&self, channel_id: &str, bot_id: &str, session_id: u64) {
+        let mut state = self.lock_state();
+        let list = state
+            .active_wire_sessions
+            .entry((channel_id.to_string(), bot_id.to_string()))
+            .or_default();
+        if !list.contains(&session_id) {
+            list.push(session_id);
+        }
+    }
+
+    pub(crate) fn unregister_active_wire(&self, channel_id: &str, bot_id: &str, session_id: u64) {
+        let mut state = self.lock_state();
+        let key = (channel_id.to_string(), bot_id.to_string());
+        if let Some(list) = state.active_wire_sessions.get_mut(&key) {
+            list.retain(|id| *id != session_id);
+            if list.is_empty() {
+                state.active_wire_sessions.remove(&key);
+            }
+        }
+    }
+
+    pub(crate) fn take_active_wires_for_bot_in_channel(
+        &self,
+        channel_id: &str,
+        bot_id: &str,
+    ) -> Vec<u64> {
+        self.lock_state()
+            .active_wire_sessions
+            .remove(&(channel_id.to_string(), bot_id.to_string()))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn stop_session_ids_for_bot_in_channel(
+        &self,
+        channel_id: &str,
+        bot_id: &str,
+    ) -> Vec<u64> {
+        let mut ids = self.evict_warm_for_bot_in_channel(channel_id, bot_id);
+        for id in self.take_active_wires_for_bot_in_channel(channel_id, bot_id) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    pub(crate) fn turn_channels_snapshot(&self) -> HashMap<String, String> {
+        self.lock_state()
+            .active_turns
+            .iter()
+            .map(|(bot_id, turn)| (bot_id.clone(), turn.channel_id.clone()))
+            .collect()
     }
 
     pub(crate) fn evict_warm_for_channel(&self, channel_id: &str) -> Vec<u64> {
@@ -1342,8 +1406,15 @@ impl BotsRuntime {
                     response.discarded_relay_peers = window.pending.peer_ids();
                     break;
                 }
-                Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted)) => break,
+                Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted)) => {
+                    break;
+                }
                 Ok(RelayDecision::Deny(_)) | Err(_) => {
+                    if hop.role.is_none() {
+                        response
+                            .skipped_mentions
+                            .push((hop.bot_id.clone(), hop.reply_to_seq));
+                    }
                     // A share the plan handed a member that could not start is a failed share, and a result
                     // the chair could not begin is a failed result: each is said in the room, never lost from it.
                     if matches!(
@@ -2093,7 +2164,6 @@ impl BotsRuntime {
                 .filter(|card| card.channel_id == channel_id && card.status == "pending")
                 .count(),
             relay_active: state.running_relays.contains_key(channel_id)
-                || state.pending_relays.contains_key(channel_id)
                 || state.active_discussions.contains_key(channel_id),
             queued_count: state.human_queue.as_ref().map_or(0, |queue| {
                 queue
@@ -2153,6 +2223,7 @@ impl BotsRuntime {
     pub(crate) fn clear_channel_runtime(&self, channel_id: &str) {
         let mut state = self.lock_state();
         state.relays.remove(channel_id);
+        state.pending_relays.remove(channel_id);
         state
             .approvals
             .retain(|card| !(card.channel_id == channel_id && card.status != "pending"));
@@ -2464,16 +2535,13 @@ pub(crate) fn relay_hops_from_mentions(
 /// Never scans the bot's own reply text so a bot mentioning another bot
 /// never spawns unsolicited peer turns.
 pub(crate) fn peer_hops_after_reply(
-    room_discusses: bool,
+    _room_discusses: bool,
     person_text: &str,
     _reply: &str,
     bots: &[BotSpec],
     speaker_id: &str,
     reply_to_seq: u64,
 ) -> VecDeque<PendingRelayHop> {
-    if room_discusses {
-        return VecDeque::new();
-    }
     relay_hops_from_mentions(person_text, bots, speaker_id, reply_to_seq)
 }
 
@@ -4923,39 +4991,60 @@ mod tests {
         let rt = BotsRuntime::default();
         let registry = mixed_registry(&[]);
         let reply = "Done. Ask @bot-b and @bot-d to check it too.";
-        for (what, person) in [
-            ("one tag", "@bot-c one word please"),
-            ("two tags", "@bot-c @bot-a both of you, one word"),
-        ] {
-            // The tagged bot's reply names two other bots; a room that discusses asks neither.
-            let hops = peer_hops_after_reply(true, person, reply, &registry.bots, "bot-c", 1);
-            assert!(hops.is_empty(), "{what}: a tag is answered alone");
-            let tagged = registry.get("bot-c").unwrap();
-            let admission = rt
-                .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, tagged, 1_000)
-                .unwrap();
-            rt.finish_turn("bot-c", BotMood::Responded);
-            let window = rt
-                .start_relay_after_turn(RELAY_CHANNEL, admission.generation, 1_500, hops)
-                .unwrap();
-            let mut turns = 0;
-            let response = rt.run_relay_window(
-                window,
-                || 2_000,
-                || Ok(registry.clone()),
-                |_, _, _, _| {
-                    turns += 1;
-                    None
-                },
-            );
-            rt.finish_relay_window(RELAY_CHANNEL, admission.generation);
-            assert_eq!(
-                turns, 0,
-                "{what}: no relay turn begins after the tagged one"
-            );
-            assert!(response.peer_replies.is_empty() && response.pending_relay.is_none());
-            assert_eq!(guard_of(&rt).replies_used, 0, "{what}");
-        }
+        // A single tag in a discussing room asks no peer even when the bot's reply mentions others.
+        let one_tag_hops = peer_hops_after_reply(
+            true,
+            "@bot-c one word please",
+            reply,
+            &registry.bots,
+            "bot-c",
+            1,
+        );
+        assert!(one_tag_hops.is_empty(), "one tag: answered alone");
+        let tagged = registry.get("bot-c").unwrap();
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, tagged, 1_000)
+            .unwrap();
+        rt.finish_turn("bot-c", BotMood::Responded);
+        let window = rt
+            .start_relay_after_turn(RELAY_CHANNEL, admission.generation, 1_500, one_tag_hops)
+            .unwrap();
+        let mut turns = 0;
+        let response = rt.run_relay_window(
+            window,
+            || 2_000,
+            || Ok(registry.clone()),
+            |_, _, _, _| {
+                turns += 1;
+                None
+            },
+        );
+        rt.finish_relay_window(RELAY_CHANNEL, admission.generation);
+        assert_eq!(
+            turns, 0,
+            "one tag: no relay turn begins after the tagged one"
+        );
+        assert!(response.peer_replies.is_empty() && response.pending_relay.is_none());
+        assert_eq!(guard_of(&rt).replies_used, 0, "one tag");
+
+        // Explicit two-bot person mentions (`@bot-c @bot-a ...`) relay only to the person-tagged peer
+        // (`bot-a`) and still ignore `@bot-b` and `@bot-d` mentioned inside the bot's reply.
+        let two_tag_hops = peer_hops_after_reply(
+            true,
+            "@bot-c @bot-a both of you, one word",
+            reply,
+            &registry.bots,
+            "bot-c",
+            1,
+        );
+        assert_eq!(
+            two_tag_hops
+                .iter()
+                .map(|h| h.bot_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bot-a"],
+            "two tags: honors explicit person mention only and ignores bot reply mentions"
+        );
 
         // Even when a room does not discuss, bot replies mentioning @other_bot
         // never spawn peer hops; only explicit mentions in the person's text do.

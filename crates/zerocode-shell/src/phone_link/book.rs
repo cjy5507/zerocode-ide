@@ -55,6 +55,8 @@ pub(crate) struct Device {
     pub(crate) last_seen_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) push: Option<PushTarget>,
+    #[serde(default)]
+    pub(crate) can_answer: bool,
 }
 
 /// A browser's push subscription, as `PushSubscription.toJSON()` gives it.
@@ -75,6 +77,7 @@ pub(crate) struct DeviceView {
     pub(crate) paired_ms: i64,
     pub(crate) last_seen_ms: i64,
     pub(crate) push: bool,
+    pub(crate) can_answer: bool,
 }
 
 pub(crate) fn token_hash(token: &str) -> String {
@@ -125,8 +128,24 @@ impl Book {
             paired_ms: now_ms,
             last_seen_ms: now_ms,
             push: None,
+            can_answer: false,
         });
         self.devices.last().expect("just pushed")
+    }
+
+    pub(crate) fn set_can_answer(&mut self, id: &str, can_answer: bool) -> bool {
+        let Some(device) = self.devices.iter_mut().find(|device| device.id == id) else {
+            return false;
+        };
+        device.can_answer = can_answer;
+        true
+    }
+
+    pub(crate) fn can_answer(&self, id: &str) -> bool {
+        self.devices
+            .iter()
+            .find(|device| device.id == id)
+            .is_some_and(|device| device.can_answer)
     }
 
     pub(crate) fn revoke(&mut self, id: &str) -> bool {
@@ -160,6 +179,7 @@ impl Book {
                 paired_ms: device.paired_ms,
                 last_seen_ms: device.last_seen_ms,
                 push: device.push.is_some(),
+                can_answer: device.can_answer,
             })
             .collect()
     }
@@ -497,5 +517,45 @@ mod tests {
         }
         std::fs::write(&path, b"{ not json").expect("write");
         assert_eq!(load(&path), Book::default());
+    }
+
+    #[test]
+    fn newly_paired_device_is_read_only_and_can_answer_toggles() {
+        let mut book = Book::default();
+        let device = book.pair("Phone", "fixture-token", "d1".into(), 10);
+        assert!(!device.can_answer);
+        assert!(!book.can_answer("d1"));
+        assert!(!book.can_answer("missing"));
+        assert!(!book.views()[0].can_answer);
+
+        assert!(book.set_can_answer("d1", true));
+        assert!(book.can_answer("d1"));
+        assert!(book.views()[0].can_answer);
+
+        assert!(book.set_can_answer("d1", false));
+        assert!(!book.can_answer("d1"));
+        assert!(!book.views()[0].can_answer);
+
+        assert!(!book.set_can_answer("missing", true));
+    }
+
+    #[test]
+    fn legacy_device_json_without_can_answer_defaults_to_false() {
+        let legacy = r#"{
+            "enabled": true,
+            "devices": [
+                {
+                    "id": "d1",
+                    "name": "Legacy phone",
+                    "tokenHash": "abc",
+                    "pairedMs": 10,
+                    "lastSeenMs": 20
+                }
+            ]
+        }"#;
+        let book: Book = serde_json::from_str(legacy).expect("legacy json");
+        assert_eq!(book.devices.len(), 1);
+        assert!(!book.devices[0].can_answer);
+        assert!(!book.can_answer("d1"));
     }
 }

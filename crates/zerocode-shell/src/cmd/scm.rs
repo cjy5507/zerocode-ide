@@ -799,7 +799,9 @@ pub(crate) async fn create_pull_request(
         gh::create_pull_request(&root, base.trim(), title.trim(), &body, draft).map_err(|error| {
             match error {
                 gh::GhError::Missing => "GitHub CLI(gh)를 찾지 못했습니다".to_string(),
-                gh::GhError::Refused(said) | gh::GhError::Unreadable(said) => said,
+                gh::GhError::Refused(said)
+                | gh::GhError::AlreadyClean(said)
+                | gh::GhError::Unreadable(said) => said,
                 gh::GhError::Fetch(failure) => {
                     format!("GitHub 요청 실패: {}", failure.kind.token())
                 }
@@ -1108,4 +1110,294 @@ pub(crate) fn set_worktree_compare_base(
         .document
         .source_control_compare_base;
     Ok(resolve_source_control_compare(&here.root, &repo_root, state.settings(), mode)?.context)
+}
+
+const BLAME_CACHE_MAX: usize = 64;
+const BLAME_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const BLAME_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+static BLAME_CACHE: std::sync::Mutex<
+    std::collections::VecDeque<(
+        String,
+        std::sync::Arc<zerocode_core::git_blame::GitBlameData>,
+    )>,
+> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+#[derive(Clone)]
+enum BlameInFlightState {
+    Running,
+    Done(Result<zerocode_core::git_blame::GitBlameResult, String>),
+}
+
+type BlameInFlightCell = std::sync::Arc<(std::sync::Mutex<BlameInFlightState>, std::sync::Condvar)>;
+
+static BLAME_IN_FLIGHT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, BlameInFlightCell>>,
+> = std::sync::LazyLock::new(std::sync::Mutex::default);
+
+struct BlameInFlightGuard {
+    key: String,
+    cell: BlameInFlightCell,
+    finished: bool,
+}
+
+impl BlameInFlightGuard {
+    fn complete(mut self, result: &Result<zerocode_core::git_blame::GitBlameResult, String>) {
+        self.finished = true;
+        {
+            let mut in_flight = BLAME_IN_FLIGHT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if in_flight
+                .get(&self.key)
+                .is_some_and(|held| std::sync::Arc::ptr_eq(held, &self.cell))
+            {
+                in_flight.remove(&self.key);
+            }
+        }
+        let mut state = self
+            .cell
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *state = BlameInFlightState::Done(result.clone());
+        self.cell.1.notify_all();
+    }
+}
+
+impl Drop for BlameInFlightGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        {
+            let mut in_flight = BLAME_IN_FLIGHT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if in_flight
+                .get(&self.key)
+                .is_some_and(|held| std::sync::Arc::ptr_eq(held, &self.cell))
+            {
+                in_flight.remove(&self.key);
+            }
+        }
+        let mut state = self
+            .cell
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *state =
+            BlameInFlightState::Done(Ok(zerocode_core::git_blame::GitBlameResult::Unavailable));
+        self.cell.1.notify_all();
+    }
+}
+
+fn blame_cache_get(key: &str) -> Option<std::sync::Arc<zerocode_core::git_blame::GitBlameData>> {
+    let mut cache = BLAME_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pos = cache.iter().position(|(cached_key, _)| cached_key == key)?;
+    let entry = cache.remove(pos)?;
+    let data = std::sync::Arc::clone(&entry.1);
+    cache.push_back(entry);
+    Some(data)
+}
+
+fn blame_cache_put(key: String, data: std::sync::Arc<zerocode_core::git_blame::GitBlameData>) {
+    let mut cache = BLAME_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = cache.iter().position(|(cached_key, _)| cached_key == &key) {
+        cache.remove(pos);
+    }
+    while cache.len() >= BLAME_CACHE_MAX {
+        cache.pop_front();
+    }
+    cache.push_back((key, data));
+}
+
+pub(crate) fn git_blame_for_file(
+    root: &Path,
+    path: &str,
+    known_head_oid: Option<&str>,
+) -> Result<zerocode_core::git_blame::GitBlameResult, String> {
+    if path.trim().is_empty() {
+        return Err("파일 경로가 없습니다".to_string());
+    }
+    let canon_root = root.canonicalize().map_err(|error| error.to_string())?;
+    let asked = Path::new(path);
+    let joined = canon_root.join(asked);
+    let target = match joined.canonicalize() {
+        Ok(real) => {
+            if !real.starts_with(&canon_root) {
+                return Err("path escapes the project".to_string());
+            }
+            real
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !crate::file_tree_ops::inside_root(&canon_root, &joined) {
+                return Err("path escapes the project".to_string());
+            }
+            return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+        }
+        Err(_) => return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable),
+    };
+    let Ok(meta) = std::fs::metadata(&target) else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+    if !meta.is_file() {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    }
+    let file_len = meta.len();
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+
+    let Some(file_dir) = target.parent() else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+    let Some(file_name) = target.file_name().and_then(|name| name.to_str()) else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+
+    let host = Host::for_workspace(&canon_root);
+    let zerocode_core::host::Within::Said(rev_parse_out) = host.vcs().try_within_max(
+        file_dir,
+        &[
+            "rev-parse",
+            "--git-common-dir",
+            "--show-prefix",
+            "--is-shallow-repository",
+            "--verify",
+            "--quiet",
+            "HEAD^{commit}",
+        ],
+        BLAME_GIT_TIMEOUT,
+        Some(BLAME_MAX_OUTPUT_BYTES),
+    ) else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+
+    let mut lines = rev_parse_out.lines();
+    let Some(raw_common_dir) = lines.next().map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+    let Some(prefix) = lines.next() else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+    let Some(shallow_str) = lines.next().map(str::trim) else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+    let Some(head_oid) = lines.next().map(str::trim).filter(|oid| !oid.is_empty()) else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+
+    let common_dir_path = Path::new(raw_common_dir);
+    let common_dir = if common_dir_path.is_relative() {
+        let resolved = file_dir.join(common_dir_path);
+        resolved
+            .canonicalize()
+            .unwrap_or(resolved)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        raw_common_dir.to_string()
+    };
+    let baseline = if shallow_str == "true" {
+        format!("{head_oid}+shallow:{file_len}:{modified_ns}")
+    } else {
+        format!("{head_oid}:{file_len}:{modified_ns}")
+    };
+
+    if known_head_oid == Some(baseline.as_str()) {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unchanged);
+    }
+
+    let repo_path = format!("{prefix}{file_name}");
+    let cache_key = format!("{common_dir}\0{baseline}\0{repo_path}");
+    if let Some(data) = blame_cache_get(&cache_key) {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Ready { data });
+    }
+
+    let cell = {
+        let mut in_flight = BLAME_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = in_flight.get(&cache_key) {
+            let existing = std::sync::Arc::clone(existing);
+            drop(in_flight);
+            let mut state = existing
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                match &*state {
+                    BlameInFlightState::Running => {
+                        state = existing
+                            .1
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    BlameInFlightState::Done(result) => return result.clone(),
+                }
+            }
+        }
+        let created = std::sync::Arc::new((
+            std::sync::Mutex::new(BlameInFlightState::Running),
+            std::sync::Condvar::new(),
+        ));
+        in_flight.insert(cache_key.clone(), std::sync::Arc::clone(&created));
+        created
+    };
+    let guard = BlameInFlightGuard {
+        key: cache_key.clone(),
+        cell,
+        finished: false,
+    };
+
+    if let Some(data) = blame_cache_get(&cache_key) {
+        let result = Ok(zerocode_core::git_blame::GitBlameResult::Ready { data });
+        guard.complete(&result);
+        return result;
+    }
+
+    let result = match host.vcs().try_within_max(
+        file_dir,
+        &["blame", "--incremental", "--", file_name],
+        BLAME_GIT_TIMEOUT,
+        Some(BLAME_MAX_OUTPUT_BYTES),
+    ) {
+        zerocode_core::host::Within::Said(blame_stdout) => {
+            let data = std::sync::Arc::new(zerocode_core::git_blame::parse_incremental(
+                &blame_stdout,
+                baseline,
+            ));
+            blame_cache_put(cache_key, std::sync::Arc::clone(&data));
+            Ok(zerocode_core::git_blame::GitBlameResult::Ready { data })
+        }
+        zerocode_core::host::Within::Refused(_) | zerocode_core::host::Within::Silent => {
+            Ok(zerocode_core::git_blame::GitBlameResult::Unavailable)
+        }
+    };
+    guard.complete(&result);
+    result
+}
+
+#[tauri::command]
+pub(crate) async fn scm_git_blame(
+    state: State<'_, AppState>,
+    path: String,
+    known_head_oid: Option<String>,
+) -> Result<zerocode_core::git_blame::GitBlameResult, String> {
+    if path.trim().is_empty() {
+        return Err("파일 경로가 없습니다".to_string());
+    }
+    let root = state.active_root();
+    tauri::async_runtime::spawn_blocking(move || {
+        git_blame_for_file(&root, &path, known_head_oid.as_deref())
+    })
+    .await
+    .map_err(|join| join.to_string())?
 }

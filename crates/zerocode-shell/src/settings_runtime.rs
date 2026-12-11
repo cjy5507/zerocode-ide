@@ -90,6 +90,7 @@ pub(super) fn complete_legacy_migration(
 pub(super) mod setting_key {
     pub const CRASH: &str = "crash";
     pub const THEME: &str = "theme";
+    pub const CUSTOM_THEME: &str = "custom_theme";
     pub const LOCALE: &str = "locale";
     pub const UI_ZOOM_LEVEL: &str = "ui_zoom_level";
     pub const APP_FONT_FAMILY: &str = "app_font_family";
@@ -2349,6 +2350,10 @@ pub(super) struct SettingsDocument {
     pub(super) locale: String,
     #[serde(default = "default_system_choice")]
     pub(super) theme: String,
+    /// Optional declarative custom IDE theme ID (`None` uses the built-in
+    /// `system`/`dark`/`light` `theme` selection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) custom_theme: Option<String>,
     #[serde(default)]
     pub(super) ui_zoom_level: f64,
     #[serde(default = "default_app_font_family")]
@@ -2749,6 +2754,7 @@ impl Default for SettingsDocument {
             crash: serde_json::json!({}),
             locale: "system".to_string(),
             theme: "system".to_string(),
+            custom_theme: None,
             ui_zoom_level: ZOOM_DEFAULT_LEVEL,
             app_font_family: default_app_font_family(),
             chat_font_size: default_chat_font_size(),
@@ -2904,6 +2910,9 @@ impl SettingsDocument {
         if !THEMES.contains(&self.theme.as_str()) {
             self.theme = "system".to_string();
         }
+        self.custom_theme = self
+            .custom_theme
+            .filter(|id| zerocode_core::ide_theme::validate_theme_id(id).is_ok());
         self.ui_zoom_level = normalize_zoom_level(self.ui_zoom_level);
         if self.vault_session_limit != 0 {
             self.vault_session_limit =

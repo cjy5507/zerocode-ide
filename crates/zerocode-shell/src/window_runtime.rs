@@ -172,6 +172,12 @@ pub(super) struct PaneAgent {
     /// with the person's picks in `answer_ask`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) ask_prompt: Option<zerocode_core::ask::AskPrompt>,
+    /// Whether `ask_prompt` came from the agent's structured hook event rather
+    /// than a screen-scraped numbered menu (`cmd/board.rs`). Phone answering
+    /// only exposes and accepts hook-sourced questions so an approval menu from
+    /// a CLI without a `PermissionRequest` hook can never reach a phone.
+    #[serde(skip)]
+    pub(crate) ask_from_hook: bool,
     /// The tool waiting on permission, when the ask is a permission request
     /// — what the card's Allow and Deny are drawn from.
     #[serde(skip_serializing_if = "Option::is_none")]

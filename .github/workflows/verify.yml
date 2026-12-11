@@ -71,16 +71,19 @@ jobs:
         with:
           key: ${{ matrix.os }}
 
-      - uses: taiki-e/install-action@9d3c324c3d96aa345b0602e11b7ca196bcd2d282 # just
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19 (uses 7z when unzip is absent on Windows)
+        with:
+          tool: just
 
       # The settings gate drives two real Chromium documents, and only the browser
       # shard runs Node/Playwright suites; the cargo shard never installs
-      # node_modules or Playwright browsers. `setup-node` still runs on both
-      # shards because `tools-test` invokes `node` cleanly with stdlib modules.
+      # node_modules or Playwright browsers, so only the browser shard caches npm.
+      # `setup-node` still runs on both shards because `tools-test` invokes `node`
+      # cleanly with stdlib modules.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-          cache: npm
+          cache: ${{ matrix.shard == 'browser' && 'npm' || '' }}
 
       - if: matrix.shard == 'browser'
         run: npm ci
@@ -251,7 +254,9 @@ jobs:
           key: zo-ide-${{ matrix.os }}
           workspaces: zo-ide
 
-      - uses: taiki-e/install-action@9d3c324c3d96aa345b0602e11b7ca196bcd2d282 # just
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19 (uses 7z when unzip is absent on Windows)
+        with:
+          tool: just
 
       # Every recipe of zo-ide's `verify`, as the root leg runs its own, and
       # a red one judged solo as there (the root leg's verify steps say how).
@@ -315,7 +320,6 @@ jobs:
           workspaces: |
             .
             zo-ide
-      - uses: taiki-e/install-action@9d3c324c3d96aa345b0602e11b7ca196bcd2d282 # just
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -330,7 +334,7 @@ jobs:
       - if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install chromium
       - run: python3 fixtures/quality-baseline/tests/judges.py
-      - run: just baseline --lane a --repeat 2
+      - run: node fixtures/quality-baseline/runner.mjs --lane a --repeat 2
       - name: Upload workflow quality release evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

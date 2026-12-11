@@ -128,6 +128,8 @@ pub enum GhError {
     Missing,
     /// `gh` ran and refused — not signed in, no access, no such repository.
     Refused(String),
+    /// PR is already ready to merge, so `--auto` would merge immediately.
+    AlreadyClean(String),
     /// `gh` answered something that is not the JSON its API returns.
     Unreadable(String),
     Fetch(zerocode_core::scm_observer::Failure),
@@ -154,6 +156,7 @@ impl GhError {
         match self {
             Self::Missing => "missing",
             Self::Refused(_) | Self::Fetch(_) | Self::Budget => "refused",
+            Self::AlreadyClean(_) => "already_clean",
             Self::Unreadable(_) => "unreadable",
         }
     }
@@ -162,7 +165,9 @@ impl GhError {
         match self {
             Self::Missing | Self::Fetch(_) => None,
             Self::Budget => Some("SCM tick call budget exhausted"),
-            Self::Refused(text) | Self::Unreadable(text) => Some(text.as_str()),
+            Self::Refused(text) | Self::AlreadyClean(text) | Self::Unreadable(text) => {
+                Some(text.as_str())
+            }
         }
     }
 
@@ -170,7 +175,7 @@ impl GhError {
         use zerocode_core::scm_observer::FailureKind;
         match self {
             Self::Missing => Some(FailureKind::MissingTool.into()),
-            Self::Refused(_) => Some(FailureKind::Refused.into()),
+            Self::Refused(_) | Self::AlreadyClean(_) => Some(FailureKind::Refused.into()),
             Self::Unreadable(_) => Some(FailureKind::InvalidResponse.into()),
             Self::Fetch(failure) => Some(*failure),
             Self::Budget => None,
@@ -2325,6 +2330,200 @@ pub fn merge_pr(cwd: &Path, item: u64, method: PrMergeMethod) -> Result<(), GhEr
     gh_run(cwd, &merge_pr_args(item, method)).map(|_| ())
 }
 
+#[must_use]
+pub fn is_auto_merge_already_clean(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("in clean status")
+}
+
+fn pr_view_merge_state_args(item: u64) -> Vec<String> {
+    vec![
+        "pr".to_string(),
+        "view".to_string(),
+        item.to_string(),
+        "--json".to_string(),
+        "mergeStateStatus".to_string(),
+    ]
+}
+
+fn parse_pr_merge_state_status(raw: &str) -> Result<String, GhError> {
+    let value = parse_json(raw)?;
+    text(&value, "mergeStateStatus")
+        .ok_or_else(|| GhError::Unreadable("pull request view has no mergeStateStatus".into()))
+}
+
+fn is_immediate_merge_state(status: &str) -> bool {
+    matches!(
+        status.to_ascii_uppercase().as_str(),
+        "CLEAN" | "HAS_HOOKS" | "UNSTABLE"
+    )
+}
+
+/// # Errors
+///
+/// Returns an error if auto-merge is enabled without a merge method.
+pub fn set_pr_auto_merge_args(
+    item: u64,
+    method: Option<PrMergeMethod>,
+    enabled: bool,
+) -> Result<Vec<String>, String> {
+    if enabled {
+        let method = method.ok_or_else(|| "auto-merge requires a merge method".to_string())?;
+        Ok(vec![
+            "pr".to_string(),
+            "merge".to_string(),
+            item.to_string(),
+            "--auto".to_string(),
+            method.flag().to_string(),
+        ])
+    } else {
+        Ok(vec![
+            "pr".to_string(),
+            "merge".to_string(),
+            item.to_string(),
+            "--disable-auto".to_string(),
+        ])
+    }
+}
+
+/// Enable or disable auto-merge on a pull request.
+///
+/// # Errors
+///
+/// Returns [`GhError::AlreadyClean`] when `mergeStateStatus` is already `CLEAN`,
+/// `HAS_HOOKS`, or `UNSTABLE` (where `gh pr merge --auto` would merge
+/// immediately), or whatever `gh` refused with.
+pub fn set_pr_auto_merge(
+    cwd: &Path,
+    item: u64,
+    method: Option<PrMergeMethod>,
+    enabled: bool,
+) -> Result<(), GhError> {
+    let _auth = AUTH_LIFECYCLE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_pr_auto_merge_with(&ProcessRunner, cwd, item, method, enabled)
+}
+
+fn set_pr_auto_merge_with(
+    runner: &impl CliRunner,
+    cwd: &Path,
+    item: u64,
+    method: Option<PrMergeMethod>,
+    enabled: bool,
+) -> Result<(), GhError> {
+    let args = set_pr_auto_merge_args(item, method, enabled).map_err(GhError::Refused)?;
+    if enabled {
+        let view_args = pr_view_merge_state_args(item);
+        let raw = checked(call_gh(runner, Some(cwd), &view_args, None, None)?)?;
+        let status = parse_pr_merge_state_status(&raw)?;
+        if is_immediate_merge_state(&status) {
+            return Err(GhError::AlreadyClean(format!(
+                "pull request #{item} is already in {status} status"
+            )));
+        }
+    }
+    match checked(call_gh(runner, Some(cwd), &args, None, None)?) {
+        Ok(_) => Ok(()),
+        Err(GhError::Refused(msg)) if is_auto_merge_already_clean(&msg) => {
+            Err(GhError::AlreadyClean(msg))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrReviewEvent {
+    Approve,
+    RequestChanges,
+    Comment,
+}
+
+impl PrReviewEvent {
+    /// # Errors
+    ///
+    /// The word back, when it is not one of the three review events.
+    pub fn parse(word: &str) -> Result<Self, String> {
+        match word {
+            "approve" => Ok(Self::Approve),
+            "request-changes" | "request_changes" => Ok(Self::RequestChanges),
+            "comment" => Ok(Self::Comment),
+            other => Err(format!("unknown review event: {other}")),
+        }
+    }
+
+    #[must_use]
+    pub const fn flag(self) -> &'static str {
+        match self {
+            Self::Approve => "--approve",
+            Self::RequestChanges => "--request-changes",
+            Self::Comment => "--comment",
+        }
+    }
+}
+
+#[must_use]
+pub fn submit_pr_review_args(item: u64, event: PrReviewEvent, has_body: bool) -> Vec<String> {
+    let mut args = vec![
+        "pr".to_string(),
+        "review".to_string(),
+        item.to_string(),
+        event.flag().to_string(),
+    ];
+    if has_body {
+        args.push("--body-file".to_string());
+        args.push("-".to_string());
+    }
+    args
+}
+
+/// Submit a pull request review, forwarding any non-empty body on stdin so
+/// user text never appears in argv.
+///
+/// # Errors
+///
+/// Returns an error when `request-changes` or `comment` has an empty body, or
+/// whatever `gh` refused with.
+pub fn submit_pr_review(
+    cwd: &Path,
+    item: u64,
+    event: PrReviewEvent,
+    body: Option<&str>,
+) -> Result<(), GhError> {
+    let _auth = AUTH_LIFECYCLE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    submit_pr_review_with(&ProcessRunner, cwd, item, event, body)
+}
+
+fn submit_pr_review_with(
+    runner: &impl CliRunner,
+    cwd: &Path,
+    item: u64,
+    event: PrReviewEvent,
+    body: Option<&str>,
+) -> Result<(), GhError> {
+    let non_empty_body = body.filter(|text| !text.trim().is_empty());
+    if non_empty_body.is_none()
+        && matches!(
+            event,
+            PrReviewEvent::RequestChanges | PrReviewEvent::Comment
+        )
+    {
+        return Err(GhError::Refused(
+            "review body is required for request-changes or comment".to_string(),
+        ));
+    }
+    let args = submit_pr_review_args(item, event, non_empty_body.is_some());
+    checked(call_gh(
+        runner,
+        Some(cwd),
+        &args,
+        non_empty_body.map(str::as_bytes),
+        None,
+    )?)?;
+    Ok(())
+}
+
 /// The comment travels on stdin (`--body-file -`), never argv — a process
 /// list must not read what somebody wrote.
 ///
@@ -4291,6 +4490,248 @@ mod tests {
                 "--git-protocol",
                 "https"
             ]
+        );
+    }
+
+    #[test]
+    fn pr_review_event_parses_all_variants_and_maps_flags() {
+        assert_eq!(PrReviewEvent::parse("approve"), Ok(PrReviewEvent::Approve));
+        assert_eq!(PrReviewEvent::Approve.flag(), "--approve");
+        assert_eq!(
+            PrReviewEvent::parse("request-changes"),
+            Ok(PrReviewEvent::RequestChanges)
+        );
+        assert_eq!(
+            PrReviewEvent::parse("request_changes"),
+            Ok(PrReviewEvent::RequestChanges)
+        );
+        assert_eq!(PrReviewEvent::RequestChanges.flag(), "--request-changes");
+        assert_eq!(PrReviewEvent::parse("comment"), Ok(PrReviewEvent::Comment));
+        assert_eq!(PrReviewEvent::Comment.flag(), "--comment");
+        assert!(PrReviewEvent::parse("unknown").is_err());
+    }
+
+    #[test]
+    fn set_pr_auto_merge_args_and_clean_classifier() {
+        assert_eq!(
+            set_pr_auto_merge_args(42, Some(PrMergeMethod::Squash), true),
+            Ok(vec![
+                "pr".into(),
+                "merge".into(),
+                "42".into(),
+                "--auto".into(),
+                "--squash".into(),
+            ])
+        );
+        assert_eq!(
+            set_pr_auto_merge_args(42, Some(PrMergeMethod::Merge), true),
+            Ok(vec![
+                "pr".into(),
+                "merge".into(),
+                "42".into(),
+                "--auto".into(),
+                "--merge".into(),
+            ])
+        );
+        assert_eq!(
+            set_pr_auto_merge_args(42, Some(PrMergeMethod::Rebase), true),
+            Ok(vec![
+                "pr".into(),
+                "merge".into(),
+                "42".into(),
+                "--auto".into(),
+                "--rebase".into(),
+            ])
+        );
+        assert!(set_pr_auto_merge_args(42, None, true).is_err());
+        assert_eq!(
+            set_pr_auto_merge_args(42, None, false),
+            Ok(vec![
+                "pr".into(),
+                "merge".into(),
+                "42".into(),
+                "--disable-auto".into(),
+            ])
+        );
+
+        assert!(is_auto_merge_already_clean(
+            "GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)"
+        ));
+        assert!(is_auto_merge_already_clean("PR IS IN CLEAN STATUS"));
+        assert!(!is_auto_merge_already_clean("branch protection failed"));
+    }
+
+    #[test]
+    fn set_pr_auto_merge_refuses_immediate_merge_states_before_calling_merge() {
+        for status in ["CLEAN", "HAS_HOOKS", "UNSTABLE"] {
+            let runner =
+                FakeRunner::with([success(&format!(r#"{{"mergeStateStatus":"{status}"}}"#))]);
+            let refused = set_pr_auto_merge_with(
+                &runner,
+                Path::new("/w/repo"),
+                99,
+                Some(PrMergeMethod::Squash),
+                true,
+            )
+            .expect_err("immediate merge state must refuse");
+            assert!(
+                matches!(refused, GhError::AlreadyClean(_)),
+                "expected AlreadyClean for {status}, got {refused:?}"
+            );
+            let calls = runner.calls();
+            assert_eq!(calls.len(), 1, "must not call gh pr merge for {status}");
+            assert_eq!(
+                calls[0].args,
+                vec!["pr", "view", "99", "--json", "mergeStateStatus"]
+            );
+        }
+
+        // Unreadable mergeStateStatus fails closed without calling gh pr merge.
+        let bad_runner = FakeRunner::with([success("{}")]);
+        let unreadable = set_pr_auto_merge_with(
+            &bad_runner,
+            Path::new("/w/repo"),
+            99,
+            Some(PrMergeMethod::Squash),
+            true,
+        )
+        .expect_err("missing mergeStateStatus must fail");
+        assert!(matches!(unreadable, GhError::Unreadable(_)));
+        assert_eq!(bad_runner.calls().len(), 1);
+    }
+
+    #[test]
+    fn set_pr_auto_merge_proceeds_on_blocked_and_supports_disable_without_view() {
+        let runner = FakeRunner::with([
+            success(r#"{"mergeStateStatus":"BLOCKED"}"#),
+            success(""),
+            success(""),
+            success(r#"{"mergeStateStatus":"BLOCKED"}"#),
+            failure(
+                "",
+                "GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)",
+            ),
+        ]);
+        set_pr_auto_merge_with(
+            &runner,
+            Path::new("/w/repo"),
+            99,
+            Some(PrMergeMethod::Squash),
+            true,
+        )
+        .expect("enable auto-merge when BLOCKED");
+        set_pr_auto_merge_with(&runner, Path::new("/w/repo"), 99, None, false)
+            .expect("disable auto-merge");
+        let raced = set_pr_auto_merge_with(
+            &runner,
+            Path::new("/w/repo"),
+            99,
+            Some(PrMergeMethod::Merge),
+            true,
+        )
+        .expect_err("clean race refusal");
+        assert!(matches!(raced, GhError::AlreadyClean(_)));
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(
+            calls[0].args,
+            vec!["pr", "view", "99", "--json", "mergeStateStatus"]
+        );
+        assert_eq!(
+            calls[1].args,
+            vec!["pr", "merge", "99", "--auto", "--squash"]
+        );
+        assert_eq!(calls[2].args, vec!["pr", "merge", "99", "--disable-auto"]);
+        assert_eq!(
+            calls[3].args,
+            vec!["pr", "view", "99", "--json", "mergeStateStatus"]
+        );
+        assert_eq!(
+            calls[4].args,
+            vec!["pr", "merge", "99", "--auto", "--merge"]
+        );
+    }
+
+    #[test]
+    fn submit_pr_review_args_and_stdin_forwarding_and_empty_body_refusal() {
+        assert_eq!(
+            submit_pr_review_args(12, PrReviewEvent::Approve, false),
+            vec!["pr", "review", "12", "--approve"]
+        );
+        assert_eq!(
+            submit_pr_review_args(12, PrReviewEvent::RequestChanges, true),
+            vec![
+                "pr",
+                "review",
+                "12",
+                "--request-changes",
+                "--body-file",
+                "-"
+            ]
+        );
+
+        // Empty body is refused without spawning gh for request-changes and comment.
+        let empty_runner = FakeRunner::with(Vec::<Result<CliOutput, CliError>>::new());
+        assert!(
+            submit_pr_review_with(
+                &empty_runner,
+                Path::new("/w/repo"),
+                12,
+                PrReviewEvent::RequestChanges,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            submit_pr_review_with(
+                &empty_runner,
+                Path::new("/w/repo"),
+                12,
+                PrReviewEvent::Comment,
+                Some("   \n  "),
+            )
+            .is_err()
+        );
+        assert!(empty_runner.calls().is_empty());
+
+        // Approve allows empty body (no --body-file -), and non-empty body goes via stdin.
+        let runner = FakeRunner::with([success(""), success("")]);
+        submit_pr_review_with(
+            &runner,
+            Path::new("/w/repo"),
+            12,
+            PrReviewEvent::Approve,
+            Some("  "),
+        )
+        .expect("approve without body");
+        submit_pr_review_with(
+            &runner,
+            Path::new("/w/repo"),
+            12,
+            PrReviewEvent::RequestChanges,
+            Some("Please add tests"),
+        )
+        .expect("request changes with body");
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].args, vec!["pr", "review", "12", "--approve"]);
+        assert_eq!(calls[0].stdin, None);
+        assert_eq!(
+            calls[1].args,
+            vec![
+                "pr",
+                "review",
+                "12",
+                "--request-changes",
+                "--body-file",
+                "-"
+            ]
+        );
+        assert_eq!(
+            calls[1].stdin.as_deref(),
+            Some(b"Please add tests".as_slice())
         );
     }
 }

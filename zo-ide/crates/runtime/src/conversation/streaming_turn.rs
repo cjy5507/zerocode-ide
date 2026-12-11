@@ -20,7 +20,8 @@ use super::{
     ask_user_question_async, budget_exhausted_notice, build_assistant_message, deadline_notice,
     build_async_permission_request, collect_pending_tool_uses, empty_stream_exhausted_message,
     batch_had_successful_mutation, format_tool_result_from_raw, permission_denial_notice,
-    is_refusal_stop_reason, is_truncation_stop_reason, is_verify_class_tool, merge_hook_context,
+    is_malformed_tool_call_stop_reason, is_refusal_stop_reason, is_truncation_stop_reason,
+    is_verify_class_tool, merge_hook_context,
     merge_hook_feedback,
     normalize_empty_assistant_stream,
     parallel_waves, pre_hook_denial_outcome, ConcurrentResultDispatchFn,
@@ -38,8 +39,9 @@ use super::{
     TokenUsage, ToolBatchRepetitionHardStops, ToolCallId, ToolCallStatus, ToolExecutionResult, ToolExecutor,
     TurnContinuity, TurnSummary,
     DEFAULT_STREAMING_CHANNEL_CAPACITY,
-    EMPTY_STREAM_CONTINUATION_REMINDER, EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
-    EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT, EMPTY_STREAM_RETRY_REMINDER,
+    EMPTY_STREAM_ATTEMPTS, EMPTY_STREAM_CONTINUATION_REMINDER,
+    EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX, EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT,
+    EMPTY_STREAM_MALFORMED_TOOL_CALL_RETRY_REMINDER, EMPTY_STREAM_RETRY_REMINDER,
     empty_stream_exhausted_notice, empty_stream_retry_notice,
     EMPTY_STREAM_RETRY_REMINDER_PREFIX, EMPTY_STREAM_TRUNCATION_RETRY_REMINDER,
     MAX_EMPTY_STREAM_RETRIES, MAX_PARALLEL_SAFE_TOOL_DISPATCHES,
@@ -630,6 +632,15 @@ where
         }
     }
 
+    fn clear_empty_stream_transient_state(&mut self) {
+        self.empty_retry_effort_cap = None;
+        self.replace_transient_system_reminder_by_prefix(EMPTY_STREAM_RETRY_REMINDER_PREFIX, None);
+        self.replace_transient_system_reminder_by_prefix(
+            EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
+            None,
+        );
+    }
+
     pub(super) fn accept_assistant_content_turn(
         &mut self,
         empty_retries: &mut usize,
@@ -644,11 +655,7 @@ where
         Vec<PromptCacheEvent>,
         Option<String>,
     ) {
-        self.clear_empty_retry_reminder(*empty_retries);
-        self.replace_transient_system_reminder_by_prefix(
-            EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
-            None,
-        );
+        self.clear_empty_stream_transient_state();
         *empty_retries = 0;
         *empty_recovery_attempted = false;
         (message, usage, prompt_cache_events, stop_reason)
@@ -668,6 +675,8 @@ where
             *empty_retries += 1;
             let reminder = if stop_reason.is_some_and(is_truncation_stop_reason) {
                 EMPTY_STREAM_TRUNCATION_RETRY_REMINDER
+            } else if stop_reason.is_some_and(is_malformed_tool_call_stop_reason) {
+                EMPTY_STREAM_MALFORMED_TOOL_CALL_RETRY_REMINDER
             } else {
                 EMPTY_STREAM_RETRY_REMINDER
             };
@@ -675,6 +684,19 @@ where
                 EMPTY_STREAM_RETRY_REMINDER_PREFIX,
                 Some(reminder),
             );
+            // Two-tier Gemini models (low/high only, e.g. gemini-4-neon) map Medium
+            // back to thinkingLevel="high"; premature EOF (stop_reason == None),
+            // truncation, and malformed tool calls therefore drop straight to Low on
+            // the first retry, and other empty answers reach Low by attempt 3.
+            let immediate_low = stop_reason.is_none()
+                || stop_reason.is_some_and(|r| {
+                    is_truncation_stop_reason(r) || is_malformed_tool_call_stop_reason(r)
+                });
+            if *empty_recovery_attempted || immediate_low || *empty_retries >= 2 {
+                self.empty_retry_effort_cap = Some(::api::EffortLevel::Low);
+            } else {
+                self.empty_retry_effort_cap = Some(::api::EffortLevel::Medium);
+            }
             return EmptyAssistantAction::Retry;
         }
         self.replace_transient_system_reminder_by_prefix(
@@ -683,10 +705,12 @@ where
         );
         self.replace_transient_system_reminder_by_prefix(EMPTY_STREAM_RETRY_REMINDER_PREFIX, None);
         if *empty_recovery_attempted {
+            self.empty_retry_effort_cap = None;
             EmptyAssistantAction::Exhausted
         } else {
             *empty_recovery_attempted = true;
             *empty_retries = 0;
+            self.empty_retry_effort_cap = Some(::api::EffortLevel::Low);
             EmptyAssistantAction::ContinueOnce
         }
     }
@@ -809,6 +833,7 @@ where
     ) -> StreamingTurnError {
         let error = self.cancel_turn(iteration, reason);
         self.rollback_session_messages(message_count_before);
+        self.clear_empty_stream_transient_state();
         error
     }
 
@@ -845,6 +870,7 @@ where
             }
             self.hook_abort_signal.mark_handled();
         }
+        self.clear_empty_stream_transient_state();
         StreamingTurnError::Cancelled
     }
 
@@ -2375,6 +2401,13 @@ where
                                 let notice = empty_stream_retry_notice(
                                     attempt,
                                     self.wire_model().map(|(model, _)| model),
+                                    stop_reason.as_deref(),
+                                );
+                                eprintln!(
+                                    "[zo:empty-answer] model={} attempt={attempt}/{EMPTY_STREAM_ATTEMPTS} stop_reason={} effort_cap={:?}",
+                                    self.wire_model().map_or("unknown", |(m, _)| m),
+                                    stop_reason.as_deref().unwrap_or("eof"),
+                                    self.empty_retry_effort_cap
                                 );
                                 let _ = render_tx
                                     .send(RenderBlock::System {
