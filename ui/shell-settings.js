@@ -16246,6 +16246,7 @@ function openGithubItem(item) {
   el("gh-item-file-diff").replaceChildren();
   el("gh-item-checks").replaceChildren();
   el("gh-item-hosted-acts").hidden = true;
+  syncGhReviewRow();
   paintGhItemTabs();
   void readGithubItem();
 }
@@ -16256,6 +16257,7 @@ function closeGithubItem() {
   ghItem = null;
   ghItemAsking = null;
   el("gh-item-comment-field").value = "";
+  syncGhReviewRow();
 }
 
 async function readGithubItem() {
@@ -16325,6 +16327,7 @@ function paintGithubItem(detail) {
   // 통째로 든다 — 병합 사다리가 읽는 것은 GitHub의 낱말 그대로다.
   ghItem.told = detail;
   el("gh-item-merge").hidden = !(detail.kind === "pr" && detail.state === "open");
+  syncGhReviewRow();
   el("gh-item-number").textContent = `#${detail.number}`;
   el("gh-item-title").textContent = detail.title;
   const pill = el("gh-item-state");
@@ -16761,24 +16764,56 @@ el("gh-item-merge").addEventListener("click", () => {
   say(word, () => gate.said);
   host.appendChild(word);
   // 실측 순서: 스쿼시가 먼저다(GITHUB_PR_MERGE_METHODS), 라벨도 GitHub의 것.
-  menuRow(host, {
-    said: t("task.github.mergeSquash", "스쿼시 후 병합"),
-    disabled: !gate.can,
-    close: closeGhMergeMenu,
-    run: () => void mergeGhItem("squash"),
-  });
-  menuRow(host, {
-    said: t("task.github.mergeCommit", "병합 커밋 생성"),
-    disabled: !gate.can,
-    close: closeGhMergeMenu,
-    run: () => void mergeGhItem("merge"),
-  });
-  menuRow(host, {
-    said: t("task.github.mergeRebase", "리베이스 후 병합"),
-    disabled: !gate.can,
-    close: closeGhMergeMenu,
-    run: () => void mergeGhItem("rebase"),
-  });
+  for (const row of [
+    menuRow(host, {
+      said: t("task.github.mergeSquash", "스쿼시 후 병합"),
+      disabled: !gate.can,
+      close: closeGhMergeMenu,
+      run: () => void mergeGhItem("squash"),
+    }),
+    menuRow(host, {
+      said: t("task.github.mergeCommit", "병합 커밋 생성"),
+      disabled: !gate.can,
+      close: closeGhMergeMenu,
+      run: () => void mergeGhItem("merge"),
+    }),
+    menuRow(host, {
+      said: t("task.github.mergeRebase", "리베이스 후 병합"),
+      disabled: !gate.can,
+      close: closeGhMergeMenu,
+      run: () => void mergeGhItem("rebase"),
+    }),
+  ]) {
+    row.dataset.mergeKind = "direct";
+  }
+  const sep = document.createElement("div");
+  sep.className = "note-pop-rule";
+  sep.setAttribute("role", "separator");
+  host.appendChild(sep);
+  for (const row of [
+    menuRow(host, {
+      said: t("task.github.autoMergeSquash", "스쿼시 자동 병합 켜기"),
+      close: closeGhMergeMenu,
+      run: () => void setGhAutoMerge("squash", true),
+    }),
+    menuRow(host, {
+      said: t("task.github.autoMergeCommit", "병합 커밋 자동 병합 켜기"),
+      close: closeGhMergeMenu,
+      run: () => void setGhAutoMerge("merge", true),
+    }),
+    menuRow(host, {
+      said: t("task.github.autoMergeRebase", "리베이스 자동 병합 켜기"),
+      close: closeGhMergeMenu,
+      run: () => void setGhAutoMerge("rebase", true),
+    }),
+    menuRow(host, {
+      said: t("task.github.autoMergeDisable", "자동 병합 끄기"),
+      close: closeGhMergeMenu,
+      run: () => void setGhAutoMerge(null, false),
+    }),
+  ]) {
+    row.dataset.mergeKind = "auto";
+  }
   showing(pop);
   const at = el("gh-item-merge").getBoundingClientRect();
   const wide = pop.offsetWidth;
@@ -16809,6 +16844,108 @@ async function mergeGhItem(method) {
   }
 }
 
+async function setGhAutoMerge(method, enabled) {
+  if (!ghItem || ghItem.kind !== "pr" || ghItemBusy) return;
+  ghItemBusy = true;
+  el("gh-item-error").hidden = true;
+  try {
+    await invoke("github_set_pr_auto_merge", {
+      project: ghItem.project,
+      number: ghItem.number,
+      method,
+      enabled,
+    }, { hand: handNow() });
+    ghItemBusy = false;
+    await readGithubItem();
+  } catch (error) {
+    ghItemBusy = false;
+    const failure = failureOf(error);
+    el("gh-item-error").hidden = false;
+    say(el("gh-item-error"), () =>
+      failure.kind === "already_clean"
+        ? t("task.github.autoMergeAlreadyClean", "이미 바로 병합할 수 있는 상태입니다")
+        : (failure.message || t("task.github.autoMergeFailed", "자동 병합을 설정하지 못했습니다")));
+  }
+}
+
+function ensureGhReviewRow() {
+  const send = el("gh-item-comment-send");
+  const container = send?.parentElement;
+  if (!container) return null;
+  let row = container.querySelector(".gh-item-review-acts");
+  if (!row) {
+    row = document.createElement("div");
+    row.className = "gh-item-review-acts";
+    row.hidden = true;
+    const approve = document.createElement("button");
+    approve.type = "button";
+    approve.className = "btn gh-item-review-approve";
+    approve.dataset.reviewEvent = "approve";
+    say(approve, () => t("task.github.reviewApprove", "승인"));
+    approve.addEventListener("click", () => void submitGhReview("approve"));
+
+    const requestChanges = document.createElement("button");
+    requestChanges.type = "button";
+    requestChanges.className = "btn gh-item-review-changes";
+    requestChanges.dataset.reviewEvent = "request_changes";
+    say(requestChanges, () => t("task.github.reviewRequestChanges", "변경 요청"));
+    requestChanges.addEventListener("click", () => void submitGhReview("request_changes"));
+
+    row.append(approve, requestChanges);
+    send.insertAdjacentElement("afterend", row);
+  }
+  return row;
+}
+
+function syncGhReviewRow() {
+  const row = ensureGhReviewRow();
+  if (!row) return;
+  row.hidden = ghItem?.kind !== "pr";
+}
+
+function setGhSayBusy(busy) {
+  const send = el("gh-item-comment-send");
+  if (send) send.disabled = busy;
+  const row = send?.parentElement?.querySelector(".gh-item-review-acts");
+  if (row) {
+    for (const button of row.querySelectorAll("button")) button.disabled = busy;
+  }
+}
+
+async function submitGhReview(event) {
+  if (!ghItem || ghItem.kind !== "pr" || ghItemBusy) return;
+  const field = el("gh-item-comment-field");
+  const body = field.value;
+  if (event === "request_changes" && !body.trim()) {
+    el("gh-item-error").hidden = false;
+    say(el("gh-item-error"), () =>
+      t("task.github.reviewBodyRequired", "변경 요청 시 리뷰 내용을 입력해 주세요"));
+    field.focus();
+    return;
+  }
+  ghItemBusy = true;
+  setGhSayBusy(true);
+  el("gh-item-error").hidden = true;
+  try {
+    await invoke("github_submit_pr_review", {
+      project: ghItem.project,
+      number: ghItem.number,
+      event,
+      body,
+    }, { hand: handNow() });
+    field.value = "";
+    await readGithubItem();
+  } catch (error) {
+    const failure = failureOf(error);
+    el("gh-item-error").hidden = false;
+    say(el("gh-item-error"), () =>
+      failure.message || t("task.github.reviewFailed", "리뷰를 제출하지 못했습니다"));
+  } finally {
+    ghItemBusy = false;
+    setGhSayBusy(false);
+  }
+}
+
 el("gh-item-shut").addEventListener("click", closeGithubItem);
 ghItemScrim.addEventListener("mousedown", (event) => {
   if (event.target === ghItemScrim) closeGithubItem();
@@ -16832,8 +16969,7 @@ el("gh-item-comment-send").addEventListener("click", async () => {
   const field = el("gh-item-comment-field");
   if (!field.value.trim()) return;
   ghItemBusy = true;
-  const send = el("gh-item-comment-send");
-  send.disabled = true;
+  setGhSayBusy(true);
   try {
     await invoke("github_comment_work_item", {
       project: ghItem.project,
@@ -16850,7 +16986,7 @@ el("gh-item-comment-send").addEventListener("click", async () => {
       failure.message || t("task.github.commentFailed", "코멘트를 보내지 못했습니다"));
   } finally {
     ghItemBusy = false;
-    send.disabled = false;
+    setGhSayBusy(false);
   }
 });
 el("gh-item-state-act").addEventListener("click", async () => {

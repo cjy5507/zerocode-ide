@@ -2441,11 +2441,14 @@ const ghMerge = await page.evaluate(async () => {
   // 열린 문: 게이트가 초록이고 세 길이 실측 순서로 선다 — 스쿼시가 먼저.
   el("gh-item-merge").click();
   await wait(80);
-  const roads = () => [...el("gh-merge-menu-body").querySelectorAll(".note-pop-row")];
+  const roads = () => [...el("gh-merge-menu-body").querySelectorAll('.note-pop-row[data-merge-kind="direct"]')];
+  const autoRoads = () => [...el("gh-merge-menu-body").querySelectorAll('.note-pop-row[data-merge-kind="auto"]')];
   const gateLine = () => el("gh-merge-menu-body").querySelector(".gl-merge-gate");
   seen.gateOpen =
     el("gh-merge-menu").hidden === false && roads().length === 3 &&
     roads().every((road) => !road.disabled) &&
+    autoRoads().length === 4 &&
+    el("gh-merge-menu-body").querySelector('[role="separator"]') !== null &&
     roads()[0].textContent === t("task.github.mergeSquash", "스쿼시 후 병합") &&
     gateLine()?.dataset.tone === "ready" &&
     gateLine()?.textContent === t("task.github.gate.able", "병합 가능");
@@ -61473,6 +61476,263 @@ suite("wire-live-stream", async ({ browser, origin, ok }) => {
         seen.settledIsMarkdown && seen.tailIsMarkdown &&
         seen.swappedInOnePaint && seen.committedWhole && seen.saidOnce,
       JSON.stringify(seen),
+    );
+  } finally {
+    await page.close();
+  }
+});
+
+suite("p6-blame-pr", async ({ browser, origin, ok }) => {
+  const { page } = await openWindowTestPage(browser, origin);
+  try {
+    const blame = await page.evaluate(async () => {
+      const seen = {};
+      const asked = [];
+      let blameMode = "ready";
+      window.__ANSWER__.read_text_file = () => ({
+        text: "line one\nline two\nline three\n",
+        version: "b1",
+      });
+      window.__ANSWER__.file_version = () => "b1";
+      window.__ANSWER__.scm_git_blame = (args) => {
+        asked.push(args);
+        if (blameMode === "unchanged") return { kind: "unchanged" };
+        if (blameMode === "unavailable") return { kind: "unavailable" };
+        if (blameMode === "error") throw new Error("blame failed");
+        return {
+          kind: "ready",
+          headOid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          commits: [
+            {
+              oid: "1234567890abcdef1234567890abcdef12345678",
+              author: "Alice",
+              authorMail: "alice@example.com",
+              authorTime: 1700000000,
+              authorTz: "+0000",
+              summary: "Add initial module",
+              boundary: false,
+              uncommitted: false,
+            },
+            {
+              oid: "0000000000000000000000000000000000000000",
+              author: "Not Committed Yet",
+              authorMail: "not.committed.yet",
+              authorTime: 0,
+              authorTz: "+0000",
+              summary: "Uncommitted",
+              boundary: false,
+              uncommitted: true,
+            },
+          ],
+          lineCommits: [0, 1, 0],
+        };
+      };
+
+      await openFile("src/blame.rs");
+      await new Promise((done) => setTimeout(done, 120));
+      const pill = document.querySelector("#file-view .file-view-blame");
+      seen.askedFirst = asked[0];
+      seen.line1Text = pill?.hidden === false ? pill.textContent : null;
+      seen.line1Title = pill?.dataset.tip ?? "";
+
+      const editor = window.__EDITOR__();
+      const line2From = editor.state.doc.line(2).from;
+      editor.dispatch({ selection: { anchor: line2From } });
+      await new Promise((done) => setTimeout(done, 40));
+      seen.line2Text = pill?.hidden === false ? pill.textContent : null;
+      seen.expectedUncommitted = t("doc.blame.uncommitted", "커밋 전");
+
+      const line3From = editor.state.doc.line(3).from;
+      editor.dispatch({ selection: { anchor: line3From } });
+      await new Promise((done) => setTimeout(done, 40));
+      pill?.click();
+      await new Promise((done) => setTimeout(done, 40));
+      seen.copiedSha = window.__CLIPBOARD_WRITES__.at(-1) ?? null;
+
+      // Re-open with unchanged preserves cached blame.
+      for (const held of [...tabs]) dropTab(held.id);
+      blameMode = "unchanged";
+      await openFile("src/blame.rs");
+      await new Promise((done) => setTimeout(done, 120));
+      seen.unchangedKnown = asked.at(-1)?.knownHeadOid;
+      seen.unchangedKept =
+        document.querySelector("#file-view .file-view-blame")?.hidden === false &&
+        document.querySelector("#file-view .file-view-blame")?.textContent.includes("Alice") === true;
+
+      // Unavailable hides the pill and clears cache.
+      for (const held of [...tabs]) dropTab(held.id);
+      blameMode = "unavailable";
+      await openFile("src/blame.rs");
+      await new Promise((done) => setTimeout(done, 120));
+      seen.unavailableHidden = document.querySelector("#file-view .file-view-blame")?.hidden === true;
+
+      for (const held of [...tabs]) dropTab(held.id);
+      delete window.__ANSWER__.read_text_file;
+      delete window.__ANSWER__.file_version;
+      delete window.__ANSWER__.scm_git_blame;
+      return seen;
+    });
+    ok(
+      "git blame pill fetches asynchronously, updates per cursor line, copies short SHA, and handles unchanged/unavailable",
+      blame.askedFirst?.path === "src/blame.rs" &&
+        blame.askedFirst?.knownHeadOid === null &&
+        blame.line1Text === "Alice · 1234567 · Add initial module" &&
+        blame.line1Title.includes("alice@example.com") &&
+        blame.line2Text === blame.expectedUncommitted &&
+        blame.copiedSha === "1234567" &&
+        blame.unchangedKnown === "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" &&
+        blame.unchangedKept &&
+        blame.unavailableHidden,
+      JSON.stringify(blame),
+    );
+
+    const ghPr = await page.evaluate(async () => {
+      const seen = {};
+      const wasGh = window.__GH__;
+      window.__GH__ = "connected";
+      githubStatusLoaded = false;
+      const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+      const asked = { autoMerge: [], review: [], detail: 0 };
+      let currentKind = "issue";
+      let autoMergeRefuse = null;
+
+      window.__ANSWER__.github_work_items = () => [
+        {
+          kind: "issue", number: 7, title: "Plain issue",
+          url: "https://github.com/acme/app/issues/7", state: "open",
+          author: "kim", branch: "", cross_repo: false,
+        },
+        {
+          kind: "pr", number: 41, title: "PR item",
+          url: "https://github.com/acme/app/pull/41", state: "open",
+          author: "kim", branch: "fix", cross_repo: false,
+        },
+      ];
+      window.__ANSWER__.github_work_item_detail = (args) => {
+        asked.detail += 1;
+        return {
+          kind: args.kind ?? currentKind,
+          number: args.number,
+          title: args.kind === "issue" ? "Plain issue" : "PR item",
+          url: `https://github.com/acme/app/${args.kind === "issue" ? "issues" : "pull"}/${args.number}`,
+          state: "open",
+          author: "kim",
+          opened_at: "2026-08-01T09:00:00Z",
+          body: "",
+          comments: [],
+          mergeable: "MERGEABLE",
+          merge_state_status: "BLOCKED",
+          review_decision: "REVIEW_REQUIRED",
+        };
+      };
+      window.__ANSWER__.github_set_pr_auto_merge = (args) => {
+        if (autoMergeRefuse) throw autoMergeRefuse;
+        asked.autoMerge.push(args);
+        return null;
+      };
+      window.__ANSWER__.github_submit_pr_review = (args) => {
+        asked.review.push(args);
+        return null;
+      };
+
+      setTaskOpen(true);
+      setTaskSource("github");
+      await wait(160);
+      const rows = [...el("github-list").querySelectorAll(".task-gh-row")];
+
+      // Plain issue hides PR review actions.
+      rows[0].click();
+      await wait(160);
+      const reviewRow = () => document.querySelector(".gh-item-review-acts");
+      seen.hiddenOnIssue = reviewRow()?.hidden === true;
+      el("gh-item-shut").click();
+      await wait(60);
+
+      // PR shows review actions.
+      currentKind = "pr";
+      rows[1].click();
+      await wait(160);
+      seen.shownOnPr = reviewRow()?.hidden === false;
+
+      // Auto-merge rows in merge menu.
+      el("gh-item-merge").click();
+      await wait(80);
+      const autoRows = [...el("gh-merge-menu-body").querySelectorAll('.note-pop-row[data-merge-kind="auto"]')];
+      seen.autoRowCount = autoRows.length;
+      seen.hasSeparator = el("gh-merge-menu-body").querySelector('[role="separator"]') !== null;
+      autoRows[0].click();
+      await wait(160);
+      seen.autoSquashSent =
+        asked.autoMerge.at(-1)?.number === 41 &&
+        asked.autoMerge.at(-1)?.method === "squash" &&
+        asked.autoMerge.at(-1)?.enabled === true;
+
+      // Disable auto-merge.
+      el("gh-item-merge").click();
+      await wait(80);
+      el("gh-merge-menu-body").querySelectorAll('.note-pop-row[data-merge-kind="auto"]')[3].click();
+      await wait(160);
+      seen.autoDisableSent =
+        asked.autoMerge.at(-1)?.method === null &&
+        asked.autoMerge.at(-1)?.enabled === false;
+
+      // already_clean friendly message.
+      autoMergeRefuse = { kind: "already_clean", message: "in clean status" };
+      el("gh-item-merge").click();
+      await wait(80);
+      el("gh-merge-menu-body").querySelectorAll('.note-pop-row[data-merge-kind="auto"]')[1].click();
+      await wait(160);
+      seen.alreadyCleanShown =
+        el("gh-item-error").hidden === false &&
+        el("gh-item-error").textContent === t("task.github.autoMergeAlreadyClean", "이미 바로 병합할 수 있는 상태입니다");
+
+      // Request changes requires non-empty body.
+      const beforeReviews = asked.review.length;
+      el("gh-item-comment-field").value = "   ";
+      reviewRow().querySelector('[data-review-event="request_changes"]').click();
+      await wait(60);
+      seen.emptyChangesBlocked =
+        asked.review.length === beforeReviews &&
+        el("gh-item-error").hidden === false &&
+        el("gh-item-error").textContent === t("task.github.reviewBodyRequired", "변경 요청 시 리뷰 내용을 입력해 주세요");
+
+      // Approve allows empty body.
+      el("gh-item-comment-field").value = "";
+      reviewRow().querySelector('[data-review-event="approve"]').click();
+      await wait(160);
+      seen.approveEmptySent =
+        asked.review.at(-1)?.event === "approve" &&
+        asked.review.at(-1)?.body === "" &&
+        el("gh-item-error").hidden === true;
+
+      // Request changes with body sends, clears field, and refreshes detail.
+      const detailsBefore = asked.detail;
+      el("gh-item-comment-field").value = "Please add a unit test";
+      reviewRow().querySelector('[data-review-event="request_changes"]').click();
+      await wait(160);
+      seen.requestChangesSent =
+        asked.review.at(-1)?.event === "request_changes" &&
+        asked.review.at(-1)?.body === "Please add a unit test" &&
+        el("gh-item-comment-field").value === "" &&
+        asked.detail > detailsBefore;
+
+      el("gh-item-shut").click();
+      delete window.__ANSWER__.github_work_items;
+      delete window.__ANSWER__.github_work_item_detail;
+      delete window.__ANSWER__.github_set_pr_auto_merge;
+      delete window.__ANSWER__.github_submit_pr_review;
+      window.__GH__ = wasGh;
+      githubStatusLoaded = false;
+      setTaskOpen(false);
+      return seen;
+    });
+    ok(
+      "GitHub PR auto-merge and review controls wire merge menu actions, already_clean handling, and PR-only review validation",
+      ghPr.hiddenOnIssue && ghPr.shownOnPr && ghPr.autoRowCount === 4 &&
+        ghPr.hasSeparator && ghPr.autoSquashSent && ghPr.autoDisableSent &&
+        ghPr.alreadyCleanShown && ghPr.emptyChangesBlocked &&
+        ghPr.approveEmptySent && ghPr.requestChangesSent,
+      JSON.stringify(ghPr),
     );
   } finally {
     await page.close();

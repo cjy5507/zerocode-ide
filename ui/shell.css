@@ -9897,6 +9897,28 @@ body.is-dragging-pane {
   padding-left: var(--space-3);
 }
 
+.file-view-blame {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 42ch;
+  margin-left: var(--space-3);
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--surface-well);
+  color: var(--ink-mist);
+  font-family: var(--font-ui);
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.file-view-blame:hover {
+  color: var(--ink-chalk);
+}
+
 /* Work that is only in this window and not on the disk. The one state in the
  * header worth raising the ink for. */
 .file-view-note.is-unsaved {
@@ -24881,8 +24903,16 @@ button.integration-context-action:hover {
 
 .gh-item-say {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-2);
   align-items: flex-end;
+}
+
+.gh-item-review-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
 }
 
 /* Jira와 GitLab의 항목 상세는 같은 창이다. Launcher가 쓰는 `scrim--top`은
@@ -25710,7 +25740,8 @@ button.integration-context-action:hover {
 .gl-merge-gate[data-tone="halt"] { color: var(--signal-halt); }
 
 .gh-item-say-field {
-  flex: 1;
+  flex: 1 1 180px;
+  min-width: 180px;
   resize: vertical;
   max-height: 240px;
 }
@@ -33877,6 +33908,7 @@ select {
 .file-find-step,
 .file-find-swap-all,
 .file-find-swap-one,
+.file-view-blame,
 .file-view-mode,
 .file-view-reload,
 .foot-icon,
