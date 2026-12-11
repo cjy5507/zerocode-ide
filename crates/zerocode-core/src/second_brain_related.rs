@@ -25,6 +25,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::second_brain::{WIKI_INDEX_FILE, WIKI_LOG_FILE};
@@ -559,6 +560,75 @@ fn ranked(graph: &VaultGraph, left: &Found, right: &Found) -> Ordering {
         .then(left.at.cmp(&right.at))
 }
 
+/// 1.15x active-project lexical tie-breaker (matching `OpenClaw`
+/// `projectScoreMultiplier = 1.15`) so active-project pages outrank equally
+/// relevant untagged pages without overriding stronger lexical matches.
+pub const PROJECT_MATCH_BOOST_NUM: i64 = 115;
+pub const PROJECT_MATCH_BOOST_DEN: i64 = 100;
+
+/// Generic scratch directory names excluded from vault project scoping even if
+/// someone initializes a throwaway `git` repository inside them.
+pub const IGNORED_PROJECT_DIR_NAMES: &[&str] = &["tmp", "temp"];
+
+/// Active repository folder name resolved from `cwd` (following linked
+/// worktrees back to the owning repository checkout), or `None` when outside
+/// a repository or inside a scratch directory.
+#[must_use]
+pub fn active_project_from_cwd(cwd: &Path) -> Option<String> {
+    let checkout = crate::git_dir::owning_checkout_of(cwd)?;
+    let name = checkout.file_name()?.to_str()?.trim().to_lowercase();
+    (!name.is_empty() && !IGNORED_PROJECT_DIR_NAMES.contains(&name.as_str())).then_some(name)
+}
+
+fn is_ascii_ident(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'
+}
+
+/// Whether `query_lower` explicitly names `project` at ASCII identifier or
+/// CJK particle boundaries, so foreign-project pages can still be recalled when
+/// asked about by name.
+#[must_use]
+pub fn query_mentions_project(query_lower: &str, project: &str) -> bool {
+    if project.is_empty() {
+        return false;
+    }
+    let first_cjk = project.chars().next().is_some_and(is_cjk);
+    let last_cjk = project.chars().next_back().is_some_and(is_cjk);
+    query_lower.match_indices(project).any(|(start, _)| {
+        let left = query_lower[..start].chars().next_back();
+        let right = query_lower[start + project.len()..].chars().next();
+        let left_ok = left.is_none_or(|ch| {
+            if first_cjk {
+                !is_cjk(ch)
+            } else {
+                !is_ascii_ident(ch) && (!ch.is_alphanumeric() || is_cjk(ch))
+            }
+        });
+        let right_ok = if last_cjk {
+            true
+        } else {
+            right.is_none_or(|ch| !is_ascii_ident(ch) && (!ch.is_alphanumeric() || is_cjk(ch)))
+        };
+        left_ok && right_ok
+    })
+}
+
+/// Whether a page with `page_project` may participate in recall while
+/// `active_project` is open for `query_lower`. Untagged pages and unscoped
+/// queries always remain eligible; foreign-project pages require explicit
+/// mention in `query_lower`.
+#[must_use]
+pub fn project_allowed_for_active(
+    page_project: Option<&str>,
+    active_project: Option<&str>,
+    query_lower: &str,
+) -> bool {
+    let (Some(active), Some(page_project)) = (active_project, page_project) else {
+        return true;
+    };
+    page_project == active || query_mentions_project(query_lower, page_project)
+}
+
 /// The block for this prompt, or nothing when the vault has nothing to say.
 ///
 /// `skip` holds slugs the caller already put in front of the agent this turn —
@@ -570,22 +640,47 @@ pub fn related_block(
     prompt: &str,
     skip: &HashSet<String>,
 ) -> Option<RelatedBlock> {
+    related_block_for_project(graph, prompt, skip, None)
+}
+
+/// Project-scoped variant of [`related_block`], excluding foreign-project
+/// pages unless `prompt` explicitly names their project and giving
+/// active-project pages a `1.15x` lexical tie-breaker boost.
+#[must_use]
+pub fn related_block_for_project(
+    graph: &VaultGraph,
+    prompt: &str,
+    skip: &HashSet<String>,
+    active_project: Option<&str>,
+) -> Option<RelatedBlock> {
     let tokens = asked_tokens(prompt);
     if tokens.is_empty() {
         return None;
     }
     let runs = query_runs(prompt);
+    let query_lower = prompt.to_lowercase();
 
     // A page the words found stands for itself unless another replaced it;
-    // then that page takes its score, and its line.
+    // then that page takes its score, and its line. Disallowed foreign-project
+    // replacements are excluded rather than leaked.
     let replaced = Replaced::of(graph);
-    let mut found: Vec<Found> = page_scores(graph, &tokens, &runs)
+    let mut found: Vec<Found> = page_scores(graph, &tokens, &runs, active_project, &query_lower)
         .into_iter()
         .enumerate()
         .filter(|(_, score)| *score > 0.0)
-        .map(|(at, score)| Found {
-            at: replaced.standing(index_of(at)),
-            score,
+        .filter_map(|(at, score)| {
+            let standing = replaced.standing(index_of(at));
+            let node = graph.nodes.get(standing as usize)?;
+            (is_readable(node)
+                && project_allowed_for_active(
+                    node.project.as_deref(),
+                    active_project,
+                    &query_lower,
+                ))
+            .then_some(Found {
+                at: standing,
+                score,
+            })
         })
         .collect();
     found.sort_by(|left, right| ranked(graph, left, right));
@@ -598,7 +693,7 @@ pub fn related_block(
     // The words fill the block first: a neighbour holds none of them, so it
     // takes only a line they left empty.
     if entries.len() < MAX_RELATED_ENTRIES {
-        let reached = neighbours(graph, &replaced, &entries);
+        let reached = neighbours(graph, &replaced, &entries, active_project, &query_lower);
         name_pages(&mut entries, graph, skip, &reached);
     }
     Some(render(graph, &entries))
@@ -618,7 +713,13 @@ struct Holding {
 /// name, with its first paragraph at [`EXCERPT_WEIGHT`], each word counted once
 /// in a field. A node the block never names, a page that holds none of the
 /// words and a page chance would explain all score zero.
-fn page_scores(graph: &VaultGraph, tokens: &BTreeSet<String>, runs: &[QueryRun]) -> Vec<f64> {
+fn page_scores(
+    graph: &VaultGraph,
+    tokens: &BTreeSet<String>,
+    runs: &[QueryRun],
+    active_project: Option<&str>,
+    query_lower: &str,
+) -> Vec<f64> {
     let asked: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let mut name_holders = vec![0_u32; asked.len()];
     let mut excerpt_holders = vec![0_u32; asked.len()];
@@ -634,7 +735,9 @@ fn page_scores(graph: &VaultGraph, tokens: &BTreeSet<String>, runs: &[QueryRun])
             .collect()
     };
     for (at, node) in graph.nodes.iter().enumerate() {
-        if !is_readable(node) {
+        if !is_readable(node)
+            || !project_allowed_for_active(node.project.as_deref(), active_project, query_lower)
+        {
             continue;
         }
         let name = name_words(node);
@@ -676,6 +779,8 @@ fn page_scores(graph: &VaultGraph, tokens: &BTreeSet<String>, runs: &[QueryRun])
     let average_name = (total_name_length / vault).max(1.0);
     let average_excerpt = (total_excerpt_length / vault).max(1.0);
     let bar = chance_bar(pages);
+    let project_boost = f64::from(u32::try_from(PROJECT_MATCH_BOOST_NUM).unwrap_or(115))
+        / f64::from(u32::try_from(PROJECT_MATCH_BOOST_DEN).unwrap_or(100));
     for holding in holdings {
         let surprise = discounted_surprise(runs, |token| {
             let word = asked.binary_search(&token).ok()?;
@@ -697,7 +802,15 @@ fn page_scores(graph: &VaultGraph, tokens: &BTreeSet<String>, runs: &[QueryRun])
             pages,
             holding.excerpt_length / average_excerpt,
         );
-        scores[holding.at] = name + EXCERPT_WEIGHT * excerpt;
+        let mut score = name + EXCERPT_WEIGHT * excerpt;
+        if score > 0.0
+            && let (Some(active), Some(page_project)) =
+                (active_project, graph.nodes[holding.at].project.as_deref())
+            && page_project == active
+        {
+            score *= project_boost;
+        }
+        scores[holding.at] = score;
     }
     scores
 }
@@ -776,7 +889,13 @@ pub(crate) fn name_text(title: &str, tags: &[String], stem: &str) -> String {
 /// and one that was replaced is reached as the page standing in its place.
 /// Asked only when the words left room, so none of these holds a word of the
 /// prompt.
-fn neighbours(graph: &VaultGraph, replaced: &Replaced<'_>, seeds: &[Entry]) -> Vec<Found> {
+fn neighbours(
+    graph: &VaultGraph,
+    replaced: &Replaced<'_>,
+    seeds: &[Entry],
+    active_project: Option<&str>,
+    query_lower: &str,
+) -> Vec<Found> {
     let mut best: Vec<Found> = Vec::new();
     for edge in &graph.edges {
         let weight = match edge.kind {
@@ -798,7 +917,12 @@ fn neighbours(graph: &VaultGraph, replaced: &Replaced<'_>, seeds: &[Entry]) -> V
             }
         }
     }
-    best.retain(|held| graph.nodes.get(held.at as usize).is_some_and(is_readable));
+    best.retain(|held| {
+        graph.nodes.get(held.at as usize).is_some_and(|node| {
+            is_readable(node)
+                && project_allowed_for_active(node.project.as_deref(), active_project, query_lower)
+        })
+    });
     best.sort_by(|left, right| ranked(graph, left, right));
     best
 }
@@ -997,8 +1121,16 @@ mod tests {
             out_links: 0,
             in_links: 0,
             source: None,
+            project: None,
             excerpt: String::new(),
             folder: String::new(),
+        }
+    }
+
+    fn scoped_page(id: &str, title: &str, project: Option<&str>) -> GraphNode {
+        GraphNode {
+            project: project.map(str::to_string),
+            ..page(id, title, &[])
         }
     }
 
@@ -1944,5 +2076,89 @@ mod tests {
                 .collect();
             assert_eq!(from_runs, asked_tokens(input), "input: {input}");
         }
+    }
+
+    #[test]
+    fn foreign_project_pages_are_excluded_across_search_supersedes_and_neighbours() {
+        let held = graph(
+            vec![
+                scoped_page("wiki/ForeignSeed.md", "zebra routing", Some("other-app")),
+                scoped_page("wiki/GeneralOld.md", "quasar routing", None),
+                scoped_page(
+                    "wiki/ForeignReplacement.md",
+                    "replaced note",
+                    Some("other-app"),
+                ),
+                scoped_page("wiki/MySeed.md", "vellichor bridge", Some("my-app")),
+                scoped_page("wiki/ForeignNeighbour.md", "sonder", Some("other-app")),
+                scoped_page("wiki/GeneralNeighbour.md", "sonder", None),
+            ],
+            &[
+                (2, 1, EdgeKind::Supersedes),
+                (3, 4, EdgeKind::DependsOn),
+                (3, 5, EdgeKind::DependsOn),
+            ],
+        );
+        assert!(
+            related_block_for_project(&held, "zebra routing", &nothing(), Some("my-app")).is_none()
+        );
+        assert!(
+            related_block_for_project(&held, "quasar routing", &nothing(), Some("my-app"))
+                .is_none()
+        );
+        let block =
+            related_block_for_project(&held, "vellichor bridge", &nothing(), Some("my-app"))
+                .unwrap();
+        assert_eq!(block.slugs, vec!["wiki/MySeed", "wiki/GeneralNeighbour"]);
+    }
+
+    #[test]
+    fn foreign_project_page_is_recalled_only_on_exact_project_mention() {
+        let held = graph(
+            vec![
+                scoped_page("wiki/Other.md", "zebra bug routing", Some("other-app")),
+                scoped_page("wiki/Short.md", "apple zebra bug", Some("app")),
+            ],
+            &[],
+        );
+        assert!(
+            related_block_for_project(&held, "zebra routing", &nothing(), Some("my-app")).is_none()
+        );
+
+        let exact =
+            related_block_for_project(&held, "other-app bug", &nothing(), Some("my-app")).unwrap();
+        assert_eq!(exact.slugs, vec!["wiki/Other"]);
+
+        let korean =
+            related_block_for_project(&held, "other-app에서 bug", &nothing(), Some("my-app"))
+                .unwrap();
+        assert_eq!(korean.slugs, vec!["wiki/Other"]);
+
+        let short =
+            related_block_for_project(&held, "app bug", &nothing(), Some("my-app")).unwrap();
+        assert_eq!(short.slugs, vec!["wiki/Short"]);
+    }
+
+    #[test]
+    fn active_project_page_beats_equal_untagged_page_and_general_pages_remain() {
+        let held = graph(
+            vec![
+                scoped_page("wiki/A-General.md", "zephyr calibration", None),
+                scoped_page("wiki/Z-Mine.md", "zephyr calibration", Some("my-app")),
+            ],
+            &[],
+        );
+        let block =
+            related_block_for_project(&held, "zephyr calibration", &nothing(), Some("my-app"))
+                .unwrap();
+        assert_eq!(block.slugs, vec!["wiki/Z-Mine", "wiki/A-General"]);
+
+        let general_only = graph(
+            vec![scoped_page("wiki/General.md", "quasar diagnostics", None)],
+            &[],
+        );
+        let block =
+            related_block_for_project(&general_only, "quasar", &nothing(), Some("my-app")).unwrap();
+        assert_eq!(block.slugs, vec!["wiki/General"]);
     }
 }

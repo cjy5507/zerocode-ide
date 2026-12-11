@@ -10,6 +10,7 @@
 //! job is only to make the user's selection binding rather than advisory.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 
 use zerocode_core::HookEnvelope;
 
@@ -121,6 +122,9 @@ pub struct PromptSubmission {
     /// ([`zerocode_core::second_brain_related::recall_words`]). Read off the
     /// whole prompt: a worker's briefing says its task past this road's bound.
     pub recall_words: Option<String>,
+    /// The pane's working directory from the hook payload, when present and
+    /// non-empty. Used to scope second-brain recall to the active repository.
+    pub cwd: Option<PathBuf>,
 }
 
 /// How much of a prompt the knowledge road reads. The words that name a page
@@ -138,10 +142,17 @@ pub fn prompt_submission(envelope: &HookEnvelope) -> Option<PromptSubmission> {
     }
     let session_id = zerocode_core::provider_session::session_in_parsed(envelope.agent, &payload)
         .map(|session| session.id);
-    let prompt = payload.tree()?.get("prompt")?.as_str()?.trim();
+    let tree = payload.tree()?;
+    let prompt = tree.get("prompt")?.as_str()?.trim();
     if prompt.is_empty() {
         return None;
     }
+    let cwd = tree
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
     Some(PromptSubmission {
         event_name: capability.prompt_submit_event.to_string(),
         session_key: session_key(envelope, session_id.as_deref()),
@@ -149,6 +160,7 @@ pub fn prompt_submission(envelope: &HookEnvelope) -> Option<PromptSubmission> {
         prompt: clip_utf8(prompt, MAX_PROMPT_READ_BYTES).to_string(),
         recall_words: zerocode_core::second_brain_related::recall_words(prompt)
             .map(|words| clip_utf8(&words, MAX_PROMPT_READ_BYTES).to_string()),
+        cwd,
     })
 }
 
@@ -466,6 +478,15 @@ mod tests {
         assert_eq!(read.session_key, "claude:session:s-1");
         assert_eq!(read.session_id.as_deref(), Some("s-1"));
         assert_eq!(read.prompt, "훅 다리를 고쳐 줘");
+        assert_eq!(read.cwd, None);
+
+        let mut with_cwd = prompt.clone();
+        with_cwd.payload = r#"{"hook_event_name":"UserPromptSubmit","session_id":"s-1","cwd":" /Users/dev/alpha-app ","prompt":"fix bug"}"#.into();
+        let read_with_cwd = prompt_submission(&with_cwd).expect("a prompt with cwd");
+        assert_eq!(
+            read_with_cwd.cwd.as_deref(),
+            Some(std::path::Path::new("/Users/dev/alpha-app"))
+        );
 
         let mut unidentified = prompt.clone();
         unidentified.payload = r#"{"hook_event_name":"UserPromptSubmit","session_id":"-not-a-session","prompt":"same words"}"#.into();

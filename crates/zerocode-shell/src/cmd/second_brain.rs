@@ -1054,6 +1054,17 @@ impl VaultKnowledge {
         pane_key: &str,
         prompt: &str,
     ) -> Option<String> {
+        self.block_for_in(root, session_key, pane_key, prompt, None)
+    }
+
+    pub(crate) fn block_for_in(
+        &self,
+        root: &Path,
+        session_key: &str,
+        pane_key: &str,
+        prompt: &str,
+        cwd: Option<&Path>,
+    ) -> Option<String> {
         let graph = scanned_graph(root, false);
         let skip: std::collections::HashSet<String> = self
             .shown
@@ -1062,7 +1073,14 @@ impl VaultKnowledge {
             .get(session_key)
             .map(|seen| seen.iter().cloned().collect())
             .unwrap_or_default();
-        let block = zerocode_core::second_brain_related::related_block(&graph, prompt, &skip)?;
+        let active_project =
+            cwd.and_then(zerocode_core::second_brain_related::active_project_from_cwd);
+        let block = zerocode_core::second_brain_related::related_block_for_project(
+            &graph,
+            prompt,
+            &skip,
+            active_project.as_deref(),
+        )?;
         self.remember(session_key, &block.slugs);
         // The published pages those wiki pages cite ride under them: an agent
         // shown the knowledge is shown the page it was written from.
@@ -1117,12 +1135,22 @@ impl VaultKnowledge {
 
 impl zerocode_hookd::PromptKnowledge for VaultKnowledge {
     fn related_block(&self, session_key: &str, pane_key: &str, prompt: &str) -> Option<String> {
+        self.related_block_in(session_key, pane_key, prompt, None)
+    }
+
+    fn related_block_in(
+        &self,
+        session_key: &str,
+        pane_key: &str,
+        prompt: &str,
+        cwd: Option<&Path>,
+    ) -> Option<String> {
         // The SAVED vault, published where every pane reads it; no vault, no
         // block. A path that stopped being a folder is refused the same way
         // the graph view refuses it.
         let vault = crate::hooks::second_brain_vault()?;
         let root = graph_root(vault, None).ok()?;
-        self.block_for(&root, session_key, pane_key, prompt)
+        self.block_for_in(&root, session_key, pane_key, prompt, cwd)
     }
 }
 
