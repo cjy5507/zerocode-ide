@@ -32950,17 +32950,23 @@ mod browser_form_fill {
         }
     }
 
-    fn answer(asked: &[FillEntry], status: impl Fn(&str) -> FillStatus) -> FillPass {
-        FillPass {
-            results: asked
-                .iter()
-                .map(|entry| FillResult {
-                    handle: entry.handle.clone(),
-                    status: status(&entry.handle),
-                    ..FillResult::default()
-                })
-                .collect(),
-            ..FillPass::default()
+    fn answer(
+        asked: &[FillEntry],
+        status: impl Fn(&str) -> FillStatus,
+    ) -> cmd::browser::form::SettledFillPass {
+        cmd::browser::form::SettledFillPass {
+            pass: FillPass {
+                results: asked
+                    .iter()
+                    .map(|entry| FillResult {
+                        handle: entry.handle.clone(),
+                        status: status(&entry.handle),
+                        ..FillResult::default()
+                    })
+                    .collect(),
+                ..FillPass::default()
+            },
+            epoch: String::new(),
         }
     }
 
@@ -32977,7 +32983,7 @@ mod browser_form_fill {
             None,
             Duration::from_millis(BROWSER_FILL_PENDING_MS),
             POLL,
-            move |asked, _| {
+            move |asked, _, _| {
                 log.lock()
                     .unwrap()
                     .push(asked.iter().map(|e| e.handle.clone()).collect());
@@ -33010,7 +33016,7 @@ mod browser_form_fill {
     /// passes or its wait — whichever runs out first.
     #[tokio::test(start_paused = true)]
     async fn a_field_that_never_comes_is_said_once_the_wait_is_spent() {
-        let never = |asked: Vec<FillEntry>, _: Option<String>| async move {
+        let never = |asked: Vec<FillEntry>, _: Option<String>, _: Option<String>| async move {
             Ok(answer(&asked, |_| FillStatus::NotFound))
         };
         let pending = Duration::from_millis(BROWSER_FILL_PENDING_MS);
@@ -33035,7 +33041,7 @@ mod browser_form_fill {
         )
         .await
         .expect("answered");
-        assert_eq!(slow.passes, 3, "the wait ran out first: 0, 1 and 2 s");
+        assert_eq!(slow.passes, 2, "the wait ran out first: 0 and 1 s");
         assert!(began.elapsed() <= pending);
         assert!(!slow.all_took());
     }
@@ -33048,7 +33054,7 @@ mod browser_form_fill {
             None,
             Duration::from_millis(BROWSER_FILL_PENDING_MS),
             POLL,
-            |_, _| async { Err(cmd::browser::PAGE_TIMED_OUT.to_string()) },
+            |_, _, _| async { Err(cmd::browser::PAGE_TIMED_OUT.to_string()) },
         )
         .await;
         assert_eq!(refused, Err(cmd::browser::PAGE_TIMED_OUT.to_string()));
@@ -33179,7 +33185,7 @@ mod browser_form_fill {
             Some("9:read".into()),
             Duration::from_millis(BROWSER_FILL_PENDING_MS),
             POLL,
-            move |asked, expect| {
+            move |asked, expect, _| {
                 let first = seen.lock().unwrap().is_empty();
                 seen.lock().unwrap().push(expect);
                 async move {
@@ -33205,11 +33211,14 @@ mod browser_form_fill {
             Some("9:read".into()),
             Duration::from_millis(BROWSER_FILL_PENDING_MS),
             POLL,
-            |_, _| async {
-                Ok(FillPass {
-                    stale: true,
-                    fingerprint: "12:other".into(),
-                    ..FillPass::default()
+            |_, _, _| async {
+                Ok(cmd::browser::form::SettledFillPass {
+                    pass: FillPass {
+                        stale: true,
+                        fingerprint: "12:other".into(),
+                        ..FillPass::default()
+                    },
+                    epoch: String::new(),
                 })
             },
         )
@@ -33250,7 +33259,10 @@ mod browser_form_fill {
     async fn pass_through(
         first: cmd::browser::form::FillWritten,
         ending: zerocode_core::agent_browser::Settle,
-    ) -> (Result<FillPass, String>, Vec<String>) {
+    ) -> (
+        Result<cmd::browser::form::SettledFillPass, String>,
+        Vec<String>,
+    ) {
         let log: Arc<Mutex<Vec<String>>> = Arc::default();
         let (on_write, on_settle, on_read) = (log.clone(), log.clone(), log.clone());
         let pass = cmd::browser::form::settled_pass(
@@ -33290,7 +33302,7 @@ mod browser_form_fill {
             ],
             "{log:?}"
         );
-        assert_eq!(pass.expect("a pass").moving, Some(false));
+        assert_eq!(pass.expect("a pass").pass.moving, Some(false));
     }
 
     /// A pass that wrote nothing has nothing to wait for.
@@ -33303,7 +33315,11 @@ mod browser_form_fill {
             ["write", r##"read 1760000000000 [{"handle":"#a"}]"##],
             "{log:?}"
         );
-        assert_eq!(pass.expect("a pass").moving, None, "no settle was heard");
+        assert_eq!(
+            pass.expect("a pass").pass.moving,
+            None,
+            "no settle was heard"
+        );
     }
 
     /// A form that is not the one read is answered at once: nothing was
@@ -33316,7 +33332,7 @@ mod browser_form_fill {
         first.fingerprint = "12:other".into();
         let (pass, log) = pass_through(first, Settle::Ready).await;
         assert_eq!(log, ["write"], "{log:?}");
-        let pass = pass.expect("a pass");
+        let pass = pass.expect("a pass").pass;
         assert!(pass.stale && pass.fingerprint == "12:other", "{pass:?}");
     }
 
@@ -33327,7 +33343,7 @@ mod browser_form_fill {
         use zerocode_core::agent_browser::Settle;
         for ending in [Settle::NotReady, Settle::Invalidated] {
             let (pass, _) = pass_through(written(true), ending).await;
-            assert_eq!(pass.expect("a pass").moving, Some(true), "{ending:?}");
+            assert_eq!(pass.expect("a pass").pass.moving, Some(true), "{ending:?}");
         }
     }
 
@@ -33615,6 +33631,130 @@ mod browser_form_fill {
             !plain.contains("const zcFormFields") && !plain.contains("const zcFill"),
             "an eval that reads no form carries none of it"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fill_passes_does_not_start_second_write_when_budget_expires_during_poll() {
+        let calls: Arc<Mutex<usize>> = Arc::default();
+        let calls_seen = calls.clone();
+        let report = cmd::browser::form::fill_passes(
+            vec![entry("#a"), entry("#b")],
+            None,
+            Duration::from_millis(1_000),
+            Duration::from_millis(250),
+            move |asked, _, _| {
+                let calls = calls_seen.clone();
+                async move {
+                    *calls.lock().unwrap() += 1;
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    Ok(answer(&asked, |handle| {
+                        if handle == "#a" {
+                            FillStatus::Set
+                        } else {
+                            FillStatus::NotFound
+                        }
+                    }))
+                }
+            },
+        )
+        .await
+        .expect("answered");
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert!(!report.stale);
+        assert_eq!(report.results[0].handle, "#a");
+        assert_eq!(report.results[0].status, FillStatus::Set);
+        assert_eq!(report.results[1].handle, "#b");
+        assert_eq!(report.results[1].status, FillStatus::NotFound);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fill_passes_carries_first_epoch_and_marks_replaced_without_stale_on_document_change() {
+        use crate::browser_workspace::{Dispatch, Mode, Workspaces};
+        let calls: Arc<Mutex<usize>> = Arc::default();
+        let calls_seen = calls.clone();
+        let report = cmd::browser::form::fill_passes(
+            vec![entry("#a"), entry("#b")],
+            None,
+            Duration::from_millis(BROWSER_FILL_PENDING_MS),
+            POLL,
+            move |asked, _, expect_epoch| {
+                let calls = calls_seen.clone();
+                async move {
+                    let pass_num = {
+                        let mut count = calls.lock().unwrap();
+                        *count += 1;
+                        *count
+                    };
+                    if pass_num == 1 {
+                        assert_eq!(expect_epoch, None);
+                        let mut out = answer(&asked, |handle| {
+                            if handle == "#a" {
+                                FillStatus::Set
+                            } else {
+                                FillStatus::NotFound
+                            }
+                        });
+                        out.epoch = "epoch-1".into();
+                        Ok(out)
+                    } else {
+                        assert_eq!(expect_epoch.as_deref(), Some("epoch-1"));
+                        Ok(cmd::browser::form::SettledFillPass {
+                            pass: FillPass {
+                                results: asked
+                                    .iter()
+                                    .map(|item| FillResult {
+                                        handle: item.handle.clone(),
+                                        status: FillStatus::Replaced,
+                                        ..FillResult::default()
+                                    })
+                                    .collect(),
+                                stale: false,
+                                ..FillPass::default()
+                            },
+                            epoch: "epoch-1".into(),
+                        })
+                    }
+                }
+            },
+        )
+        .await
+        .expect("answered");
+        assert_eq!(*calls.lock().unwrap(), 2);
+        assert!(!report.stale);
+        assert_eq!(report.results[0].status, FillStatus::Set);
+        assert_eq!(report.results[1].status, FillStatus::Replaced);
+
+        let workspaces = Workspaces::default();
+        for label in ["browser-1", "browser-2"] {
+            workspaces.register(label, Some("term-1"), false).unwrap();
+            let revision = workspaces.snapshot(label).unwrap().unwrap().revision;
+            workspaces
+                .begin_at(label, Some("term-1"), "read", Some(revision))
+                .unwrap()
+                .unwrap()
+                .finish_observation()
+                .unwrap();
+        }
+        let revision = workspaces.snapshot("browser-1").unwrap().unwrap().revision;
+        let operation = workspaces
+            .begin_at("browser-1", Some("term-1"), "fill", Some(revision))
+            .unwrap()
+            .unwrap();
+        let actor = workspaces
+            .begin_actor_target(Some("term-1"), "fill", Some("browser-1"))
+            .unwrap()
+            .unwrap();
+        let mut dispatched = Dispatch::Uncertain;
+        let _ = fill_answer(&mut dispatched, "browser-1", &report);
+        assert_eq!(dispatched, Dispatch::Uncertain);
+        operation.settle(dispatched);
+        actor.settle(dispatched);
+        for label in ["browser-1", "browser-2"] {
+            assert_eq!(
+                workspaces.snapshot(label).unwrap().unwrap().mode,
+                Mode::Paused
+            );
+        }
     }
 }
 
