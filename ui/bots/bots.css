@@ -501,7 +501,7 @@ body {
   background: transparent;
   color: var(--ink-glyph);
   cursor: pointer;
-  opacity: 0;
+  opacity: 0.55;
   transition:
     opacity var(--motion-fast) var(--ease-standard),
     color var(--motion-fast) var(--ease-standard),
@@ -512,7 +512,9 @@ body {
 .bots-rail-row:hover .bots-row-delete,
 .bots-rail-row:focus-within .bots-row-delete,
 .bots-rail-row:has(.bots-channel-btn[aria-selected="true"]) .bots-row-delete,
-.bots-row-delete:focus-visible {
+.bots-row-delete:hover,
+.bots-row-delete:focus-visible,
+.bots-row-delete.is-active {
   opacity: 1;
 }
 
@@ -2308,6 +2310,16 @@ h3.bots-md-h {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.bots-clear-error {
+  color: var(--signal-halt);
+  margin: 0;
+  font: var(--type-label-12);
+}
+
+.bots-clear-error[hidden] {
+  display: none;
 }
 
 .bots-routine-meta {

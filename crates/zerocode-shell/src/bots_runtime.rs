@@ -396,6 +396,8 @@ pub(crate) struct BotsRelayContinueResponse {
     pub(crate) peer_replies: Vec<ChannelMessage>,
     pub(crate) pending_relay: Option<PendingRelaySummary>,
     pub(crate) discarded_relay_peers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) skipped_mentions: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -587,6 +589,8 @@ struct BotsRuntimeState {
     approval_waiters: HashMap<String, mpsc::Sender<ApprovalReply>>,
     /// The stop signal of every turn that is running, by room and bot.
     turn_cancels: HashMap<(String, String), TurnCancel>,
+    /// Active (running) wire session IDs per bot, so user Stop can terminate a live CLI immediately.
+    active_wire_sessions: HashMap<String, Vec<u64>>,
     /// Active 2-wave parallel discussions by `channel_id`, and their shared stop signal.
     active_discussions: HashMap<String, TurnCancel>,
     last_emit_ms: HashMap<(String, String), i64>,
@@ -783,6 +787,52 @@ impl BotsRuntime {
 
     pub(crate) fn evict_warm_for_bot(&self, bot_id: &str) -> Vec<u64> {
         self.lock_warm_pool().evict_where(|k| k.bot_id == bot_id)
+    }
+
+    pub(crate) fn register_active_wire(&self, bot_id: &str, session_id: u64) {
+        let mut state = self.lock_state();
+        let list = state
+            .active_wire_sessions
+            .entry(bot_id.to_string())
+            .or_default();
+        if !list.contains(&session_id) {
+            list.push(session_id);
+        }
+    }
+
+    pub(crate) fn unregister_active_wire(&self, bot_id: &str, session_id: u64) {
+        let mut state = self.lock_state();
+        if let Some(list) = state.active_wire_sessions.get_mut(bot_id) {
+            list.retain(|id| *id != session_id);
+            if list.is_empty() {
+                state.active_wire_sessions.remove(bot_id);
+            }
+        }
+    }
+
+    pub(crate) fn take_active_wires_for_bot(&self, bot_id: &str) -> Vec<u64> {
+        self.lock_state()
+            .active_wire_sessions
+            .remove(bot_id)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn stop_session_ids_for_bot(&self, bot_id: &str) -> Vec<u64> {
+        let mut ids = self.evict_warm_for_bot(bot_id);
+        for id in self.take_active_wires_for_bot(bot_id) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    pub(crate) fn turn_channels_snapshot(&self) -> HashMap<String, String> {
+        self.lock_state()
+            .active_turns
+            .iter()
+            .map(|(bot_id, turn)| (bot_id.clone(), turn.channel_id.clone()))
+            .collect()
     }
 
     pub(crate) fn evict_warm_for_channel(&self, channel_id: &str) -> Vec<u64> {
@@ -1342,8 +1392,57 @@ impl BotsRuntime {
                     response.discarded_relay_peers = window.pending.peer_ids();
                     break;
                 }
-                Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted)) => break,
-                Ok(RelayDecision::Deny(_)) | Err(_) => {
+                Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted)) => {
+                    if hop.role.is_none() {
+                        response
+                            .skipped_mentions
+                            .push((hop.bot_id, "relay chain not active".to_string()));
+                    }
+                    while let Some(rest) = window.pending.hops.pop_front() {
+                        if rest.role.is_none() && rest.bot_id != rest.triggered_by_bot_id {
+                            response
+                                .skipped_mentions
+                                .push((rest.bot_id, "relay chain not active".to_string()));
+                        }
+                    }
+                    break;
+                }
+                Ok(RelayDecision::Deny(reason)) => {
+                    if hop.role.is_none() {
+                        let detail = match reason {
+                            RelayDenyReason::SelfReply => "cannot reply to self",
+                            RelayDenyReason::MessageTooLong => "message exceeds peer relay limit",
+                            RelayDenyReason::NonBotSpeaker => "non-bot speaker",
+                            RelayDenyReason::BudgetExhausted => "relay budget exhausted",
+                            RelayDenyReason::DeadlineExpired => "relay deadline expired",
+                            RelayDenyReason::ChainNotStarted => "relay chain not active",
+                        };
+                        response
+                            .skipped_mentions
+                            .push((hop.bot_id.clone(), detail.to_string()));
+                    }
+                    // A share the plan handed a member that could not start is a failed share, and a result
+                    // the chair could not begin is a failed result: each is said in the room, never lost from it.
+                    if matches!(
+                        hop.role,
+                        Some(DiscussionRole::Assigned { .. } | DiscussionRole::Report)
+                    ) {
+                        let grant = RelayGrant {
+                            system_hint: None,
+                            deadline_ms: 0,
+                            admitted: false,
+                        };
+                        if let Some(message) = run_hop(&saved, bot, &hop, grant) {
+                            response.peer_replies.push(message);
+                        }
+                    }
+                }
+                Err(err) => {
+                    if hop.role.is_none() {
+                        response
+                            .skipped_mentions
+                            .push((hop.bot_id.clone(), err.into_message()));
+                    }
                     // A share the plan handed a member that could not start is a failed share, and a result
                     // the chair could not begin is a failed result: each is said in the room, never lost from it.
                     if matches!(
@@ -2093,7 +2192,6 @@ impl BotsRuntime {
                 .filter(|card| card.channel_id == channel_id && card.status == "pending")
                 .count(),
             relay_active: state.running_relays.contains_key(channel_id)
-                || state.pending_relays.contains_key(channel_id)
                 || state.active_discussions.contains_key(channel_id),
             queued_count: state.human_queue.as_ref().map_or(0, |queue| {
                 queue
@@ -2153,6 +2251,7 @@ impl BotsRuntime {
     pub(crate) fn clear_channel_runtime(&self, channel_id: &str) {
         let mut state = self.lock_state();
         state.relays.remove(channel_id);
+        state.pending_relays.remove(channel_id);
         state
             .approvals
             .retain(|card| !(card.channel_id == channel_id && card.status != "pending"));
@@ -2464,16 +2563,13 @@ pub(crate) fn relay_hops_from_mentions(
 /// Never scans the bot's own reply text so a bot mentioning another bot
 /// never spawns unsolicited peer turns.
 pub(crate) fn peer_hops_after_reply(
-    room_discusses: bool,
+    _room_discusses: bool,
     person_text: &str,
     _reply: &str,
     bots: &[BotSpec],
     speaker_id: &str,
     reply_to_seq: u64,
 ) -> VecDeque<PendingRelayHop> {
-    if room_discusses {
-        return VecDeque::new();
-    }
     relay_hops_from_mentions(person_text, bots, speaker_id, reply_to_seq)
 }
 

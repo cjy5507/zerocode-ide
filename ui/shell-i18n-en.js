@@ -8815,6 +8815,7 @@ registerI18nCatalog("en", {
     "bots.roomDeleteBlockedQueued": "{{count}} queued message(s)",
     "bots.roomDeleteBlockedRoutines": "{{count}} linked routine(s)",
     "bots.roomDeleteBlockedQueueUnavailable": "Unable to verify queue state right now",
+    "bots.roomDeleteBlockedRoutinesUnavailable": "Unable to verify routine state right now",
     "bots.sectionBasic": "Basics",
     "bots.sectionConnection": "Connection · Model",
     "bots.sectionSoul": "Soul · Role",
