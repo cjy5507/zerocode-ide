@@ -27,6 +27,16 @@ pub const START_TIPS: [(&str, &str); 4] = [
     (super::keymap::KEY_SHORTCUTS, "shortcuts"),
 ];
 
+/// The words under an `AskUserQuestion` question, one per key — Claude Code
+/// 2.1.345's (t-174220 명세 H9). [`super::question::tips`] lays them out.
+pub const QUESTION_NAVIGATE: &str = "↑/↓ to navigate";
+pub const QUESTION_SWITCH: &str = "←/→ to switch";
+pub const QUESTION_SELECT: &str = "enter to select";
+pub const QUESTION_TOGGLE: &str = "space to toggle";
+pub const QUESTION_SUBMIT: &str = "enter to submit";
+pub const QUESTION_CONFIRM: &str = "enter to confirm";
+pub const QUESTION_CANCEL: &str = "esc to cancel";
+
 pub const SHORTCUTS_TITLE: &str = "Keyboard shortcuts";
 pub const SHORTCUTS_RESIZE: &str = "… resize to see all";
 pub const SHORTCUTS_COMPOSE: &str = "Compose";

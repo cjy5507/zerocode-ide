@@ -2418,15 +2418,15 @@ fn the_multi_select_question_carries_codex_checkboxes() {
     let plain: Vec<String> = view.lines(120, 40).iter().map(Line::plain).collect();
     assert_eq!(plain[5], "  1. [x] fmt            rustfmt --check.");
     assert_eq!(plain[6], "› 2. [x] clippy         No warnings.");
-    assert_eq!(view.answers(), vec!["fmt".to_string(), "clippy".to_string()]);
+    assert_eq!(view.standing_answer(), Some(vec!["fmt".to_string(), "clippy".to_string()]));
 
     // 하나를 끄면 남은 하나가 답이다.
     view.toggle();
-    assert_eq!(view.standing_answer(""), Some(vec!["fmt".to_string()]));
+    assert_eq!(view.standing_answer(), Some(vec!["fmt".to_string()]));
     // 다 끄면 답이 없다 — Submit 줄의 Enter 는 아무것도 보내지 않는다.
     view.up();
     view.toggle();
-    assert_eq!(view.standing_answer(""), None, "켠 상자가 없으면 답도 없다");
+    assert_eq!(view.standing_answer(), None, "켠 상자가 없으면 답도 없다");
 }
 
 /// 프레임 한 장을 조립하는 값.

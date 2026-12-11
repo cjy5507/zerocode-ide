@@ -895,6 +895,9 @@ fn stop_view(label: &str) -> Picker {
     }
 }
 
+/// The tips under the line typed to an agent.
+const MESSAGE_TIPS: &[Tip] = &[Tip::highlighted("enter to send"), Tip::new("esc to return")];
+
 fn message_question(label: &str) -> Question {
     Question {
         progress: format!("Message to {}", clean(label)),
@@ -906,10 +909,8 @@ fn message_question(label: &str) -> Question {
         other_input: false,
         draft: String::new(),
         next_row: None,
-        tips: vec![
-            Tip::highlighted("enter to send"),
-            Tip::new("esc to return"),
-        ],
+        own_answer: None,
+        tips: MESSAGE_TIPS,
         call: super::view::QuestionCall::default(),
     }
 }

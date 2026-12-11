@@ -551,13 +551,23 @@ impl Composer {
         true
     }
 
-    /// 제출 — 본문과 이미지 첨부를 꺼내고 텍스트는 히스토리에 남긴다.
-    pub fn submit(&mut self) -> Submission {
+    /// The draft out — its text and attachments — leaving the composer
+    /// empty and the history as it was: text set aside, not sent.
+    pub fn take_draft(&mut self) -> Submission {
         let text = std::mem::take(&mut self.text);
         let images = std::mem::take(&mut self.images);
         self.cursor = 0;
         self.browsing = None;
-        let trimmed = text.trim();
+        Submission {
+            text,
+            image_paths: images.into_iter().map(|image| image.path).collect(),
+        }
+    }
+
+    /// 제출 — 본문과 이미지 첨부를 꺼내고 텍스트는 히스토리에 남긴다.
+    pub fn submit(&mut self) -> Submission {
+        let submission = self.take_draft();
+        let trimmed = submission.text.trim();
         if !trimmed.is_empty() {
             self.push_history(trimmed);
             if let Some(history) = &self.history_file {
@@ -569,10 +579,7 @@ impl Composer {
                 }
             }
         }
-        Submission {
-            text,
-            image_paths: images.into_iter().map(|image| image.path).collect(),
-        }
+        submission
     }
 
     /// 이전 제출로. 히스토리 끝이면 아무것도 하지 않는다.

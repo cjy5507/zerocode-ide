@@ -34,6 +34,7 @@
 
 use runtime::message_stream::{QuestionOption, QuestionStep, UserQuestionPrompt};
 
+use super::strings;
 use super::view::{PickerRow, Question, QuestionCall, QuestionTab, Tip};
 
 const OTHER_OPTION_LABEL: &str = "None of the above";
@@ -128,28 +129,44 @@ pub fn rows(options: &[QuestionOption]) -> Vec<PickerRow> {
     rows
 }
 
-/// 푸터 힌트. 문법은 codex `footer_tips()` — 지금 눌러야 할 키 하나만
-/// 강조하고(`FooterTip::highlighted`) 나머지는 dim 이다. 글은 Claude Code
-/// 의 것이다(t-174220 명세 H9).
-#[must_use]
-pub fn tips(has_options: bool, multi_select: bool) -> Vec<Tip> {
-    step_tips(has_options, multi_select, false)
+/// Where the cursor stands on a question, for the row of tips under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TipsFor {
+    /// A single-select option, or the `Submit` tab; `switch` when ←/→ move
+    /// between the call's questions.
+    Select { switch: bool },
+    /// A multi-select option.
+    Toggle { switch: bool },
+    /// The own-answer row, its input open.
+    OwnAnswer,
+    /// A multi-select question's `Next` row.
+    Next,
+    /// A question with no options: the composer takes the answer.
+    Freeform,
 }
 
-/// [`tips`] for a question of a call; `switch` when ←/→ move between its
-/// questions.
+/// 푸터 힌트. 문법은 codex `footer_tips()` — 지금 눌러야 할 키 하나만
+/// 강조하고(`FooterTip::highlighted`) 나머지는 dim 이다. 글은 Claude Code
+/// 의 것이다(t-174220 명세 H9). Every row a question shows is one of these
+/// constants, so no frame builds one.
 #[must_use]
-pub fn step_tips(has_options: bool, multi_select: bool, switch: bool) -> Vec<Tip> {
-    if !has_options {
-        return vec![Tip::highlighted("enter to submit"), Tip::new("esc to cancel")];
+pub fn tips(at: TipsFor) -> &'static [Tip] {
+    const NAVIGATE: Tip = Tip::new(strings::QUESTION_NAVIGATE);
+    const SWITCH: Tip = Tip::new(strings::QUESTION_SWITCH);
+    const SELECT: Tip = Tip::highlighted(strings::QUESTION_SELECT);
+    const TOGGLE: Tip = Tip::highlighted(strings::QUESTION_TOGGLE);
+    const SUBMIT: Tip = Tip::highlighted(strings::QUESTION_SUBMIT);
+    const CONFIRM: Tip = Tip::highlighted(strings::QUESTION_CONFIRM);
+    const CANCEL: Tip = Tip::new(strings::QUESTION_CANCEL);
+    match at {
+        TipsFor::Select { switch: false } => &[NAVIGATE, SELECT, CANCEL],
+        TipsFor::Select { switch: true } => &[NAVIGATE, SWITCH, SELECT, CANCEL],
+        TipsFor::Toggle { switch: false } => &[NAVIGATE, TOGGLE, CANCEL],
+        TipsFor::Toggle { switch: true } => &[NAVIGATE, SWITCH, TOGGLE, CANCEL],
+        TipsFor::OwnAnswer => &[NAVIGATE, SUBMIT, CANCEL],
+        TipsFor::Next => &[NAVIGATE, CONFIRM, CANCEL],
+        TipsFor::Freeform => &[SUBMIT, CANCEL],
     }
-    let mut out = vec![Tip::new("↑/↓ to navigate")];
-    if switch {
-        out.push(Tip::new("←/→ to switch"));
-    }
-    out.push(Tip::highlighted(if multi_select { "space to toggle" } else { "enter to select" }));
-    out.push(Tip::new("esc to cancel"));
-    out
 }
 
 /// 파킹할 질문의 화면 — 전에 준 답이 있으면 그 답이 고른 채로 선다(명세
@@ -175,7 +192,7 @@ pub fn view(prompt: &UserQuestionPrompt) -> Question {
         .and_then(|step| step.drafts.get(step.index))
         .filter(|draft| !draft.trim().is_empty())
         .cloned()
-        .unwrap_or(typed);
+        .unwrap_or_else(|| typed.clone());
     let selected = answer
         .as_ref()
         .filter(|_| !multi_select)
@@ -208,10 +225,17 @@ pub fn view(prompt: &UserQuestionPrompt) -> Question {
         other_index: has_options.then_some(prompt.options.len()),
         other_input: false,
         draft,
+        // What a multi-select question was answered in its own words is
+        // the part of its answer no option carries.
+        own_answer: (multi_select && !typed.is_empty()).then_some(typed),
         next_row: multi_select.then_some(if step.is_some() { "Next" } else { "Submit" }),
         rows,
         selected,
-        tips: step_tips(has_options, multi_select, moves),
+        tips: tips(match (has_options, multi_select) {
+            (false, _) => TipsFor::Freeform,
+            (true, true) => TipsFor::Toggle { switch: moves },
+            (true, false) => TipsFor::Select { switch: moves },
+        }),
         call: QuestionCall {
             tabs: step.map(|step| tabs(step, &prompt.question)).unwrap_or_default(),
             index: step.map_or(0, |step| step.index),
@@ -232,7 +256,7 @@ pub fn view(prompt: &UserQuestionPrompt) -> Question {
 
 #[cfg(test)]
 mod tests {
-    use super::{progress, rows, tips, view};
+    use super::{progress, rows, tips, view, TipsFor};
     use runtime::message_stream::{BlockId, QuestionOption, UserQuestionPrompt};
 
     fn prompt(options: Vec<QuestionOption>, multi: bool) -> UserQuestionPrompt {
@@ -295,15 +319,18 @@ mod tests {
     /// where they move between questions.
     #[test]
     fn the_tips_are_claude_codes() {
-        let words = |tips: Vec<super::Tip>| tips.into_iter().map(|tip| tip.text).collect::<Vec<_>>();
-        assert_eq!(words(tips(true, false)), ["↑/↓ to navigate", "enter to select", "esc to cancel"]);
-        assert_eq!(words(tips(true, true)), ["↑/↓ to navigate", "space to toggle", "esc to cancel"]);
+        let words = |at: TipsFor| tips(at).iter().map(|tip| tip.text).collect::<Vec<_>>();
+        let select = TipsFor::Select { switch: false };
+        assert_eq!(words(select), ["↑/↓ to navigate", "enter to select", "esc to cancel"]);
+        assert_eq!(words(TipsFor::Toggle { switch: false }), ["↑/↓ to navigate", "space to toggle", "esc to cancel"]);
         assert_eq!(
-            words(super::step_tips(true, false, true)),
+            words(TipsFor::Select { switch: true }),
             ["↑/↓ to navigate", "←/→ to switch", "enter to select", "esc to cancel"]
         );
-        assert!(tips(true, false)[1].highlight, "the select key is the lit one");
-        assert!(!tips(true, false)[0].highlight);
+        assert_eq!(words(TipsFor::OwnAnswer), ["↑/↓ to navigate", "enter to submit", "esc to cancel"]);
+        assert_eq!(words(TipsFor::Next), ["↑/↓ to navigate", "enter to confirm", "esc to cancel"]);
+        assert!(tips(select)[1].highlight, "the select key is the lit one");
+        assert!(!tips(select)[0].highlight);
     }
 
     #[test]
@@ -314,7 +341,7 @@ mod tests {
         ));
         assert!(view.is_multi());
         assert_eq!(view.checked, vec![false, false]);
-        assert_eq!(view.standing_answer(""), None, "켠 상자가 없으면 답도 없다");
+        assert_eq!(view.standing_answer(), None, "켠 상자가 없으면 답도 없다");
     }
 
     #[test]
@@ -323,7 +350,7 @@ mod tests {
         assert!(view.is_freeform());
         assert!(!view.is_multi());
         assert_eq!(
-            view.tips.iter().map(|tip| tip.text.as_str()).collect::<Vec<_>>(),
+            view.tips.iter().map(|tip| tip.text).collect::<Vec<_>>(),
             vec!["enter to submit", "esc to cancel"]
         );
     }

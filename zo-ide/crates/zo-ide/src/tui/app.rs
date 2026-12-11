@@ -730,6 +730,10 @@ struct Ui {
     /// Keys typed after a question moved to another of its call and before
     /// that one arrived (t-174220): they belong to it, not to the turn.
     moving_keys: Option<Vec<KeyEvent>>,
+    /// What the composer held when a question arrived: set aside so the
+    /// question's own-answer input starts empty, given back when the
+    /// question ends (검수 4).
+    question_aside: Option<Submission>,
     /// Active mutually exclusive viewport overlay (`Ctrl+T`, `/model`, `/resume`, etc.).
     overlay: Option<ViewportOverlay>,
     recent_models: Vec<String>,
@@ -5020,6 +5024,10 @@ impl Ui {
     fn parked_key(&mut self, key: KeyEvent) {
         if self.parked_question().is_some() {
             self.question_key(key);
+            // Over, not moved on to another question of its call.
+            if self.parked.is_none() && self.moving_keys.is_none() {
+                self.give_back_question_aside();
+            }
             return;
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -5147,10 +5155,10 @@ impl Ui {
             return;
         };
         match key.code {
-            KeyCode::Up => question.call.review = Some(0),
-            KeyCode::Down => question.call.review = Some(1),
-            KeyCode::Left | KeyCode::BackTab => question.call.review = None,
-            KeyCode::Enter if question.call.review == Some(1) => self.decline_question(),
+            KeyCode::Up => question.call.review = Some(view::ReviewRow::Submit),
+            KeyCode::Down => question.call.review = Some(view::ReviewRow::Cancel),
+            KeyCode::Left | KeyCode::BackTab => question.close_review(),
+            KeyCode::Enter if question.call.review == Some(view::ReviewRow::Cancel) => self.decline_question(),
             KeyCode::Enter => {
                 if question.call.moves {
                     self.move_question(None);
@@ -5173,13 +5181,25 @@ impl Ui {
             return;
         }
         let index = question.call.index;
-        if forward && index + 1 == question.call.tabs.len() {
-            question.call.answer = question.standing_answer(&question.draft);
-            question.open_review();
-        } else if forward {
-            self.move_question(Some(index + 1));
+        if forward {
+            question.call.answer = question.standing_answer();
+            self.next_question();
         } else if index > 0 {
             self.move_question(Some(index - 1));
+        }
+    }
+
+    /// On from this question: to the next one, or from the last to the
+    /// `Submit` tab (명세 K1 · T7).
+    fn next_question(&mut self) {
+        let Some(question) = self.parked_question_mut() else {
+            return;
+        };
+        let index = question.call.index;
+        if index + 1 == question.call.tabs.len() {
+            question.open_review();
+        } else {
+            self.move_question(Some(index + 1));
         }
     }
 
@@ -5210,7 +5230,9 @@ impl Ui {
                     return;
                 };
                 if question.is_multi() {
-                    // Claude Code goes on to the Next row (명세 K8).
+                    // Claude Code goes on to the Next row (명세 K8). The text
+                    // sent is answered with the boxes; one left is not (T10).
+                    question.own_answer = (!typed.is_empty()).then(|| typed.clone());
                     question.draft = typed;
                     question.down();
                     self.composer.clear();
@@ -5224,9 +5246,25 @@ impl Ui {
                 let _ = self.composer.submit();
                 self.answer_question(vec![typed]);
             }
-            _ => {
-                let _ = self.idle_key(key);
-            }
+            _ => self.question_text_key(key),
+        }
+    }
+
+    /// A key of the answer typed into a question: a letter, or one that edits
+    /// the line (←/→ · Home/End · Backspace/Delete · Ctrl+A/E/U/K/W). None of
+    /// zo's shortcuts reads it — `?` is a letter here, and Ctrl+D quits
+    /// nothing (검수 5 · 명세 K5).
+    fn question_text_key(&mut self, key: KeyEvent) {
+        let edits = match key.code {
+            KeyCode::Char(ch) if key.modifiers.contains(KeyModifiers::CONTROL) => matches!(ch, 'a' | 'e' | 'u' | 'k' | 'w'),
+            KeyCode::Char(_) => !key.modifiers.intersects(
+                KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
+            ),
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End | KeyCode::Backspace | KeyCode::Delete => true,
+            _ => false,
+        };
+        if edits {
+            let _ = self.composer_key(key);
         }
     }
 
@@ -5286,7 +5324,7 @@ impl Ui {
             }
         }
         if type_into_other {
-            let _ = self.idle_key(key);
+            self.question_text_key(key);
         } else if next {
             self.next_row();
         } else if let Some(answers) = confirm {
@@ -5301,7 +5339,7 @@ impl Ui {
         let Some(question) = self.parked_question_mut() else {
             return;
         };
-        let answer = question.standing_answer(&question.draft);
+        let answer = question.standing_answer();
         if question.call.tabs.is_empty() || !question.call.moves {
             if let Some(answer) = answer {
                 self.answer_question(answer);
@@ -5309,12 +5347,7 @@ impl Ui {
             return;
         }
         question.call.answer = answer;
-        let index = question.call.index;
-        if index + 1 == question.call.tabs.len() {
-            question.open_review();
-        } else {
-            self.move_question(Some(index + 1));
-        }
+        self.next_question();
     }
 
     /// 오버레이가 고른 답으로 질문을 닫는다. codex 도 여기서 화면을 접고
@@ -5334,11 +5367,8 @@ impl Ui {
             return;
         }
         question.call.answer = Some(answers.clone());
-        let index = question.call.index;
-        if index + 1 == question.call.tabs.len() {
-            question.open_review();
-        } else if question.call.moves {
-            self.move_question(Some(index + 1));
+        if question.call.moves || question.call.index + 1 == question.call.tabs.len() {
+            self.next_question();
         } else {
             self.send_question_answers(answers);
         }
@@ -5358,7 +5388,7 @@ impl Ui {
                     self.composer.clear();
                 }
                 if question.is_multi() {
-                    question.call.answer = question.standing_answer(&question.draft);
+                    question.call.answer = question.standing_answer();
                 }
                 events::retire_prompt(prompt_id, ResolvedBy::Pane);
                 let rows = to.is_none().then(|| question.call.rows());
@@ -5559,24 +5589,30 @@ impl Ui {
                 ParkedScreen::Question(Box::new(question::view(question)))
             }
         };
+        // The composer is the question's own-answer input: what the person
+        // was typing waits aside until the question ends (검수 4).
         let question = matches!(prompt, PendingPrompt::Question(_));
+        if question && self.question_aside.is_none() && (!self.composer.is_empty() || self.composer.has_images()) {
+            self.question_aside = Some(self.composer.take_draft());
+        }
         self.parked = Some(Parked {
             prompt,
             screen,
             prompt_id: None,
         });
-        // The question a move named is here: the keys typed on the way are its.
-        if let Some(held) = self.moving_keys.take().filter(|_| question) {
-            for key in held {
-                // A key that moved again holds the rest for the next question.
-                if self.parked.is_none() {
-                    if let Some(again) = self.moving_keys.as_mut() {
-                        again.push(key);
-                        continue;
-                    }
-                }
-                self.parked_key(key);
-            }
+    }
+
+    /// Give back what the composer held when the question arrived, above
+    /// what the question left there — the texts Esc hands back (검수 4).
+    fn give_back_question_aside(&mut self) {
+        let Some(aside) = self.question_aside.take() else {
+            return;
+        };
+        let left = self.composer.take_draft().text;
+        self.composer.restore_submission(aside);
+        if !left.is_empty() {
+            self.composer.insert_str("\n");
+            self.composer.insert_str(&left);
         }
     }
 
@@ -7116,6 +7152,7 @@ impl App {
                 active_effort: None,
                 parked: None,
                 moving_keys: None,
+                question_aside: None,
                 recent_models: Vec::new(),
                 helper_model: session.helper_model(),
                 advisor_model: session.advisor_model(),
@@ -9096,6 +9133,7 @@ impl App {
                     if let Some(parked) = ui.parked.take() {
                         let resolved = events::resolve_pending(parked.prompt, &answer);
                         events::retire_prompt(parked.prompt_id, if resolved { ResolvedBy::Ide } else { ResolvedBy::Dismissed });
+                        ui.give_back_question_aside();
                         ui.note(SystemLevel::Info, "answered in the IDE");
                         ui.draw_with_queue(|| block_rx.len());
                         last_draw = Instant::now();
@@ -9246,6 +9284,7 @@ impl App {
             parked.prompt.dismiss();
         }
         ui.moving_keys = None;
+        ui.give_back_question_aside();
         let cancelled = turn_scaffold.cancelled();
         // Esc and pane closure are normal interactive shutdown, while a
         // terminal budget/schema restriction remains a failure.
@@ -9515,11 +9554,30 @@ impl App {
 /// 하위 에이전트 보고 셀의 호출 id — 묶임 판정에 안 쓰이는 자리표다.
 impl Ui {
     /// 방금 파킹된 프롬프트에 채널의 `prompt_id` 를 얹는다(이미 있으면 그대로).
+    ///
+    /// Only then does the question a move named take the keys typed on the
+    /// way: one that moves on, sends or declines takes it down in the window
+    /// as well (검수 3). Anything else parked drops them.
     fn tag_parked(&mut self, published: Option<u64>) {
-        if let (Some(parked), Some(id)) = (self.parked.as_mut(), published) {
-            if parked.prompt_id.is_none() {
-                parked.prompt_id = Some(id);
+        let Some(parked) = self.parked.as_mut() else {
+            return;
+        };
+        if parked.prompt_id.is_none() {
+            parked.prompt_id = published;
+        }
+        let question = matches!(parked.prompt, PendingPrompt::Question(_));
+        let Some(held) = self.moving_keys.take().filter(|_| question) else {
+            return;
+        };
+        for key in held {
+            // A key that moved again holds the rest for the next question.
+            if self.parked.is_none() {
+                if let Some(again) = self.moving_keys.as_mut() {
+                    again.push(key);
+                    continue;
+                }
             }
+            self.parked_key(key);
         }
     }
 }
@@ -9836,6 +9894,7 @@ fn test_ui() -> Ui {
         active_effort: None,
         parked: None,
         moving_keys: None,
+        question_aside: None,
         overlay: None,
         recent_models: Vec::new(),
         helper_model: None,
