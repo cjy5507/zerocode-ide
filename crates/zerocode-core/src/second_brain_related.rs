@@ -579,7 +579,7 @@ pub fn normalized_project_name(raw: &str) -> Option<String> {
 }
 
 /// Normalize a frontmatter `project` value: strip one pair of matching
-/// surrounding quotes via [`crate::second_brain_graph::unquote`], then apply
+/// surrounding quotes via `second_brain_graph::unquote`, then apply
 /// [`normalized_project_name`].
 #[must_use]
 pub fn normalized_project(raw: &str) -> Option<String> {
