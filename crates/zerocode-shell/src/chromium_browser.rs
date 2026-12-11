@@ -328,13 +328,17 @@ fn keeps_pumping() -> bool {
     )
 }
 
-/// [`keeps_pumping`] on its three reads.
+/// [`keeps_pumping`] on its three reads, births first (t-176431).
+/// `on_after_created` raises the open count and only then lowers the birth
+/// count, so a birth read as gone was already counted open when the open
+/// count is read after it. Read the other way round, the handover can fall
+/// between the two reads, both read 0, and the pump sleeps with a browser open.
 fn pumps_unasked(
     open_browsers: impl FnOnce() -> usize,
     births: impl FnOnce() -> usize,
     exit_pending: impl FnOnce() -> bool,
 ) -> bool {
-    open_browsers() > 0 || births() > 0 || exit_pending()
+    births() > 0 || open_browsers() > 0 || exit_pending()
 }
 
 wrap_browser_process_handler! {
