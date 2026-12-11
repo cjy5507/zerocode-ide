@@ -1,6 +1,8 @@
 //! Durable Bot identity (`ROLE.md`), bounded working memory (`MEMORY.md`),
 //! and prompt-cache-preserving 2-layer turn context compiler.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::{BotsError, fnv1a_bytes};
@@ -215,6 +217,48 @@ impl MemoryDocument {
         }
         self.compact_to_budget(max_bytes)
     }
+
+    /// Appends `items` into the matching memory section, deduplicating case-insensitively
+    /// (after trimming) against existing entries and within `items`, compacts to `max_bytes`,
+    /// and returns the count of newly inserted items (`0` if all were already present).
+    pub fn append_proposal_dedup(
+        &mut self,
+        heading: &str,
+        items: &[String],
+        max_bytes: usize,
+    ) -> usize {
+        let heading_trimmed = heading.trim();
+        let heading_lower = heading_trimmed.to_ascii_lowercase();
+        let target = if heading_trimmed == SECTION_OPEN_THREADS
+            || heading_lower.contains("next")
+            || heading_lower.contains("thread")
+        {
+            &mut self.open_threads
+        } else if heading_trimmed == SECTION_FACTS || heading_lower.contains("fact") {
+            &mut self.confirmed_facts
+        } else {
+            &mut self.active_decisions
+        };
+
+        let mut seen: HashSet<String> = target
+            .iter()
+            .map(|existing| existing.trim().to_ascii_lowercase())
+            .collect();
+        let mut added = 0_usize;
+        for item in items {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if seen.insert(key) {
+                target.push(trimmed.to_string());
+                added += 1;
+            }
+        }
+        self.compact_to_budget(max_bytes);
+        added
+    }
 }
 
 fn write_section(out: &mut String, heading: &str, items: &[String]) {
@@ -231,11 +275,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    &text[..text.floor_char_boundary(max_bytes)]
 }
 
 /// Cursor tracking what the underlying agent thread has already seen, so warm
@@ -442,5 +482,50 @@ mod tests {
         let warm_after = compile_turn_context(&role, &memory, &mut cursor, false);
         assert_eq!(warm_after.dynamic_memory_delta, None);
         assert!(!warm_after.reanchored);
+    }
+
+    #[test]
+    fn append_proposal_dedup_is_idempotent_routes_sections_and_compacts_to_budget() {
+        let mut doc = MemoryDocument::default();
+        let decisions = vec![
+            "  Keep snake_case on wire  ".to_string(),
+            "keep snake_case on wire".to_string(),
+            "Cap rebuttals at two".to_string(),
+        ];
+        assert_eq!(
+            doc.append_proposal_dedup(SECTION_DECISIONS, &decisions, MAX_MEMORY_BYTES),
+            2
+        );
+        assert_eq!(
+            doc.active_decisions,
+            vec!["Keep snake_case on wire", "Cap rebuttals at two"]
+        );
+        // Second call with same items (different case/whitespace) adds 0.
+        assert_eq!(
+            doc.append_proposal_dedup(SECTION_DECISIONS, &decisions, MAX_MEMORY_BYTES),
+            0
+        );
+
+        assert_eq!(
+            doc.append_proposal_dedup("Next Steps", &["Run clippy".to_string()], MAX_MEMORY_BYTES),
+            1
+        );
+        assert_eq!(doc.open_threads, vec!["Run clippy"]);
+
+        assert_eq!(
+            doc.append_proposal_dedup(
+                SECTION_FACTS,
+                &["CI uses cargo clippy".to_string()],
+                MAX_MEMORY_BYTES
+            ),
+            1
+        );
+        assert_eq!(doc.confirmed_facts, vec!["CI uses cargo clippy"]);
+
+        let many: Vec<String> = (0..40)
+            .map(|i| format!("Decision {i}: {}", "a".repeat(80)))
+            .collect();
+        doc.append_proposal_dedup(SECTION_DECISIONS, &many, 512);
+        assert!(doc.render().len() <= 512);
     }
 }

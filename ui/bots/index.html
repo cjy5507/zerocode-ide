@@ -163,34 +163,17 @@
               </div>
             </div>
             <div class="bots-stage-controls">
-              <span class="bots-pill bots-pill-subtle" id="active-room-name" hidden></span>
-              <span class="bots-pill" id="relay-status-pill" data-i18n="bots.relayHint">
-                봇 간 연쇄 응답 최대 2회 제한
-              </span>
-              <button
-                type="button"
-                class="bots-btn bots-btn-secondary"
-                id="btn-peer-relay"
-                hidden
-                data-i18n="bots.simulatePeerRelay"
-              >
-                다음 봇이 이어 말하기
-              </button>
               <button
                 type="button"
                 class="bots-btn bots-btn-you"
                 id="btn-take-control"
                 hidden
                 title="자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다"
-                aria-describedby="take-control-help"
                 data-i18n="bots.takeControl"
                 data-i18n-title="bots.takeControlHelp"
               >
                 직접 제어
               </button>
-              <span class="bots-stage-help" id="take-control-help" hidden data-i18n="bots.takeControlHelp">
-                자동 실행(루틴·릴레이)과 대기 줄을 잠시 멈추고 직접 대화합니다
-              </span>
             </div>
           </div>
 
@@ -204,6 +187,23 @@
               aria-controls="room-modal"
             ></button>
             <div class="bots-room-members" id="room-members" role="group" aria-label="방 참여 봇" data-i18n-aria="bots.roomMembersGroup"></div>
+            <span class="bots-room-workspace-chip" id="room-workspace-chip" hidden></span>
+            <div class="bots-room-progress" id="room-discussion-progress" hidden role="status">
+              <span class="bots-room-progress-text" id="room-discussion-progress-text"></span>
+              <span class="bots-room-progress-track" aria-hidden="true">
+                <span class="bots-room-progress-fill" id="room-discussion-progress-fill"></span>
+              </span>
+            </div>
+            <button
+              type="button"
+              class="bots-btn bots-btn-ghost bots-room-clear-btn"
+              id="btn-clear-room"
+              title="방 이름과 참여 봇은 그대로 두고 대화 기록만 모두 지웁니다"
+              data-i18n="bots.clearRoom"
+              data-i18n-title="bots.clearRoomTitle"
+            >
+              대화 비우기
+            </button>
             <button
               type="button"
               class="bots-btn bots-btn-ghost"
@@ -217,6 +217,23 @@
             </button>
           </div>
 
+          <section class="bots-room-clear-panel" id="room-clear-panel" role="region" aria-labelledby="room-clear-title" hidden>
+            <div class="bots-room-clear-copy">
+              <strong id="room-clear-title" data-i18n="bots.clearRoomConfirmTitle">대화 기록을 비울까요?</strong>
+              <p class="bots-field-hint" id="room-clear-desc" data-i18n="bots.clearRoomConfirmDesc">
+                방 이름과 참여 봇은 그대로 두고 메시지 기록만 지웁니다.
+              </p>
+            </div>
+            <div class="bots-inline-actions">
+              <button type="button" class="bots-btn bots-btn-danger" id="btn-confirm-clear-room" data-i18n="bots.clearRoomConfirmBtn">
+                비우기
+              </button>
+              <button type="button" class="bots-btn bots-btn-secondary" id="btn-cancel-clear-room" data-i18n="bots.cancel">
+                취소
+              </button>
+            </div>
+          </section>
+
           <section class="bots-approvals" id="approvals-strip" hidden aria-label="승인 요청"></section>
 
           <div class="bots-transcript-wrap">
@@ -224,7 +241,7 @@
               <div class="bots-transcript-spacer" id="transcript-spacer">
                 <div class="bots-transcript-items" id="transcript-items"></div>
               </div>
-              <article class="bots-msg bots-msg-bot bots-msg-live" id="live-stream-banner" hidden></article>
+              <div class="bots-live-banner" id="live-stream-banner" hidden></div>
             </div>
             <p class="sr-only" id="live-stream-status" role="status" aria-live="polite"></p>
             <div class="bots-empty" id="transcript-empty" hidden>
@@ -277,9 +294,27 @@
 
           <p class="bots-field-hint bots-queue-usage" id="queue-usage" data-i18n="bots.queueUsage" hidden>대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
 
+          <section class="bots-failed-turn-strip" id="failed-turn-strip" role="status" hidden></section>
+
           <form class="bots-composer" id="composer-form">
             <p class="bots-cost-line" id="discussion-cost" role="status" hidden></p>
-            <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션"></div>
+            <div class="bots-composer-top">
+              <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션"></div>
+              <button
+                type="button"
+                class="bots-btn bots-btn-ghost bots-attach-btn"
+                id="btn-attach-files"
+                aria-label="파일 첨부"
+                title="작업 공간 파일을 맥락으로 첨부합니다"
+                data-i18n-aria="bots.attachFiles"
+              >
+                <svg class="bots-attach-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M11.5 4.75 6.4 9.85a1.75 1.75 0 1 1-2.48-2.48l5.66-5.65a2.92 2.92 0 1 1 4.13 4.13L7.5 12.06a4.08 4.08 0 0 1-5.77-5.77l5.3-5.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span data-i18n="bots.attachFiles">파일 첨부</span>
+              </button>
+            </div>
+            <div class="bots-composer-attachments" id="composer-attachments" hidden role="list" aria-label="첨부된 파일" data-i18n-aria="bots.attachmentsListLabel"></div>
             <div
               class="bots-composer-field"
               role="combobox"
@@ -301,13 +336,9 @@
             </div>
             <div class="bots-composer-bar">
               <div class="bots-composer-meta">
-                <label class="bots-check-label">
-                  <input type="checkbox" id="chk-force-reanchor" />
-                  <span data-i18n="bots.reanchorNext">압축 후 역할 재고정</span>
-                </label>
                 <span class="bots-field-hint" id="last-compile-info" role="status"></span>
               </div>
-              <div class="bots-inline-actions">
+              <div class="bots-inline-actions bots-composer-actions">
                 <button type="button" class="bots-btn bots-btn-secondary" id="btn-more-round" hidden></button>
                 <button
                   type="button"
@@ -319,6 +350,17 @@
                   data-i18n-title="bots.stopTurnHelp"
                 >
                   중지
+                </button>
+                <button
+                  type="button"
+                  class="bots-btn bots-btn-secondary"
+                  id="btn-discuss"
+                  hidden
+                  title="방의 참여 봇들이 이 주제로 함께 의견을 나누고 결론을 정리합니다 (Ctrl/Cmd+Shift+Enter)"
+                  data-i18n="bots.startDiscussion"
+                  data-i18n-title="bots.startDiscussionTitle"
+                >
+                  주제 토론
                 </button>
                 <button type="submit" class="bots-btn bots-btn-primary" id="btn-send" data-mode="send" data-i18n="bots.sendBtn">
                   전송
@@ -344,7 +386,6 @@
             </p>
             <div class="bots-insp-panel" id="inspector-bot-docs" hidden>
               <div class="bots-section-head">
-                <span data-i18n="bots.roleMemory">역할 · 기억</span>
                 <button type="button" class="bots-btn bots-btn-ghost" id="btn-edit-bot" data-i18n="bots.editBot">
                   봇 편집 · 삭제
                 </button>
@@ -463,7 +504,7 @@
           </div>
 
           <p class="bots-room-share-note" id="room-modal-share-note" data-i18n="bots.roomShareNote" hidden>
-            참여 봇이 2개 이상인 방에서는 태그 없는 메시지마다 일을 나누려고 각 봇의 역할(ROLE.md)과 기억(MEMORY.md) 요약(바이트 상한 적용)이 진행자의 모델에 전달됩니다.
+            참여 봇이 2개 이상인 방에서는 태그 없는 협업 메시지마다 진행자가 역할을 판단·분담하려고 각 봇의 역할(ROLE.md)과 기억(MEMORY.md) 요약(바이트 상한 적용)이 진행자의 모델에 전달됩니다.
           </p>
 
           <div class="bots-modal-confirm" id="room-delete-panel" data-tone="danger" hidden>
@@ -480,6 +521,7 @@
 
         <div class="bots-modal-foot">
           <div class="bots-modal-foot-left">
+            <button type="button" class="bots-btn bots-btn-ghost" id="btn-room-modal-clear" hidden data-i18n="bots.clearRoom">대화 비우기</button>
             <button type="button" class="bots-btn bots-btn-danger" id="btn-room-modal-delete" hidden data-i18n="bots.deleteRoom">방 삭제</button>
           </div>
           <div class="bots-modal-foot-right">

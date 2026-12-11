@@ -19,9 +19,12 @@ use zerocode_core::atomic_file::{write_atomically, write_atomically_sealed};
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
     BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MAX_ROOM_MEMBERS, MAX_ROOM_TOPIC_CHARS,
-    MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RosterMember,
-    RoutineScheduler, TurnContextCursor, TurnHand, build_member_roster,
+    MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoutineScheduler,
+    TurnContextCursor, TurnHand, delegation_turns, extra_round_max_turns,
+    parallel_discussion_max_turns,
 };
+#[cfg(test)]
+use zerocode_core::bots::{RosterMember, build_member_roster};
 
 const BOTS_DIR: &str = "bots";
 const REGISTRY_FILE: &str = "registry.json";
@@ -385,19 +388,6 @@ pub(crate) fn save_bot_docs(
     })
 }
 
-/// Saves updated `TurnContextCursor` for prompt-cache hit tracking and re-anchoring.
-pub(crate) fn save_cursor(
-    config_root: &Path,
-    bot_id: &str,
-    cursor: &TurnContextCursor,
-) -> Result<(), String> {
-    let dir = bot_dir(config_root, bot_id)?;
-    ensure_dir(&dir)?;
-    let bytes = serde_json::to_vec(cursor).map_err(|err| format!("cursor encode: {err}"))?;
-    write_atomically(&dir.join(CURSOR_FILE), &bytes)
-        .map_err(|err| format!("failed writing cursor: {err}"))
-}
-
 /// What a room carries beyond its id: the name its person gave it, and when it
 /// was made (the order the window lists new rooms in).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,16 +421,23 @@ pub(crate) struct BotChannelInfo {
     pub(crate) display_name: Option<String>,
     pub(crate) topic: Option<String>,
     pub(crate) member_bot_ids: Vec<String>,
+    pub(crate) discussion_max_turns: usize,
+    pub(crate) extra_round_max_turns: usize,
+    pub(crate) delegation_max_turns: usize,
 }
 
 impl BotChannelInfo {
     fn of(id: String, meta: Option<ChannelMeta>) -> Self {
         let meta = meta.unwrap_or_default();
+        let member_count = meta.member_bot_ids.len();
         Self {
             id,
             display_name: meta.display_name,
             topic: meta.topic,
             member_bot_ids: meta.member_bot_ids,
+            discussion_max_turns: parallel_discussion_max_turns(member_count),
+            extra_round_max_turns: extra_round_max_turns(member_count),
+            delegation_max_turns: usize::from(delegation_turns(member_count)),
         }
     }
 }
@@ -552,12 +549,6 @@ pub(crate) fn load_channels_meta_strict(
     load_channels_meta_file_strict(config_root).map(|file| file.channels)
 }
 
-/// The names kept for rooms. A missing, unreadable or hand-edited file says
-/// less, never more: an entry is read only for a valid id with a clean name.
-fn load_channels_meta(config_root: &Path) -> BTreeMap<String, ChannelMeta> {
-    load_channels_meta_strict(config_root).unwrap_or_default()
-}
-
 fn save_channels_meta(
     config_root: &Path,
     channels: &BTreeMap<String, ChannelMeta>,
@@ -604,6 +595,7 @@ fn list_channels_locked(
 /// Lists room ids: `ch-main` first, then each room that has a log or a name,
 /// in the order they were made (rooms from before names, which have no time,
 /// first, by id).
+#[cfg(test)]
 pub(crate) fn list_channels(config_root: &Path) -> Vec<String> {
     let _reader = CHANNELS_META_LOCK
         .lock()
@@ -859,13 +851,47 @@ pub(crate) fn delete_channel(
     Ok(())
 }
 
+/// Clears a room's message log (`channels/<channel_id>.jsonl`) under
+/// `CHANNELS_META_LOCK` while preserving its `channels_meta.json` entry
+/// (display name, topic, member list). Works for `ch-main` and custom rooms.
+pub(crate) fn clear_channel(
+    config_root: &Path,
+    hand: TurnHand,
+    channel_id: &str,
+    can_proceed: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    validate_bot_id(channel_id).map_err(|err| err.to_string())?;
+    let _writer = CHANNELS_META_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    can_proceed()?;
+    let file = load_channels_meta_file_strict(config_root)?;
+    if !list_channels_locked(config_root, &file.channels, &file.retired_ids)
+        .iter()
+        .any(|id| id == channel_id)
+    {
+        return Err("channel_not_found".to_string());
+    }
+    let path = channel_path(config_root, channel_id)?;
+    match OpenOptions::new().write(true).truncate(true).open(&path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("failed clearing {}: {err}", path.display())),
+    }
+    Ok(())
+}
+
 /// What a room carries beyond its id, as the discussion reads it: its topic and
 /// its member bots in order. A room never given either has neither.
 pub(crate) fn room_discussion(
     config_root: &Path,
     channel_id: &str,
 ) -> (Option<String>, Vec<String>) {
-    load_channels_meta(config_root)
+    load_channels_meta_strict(config_root)
+        .unwrap_or_default()
         .remove(channel_id)
         .map_or((None, Vec::new()), |meta| (meta.topic, meta.member_bot_ids))
 }
@@ -874,6 +900,7 @@ pub(crate) fn room_discussion(
 /// memory (`MEMORY.md`) of each of `member_ids` that still exists, in the room's
 /// order, shortened by [`build_member_roster`]. A bot the room does not list is
 /// never read, and nothing of a bot but those two documents and its name goes in.
+#[cfg(test)]
 pub(crate) fn member_roster(
     config_root: &Path,
     registry: &BotRegistry,
@@ -1105,6 +1132,97 @@ fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// Reads up to `limit` newest messages with `seq > after_seq` in chronological order,
+/// returning `(messages, omitted_count)` if more than `limit` messages arrived since `after_seq`.
+pub(crate) fn read_channel_messages_since_seq(
+    config_root: &Path,
+    channel_id: &str,
+    after_seq: u64,
+    limit: usize,
+) -> Result<(Vec<ChannelMessage>, usize), String> {
+    const PAGE_SIZE: usize = 100;
+    let mut cursor: Option<u64> = None;
+    let mut pages: Vec<Vec<ChannelMessage>> = Vec::new();
+    let mut total_matching = 0_usize;
+
+    loop {
+        let page = read_channel_page(config_root, channel_id, cursor, PAGE_SIZE)?;
+        if page.messages.is_empty() {
+            break;
+        }
+        let oldest_in_page = page.messages.first().map(|m| m.seq).unwrap_or(0);
+        let matching: Vec<ChannelMessage> = page
+            .messages
+            .into_iter()
+            .filter(|m| m.seq > after_seq)
+            .collect();
+        total_matching = total_matching.saturating_add(matching.len());
+        if !matching.is_empty() {
+            pages.push(matching);
+        }
+        if oldest_in_page <= after_seq || !page.has_more {
+            break;
+        }
+        cursor = page.next_before_offset;
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    let mut chronological = Vec::with_capacity(total_matching);
+    for page_msgs in pages.into_iter().rev() {
+        chronological.extend(page_msgs);
+    }
+    if limit == 0 {
+        return Ok((Vec::new(), chronological.len()));
+    }
+    if chronological.len() > limit {
+        let omitted = chronological.len() - limit;
+        chronological.drain(..omitted);
+        return Ok((chronological, omitted));
+    }
+    Ok((chronological, 0))
+}
+
+/// Scans recent channel pages (up to 500 messages) to locate a specific message by `seq`.
+#[cfg(test)]
+pub(crate) fn find_channel_message_by_seq(
+    config_root: &Path,
+    channel_id: &str,
+    target_seq: u64,
+) -> Result<Option<ChannelMessage>, String> {
+    const PAGE_SIZE: usize = 100;
+    const MAX_SCAN: usize = 500;
+    let mut cursor: Option<u64> = None;
+    let mut scanned = 0_usize;
+
+    while scanned < MAX_SCAN {
+        let take = PAGE_SIZE.min(MAX_SCAN - scanned);
+        let page = read_channel_page(config_root, channel_id, cursor, take)?;
+        if page.messages.is_empty() {
+            break;
+        }
+        scanned = scanned.saturating_add(page.messages.len());
+        if let Some(found) = page
+            .messages
+            .into_iter()
+            .rev()
+            .find(|m| m.seq == target_seq)
+        {
+            return Ok(Some(found));
+        }
+        if !page.has_more {
+            break;
+        }
+        cursor = page.next_before_offset;
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1175,6 +1293,8 @@ mod tests {
                 text: format!("순번 {seq}: {}", "한글텍스트청크경계안전성".repeat(12)),
                 reply_to_seq: None,
                 created_at_ms: 1_700_000_000_000 + i64::try_from(seq).expect("seq"),
+                metrics: None,
+                attachments: None,
             };
             append_channel_message(dir.path(), &msg).expect("append");
         }
@@ -1263,6 +1383,8 @@ mod tests {
                 text: "hello".to_string(),
                 reply_to_seq: None,
                 created_at_ms: 1_000,
+                metrics: None,
+                attachments: None,
             };
             append_channel_message(dir.path(), &msg).expect("append");
         }
@@ -1283,6 +1405,8 @@ mod tests {
             text: "before".to_string(),
             reply_to_seq: None,
             created_at_ms: 1_000,
+            metrics: None,
+            attachments: None,
         };
         let oversized = ChannelMessage {
             seq: 2,
@@ -1292,6 +1416,8 @@ mod tests {
             text: "x".repeat(20_000),
             reply_to_seq: Some(1),
             created_at_ms: 2_000,
+            metrics: None,
+            attachments: None,
         };
         let valid_after = ChannelMessage {
             seq: 3,
@@ -1301,6 +1427,8 @@ mod tests {
             text: "after".to_string(),
             reply_to_seq: Some(1),
             created_at_ms: 3_000,
+            metrics: None,
+            attachments: None,
         };
         append_channel_message(dir.path(), &valid_before).expect("append 1");
         append_channel_message(dir.path(), &oversized).expect("append 2");
@@ -1328,6 +1456,8 @@ mod tests {
             text: "hello".to_string(),
             reply_to_seq: None,
             created_at_ms: 1_000,
+            metrics: None,
+            attachments: None,
         };
         append_channel_message(root, &msg).expect("append");
     }
@@ -1498,7 +1628,11 @@ mod tests {
             create_room(dir.path(), TurnHand::Person, "ch-main", "", &[], &[], 6_000),
             Err("channel_already_exists:ch-main".to_string())
         );
-        assert!(!load_channels_meta(dir.path()).contains_key("ch-main"));
+        assert!(
+            !load_channels_meta_strict(dir.path())
+                .expect("strict meta")
+                .contains_key("ch-main")
+        );
     }
 
     #[test]
@@ -1868,5 +2002,125 @@ mod tests {
         fs::write(channels_meta_path(dir.path()), legacy).expect("write legacy");
         assert_eq!(room_discussion(dir.path(), "ch-old"), (None, Vec::new()));
         assert_eq!(room_discussion(dir.path(), "ch-absent"), (None, Vec::new()));
+    }
+
+    #[test]
+    fn read_channel_messages_since_seq_and_find_by_seq_paginate_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for seq in 1..=260_u64 {
+            let msg = ChannelMessage {
+                seq,
+                channel_id: "ch-main".to_string(),
+                sender_id: if seq % 2 == 1 {
+                    "person".to_string()
+                } else {
+                    "bot-alpha".to_string()
+                },
+                kind: if seq % 2 == 1 {
+                    ChannelMessageKind::Human
+                } else {
+                    ChannelMessageKind::Bot
+                },
+                text: format!("message {seq}"),
+                reply_to_seq: None,
+                created_at_ms: 1_700_000_000_000 + i64::try_from(seq).expect("seq"),
+                metrics: None,
+                attachments: None,
+            };
+            append_channel_message(dir.path(), &msg).expect("append");
+        }
+
+        let (recent, omitted) =
+            read_channel_messages_since_seq(dir.path(), "ch-main", 240, 24).expect("since 240");
+        assert_eq!(omitted, 0);
+        assert_eq!(recent.len(), 20);
+        assert_eq!(recent.first().map(|m| m.seq), Some(241));
+        assert_eq!(recent.last().map(|m| m.seq), Some(260));
+
+        let (capped, omitted_capped) =
+            read_channel_messages_since_seq(dir.path(), "ch-main", 100, 24).expect("since 100");
+        assert_eq!(omitted_capped, 136);
+        assert_eq!(capped.len(), 24);
+        assert_eq!(capped.first().map(|m| m.seq), Some(237));
+        assert_eq!(capped.last().map(|m| m.seq), Some(260));
+
+        let (none_after, omitted_none) =
+            read_channel_messages_since_seq(dir.path(), "ch-main", 260, 24).expect("since 260");
+        assert_eq!(omitted_none, 0);
+        assert!(none_after.is_empty());
+
+        let found = find_channel_message_by_seq(dir.path(), "ch-main", 45)
+            .expect("find seq 45")
+            .expect("seq 45 present");
+        assert_eq!(found.seq, 45);
+        assert_eq!(found.text, "message 45");
+        assert_eq!(
+            find_channel_message_by_seq(dir.path(), "ch-main", 999).expect("missing seq"),
+            None
+        );
+    }
+
+    #[test]
+    fn clear_channel_truncates_legacy_jsonl_without_deleting_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let channels_dir = dir.path().join("bots/channels");
+        fs::create_dir_all(&channels_dir).expect("mkdir");
+        let legacy_path = channels_dir.join("legacy-room.jsonl");
+        let initial = ChannelMessage {
+            seq: 1,
+            channel_id: "legacy-room".to_string(),
+            sender_id: "person".to_string(),
+            kind: ChannelMessageKind::Human,
+            text: "before clear".to_string(),
+            reply_to_seq: None,
+            created_at_ms: 1_000,
+            metrics: None,
+            attachments: None,
+        };
+        let line = format!(
+            "{}\n",
+            serde_json::to_string(&initial).expect("serialize legacy initial")
+        );
+        fs::write(&legacy_path, line).expect("write legacy room file");
+        assert!(legacy_path.exists());
+        assert!(list_channels(dir.path()).contains(&"legacy-room".to_string()));
+
+        clear_channel(dir.path(), TurnHand::Person, "legacy-room", || Ok(())).expect("clear");
+        assert!(
+            legacy_path.exists(),
+            "clear_channel must truncate rather than delete legacy .jsonl"
+        );
+        assert_eq!(
+            fs::metadata(&legacy_path).expect("stat").len(),
+            0,
+            "cleared channel file must be 0 bytes"
+        );
+        assert!(
+            list_channels(dir.path()).contains(&"legacy-room".to_string()),
+            "legacy file-only room must stay in list_channels after clear"
+        );
+
+        let after = ChannelMessage {
+            seq: 2,
+            channel_id: "legacy-room".to_string(),
+            sender_id: "person".to_string(),
+            kind: ChannelMessageKind::Human,
+            text: "after clear".to_string(),
+            reply_to_seq: None,
+            created_at_ms: 2_000,
+            metrics: None,
+            attachments: None,
+        };
+        append_channel_message(dir.path(), &after).expect("append after clear");
+        let page = read_channel_page(dir.path(), "legacy-room", None, 10).expect("read page");
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].text, "after clear");
+
+        // Missing file succeeds without creating a new .jsonl.
+        let empty_path = channels_dir.join("ch-main.jsonl");
+        assert!(!empty_path.exists());
+        clear_channel(dir.path(), TurnHand::Person, "ch-main", || Ok(()))
+            .expect("clear missing file");
+        assert!(!empty_path.exists());
     }
 }

@@ -249,6 +249,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // own choices, the second one a model call on their accounts.
     "bots_update_channel_meta",
     "bots_delete_channel",
+    "bots_clear_channel",
     "bots_discussion_round",
     "bots_take_control",
     "bots_routine_resume",
@@ -273,6 +274,9 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_clear_endpoint_api_key",
     "bots_copy_saved_api_key",
     "bots_saved_api_key_present",
+    "bots_append_memory",
+    "bots_retry_turn",
+    "bots_pick_context_files",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a

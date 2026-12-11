@@ -38368,7 +38368,6 @@ mod bot_turns {
 
     #[test]
     fn bots_room_peers_leave_role_and_memory_bytes_untouched() {
-        use crate::bots_runtime::format_channel_history;
         use crate::bots_store::save_bot_docs;
         use crate::cmd::bots::{CHAT_TONE, compile_prompt_for_bot};
 
@@ -38399,39 +38398,20 @@ mod bot_turns {
             };
             let (first, reanchored, memory_sent) = compile();
             assert!(reanchored && memory_sent);
-            let (next, reanchored, memory_sent) = compile();
-            assert!(!reanchored && memory_sent);
+            let (next, reanchored_next, memory_sent_next) = compile();
+            assert!(reanchored_next && memory_sent_next);
             assert_eq!(first.as_bytes(), next.as_bytes());
-
-            let prefix = format!("{}\n\n[MEMORY]\n{}", docs.role_md, docs.memory_md);
-            let history = format_channel_history(channel, &[], bots, 12_288);
-            let suffix = format!("\n\n{history}\n\n{CHAT_TONE}\n\n[USER]\n{input}");
-            let roster = first
-                .strip_prefix(&prefix)
-                .and_then(|rest| rest.strip_suffix(&suffix))
-                .expect("the role, memory, history, and input must keep the same bytes");
-            if peer_count == 0 {
-                assert!(roster.is_empty(), "no peers must add no bytes");
-            } else {
-                let roster = roster
-                    .strip_prefix("\n\n")
-                    .filter(|roster| roster.starts_with("[ROOM PEERS]\n"))
-                    .expect("the peer roster goes after memory and before history");
-                assert!(roster.len() <= 2_048);
-                assert!(!roster.contains("@bot-lead"));
-                for peer in &bots[1..] {
-                    let row = format!("- @{} ({}): {}", peer.id, peer.name, peer.summary);
-                    assert!(roster.lines().any(|line| line == row), "missing {row}");
-                }
-            }
-            println!(
-                "ROOM_PEERS_BYTES peers={peer_count} baseline={} first={} next={} added={} role={}",
-                prefix.len() + suffix.len(),
-                first.len(),
-                next.len(),
-                roster.len(),
-                docs.role_md.len(),
+            assert!(
+                !root.path().join("bots/bots/bot-lead/cursor.json").exists(),
+                "fresh turns must not write cursor.json"
             );
+
+            let expected = format!(
+                "{}\n\n[MEMORY]\n{}\n\n{}\n\n[USER]\n{}",
+                docs.role_md, docs.memory_md, CHAT_TONE, input
+            );
+            assert_eq!(first, expected);
+            assert!(!first.contains("[ROOM PEERS]"));
         }
     }
 
@@ -38458,19 +38438,8 @@ mod bot_turns {
             None,
         )
         .expect("compile turn prompt");
-        let (_, roster_and_history) = prompt.split_once("\n\n[ROOM PEERS]\n").expect("roster");
-        let (roster, _) = roster_and_history
-            .split_once("\n\n[CHANNEL SESSION:")
-            .expect("history");
-        assert!(roster.len() + "[ROOM PEERS]\n".len() <= 2_048);
-        let entries: Vec<_> = roster.lines().skip(1).collect();
-        assert!(entries.len() > 1 && entries.len() < 24);
-        assert!(entries[0].starts_with("- @bot-peer-0 (Bot bot-peer-0): 검토"));
-        assert!(
-            entries
-                .iter()
-                .all(|line| line.starts_with("- @bot-peer-") && !line.contains('\u{fffd}'))
-        );
+        assert!(!prompt.contains("[ROOM PEERS]"));
+        assert!(!prompt.contains("bot-peer-0"));
     }
 
     #[test]
@@ -38804,6 +38773,8 @@ mod bot_turns {
             text: text.to_string(),
             reply_to_seq: Some(1),
             created_at_ms: 1_000 + i64::try_from(seq).expect("small"),
+            metrics: None,
+            attachments: None,
         };
         let history = format_channel_history(
             "ch-room",
@@ -38998,6 +38969,8 @@ mod bot_turns {
                     text: format!("msg {seq}"),
                     reply_to_seq: None,
                     created_at_ms: 1_000 + seq as i64,
+                    metrics: None,
+                    attachments: None,
                 },
             )
             .expect("append");
@@ -39067,6 +39040,8 @@ mod bot_turns {
                 text: "before delete".to_string(),
                 reply_to_seq: None,
                 created_at_ms: 5_001,
+                metrics: None,
+                attachments: None,
             },
         )
         .expect("append");
@@ -39084,6 +39059,8 @@ mod bot_turns {
             text: "late reply".to_string(),
             reply_to_seq: Some(1),
             created_at_ms: 5_002,
+            metrics: None,
+            attachments: None,
         };
         assert_eq!(
             append_channel_message(root, &late_msg),
@@ -39255,6 +39232,485 @@ mod bot_turns {
     }
 
     #[test]
+    fn routing_call_count_and_discussion_prompt_regression() {
+        use crate::bots_runtime::{discussion_hops, peer_hops_after_reply};
+        use crate::bots_store::{
+            append_channel_message, create_room, ensure_bot_docs, save_registry,
+        };
+        use crate::cmd::bots::{compile_prompt_for_turn, room_discussion_for};
+        use zerocode_core::bots::{
+            BotRegistry, ChannelMessage, DiscussionRole, TurnHand, discussion_input,
+        };
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let mut registry = BotRegistry::default();
+        for id in ["bot-1", "bot-2", "bot-unrelated"] {
+            let b = bot(id, BotProvider::Codex, None, None);
+            ensure_bot_docs(root, &b, None).expect("docs");
+            registry.add_bot(b).expect("add");
+        }
+        save_registry(root, &registry).expect("save registry");
+        let room = create_room(
+            root,
+            TurnHand::Person,
+            "topic-room",
+            "Architecture",
+            &["bot-1".to_string(), "bot-2".to_string()],
+            &["bot-1".to_string(), "bot-2".to_string()],
+            1_000,
+        )
+        .expect("create room");
+
+        // 1. Untagged message in a >=2 member room (discuss = None / Some(false)) -> 3-way chair triage.
+        let triage = room_discussion_for(root, &registry, &room.id, "하이", None);
+        let triage_run = triage.discussion.expect("chair triage opens");
+        assert!(!triage_run.force_discuss);
+        assert!(triage.discusses);
+        let triage_false = room_discussion_for(root, &registry, &room.id, "하이", Some(false));
+        assert!(
+            !triage_false
+                .discussion
+                .expect("chair triage opens")
+                .force_discuss
+        );
+        let compact = crate::cmd::bots::compact_member_roster(root, &registry, &triage_run.members);
+        assert!(compact.len() <= zerocode_core::bots::MAX_COMPACT_ROSTER_BYTES);
+        let triage_prompt =
+            zerocode_core::bots::chair_triage_input(triage_run.topic.as_deref(), &compact, "하이");
+        assert!(triage_prompt.contains("[ROOM MEMBERS]") && triage_prompt.contains("SOLO:"));
+        assert_eq!(
+            zerocode_core::bots::strip_solo_marker("SOLO: 안녕!"),
+            Some("안녕!".to_string())
+        );
+        assert!(
+            peer_hops_after_reply(
+                triage.discusses,
+                "하이",
+                "안녕! @bot-2 도 인사해봐",
+                &registry.bots,
+                "bot-1",
+                1
+            )
+            .is_empty()
+        );
+        // Even in a single-bot room (discusses == false), bot reply @mentions spawn 0 hops.
+        assert!(
+            peer_hops_after_reply(
+                false,
+                "하이",
+                "안녕! @bot-2 도 인사해봐",
+                &registry.bots,
+                "bot-1",
+                1
+            )
+            .is_empty()
+        );
+
+        // 2. Tagged send ("@bot-2 question") -> 0 peer hops even when discuss = Some(true).
+        let tagged = room_discussion_for(root, &registry, &room.id, "@bot-2 question", Some(true));
+        assert!(tagged.discussion.is_none());
+        assert!(
+            peer_hops_after_reply(
+                tagged.discusses,
+                "@bot-2 question",
+                "Here is the answer, @bot-1 might know too.",
+                &registry.bots,
+                "bot-2",
+                2
+            )
+            .is_empty()
+        );
+
+        // 3. Explicit discussion (discuss = Some(true)) -> force_discuss = true, exclude_seq, no CHAT_TONE, no roster/DELEGATE.
+        let discussed = room_discussion_for(
+            root,
+            &registry,
+            &room.id,
+            "Should we split the crate?",
+            Some(true),
+        );
+        let run = discussed.discussion.expect("discussion opens");
+        assert!(run.force_discuss);
+        assert_eq!(run.members, ["bot-1", "bot-2"]);
+
+        let chair_input = discussion_input(
+            DiscussionRole::Speak {
+                index: 1,
+                of: 2,
+                may_pass: false,
+            },
+            run.topic.as_deref(),
+            "Should we split the crate?",
+        );
+        assert!(!chair_input.contains("DELEGATE:") && !chair_input.contains("[MEMBER ROSTER]"));
+
+        append_channel_message(
+            root,
+            &ChannelMessage {
+                seq: 10,
+                channel_id: room.id.clone(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "Should we split the crate?".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 2_000,
+                metrics: None,
+                attachments: None,
+            },
+        )
+        .expect("append human");
+        append_channel_message(
+            root,
+            &ChannelMessage {
+                seq: 11,
+                channel_id: room.id.clone(),
+                sender_id: "bot-1".to_string(),
+                kind: ChannelMessageKind::Bot,
+                text: "Yes, split core and shell.".to_string(),
+                reply_to_seq: Some(10),
+                created_at_ms: 2_100,
+                metrics: None,
+                attachments: None,
+            },
+        )
+        .expect("append bot-1");
+
+        let hops = discussion_hops(&run.members, "Should we split the crate?", 10, false);
+        assert_eq!(hops.len(), 2);
+        assert_eq!(
+            hops[0].role,
+            Some(DiscussionRole::Speak {
+                index: 2,
+                of: 2,
+                may_pass: true
+            })
+        );
+        let hop_user = discussion_input(
+            hops[0].role.unwrap(),
+            run.topic.as_deref(),
+            &hops[0].source_text,
+        );
+        let (prompt, _, _) = compile_prompt_for_turn(
+            root,
+            &room.id,
+            &registry.bots,
+            "bot-2",
+            &hop_user,
+            false,
+            Some(hops[0].reply_to_seq),
+            true,
+        )
+        .expect("compile discussion hop prompt");
+
+        assert!(!prompt.contains("[CHAT TONE]"));
+        assert!(!prompt.contains("bot-unrelated"));
+        assert!(prompt.contains("Yes, split core and shell."));
+        let (before_user, _) = prompt.rsplit_once("\n\n[USER]\n").expect("user section");
+        assert!(
+            !before_user.contains("User: Should we split the crate?"),
+            "human message must not be duplicated in [CHANNEL SESSION]"
+        );
+    }
+
+    #[test]
+    fn last_discussion_conclusion_walks_past_trailing_skips() {
+        use crate::cmd::bots::last_discussion_conclusion;
+        use zerocode_core::bots::ChannelMessage;
+
+        let msg = |seq: u64, kind: ChannelMessageKind| ChannelMessage {
+            seq,
+            channel_id: "ch-room".to_string(),
+            sender_id: "bot-a".to_string(),
+            kind,
+            text: format!("msg {seq}"),
+            reply_to_seq: None,
+            created_at_ms: 1_000 + seq as i64,
+            metrics: None,
+            attachments: None,
+        };
+
+        assert!(last_discussion_conclusion(&[]).is_none());
+
+        let trailing_skips = vec![
+            msg(1, ChannelMessageKind::Human),
+            msg(2, ChannelMessageKind::DiscussionConclusion),
+            msg(3, ChannelMessageKind::DiscussionSkip),
+            msg(4, ChannelMessageKind::DiscussionSkip),
+        ];
+        assert_eq!(
+            last_discussion_conclusion(&trailing_skips).map(|m| m.seq),
+            Some(2),
+            "trailing DiscussionSkip messages from an extra all-pass round must not hide the standing conclusion"
+        );
+
+        let superseded = vec![
+            msg(1, ChannelMessageKind::Human),
+            msg(2, ChannelMessageKind::DiscussionConclusion),
+            msg(3, ChannelMessageKind::Human),
+            msg(4, ChannelMessageKind::DiscussionSkip),
+        ];
+        assert!(last_discussion_conclusion(&superseded).is_none());
+    }
+
+    #[test]
+    fn corrupt_routines_file_fails_closed_on_channel_delete_preview_and_delete() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::create_room;
+        use crate::cmd::bots::{channel_delete_preview, delete_channel_for_app_state};
+        use zerocode_core::bots::TurnHand;
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let runtime = BotsRuntime::default();
+        let room = create_room(root, TurnHand::Person, "safe-room", "", &[], &[], 1_000)
+            .expect("create room");
+        std::fs::write(root.join("bots/routines.json"), b"{ corrupt routines")
+            .expect("corrupt routines.json");
+
+        let preview = channel_delete_preview(root, &runtime, &room.id).expect("preview");
+        assert!(preview.routines_unavailable);
+        assert!(!preview.can_delete);
+        assert_eq!(
+            delete_channel_for_app_state(root, &runtime, TurnHand::Person, &room.id),
+            Err("routines_unavailable".to_string())
+        );
+    }
+
+    #[test]
+    fn clear_channel_clears_messages_preserving_meta_and_enforces_guards() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::{
+            append_channel_message, clear_channel, count_channel_messages, create_room,
+            list_channel_infos, save_routines,
+        };
+        use crate::cmd::bots::clear_channel_for_app_state;
+        use zerocode_core::bots::{
+            BotsError, ChannelMessage, RoutineScheduler, RoutineSpec, TurnHand,
+        };
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let runtime = BotsRuntime::default();
+
+        let room = create_room(
+            root,
+            TurnHand::Person,
+            "Clearable Room",
+            "Keep my topic",
+            &["bot-alpha".to_string()],
+            &["bot-alpha".to_string()],
+            1_000,
+        )
+        .expect("create room");
+
+        for ch in ["ch-main", room.id.as_str()] {
+            append_channel_message(
+                root,
+                &ChannelMessage {
+                    seq: 1,
+                    channel_id: ch.to_string(),
+                    sender_id: "person".to_string(),
+                    kind: ChannelMessageKind::Human,
+                    text: "hello".to_string(),
+                    reply_to_seq: None,
+                    created_at_ms: 1_100,
+                    metrics: None,
+                    attachments: None,
+                },
+            )
+            .expect("append");
+        }
+
+        // Non-person hand is refused.
+        for hand in [TurnHand::Bot, TurnHand::Routine] {
+            assert_eq!(
+                clear_channel_for_app_state(root, &runtime, hand, &room.id),
+                Err(BotsError::HumanHandRequired.to_string())
+            );
+        }
+
+        // Busy channel (active turn) is refused.
+        let alpha = bot("bot-alpha", BotProvider::Codex, None, None);
+        runtime
+            .begin_human_turn(TurnHand::Person, &room.id, &alpha, 1_200)
+            .expect("begin turn");
+        assert_eq!(
+            clear_channel_for_app_state(root, &runtime, TurnHand::Person, &room.id),
+            Err("channel_busy".to_string())
+        );
+        let admission = runtime.channel_activity(&room.id);
+        assert_eq!(admission.active_turn_count, 1);
+        runtime.finish_turn("bot-alpha", BotMood::Idle);
+        runtime.clear_channel_runtime(&room.id);
+        // Also ensure running_relays doesn't block after finishing.
+        let _ = runtime.stop_relay(TurnHand::Person, &room.id);
+        let relay_gen = runtime
+            .begin_human_turn(TurnHand::Person, &room.id, &alpha, 1_300)
+            .expect("begin")
+            .generation;
+        runtime.finish_turn("bot-alpha", BotMood::Idle);
+        runtime.finish_relay_window(&room.id, relay_gen);
+
+        // Routines attached to the room do NOT block clear_channel.
+        let mut sched = RoutineScheduler::default();
+        sched
+            .register(
+                RoutineSpec {
+                    id: "r-clear".to_string(),
+                    bot_id: "bot-alpha".to_string(),
+                    channel_id: room.id.clone(),
+                    prompt: "check".to_string(),
+                    interval_ms: 15 * 60 * 1_000,
+                    enabled: true,
+                },
+                1_400,
+            )
+            .expect("register");
+        save_routines(root, &sched).expect("save routines");
+
+        // Clearing both ch-main and custom room succeeds, preserving metadata.
+        clear_channel_for_app_state(root, &runtime, TurnHand::Person, "ch-main")
+            .expect("clear ch-main");
+        assert_eq!(count_channel_messages(root, "ch-main").unwrap(), 0);
+
+        clear_channel_for_app_state(root, &runtime, TurnHand::Person, &room.id)
+            .expect("clear custom room");
+        assert_eq!(count_channel_messages(root, &room.id).unwrap(), 0);
+
+        let kept = list_channel_infos(root)
+            .into_iter()
+            .find(|info| info.id == room.id)
+            .expect("room metadata preserved");
+        assert_eq!(kept.display_name.as_deref(), Some("Clearable Room"));
+        assert_eq!(kept.topic.as_deref(), Some("Keep my topic"));
+        assert_eq!(kept.member_bot_ids, vec!["bot-alpha".to_string()]);
+
+        // Nonexistent channel is refused.
+        assert_eq!(
+            clear_channel(root, TurnHand::Person, "ch-missing", || Ok(())),
+            Err("channel_not_found".to_string())
+        );
+    }
+
+    #[test]
+    fn delete_channel_refuses_queue_unavailable_and_clear_runtime_prunes_resolved_approvals() {
+        use crate::bots_runtime::{APPROVAL_CARD, BotApproval, BotsRuntime};
+        use crate::bots_store::create_room;
+        use crate::cmd::bots::{channel_delete_preview, delete_channel_for_app_state};
+        use zerocode_core::bots::TurnHand;
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let runtime = BotsRuntime::default();
+        let room = create_room(root, TurnHand::Person, "Queue Room", "", &[], &[], 1_000)
+            .expect("create room");
+
+        // Unreadable pending_queue.json leaves human_queue as None (QueueLoadWarning::LeftUntouched).
+        let bots_dir = root.join("bots");
+        std::fs::create_dir_all(&bots_dir).expect("bots dir");
+        // Make pending_queue.json a directory so fs::read returns an I/O error -> LeftUntouched.
+        std::fs::create_dir_all(bots_dir.join("pending_queue.json")).expect("corrupt queue dir");
+
+        let preview = channel_delete_preview(root, &runtime, &room.id).expect("preview");
+        assert!(preview.queue_unavailable);
+        assert!(!preview.can_delete);
+        assert_eq!(
+            delete_channel_for_app_state(root, &runtime, TurnHand::Person, &room.id),
+            Err("queue_unavailable".to_string())
+        );
+
+        // Resolved approvals for a cleared/deleted room are pruned by clear_channel_runtime.
+        let rt = BotsRuntime::default();
+        let card = |id: &str, ch: &str| BotApproval {
+            id: id.to_string(),
+            bot_id: "bot-a".to_string(),
+            channel_id: ch.to_string(),
+            tool: "shell".to_string(),
+            summary: "run".to_string(),
+            created_at_ms: 1_000,
+            status: "pending".to_string(),
+            kind: APPROVAL_CARD.to_string(),
+            questions: Vec::new(),
+        };
+        let _ = rt.register_approval_waiter(card("appr-resolved", &room.id));
+        rt.resolve_approval(TurnHand::Person, "appr-resolved", "allow", None)
+            .expect("resolve");
+        let _ = rt.register_approval_waiter(card("appr-pending", &room.id));
+        let _ = rt.register_approval_waiter(card("appr-other-resolved", "ch-other"));
+        rt.resolve_approval(TurnHand::Person, "appr-other-resolved", "deny", None)
+            .expect("resolve other");
+
+        rt.clear_channel_runtime(&room.id);
+        let remaining: Vec<String> = rt.approvals_snapshot().into_iter().map(|c| c.id).collect();
+        assert_eq!(remaining, vec!["appr-pending", "appr-other-resolved"]);
+    }
+
+    #[test]
+    fn format_channel_history_lists_only_message_participants_and_is_empty_when_no_messages() {
+        use crate::bots_runtime::format_channel_history;
+        use zerocode_core::bots::ChannelMessage;
+
+        let bots = vec![
+            bot("bot-a", BotProvider::Codex, None, None),
+            bot("bot-b", BotProvider::Codex, None, None),
+            bot("bot-unrelated", BotProvider::Codex, None, None),
+        ];
+        assert_eq!(format_channel_history("ch-room", &[], &bots, 12_288), "");
+
+        let msgs = vec![
+            ChannelMessage {
+                seq: 1,
+                channel_id: "ch-room".to_string(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "hi".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 1_000,
+                metrics: None,
+                attachments: None,
+            },
+            ChannelMessage {
+                seq: 2,
+                channel_id: "ch-room".to_string(),
+                sender_id: "bot-a".to_string(),
+                kind: ChannelMessageKind::Bot,
+                text: "hello".to_string(),
+                reply_to_seq: Some(1),
+                created_at_ms: 1_100,
+                metrics: None,
+                attachments: None,
+            },
+        ];
+        let history = format_channel_history("ch-room", &msgs, &bots, 12_288);
+        assert!(history.contains("Participants: @bot-a (Bot bot-a)"));
+        assert!(!history.contains("bot-b"));
+        assert!(!history.contains("bot-unrelated"));
+    }
+
+    #[test]
+    fn run_human_message_turn_emits_human_message_delta_before_bot_turn() {
+        let bots_cmd = include_str!("cmd/bots.rs");
+        let start = bots_cmd
+            .find("fn run_human_message_turn(")
+            .expect("run_human_message_turn exists");
+        let body = &bots_cmd[start..];
+        let append_at = body
+            .find("append_channel_message(state.config_root(), &human_msg)?;")
+            .expect("appends human_msg");
+        let emit_at = body
+            .find("kind: \"human_message\"")
+            .expect("emits human_message delta");
+        let compile_at = body
+            .find("execute_bot_turn_for_spec(")
+            .expect("executes bot turn");
+        assert!(
+            append_at < emit_at && emit_at < compile_at,
+            "human_message must be emitted immediately after persisting human_msg and before the bot turn"
+        );
+    }
+
+    #[test]
     fn create_room_refuses_duplicate_name_without_overwriting_existing_topic_or_members() {
         use crate::bots_store::{create_room, list_channel_infos};
         use zerocode_core::bots::TurnHand;
@@ -39362,6 +39818,8 @@ mod bot_turns {
             text: "legacy hello".to_string(),
             reply_to_seq: None,
             created_at_ms: 1_000,
+            metrics: None,
+            attachments: None,
         };
         append_channel_message(root, &first).expect("append to legacy jsonl-only room");
         assert!(list_channels(root).contains(&"legacy-room".to_string()));
@@ -39390,6 +39848,8 @@ mod bot_turns {
             text: "after delete".to_string(),
             reply_to_seq: Some(1),
             created_at_ms: 2_000,
+            metrics: None,
+            attachments: None,
         };
         assert!(
             append_channel_message(root, &after_delete).is_err(),
@@ -39418,6 +39878,8 @@ mod bot_turns {
             text: "main message".to_string(),
             reply_to_seq: None,
             created_at_ms: 1_000,
+            metrics: None,
+            attachments: None,
         };
         append_channel_message(root_no_meta, &main_msg).expect("append to ch-main without meta");
         assert_eq!(
@@ -39478,6 +39940,8 @@ mod bot_turns {
                     text: "initial".to_string(),
                     reply_to_seq: None,
                     created_at_ms: ts + 1,
+                    metrics: None,
+                    attachments: None,
                 },
             )
             .expect("append before delete");
@@ -39503,6 +39967,8 @@ mod bot_turns {
                 text: "late message".to_string(),
                 reply_to_seq: Some(1),
                 created_at_ms: ts + 3,
+                metrics: None,
+                attachments: None,
             };
             assert!(
                 append_channel_message(root, &late_msg).is_err(),
@@ -39546,6 +40012,8 @@ mod bot_turns {
                 text: "keep until deleted".to_string(),
                 reply_to_seq: None,
                 created_at_ms: 1_001,
+                metrics: None,
+                attachments: None,
             },
         )
         .expect("append");
@@ -40054,6 +40522,8 @@ mod bot_turns {
                 text,
                 reply_to_seq: None,
                 created_at_ms: 1,
+                metrics: None,
+                attachments: None,
             },
         )
         .expect("the room");
@@ -42675,5 +43145,644 @@ mod bots_providers {
             page.messages.is_empty(),
             "0 lines saved from cancelled Antigravity turn"
         );
+    }
+
+    #[test]
+    fn agy_stream_accumulator_parses_steps_usage_timeout_and_raw_fallback() {
+        use crate::cmd::bots::AgyStreamAccumulator;
+        use zerocode_core::bots::BotActivityKind;
+
+        let mut acc = AgyStreamAccumulator::default();
+        acc.ingest_line(r#"{"event":"init"}"#);
+        assert_eq!(acc.activity, BotActivityKind::Thinking);
+
+        acc.ingest_line(
+            r#"{"event":"step_update","step_type":"tool_call","tool_name":"read_file","tool_info":{"parameters":{"path":"/Users/dev/acme/src/lib.rs"}}}"#,
+        );
+        assert_eq!(acc.activity, BotActivityKind::ReadingFile);
+        assert_eq!(acc.activity_target.as_deref(), Some("lib.rs"));
+
+        acc.ingest_line(r#"{"event":"step_update","step_type":"text","delta":"Hello "}"#);
+        acc.ingest_line(r#"{"event":"step_update","step_type":"text","delta":"world"}"#);
+        assert_eq!(acc.live_text, "Hello world");
+        assert_eq!(acc.activity, BotActivityKind::WritingReply);
+        assert_eq!(acc.activity_target, None);
+
+        acc.ingest_line(
+            r#"{"event":"result","status":"success","response":"Final answer","usage":{"input_tokens":120,"output_tokens":45,"cache_read_tokens":30}}"#,
+        );
+        assert_eq!(acc.finish_reply().expect("reply"), "Final answer");
+        assert_eq!(acc.input_tokens, Some(120));
+        assert_eq!(acc.output_tokens, Some(45));
+        assert_eq!(acc.cached_tokens, Some(30));
+
+        let mut timeout_acc = AgyStreamAccumulator::default();
+        timeout_acc.ingest_line(r#"{"event":"result","finished_reason":"print_timeout"}"#);
+        assert!(timeout_acc.finish_reply().is_err());
+
+        let mut raw_acc = AgyStreamAccumulator::default();
+        raw_acc.ingest_line("Plain text line 1");
+        raw_acc.ingest_line("Plain text line 2");
+        assert_eq!(
+            raw_acc.finish_reply().expect("fallback"),
+            "Plain text line 1\nPlain text line 2"
+        );
+
+        let mut capped_acc = AgyStreamAccumulator::default();
+        let huge_delta = "A".repeat(600 * 1024);
+        capped_acc.ingest_line(&format!(
+            r#"{{"event":"step_update","step_type":"text","delta":"{huge_delta}"}}"#
+        ));
+        assert_eq!(capped_acc.live_text.len(), 512 * 1024);
+    }
+
+    #[test]
+    fn composer_attachments_reject_secrets_and_unpicked_outside_paths_and_mask_tokens() {
+        use crate::cmd::bots::resolve_composer_attachments;
+        use zerocode_core::bots::ComposerAttachmentInput;
+
+        let ws = tempfile::tempdir().expect("workspace");
+        let outside = tempfile::tempdir().expect("outside");
+
+        std::fs::write(ws.path().join(".env"), "SECRET=123").expect("write env");
+        let err = resolve_composer_attachments(
+            &[ComposerAttachmentInput {
+                path: ws.path().join(".env").to_string_lossy().into_owned(),
+                line_start: None,
+                line_end: None,
+            }],
+            Some(ws.path()),
+            |_| false,
+        )
+        .expect_err("must reject .env");
+        assert_eq!(err, "attachment_forbidden_secret");
+
+        let outside_file = outside.path().join("notes.txt");
+        std::fs::write(&outside_file, "outside secret").expect("write outside");
+        let err_outside = resolve_composer_attachments(
+            &[ComposerAttachmentInput {
+                path: outside_file.to_string_lossy().into_owned(),
+                line_start: None,
+                line_end: None,
+            }],
+            Some(ws.path()),
+            |_| false,
+        )
+        .expect_err("must reject unpicked outside file");
+        assert_eq!(err_outside, "attachment_outside_workspace");
+
+        let ws_file = ws.path().join("config.txt");
+        let fake_tok = format!("sk-ant-api03-{}", "A".repeat(32));
+        std::fs::write(&ws_file, format!("line1\nkey={fake_tok}\nline3\n")).expect("write ws");
+        let (block, metas) = resolve_composer_attachments(
+            &[ComposerAttachmentInput {
+                path: "config.txt".to_string(),
+                line_start: Some(2),
+                line_end: Some(2),
+            }],
+            Some(ws.path()),
+            |_| false,
+        )
+        .expect("workspace attachment ok");
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].display_path, "config.txt");
+        assert_eq!(metas[0].line_start, Some(2));
+        assert_eq!(metas[0].line_end, Some(2));
+        assert!(!block.contains(&fake_tok), "token must be masked: {block}");
+        assert!(block.contains("--- config.txt (lines 2-2) ---"));
+    }
+
+    #[test]
+    fn append_memory_to_bot_docs_is_idempotent_and_preserves_role_md() {
+        use crate::bots_store::{ensure_bot_docs, load_registry, read_bot_docs, save_registry};
+        use crate::cmd::bots::{append_memory_to_bot_docs, parse_git_workspace_brief};
+        use zerocode_core::bots::{
+            BotAppearance, BotRegistry, BotRuntimeBinding, BotTurnErrorKind,
+        };
+
+        let dir = tempfile::tempdir().expect("config");
+        let spec = BotSpec {
+            id: "bot-mem".to_string(),
+            name: "Memory Bot".to_string(),
+            summary: "test".to_string(),
+            appearance: BotAppearance {
+                shape: "bloub".to_string(),
+                palette: "emerald".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider: BotProvider::Claude,
+                account_id: Some("profile-a1".to_string()),
+                model: "claude-sonnet".to_string(),
+                effort: None,
+            },
+            workspace_path: None,
+            custom_endpoint: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let mut reg = BotRegistry::default();
+        reg.add_bot(spec.clone()).expect("add bot");
+        save_registry(dir.path(), &reg).expect("save registry");
+        ensure_bot_docs(dir.path(), &spec, Some("# Role\nKeep me")).expect("docs");
+        let initial = read_bot_docs(dir.path(), "bot-mem").expect("initial docs");
+
+        let first = append_memory_to_bot_docs(
+            dir.path(),
+            "bot-mem",
+            "Decisions",
+            &["Use warm wire pool".to_string(), "Cap at 4".to_string()],
+        )
+        .expect("append 1");
+        assert_eq!(first.role_md, initial.role_md);
+        assert!(first.memory_md.contains("Use warm wire pool"));
+
+        let second = append_memory_to_bot_docs(
+            dir.path(),
+            "bot-mem",
+            "Decisions",
+            &["Use warm wire pool".to_string()],
+        )
+        .expect("append 2");
+        assert_eq!(second.memory_md, first.memory_md);
+
+        assert_eq!(
+            BotTurnErrorKind::classify("rate limit exceeded (429)", false),
+            BotTurnErrorKind::RateLimited
+        );
+        assert_eq!(
+            BotTurnErrorKind::classify("account expired", true),
+            BotTurnErrorKind::AuthRequired
+        );
+
+        let brief = parse_git_workspace_brief(
+            "acme",
+            "## main...origin/main [ahead 1]\n M src/lib.rs\n?? notes.txt\n",
+        );
+        assert_eq!(brief.workspace_name, "acme");
+        assert_eq!(brief.branch.as_deref(), Some("main"));
+        assert_eq!(brief.modified_count, 1);
+        assert_eq!(brief.untracked_count, 1);
+        assert_eq!(brief.hot_files, vec!["src/lib.rs", "notes.txt"]);
+        let _ = load_registry(dir.path()).expect("registry");
+    }
+
+    #[test]
+    fn chair_triage_normalizes_markdown_solo_and_blocks_peer_turns() {
+        use zerocode_core::bots::{ChairTriageOutcome, classify_chair_triage_reply};
+
+        let members = vec![
+            "bot-a".to_string(),
+            "bot-b".to_string(),
+            "bot-c".to_string(),
+        ];
+        assert_eq!(
+            classify_chair_triage_reply("**SOLO:** 안녕하세요", &members, false),
+            ChairTriageOutcome::Solo("안녕하세요".to_string())
+        );
+        assert_eq!(
+            classify_chair_triage_reply("> SOLO：하이", &members, false),
+            ChairTriageOutcome::Solo("하이".to_string())
+        );
+        assert_eq!(
+            classify_chair_triage_reply("# SOLO: ok", &members, false),
+            ChairTriageOutcome::Solo("ok".to_string())
+        );
+        assert!(matches!(
+            classify_chair_triage_reply("**DELEGATE:**\nbot-b: check ui", &members, false),
+            ChairTriageOutcome::Delegate(_)
+        ));
+        assert_eq!(
+            classify_chair_triage_reply("Let us weigh both options carefully.", &members, false),
+            ChairTriageOutcome::Discuss
+        );
+    }
+
+    #[test]
+    fn slot_wait_timeout_is_distinct_from_cancelled_and_does_not_abort_discussion() {
+        use crate::cmd::bots::{MemberSlotWaitError, discussion_slot_wait_aborts_round};
+
+        assert!(!discussion_slot_wait_aborts_round(
+            &MemberSlotWaitError::SlotTimedOut
+        ));
+        assert!(!discussion_slot_wait_aborts_round(
+            &MemberSlotWaitError::Busy("resource lock table full".to_string())
+        ));
+        assert!(discussion_slot_wait_aborts_round(
+            &MemberSlotWaitError::Cancelled
+        ));
+    }
+
+    #[test]
+    fn resolve_retry_prompt_never_feeds_bot_message_as_human_instruction() {
+        use crate::cmd::bots::resolve_retry_prompt;
+        use zerocode_core::bots::{ChannelMessage, ChannelMessageKind};
+
+        let members = vec!["bot-a".to_string(), "bot-b".to_string()];
+        let msg =
+            |seq: u64, sender_id: &str, kind: ChannelMessageKind, text: &str, reply_to_seq| {
+                ChannelMessage {
+                    seq,
+                    channel_id: "ch-room".to_string(),
+                    sender_id: sender_id.to_string(),
+                    kind,
+                    text: text.to_string(),
+                    reply_to_seq,
+                    created_at_ms: 1_000,
+                    metrics: None,
+                    attachments: None,
+                }
+            };
+
+        let messages = vec![
+            msg(
+                10,
+                "person",
+                ChannelMessageKind::Human,
+                "Audit the lock ordering",
+                None,
+            ),
+            msg(
+                11,
+                "bot-a",
+                ChannelMessageKind::DelegationPlan,
+                "DELEGATE:\nbot-b: inspect src/bots_runtime.rs",
+                Some(10),
+            ),
+            msg(
+                12,
+                "bot-b",
+                ChannelMessageKind::PeerRelay,
+                "I checked bots_runtime.rs and found X",
+                Some(11),
+            ),
+            msg(
+                13,
+                "bot-b",
+                ChannelMessageKind::Bot,
+                "Orphan bot message without human ancestor",
+                None,
+            ),
+        ];
+
+        // (a) Direct Human message trigger
+        assert_eq!(
+            resolve_retry_prompt(&messages, &members, Some("Room"), "bot-b", Some(10)).unwrap(),
+            (10, "Audit the lock ordering".to_string(), false)
+        );
+
+        // (b) DelegationPlan trigger reconstructs bot-b's share + original human prompt
+        let (seq_b, prompt_b, is_disc_b) =
+            resolve_retry_prompt(&messages, &members, Some("Room"), "bot-b", Some(11)).unwrap();
+        assert_eq!(seq_b, 10);
+        assert!(is_disc_b);
+        assert!(prompt_b.contains("inspect src/bots_runtime.rs"));
+        assert!(prompt_b.contains("Audit the lock ordering"));
+        assert!(!prompt_b.contains("DELEGATE:"));
+
+        // (c) PeerRelay trigger walks back through DelegationPlan to original Human message
+        let (seq_c, prompt_c, is_disc_c) =
+            resolve_retry_prompt(&messages, &members, Some("Room"), "bot-b", Some(12)).unwrap();
+        assert_eq!(seq_c, 10);
+        assert!(!is_disc_c);
+        assert_eq!(prompt_c, "Audit the lock ordering");
+
+        // (d) Orphan bot message fails with retry_requires_human_trigger
+        assert_eq!(
+            resolve_retry_prompt(&messages, &members, Some("Room"), "bot-b", Some(13)).unwrap_err(),
+            "retry_requires_human_trigger"
+        );
+    }
+
+    #[test]
+    fn channel_info_exposes_server_computed_turn_caps() {
+        use crate::bots_store::create_room;
+        use zerocode_core::bots::{
+            TurnHand, delegation_turns, extra_round_max_turns, parallel_discussion_max_turns,
+        };
+
+        let dir = tempfile::tempdir().expect("config");
+        let known = vec![
+            "bot-a".to_string(),
+            "bot-b".to_string(),
+            "bot-c".to_string(),
+        ];
+        let info = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "Cap Room",
+            "",
+            &known,
+            &known,
+            1_000,
+        )
+        .expect("create room");
+        assert_eq!(info.discussion_max_turns, parallel_discussion_max_turns(3));
+        assert_eq!(info.extra_round_max_turns, extra_round_max_turns(3));
+        assert_eq!(info.delegation_max_turns, usize::from(delegation_turns(3)));
+    }
+
+    #[test]
+    fn parallel_discussion_wave_turn_handles_slot_timeout_runs_conclusion_and_stays_within_max_turns()
+     {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::{append_channel_message, create_room, read_channel_page};
+        use crate::cmd::bots::{
+            BotDeltaEvent, ConcurrencyGate, MemberSlotWaitError, ParallelWaveContext,
+            ParallelWaveHost, TurnResult, run_parallel_discussion_wave_turn_with,
+        };
+        use zerocode_core::bots::{
+            BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec,
+            BotTurnErrorKind, BotTurnMetrics, ChannelMessage, ChannelMessageKind, DiscussionPhase,
+            MAX_REBUTTAL_SPEAKERS, TurnHand, parallel_discussion_max_turns, parallel_opening_input,
+            rebuttal_input, select_rebuttal_speakers,
+        };
+
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let make_bot = |id: &str, name: &str| BotSpec {
+            id: id.to_string(),
+            name: name.to_string(),
+            summary: String::new(),
+            appearance: BotAppearance {
+                shape: "pebble".to_string(),
+                palette: "cobalt".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider: BotProvider::Codex,
+                account_id: None,
+                model: "gpt-5".to_string(),
+                effort: None,
+            },
+            workspace_path: None,
+            custom_endpoint: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let registry = BotRegistry {
+            schema_version: zerocode_core::bots::SCHEMA_VERSION,
+            bots: vec![
+                make_bot("bot-a", "Chair"),
+                make_bot("bot-b", "Builder"),
+                make_bot("bot-c", "Reviewer"),
+            ],
+        };
+        let members = vec![
+            "bot-a".to_string(),
+            "bot-b".to_string(),
+            "bot-c".to_string(),
+        ];
+        let info = create_room(
+            config_dir.path(),
+            TurnHand::Person,
+            "Parallel Room",
+            "Design",
+            &members,
+            &members,
+            1_000,
+        )
+        .expect("create room");
+        assert_eq!(info.discussion_max_turns, parallel_discussion_max_turns(3));
+
+        let rt = BotsRuntime::default();
+        let chair = &registry.bots[0];
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, &info.id, chair, 1_000)
+            .expect("chair opening admitted");
+        let human_msg = ChannelMessage {
+            seq: 100,
+            channel_id: info.id.clone(),
+            sender_id: "person".to_string(),
+            kind: ChannelMessageKind::Human,
+            text: "Review the plan".to_string(),
+            reply_to_seq: None,
+            created_at_ms: 1_000,
+            metrics: None,
+            attachments: None,
+        };
+        let chair_msg = ChannelMessage {
+            seq: 101,
+            channel_id: info.id.clone(),
+            sender_id: chair.id.clone(),
+            kind: ChannelMessageKind::Bot,
+            text: "Initial chair framing".to_string(),
+            reply_to_seq: Some(human_msg.seq),
+            created_at_ms: 1_050,
+            metrics: None,
+            attachments: None,
+        };
+        append_channel_message(config_dir.path(), &human_msg).expect("human saved");
+        append_channel_message(config_dir.path(), &chair_msg).expect("chair saved");
+        rt.finish_turn(&chair.id, BotMood::Responded);
+
+        let disc_cancel = rt
+            .begin_discussion_if_generation(&info.id, admission.generation)
+            .expect("discussion begins");
+        assert!(rt.start_parallel_discussion_guard(
+            &info.id,
+            admission.generation,
+            1_100,
+            members.len(),
+        ));
+
+        let gate = ConcurrencyGate::new(2);
+        let events: Mutex<Vec<BotDeltaEvent>> = Mutex::new(Vec::new());
+        let emit_delta = |delta: BotDeltaEvent, _force: bool| {
+            events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(delta);
+        };
+        let finish_turn = |bot_id: &str, mood: BotMood| {
+            rt.finish_turn(bot_id, mood);
+        };
+        let host = ParallelWaveHost {
+            config_root: config_dir.path(),
+            local_data_root: data_dir.path(),
+            runtime: &rt,
+            emit_delta: &emit_delta,
+            finish_turn: &finish_turn,
+        };
+
+        let executed_turns = AtomicUsize::new(1); // Chair opening turn already executed.
+        let active_w1 = Mutex::new(vec!["bot-b".to_string(), "bot-c".to_string()]);
+        let completed_w1 = AtomicUsize::new(1);
+        let wave1_spoken = Mutex::new(vec![(chair.id.clone(), chair_msg.text.clone())]);
+        let last_msg = Mutex::new(Some(chair_msg));
+        let any_cancelled = AtomicBool::new(false);
+
+        let wave1_ctx = ParallelWaveContext {
+            registry: &registry,
+            channel_id: &info.id,
+            relay_generation: admission.generation,
+            trigger_seq: human_msg.seq,
+            phase: DiscussionPhase::Opening,
+            total: members.len(),
+            persist_pass_skip: true,
+            gate: &gate,
+            active: &active_w1,
+            completed: &completed_w1,
+            last_msg: &last_msg,
+            any_cancelled: &any_cancelled,
+            disc_cancel: &disc_cancel,
+            spoken_sink: Some(&wave1_spoken),
+        };
+
+        for member_id in ["bot-b", "bot-c"] {
+            run_parallel_discussion_wave_turn_with(
+                &host,
+                &wave1_ctx,
+                member_id,
+                |bot, _spec, _deadline_ms| {
+                    executed_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Ok(TurnResult {
+                        text: format!("Wave 1 view from {}", bot.name),
+                        metrics: BotTurnMetrics::default(),
+                    })
+                },
+                |bot| parallel_opening_input(Some("Design"), &human_msg.text, &bot.name, false),
+                |runtime, ch, bot, _cancel| {
+                    if bot.id == "bot-b" {
+                        Err(MemberSlotWaitError::SlotTimedOut)
+                    } else {
+                        runtime
+                            .begin_discussion_member_turn(ch, bot, 1_200)
+                            .map_err(|err| MemberSlotWaitError::Busy(err.into_message()))
+                    }
+                },
+            );
+        }
+
+        assert!(
+            !any_cancelled.load(std::sync::atomic::Ordering::Acquire),
+            "SlotTimedOut must not mark the discussion cancelled after Wave 1"
+        );
+        let w1_ordered = wave1_spoken
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let selected =
+            select_rebuttal_speakers(&members, &registry.bots, &w1_ordered, MAX_REBUTTAL_SPEAKERS);
+        assert_eq!(selected, vec!["bot-c".to_string()]);
+
+        let active_w2 = Mutex::new(selected.clone());
+        let completed_w2 = AtomicUsize::new(0);
+        let wave2_ctx = ParallelWaveContext {
+            registry: &registry,
+            channel_id: &info.id,
+            relay_generation: admission.generation,
+            trigger_seq: human_msg.seq,
+            phase: DiscussionPhase::Rebuttal,
+            total: selected.len(),
+            persist_pass_skip: false,
+            gate: &gate,
+            active: &active_w2,
+            completed: &completed_w2,
+            last_msg: &last_msg,
+            any_cancelled: &any_cancelled,
+            disc_cancel: &disc_cancel,
+            spoken_sink: None,
+        };
+        for speaker_id in &selected {
+            run_parallel_discussion_wave_turn_with(
+                &host,
+                &wave2_ctx,
+                speaker_id,
+                |_bot, _spec, _deadline_ms| {
+                    executed_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Ok(TurnResult {
+                        text: "Wave 2 rebuttal from Reviewer".to_string(),
+                        metrics: BotTurnMetrics::default(),
+                    })
+                },
+                |_| rebuttal_input(Some("Design"), &human_msg.text, &w1_ordered),
+                |runtime, ch, bot, _cancel| {
+                    runtime
+                        .begin_discussion_member_turn(ch, bot, 1_300)
+                        .map_err(|err| MemberSlotWaitError::Busy(err.into_message()))
+                },
+            );
+        }
+
+        assert!(
+            !any_cancelled.load(std::sync::atomic::Ordering::Acquire),
+            "SlotTimedOut must not mark the discussion cancelled after Wave 2"
+        );
+        assert!(
+            !disc_cancel.is_cancelled(),
+            "SlotTimedOut must not cancel the room discussion token"
+        );
+
+        // Wave 3: Chair Conclusion still reserves and persists after bot-b's SlotTimedOut.
+        assert!(
+            rt.reserve_parallel_discussion_turn(&info.id, admission.generation, &chair.id, 1_400)
+                .is_some(),
+            "Chair Conclusion must still run after 1 member SlotTimedOut"
+        );
+        executed_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        rt.finish_reserved_peer_reply(&info.id, &chair.id);
+        let conclusion_msg = ChannelMessage {
+            seq: 200,
+            channel_id: info.id.clone(),
+            sender_id: chair.id.clone(),
+            kind: ChannelMessageKind::DiscussionConclusion,
+            text: "CONCLUSION: Ship the unified discussion path.".to_string(),
+            reply_to_seq: Some(human_msg.seq),
+            created_at_ms: 1_450,
+            metrics: None,
+            attachments: None,
+        };
+        append_channel_message(config_dir.path(), &conclusion_msg).expect("conclusion saved");
+
+        let total_executed = executed_turns.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(total_executed, 4);
+        assert!(
+            total_executed <= info.discussion_max_turns,
+            "executed turns ({total_executed}) exceeded ChannelInfo cap ({})",
+            info.discussion_max_turns
+        );
+
+        let page = read_channel_page(config_dir.path(), &info.id, None, 50).expect("read page");
+        assert!(
+            page.messages.iter().any(|m| {
+                m.sender_id == "bot-b"
+                    && m.kind == ChannelMessageKind::TurnFailed
+                    && m.text.contains("busy on another turn")
+            }),
+            "bot-b SlotTimedOut must emit a skip TurnFailed row"
+        );
+        assert!(
+            page.messages
+                .iter()
+                .any(|m| m.sender_id == "bot-a"
+                    && m.kind == ChannelMessageKind::DiscussionConclusion),
+            "Chair Conclusion must still be persisted"
+        );
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(recorded.iter().any(|ev| {
+            ev.kind == "turn_failed"
+                && ev.bot_id.as_deref() == Some("bot-b")
+                && ev.error_kind == Some(BotTurnErrorKind::TimedOut)
+        }));
+
+        // Guard enforces exact UI ChannelInfo cap (parallel_discussion_max_turns(3) == 6).
+        let mut guard_reserved = total_executed;
+        while rt
+            .reserve_parallel_discussion_turn(&info.id, admission.generation, "bot-c", 1_500)
+            .is_some()
+        {
+            guard_reserved += 1;
+            rt.finish_reserved_peer_reply(&info.id, "bot-c");
+        }
+        assert_eq!(guard_reserved, info.discussion_max_turns);
+
+        rt.finish_discussion(&info.id);
+        rt.finish_relay_window(&info.id, admission.generation);
     }
 }

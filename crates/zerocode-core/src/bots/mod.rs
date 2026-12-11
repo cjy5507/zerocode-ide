@@ -18,20 +18,26 @@ pub use memory::{
     compile_turn_context, compile_turn_context_for_session,
 };
 pub use model::{
-    BotAppearance, BotCustomEndpoint, BotMood, BotProvider, BotRegistry, BotRuntimeBinding,
-    BotSpec, BotWireKind, ChannelMessage, ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
-    MAX_BOTS, MAX_ENDPOINT_MODEL_ID_LEN, MAX_ENDPOINT_URL_LEN, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT,
-    QueuedHumanMessage, QueuedMessageStatus, TurnFailure, ZO_BOT_TURN_TIMEOUT_SECS,
+    BotActivityKind, BotAppearance, BotCustomEndpoint, BotMessageAttachmentMeta, BotMood,
+    BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotTurnErrorKind, BotTurnMetrics,
+    BotWireKind, BotWorkspaceBrief, ChannelMessage, ChannelMessageKind, ComposerAttachmentInput,
+    DiscussionPhase, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN, MAX_BOTS, MAX_ENDPOINT_MODEL_ID_LEN,
+    MAX_ENDPOINT_URL_LEN, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT, QueuedHumanMessage,
+    QueuedMessageStatus, TurnFailure, ZO_BOT_TURN_TIMEOUT_SECS,
 };
 pub use relay::{
-    ChainClock, DEFAULT_RESOURCE_LEASE_MS, DelegationOutcome, DelegationPlan, DelegationStatus,
-    DiscussionRole, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_RESOURCE_LOCKS, MAX_ROOM_MEMBERS,
+    ChainClock, ChairTriageOutcome, DEFAULT_RESOURCE_LEASE_MS, DelegationOutcome, DelegationPlan,
+    DelegationStatus, DiscussionRole, MAX_COMPACT_ROSTER_BYTES, MAX_PEER_REPLIES,
+    MAX_PEER_REPLY_CHARS, MAX_REBUTTAL_SPEAKERS, MAX_RESOURCE_LOCKS, MAX_ROOM_MEMBERS,
     MAX_ROOM_TOPIC_CHARS, MAX_ROSTER_MEMORY_BYTES, MAX_ROSTER_ROLE_BYTES, MAX_ROSTER_TOTAL_BYTES,
     MAX_SHARE_CHARS, PlannedShare, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
     ResourceLease, ResourceLockTable, RosterMember, TurnHand, WINDING_DOWN_DIRECTIVE,
-    build_member_roster, delegation_input, delegation_ledger, delegation_member_kind,
+    build_compact_member_roster, build_member_roster, chair_triage_input,
+    classify_chair_triage_reply, delegation_input, delegation_ledger, delegation_member_kind,
     delegation_outcomes, delegation_split_input, delegation_turns, discussion_input,
-    discussion_reply, discussion_turns, parse_delegation_plan,
+    discussion_reply, discussion_turns, extra_round_max_turns, is_pass_reply,
+    parallel_discussion_max_turns, parallel_opening_input, parse_delegation_plan,
+    parse_mentioned_bot_ids, rebuttal_input, select_rebuttal_speakers, strip_solo_marker,
 };
 pub use routine::{
     FATIGUE_FAILURE_LIMIT, MAX_ACTIVE_ROUTINES, MAX_ROUTINES_TOTAL, MIN_INTERVAL_MS, RoutineRecord,
@@ -121,7 +127,7 @@ impl std::error::Error for BotsError {}
 
 /// Deterministic 64-bit FNV-1a hash (pinned algorithm, compiler-independent).
 #[must_use]
-pub(crate) fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+pub fn fnv1a_bytes(bytes: &[u8]) -> u64 {
     bytes.iter().fold(FNV_OFFSET_BASIS, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
     })
