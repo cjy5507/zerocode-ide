@@ -82,6 +82,9 @@ const MAX_SUMMARY_RELATIONS: usize = 3;
 /// the two is the later word.
 pub const INGESTED_AT_FIELD: &str = "ingested_at";
 
+/// Frontmatter key tagging a page to a specific project/workspace name.
+pub const PROJECT_FIELD: &str = "project";
+
 /// `ingested_at` as seconds since the Unix epoch, or nothing when it is not a
 /// date this can be sure of.
 ///
@@ -253,6 +256,8 @@ struct CachedPage {
     written: Vec<(RelationKind, String)>,
     /// The page's `ingested_at`, as written.
     ingested_at: Option<String>,
+    /// Normalized `project:` tag, when declared in frontmatter.
+    project: Option<String>,
 }
 
 /// One page after the walk, before the vault-wide link resolution.
@@ -266,6 +271,8 @@ struct PendingPage {
     written: Vec<(RelationKind, String)>,
     /// The page's `ingested_at`, as written.
     ingested_at: Option<String>,
+    /// Normalized `project:` tag, when declared in frontmatter.
+    project: Option<String>,
     source: PendingSource,
 }
 
@@ -398,6 +405,7 @@ fn index_page(
                 base_summary: cached.base_summary,
                 written: cached.written,
                 ingested_at: cached.ingested_at,
+                project: cached.project,
                 source: PendingSource::Cached(cached.page),
             });
         }
@@ -411,6 +419,9 @@ fn index_page(
     let written = written_relations(frontmatter, body);
     let ingested_at = frontmatter_field(frontmatter, INGESTED_AT_FIELD)
         .map(|value| unquote(value.trim()).trim().to_string())
+        .filter(|value| !value.is_empty());
+    let project = frontmatter_field(frontmatter, PROJECT_FIELD)
+        .map(|value| unquote(value.trim()).trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty());
     let entry = MemoryEntry {
         summary: base_summary.clone(),
@@ -426,6 +437,7 @@ fn index_page(
         base_summary,
         written,
         ingested_at,
+        project,
         source: PendingSource::Fresh {
             entry,
             body: body.to_string(),
@@ -522,7 +534,8 @@ fn resolve(pending: Vec<PendingPage>, capped: bool) -> (CorpusScan, BTreeMap<Pat
                 entry.summary = summary;
                 Arc::new(
                     IndexedCorpusPage::new(entry, &body, relations)
-                        .ingested(page.ingested_at.clone()),
+                        .ingested(page.ingested_at.clone())
+                        .project(page.project.clone()),
                 )
             }
             // The `Arc` is shared with every retriever built from an earlier
@@ -544,6 +557,7 @@ fn resolve(pending: Vec<PendingPage>, capped: bool) -> (CorpusScan, BTreeMap<Pat
                 base_summary: page.base_summary,
                 written: page.written,
                 ingested_at: page.ingested_at,
+                project: page.project,
             },
         );
         pages.push(indexed);

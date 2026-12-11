@@ -529,6 +529,12 @@ where
             return None;
         }
         let latest = self.latest_user_text()?;
+        let latest_asked = zerocode_core::second_brain_related::recall_words(&latest);
+        let latest_is_follow_up = is_short_follow_up(&latest);
+        if latest_asked.is_none() && !latest_is_follow_up {
+            return None;
+        }
+        let latest_part = latest_asked.as_deref().unwrap_or_else(|| latest.trim());
         // Keep one substantive earlier user turn in the lexical query even
         // when the latest request is long. A long request can still refer to
         // context from the preceding turn, while assistant/tool text must not
@@ -548,10 +554,18 @@ where
             if is_short_follow_up(text.as_ref()) {
                 continue;
             }
-            return Some(Cow::Owned(format!("{}\n{}", asked_words(&text).trim(), asked_words(&latest).trim())));
+            let Some(prior_asked) = zerocode_core::second_brain_related::recall_words(text.as_ref())
+            else {
+                continue;
+            };
+            return Some(Cow::Owned(format!(
+                "{}\n{}",
+                prior_asked.trim(),
+                latest_part.trim()
+            )));
         }
 
-        Some(zerocode_core::second_brain_related::recall_words(&latest).map_or(latest, Cow::Owned))
+        latest_asked.map(Cow::Owned)
     }
 
     pub(super) fn build_request(
@@ -952,15 +966,6 @@ fn log_build_segment(label: &str, started_at: std::time::Instant) {
     if ms >= 10 {
         eprintln!("[TURN-SEG]   build_request/{label} = {ms}ms (synchronous; starves render_tick)");
     }
-}
-
-/// What a user message asks recall with: the window's own reading of a
-/// prompt ([`zerocode_core::second_brain_related::recall_words`]) — above all
-/// the task after a worker's briefing, whose words are the same in every
-/// worker's prompt and recalled another project's pages (t-115139 Z5) — or
-/// the message as it stands when that reading finds nothing.
-fn asked_words(text: &str) -> Cow<'_, str> {
-    zerocode_core::second_brain_related::recall_words(text).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
 fn message_text(message: &ConversationMessage) -> Option<Cow<'_, str>> {

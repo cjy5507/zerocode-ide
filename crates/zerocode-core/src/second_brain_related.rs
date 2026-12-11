@@ -369,6 +369,166 @@ pub fn recall_words(prompt: &str) -> Option<String> {
     (!asked_tokens(words).is_empty()).then(|| words.to_string())
 }
 
+/// Discount factor applied to adjacent overlapping CJK bigrams within the same
+/// run so one multi-character word does not sum its overlapping windows at full
+/// independent surprise weight.
+pub const OVERLAPPING_BIGRAM_SURPRISE_WEIGHT: f64 = 0.60;
+
+/// One normalized run of a prompt for surprise scoring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryRun {
+    Word(String),
+    Cjk {
+        bigrams: Vec<String>,
+        aliases: Vec<String>,
+    },
+}
+
+fn push_word_query_run(
+    word: &mut String,
+    seen: &mut BTreeSet<(bool, String)>,
+    runs: &mut Vec<QueryRun>,
+) {
+    if word.is_empty() {
+        return;
+    }
+    let text = std::mem::take(word);
+    if !asking_pieces().contains(text.as_str()) && seen.insert((false, text.clone())) {
+        runs.push(QueryRun::Word(text));
+    }
+}
+
+fn push_cjk_query_run(
+    chars: &mut Vec<char>,
+    seen: &mut BTreeSet<(bool, String)>,
+    runs: &mut Vec<QueryRun>,
+) {
+    if chars.is_empty() {
+        return;
+    }
+    let run_text: String = chars.iter().collect();
+    if !seen.insert((true, run_text.clone())) {
+        chars.clear();
+        return;
+    }
+    let bigrams = match chars.as_slice() {
+        [only] => vec![only.to_string()],
+        slice => slice
+            .windows(2)
+            .filter_map(|pair| {
+                let [a, b] = pair else { return None };
+                let mut bigram = String::with_capacity(a.len_utf8() + b.len_utf8());
+                bigram.push(*a);
+                bigram.push(*b);
+                Some(bigram)
+            })
+            .collect(),
+    };
+    chars.clear();
+    let mut aliases = Vec::new();
+    for (spelling, name) in latin_names() {
+        if run_text
+            .strip_prefix(spelling)
+            .is_some_and(|rest| rest.is_empty() || name_endings().contains(rest))
+            && !asking_pieces().contains(*name)
+            && !aliases.iter().any(|existing| existing == name)
+        {
+            aliases.push((*name).to_string());
+        }
+    }
+    if bigrams
+        .iter()
+        .any(|bigram| !asking_pieces().contains(bigram.as_str()))
+        || !aliases.is_empty()
+    {
+        runs.push(QueryRun::Cjk { bigrams, aliases });
+    }
+}
+
+/// Distinct normalized runs of `text`, preserving run boundaries and bigram
+/// order for adjacent-overlap discounting.
+#[must_use]
+pub fn query_runs(text: &str) -> Vec<QueryRun> {
+    let mut runs = Vec::new();
+    let mut seen: BTreeSet<(bool, String)> = BTreeSet::new();
+    let mut ascii_run = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        if is_cjk(ch) {
+            push_word_query_run(&mut ascii_run, &mut seen, &mut runs);
+            cjk_run.push(ch);
+        } else if ch.is_alphanumeric() {
+            push_cjk_query_run(&mut cjk_run, &mut seen, &mut runs);
+            ascii_run.push(ch);
+        } else {
+            push_word_query_run(&mut ascii_run, &mut seen, &mut runs);
+            push_cjk_query_run(&mut cjk_run, &mut seen, &mut runs);
+        }
+    }
+    push_word_query_run(&mut ascii_run, &mut seen, &mut runs);
+    push_cjk_query_run(&mut cjk_run, &mut seen, &mut runs);
+    runs
+}
+
+/// Sum token surprise across distinct runs, discounting adjacent matched
+/// overlapping CJK bigrams within the same run by
+/// [`OVERLAPPING_BIGRAM_SURPRISE_WEIGHT`].
+#[must_use]
+pub fn discounted_surprise<F>(runs: &[QueryRun], mut token_surprise: F) -> f64
+where
+    F: FnMut(&str) -> Option<f64>,
+{
+    let mut used: BTreeSet<&str> = BTreeSet::new();
+    let mut total = 0.0;
+    for run in runs {
+        match run {
+            QueryRun::Word(word) => {
+                if used.contains(word.as_str()) {
+                    continue;
+                }
+                if let Some(surprise) = token_surprise(word) {
+                    used.insert(word.as_str());
+                    total += surprise;
+                }
+            }
+            QueryRun::Cjk { bigrams, aliases } => {
+                let mut prev_matched = false;
+                for bigram in bigrams {
+                    if asking_pieces().contains(bigram.as_str()) {
+                        prev_matched = false;
+                        continue;
+                    }
+                    if used.contains(bigram.as_str()) {
+                        prev_matched = true;
+                        continue;
+                    }
+                    if let Some(surprise) = token_surprise(bigram) {
+                        used.insert(bigram.as_str());
+                        total += if prev_matched {
+                            OVERLAPPING_BIGRAM_SURPRISE_WEIGHT * surprise
+                        } else {
+                            surprise
+                        };
+                        prev_matched = true;
+                    } else {
+                        prev_matched = false;
+                    }
+                }
+                for alias in aliases {
+                    if used.contains(alias.as_str()) {
+                        continue;
+                    }
+                    if let Some(surprise) = token_surprise(alias) {
+                        used.insert(alias.as_str());
+                        total += surprise;
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
 /// The tokens a prompt searches with: its own, without the pieces that only
 /// say how it asks, and with the Latin name of any Korean spelling it holds.
 /// `zo vault search` picks a page's best line by them.
@@ -438,11 +598,12 @@ pub fn related_block(
     if tokens.is_empty() {
         return None;
     }
+    let runs = query_runs(prompt);
 
     // A page the words found stands for itself unless another replaced it;
     // then that page takes its score, and its line.
     let replaced = Replaced::of(graph);
-    let mut found: Vec<Found> = page_scores(graph, &tokens)
+    let mut found: Vec<Found> = page_scores(graph, &tokens, &runs)
         .into_iter()
         .enumerate()
         .filter(|(_, score)| *score > 0.0)
@@ -481,7 +642,7 @@ struct Holding {
 /// name, with its first paragraph at [`EXCERPT_WEIGHT`], each word counted once
 /// in a field. A node the block never names, a page that holds none of the
 /// words and a page chance would explain all score zero.
-fn page_scores(graph: &VaultGraph, tokens: &BTreeSet<String>) -> Vec<f64> {
+fn page_scores(graph: &VaultGraph, tokens: &BTreeSet<String>, runs: &[QueryRun]) -> Vec<f64> {
     let asked: Vec<&str> = tokens.iter().map(String::as_str).collect();
     let mut name_holders = vec![0_u32; asked.len()];
     let mut excerpt_holders = vec![0_u32; asked.len()];
@@ -540,11 +701,11 @@ fn page_scores(graph: &VaultGraph, tokens: &BTreeSet<String>) -> Vec<f64> {
     let average_excerpt = (total_excerpt_length / vault).max(1.0);
     let bar = chance_bar(pages);
     for holding in holdings {
-        let surprise: f64 = holding
-            .in_either
-            .iter()
-            .map(|&word| surprise_of(pages, either_holders[word]))
-            .sum();
+        let surprise = discounted_surprise(runs, |token| {
+            let word = asked.binary_search(&token).ok()?;
+            holding.in_either.binary_search(&word).ok()?;
+            Some(surprise_of(pages, either_holders[word]))
+        });
         if surprise < bar {
             continue;
         }
@@ -1735,6 +1896,49 @@ mod tests {
             ),
             "{}",
             block.text
+        );
+    }
+
+    #[test]
+    fn query_runs_and_discounted_surprise_are_idempotent_on_repeated_runs() {
+        let once = query_runs("개선하면");
+        let twice = query_runs("개선하면 개선하면");
+        assert_eq!(once, twice);
+
+        let surprise_once = discounted_surprise(&once, |_| Some(2.0));
+        let surprise_twice = discounted_surprise(&twice, |_| Some(2.0));
+        assert!((surprise_once - surprise_twice).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn discounted_surprise_discounts_adjacent_cjk_bigrams_and_resets_across_asking_gaps() {
+        // "개선하면" -> ["개선", "선하", "하면"]; "하면" is an asking piece.
+        // "개선" gets 1.0 * 2.0, "선하" (adjacent) gets 0.60 * 2.0, "하면" skipped.
+        let runs = query_runs("개선하면");
+        let score = discounted_surprise(&runs, |_| Some(2.0));
+        let expected = 2.0 + OVERLAPPING_BIGRAM_SURPRISE_WEIGHT * 2.0;
+        assert!(
+            (score - expected).abs() < 1e-12,
+            "got {score}, expected {expected}"
+        );
+
+        // Construct a single CJK run with an asking-piece bigram ("하면") sitting
+        // between two non-asking bigrams ("가나" and "나하", "하면", "면서").
+        // Adjacent non-asking matches discount; an asking-piece gap resets `prev_matched`.
+        let gapped = [QueryRun::Cjk {
+            bigrams: vec![
+                "가나".to_string(),
+                "하면".to_string(),
+                "면서".to_string(),
+                "서다".to_string(),
+            ],
+            aliases: Vec::new(),
+        }];
+        let gapped_score = discounted_surprise(&gapped, |_| Some(3.0));
+        let expected_gapped = 3.0 + 3.0 + OVERLAPPING_BIGRAM_SURPRISE_WEIGHT * 3.0;
+        assert!(
+            (gapped_score - expected_gapped).abs() < 1e-12,
+            "got {gapped_score}, expected {expected_gapped}"
         );
     }
 }

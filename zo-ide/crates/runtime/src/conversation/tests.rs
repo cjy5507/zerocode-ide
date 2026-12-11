@@ -9652,6 +9652,87 @@ fn recall_query_for_the_first_turn_is_that_turn_alone() {
 }
 
 #[test]
+fn recall_query_returns_none_for_machine_envelope_and_bare_slash_command_even_with_prior_turn() {
+    for latest in [
+        "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>"
+            .to_string(),
+        "/status".to_string(),
+        zerocode_core::orchestration::RESTART_NUDGE.to_string(),
+        zerocode_core::orchestration::pointer_text(1),
+        "<cross-session-message from=\"uds:/tmp/zo-socks/0000.sock\" from-name=\"zerocode-00\" from-mode=\"bypass\">\n완료\n</cross-session-message>"
+            .to_string(),
+    ] {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            NoopApiClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["base prompt".to_string()],
+        );
+        runtime
+            .session
+            .push_user_text("파서 버그 고쳐줘")
+            .expect("prior user message");
+        runtime
+            .session
+            .push_user_text(latest.clone())
+            .expect("machine or command message");
+        assert_eq!(runtime.recall_query_text(), None, "{latest:?}");
+    }
+}
+
+#[test]
+fn recall_query_returns_none_for_pure_acknowledgement_even_with_prior_turn() {
+    for ack in ["고마워", "그렇게 해줘", "끝났어?"] {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            NoopApiClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["base prompt".to_string()],
+        );
+        runtime
+            .session
+            .push_user_text("파서 버그 고쳐줘")
+            .expect("prior user message");
+        runtime
+            .session
+            .push_user_text(ack)
+            .expect("acknowledgement");
+        assert_eq!(runtime.recall_query_text(), None, "{ack:?}");
+    }
+}
+
+#[test]
+fn recall_query_skips_non_asking_prior_turn_to_find_substantive_turn() {
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base prompt".to_string()],
+    );
+    runtime
+        .session
+        .push_user_text("파서 버그 고쳐줘")
+        .expect("substantive user message");
+    runtime
+        .session
+        .push_user_text("<task-notification><task-id>b1</task-id></task-notification>")
+        .expect("machine notice");
+    runtime
+        .session
+        .push_user_text("고마워")
+        .expect("acknowledgement");
+    runtime.session.push_user_text("git?").expect("follow-up");
+
+    assert_eq!(
+        runtime.recall_query_text().as_deref(),
+        Some("파서 버그 고쳐줘\ngit?")
+    );
+}
+
+#[test]
 fn recall_reminder_section_async_matches_sync_path() {
     // FREEZE-1: the streaming path runs recall off-thread via spawn_blocking; it
     // must produce identical wire reminders as the synchronous (headless) recall.

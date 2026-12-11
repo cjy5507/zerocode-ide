@@ -76,6 +76,7 @@ pub struct LexicalMemoryRetriever {
     /// reader had ever answered.
     demand_source: Option<Arc<dyn RecallDemandSource>>,
     active_model: Option<MemoryModelTag>,
+    active_project: Option<String>,
 }
 
 /// Where a retriever asks, on every recall, what readers have done with the
@@ -404,6 +405,8 @@ pub struct IndexedCorpusPage {
     /// The page's `ingested_at` frontmatter, as written. Read only to say which
     /// of two pages that contradict each other is the later word.
     ingested_at: Option<String>,
+    /// Normalized `project:` frontmatter tag, when declared.
+    project: Option<String>,
 }
 
 impl IndexedCorpusPage {
@@ -423,6 +426,7 @@ impl IndexedCorpusPage {
             ),
             relations,
             ingested_at: None,
+            project: None,
         }
     }
 
@@ -437,6 +441,21 @@ impl IndexedCorpusPage {
     #[must_use]
     pub fn ingested_at(&self) -> Option<&str> {
         self.ingested_at.as_deref()
+    }
+
+    /// The same page, carrying the project it belongs to.
+    #[must_use]
+    pub fn project(mut self, project: Option<String>) -> Self {
+        self.project = project
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
+        self
+    }
+
+    /// Which project this page belongs to, when its frontmatter named one.
+    #[must_use]
+    pub fn page_project(&self) -> Option<&str> {
+        self.project.as_deref()
     }
 
     /// The same page under a new summary and new links, keeping the tokens.
@@ -459,6 +478,7 @@ impl IndexedCorpusPage {
             indexed,
             relations,
             ingested_at: self.ingested_at.clone(),
+            project: self.project.clone(),
         }
     }
 
@@ -501,6 +521,7 @@ impl LexicalMemoryRetriever {
             demand: Arc::new(RecallDemand::default()),
             demand_source: None,
             active_model: None,
+            active_project: None,
         }
     }
 
@@ -549,6 +570,16 @@ impl LexicalMemoryRetriever {
         self
     }
 
+    /// Tell the retriever which project workspace is active, so recall prefers
+    /// its pages and suppresses unsolicited foreign-project pages.
+    #[must_use]
+    pub fn with_active_project(mut self, active_project: Option<&str>) -> Self {
+        self.active_project = active_project
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
+        self
+    }
+
     /// Keep re-reading `roots` — the stores `entries` was just merged from —
     /// whenever they change on disk.
     fn watching(
@@ -566,6 +597,7 @@ impl LexicalMemoryRetriever {
             demand: Arc::new(RecallDemand::default()),
             demand_source: None,
             active_model: None,
+            active_project: None,
         }
     }
 
@@ -624,6 +656,22 @@ impl LexicalMemoryRetriever {
             .map(std::sync::Arc::as_ref)
     }
 
+    fn corpus_slug_allowed(
+        &self,
+        slug: &str,
+        query_lower: &str,
+        query_tokens: &BTreeSet<String>,
+    ) -> bool {
+        self.corpus_page(slug).is_none_or(|page| {
+            page_allowed_for_active_project(
+                page,
+                self.active_project.as_deref(),
+                query_lower,
+                query_tokens,
+            )
+        })
+    }
+
     /// Re-read the stores when their fingerprint moved since the last reading.
     ///
     /// This is what makes a memory written mid-session recallable in that same
@@ -678,7 +726,13 @@ impl LexicalMemoryRetriever {
     /// plus whatever lexical score the neighbour earned on its own. Taken over
     /// seeds it is a max, not a sum: a page several seeds point at is one
     /// answer arrived at three ways, not three answers.
-    fn expand_graph_neighbors<'a>(&'a self, demand: &RecallDemand, candidates: &mut Vec<Candidate<'a>>) {
+    fn expand_graph_neighbors<'a>(
+        &'a self,
+        demand: &RecallDemand,
+        query_lower: &str,
+        query_tokens: &BTreeSet<String>,
+        candidates: &mut Vec<Candidate<'a>>,
+    ) {
         if self.corpus.is_empty() {
             return;
         }
@@ -716,7 +770,9 @@ impl LexicalMemoryRetriever {
                 // Readers have answered about this page; the graph does not
                 // bring it back in on another page's words. Its own words
                 // still can, below.
-                if demand.unaddressed(neighbor) {
+                if demand.unaddressed(neighbor)
+                    || !self.corpus_slug_allowed(neighbor, query_lower, query_tokens)
+                {
                     continue;
                 }
                 let Some(decay) = relation_decay(kind) else {
@@ -1249,9 +1305,7 @@ impl LexicalMemoryRetriever {
     /// matched whole already, and every other query ranks exactly as it
     /// always did. `None` rather than an empty list, so the hybrid does not
     /// ask its dense half either.
-    fn recall_by_words(&self, query: &str, k: usize) -> Option<Vec<MemoryHit>> {
-        self.refresh_if_stale();
-        let index = self.read_index();
+    fn query_tokens_for_recall(&self, query: &str, index: &MemoryIndex) -> Option<BTreeSet<String>> {
         let mut query_tokens = BTreeSet::new();
         let mut runs = 0usize;
         let mut first_cjk: Vec<char> = Vec::new();
@@ -1268,9 +1322,32 @@ impl LexicalMemoryRetriever {
         });
         query_tokens.retain(|token| !asking_pieces().contains(token.as_str()));
         let lone_cjk = runs == 1 && !first_cjk.is_empty() && !names_a_latin_word;
-        if query_tokens.is_empty() || (lone_cjk && !self.names(&index).named(&first_cjk)) {
+        if query_tokens.is_empty() || (lone_cjk && !self.names(index).named(&first_cjk)) {
             return None;
         }
+        Some(query_tokens)
+    }
+
+    fn apply_project_boost(&self, lexical: i64, page: Option<&IndexedCorpusPage>) -> i64 {
+        let (Some(active), Some(page_project)) = (
+            self.active_project.as_deref(),
+            page.and_then(IndexedCorpusPage::page_project),
+        ) else {
+            return lexical;
+        };
+        if active == page_project {
+            lexical.saturating_mul(PROJECT_MATCH_BOOST_NUM) / PROJECT_MATCH_BOOST_DEN
+        } else {
+            lexical
+        }
+    }
+
+    fn recall_by_words(&self, query: &str, k: usize) -> Option<Vec<MemoryHit>> {
+        self.refresh_if_stale();
+        let index = self.read_index();
+        let query_tokens = self.query_tokens_for_recall(query, &index)?;
+        let query_runs = zerocode_core::second_brain_related::query_runs(query);
+        let query_lower = query.to_lowercase();
         // Asked once per recall, before the ranking reads it in two places:
         // a source answering differently between the prior and the graph
         // would rank one recall on two demands.
@@ -1292,7 +1369,18 @@ impl LexicalMemoryRetriever {
                     .map(|page| (&page.indexed, Some(page.as_ref()))),
             )
             .filter_map(|(indexed, page)| {
-                let lexical = rarity.lexical(indexed, &query_tokens)?;
+                if page.is_some_and(|page| {
+                    !page_allowed_for_active_project(
+                        page,
+                        self.active_project.as_deref(),
+                        &query_lower,
+                        &query_tokens,
+                    )
+                }) {
+                    return None;
+                }
+                let lexical = rarity.lexical(indexed, &query_tokens, &query_runs)?;
+                let lexical = self.apply_project_boost(lexical, page);
                 let points = query_tokens
                     .iter()
                     .filter_map(|token| indexed.token_weights.get(token))
@@ -1321,7 +1409,7 @@ impl LexicalMemoryRetriever {
         // Rank first, expand second: the seeds are defined by the ranking, so
         // the ranking has to exist before the graph reads it.
         sort_candidates(&mut candidates);
-        self.expand_graph_neighbors(&demand, &mut candidates);
+        self.expand_graph_neighbors(&demand, &query_lower, &query_tokens, &mut candidates);
         sort_candidates(&mut candidates);
         candidates.truncate(k);
         let superseders = self.superseders_among(&candidates);
@@ -1458,17 +1546,27 @@ impl<'a> QueryRarity<'a> {
 
     /// An entry's score in milli-points, or nothing when it holds none of the
     /// query or chance would explain what it holds.
-    fn lexical(&self, entry: &IndexedMemoryEntry, query: &BTreeSet<String>) -> Option<i64> {
+    fn lexical(
+        &self,
+        entry: &IndexedMemoryEntry,
+        query: &BTreeSet<String>,
+        runs: &[zerocode_core::second_brain_related::QueryRun],
+    ) -> Option<i64> {
         let mut weighted = 0.0;
-        let mut surprise = 0.0;
         for token in query {
             let Some(weight) = entry.token_weights.get(token) else {
                 continue;
             };
-            let (rarity, unlikely) = self.tokens.get(token.as_str()).copied()?;
+            let (rarity, _) = self.tokens.get(token.as_str()).copied()?;
             weighted += f64::from(u32::try_from(weight).unwrap_or(u32::MAX)) * rarity;
-            surprise += unlikely;
         }
+        let surprise = zerocode_core::second_brain_related::discounted_surprise(runs, |token| {
+            entry
+                .token_weights
+                .contains_key(token)
+                .then(|| self.tokens.get(token).map(|(_, unlikely)| *unlikely))
+                .flatten()
+        });
         if weighted <= 0.0 || surprise < self.chance_bar {
             return None;
         }
@@ -1478,6 +1576,45 @@ impl<'a> QueryRarity<'a> {
         // what the graph admits at a fraction of a seed.
         Some(milli_points(score).max(GRAPH_SCORE_SCALE))
     }
+}
+
+const PROJECT_MATCH_BOOST_NUM: i64 = 115;
+const PROJECT_MATCH_BOOST_DEN: i64 = 100;
+
+fn active_project_from_cwd(cwd: &Path) -> Option<String> {
+    let root = crate::memory::paths::memory_project_root(cwd);
+    let name = root.file_name()?.to_str()?.trim().to_ascii_lowercase();
+    (!name.is_empty() && !matches!(name.as_str(), "tmp" | "temp")).then_some(name)
+}
+
+fn page_allowed_for_active_project(
+    page: &IndexedCorpusPage,
+    active_project: Option<&str>,
+    query_lower: &str,
+    query_tokens: &BTreeSet<String>,
+) -> bool {
+    let (Some(active), Some(page_project)) = (active_project, page.page_project()) else {
+        return true;
+    };
+    if page_project == active {
+        return true;
+    }
+    query_tokens.contains(page_project) || query_mentions_project(query_lower, page_project)
+}
+
+fn query_mentions_project(query_lower: &str, project: &str) -> bool {
+    if project.is_empty() {
+        return false;
+    }
+    let first_cjk = project.chars().next().is_some_and(is_cjk);
+    let last_cjk = project.chars().next_back().is_some_and(is_cjk);
+    query_lower.match_indices(project).any(|(start, _)| {
+        let left = query_lower[..start].chars().next_back();
+        let right = query_lower[start + project.len()..].chars().next();
+        let left_ok = left.is_none_or(|ch| !ch.is_alphanumeric() || (is_cjk(ch) != first_cjk));
+        let right_ok = right.is_none_or(|ch| !ch.is_alphanumeric() || (is_cjk(ch) != last_cjk));
+        left_ok && right_ok
+    })
 }
 
 fn length_of(entry: &IndexedMemoryEntry) -> f64 {
@@ -1616,10 +1753,12 @@ pub fn load_lexical_memory_retriever(
 ) -> Option<LexicalMemoryRetriever> {
     let (roots, stamp, entries) = read_watched_stores(cwd);
     let corpus = second_brain_corpus();
+    let active_project = active_project_from_cwd(cwd);
     (!entries.is_empty() || !corpus.pages.is_empty()).then(|| {
         LexicalMemoryRetriever::watching(roots, stamp, entries)
             .with_corpus(corpus)
             .with_active_model(active_model)
+            .with_active_project(active_project.as_deref())
     })
 }
 
@@ -2361,6 +2500,7 @@ pub fn load_memory_retriever(
     if entries.is_empty() && corpus.pages.is_empty() {
         return None;
     }
+    let active_project = active_project_from_cwd(cwd);
     let seated = move |lexical: LexicalMemoryRetriever| match demand {
         Some(source) => lexical.with_demand_source(source),
         None => lexical,
@@ -2380,7 +2520,8 @@ pub fn load_memory_retriever(
                 let lexical = seated(
                     LexicalMemoryRetriever::watching(roots, stamp, entries)
                         .with_corpus(corpus)
-                        .with_active_model(active_model),
+                        .with_active_model(active_model)
+                        .with_active_project(active_project.as_deref()),
                 );
                 return Some(std::sync::Arc::new(hybrid::HybridMemoryRetriever::new(
                     lexical, dense,
@@ -2391,7 +2532,8 @@ pub fn load_memory_retriever(
     Some(std::sync::Arc::new(seated(
         LexicalMemoryRetriever::watching(roots, stamp, entries)
             .with_corpus(corpus)
-            .with_active_model(active_model),
+            .with_active_model(active_model)
+            .with_active_project(active_project.as_deref()),
     )))
 }
 
@@ -2457,7 +2599,7 @@ mod hybrid {
     pub(super) fn rrf_fuse(lists: &[Vec<MemoryHit>], k: usize) -> Vec<MemoryHit> {
         let mut fused: BTreeMap<String, (f32, MemoryEntry)> = BTreeMap::new();
         for list in lists {
-            for (rank, hit) in list.iter().enumerate() {
+            for (rank, hit) in list.iter().filter(|hit| hit.score > 0).enumerate() {
                 #[allow(clippy::cast_precision_loss)]
                 let contribution = 1.0 / (RRF_K + rank as f32);
                 fused
@@ -2519,6 +2661,17 @@ mod hybrid {
             let _lock = crate::test_env_lock();
             let a = vec![hit("a", 1), hit("b", 1), hit("c", 1)];
             assert_eq!(rrf_fuse(&[a], 2).len(), 2);
+        }
+
+        #[test]
+        fn rrf_ignores_zero_score_hits() {
+            let _lock = crate::test_env_lock();
+            let lexical = vec![hit("lex-zero", 0), hit("lex-valid", 5)];
+            let dense = vec![hit("dense-zero", 0), hit("dense-valid", 7)];
+
+            let fused = rrf_fuse(&[lexical, dense], 5);
+            let slugs: Vec<&str> = fused.iter().map(|h| h.entry.slug.as_str()).collect();
+            assert_eq!(slugs, vec!["dense-valid", "lex-valid"]);
         }
     }
 }
@@ -4836,5 +4989,230 @@ mod tests {
         let corpus = crate::second_brain::corpus::scan(&crate::second_brain::SecondBrain::at(root.path()));
         let hits = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n").with_corpus(corpus).recall("adr", 3);
         assert_eq!(hits.first().map(|hit| hit.entry.slug.as_str()), Some("wiki/adr/zq-decision"), "{hits:?}");
+    }
+
+    fn build_corpus_scan(
+        pages: Vec<(
+            String,
+            String,
+            Vec<(crate::second_brain::corpus::RelationKind, String)>,
+            Option<&str>,
+        )>,
+    ) -> crate::second_brain::corpus::CorpusScan {
+        let mut incoming: std::collections::BTreeMap<
+            String,
+            Vec<(crate::second_brain::corpus::RelationKind, String)>,
+        > = std::collections::BTreeMap::new();
+        for (slug, _, relations, _) in &pages {
+            for (kind, target) in relations {
+                incoming
+                    .entry(target.clone())
+                    .or_default()
+                    .push((*kind, slug.clone()));
+            }
+        }
+        let indexed = pages
+            .into_iter()
+            .map(|(slug, body, relations, project)| {
+                std::sync::Arc::new(
+                    super::IndexedCorpusPage::new(
+                        MemoryEntry {
+                            slug: slug.clone(),
+                            path: format!("/vault/{slug}.md"),
+                            summary: format!("[[{slug}]] — {body}"),
+                        },
+                        &body,
+                        relations
+                            .into_iter()
+                            .map(|(kind, target)| crate::second_brain::corpus::Relation {
+                                kind,
+                                target,
+                                resolved: true,
+                            })
+                            .collect(),
+                    )
+                    .project(project.map(ToOwned::to_owned)),
+                )
+            })
+            .collect();
+        crate::second_brain::corpus::CorpusScan {
+            pages: indexed,
+            incoming,
+            capped: false,
+            pages_read: 0,
+        }
+    }
+
+    #[test]
+    fn repeated_korean_run_yields_identical_scores_above_chance_floor() {
+        let mut pages = vec![(
+            "wiki/target".to_string(),
+            "개선하면".to_string(),
+            Vec::new(),
+            None,
+        )];
+        for i in 0..63 {
+            pages.push((
+                format!("wiki/filler-{i:02}"),
+                "unrelated filler".to_string(),
+                Vec::new(),
+                None,
+            ));
+        }
+        let retriever = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n")
+            .with_corpus(build_corpus_scan(pages));
+
+        let once = retriever.recall("개선하면", 5);
+        let twice = retriever.recall("개선하면 개선하면", 5);
+        assert_eq!(once.len(), 1);
+        assert_eq!(once[0].entry.slug, "wiki/target");
+        assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn single_overlapping_korean_run_blocked_while_two_word_phrase_passes() {
+        let mut pages = Vec::new();
+        for i in 0..6 {
+            pages.push((
+                format!("wiki/conv-{i:02}"),
+                "바꾸자".to_string(),
+                Vec::new(),
+                None,
+            ));
+            pages.push((
+                format!("wiki/tech-a-{i:02}"),
+                "권한".to_string(),
+                Vec::new(),
+                None,
+            ));
+            pages.push((
+                format!("wiki/tech-b-{i:02}"),
+                "검증".to_string(),
+                Vec::new(),
+                None,
+            ));
+        }
+        pages.push((
+            "wiki/tech-pair".to_string(),
+            "권한 검증".to_string(),
+            Vec::new(),
+            None,
+        ));
+        for i in 0..45 {
+            pages.push((
+                format!("wiki/filler-{i:02}"),
+                "unrelated filler".to_string(),
+                Vec::new(),
+                None,
+            ));
+        }
+        assert_eq!(pages.len(), 64);
+
+        let retriever = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n")
+            .with_corpus(build_corpus_scan(pages));
+
+        assert!(retriever.recall("바꾸자", 5).is_empty());
+        let pair_hits = retriever.recall("권한 검증", 5);
+        assert_eq!(slugs_of(&pair_hits), vec!["wiki/tech-pair"]);
+    }
+
+    #[test]
+    fn foreign_project_page_excluded_unless_query_mentions_project() {
+        let scan = build_corpus_scan(vec![
+            (
+                "wiki/other".to_string(),
+                "zebra routing".to_string(),
+                Vec::new(),
+                Some("other-app"),
+            ),
+            (
+                "wiki/short".to_string(),
+                "apple zebra".to_string(),
+                Vec::new(),
+                Some("app"),
+            ),
+        ]);
+        let retriever = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n")
+            .with_corpus(scan)
+            .with_active_project(Some("my-app"));
+
+        assert!(retriever.recall("zebra routing", 5).is_empty());
+        assert!(retriever.recall("apple zebra", 5).is_empty());
+        let mentioned = retriever.recall("other-app zebra routing", 5);
+        assert_eq!(slugs_of(&mentioned), vec!["wiki/other"]);
+    }
+
+    #[test]
+    fn active_project_page_outranks_identical_untagged_page() {
+        let scan = build_corpus_scan(vec![
+            (
+                "wiki/a-general".to_string(),
+                "zephyr calibration".to_string(),
+                Vec::new(),
+                None,
+            ),
+            (
+                "wiki/z-mine".to_string(),
+                "zephyr calibration".to_string(),
+                Vec::new(),
+                Some("my-app"),
+            ),
+        ]);
+        let retriever = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n")
+            .with_corpus(scan)
+            .with_active_project(Some("my-app"));
+
+        let hits = retriever.recall("zephyr calibration", 5);
+        assert_eq!(slugs_of(&hits), vec!["wiki/z-mine", "wiki/a-general"]);
+    }
+
+    #[test]
+    fn untagged_general_page_always_recalled_regardless_of_active_project() {
+        let scan = build_corpus_scan(vec![(
+            "wiki/general".to_string(),
+            "quasar diagnostics".to_string(),
+            Vec::new(),
+            None,
+        )]);
+        let retriever = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n")
+            .with_corpus(scan)
+            .with_active_project(Some("my-app"));
+
+        let hits = retriever.recall("quasar", 5);
+        assert_eq!(slugs_of(&hits), vec!["wiki/general"]);
+    }
+
+    #[test]
+    fn foreign_project_neighbour_not_pulled_via_graph_expansion() {
+        use crate::second_brain::corpus::RelationKind;
+        let scan = build_corpus_scan(vec![
+            (
+                "wiki/seed".to_string(),
+                "vellichor".to_string(),
+                vec![
+                    (RelationKind::DependsOn, "wiki/foreign-dep".to_string()),
+                    (RelationKind::DependsOn, "wiki/general-dep".to_string()),
+                ],
+                None,
+            ),
+            (
+                "wiki/foreign-dep".to_string(),
+                "sonder".to_string(),
+                Vec::new(),
+                Some("other-app"),
+            ),
+            (
+                "wiki/general-dep".to_string(),
+                "sonder".to_string(),
+                Vec::new(),
+                None,
+            ),
+        ]);
+        let retriever = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n")
+            .with_corpus(scan)
+            .with_active_project(Some("my-app"));
+
+        let hits = retriever.recall("vellichor", 5);
+        assert_eq!(slugs_of(&hits), vec!["wiki/seed", "wiki/general-dep"]);
     }
 }
