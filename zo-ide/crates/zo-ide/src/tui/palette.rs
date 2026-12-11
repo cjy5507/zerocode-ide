@@ -90,9 +90,9 @@ pub(crate) const DARK_EFFORT_RAINBOW: [(u8, u8, u8); 6] = [
 ];
 
 /// Deeper saturated six-stop rainbow ramp for light grounds, chosen for
-/// >= 4.5:1 WCAG contrast on the light stand-in ground (`#d5d6db`, measured
-/// minimum 4.61:1) and lifted via [`ensure_marks_fg_contrast_on`] on measured
-/// backgrounds.
+/// at least 4.5:1 WCAG contrast on the light stand-in ground (`#d5d6db`,
+/// measured minimum 4.61:1) and lifted via [`ensure_marks_fg_contrast_on`] on
+/// measured backgrounds.
 pub(crate) const LIGHT_EFFORT_RAINBOW: [(u8, u8, u8); 6] = [
     (178, 28, 56),
     (150, 66, 0),
