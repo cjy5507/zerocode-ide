@@ -17,6 +17,9 @@ const RIGHT: &[u8] = b"\x1b[C";
 const UP: &[u8] = b"\x1b[A";
 const DOWN: &[u8] = b"\x1b[B";
 const BACK_TAB: &[u8] = b"\x1b[Z";
+/// zo reads no quit key this long after it starts (`STARTUP_QUIT_GRACE` in
+/// `tui/app.rs`), so a Ctrl+D sooner shows nothing either way.
+const STARTUP_QUIT_GRACE: Duration = Duration::from_millis(800);
 
 /// Three decisions: two single-select, the last multi-select.
 fn three_questions() -> Value {
@@ -282,8 +285,9 @@ async fn e2e_a_question_passed_over_is_left_out_of_the_answers() {
 
 /// 명세 K3 · K4 · K5 · K7 · K16 · K6(자유 답 행 번호): ↓ stops at the last
 /// row; ↑ on the first goes to the last, the own-answer row; an answer
-/// erased leaves the input open on its placeholder; `j` and `k` are letters
-/// of an answer; a digit past the options is too.
+/// erased leaves the input open on its placeholder; `k` and `j` pressed on
+/// an option, its input closed, open the own answer with that letter instead
+/// of moving the cursor (검수 6); a digit past the options is a letter too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_question_letters_and_digits_type_an_answer_as_in_claude_code() {
     let (_layout, service, mut run) = asked(&[("AskUserQuestion", three_questions())]).await;
@@ -298,8 +302,14 @@ async fn e2e_question_letters_and_digits_type_an_answer_as_in_claude_code() {
     press(&mut run, b"x", "a letter typed", |rows| shows(rows, "› x"));
     let rows = press(&mut run, b"\x7f", "the input open on its placeholder", |rows| shows(rows, "› Type your answer"));
     assert!(shows(&rows, "enter to submit"), "{rows:#?}");
-    let rows = press(&mut run, b"jk", "the letters typed", |rows| shows(rows, "› jk"));
-    assert!(on_question(&rows, CACHE), "j and k move nothing: {rows:#?}");
+    let rows = press(&mut run, UP, "off the own-answer row", |rows| cursor_row(rows).contains("2. In memory"));
+    assert!(!shows(&rows, "enter to submit |"), "on an option the input is closed: {rows:#?}");
+    let rows = press(&mut run, b"k", "k on an option opens the own answer", |rows| shows(rows, "› k"));
+    assert!(on_question(&rows, CACHE), "k moved nothing: {rows:#?}");
+    let rows = press(&mut run, UP, "off the own-answer row again", |rows| cursor_row(rows).contains("2. In memory"));
+    assert!(shows(&rows, "3. k"), "the letter stays on its row: {rows:#?}");
+    let rows = press(&mut run, b"j", "j on an option goes on with the own answer", |rows| shows(rows, "› kj"));
+    assert!(on_question(&rows, CACHE), "j moved nothing: {rows:#?}");
     press(&mut run, b"\r", "the second question", |rows| on_question(rows, CHECKS));
 
     press(&mut run, b"9", "the digit typed", |rows| shows(rows, "› 9"));
@@ -309,7 +319,7 @@ async fn e2e_question_letters_and_digits_type_an_answer_as_in_claude_code() {
     run.send(BACK_TAB).expect("shift+tab types nothing");
     press(&mut run, DOWN, "the Next row", |rows| cursor_row(rows).contains("Next"));
     let rows = press(&mut run, b"\r", "the Submit tab", on_submit_tab);
-    assert!(shows(&rows, "Cache:    jk"), "{rows:#?}");
+    assert!(shows(&rows, "Cache:    kj"), "{rows:#?}");
     assert!(shows(&rows, "Checks:   9"), "{rows:#?}");
     assert!(shows(&rows, "Targets:  Not answered"), "{rows:#?}");
     run.send(b"\r").expect("Submit answers");
@@ -317,7 +327,7 @@ async fn e2e_question_letters_and_digits_type_an_answer_as_in_claude_code() {
     let _ = run.finish();
 
     let answers = sent_answers(&service.request_bodies().await, 1);
-    assert_eq!(answers["answers"], json!({ CACHE: "jk", CHECKS: "9" }), "{answers}");
+    assert_eq!(answers["answers"], json!({ CACHE: "kj", CHECKS: "9" }), "{answers}");
 }
 
 /// 명세 K12 · K13 · K14 · K15 · K16 · T5 · K10 · K17: in the own-answer
@@ -461,4 +471,149 @@ async fn e2e_keys_typed_while_a_question_moves_reach_the_next_question() {
 
     let answers = sent_answers(&service.request_bodies().await, 1);
     assert_eq!(answers["answers"], json!({ CACHE: "In memory" }), "{answers}");
+}
+
+/// 검수 1 · 명세 T3 · T5: back from the `Submit` tab on a last single-select
+/// question answered in its own words, the question stands as any question
+/// come back to — the own answer on its row, the cursor on the first option —
+/// so Enter answers that option and never the own-answer row's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_back_from_submit_enter_never_answers_with_the_own_answer_rows_name() {
+    let questions = three_questions();
+    let two = json!({ "questions": [questions["questions"][0].clone(), questions["questions"][1].clone()] });
+    let (_layout, service, mut run) = asked(&[("AskUserQuestion", two)]).await;
+    press(&mut run, b"1", "the second question", |rows| on_question(rows, CHECKS));
+    press(&mut run, b"custom", "the own answer typed", |rows| shows(rows, "› custom"));
+    let rows = press(&mut run, b"\r", "the Submit tab", on_submit_tab);
+    assert!(shows(&rows, "Checks:  custom"), "{rows:#?}");
+    let rows = press(&mut run, LEFT, "back on the last question", |rows| on_question(rows, CHECKS));
+    assert!(shows(&rows, "3. custom ✔"), "the own answer stands on its row: {rows:#?}");
+    let rows = press(&mut run, b"\r", "the Submit tab again", on_submit_tab);
+    assert!(!shows(&rows, "None of the above"), "the own-answer row's name is no answer: {rows:#?}");
+    assert!(shows(&rows, "Checks:  Unit only"), "Enter answered the option under the cursor: {rows:#?}");
+    run.send(b"\r").expect("Submit answers");
+    run.wait_for_history_row("Answers received.", TEST_TIMEOUT);
+    let _ = run.finish();
+
+    let answers = sent_answers(&service.request_bodies().await, 1);
+    assert_eq!(answers["answers"], json!({ CACHE: "Redis", CHECKS: "Unit only" }), "{answers}");
+}
+
+/// 검수 2 · 명세 T10: an own answer typed on a multi-select question and left
+/// with ↑, no Enter, is a draft — it stays on its row, but the tab has no
+/// check, the `Submit` tab says `Not answered`, and it is not sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_an_own_answer_left_unsent_on_a_multi_select_question_is_no_answer() {
+    let (_layout, service, mut run) = asked(&[("AskUserQuestion", three_questions())]).await;
+    press(&mut run, b"\t", "the second question", |rows| on_question(rows, CHECKS));
+    press(&mut run, b"\t", "the third question", |rows| on_question(rows, TARGETS));
+    for _ in 0..3 {
+        run.send(DOWN).expect("down");
+    }
+    press(&mut run, b"draft", "the draft typed", |rows| shows(rows, "› draft"));
+    let rows = press(&mut run, UP, "off the own-answer row", |rows| cursor_row(rows).contains("[ ] Windows"));
+    assert!(shows(&rows, "4. draft"), "the draft stays on its row: {rows:#?}");
+    assert_eq!(tab_row(&rows), "Cache   Checks   Targets   Submit", "a draft is no answer: {rows:#?}");
+    let rows = press(&mut run, RIGHT, "the Submit tab", on_submit_tab);
+    assert!(shows(&rows, "Targets:  Not answered"), "{rows:#?}");
+    run.send(b"\r").expect("Submit answers");
+    run.wait_for_history_row("Answers received.", TEST_TIMEOUT);
+    let _ = run.finish();
+
+    let answers = sent_answers(&service.request_bodies().await, 1);
+    assert!(answers["answers"].get(TARGETS).is_none(), "the draft was not sent: {answers}");
+}
+
+/// 검수 3: keys typed in one burst carry the person past a question the moment
+/// it arrives; the window, which was shown that question too, takes it down —
+/// every question it was shown but the one on screen is resolved there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_question_passed_by_held_keys_is_taken_down_in_the_window() {
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::tool_calls(&[("AskUserQuestion", three_questions())], "Answers received.")
+        .await
+        .expect("start question script");
+    let address = layout.root.path().join("events.addr");
+    let address_text = address.to_string_lossy().to_string();
+    let mut run = PtyRun::spawn_with_env(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &interactive_args(),
+        &[("ZO_EVENTS_ADDR_FILE", &address_text), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
+    let info = client.call(method::INFO, json!({})).await.expect("session info");
+    let session = info["id"].as_str().expect("session id").to_string();
+    let (frames, watcher) = watch_frames(&address, &session).await;
+    run.send(b"Set up the release\r").expect("send prompt");
+    wait_screen(&run, "the first question", |rows| shows(rows, CACHE));
+    run.send(b"2\x1b[C").expect("answer the first and move past the second at once");
+    wait_screen(&run, "the third question", |rows| on_question(rows, TARGETS));
+
+    let ids = |kind: &str| -> Vec<u64> {
+        frames.lock().unwrap().iter().filter(|frame| frame["type"] == kind).filter_map(|frame| frame["prompt_id"].as_u64()).collect()
+    };
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let (shown, resolved) = loop {
+        let (shown, resolved) = (ids("user_question_prompt"), ids("prompt_resolved"));
+        if shown.len() == 3 && shown[..2].iter().all(|id| resolved.contains(id)) {
+            break (shown, resolved);
+        }
+        assert!(Instant::now() < deadline, "the window still shows a question passed: shown {shown:?}, taken down {resolved:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(!resolved.contains(&shown[2]), "the question on screen stays up in the window: {resolved:?}");
+    run.send(b"\x1b").expect("decline");
+    run.wait_for_history_row("Answers received.", TEST_TIMEOUT);
+    watcher.abort();
+    let _ = run.finish();
+}
+
+/// 검수 5 · 명세 K5: on an option `?` is the first letter of an own answer —
+/// not zo's shortcuts card, which never opens, during the question or after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_question_mark_on_an_option_is_the_first_letter_of_an_answer() {
+    let (_layout, service, mut run) = asked(&[("AskUserQuestion", three_questions())]).await;
+    let rows = press(&mut run, b"?", "the question mark typed", |rows| shows(rows, "› ?"));
+    assert!(on_question(&rows, CACHE), "{rows:#?}");
+    press(&mut run, b"\r", "the second question", |rows| on_question(rows, CHECKS));
+    run.send(b"\x1b").expect("decline");
+    run.wait_for_history_row("Answers received.", TEST_TIMEOUT);
+    wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
+    let rows = screen_now(&run);
+    // Counted before finish(): Esc handed `?` back to the composer, and the
+    // `/exit` finish() types after it would be a request of its own.
+    let requests = service.request_bodies().await.len();
+    let _ = run.finish();
+
+    assert!(!shows(&rows, strings::SHORTCUTS_TITLE), "no shortcuts card: {rows:#?}");
+    assert_eq!(requests, 2, "the question was declined, zo went on");
+}
+
+/// 검수 5: Ctrl+D in an own-answer input left empty is no key of zo's — the
+/// question stays, what is typed next is its answer, and zo is still there
+/// once the turn has ended (zo's own Ctrl+D quits when that turn ends).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_ctrl_d_in_an_empty_own_answer_does_not_quit_zo() {
+    let (_layout, _service, mut run) = asked(&[("AskUserQuestion", three_questions())]).await;
+    run.send(DOWN).expect("down");
+    press(&mut run, DOWN, "the own-answer input open", |rows| shows(rows, "› Type your answer"));
+    // Past zo's first moments, when it reads no quit key at all: the
+    // question came after READY, so this is past them.
+    std::thread::sleep(STARTUP_QUIT_GRACE);
+    run.send(b"\x04").expect("ctrl+d in the empty input");
+    let rows = press(&mut run, b"Valkey", "the answer typed after ctrl+d", |rows| shows(rows, "› Valkey"));
+    assert!(on_question(&rows, CACHE), "{rows:#?}");
+    press(&mut run, b"\r", "the second question", |rows| on_question(rows, CHECKS));
+    run.send(b"\x1b").expect("decline");
+    run.wait_for_history_row("Answers received.", TEST_TIMEOUT);
+    let left = run.exit_code(Duration::from_secs(3));
+    let _ = run.finish();
+
+    assert_eq!(left, None, "zo quit after the turn on a Ctrl+D typed into the question");
 }

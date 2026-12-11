@@ -13554,6 +13554,80 @@ mod tests {
         );
     }
 
+    /// 검수 4: what the person was typing when a question arrived is set
+    /// aside — the own-answer input opens empty and the answer is only what
+    /// was typed there — and it is back in the composer when the question is
+    /// answered; declined, it comes back above the texts typed into it.
+    #[test]
+    fn text_typed_before_a_question_is_set_aside_until_the_question_ends() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        use runtime::message_stream::{BlockId, QuestionOption, UserQuestionPrompt};
+
+        let ask = |ui: &mut super::Ui, id: u64| {
+            let (responder, response) = tokio::sync::oneshot::channel();
+            ui.park(super::PendingPrompt::Question(UserQuestionPrompt {
+                id: BlockId(id),
+                question: "Which auth method?".to_string(),
+                header: None,
+                options: vec![QuestionOption::plain("OAuth"), QuestionOption::plain("API key")],
+                multi_select: false,
+                step: None,
+                moves: None,
+                responder,
+            }));
+            response
+        };
+        let mut ui = test_ui();
+        ui.composer.insert_str("remember logs");
+        let mut response = ask(&mut ui, 5);
+        ui.parked_key(KeyEvent::from(KeyCode::Down));
+        ui.parked_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(ui.composer.text(), "", "the own-answer input opens empty");
+        ui.parked_key(KeyEvent::from(KeyCode::Char('a')));
+        ui.parked_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(response.try_recv().expect("question answered"), vec!["a".to_string()]);
+        assert_eq!(ui.composer.text(), "remember logs", "the text set aside is back");
+
+        let _response = ask(&mut ui, 6);
+        ui.parked_key(KeyEvent::from(KeyCode::Char('x')));
+        assert_eq!(ui.composer.text(), "x", "a letter on an option starts the own answer alone");
+        ui.parked_key(KeyEvent::from(KeyCode::Esc));
+        assert!(ui.parked.is_none(), "declined");
+        assert_eq!(ui.composer.text(), "remember logs\nx");
+    }
+
+    /// 검수 3: a key held while a question moves waits, when the next question
+    /// arrives, until it carries the window's prompt id — a key that moves on
+    /// from it then takes it down in the window as well.
+    #[test]
+    fn a_key_held_during_a_move_waits_for_the_next_questions_prompt_id() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        use runtime::message_stream::{QuestionMove, QuestionOption};
+
+        let mut ui = test_ui();
+        let ids = BlockIdGen::default();
+        let questions = ["Which store?", "Which checks?"];
+        let options = || vec![QuestionOption::plain("Redis"), QuestionOption::plain("Memory")];
+        let (first, _, _first_move) = step_prompt(&ids, 0, unanswered(&questions), "Which store?", options(), false);
+        arrive(&mut ui, first);
+        ui.tag_parked(Some(1));
+        key(&mut ui, KeyCode::Char('1'));
+        // What the turn's key road does with a key typed now (`turn_key`).
+        ui.moving_keys.as_mut().expect("the answer moved on and holds keys").push(KeyEvent::from(KeyCode::Left));
+
+        let answered = vec![("Which store?".to_string(), Some(vec!["Redis".to_string()])), ("Which checks?".to_string(), None)];
+        let (second, _, mut second_move) = step_prompt(&ids, 1, answered, "Which checks?", options(), false);
+        arrive(&mut ui, second);
+        assert!(ui.parked_question().is_some(), "arrived without its id, the question has not read the held key");
+        assert!(second_move.try_recv().is_err());
+        ui.tag_parked(Some(2));
+        assert_eq!(
+            second_move.try_recv().expect("the held key moved back"),
+            QuestionMove { answer: None, draft: String::new(), to: Some(0) }
+        );
+        assert!(ui.parked.is_none());
+    }
+
     fn assert_one_plan_cell(frame: &str) {
         let plain = plain_frame(frame);
         assert_eq!(
