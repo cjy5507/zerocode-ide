@@ -1409,29 +1409,7 @@ impl BotsRuntime {
                 Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted)) => {
                     break;
                 }
-                Ok(RelayDecision::Deny(_)) => {
-                    if hop.role.is_none() {
-                        response
-                            .skipped_mentions
-                            .push((hop.bot_id.clone(), hop.reply_to_seq));
-                    }
-                    // A share the plan handed a member that could not start is a failed share, and a result
-                    // the chair could not begin is a failed result: each is said in the room, never lost from it.
-                    if matches!(
-                        hop.role,
-                        Some(DiscussionRole::Assigned { .. } | DiscussionRole::Report)
-                    ) {
-                        let grant = RelayGrant {
-                            system_hint: None,
-                            deadline_ms: 0,
-                            admitted: false,
-                        };
-                        if let Some(message) = run_hop(&saved, bot, &hop, grant) {
-                            response.peer_replies.push(message);
-                        }
-                    }
-                }
-                Err(_) => {
+                Ok(RelayDecision::Deny(_)) | Err(_) => {
                     if hop.role.is_none() {
                         response
                             .skipped_mentions
