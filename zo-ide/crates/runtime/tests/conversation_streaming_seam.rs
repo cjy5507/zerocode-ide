@@ -2493,55 +2493,54 @@ async fn thought_only_empty_turn_steps_down_effort_from_third_attempt() {
     );
 }
 
+struct ContinueOnceThenAbortApi {
+    calls: AtomicUsize,
+    requests: std::sync::Mutex<Vec<ApiRequest>>,
+    abort: runtime::HookAbortSignal,
+}
+
+impl AsyncApiClient for ContinueOnceThenAbortApi {
+    fn stream_async<'a>(
+        &'a self,
+        request: ApiRequest,
+        render_tx: mpsc::Sender<RenderBlock>,
+        text_block_id: BlockId,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.requests.lock().expect("requests").push(request);
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call < 3 {
+                return Ok(vec![
+                    AssistantEvent::StopReason("end_turn".to_string()),
+                    AssistantEvent::MessageStop,
+                ]);
+            }
+            if call == 3 {
+                self.abort.abort();
+                return Err(RuntimeError::new("aborted during continuation recovery"));
+            }
+            let text = "fresh turn answer".to_string();
+            render_tx
+                .send(RenderBlock::TextDelta {
+                    id: text_block_id,
+                    text: text.clone(),
+                    done: true,
+                })
+                .await
+                .map_err(|_| RuntimeError::new("channel closed"))?;
+            Ok(vec![
+                AssistantEvent::TextDelta(text),
+                AssistantEvent::StopReason("end_turn".to_string()),
+                AssistantEvent::MessageStop,
+            ])
+        })
+    }
+}
+
 #[tokio::test]
 async fn cancelled_empty_recovery_turn_clears_continuation_reminder_and_effort_cap() {
     crate::trace_root::isolate();
     let _env = hermetic_env();
-
-    struct ContinueOnceThenAbortApi {
-        calls: AtomicUsize,
-        requests: std::sync::Mutex<Vec<ApiRequest>>,
-        abort: runtime::HookAbortSignal,
-    }
-
-    impl AsyncApiClient for ContinueOnceThenAbortApi {
-        fn stream_async<'a>(
-            &'a self,
-            request: ApiRequest,
-            render_tx: mpsc::Sender<RenderBlock>,
-            text_block_id: BlockId,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
-        {
-            Box::pin(async move {
-                self.requests.lock().expect("requests").push(request);
-                let call = self.calls.fetch_add(1, Ordering::SeqCst);
-                if call < 3 {
-                    return Ok(vec![
-                        AssistantEvent::StopReason("end_turn".to_string()),
-                        AssistantEvent::MessageStop,
-                    ]);
-                }
-                if call == 3 {
-                    self.abort.abort();
-                    return Err(RuntimeError::new("aborted during continuation recovery"));
-                }
-                let text = "fresh turn answer".to_string();
-                render_tx
-                    .send(RenderBlock::TextDelta {
-                        id: text_block_id,
-                        text: text.clone(),
-                        done: true,
-                    })
-                    .await
-                    .map_err(|_| RuntimeError::new("channel closed"))?;
-                Ok(vec![
-                    AssistantEvent::TextDelta(text),
-                    AssistantEvent::StopReason("end_turn".to_string()),
-                    AssistantEvent::MessageStop,
-                ])
-            })
-        }
-    }
 
     let abort = runtime::HookAbortSignal::new();
     let client = Arc::new(ContinueOnceThenAbortApi {
