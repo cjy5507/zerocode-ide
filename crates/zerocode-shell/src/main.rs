@@ -3403,6 +3403,7 @@ fn main() -> ExitCode {
             bots_update_channel_meta,
             bots_channel_delete_preview,
             bots_delete_channel,
+            cmd::bots::bots_clear_channel,
             bots_discussion_round,
             bots_take_control,
             bots_routine_save,

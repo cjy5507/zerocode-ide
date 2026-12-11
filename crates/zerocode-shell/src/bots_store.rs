@@ -19,9 +19,11 @@ use zerocode_core::atomic_file::{write_atomically, write_atomically_sealed};
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
     BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MAX_ROOM_MEMBERS, MAX_ROOM_TOPIC_CHARS,
-    MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RosterMember,
-    RoutineScheduler, TurnContextCursor, TurnHand, build_member_roster,
+    MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoutineScheduler,
+    TurnContextCursor, TurnHand,
 };
+#[cfg(test)]
+use zerocode_core::bots::{RosterMember, build_member_roster};
 
 const BOTS_DIR: &str = "bots";
 const REGISTRY_FILE: &str = "registry.json";
@@ -385,19 +387,6 @@ pub(crate) fn save_bot_docs(
     })
 }
 
-/// Saves updated `TurnContextCursor` for prompt-cache hit tracking and re-anchoring.
-pub(crate) fn save_cursor(
-    config_root: &Path,
-    bot_id: &str,
-    cursor: &TurnContextCursor,
-) -> Result<(), String> {
-    let dir = bot_dir(config_root, bot_id)?;
-    ensure_dir(&dir)?;
-    let bytes = serde_json::to_vec(cursor).map_err(|err| format!("cursor encode: {err}"))?;
-    write_atomically(&dir.join(CURSOR_FILE), &bytes)
-        .map_err(|err| format!("failed writing cursor: {err}"))
-}
-
 /// What a room carries beyond its id: the name its person gave it, and when it
 /// was made (the order the window lists new rooms in).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,12 +541,6 @@ pub(crate) fn load_channels_meta_strict(
     load_channels_meta_file_strict(config_root).map(|file| file.channels)
 }
 
-/// The names kept for rooms. A missing, unreadable or hand-edited file says
-/// less, never more: an entry is read only for a valid id with a clean name.
-fn load_channels_meta(config_root: &Path) -> BTreeMap<String, ChannelMeta> {
-    load_channels_meta_strict(config_root).unwrap_or_default()
-}
-
 fn save_channels_meta(
     config_root: &Path,
     channels: &BTreeMap<String, ChannelMeta>,
@@ -604,6 +587,7 @@ fn list_channels_locked(
 /// Lists room ids: `ch-main` first, then each room that has a log or a name,
 /// in the order they were made (rooms from before names, which have no time,
 /// first, by id).
+#[cfg(test)]
 pub(crate) fn list_channels(config_root: &Path) -> Vec<String> {
     let _reader = CHANNELS_META_LOCK
         .lock()
@@ -859,13 +843,47 @@ pub(crate) fn delete_channel(
     Ok(())
 }
 
+/// Clears a room's message log (`channels/<channel_id>.jsonl`) under
+/// `CHANNELS_META_LOCK` while preserving its `channels_meta.json` entry
+/// (display name, topic, member list). Works for `ch-main` and custom rooms.
+pub(crate) fn clear_channel(
+    config_root: &Path,
+    hand: TurnHand,
+    channel_id: &str,
+    can_proceed: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    validate_bot_id(channel_id).map_err(|err| err.to_string())?;
+    let _writer = CHANNELS_META_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    can_proceed()?;
+    let file = load_channels_meta_file_strict(config_root)?;
+    if !list_channels_locked(config_root, &file.channels, &file.retired_ids)
+        .iter()
+        .any(|id| id == channel_id)
+    {
+        return Err("channel_not_found".to_string());
+    }
+    let path = channel_path(config_root, channel_id)?;
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("failed removing {}: {err}", path.display())),
+    }
+    Ok(())
+}
+
 /// What a room carries beyond its id, as the discussion reads it: its topic and
 /// its member bots in order. A room never given either has neither.
 pub(crate) fn room_discussion(
     config_root: &Path,
     channel_id: &str,
 ) -> (Option<String>, Vec<String>) {
-    load_channels_meta(config_root)
+    load_channels_meta_strict(config_root)
+        .unwrap_or_default()
         .remove(channel_id)
         .map_or((None, Vec::new()), |meta| (meta.topic, meta.member_bot_ids))
 }
@@ -874,6 +892,7 @@ pub(crate) fn room_discussion(
 /// memory (`MEMORY.md`) of each of `member_ids` that still exists, in the room's
 /// order, shortened by [`build_member_roster`]. A bot the room does not list is
 /// never read, and nothing of a bot but those two documents and its name goes in.
+#[cfg(test)]
 pub(crate) fn member_roster(
     config_root: &Path,
     registry: &BotRegistry,
@@ -1498,7 +1517,11 @@ mod tests {
             create_room(dir.path(), TurnHand::Person, "ch-main", "", &[], &[], 6_000),
             Err("channel_already_exists:ch-main".to_string())
         );
-        assert!(!load_channels_meta(dir.path()).contains_key("ch-main"));
+        assert!(
+            !load_channels_meta_strict(dir.path())
+                .expect("strict meta")
+                .contains_key("ch-main")
+        );
     }
 
     #[test]

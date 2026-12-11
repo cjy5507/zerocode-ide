@@ -12,15 +12,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use serde::Serialize;
+#[cfg(test)]
+use zerocode_core::bots::DelegationPlan;
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::relay::DEFAULT_RESOURCE_LEASE_MS;
 use zerocode_core::bots::{
     BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotsError, ChainClock,
-    ChannelMessage, ChannelMessageKind, DelegationPlan, DiscussionRole, MAX_PEER_REPLIES,
-    MAX_PEER_REPLY_CHARS, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT, QueuedHumanMessage,
-    QueuedMessageStatus, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
-    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction,
-    TurnFailure, TurnHand, discussion_turns,
+    ChannelMessage, ChannelMessageKind, DiscussionRole, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS,
+    MAX_QUEUED_HUMAN_MESSAGES_PER_BOT, QueuedHumanMessage, QueuedMessageStatus, RelayDecision,
+    RelayDenyReason, RelayGuardState, ResourceKey, ResourceLockTable, RoutineRecord,
+    RoutineScheduler, RoutineSpec, RoutineTickAction, TurnFailure, TurnHand, discussion_turns,
 };
 
 use crate::bots_store::{QueueLoadWarning, load_pending_human_queue, save_pending_human_queue};
@@ -231,6 +232,7 @@ pub(crate) struct ChannelRuntimeActivity {
     pub(crate) relay_active: bool,
     pub(crate) queued_count: usize,
     pub(crate) routine_count: usize,
+    pub(crate) queue_unavailable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -309,7 +311,7 @@ struct BotsRuntimeState {
     approval_waiters: HashMap<String, mpsc::Sender<ApprovalReply>>,
     /// The stop signal of every turn that is running, by room and bot.
     turn_cancels: HashMap<(String, String), TurnCancel>,
-    last_emit_ms: i64,
+    last_emit_ms: HashMap<(String, String), i64>,
 }
 
 impl BotsRuntimeState {
@@ -449,10 +451,27 @@ impl BotsRuntime {
         budget_from_state(&state, worker_process_budget())
     }
 
-    pub(crate) fn should_emit_live_delta(&self, now_ms: i64, force: bool) -> bool {
+    pub(crate) fn should_emit_live_delta(
+        &self,
+        channel_id: &str,
+        bot_id: &str,
+        now_ms: i64,
+        force: bool,
+    ) -> bool {
         let mut state = self.lock_state();
-        if force || now_ms.saturating_sub(state.last_emit_ms) >= LIVE_NOTIFY_GAP_MS {
-            state.last_emit_ms = now_ms;
+        let key = (channel_id.to_string(), bot_id.to_string());
+        if force {
+            if !channel_id.is_empty() || !bot_id.is_empty() {
+                state.last_emit_ms.insert(key, now_ms);
+            }
+            return true;
+        }
+        let elapsed = state
+            .last_emit_ms
+            .get(&key)
+            .is_none_or(|&prev| now_ms.saturating_sub(prev) >= LIVE_NOTIFY_GAP_MS);
+        if elapsed {
+            state.last_emit_ms.insert(key, now_ms);
             return true;
         }
         false
@@ -518,6 +537,7 @@ impl BotsRuntime {
     /// each of the `assigned` members once and then the chair's result, each on a
     /// clock of its own, so the person's message takes at most `members + 2`
     /// turns in all on the one guard.
+    #[cfg(test)]
     pub(crate) fn start_delegation_after_turn(
         &self,
         channel_id: &str,
@@ -681,7 +701,7 @@ impl BotsRuntime {
     ) -> BotsRelayContinueResponse {
         let mut response = BotsRelayContinueResponse::default();
         let channel_id = &window.pending.channel_id;
-        while let Some(mut hop) = window.pending.hops.pop_front() {
+        while let Some(hop) = window.pending.hops.pop_front() {
             let Ok(saved) = load_bots() else {
                 break;
             };
@@ -691,10 +711,12 @@ impl BotsRuntime {
             if hop.bot_id == hop.triggered_by_bot_id {
                 continue;
             }
-            // The chair is told when the whole extra round stood aside.
-            if let Some(DiscussionRole::Conclude { all_passed }) = &mut hop.role {
-                *all_passed = window.pending.passable_turns > 0
-                    && window.pending.skipped_turns == window.pending.passable_turns;
+            // Skip the closing conclusion turn when every passable speaker stood aside.
+            if matches!(hop.role, Some(DiscussionRole::Conclude { .. }))
+                && window.pending.passable_turns > 0
+                && window.pending.skipped_turns >= window.pending.passable_turns
+            {
+                continue;
             }
             // The chair's closing turn — a conclusion or a result — closes a round or a chain the chair
             // spoke in, so it is no bot answering itself even when every other member stood aside, was
@@ -1546,6 +1568,7 @@ impl BotsRuntime {
                 .iter()
                 .filter(|record| record.spec.channel_id == channel_id)
                 .count(),
+            queue_unavailable: state.human_queue.is_none(),
         }
     }
 
@@ -1556,6 +1579,9 @@ impl BotsRuntime {
             || activity.relay_active
         {
             return Err("channel_busy".to_string());
+        }
+        if activity.queue_unavailable {
+            return Err("queue_unavailable".to_string());
         }
         if activity.queued_count > 0 {
             return Err(format!(
@@ -1569,9 +1595,24 @@ impl BotsRuntime {
         Ok(())
     }
 
+    pub(crate) fn check_channel_clearable(&self, channel_id: &str) -> Result<(), String> {
+        let activity = self.channel_activity(channel_id);
+        if activity.active_turn_count > 0
+            || activity.pending_approval_count > 0
+            || activity.relay_active
+        {
+            return Err("channel_busy".to_string());
+        }
+        Ok(())
+    }
+
     pub(crate) fn clear_channel_runtime(&self, channel_id: &str) {
         let mut state = self.lock_state();
         state.relays.remove(channel_id);
+        state
+            .approvals
+            .retain(|card| !(card.channel_id == channel_id && card.status != "pending"));
+        state.last_emit_ms.retain(|(ch, _), _| ch != channel_id);
     }
 }
 
@@ -1782,11 +1823,13 @@ pub(crate) fn format_channel_history(
     bots: &[BotSpec],
     max_bytes: usize,
 ) -> String {
-    if messages.is_empty() && bots.is_empty() {
+    if messages.is_empty() {
         return String::new();
     }
+    let active_senders: HashSet<&str> = messages.iter().map(|msg| msg.sender_id.as_str()).collect();
     let participants: String = bots
         .iter()
+        .filter(|b| active_senders.contains(b.id.as_str()))
         .map(|b| format!("@{} ({})", b.id, b.name))
         .collect::<Vec<_>>()
         .join(", ");
@@ -1874,14 +1917,13 @@ pub(crate) fn relay_hops_from_mentions(
         .collect()
 }
 
-/// The bots the person's message and the reply it got name, to be asked in turn.
-/// In a room that discusses, a message that opens no discussion — a tag — is
-/// answered by the tagged bot alone: what it says there asks no one, as in the
-/// discussion's own turns, so what the room's cost line says runs is all that runs.
+/// The bots the person's message names, to be asked in turn.
+/// Never scans the bot's own reply text so a bot mentioning another bot
+/// never spawns unsolicited peer turns.
 pub(crate) fn peer_hops_after_reply(
     room_discusses: bool,
     person_text: &str,
-    reply: &str,
+    _reply: &str,
     bots: &[BotSpec],
     speaker_id: &str,
     reply_to_seq: u64,
@@ -1889,12 +1931,7 @@ pub(crate) fn peer_hops_after_reply(
     if room_discusses {
         return VecDeque::new();
     }
-    relay_hops_from_mentions(
-        &format!("{person_text}\n{reply}"),
-        bots,
-        speaker_id,
-        reply_to_seq,
-    )
+    relay_hops_from_mentions(person_text, bots, speaker_id, reply_to_seq)
 }
 
 /// The bots of a room's member list that still exist, in the room's order.
@@ -1941,10 +1978,11 @@ pub(crate) fn discussion_hops(
         chair.as_str()
     };
     for (at, member) in members.iter().enumerate().skip(usize::from(!extra_round)) {
+        let index = u8::try_from(at + 1).unwrap_or(u8::MAX);
         let role = DiscussionRole::Speak {
-            index: u8::try_from(at + 1).unwrap_or(u8::MAX),
+            index,
             of,
-            may_pass: extra_round,
+            may_pass: extra_round || index > 1,
         };
         hops.push_back(hop(member.as_str(), previous, role));
         previous = member.as_str();
@@ -1963,6 +2001,7 @@ pub(crate) fn discussion_hops(
 /// that gave itself a share, or closes right after one, is not skipped as a bot
 /// answering itself. The person's words are handed on whole, however long: they
 /// are not a peer's reply, so the bound a relay puts on a reply does not apply.
+#[cfg(test)]
 pub(crate) fn delegation_hops(
     chair: &str,
     plan: &DelegationPlan,
@@ -4218,12 +4257,12 @@ mod tests {
                 DiscussionRole::Speak {
                     index: 2,
                     of: 3,
-                    may_pass: false
+                    may_pass: true
                 },
                 DiscussionRole::Speak {
                     index: 3,
                     of: 3,
-                    may_pass: false
+                    may_pass: true
                 },
                 DiscussionRole::Conclude { all_passed: false },
             ]
@@ -4398,11 +4437,21 @@ mod tests {
             assert_eq!(guard_of(&rt).replies_used, 0, "{what}");
         }
 
-        // A room that does not discuss keeps the relay it always had: the names the reply
-        // holds are asked in turn.
+        // Even when a room does not discuss, bot replies mentioning @other_bot
+        // never spawn peer hops; only explicit mentions in the person's text do.
         let hops = peer_hops_after_reply(
             false,
             "@bot-c one word please",
+            reply,
+            &registry.bots,
+            "bot-c",
+            1,
+        );
+        assert!(hops.is_empty());
+
+        let hops = peer_hops_after_reply(
+            false,
+            "@bot-c @bot-b please check",
             reply,
             &registry.bots,
             "bot-c",
@@ -4412,7 +4461,7 @@ mod tests {
             hops.iter()
                 .map(|hop| hop.bot_id.as_str())
                 .collect::<Vec<_>>(),
-            ["bot-b", "bot-d"]
+            ["bot-b"]
         );
     }
 
@@ -4601,7 +4650,9 @@ mod tests {
         let (asked, kept, response) =
             run_discussion(&rt, &registry, all_quiet, &clock, |_, role| match role {
                 DiscussionRole::Speak { .. } => words.next().map(str::to_string),
-                DiscussionRole::Conclude { .. } => Some("CONCLUSION: unchanged".to_string()),
+                DiscussionRole::Conclude { .. } => {
+                    panic!("conclude turn must be skipped when everyone passed")
+                }
                 other => panic!("a discussion never asks {other:?}"),
             });
         assert_eq!(
@@ -4610,22 +4661,20 @@ mod tests {
                 ChannelMessageKind::DiscussionSkip,
                 ChannelMessageKind::DiscussionSkip,
                 ChannelMessageKind::DiscussionSkip,
-                ChannelMessageKind::DiscussionConclusion
             ]
         );
         assert!(
-            kept[..3].iter().all(|line| line.text.is_empty()),
+            kept.iter().all(|line| line.text.is_empty()),
             "a stood-aside turn keeps no words"
         );
-        assert_eq!(asked[3].role, DiscussionRole::Conclude { all_passed: true });
-        assert!(asked[3].prompt.contains("restate the standing conclusion"));
+        assert_eq!(asked.len(), 3, "conclude turn skipped on all-pass");
         assert!(asked[0].prompt.contains("single word PASS"));
         assert!(response.pending_relay.is_none());
         let guard = guard_of(&rt);
         assert_eq!(
             (guard.replies_used, guard.reply_budget()),
-            (4, 4),
-            "bots 3 + 1 conclusion = N + 1"
+            (3, 4),
+            "3 speak turns ran and the redundant conclude was skipped"
         );
 
         // One member with something to add keeps the chair's conclusion an ordinary one.
@@ -4764,7 +4813,7 @@ mod tests {
                     DiscussionRole::Speak {
                         index: 2,
                         of: 3,
-                        may_pass: false
+                        may_pass: true
                     }
                 ),
                 (
@@ -4773,7 +4822,7 @@ mod tests {
                     DiscussionRole::Speak {
                         index: 3,
                         of: 3,
-                        may_pass: false
+                        may_pass: true
                     }
                 ),
                 (
@@ -4796,6 +4845,77 @@ mod tests {
                 .all(|hop| matches!(hop.role, Some(DiscussionRole::Speak { may_pass: true, .. })))
         );
         assert_eq!(extra.len(), 4);
+    }
+
+    #[test]
+    fn round_one_all_pass_skips_conclude_while_partial_contribution_runs_conclude() {
+        let rt = BotsRuntime::default();
+        let registry = mixed_registry(&[]);
+        let members = names(&["bot-a", "bot-b", "bot-c"]);
+        let text = "Should we split this crate?";
+        let clock = std::cell::Cell::new(2_000);
+
+        // Round 1 where all subsequent speakers pass -> Conclude is skipped.
+        let window = open_discussion(&rt, &registry, &members, text);
+        let (asked, kept, _) =
+            run_discussion(&rt, &registry, window, &clock, |bot, role| match role {
+                DiscussionRole::Speak { .. } if bot == "bot-b" => Some("PASS".to_string()),
+                DiscussionRole::Speak { .. } => Some("없음".to_string()),
+                DiscussionRole::Conclude { .. } => {
+                    panic!("round 1 conclude must be skipped when every other speaker passed")
+                }
+                other => panic!("unexpected {other:?}"),
+            });
+        assert_eq!(asked.len(), 2);
+        assert_eq!(
+            kept.iter().map(|line| line.kind).collect::<Vec<_>>(),
+            [
+                ChannelMessageKind::DiscussionSkip,
+                ChannelMessageKind::DiscussionSkip,
+            ]
+        );
+
+        // Round 1 where at least one subsequent speaker contributes -> Conclude runs.
+        let window = open_discussion(&rt, &registry, &members, text);
+        let (asked, kept, _) =
+            run_discussion(&rt, &registry, window, &clock, |bot, role| match role {
+                DiscussionRole::Speak { .. } if bot == "bot-b" => Some("PASS".to_string()),
+                DiscussionRole::Speak { .. } => Some("Splitting helps compile times.".to_string()),
+                DiscussionRole::Conclude { .. } => {
+                    Some("CONCLUSION: split the crate\nNEXT: draft module layout".to_string())
+                }
+                other => panic!("unexpected {other:?}"),
+            });
+        assert_eq!(asked.len(), 3);
+        assert_eq!(
+            kept.iter().map(|line| line.kind).collect::<Vec<_>>(),
+            [
+                ChannelMessageKind::DiscussionSkip,
+                ChannelMessageKind::Bot,
+                ChannelMessageKind::DiscussionConclusion,
+            ]
+        );
+    }
+
+    #[test]
+    fn live_delta_throttle_is_scoped_per_channel_and_bot() {
+        let rt = BotsRuntime::default();
+        assert!(rt.should_emit_live_delta("ch-room", "bot-a", 1_000, false));
+        assert!(!rt.should_emit_live_delta("ch-room", "bot-a", 1_010, false));
+        // Different bot in the same room is NOT throttled by bot-a.
+        assert!(rt.should_emit_live_delta("ch-room", "bot-b", 1_010, false));
+        assert!(!rt.should_emit_live_delta("ch-room", "bot-b", 1_020, false));
+        // Same bot in a different room is NOT throttled.
+        assert!(rt.should_emit_live_delta("ch-other", "bot-a", 1_010, false));
+        // After LIVE_NOTIFY_GAP_MS, bot-a in ch-room emits again.
+        assert!(rt.should_emit_live_delta("ch-room", "bot-a", 1_000 + LIVE_NOTIFY_GAP_MS, false));
+        // Force always bypasses the throttle.
+        assert!(rt.should_emit_live_delta(
+            "ch-room",
+            "bot-a",
+            1_000 + LIVE_NOTIFY_GAP_MS + 1,
+            true
+        ));
     }
 
     // ---- A room's delegation: the one relay guard, run by fake turns. ----

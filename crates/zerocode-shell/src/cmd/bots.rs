@@ -17,8 +17,7 @@ use zerocode_core::bots::{
     MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, QueuedHumanMessage, QueuedMessageStatus,
     RelayDecision, RoleDocument, RoutineRecord, RoutineSpec, TurnFailure, TurnHand,
     compile_turn_context_for_session, delegation_input, delegation_ledger, delegation_member_kind,
-    delegation_outcomes, delegation_split_input, discussion_input, discussion_reply,
-    parse_delegation_plan,
+    delegation_outcomes, discussion_input, discussion_reply, parse_delegation_plan,
 };
 use zerocode_core::capabilities::OneShotRoad;
 use zerocode_core::explain::{self, OneShotPrompt};
@@ -29,14 +28,14 @@ use crate::bots_runtime::{
     APPROVAL_CARD, ApprovalReply, BotApproval, BotQuestionOption, BotQuestionPrompt,
     BotsRelayContinueResponse, BotsRuntime, HumanQueueError, HumanRelayAdmission, PendingRelayHop,
     PendingRelaySummary, QUESTION_CARD, QueuedHumanTurn, RelayWindow, RuntimeBudgetSnapshot,
-    TurnCancel, binding_mode_summary, clamp_bounds_to_primary_monitor, delegation_hops,
-    discussion_hops, format_channel_history, opens_discussion, peer_hops_after_reply, room_members,
+    TurnCancel, binding_mode_summary, clamp_bounds_to_primary_monitor, discussion_hops,
+    format_channel_history, opens_discussion, peer_hops_after_reply, room_members,
 };
 use crate::bots_store::{
     BotChannelInfo, BotDocsPayload, ChannelPage, QueueLoadWarning, append_channel_message,
-    bot_workspace_dir, count_channel_messages, create_room, delete_channel, ensure_bot_docs,
-    list_channel_infos, list_channels, load_registry, load_routines, member_roster, read_bot_docs,
-    read_channel_page, remove_bot_dir, room_discussion, save_bot_docs, save_cursor, save_registry,
+    bot_workspace_dir, clear_channel, count_channel_messages, create_room, delete_channel,
+    ensure_bot_docs, list_channel_infos, load_registry, load_routines, read_bot_docs,
+    read_channel_page, remove_bot_dir, room_discussion, save_bot_docs, save_registry,
     save_routines, update_channel_meta,
 };
 use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
@@ -53,7 +52,6 @@ pub(crate) const BOTS_MIN_SIZE: (f64, f64) = (360.0, 480.0);
 const BOTS_BOUNDS_FILE: &str = "bots-window-bounds.json";
 const DEFAULT_CHANNEL_ID: &str = "ch-main";
 const BOTS_DELTA_EVENT: &str = "bots:delta";
-const MAX_ROOM_PEERS_BYTES: usize = 2_048;
 pub(crate) const BOTS_ACCOUNTS_CHANGED_EVENT: &str = "bots:accounts-changed";
 
 static NEXT_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -265,14 +263,33 @@ pub(crate) struct PeerReplyOutcome {
 /// Tells the Bots window of a change. `false` when the 33 ms gate held it back
 /// (never for a `force`d one): a caller whose words have not changed since can
 /// tell them again, and the last of them is not lost.
-fn emit_bots_delta(
+fn emit_bots_delta_keyed(
     app: &AppHandle,
     state: &AppState,
+    channel_id: &str,
+    bot_id: &str,
     delta: impl Serialize + Clone,
     force: bool,
 ) -> bool {
     let now_ms = epoch_ms_now();
-    if !state.bots().should_emit_live_delta(now_ms, force) {
+    if !state
+        .bots()
+        .should_emit_live_delta(channel_id, bot_id, now_ms, force)
+    {
+        return false;
+    }
+    let _ = app.emit_to(BOTS_WINDOW_LABEL, BOTS_DELTA_EVENT, delta);
+    true
+}
+
+fn emit_bots_delta(app: &AppHandle, state: &AppState, delta: BotDeltaEvent, force: bool) -> bool {
+    let channel_id = delta.channel_id.as_deref().unwrap_or("");
+    let bot_id = delta.bot_id.as_deref().unwrap_or("");
+    let now_ms = epoch_ms_now();
+    if !state
+        .bots()
+        .should_emit_live_delta(channel_id, bot_id, now_ms, force)
+    {
         return false;
     }
     let _ = app.emit_to(BOTS_WINDOW_LABEL, BOTS_DELTA_EVENT, delta);
@@ -312,9 +329,11 @@ fn emit_relay_delta(app: &AppHandle, state: &AppState, channel_id: &str, delta: 
         runtime_budget: RuntimeBudgetSnapshot,
     }
 
-    emit_bots_delta(
+    emit_bots_delta_keyed(
         app,
         state,
+        channel_id,
+        "",
         Update {
             channel_id,
             delta,
@@ -914,6 +933,8 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             lineup,
             endpoint_key_present,
         } = collect_shared_context(&state, &registry);
+        let channel_infos = list_channel_infos(state.config_root());
+        let channels: Vec<String> = channel_infos.iter().map(|info| info.id.clone()).collect();
         Ok(BotsBootstrapPayload {
             registry,
             reserved_bot_ids,
@@ -924,8 +945,8 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             oauth_connections,
             lineup,
             active_channel_id: DEFAULT_CHANNEL_ID.to_string(),
-            channels: list_channels(state.config_root()),
-            channel_infos: list_channel_infos(state.config_root()),
+            channels,
+            channel_infos,
             recent_page,
             moods,
             approvals: state.bots().approvals_snapshot(),
@@ -952,6 +973,7 @@ pub(crate) struct ChannelDeletePreview {
     pub(crate) relay_active: bool,
     pub(crate) queued_count: usize,
     pub(crate) routine_count: usize,
+    pub(crate) queue_unavailable: bool,
     pub(crate) can_delete: bool,
 }
 
@@ -982,7 +1004,8 @@ pub(crate) fn channel_delete_preview(
         && activity.pending_approval_count == 0
         && !activity.relay_active
         && activity.queued_count == 0
-        && activity.routine_count == 0;
+        && activity.routine_count == 0
+        && !activity.queue_unavailable;
     Ok(ChannelDeletePreview {
         channel_id: info.id,
         display_name: info.display_name,
@@ -993,6 +1016,7 @@ pub(crate) fn channel_delete_preview(
         relay_active: activity.relay_active,
         queued_count: activity.queued_count,
         routine_count: activity.routine_count,
+        queue_unavailable: activity.queue_unavailable,
         can_delete,
     })
 }
@@ -1009,6 +1033,23 @@ pub(crate) fn delete_channel_for_app_state(
     hydrate_room_runtime_for_checks(config_root, runtime);
     delete_channel(config_root, hand, channel_id, || {
         runtime.check_channel_deletable(channel_id)
+    })?;
+    runtime.clear_channel_runtime(channel_id);
+    Ok(())
+}
+
+pub(crate) fn clear_channel_for_app_state(
+    config_root: &Path,
+    runtime: &BotsRuntime,
+    hand: TurnHand,
+    channel_id: &str,
+) -> Result<(), String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    hydrate_room_runtime_for_checks(config_root, runtime);
+    clear_channel(config_root, hand, channel_id, || {
+        runtime.check_channel_clearable(channel_id)
     })?;
     runtime.clear_channel_runtime(channel_id);
     Ok(())
@@ -1115,6 +1156,37 @@ pub(crate) fn bots_delete_channel(
         &state,
         BotDeltaEvent {
             kind: "channel_deleted",
+            bot_id: None,
+            channel_id: Some(channel_id),
+            mood: None,
+            live_text: None,
+            message: None,
+            approval: None,
+            runtime_budget: state.bots().budget_snapshot(),
+        },
+        true,
+    );
+    Ok(())
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_clear_channel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    channel_id: String,
+) -> Result<(), String> {
+    clear_channel_for_app_state(
+        state.config_root(),
+        state.bots(),
+        turn_hand_of(hand),
+        &channel_id,
+    )?;
+    emit_bots_delta(
+        &app,
+        &state,
+        BotDeltaEvent {
+            kind: "channel_cleared",
             bot_id: None,
             channel_id: Some(channel_id),
             mood: None,
@@ -2255,41 +2327,6 @@ pub(crate) fn pick_wire_option(ask: &wire_runtime::WireAsk, allow: bool) -> Opti
         .map(|opt| opt.id.clone())
 }
 
-fn format_room_peers(bots: &[BotSpec], self_bot_id: &str, max_bytes: usize) -> String {
-    const HEADER: &str = "[ROOM PEERS]\nOther bots in this workspace share this room. \
-                          Invite them with @<id> or @<name>.";
-    const MAX_SUMMARY_BYTES: usize = 160;
-
-    let mut roster = String::new();
-    for peer in bots.iter().filter(|bot| bot.id != self_bot_id) {
-        let name = peer.name.trim().replace(['\r', '\n'], " ");
-        let label = format!("\n- @{} ({name}):", peer.id);
-        let used = if roster.is_empty() {
-            HEADER.len()
-        } else {
-            roster.len()
-        };
-        if used + label.len() > max_bytes {
-            break;
-        }
-        if roster.is_empty() {
-            roster.push_str(HEADER);
-        }
-        roster.push_str(&label);
-
-        let limit = max_bytes
-            .saturating_sub(roster.len() + 1)
-            .min(MAX_SUMMARY_BYTES);
-        let summary = peer.summary.trim();
-        let summary = summary[..summary.floor_char_boundary(limit)].trim_end();
-        if !summary.is_empty() {
-            roster.push(' ');
-            roster.push_str(&summary.replace(['\r', '\n'], " "));
-        }
-    }
-    roster
-}
-
 /// How a bot is asked to talk in a room: part of the room's own framing, below
 /// the role and the memory and never a line of either, so `ROLE.md` and the
 /// static prefix stay the bytes the person wrote.
@@ -2298,19 +2335,18 @@ This is a group chat, so reply the way a person does in one.\n\
 Keep greetings and casual remarks short: one to three sentences.\n\
 When you are asked for research, code or analysis, still give the full, structured answer.";
 
-fn build_turn_prompt(
+fn assemble_turn_prompt(
     static_role_prefix: &str,
     dynamic_memory_delta: Option<&str>,
-    room_peers: &str,
     channel_history: &str,
     user_text: &str,
+    is_discussion: bool,
 ) -> String {
     let mut prompt = String::with_capacity(
         static_role_prefix.len()
             + dynamic_memory_delta.map_or(0, str::len)
-            + room_peers.len()
             + channel_history.len()
-            + CHAT_TONE.len()
+            + if is_discussion { 0 } else { CHAT_TONE.len() }
             + user_text.len()
             + 96,
     );
@@ -2321,16 +2357,14 @@ fn build_turn_prompt(
         prompt.push_str("\n\n[MEMORY]\n");
         prompt.push_str(delta);
     }
-    if !room_peers.is_empty() {
-        prompt.push_str("\n\n");
-        prompt.push_str(room_peers);
-    }
     if !channel_history.trim().is_empty() {
         prompt.push_str("\n\n");
         prompt.push_str(channel_history);
     }
-    prompt.push_str("\n\n");
-    prompt.push_str(CHAT_TONE);
+    if !is_discussion {
+        prompt.push_str("\n\n");
+        prompt.push_str(CHAT_TONE);
+    }
     prompt.push_str("\n\n[USER]\n");
     prompt.push_str(user_text);
     prompt
@@ -3032,7 +3066,7 @@ fn execute_endpoint_turn(
                 approval: None,
                 runtime_budget: state.bots().budget_snapshot(),
             },
-            true,
+            false,
         );
     };
     crate::bots_zo_endpoint::run_endpoint_bot_turn(
@@ -3050,7 +3084,8 @@ fn execute_endpoint_turn(
     .map_err(TurnError::endpoint)
 }
 
-pub(crate) fn compile_prompt_for_bot(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_prompt_for_turn(
     config_root: &Path,
     channel_id: &str,
     bots: &[BotSpec],
@@ -3058,6 +3093,7 @@ pub(crate) fn compile_prompt_for_bot(
     input_text: &str,
     force_reanchor: bool,
     exclude_seq: Option<u64>,
+    is_discussion: bool,
 ) -> Result<(String, bool, bool), String> {
     let docs = read_bot_docs(config_root, bot_id)?;
     let role_doc = RoleDocument::parse(&docs.role_md).map_err(|e| e.to_string())?;
@@ -3067,7 +3103,6 @@ pub(crate) fn compile_prompt_for_bot(
     // Every bot CLI starts without a resumed session, regardless of the docs cursor.
     let compiled =
         compile_turn_context_for_session(&role_doc, &mem_doc, &mut cursor, force_reanchor, true);
-    save_cursor(config_root, bot_id, &cursor)?;
 
     let recent = read_channel_page(config_root, channel_id, None, 24)?;
     let filtered: Vec<ChannelMessage> = recent
@@ -3076,20 +3111,40 @@ pub(crate) fn compile_prompt_for_bot(
         .filter(|m| exclude_seq != Some(m.seq))
         .collect();
     let history = format_channel_history(channel_id, &filtered, bots, 12_288);
-    let room_peers = format_room_peers(bots, bot_id, MAX_ROOM_PEERS_BYTES);
 
-    let prompt_text = build_turn_prompt(
+    let prompt_text = assemble_turn_prompt(
         &compiled.static_role_prefix,
         compiled.dynamic_memory_delta.as_deref(),
-        &room_peers,
         &history,
         input_text,
+        is_discussion,
     );
     Ok((
         prompt_text,
         compiled.reanchored,
         compiled.dynamic_memory_delta.is_some(),
     ))
+}
+
+pub(crate) fn compile_prompt_for_bot(
+    config_root: &Path,
+    channel_id: &str,
+    bots: &[BotSpec],
+    bot_id: &str,
+    input_text: &str,
+    force_reanchor: bool,
+    exclude_seq: Option<u64>,
+) -> Result<(String, bool, bool), String> {
+    compile_prompt_for_turn(
+        config_root,
+        channel_id,
+        bots,
+        bot_id,
+        input_text,
+        force_reanchor,
+        exclude_seq,
+        false,
+    )
 }
 
 /// Spawns the lightweight 30s background sweep thread driving persisted Bot routines.
@@ -3252,6 +3307,7 @@ pub(crate) async fn bots_send_message(
     bot_id: String,
     text: String,
     force_reanchor: Option<bool>,
+    discuss: Option<bool>,
 ) -> Result<SendTurnOutcome, String> {
     let verified_hand = turn_hand_of(hand);
     tauri::async_runtime::spawn_blocking(move || {
@@ -3263,12 +3319,14 @@ pub(crate) async fn bots_send_message(
             bot_id,
             text,
             force_reanchor,
+            discuss,
         )
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_message_turn(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -3277,6 +3335,7 @@ fn send_message_turn(
     bot_id: String,
     text: String,
     force_reanchor: Option<bool>,
+    discuss: Option<bool>,
 ) -> Result<SendTurnOutcome, String> {
     if verified_hand != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
@@ -3290,12 +3349,18 @@ fn send_message_turn(
     let bot = registry
         .get(&bot_id)
         .ok_or_else(|| format!("bot `{bot_id}` not found"))?;
-    // A message with no tag in a room of two bots or more is the room's to discuss,
-    // and the chair speaks first; a tag is that bot's alone to answer.
+    // Only explicit topic discussions (`discuss = Some(true)`) in an untagged multi-bot room
+    // open a discussion; normal sends go only to the selected or tagged bot.
     let RoomTurn {
         discussion,
         discusses,
-    } = room_discussion_for(state.config_root(), &registry, &channel_id, trimmed);
+    } = room_discussion_for(
+        state.config_root(),
+        &registry,
+        &channel_id,
+        trimmed,
+        discuss.unwrap_or(false),
+    );
     let bot = discussion
         .as_ref()
         .and_then(|run| registry.get(&run.members[0]))
@@ -3323,33 +3388,34 @@ fn send_message_turn(
 
 /// What a person's message opened in a room of two bots or more: the room's topic
 /// and its member bots in order, the chair first.
-struct DiscussionRun {
-    topic: Option<String>,
-    members: Vec<String>,
+pub(crate) struct DiscussionRun {
+    pub(crate) topic: Option<String>,
+    pub(crate) members: Vec<String>,
 }
 
 /// How a room takes a person's message: the discussion it opens, if any, and
 /// whether the room discusses at all. A room of two bots or more that opens no
 /// discussion for a message was tagged, and the tagged bot answers it alone.
-struct RoomTurn {
-    discussion: Option<DiscussionRun>,
-    discusses: bool,
+pub(crate) struct RoomTurn {
+    pub(crate) discussion: Option<DiscussionRun>,
+    pub(crate) discusses: bool,
 }
 
 /// How the room takes a person's message: the discussion it opens — the room's
-/// own topic and members when it lists two bots or more that exist and the
-/// message tags none — and whether the room discusses at all.
-fn room_discussion_for(
+/// own topic and members when `discuss` is enabled, it lists two bots or more that
+/// exist, and the message tags none — and whether the room discusses at all.
+pub(crate) fn room_discussion_for(
     config_root: &Path,
     registry: &BotRegistry,
     channel_id: &str,
     text: &str,
+    discuss: bool,
 ) -> RoomTurn {
     let (topic, member_ids) = room_discussion(config_root, channel_id);
     let members = room_members(registry, &member_ids);
     let discusses = members.len() >= 2;
     RoomTurn {
-        discussion: opens_discussion(registry, &members, text)
+        discussion: (discuss && opens_discussion(registry, &members, text))
             .then_some(DiscussionRun { topic, members }),
         discusses,
     }
@@ -3427,19 +3493,41 @@ fn run_human_message_turn(
             },
             true,
         );
+    } else {
+        emit_bots_delta(
+            app,
+            state,
+            BotDeltaEvent {
+                kind: "human_message",
+                bot_id: Some(bot.id.clone()),
+                channel_id: Some(channel_id.to_string()),
+                mood: None,
+                live_text: None,
+                message: Some(human_msg.clone()),
+                approval: None,
+                runtime_budget: state.bots().budget_snapshot(),
+            },
+            true,
+        );
     }
 
-    // The chair of a room takes the person's message first: a question is the discussion's first turn, work
-    // is split by what its members' souls and memories say they can do.
+    let is_discussion = discussion.is_some();
     let asked = discussion.as_ref().map_or_else(
         || text.to_string(),
         |run| {
-            let roster = member_roster(state.config_root(), registry, &run.members);
             let members = u8::try_from(run.members.len()).unwrap_or(u8::MAX);
-            delegation_split_input(run.topic.as_deref(), &roster, members, text)
+            discussion_input(
+                DiscussionRole::Speak {
+                    index: 1,
+                    of: members,
+                    may_pass: false,
+                },
+                run.topic.as_deref(),
+                text,
+            )
         },
     );
-    let (prompt_text, reanchored, dynamic_memory_sent) = compile_prompt_for_bot(
+    let (prompt_text, reanchored, dynamic_memory_sent) = compile_prompt_for_turn(
         state.config_root(),
         channel_id,
         &registry.bots,
@@ -3447,6 +3535,7 @@ fn run_human_message_turn(
         &asked,
         force_reanchor,
         Some(human_msg.seq),
+        is_discussion,
     )?;
     let reply_text =
         match execute_bot_turn_for_spec(app, state, bot, channel_id, &prompt_text, None) {
@@ -3482,20 +3571,11 @@ fn run_human_message_turn(
         };
     let binding_mode = binding_mode_summary(&bot.binding);
     let reply_now = epoch_ms_now();
-    // A reply that reads cleanly as a plan hands the work out; any other — a plan with a line that is no
-    // member's, or none at all — is kept whole as the chair's turn in the room's discussion.
-    let plan = discussion
-        .as_ref()
-        .and_then(|run| parse_delegation_plan(&reply_text, &run.members));
     let bot_msg = ChannelMessage {
         seq: next_message_seq(reply_now),
         channel_id: channel_id.to_string(),
         sender_id: bot.id.clone(),
-        kind: if plan.is_some() {
-            ChannelMessageKind::DelegationPlan
-        } else {
-            reply_kind(&reply_text, ChannelMessageKind::Bot)
-        },
+        kind: reply_kind(&reply_text, ChannelMessageKind::Bot),
         text: reply_text,
         reply_to_seq: Some(human_msg.seq),
         created_at_ms: reply_now,
@@ -3545,30 +3625,14 @@ fn run_human_message_turn(
     );
 
     let window = if let Some(run) = &discussion {
-        if let Some(plan) = &plan {
-            // The members the plan gave work, in its order, then the chair's result. What the replies
-            // mention asks no one: the plan is the only order.
-            let hops = delegation_hops(&run.members[0], plan, text, bot_msg.seq);
-            state.bots().start_delegation_after_turn(
-                channel_id,
-                relay.generation,
-                epoch_ms_now(),
-                hops,
-                run.members.len(),
-                plan.assigned().count(),
-            )
-        } else {
-            // The round's other members, then the chair's conclusion. What the replies
-            // mention asks no one: the room's order is the only order.
-            let hops = discussion_hops(&run.members, text, human_msg.seq, false);
-            state.bots().start_discussion_after_turn(
-                channel_id,
-                relay.generation,
-                epoch_ms_now(),
-                hops,
-                run.members.len(),
-            )
-        }
+        let hops = discussion_hops(&run.members, text, human_msg.seq, false);
+        state.bots().start_discussion_after_turn(
+            channel_id,
+            relay.generation,
+            epoch_ms_now(),
+            hops,
+            run.members.len(),
+        )
     } else {
         let hops = peer_hops_after_reply(
             room_discusses,
@@ -3745,14 +3809,17 @@ fn run_relay_hops(
                 input.push_str(hint);
             }
             let turn = (|| -> Result<String, TurnError> {
-                let (prompt, _, _) = compile_prompt_for_bot(
+                let is_discussion = hop.role.is_some();
+                let exclude_seq = hop.role.map(|_| hop.reply_to_seq);
+                let (prompt, _, _) = compile_prompt_for_turn(
                     state.config_root(),
                     channel_id,
                     &saved.bots,
                     &peer_bot.id,
                     &input,
                     false,
-                    None,
+                    exclude_seq,
+                    is_discussion,
                 )?;
                 execute_bot_turn_for_spec(
                     app,
@@ -4135,9 +4202,11 @@ fn emit_queue_updated(app: &AppHandle, state: &AppState, bot_id: Option<&str>) {
         queued_messages: Vec<QueuedHumanMessage>,
         runtime_budget: RuntimeBudgetSnapshot,
     }
-    emit_bots_delta(
+    emit_bots_delta_keyed(
         app,
         state,
+        "",
+        bot_id.unwrap_or(""),
         QueueUpdate {
             kind: "queue_updated",
             bot_id,
@@ -4176,11 +4245,18 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
         return;
     };
     emit_queue_updated(app, state, Some(bot_id));
-    // A queued message the chair was waiting on opens the room's discussion as a sent one does.
+    // Queued human messages default to direct sends (discuss = false) so they do not
+    // unexpectedly fan out into multi-bot rounds.
     let RoomTurn {
         discussion,
         discusses,
-    } = room_discussion_for(state.config_root(), &registry, &item.channel_id, &item.text);
+    } = room_discussion_for(
+        state.config_root(),
+        &registry,
+        &item.channel_id,
+        &item.text,
+        false,
+    );
     let discussion = discussion.filter(|run| run.members.first() == Some(&bot.id));
     let turn = run_human_message_turn(
         app,

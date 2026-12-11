@@ -249,6 +249,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // own choices, the second one a model call on their accounts.
     "bots_update_channel_meta",
     "bots_delete_channel",
+    "bots_clear_channel",
     "bots_discussion_round",
     "bots_take_control",
     "bots_routine_resume",

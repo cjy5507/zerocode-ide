@@ -424,14 +424,32 @@ pub fn discussion_input(role: DiscussionRole, topic: Option<&str>, person_text: 
     }
     match role {
         DiscussionRole::Speak {
+            index: 1,
+            of,
+            may_pass,
+        } => {
+            input.push_str(&format!(
+                "You are speaker 1 of {of} in a live group discussion. Open naturally in the \
+                 person's language in 2-4 concise sentences with a clear, concrete view or \
+                 proposal from your role—no filler or meta-preamble."
+            ));
+            if may_pass {
+                input.push_str(
+                    " If you have nothing new to add, reply with the single word PASS (or 없음) and nothing else.",
+                );
+            }
+        }
+        DiscussionRole::Speak {
             index,
             of,
             may_pass,
         } => {
             input.push_str(&format!(
-                "Each member bot speaks once, in turn, and sees the replies before it in the \
-                 channel history. You are speaker {index} of {of}: add your own view in a few \
-                 sentences and do not repeat what was said."
+                "You are speaker {index} of {of} in a live group discussion. Read what the earlier \
+                 bots just said in the channel history and respond directly to them like a \
+                 teammate in the person's language—build on a strong point, challenge a weak \
+                 assumption with a concrete reason or counterexample, or add a missing angle from \
+                 your role in 2-4 concise sentences without repeating what was already said."
             ));
             if may_pass {
                 input.push_str(
@@ -1676,6 +1694,18 @@ mod tests {
 
     #[test]
     fn a_discussion_turn_is_told_its_topic_and_place_in_words_after_the_role() {
+        let open = discussion_input(
+            DiscussionRole::Speak {
+                index: 1,
+                of: 3,
+                may_pass: false,
+            },
+            Some(" Launch plan "),
+            "What ships first?",
+        );
+        assert!(open.contains("speaker 1 of 3") && open.contains("2-4 concise sentences"));
+        assert!(!open.contains("PASS"));
+
         let speak = discussion_input(
             DiscussionRole::Speak {
                 index: 2,
@@ -1689,7 +1719,11 @@ mod tests {
             speak.starts_with("[ROOM DISCUSSION]\nTopic: Launch plan\n"),
             "{speak}"
         );
-        assert!(speak.contains("speaker 2 of 3") && !speak.contains("PASS"));
+        assert!(
+            speak.contains("speaker 2 of 3")
+                && speak.contains("channel history")
+                && !speak.contains("PASS")
+        );
         assert!(speak.ends_with("\n\nWhat ships first?"));
 
         let extra = discussion_input(
