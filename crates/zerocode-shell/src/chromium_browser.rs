@@ -903,8 +903,14 @@ impl TakeDown for Browser {
     }
 }
 
-/// Asks Chromium to close a pane.
+/// Hides a pane, then asks Chromium to close it (t-175865). Chromium can
+/// take minutes over the close of a pane whose birth failed — on 2026-12-12
+/// one closed at its document's timeout heard its close 8 min 41 s later —
+/// and until the close comes (`do_close` takes the view away) the view stands
+/// where it was born, white, over whatever the window shows there. A view
+/// that is already gone does not hold the close back.
 fn take_down(pane: &mut impl TakeDown) -> Result<(), String> {
+    let _ = pane.hide();
     pane.close()
 }
 
