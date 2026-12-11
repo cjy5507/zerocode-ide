@@ -142,12 +142,12 @@
 //! what kept it is the work in it, and a directory a build tool tagged as its
 //! cache is no part of that work (`shed_build_trees`).
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use tauri::{AppHandle, Emitter, Manager};
+use zerocode_core::bounded_map::BoundedMap;
 use zerocode_core::conflict::ConflictOperation;
 use zerocode_core::orchestration::Examined;
 use zerocode_orchestrator::{Orchestrator, Worktree, same_worktree_path};
@@ -306,9 +306,12 @@ fn reason_changed() {
     REASON_REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
-fn transient_reasons() -> &'static Mutex<HashMap<String, ReclaimReason>> {
-    static REASONS: OnceLock<Mutex<HashMap<String, ReclaimReason>>> = OnceLock::new();
-    REASONS.get_or_init(|| Mutex::new(HashMap::new()))
+/// Maximum entries retained in each worktree reclaim process cache.
+const MAX_RECLAIM_CACHE_ENTRIES: usize = 512;
+
+fn transient_reasons() -> &'static Mutex<BoundedMap<String, ReclaimReason>> {
+    static REASONS: OnceLock<Mutex<BoundedMap<String, ReclaimReason>>> = OnceLock::new();
+    REASONS.get_or_init(|| Mutex::new(BoundedMap::new(MAX_RECLAIM_CACHE_ENTRIES)))
 }
 
 fn transient_reason(path: &str, reason: Option<ReclaimReason>) {
@@ -326,7 +329,7 @@ fn transient_reason(path: &str, reason: Option<ReclaimReason>) {
     reason_changed();
 }
 
-fn replace_transient_reasons(next: HashMap<String, ReclaimReason>) {
+fn replace_transient_reasons(next: BoundedMap<String, ReclaimReason>) {
     let mut held = transient_reasons()
         .lock()
         .unwrap_or_else(|held| held.into_inner());
@@ -397,9 +400,9 @@ impl Standing {
     }
 }
 
-fn judged() -> &'static Mutex<HashMap<String, Judged>> {
-    static JUDGED: OnceLock<Mutex<HashMap<String, Judged>>> = OnceLock::new();
-    JUDGED.get_or_init(|| Mutex::new(HashMap::new()))
+fn judged() -> &'static Mutex<BoundedMap<String, Judged>> {
+    static JUDGED: OnceLock<Mutex<BoundedMap<String, Judged>>> = OnceLock::new();
+    JUDGED.get_or_init(|| Mutex::new(BoundedMap::new(MAX_RECLAIM_CACHE_ENTRIES)))
 }
 
 /// The verdict on one checkout.
@@ -483,7 +486,7 @@ pub(crate) fn sweep(app: &AppHandle, now_ms: i64) {
         .filter(|one| Path::new(&one.path).is_dir())
         .collect();
     if standing.is_empty() {
-        replace_transient_reasons(HashMap::new());
+        replace_transient_reasons(BoundedMap::new(MAX_RECLAIM_CACHE_ENTRIES));
         let mut marks = judged().lock().unwrap_or_else(|held| held.into_inner());
         if !marks.is_empty() {
             marks.clear();
@@ -510,7 +513,7 @@ pub(crate) fn sweep(app: &AppHandle, now_ms: i64) {
     let state = app.state::<AppState>();
     let active = state.active_root();
     let occupied = crate::occupied_checkouts(&state);
-    let mut transient = HashMap::new();
+    let mut transient = BoundedMap::new(MAX_RECLAIM_CACHE_ENTRIES);
     let standing: Vec<orchestration::SettledCheckout> = standing
         .into_iter()
         .filter(|one| {
@@ -651,9 +654,9 @@ struct Looked {
 type LookedKey = (String, String, String);
 
 /// Every hand-in looked at.
-fn looked() -> &'static Mutex<HashMap<LookedKey, Looked>> {
-    static LOOKED: OnceLock<Mutex<HashMap<LookedKey, Looked>>> = OnceLock::new();
-    LOOKED.get_or_init(|| Mutex::new(HashMap::new()))
+fn looked() -> &'static Mutex<BoundedMap<LookedKey, Looked>> {
+    static LOOKED: OnceLock<Mutex<BoundedMap<LookedKey, Looked>>> = OnceLock::new();
+    LOOKED.get_or_init(|| Mutex::new(BoundedMap::new(MAX_RECLAIM_CACHE_ENTRIES)))
 }
 
 fn looked_key(one: &orchestration::HandedIn) -> LookedKey {

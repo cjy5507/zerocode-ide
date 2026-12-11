@@ -53,6 +53,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use tauri::{AppHandle, Emitter, Manager};
 use zerocode_core::ask::{AskPrompt, AskSelection};
+use zerocode_core::bounded_map::BoundedMap;
 
 use crate::agent_teams::Host;
 use crate::hooks::PaneHookReport;
@@ -474,9 +475,12 @@ struct Left {
     term: u32,
 }
 
-fn left() -> MutexGuard<'static, HashMap<String, Left>> {
-    static LEFT: OnceLock<Mutex<HashMap<String, Left>>> = OnceLock::new();
-    LEFT.get_or_init(|| Mutex::new(HashMap::new()))
+/// Maximum entries retained in the process-wide worker question caches.
+const MAX_WORKER_QUESTION_ENTRIES: usize = 512;
+
+fn left() -> MutexGuard<'static, BoundedMap<String, Left>> {
+    static LEFT: OnceLock<Mutex<BoundedMap<String, Left>>> = OnceLock::new();
+    LEFT.get_or_init(|| Mutex::new(BoundedMap::new(MAX_WORKER_QUESTION_ENTRIES)))
         .lock()
         .unwrap_or_else(|held| held.into_inner())
 }
@@ -500,10 +504,10 @@ fn leave(term: u32, old: Asked) {
     }
 }
 
-fn asked() -> MutexGuard<'static, HashMap<u32, Asked>> {
-    static ASKED: OnceLock<Mutex<HashMap<u32, Asked>>> = OnceLock::new();
+fn asked() -> MutexGuard<'static, BoundedMap<u32, Asked>> {
+    static ASKED: OnceLock<Mutex<BoundedMap<u32, Asked>>> = OnceLock::new();
     ASKED
-        .get_or_init(|| Mutex::new(HashMap::new()))
+        .get_or_init(|| Mutex::new(BoundedMap::new(MAX_WORKER_QUESTION_ENTRIES)))
         .lock()
         .unwrap_or_else(|held| held.into_inner())
 }
@@ -546,9 +550,9 @@ fn memory() -> MutexGuard<'static, Option<Memory>> {
 /// What is written down of what the window carries: every question in the
 /// ledger the pane still asks, and what was read back but not yet taken up —
 /// in one order, so the same questions are the same bytes.
-fn kept_of(held: &HashMap<u32, Asked>, waiting: &[Kept]) -> Vec<Kept> {
+fn kept_of<'a>(held: impl IntoIterator<Item = &'a Asked>, waiting: &[Kept]) -> Vec<Kept> {
     let mut kept: Vec<Kept> = held
-        .values()
+        .into_iter()
         .filter(|standing| !standing.passed && !standing.typed)
         .filter_map(|standing| match &standing.filed {
             Filing::Filed(question) => Some(Kept {
@@ -1117,7 +1121,7 @@ fn write_down(app: &AppHandle, path: &Path) {
     let Some(memory) = memory.as_mut() else {
         return;
     };
-    let kept = kept_of(&held, &memory.waiting);
+    let kept = kept_of(held.values(), &memory.waiting);
     drop(held);
     if let Some(line) = write_noting(path, &kept, memory) {
         crate::system_runtime::note_window_event(
@@ -1784,7 +1788,7 @@ mod tests {
         let mut again = memory.written.clone();
         write_kept(
             &path,
-            &kept_of(&HashMap::new(), &memory.waiting),
+            &kept_of(std::iter::empty(), &memory.waiting),
             &mut again,
         )
         .unwrap();
@@ -2132,13 +2136,10 @@ mod tests {
             ),
             TakeUp::Meet
         );
-        let written = HashMap::from([(
-            7,
-            Asked {
-                raised: Some(Raised::CoordinatorSilent),
-                ..filed(7, "m-5")
-            },
-        )]);
+        let written = [Asked {
+            raised: Some(Raised::CoordinatorSilent),
+            ..filed(7, "m-5")
+        }];
         let kept = kept_of(&written, &[]).remove(0);
         // The same question, not filed yet: it takes the written letter on,
         // its ten minutes from the first asking, the person's again.
@@ -2246,7 +2247,7 @@ mod tests {
         std::fs::write(&blocked, b"").unwrap();
         let path = blocked.join(crate::app_paths::artifact_file::WORKER_QUESTIONS);
         let mut memory = read_kept(&path);
-        let kept = kept_of(&HashMap::from([(7, filed(7, "m-5"))]), &[]);
+        let kept = kept_of(&[filed(7, "m-5")], &[]);
         assert!(write_noting(&path, &kept, &mut memory).is_some());
         assert_eq!(
             write_noting(&path, &kept, &mut memory),
@@ -2263,10 +2264,7 @@ mod tests {
         // A failure after a write that went is noted again.
         std::fs::remove_dir_all(&blocked).unwrap();
         std::fs::write(&blocked, b"").unwrap();
-        let more = kept_of(
-            &HashMap::from([(7, filed(7, "m-5")), (8, filed(8, "m-6"))]),
-            &[],
-        );
+        let more = kept_of(&[filed(7, "m-5"), filed(8, "m-6")], &[]);
         assert!(write_noting(&path, &more, &mut memory).is_some());
     }
 }
