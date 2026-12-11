@@ -50,8 +50,119 @@ pub struct QuestionStep {
     pub index: usize,
     /// Every question's chip, in order (empty when a question has none).
     pub headers: Vec<String>,
-    /// The questions before this one and what each was answered.
-    pub answered: Vec<(String, Vec<String>)>,
+    /// Every question of the call and its answer as it stands: `None` for
+    /// one not answered — not yet, or passed over (t-174220).
+    pub answered: Vec<(String, Option<Vec<String>>)>,
+    /// What each question's own-answer row holds — typed and sent, or typed
+    /// and left — kept for when the person comes back to it; empty for none.
+    pub drafts: Vec<String>,
+    /// This question was shown before in this call: the person came back to
+    /// it, so it is not news to announce again.
+    pub again: bool,
+}
+
+/// What the screen sends instead of an answer when the person moves to
+/// another question of a call, or sends the call as it stands (t-174220).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuestionMove {
+    /// This question's answer as it stands: `None` leaves it unanswered.
+    pub answer: Option<Vec<String>>,
+    /// What its own-answer row holds.
+    pub draft: String,
+    /// The question to show next, or `None` to send the answers as they stand.
+    pub to: Option<usize>,
+}
+
+/// One call's questions as the person moves through them: the question at
+/// hand, every answer so far, and what each own-answer row holds. Both roads
+/// that ask ([`parse_questions`]'s doc) keep their call in one.
+#[derive(Debug)]
+pub struct QuestionRound<'a> {
+    questions: &'a [AskedQuestion],
+    answers: Vec<Option<Vec<String>>>,
+    drafts: Vec<String>,
+    seen: Vec<bool>,
+    index: usize,
+}
+
+impl<'a> QuestionRound<'a> {
+    /// A round at the first of `questions`, nothing answered.
+    #[must_use]
+    pub fn new(questions: &'a [AskedQuestion]) -> Self {
+        Self {
+            questions,
+            answers: vec![None; questions.len()],
+            drafts: vec![String::new(); questions.len()],
+            seen: vec![false; questions.len()],
+            index: 0,
+        }
+    }
+
+    /// The question at hand.
+    #[must_use]
+    pub fn question(&self) -> &'a AskedQuestion {
+        &self.questions[self.index]
+    }
+
+    /// Where the question at hand stands, for a call of several; `None` for a
+    /// call of one. Asking it marks it shown.
+    pub fn step(&mut self) -> Option<QuestionStep> {
+        let again = std::mem::replace(&mut self.seen[self.index], true);
+        (self.questions.len() > 1).then(|| QuestionStep {
+            index: self.index,
+            headers: self
+                .questions
+                .iter()
+                .map(|question| question.header.clone().unwrap_or_default())
+                .collect(),
+            answered: self
+                .questions
+                .iter()
+                .map(|asked| asked.question.clone())
+                .zip(self.answers.iter().cloned())
+                .collect(),
+            drafts: self.drafts.clone(),
+            again,
+        })
+    }
+
+    /// The question at hand answered `raw` (numeric picks become their
+    /// labels): the next one is at hand, or — after the last — the call is
+    /// done and this returns `true`.
+    pub fn answer(&mut self, raw: &[String]) -> bool {
+        self.set(Some(raw.to_vec()));
+        self.index += 1;
+        self.index >= self.questions.len()
+    }
+
+    /// The person moved: the question at hand keeps `step`'s answer and
+    /// draft, and the one it names is at hand — or, named none, the call is
+    /// done and this returns `true`.
+    pub fn moved(&mut self, step: QuestionMove) -> bool {
+        self.set(step.answer);
+        self.drafts[self.index] = step.draft;
+        match step.to.filter(|to| *to < self.questions.len()) {
+            Some(to) => {
+                self.index = to;
+                false
+            }
+            None => true,
+        }
+    }
+
+    fn set(&mut self, raw: Option<Vec<String>>) {
+        let options = &self.questions[self.index].options;
+        self.answers[self.index] = raw
+            .map(|raw| raw.iter().map(|answer| resolve_choice(answer, options)).collect::<Vec<_>>())
+            .filter(|answer| !answer.is_empty());
+    }
+
+    /// What the model reads back: [`answered_payload`] of the answers as
+    /// they stand.
+    #[must_use]
+    pub fn payload(&self) -> Value {
+        answered_payload(self.questions, &self.answers)
+    }
 }
 
 impl QuestionStep {
@@ -206,14 +317,18 @@ pub fn resolve_choice(answer: &str, options: &[QuestionOption]) -> String {
     trimmed.to_string()
 }
 
-/// What the model reads back once every question is answered: `answers`
-/// maps each question to its answer — a string, or an array for a
+/// What the model reads back once the call is sent: `answers` maps each
+/// answered question to its answer — a string, or an array for a
 /// multi-select question. `answers[i]` are question `i`'s picks, numeric
-/// ones already resolved.
+/// ones already resolved; a question passed over (`None`) is left out, as
+/// Claude Code leaves it out (t-174220).
 #[must_use]
-pub fn answered_payload(questions: &[AskedQuestion], answers: &[Vec<String>]) -> Value {
+pub fn answered_payload(questions: &[AskedQuestion], answers: &[Option<Vec<String>>]) -> Value {
     let mut map = Map::new();
     for (question, picks) in questions.iter().zip(answers) {
+        let Some(picks) = picks else {
+            continue;
+        };
         let answer = if question.is_multi() {
             json!(picks)
         } else {
@@ -245,7 +360,7 @@ pub fn unanswered_payload(questions: &[AskedQuestion]) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{answered_payload, parse_questions, resolve_choice, QuestionStep, MAX_QUESTIONS};
+    use super::{answered_payload, parse_questions, resolve_choice, QuestionMove, QuestionRound, QuestionStep, MAX_QUESTIONS};
     use serde_json::json;
 
     fn option(label: &str) -> serde_json::Value {
@@ -320,13 +435,13 @@ mod tests {
             entry("Which store?", "Store", 2),
             { "question": "Which checks?", "header": "Checks", "options": [option("unit"), option("e2e")], "multiSelect": true }
         ]})).expect("two");
-        let payload = answered_payload(&two, &[vec!["choice 1".into()], vec!["unit".into(), "e2e".into()]]);
+        let payload = answered_payload(&two, &[Some(vec!["choice 1".into()]), Some(vec!["unit".into(), "e2e".into()])]);
         assert_eq!(payload["answers"]["Which store?"], "choice 1");
         assert_eq!(payload["answers"]["Which checks?"], json!(["unit", "e2e"]));
         assert_eq!(payload["status"], "answered");
         assert!(payload.get("answer").is_none());
         let one = parse_questions(&json!({ "question": "Continue?" })).expect("one");
-        let payload = answered_payload(&one, &[vec!["yes".into()]]);
+        let payload = answered_payload(&one, &[Some(vec!["yes".into()])]);
         assert_eq!(payload["question"], "Continue?");
         assert_eq!(payload["answer"], "yes");
         assert_eq!(payload["answers"]["Continue?"], "yes");
@@ -338,9 +453,49 @@ mod tests {
         assert_eq!(resolve_choice("2", &options), "beta");
         assert_eq!(resolve_choice(" 3 ", &options), "3");
         assert_eq!(resolve_choice(" typed ", &options), "typed");
-        let step = QuestionStep { index: 1, headers: vec!["A".into(), "B".into()], answered: Vec::new() };
+        let step = QuestionStep { index: 1, headers: vec!["A".into(), "B".into()], ..QuestionStep::default() };
         assert_eq!(step.total(), 2);
         assert!(step.is_last());
         assert!(!QuestionStep { index: 0, ..step }.is_last());
+    }
+
+    /// A move goes back and forth with every answer kept; a question passed
+    /// over is left out of what is sent (t-174220, Claude Code's T2 · T6).
+    #[test]
+    fn a_round_moves_between_questions_and_sends_what_stands() {
+        let three = parse_questions(&json!({ "questions": [
+            entry("Which store?", "Store", 2),
+            entry("Which checks?", "Checks", 2),
+            { "question": "Which targets?", "header": "Targets", "options": [option("mac"), option("linux")], "multiSelect": true }
+        ]})).expect("three");
+        let mut round = QuestionRound::new(&three);
+        let first = round.step().expect("a step");
+        assert_eq!((first.index, first.again), (0, false));
+        assert!(first.answered.iter().all(|(_, answer)| answer.is_none()));
+        assert!(!round.answer(&["2".into()]), "a numeric pick, then the second question");
+        assert!(!round.moved(QuestionMove { answer: None, draft: "typed".into(), to: Some(2) }), "the second passed over");
+        assert!(round.answer(&["mac".into(), "linux".into()]), "the last answered ends the call");
+        let payload = round.payload();
+        assert_eq!(payload["answers"]["Which store?"], "choice 1");
+        assert_eq!(payload["answers"]["Which targets?"], json!(["mac", "linux"]));
+        assert!(payload["answers"].get("Which checks?").is_none());
+
+        let mut round = QuestionRound::new(&three);
+        round.step();
+        round.answer(&["choice 0".into()]);
+        round.step();
+        round.moved(QuestionMove { answer: None, draft: "left".into(), to: Some(0) });
+        let back = round.step().expect("back at the first");
+        assert_eq!(back.index, 0);
+        assert!(back.again, "the first was shown before");
+        assert_eq!(back.answered[0].1, Some(vec!["choice 0".to_string()]));
+        assert_eq!(back.drafts[1], "left");
+        assert!(!round.moved(QuestionMove { answer: Some(vec!["choice 1".into()]), draft: String::new(), to: Some(2) }));
+        assert!(round.moved(QuestionMove { answer: Some(vec!["mac".into()]), draft: String::new(), to: None }), "sent from the last");
+        let payload = round.payload();
+        assert_eq!(payload["answers"]["Which store?"], "choice 1", "the changed answer");
+        assert_eq!(payload["answers"]["Which targets?"], json!(["mac"]));
+        assert!(payload["answers"].get("Which checks?").is_none(), "the one passed over is left out");
+        assert_eq!(payload["status"], "answered");
     }
 }

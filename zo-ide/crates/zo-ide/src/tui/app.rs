@@ -392,7 +392,7 @@ struct Parked {
 /// 질문은 `bottom_pane/request_user_input/`(진행 줄 + 시안 질문 + 힌트 푸터).
 enum ParkedScreen {
     Dialog(Dialog),
-    Question(view::Question),
+    Question(Box<view::Question>),
 }
 
 /// 떠 있는 `/permissions` 피커 — codex의 approval preset 행을 기존 zo 권한
@@ -727,6 +727,13 @@ struct Ui {
     /// Concrete effort resolved for the active wire request while a turn runs.
     active_effort: Option<api::EffortLevel>,
     parked: Option<Parked>,
+    /// Keys typed after a question moved to another of its call and before
+    /// that one arrived (t-174220): they belong to it, not to the turn.
+    moving_keys: Option<Vec<KeyEvent>>,
+    /// What the composer held when a question arrived: set aside so the
+    /// question's own-answer input starts empty, given back when the
+    /// question ends (검수 4).
+    question_aside: Option<Submission>,
     /// Active mutually exclusive viewport overlay (`Ctrl+T`, `/model`, `/resume`, etc.).
     overlay: Option<ViewportOverlay>,
     recent_models: Vec<String>,
@@ -1848,28 +1855,14 @@ fn write_permission_cell(
 const ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
 
 /// The scrollback rows a question leaves once it ends its call: every
-/// question of the call as `(label, answers)`, `None` for one left
-/// unanswered. `answers` is this question's, `None` when it was interrupted.
-/// A question answered before the call's last leaves nothing yet — the last
-/// one's rows carry it.
-fn question_rows(
-    prompt: &runtime::message_stream::UserQuestionPrompt,
-    answers: Option<&[String]>,
-) -> Option<Vec<(String, Option<Vec<String>>)>> {
-    let current = question::label(prompt.header.as_deref(), &prompt.question);
-    let Some(step) = prompt.step.as_ref() else {
-        return Some(vec![(current, answers.map(<[String]>::to_vec))]);
-    };
-    if answers.is_some() && !step.is_last() {
-        return None;
+/// question of the call as `(label, answers)`, `None` for one without an
+/// answer. A lone question is its one row, `answers` its answer — `None`
+/// when it was interrupted.
+fn question_rows(question: &view::Question, answers: Option<&[String]>) -> Vec<(String, Option<Vec<String>>)> {
+    if question.call.tabs.is_empty() {
+        return vec![(question.call.label.clone(), answers.map(<[String]>::to_vec))];
     }
-    let mut rows: Vec<(String, Option<Vec<String>>)> = question::answered(step)
-        .into_iter()
-        .map(|(label, answers)| (label, Some(answers)))
-        .collect();
-    rows.push((current, answers.map(<[String]>::to_vec)));
-    rows.extend((step.index + 1..step.total()).map(|index| (question::label_at(step, index), None)));
-    Some(rows)
+    question.call.rows()
 }
 
 /// The plan-submission tool whose result gets its own screen.
@@ -3446,7 +3439,7 @@ impl Ui {
     /// 파킹된 질문 오버레이.
     fn parked_question(&self) -> Option<&view::Question> {
         match self.parked.as_ref()?.screen {
-            ParkedScreen::Question(ref question) => Some(question),
+            ParkedScreen::Question(ref question) => Some(question.as_ref()),
             ParkedScreen::Dialog(_) => None,
         }
     }
@@ -5031,6 +5024,10 @@ impl Ui {
     fn parked_key(&mut self, key: KeyEvent) {
         if self.parked_question().is_some() {
             self.question_key(key);
+            // Over, not moved on to another question of its call.
+            if self.parked.is_none() && self.moving_keys.is_none() {
+                self.give_back_question_aside();
+            }
             return;
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -5102,33 +5099,25 @@ impl Ui {
         self.note(SystemLevel::Info, &format!("› {label}"));
     }
 
-    /// 질문 오버레이의 키 — codex `request_user_input::handle_key_event` 의
-    /// `Focus::Options` 갈래를 우리가 가진 만큼만 옮겼다. ↑↓ 는 목록을 돌고
-    /// (`move_up_wrap`/`move_down_wrap`, `k`/`j` 도 같은 자리), 숫자는 그 줄을
-    /// 고르고 바로 낸다(`option_index_for_digit` → `go_next_or_submit`). 마지막
-    /// Other 행이나 옵션 포커스에서의 일반 문자 입력은 인라인 자유 입력으로
-    /// 전환한다. space 는 codex 의 다중 선택 위젯이 쓰는 토글이다.
+    /// 질문 오버레이의 키 — Claude Code 2.1.345 를 재어 그대로 맞췄다
+    /// (t-174220, 보고서 폴더의 `CC-QUESTION-SPEC.md`). ←/→ · Tab 은 질문
+    /// 사이를 옮기고 마지막 뒤에는 `Submit` 탭이 선다. 커서가 자유 답 행에
+    /// 서면 입력이 열리고, 그동안 ←/→ 는 글 안에서 움직인다. Esc 는 질문
+    /// 전체를 거절하고, 친 글은 입력칸에 남긴다.
     fn question_key(&mut self, key: KeyEvent) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        // The gathering screen of a call's last question: Enter sends every
-        // answer, Esc interrupts as on any question.
-        if let Some(answers) = self.parked_question().and_then(|question| question.call.review.clone()) {
-            match key.code {
-                KeyCode::Enter => self.send_question_answers(answers),
-                KeyCode::Esc => self.dismiss_parked(),
-                KeyCode::Char('c') if control => self.dismiss_parked(),
-                _ => {}
-            }
-            return;
-        }
-        if self.handle_other_question_key(key) {
-            return;
-        }
         if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c')) {
-            self.dismiss_parked();
+            self.decline_question();
             return;
         }
-        if self.parked_question().is_some_and(view::Question::is_freeform) {
+        let Some(question) = self.parked_question() else {
+            return;
+        };
+        if question.is_review() {
+            self.review_key(key);
+            return;
+        }
+        if question.is_freeform() {
             if key.code == KeyCode::Enter {
                 let line = self.composer.submit().text;
                 let answer = line.trim().to_string();
@@ -5141,51 +5130,147 @@ impl Ui {
             let _ = self.idle_key(key);
             return;
         }
-        self.handle_option_question_key(key);
+        if question.is_other_input() {
+            self.handle_other_question_key(key);
+            return;
+        }
+        match key.code {
+            KeyCode::Right | KeyCode::Tab => self.question_tab(true),
+            KeyCode::Left | KeyCode::BackTab => self.question_tab(false),
+            _ => self.handle_option_question_key(key),
+        }
     }
 
-    /// 활성 Other 컴포저가 키를 소비했는가.
-    fn handle_other_question_key(&mut self, key: KeyEvent) -> bool {
-        if !self
-            .parked_question()
-            .is_some_and(view::Question::is_other_input)
-        {
-            return false;
+    fn parked_question_mut(&mut self) -> Option<&mut view::Question> {
+        match self.parked.as_mut()?.screen {
+            ParkedScreen::Question(ref mut question) => Some(question.as_mut()),
+            ParkedScreen::Dialog(_) => None,
         }
-        if key.code == KeyCode::Esc {
-            if let Some(question) = self.parked.as_mut().and_then(|parked| match parked.screen {
-                ParkedScreen::Question(ref mut question) => Some(question),
-                ParkedScreen::Dialog(_) => None,
-            }) {
+    }
+
+    /// The `Submit` tab (명세 K18–K22): ↑/↓ between `Submit answers` and
+    /// `Cancel`, Enter on the one chosen, ← back to the last question.
+    fn review_key(&mut self, key: KeyEvent) {
+        let Some(question) = self.parked_question_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Up => question.call.review = Some(view::ReviewRow::Submit),
+            KeyCode::Down => question.call.review = Some(view::ReviewRow::Cancel),
+            KeyCode::Left | KeyCode::BackTab => question.close_review(),
+            KeyCode::Enter if question.call.review == Some(view::ReviewRow::Cancel) => self.decline_question(),
+            KeyCode::Enter => {
+                if question.call.moves {
+                    self.move_question(None);
+                } else if let Some(answer) = question.call.answer.clone() {
+                    self.send_question_answers(answer);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// ←/→ · Tab: the question beside this one, or past the last the
+    /// `Submit` tab (명세 K1 · K2). Unanswered is fine; the first and the
+    /// `Submit` tab are the ends. Nothing where the asker cannot move.
+    fn question_tab(&mut self, forward: bool) {
+        let Some(question) = self.parked_question_mut() else {
+            return;
+        };
+        if question.call.tabs.is_empty() || !question.call.moves {
+            return;
+        }
+        let index = question.call.index;
+        if forward {
+            question.call.answer = question.standing_answer();
+            self.next_question();
+        } else if index > 0 {
+            self.move_question(Some(index - 1));
+        }
+    }
+
+    /// On from this question: to the next one, or from the last to the
+    /// `Submit` tab (명세 K1 · T7).
+    fn next_question(&mut self) {
+        let Some(question) = self.parked_question_mut() else {
+            return;
+        };
+        let index = question.call.index;
+        if index + 1 == question.call.tabs.len() {
+            question.open_review();
+        } else {
+            self.move_question(Some(index + 1));
+        }
+    }
+
+    /// The cursor stands on the own-answer row, whose input is open: the
+    /// keys edit what is typed there (명세 K12–K16).
+    fn handle_other_question_key(&mut self, key: KeyEvent) {
+        match key.code {
+            // Off the row; what was typed stays on it.
+            KeyCode::Up | KeyCode::Down => {
+                let typed = self.composer.text().to_string();
+                let Some(question) = self.parked_question_mut() else {
+                    return;
+                };
+                if key.code == KeyCode::Up {
+                    question.up();
+                } else {
+                    question.down();
+                }
+                if !question.is_other_input() {
+                    question.draft = typed;
+                    self.composer.clear();
+                }
+            }
+            KeyCode::Tab | KeyCode::BackTab => {}
+            KeyCode::Enter => {
+                let typed = self.composer.text().trim().to_string();
+                let Some(question) = self.parked_question_mut() else {
+                    return;
+                };
+                if question.is_multi() {
+                    // Claude Code goes on to the Next row (명세 K8). The text
+                    // sent is answered with the boxes; one left is not (T10).
+                    question.own_answer = (!typed.is_empty()).then(|| typed.clone());
+                    question.draft = typed;
+                    question.down();
+                    self.composer.clear();
+                    return;
+                }
+                if typed.is_empty() {
+                    return;
+                }
+                question.draft.clone_from(&typed);
                 question.cancel_other_input();
-            }
-            self.composer.clear();
-            return true;
-        }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.dismiss_parked();
-            return true;
-        }
-        if key.code == KeyCode::Enter {
-            let custom = self.composer.text().to_string();
-            let answers = self
-                .parked_question()
-                .map(|question| question.answers_with_custom(&custom))
-                .unwrap_or_default();
-            if !answers.is_empty() {
                 let _ = self.composer.submit();
-                self.answer_question(answers);
+                self.answer_question(vec![typed]);
             }
-            return true;
+            _ => self.question_text_key(key),
         }
-        let _ = self.idle_key(key);
-        true
     }
 
+    /// A key of the answer typed into a question: a letter, or one that edits
+    /// the line (←/→ · Home/End · Backspace/Delete · Ctrl+A/E/U/K/W). None of
+    /// zo's shortcuts reads it — `?` is a letter here, and Ctrl+D quits
+    /// nothing (검수 5 · 명세 K5).
+    fn question_text_key(&mut self, key: KeyEvent) {
+        let edits = match key.code {
+            KeyCode::Char(ch) if key.modifiers.contains(KeyModifiers::CONTROL) => matches!(ch, 'a' | 'e' | 'u' | 'k' | 'w'),
+            KeyCode::Char(_) => !key.modifiers.intersects(
+                KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META,
+            ),
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End | KeyCode::Backspace | KeyCode::Delete => true,
+            _ => false,
+        };
+        if edits {
+            let _ = self.composer_key(key);
+        }
+    }
+
+    /// The cursor stands on an option, or on a multi-select question's
+    /// `Next` row (명세 K3–K9).
     fn handle_option_question_key(&mut self, key: KeyEvent) {
-        let mut confirm = false;
-        let mut open_other = false;
-        let mut type_into_other = false;
         let text_modifiers = KeyModifiers::CONTROL
             | KeyModifiers::ALT
             | KeyModifiers::SUPER
@@ -5193,89 +5278,167 @@ impl Ui {
             | KeyModifiers::META;
         let plain_character = matches!(key.code, KeyCode::Char(_))
             && !key.modifiers.intersects(text_modifiers);
-        if let Some(question) = self.parked.as_mut().and_then(|parked| match parked.screen {
-            ParkedScreen::Question(ref mut question) => Some(question),
-            ParkedScreen::Dialog(_) => None,
-        }) {
-            let multi = question.is_multi();
-            match key.code {
-                KeyCode::Up | KeyCode::Char('k') => question.up(),
-                KeyCode::Down | KeyCode::Char('j') => question.down(),
-                KeyCode::Char(' ') if multi => {
-                    if question.is_other_selected() {
-                        open_other = question.begin_other_input();
-                    } else {
-                        question.toggle();
-                    }
+        let Some(question) = self.parked_question_mut() else {
+            return;
+        };
+        let multi = question.is_multi();
+        let options = question.other_index.unwrap_or(question.rows.len());
+        let digit = match key.code {
+            KeyCode::Char(ch) => ch.to_digit(10).map(|digit| digit as usize),
+            _ => None,
+        };
+        let mut confirm = None;
+        let mut next = false;
+        let mut type_into_other = false;
+        match (key.code, digit) {
+            (KeyCode::Up, _) => question.up(),
+            (KeyCode::Down, _) => question.down(),
+            (KeyCode::Enter, _) if question.is_next_selected() => next = true,
+            (KeyCode::Enter, _) if multi => question.toggle(),
+            (KeyCode::Enter, _) => confirm = question.rows.get(question.selected).map(|row| vec![row.label.clone()]),
+            (KeyCode::Char(' '), _) if multi && !question.is_next_selected() => question.toggle(),
+            (KeyCode::Char(' '), _) => {}
+            (_, Some(digit)) if (1..=options).contains(&digit) => {
+                if multi {
+                    question.toggle_at(digit - 1);
+                } else {
+                    question.selected = digit - 1;
+                    confirm = Some(vec![question.rows[digit - 1].label.clone()]);
                 }
-                KeyCode::Char(ch) if ch.is_ascii_digit() => {
-                    let digit = ch.to_digit(10).unwrap_or(0) as usize;
-                    if question.select_number(digit) {
-                        if question.is_other_selected() {
-                            open_other = question.begin_other_input();
-                        } else if multi {
-                            question.toggle();
-                        } else {
-                            confirm = true;
-                        }
-                    }
-                }
-                KeyCode::Enter => {
-                    if question.is_other_selected() {
-                        open_other = question.begin_other_input();
-                    } else {
-                        confirm = true;
-                    }
-                }
-                KeyCode::Char(_) if plain_character => {
-                    open_other = question.begin_other_input();
-                    type_into_other = open_other;
-                }
-                _ => {}
+            }
+            (_, Some(digit)) if digit == options + 1 => {
+                question.begin_other_input();
+            }
+            // Any other letter or digit — `j` and `k` too — is the start of
+            // an own answer, as in Claude Code (명세 K5 · K7).
+            _ if plain_character => {
+                type_into_other = question.begin_other_input();
+            }
+            _ => {}
+        }
+        if question.is_other_input() {
+            let draft = std::mem::take(&mut question.draft);
+            if !draft.is_empty() {
+                self.composer.clear();
+                self.composer.insert_str(&draft);
             }
         }
         if type_into_other {
-            let _ = self.idle_key(key);
-            return;
-        }
-        if open_other {
-            return;
-        }
-        if confirm {
-            let answers = self
-                .parked_question()
-                .map(view::Question::answers)
-                .unwrap_or_default();
+            self.question_text_key(key);
+        } else if next {
+            self.next_row();
+        } else if let Some(answers) = confirm {
             self.answer_question(answers);
         }
+    }
+
+    /// Enter on a multi-select question's `Next` row: on with the boxes
+    /// checked — none is fine in a call that moves (명세 K8). A lone
+    /// question's `Submit` row sends them.
+    fn next_row(&mut self) {
+        let Some(question) = self.parked_question_mut() else {
+            return;
+        };
+        let answer = question.standing_answer();
+        if question.call.tabs.is_empty() || !question.call.moves {
+            if let Some(answer) = answer {
+                self.answer_question(answer);
+            }
+            return;
+        }
+        question.call.answer = answer;
+        self.next_question();
     }
 
     /// 오버레이가 고른 답으로 질문을 닫는다. codex 도 여기서 화면을 접고
     /// `RequestUserInputResultCell` 을 스크롤백에 남긴다.
     ///
-    /// The last question of a call that asks several first opens the
-    /// gathering screen ([`view::QuestionCall::review`]); Enter there sends.
+    /// A question of a call that asks several goes on to the next one, and
+    /// the last to the `Submit` tab (명세 T7); Enter there sends.
     fn answer_question(&mut self, answers: Vec<String>) {
         if answers.is_empty() {
             return;
         }
-        if let Some(Parked {
-            prompt: PendingPrompt::Question(prompt),
-            screen: ParkedScreen::Question(question),
-            ..
-        }) = self.parked.as_mut()
-        {
-            if prompt.step.as_ref().is_some_and(runtime::message_stream::QuestionStep::is_last) && !question.is_review() {
-                question.cancel_other_input();
-                question.call.review = Some(answers);
-                return;
+        let Some(question) = self.parked_question_mut() else {
+            return;
+        };
+        if question.call.tabs.is_empty() {
+            self.send_question_answers(answers);
+            return;
+        }
+        question.call.answer = Some(answers.clone());
+        if question.call.moves || question.call.index + 1 == question.call.tabs.len() {
+            self.next_question();
+        } else {
+            self.send_question_answers(answers);
+        }
+    }
+
+    /// Leave this question for the one at `to`, or — `to` none — send the
+    /// call as it stands (t-174220): the move goes to the asker, the prompt
+    /// is dropped, and the asker asks the question named.
+    fn move_question(&mut self, to: Option<usize>) {
+        let Some(Parked { prompt, screen, prompt_id }) = self.parked.take() else {
+            return;
+        };
+        match (prompt, screen) {
+            (PendingPrompt::Question(mut prompt), ParkedScreen::Question(mut question)) if prompt.moves.is_some() => {
+                if question.is_other_input() {
+                    question.draft = self.composer.text().to_string();
+                    self.composer.clear();
+                }
+                if question.is_multi() {
+                    question.call.answer = question.standing_answer();
+                }
+                events::retire_prompt(prompt_id, ResolvedBy::Pane);
+                let rows = to.is_none().then(|| question.call.rows());
+                if let Some(moves) = prompt.moves.take() {
+                    let _ = moves.send(runtime::message_stream::QuestionMove {
+                        answer: question.call.answer.clone(),
+                        draft: question.draft.clone(),
+                        to,
+                    });
+                }
+                drop(prompt);
+                if to.is_some() {
+                    self.moving_keys = Some(Vec::new());
+                }
+                if let Some(rows) = rows {
+                    let cell = cells::question_cell(&rows, false, self.width());
+                    self.history(&cell);
+                }
+            }
+            (prompt, screen) => {
+                self.parked = Some(Parked { prompt, screen, prompt_id });
             }
         }
-        self.send_question_answers(answers);
+    }
+
+    /// Esc · Ctrl+C on a question (명세 K10 · K17 · K23): the call is
+    /// declined, and every text typed into an own-answer row — this
+    /// question's and the others' — stays in the composer, one a line.
+    fn decline_question(&mut self) {
+        if let Some(question) = self.parked_question().filter(|question| !question.is_freeform()) {
+            let open = question.is_other_input();
+            let current = if open { self.composer.text().to_string() } else { question.draft.clone() };
+            let mut texts = if open { Vec::new() } else { vec![self.composer.text().to_string()] };
+            if question.call.drafts.is_empty() {
+                texts.push(current);
+            } else {
+                texts.extend(question.call.drafts.iter().enumerate().map(|(index, draft)| {
+                    if index == question.call.index { current.clone() } else { draft.clone() }
+                }));
+            }
+            let kept: Vec<&str> = texts.iter().map(|text| text.trim()).filter(|text| !text.is_empty()).collect();
+            let kept = kept.join("\n");
+            self.composer.clear();
+            self.composer.insert_str(&kept);
+        }
+        self.dismiss_parked();
     }
 
     /// Send a question's answers and, when they end the call, leave its rows
-    /// in the scrollback: one per question, the earlier ones from the step.
+    /// in the scrollback: one per question.
     fn send_question_answers(&mut self, answers: Vec<String>) {
         let Some(parked) = self.parked.take() else {
             return;
@@ -5285,19 +5448,23 @@ impl Ui {
             screen,
             prompt_id,
         } = parked;
-        match prompt {
-            PendingPrompt::Question(prompt) => {
+        match (prompt, screen) {
+            (PendingPrompt::Question(prompt), ParkedScreen::Question(mut question)) => {
                 events::retire_prompt(prompt_id, ResolvedBy::Pane);
-                let rows = question_rows(&prompt, Some(answers.as_slice()));
+                // A question before the last of a call leaves nothing yet —
+                // the last one's rows carry it.
+                let ends = prompt.step.as_ref().is_none_or(runtime::message_stream::QuestionStep::is_last);
+                question.call.answer = Some(answers.clone());
+                let rows = ends.then(|| question_rows(&question, Some(answers.as_slice())));
                 let _ = prompt.responder.send(answers);
                 if let Some(rows) = rows {
-                    let cell = cells::question_cell(&rows, self.width());
+                    let cell = cells::question_cell(&rows, false, self.width());
                     self.history(&cell);
                 }
             }
             // 질문 화면에서만 부르므로 닿지 않는다. 그래도 프롬프트를 잃으면
             // responder drop 이 곧 hard deny 라, 되돌려 놓는다.
-            prompt @ PendingPrompt::Permission(_) => {
+            (prompt, screen) => {
                 self.parked = Some(Parked {
                     prompt,
                     screen,
@@ -5314,14 +5481,14 @@ impl Ui {
         events::retire_prompt(parked.prompt_id, ResolvedBy::Dismissed);
         // 끊긴 질문도 스크롤백에 흔적을 남긴다 — codex 의
         // `RequestUserInputResultCell { interrupted: true }` 자리다.
-        let rows = match &parked.prompt {
-            PendingPrompt::Question(prompt) => question_rows(prompt, None),
-            PendingPrompt::Permission(_) => None,
+        let rows = match (&parked.prompt, &parked.screen) {
+            (PendingPrompt::Question(_), ParkedScreen::Question(question)) => Some(question_rows(question, None)),
+            _ => None,
         };
         parked.prompt.dismiss();
         match rows {
             Some(rows) => {
-                let cell = cells::question_cell(&rows, self.width());
+                let cell = cells::question_cell(&rows, true, self.width());
                 self.history(&cell);
             }
             None => self.note(SystemLevel::Info, "dismissed"),
@@ -5419,14 +5586,34 @@ impl Ui {
             // 세 갈래 모두 같은 오버레이다 — 보기가 있으면 번호 목록,
             // 다중이면 그 목록에 `[x]`, 없으면 컴포저가 답을 받는다.
             PendingPrompt::Question(question) => {
-                ParkedScreen::Question(question::view(question))
+                ParkedScreen::Question(Box::new(question::view(question)))
             }
         };
+        // The composer is the question's own-answer input: what the person
+        // was typing waits aside until the question ends (검수 4).
+        let question = matches!(prompt, PendingPrompt::Question(_));
+        if question && self.question_aside.is_none() && (!self.composer.is_empty() || self.composer.has_images()) {
+            self.question_aside = Some(self.composer.take_draft());
+        }
         self.parked = Some(Parked {
             prompt,
             screen,
             prompt_id: None,
         });
+    }
+
+    /// Give back what the composer held when the question arrived, above
+    /// what the question left there — the texts Esc hands back (검수 4).
+    fn give_back_question_aside(&mut self) {
+        let Some(aside) = self.question_aside.take() else {
+            return;
+        };
+        let left = self.composer.take_draft().text;
+        self.composer.restore_submission(aside);
+        if !left.is_empty() {
+            self.composer.insert_str("\n");
+            self.composer.insert_str(&left);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -5553,6 +5740,10 @@ impl Ui {
         }
         if self.parked.is_some() {
             self.parked_key(*key);
+            return true;
+        }
+        if let Some(held) = self.moving_keys.as_mut() {
+            held.push(*key);
             return true;
         }
         let action = keymap::match_shortcut(key, true, self.composer.is_empty());
@@ -6782,7 +6973,8 @@ impl Ui {
             RenderBlock::PermissionPrompt(prompt) => {
                 reporter.prompt(prompt, session_id);
             }
-            RenderBlock::UserQuestionPrompt(prompt) => {
+            // A question the person moved back to is not news (t-174220).
+            RenderBlock::UserQuestionPrompt(prompt) if prompt.step.as_ref().is_none_or(|step| !step.again) => {
                 reporter.question(&prompt.question, session_id);
             }
             _ => {}
@@ -6959,6 +7151,8 @@ impl App {
                 route_fact: None,
                 active_effort: None,
                 parked: None,
+                moving_keys: None,
+                question_aside: None,
                 recent_models: Vec::new(),
                 helper_model: session.helper_model(),
                 advisor_model: session.advisor_model(),
@@ -8939,6 +9133,7 @@ impl App {
                     if let Some(parked) = ui.parked.take() {
                         let resolved = events::resolve_pending(parked.prompt, &answer);
                         events::retire_prompt(parked.prompt_id, if resolved { ResolvedBy::Ide } else { ResolvedBy::Dismissed });
+                        ui.give_back_question_aside();
                         ui.note(SystemLevel::Info, "answered in the IDE");
                         ui.draw_with_queue(|| block_rx.len());
                         last_draw = Instant::now();
@@ -9088,6 +9283,8 @@ impl App {
         if let Some(parked) = ui.parked.take() {
             parked.prompt.dismiss();
         }
+        ui.moving_keys = None;
+        ui.give_back_question_aside();
         let cancelled = turn_scaffold.cancelled();
         // Esc and pane closure are normal interactive shutdown, while a
         // terminal budget/schema restriction remains a failure.
@@ -9357,11 +9554,30 @@ impl App {
 /// 하위 에이전트 보고 셀의 호출 id — 묶임 판정에 안 쓰이는 자리표다.
 impl Ui {
     /// 방금 파킹된 프롬프트에 채널의 `prompt_id` 를 얹는다(이미 있으면 그대로).
+    ///
+    /// Only then does the question a move named take the keys typed on the
+    /// way: one that moves on, sends or declines takes it down in the window
+    /// as well (검수 3). Anything else parked drops them.
     fn tag_parked(&mut self, published: Option<u64>) {
-        if let (Some(parked), Some(id)) = (self.parked.as_mut(), published) {
-            if parked.prompt_id.is_none() {
-                parked.prompt_id = Some(id);
+        let Some(parked) = self.parked.as_mut() else {
+            return;
+        };
+        if parked.prompt_id.is_none() {
+            parked.prompt_id = published;
+        }
+        let question = matches!(parked.prompt, PendingPrompt::Question(_));
+        let Some(held) = self.moving_keys.take().filter(|_| question) else {
+            return;
+        };
+        for key in held {
+            // A key that moved again holds the rest for the next question.
+            if self.parked.is_none() {
+                if let Some(again) = self.moving_keys.as_mut() {
+                    again.push(key);
+                    continue;
+                }
             }
+            self.parked_key(key);
         }
     }
 }
@@ -9677,6 +9893,8 @@ fn test_ui() -> Ui {
         route_fact: None,
         active_effort: None,
         parked: None,
+        moving_keys: None,
+        question_aside: None,
         overlay: None,
         recent_models: Vec::new(),
         helper_model: None,
@@ -10832,6 +11050,7 @@ mod tests {
                 options: vec![QuestionOption::plain("OAuth"), QuestionOption::plain("API key")],
                 multi_select: false,
                 step: None,
+                moves: None,
                 responder,
             }),
         );
@@ -10856,27 +11075,39 @@ mod tests {
     }
 
     /// A question of a call that asks several (t-95970 C6), as the streaming
-    /// turn sends it: one prompt per question, with its step.
+    /// turn sends it: one prompt per question, with its step and the road
+    /// its moves go back on (t-174220). `answered` is every question's.
     fn step_prompt(
         ids: &BlockIdGen,
         index: usize,
-        answered: Vec<(String, Vec<String>)>,
+        answered: Vec<(String, Option<Vec<String>>)>,
         question: &str,
         options: Vec<runtime::message_stream::QuestionOption>,
         multi_select: bool,
-    ) -> (RenderBlock, tokio::sync::oneshot::Receiver<Vec<String>>) {
+    ) -> (
+        RenderBlock,
+        tokio::sync::oneshot::Receiver<Vec<String>>,
+        tokio::sync::oneshot::Receiver<runtime::message_stream::QuestionMove>,
+    ) {
         let (responder, answer) = tokio::sync::oneshot::channel();
+        let (moves, move_back) = tokio::sync::oneshot::channel();
         let headers = vec!["Cache".to_string(), "Checks".to_string()];
+        let drafts = vec![String::new(); headers.len()];
         let block = RenderBlock::UserQuestionPrompt(runtime::message_stream::UserQuestionPrompt {
             id: ids.next(),
             question: question.to_string(),
             header: Some(headers[index].clone()),
             options,
             multi_select,
-            step: Some(runtime::message_stream::QuestionStep { index, headers, answered }),
+            step: Some(runtime::message_stream::QuestionStep { index, headers, answered, drafts, again: false }),
+            moves: Some(moves),
             responder,
         });
-        (block, answer)
+        (block, answer, move_back)
+    }
+
+    fn unanswered(questions: &[&str]) -> Vec<(String, Option<Vec<String>>)> {
+        questions.iter().map(|question| ((*question).to_string(), None)).collect()
     }
 
     fn key(ui: &mut super::Ui, code: crossterm::event::KeyCode) {
@@ -12796,14 +13027,15 @@ mod tests {
         assert!(ui.end_rows.is_empty());
     }
 
-    /// Two questions in turn: a tab each and the focused option's preview,
-    /// nothing in the scrollback until the last one, a multi-select second
-    /// question, the gathering screen before anything is sent, then one row
-    /// per question — and no call cell repeating the input as JSON.
+    /// Two questions in turn (t-95970 C6, t-174220): a tab each and the
+    /// focused option's preview, an answer that moves on, a multi-select
+    /// second question whose boxes are its answer, the `Submit` tab before
+    /// anything is sent, then one row per question — and no call cell
+    /// repeating the input as JSON.
     #[test]
-    fn two_questions_go_in_turn_and_the_last_gathers_every_answer() {
+    fn two_questions_go_in_turn_and_the_submit_tab_sends_every_answer() {
         use crossterm::event::KeyCode;
-        use runtime::message_stream::{QuestionOption, ToolResultBody};
+        use runtime::message_stream::{QuestionMove, QuestionOption, ToolResultBody};
 
         let (mut ui, _captured) = hooked_ui();
         let ids = BlockIdGen::default();
@@ -12819,38 +13051,52 @@ mod tests {
             description: Some("shared".to_string()),
             preview: Some("cache:\n  store: redis".to_string()),
         };
-        let (first, mut first_answer) = step_prompt(&ids, 0, Vec::new(), "Which store?", vec![redis, QuestionOption::plain("Memory")], false);
+        let questions = ["Which store?", "Which checks?"];
+        let (first, mut first_answer, mut first_move) =
+            step_prompt(&ids, 0, unanswered(&questions), "Which store?", vec![redis, QuestionOption::plain("Memory")], false);
         arrive(&mut ui, first);
         let shown = screen(&ui);
-        assert_eq!(shown[2].trim_end(), "  Question 1/2 (2 unanswered) · Cache", "{shown:#?}");
-        assert_eq!(shown[3].trim_end(), "  › Cache  · Checks", "{shown:#?}");
+        assert_eq!(shown[2].trim_end(), "  Cache   Checks   Submit", "no count over the tabs: {shown:#?}");
         assert!(shown.iter().any(|row| row.trim_end() == "  │   store: redis"), "the focused option's preview: {shown:#?}");
-        assert!(shown.iter().any(|row| row.contains("enter for the next question")), "{shown:#?}");
+        assert!(shown.iter().any(|row| row.contains("←/→ to switch")), "{shown:#?}");
         key(&mut ui, KeyCode::Char('1'));
-        assert_eq!(first_answer.try_recv().expect("the first answer went"), vec!["Redis".to_string()]);
-        assert!(!history(&ui).iter().any(|row| row.contains("Questions")), "no rows before the last question");
+        assert_eq!(
+            first_move.try_recv().expect("the first answer moved on"),
+            QuestionMove { answer: Some(vec!["Redis".to_string()]), draft: String::new(), to: Some(1) }
+        );
+        assert!(first_answer.try_recv().is_err(), "a move, not an answer");
+        assert!(!history(&ui).iter().any(|row| row.contains("Questions")), "no rows before the call is sent");
 
-        let (second, mut second_answer) = step_prompt(
+        let (second, _second_answer, mut second_move) = step_prompt(
             &ids,
             1,
-            vec![("Which store?".to_string(), vec!["Redis".to_string()])],
+            vec![("Which store?".to_string(), Some(vec!["Redis".to_string()])), ("Which checks?".to_string(), None)],
             "Which checks?",
             vec![QuestionOption::plain("Unit"), QuestionOption::plain("e2e")],
             true,
         );
         arrive(&mut ui, second);
-        assert_eq!(screen(&ui)[3].trim_end(), "  ✓ Cache  › Checks");
+        assert_eq!(screen(&ui)[2].trim_end(), "  Cache ✔   Checks   Submit");
         key(&mut ui, KeyCode::Char(' '));
+        assert_eq!(screen(&ui)[2].trim_end(), "  Cache ✔   Checks ✔   Submit", "a box checked is an answer");
         key(&mut ui, KeyCode::Down);
-        key(&mut ui, KeyCode::Char(' '));
+        key(&mut ui, KeyCode::Enter);
+        assert!(screen(&ui).iter().any(|row| row.contains("[x] e2e")), "Enter checks a box, as Claude Code does");
+        key(&mut ui, KeyCode::Down);
+        key(&mut ui, KeyCode::Down);
+        assert!(ui.parked_question().is_some_and(super::view::Question::is_next_selected));
         key(&mut ui, KeyCode::Enter);
         let gathered = screen(&ui);
-        assert!(gathered.iter().any(|row| row.contains("Review answers · 2 questions")), "{gathered:#?}");
-        assert!(gathered.iter().any(|row| row.trim_end() == "  · Cache → Redis"), "{gathered:#?}");
-        assert!(gathered.iter().any(|row| row.trim_end() == "  · Checks → Unit, e2e"), "{gathered:#?}");
-        assert!(second_answer.try_recv().is_err(), "nothing is sent before Enter on the gathering screen");
+        assert!(gathered.iter().any(|row| row.trim_end() == "  Cache:   Redis"), "{gathered:#?}");
+        assert!(gathered.iter().any(|row| row.trim_end() == "  Checks:  Unit, e2e"), "{gathered:#?}");
+        assert!(gathered.iter().any(|row| row.trim_end() == "› 1. Submit answers"), "{gathered:#?}");
+        assert!(gathered.iter().any(|row| row.trim_end() == "  2. Cancel"), "{gathered:#?}");
+        assert!(second_move.try_recv().is_err(), "nothing is sent before Enter on the Submit tab");
         key(&mut ui, KeyCode::Enter);
-        assert_eq!(second_answer.try_recv().expect("sent"), vec!["Unit".to_string(), "e2e".to_string()]);
+        assert_eq!(
+            second_move.try_recv().expect("sent"),
+            QuestionMove { answer: Some(vec!["Unit".to_string(), "e2e".to_string()]), draft: String::new(), to: None }
+        );
         assert!(ui.parked.is_none());
 
         arrive(
@@ -12870,6 +13116,52 @@ mod tests {
         assert!(!rows.iter().any(|row| row.contains("AskUserQuestion")), "no call cell: {rows:#?}");
     }
 
+    /// Back to the first question (t-174220 명세 T3): its answer stands
+    /// checked under the cursor, the later answer keeps its tab's check,
+    /// and ← on the first stays.
+    #[test]
+    fn back_on_a_question_its_answer_stands_chosen() {
+        use crossterm::event::KeyCode;
+        use runtime::message_stream::{QuestionMove, QuestionOption};
+
+        let mut ui = test_ui();
+        let ids = BlockIdGen::default();
+        let (second, _, mut second_move) = step_prompt(
+            &ids,
+            1,
+            vec![("Which store?".to_string(), Some(vec!["Memory".to_string()])), ("Which checks?".to_string(), Some(vec!["e2e".to_string()]))],
+            "Which checks?",
+            vec![QuestionOption::plain("Unit"), QuestionOption::plain("e2e")],
+            false,
+        );
+        ui.block(second);
+        key(&mut ui, KeyCode::Left);
+        assert_eq!(
+            second_move.try_recv().expect("moved back"),
+            QuestionMove { answer: Some(vec!["e2e".to_string()]), draft: String::new(), to: Some(0) }
+        );
+        let (first, _, mut first_move) = step_prompt(
+            &ids,
+            0,
+            vec![("Which store?".to_string(), Some(vec!["Memory".to_string()])), ("Which checks?".to_string(), Some(vec!["e2e".to_string()]))],
+            "Which store?",
+            vec![QuestionOption::plain("Redis"), QuestionOption::plain("Memory")],
+            false,
+        );
+        ui.block(first);
+        let shown = screen(&ui);
+        assert_eq!(shown[2].trim_end(), "  Cache ✔   Checks ✔   Submit", "{shown:#?}");
+        assert!(shown.iter().any(|row| row.trim_end() == "› 2. Memory ✔"), "{shown:#?}");
+        key(&mut ui, KeyCode::Left);
+        key(&mut ui, KeyCode::BackTab);
+        assert!(first_move.try_recv().is_err(), "the first question is an end");
+        key(&mut ui, KeyCode::Char('1'));
+        assert_eq!(
+            first_move.try_recv().expect("changed"),
+            QuestionMove { answer: Some(vec!["Redis".to_string()]), draft: String::new(), to: Some(1) }
+        );
+    }
+
     /// A free-form first answer, then Esc on the second: the call is
     /// interrupted and the scrollback says which questions went unanswered.
     #[test]
@@ -12878,15 +13170,16 @@ mod tests {
 
         let mut ui = test_ui();
         let ids = BlockIdGen::default();
-        let (first, mut first_answer) = step_prompt(&ids, 0, Vec::new(), "Which store?", Vec::new(), false);
+        let questions = ["Which store?", "Which checks?"];
+        let (first, _, mut first_move) = step_prompt(&ids, 0, unanswered(&questions), "Which store?", Vec::new(), false);
         ui.block(first);
         ui.composer.insert_str("a file on disk");
         key(&mut ui, KeyCode::Enter);
-        assert_eq!(first_answer.try_recv().expect("typed answer"), vec!["a file on disk".to_string()]);
-        let (second, mut second_answer) = step_prompt(
+        assert_eq!(first_move.try_recv().expect("typed answer").answer, Some(vec!["a file on disk".to_string()]));
+        let (second, mut second_answer, mut second_move) = step_prompt(
             &ids,
             1,
-            vec![("Which store?".to_string(), vec!["a file on disk".to_string()])],
+            vec![("Which store?".to_string(), Some(vec!["a file on disk".to_string()])), ("Which checks?".to_string(), None)],
             "Which checks?",
             vec![runtime::message_stream::QuestionOption::plain("Unit"), runtime::message_stream::QuestionOption::plain("e2e")],
             false,
@@ -12894,6 +13187,7 @@ mod tests {
         ui.block(second);
         key(&mut ui, KeyCode::Esc);
         assert!(second_answer.try_recv().is_err(), "the interrupted question sends nothing");
+        assert!(second_move.try_recv().is_err(), "and moves nowhere");
         let rows = history(&ui);
         assert!(rows.iter().any(|row| row == "• Questions 1/2 answered (interrupted)"), "{rows:#?}");
         assert!(rows.iter().any(|row| row == "  · Cache → a file on disk"), "{rows:#?}");
@@ -13206,6 +13500,7 @@ mod tests {
             options: vec![QuestionOption::plain("OAuth"), QuestionOption::plain("API key")],
             multi_select: false,
             step: None,
+            moves: None,
             responder,
         }));
 
@@ -13230,6 +13525,7 @@ mod tests {
             options: vec![QuestionOption::plain("OAuth"), QuestionOption::plain("API key")],
             multi_select: false,
             step: None,
+            moves: None,
             responder,
         }));
 
@@ -13264,6 +13560,7 @@ mod tests {
             options: vec![QuestionOption::plain("OAuth"), QuestionOption::plain("API key")],
             multi_select: false,
             step: None,
+            moves: None,
             responder,
         }));
 
@@ -13296,6 +13593,7 @@ mod tests {
             options: vec![QuestionOption::plain("Unit"), QuestionOption::plain("Integration")],
             multi_select: true,
             step: None,
+            moves: None,
             responder,
         }));
 
@@ -13303,12 +13601,90 @@ mod tests {
         for ch in "manual probe".chars() {
             ui.question_key(KeyEvent::from(KeyCode::Char(ch)));
         }
+        // Enter on the own-answer row goes on to the `Submit` row, and Enter
+        // there sends (t-174220 명세 K8).
+        ui.question_key(KeyEvent::from(KeyCode::Enter));
+        assert!(response.try_recv().is_err(), "not sent from the own-answer row");
         ui.question_key(KeyEvent::from(KeyCode::Enter));
 
         assert_eq!(
             response.try_recv().expect("question answered"),
             vec!["Unit".to_string(), "manual probe".to_string()]
         );
+    }
+
+    /// 검수 4: what the person was typing when a question arrived is set
+    /// aside — the own-answer input opens empty and the answer is only what
+    /// was typed there — and it is back in the composer when the question is
+    /// answered; declined, it comes back above the texts typed into it.
+    #[test]
+    fn text_typed_before_a_question_is_set_aside_until_the_question_ends() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        use runtime::message_stream::{BlockId, QuestionOption, UserQuestionPrompt};
+
+        let ask = |ui: &mut super::Ui, id: u64| {
+            let (responder, response) = tokio::sync::oneshot::channel();
+            ui.park(super::PendingPrompt::Question(UserQuestionPrompt {
+                id: BlockId(id),
+                question: "Which auth method?".to_string(),
+                header: None,
+                options: vec![QuestionOption::plain("OAuth"), QuestionOption::plain("API key")],
+                multi_select: false,
+                step: None,
+                moves: None,
+                responder,
+            }));
+            response
+        };
+        let mut ui = test_ui();
+        ui.composer.insert_str("remember logs");
+        let mut response = ask(&mut ui, 5);
+        ui.parked_key(KeyEvent::from(KeyCode::Down));
+        ui.parked_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(ui.composer.text(), "", "the own-answer input opens empty");
+        ui.parked_key(KeyEvent::from(KeyCode::Char('a')));
+        ui.parked_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(response.try_recv().expect("question answered"), vec!["a".to_string()]);
+        assert_eq!(ui.composer.text(), "remember logs", "the text set aside is back");
+
+        let _response = ask(&mut ui, 6);
+        ui.parked_key(KeyEvent::from(KeyCode::Char('x')));
+        assert_eq!(ui.composer.text(), "x", "a letter on an option starts the own answer alone");
+        ui.parked_key(KeyEvent::from(KeyCode::Esc));
+        assert!(ui.parked.is_none(), "declined");
+        assert_eq!(ui.composer.text(), "remember logs\nx");
+    }
+
+    /// 검수 3: a key held while a question moves waits, when the next question
+    /// arrives, until it carries the window's prompt id — a key that moves on
+    /// from it then takes it down in the window as well.
+    #[test]
+    fn a_key_held_during_a_move_waits_for_the_next_questions_prompt_id() {
+        use crossterm::event::{KeyCode, KeyEvent};
+        use runtime::message_stream::{QuestionMove, QuestionOption};
+
+        let mut ui = test_ui();
+        let ids = BlockIdGen::default();
+        let questions = ["Which store?", "Which checks?"];
+        let options = || vec![QuestionOption::plain("Redis"), QuestionOption::plain("Memory")];
+        let (first, _, _first_move) = step_prompt(&ids, 0, unanswered(&questions), "Which store?", options(), false);
+        arrive(&mut ui, first);
+        ui.tag_parked(Some(1));
+        key(&mut ui, KeyCode::Char('1'));
+        // What the turn's key road does with a key typed now (`turn_key`).
+        ui.moving_keys.as_mut().expect("the answer moved on and holds keys").push(KeyEvent::from(KeyCode::Left));
+
+        let answered = vec![("Which store?".to_string(), Some(vec!["Redis".to_string()])), ("Which checks?".to_string(), None)];
+        let (second, _, mut second_move) = step_prompt(&ids, 1, answered, "Which checks?", options(), false);
+        arrive(&mut ui, second);
+        assert!(ui.parked_question().is_some(), "arrived without its id, the question has not read the held key");
+        assert!(second_move.try_recv().is_err());
+        ui.tag_parked(Some(2));
+        assert_eq!(
+            second_move.try_recv().expect("the held key moved back"),
+            QuestionMove { answer: None, draft: String::new(), to: Some(0) }
+        );
+        assert!(ui.parked.is_none());
     }
 
     fn assert_one_plan_cell(frame: &str) {

@@ -1314,6 +1314,7 @@ mod question_step_wire_tests {
             options: vec![QuestionOption::plain("Unit"), QuestionOption::plain("e2e")],
             multi_select: false,
             step,
+            moves: None,
             responder,
         })
     }
@@ -1321,7 +1322,12 @@ mod question_step_wire_tests {
     #[test]
     fn a_question_of_several_reaches_the_window_as_a_lone_question() {
         let lone = serde_json::to_value(SerializableRenderBlock::from_block(&prompt(None))).expect("json");
-        let step = QuestionStep { index: 1, headers: vec!["Cache".into(), "Checks".into()], answered: vec![("Which store?".into(), vec!["Redis".into()])] };
+        let step = QuestionStep {
+            index: 1,
+            headers: vec!["Cache".into(), "Checks".into()],
+            answered: vec![("Which store?".into(), Some(vec!["Redis".into()])), ("Which checks?".into(), None)],
+            ..QuestionStep::default()
+        };
         let stepped = serde_json::to_value(SerializableRenderBlock::from_block(&prompt(Some(step)))).expect("json");
         assert_eq!(stepped, lone);
     }

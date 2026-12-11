@@ -508,6 +508,7 @@ fn prompt(options: Vec<QuestionOption>) -> UserQuestionPrompt {
         options,
         multi_select: false,
         step: None,
+        moves: None,
         responder,
     }
 }
@@ -534,7 +535,7 @@ fn a_long_answer_scrolls_inside_the_question_overlay() {
     // 질문과 푸터는 남고, 초안이 그 사이에서 스크롤된다.
     let screen: Vec<String> = (0..14).map(|row| rig.text(row)).collect();
     assert!(screen.iter().any(|row| row.contains("Say more about the failure.")), "{screen:#?}");
-    assert!(screen.iter().any(|row| row.contains("enter to submit answer")), "{screen:#?}");
+    assert!(screen.iter().any(|row| row.contains("enter to submit")), "{screen:#?}");
 }
 
 #[test]

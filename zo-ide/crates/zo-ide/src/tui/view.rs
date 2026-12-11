@@ -19,6 +19,7 @@ use super::composer::EffortTier;
 use super::ground::Ground;
 use super::palette;
 use super::shimmer::{activity_marker, fmt_elapsed_compact, shimmer_spans};
+use super::question::{self, TipsFor};
 use super::{activity::Activity, strings};
 use super::wrap::wrap_line;
 
@@ -1185,7 +1186,7 @@ fn selection_rows(
             .unwrap_or(0)
     };
     // 번호가 먹는 칸(`1. ` / `10. `)까지 세야 설명 열이 캡처처럼 선다.
-    let number = rows.len().to_string().chars().count() + 2;
+    let number = number_column(rows.len());
     let continuation_indent = Span::raw(" ".repeat(if model_band.is_some() { 2 } else { column + 4 }));
     let render = |index: usize| {
         let row = &rows[index];
@@ -1262,7 +1263,8 @@ fn selection_rows(
 /// `bottom_pane/request_user_input/mod.rs::FooterTip`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tip {
-    pub text: String,
+    /// Fixed words, so a row of tips is a constant and no frame builds one.
+    pub text: &'static str,
     /// 강조된 힌트. codex 는 이것만 `cyan().bold().not_dim()` 으로 내고
     /// 나머지 줄은 통째로 dim 이다(`request_user_input/render.rs` 의 푸터 루프).
     pub highlight: bool,
@@ -1270,18 +1272,18 @@ pub struct Tip {
 
 impl Tip {
     #[must_use]
-    pub fn new(text: impl Into<String>) -> Self {
+    pub const fn new(text: &'static str) -> Self {
         Self {
-            text: text.into(),
+            text,
             highlight: false,
         }
     }
 
     /// codex `FooterTip::highlighted` — 지금 눌러야 할 키.
     #[must_use]
-    pub fn highlighted(text: impl Into<String>) -> Self {
+    pub const fn highlighted(text: &'static str) -> Self {
         Self {
-            text: text.into(),
+            text,
             highlight: true,
         }
     }
@@ -1327,11 +1329,11 @@ fn tip_row(tips: &[&Tip], width: usize, focus: Color) -> Line {
         }
         if tip.highlight {
             spans.push(Span::new(
-                tip.text.clone(),
+                tip.text,
                 Style::new().bold().fg(focus),
             ));
         } else {
-            spans.push(Span::dim(tip.text.clone()));
+            spans.push(Span::dim(tip.text));
         }
     }
     Line::new(spans).truncated(width)
@@ -1372,50 +1374,110 @@ pub struct Question {
     pub checked: Vec<bool>,
     /// 고정 보기 바로 뒤에 붙는 자유 입력 행. 옵션 질문에만 있다.
     pub other_index: Option<usize>,
-    /// 자유 입력 행을 확정해 인라인 컴포저가 입력을 받고 있는가.
+    /// 자유 입력 행을 확정해 인라인 컴포저가 입력을 받고 있는가. 커서가 그
+    /// 행에 서면 입력이 열린다 — Claude Code 처럼(t-174220 명세 K4 · K15).
     pub other_input: bool,
-    pub tips: Vec<Tip>,
+    /// What the own-answer row holds while the composer does not take it: the
+    /// text typed there, sent or left, shown on the row (명세 H5 · T5).
+    pub draft: String,
+    /// A multi-select question's own answer as sent: the text Enter took
+    /// from its own-answer row, answered with the boxes checked. Text left on
+    /// the row without Enter is only [`Self::draft`], no answer (명세 T10).
+    /// `None` on a single-select question, whose answer is `call.answer`.
+    pub own_answer: Option<String>,
+    /// The unnumbered row under a multi-select question's list that moves on
+    /// with the boxes checked: `Next` in a call of several, `Submit` alone
+    /// (명세 H6 · K8). `None` for single-select.
+    pub next_row: Option<&'static str>,
+    /// The row of tips under the options, the cursor on one of them.
+    pub tips: &'static [Tip],
     /// The call this question belongs to: its other questions, the previews,
     /// and the gathering screen. Empty for a lone question with no previews.
     pub call: QuestionCall,
 }
 
 /// What a question shows of the `AskUserQuestion` call around it (t-95970
-/// C6): a tab per question, the focused option's preview, and — once the
-/// last of several is answered — every answer gathered before they are sent.
+/// C6): a tab per question, the focused option's preview, and the `Submit`
+/// tab that gathers every answer before they are sent (t-174220).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuestionCall {
     /// One tab per question when the call asks several; empty for one.
     pub tabs: Vec<QuestionTab>,
+    /// This question's tab.
+    pub index: usize,
     /// Each option's preview, by option index; empty when no option has one
     /// or several may be picked.
     pub previews: Vec<Option<String>>,
-    /// The earlier questions' answers as `(chip or question, answers)`.
-    pub answered: Vec<(String, Vec<String>)>,
+    /// Every question's `(chip or question, answer)` as it stood when this
+    /// one was asked; `None` for one not answered. Empty for a lone question.
+    pub answered: Vec<(String, Option<Vec<String>>)>,
+    /// Every question's own-answer row as it stood when this one was asked.
+    pub drafts: Vec<String>,
     /// This question's chip, or its first line when it has none.
     pub label: String,
-    /// The last of several questions is answered and waits for Enter: its
-    /// answers, shown with the earlier ones on the gathering screen.
-    pub review: Option<Vec<String>>,
+    /// This question's answer as it stands: what it was given before, or
+    /// what the person gave it here. Not the cursor (명세 T9).
+    pub answer: Option<Vec<String>>,
+    /// The asker takes moves between the questions ([`runtime::message_stream::UserQuestionPrompt::moves`]).
+    pub moves: bool,
+    /// The `Submit` tab is up, with the row it has focused (명세 H7).
+    pub review: Option<ReviewRow>,
 }
 
-/// One question's tab.
+/// The two rows of the `Submit` tab, in the order they stand (명세 H7 · K18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewRow {
+    /// `Submit answers`: Enter sends them.
+    Submit,
+    /// `Cancel`: Enter declines the call.
+    Cancel,
+}
+
+/// The `Submit` tab's rows, made once: they are the same on every frame.
+static REVIEW_CHOICES: std::sync::LazyLock<[PickerRow; 2]> = std::sync::LazyLock::new(|| {
+    ["Submit answers", "Cancel"].map(|label| PickerRow { label: label.to_string(), ..PickerRow::default() })
+});
+
+impl QuestionCall {
+    /// Every question's `(label, answer)` with this one's as it stands,
+    /// borrowed — what a frame draws.
+    pub fn each_row(&self) -> impl Iterator<Item = (&str, Option<&[String]>)> {
+        self.answered.iter().enumerate().map(|(index, (label, answer))| {
+            let answer = if index == self.index { &self.answer } else { answer };
+            (label.as_str(), answer.as_deref())
+        })
+    }
+
+    /// [`Self::each_row`] owned — what the scrollback keeps.
+    #[must_use]
+    pub fn rows(&self) -> Vec<(String, Option<Vec<String>>)> {
+        self.each_row().map(|(label, answer)| (label.to_string(), answer.map(<[String]>::to_vec))).collect()
+    }
+}
+
+/// One question's tab: its label, and whether it had an answer when the
+/// question on screen was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuestionTab {
     pub label: String,
-    pub state: TabState,
-}
-
-/// Where a tab's question stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TabState {
-    Answered,
-    Current,
-    Ahead,
+    pub answered: bool,
 }
 
 /// At most this many rows of an option's preview are drawn.
 const PREVIEW_ROWS: usize = 12;
+
+/// The question overlay's left margin: its rows start two columns in.
+const QUESTION_MARGIN: &str = "  ";
+
+/// Columns between the longest label's colon and the answers on the `Submit`
+/// tab, as Claude Code lines them up (`Targets:  macOS`, 명세 H7).
+const REVIEW_ANSWER_GAP: usize = 2;
+
+/// The columns a numbered row's number takes before its label: its digits
+/// and `. ` (`1. ` · `10. `) — counted for `rows` rows.
+fn number_column(rows: usize) -> usize {
+    std::iter::successors(Some(rows), |left| (*left >= 10).then_some(left / 10)).count() + ". ".len()
+}
 
 impl Question {
     /// 보기가 없는 질문 — 답은 컴포저가 받는다. The gathering screen is never
@@ -1464,81 +1526,93 @@ impl Question {
         self.other_input = false;
     }
 
-    /// codex `ScrollState::move_up_wrap` — 목록 위쪽에서 아래로 돈다.
+    /// The cursor is on the `Next`/`Submit` row of a multi-select question.
+    #[must_use]
+    pub fn is_next_selected(&self) -> bool {
+        self.next_row.is_some() && self.selected == self.rows.len()
+    }
+
+    fn last_row(&self) -> usize {
+        (self.rows.len() + usize::from(self.next_row.is_some())).saturating_sub(1)
+    }
+
+    /// One row up; from the first, the last — as Claude Code goes (명세 K4).
+    /// The own-answer row takes input while the cursor stands on it.
     pub fn up(&mut self) {
         if self.rows.is_empty() {
             return;
         }
-        self.selected = if self.selected == 0 {
-            self.rows.len() - 1
-        } else {
-            self.selected - 1
-        };
+        self.selected = if self.selected == 0 { self.last_row() } else { self.selected - 1 };
+        self.other_input = self.is_other_selected();
     }
 
-    /// codex `ScrollState::move_down_wrap`.
+    /// One row down; the last stays (명세 K3).
     pub fn down(&mut self) {
         if self.rows.is_empty() {
             return;
         }
-        self.selected = (self.selected + 1) % self.rows.len();
-    }
-
-    /// 숫자 키 — 1 기준. codex `option_index_for_digit` 과 같이 범위 밖은 무시.
-    pub fn select_number(&mut self, digit: usize) -> bool {
-        if digit >= 1 && digit <= self.rows.len() {
-            self.selected = digit - 1;
-            return true;
-        }
-        false
+        self.selected = (self.selected + 1).min(self.last_row());
+        self.other_input = self.is_other_selected();
     }
 
     /// 지금 줄을 켜고 끈다(다중 선택 전용).
     pub fn toggle(&mut self) {
-        if let Some(slot) = self.checked.get_mut(self.selected) {
+        self.toggle_at(self.selected);
+    }
+
+    /// 그 줄을 켜고 끈다 — 커서는 그대로다(다중 선택의 숫자 키, 명세 K6).
+    pub fn toggle_at(&mut self, index: usize) {
+        if let Some(slot) = self.checked.get_mut(index) {
             *slot = !*slot;
         }
     }
 
-    /// 지금 고른 답. 다중 선택이면 켜진 보기들이고, 하나도 안 켰으면 커서가
-    /// 선 줄 하나다 — responder 계약이 빈 답을 모르기 때문이다
-    /// (`ide::prompt::parse_question_answer` 도 빈 답을 내지 않는다).
+    /// This question's answer as it stands: a multi-select one is the boxes
+    /// checked and the own answer sent, so it changes as they do (명세 K9 ·
+    /// T10); a single-select one is what was chosen, never the cursor (명세
+    /// T9).
     #[must_use]
-    pub fn answers(&self) -> Vec<String> {
-        self.answers_with_custom("")
+    pub fn standing_answer(&self) -> Option<Vec<String>> {
+        if !self.is_multi() {
+            return self.call.answer.clone();
+        }
+        let picked: Vec<String> = self
+            .rows
+            .iter()
+            .zip(self.checked.iter())
+            .filter(|(_, checked)| **checked)
+            .map(|(row, _)| row.label.clone())
+            .chain(self.own_answer.clone())
+            .collect();
+        (!picked.is_empty()).then_some(picked)
     }
 
-    /// 고정 보기 답에 인라인 자유 입력을 합친다. 단일 선택의 Other는 커스텀
-    /// 텍스트 하나로, 다중 선택은 체크된 보기 뒤에 커스텀 항목 하나로 답한다.
+    /// [`Self::standing_answer`] is some — the check on this question's tab
+    /// (명세 H2), told without building the answer.
     #[must_use]
-    pub fn answers_with_custom(&self, custom: &str) -> Vec<String> {
-        let custom = custom.trim();
+    pub fn has_answer(&self) -> bool {
         if self.is_multi() {
-            let mut picked: Vec<String> = self
-                .rows
-                .iter()
-                .zip(self.checked.iter())
-                .filter(|(_, checked)| **checked)
-                .map(|(row, _)| row.label.clone())
-                .collect();
-            if !custom.is_empty() {
-                picked.push(custom.to_string());
-            }
-            if !picked.is_empty() {
-                return picked;
-            }
+            self.checked.contains(&true) || self.own_answer.is_some()
+        } else {
+            self.call.answer.is_some()
         }
+    }
+
+    /// The `Submit` tab is up.
+    pub fn open_review(&mut self) {
+        self.other_input = false;
+        self.call.review = Some(ReviewRow::Submit);
+    }
+
+    /// Back from the `Submit` tab, the question stands as when it is asked
+    /// again: the cursor on what was chosen, or on the first option for an
+    /// own answer (명세 T3 · T5) — never on the own-answer row with its
+    /// input closed, where Enter would answer with the row's name.
+    pub fn close_review(&mut self) {
+        self.call.review = None;
         if self.is_other_selected() {
-            return if custom.is_empty() {
-                Vec::new()
-            } else {
-                vec![custom.to_string()]
-            };
+            self.selected = 0;
         }
-        self.rows
-            .get(self.selected)
-            .map(|row| vec![row.label.clone()])
-            .unwrap_or_default()
     }
 
     /// 화면에 설 행 — 다중 선택이면 라벨 앞에 `[x]`/`[ ]` 가 붙는다. codex
@@ -1546,20 +1620,29 @@ impl Question {
     /// (`multi_select_picker.rs::build_rows`: `format!("{prefix} [{marker}] …")`).
     /// 번호는 `request_user_input` 의 행 문법에서 온다 — 둘의 최소 합집합이다.
     fn display_rows(&self) -> Vec<PickerRow> {
-        if !self.is_multi() {
-            return self.rows.clone();
-        }
+        // The chosen option carries a check, as Claude Code marks it when the
+        // person comes back to the question (명세 H5); the own-answer row
+        // shows what was typed there.
+        let chosen = self.call.answer.as_ref().and_then(|answer| answer.first()).filter(|_| !self.is_multi());
         self.rows
             .iter()
             .enumerate()
-            .map(|(index, row)| PickerRow {
-                label: self.checked.get(index).map_or_else(
-                    || row.label.clone(),
-                    |checked| format!("[{}] {}", if *checked { "x" } else { " " }, row.label),
-                ),
-                description: row.description.clone(),
-                dim: row.dim,
-                ..PickerRow::default()
+            .map(|(index, row)| {
+                if self.other_index == Some(index) && !self.other_input && !self.draft.trim().is_empty() {
+                    let text = crate::util::ansi::sanitize_inline(self.draft.trim());
+                    let label = if chosen.is_some_and(|chosen| chosen.trim() == self.draft.trim()) {
+                        format!("{text} ✔")
+                    } else {
+                        text
+                    };
+                    return PickerRow { label, ..PickerRow::default() };
+                }
+                let label = match self.checked.get(index) {
+                    Some(checked) => format!("[{}] {}", if *checked { "x" } else { " " }, row.label),
+                    None if self.other_index != Some(index) && chosen == Some(&row.label) => format!("{} ✔", row.label),
+                    None => row.label.clone(),
+                };
+                PickerRow { label, description: row.description.clone(), dim: row.dim, ..PickerRow::default() }
             })
             .collect()
     }
@@ -1572,13 +1655,11 @@ impl Question {
 
     fn head_with_focus(&self, width: usize, focus: Color) -> Vec<Line> {
         let mut out = vec![Line::empty(), Line::empty()];
-        let progress = if self.is_review() {
-            format!("Review answers · {} questions", self.call.tabs.len().max(1))
+        // A call of several has its tab row where a lone question has its
+        // progress row: Claude Code shows no count over its tabs (명세 H3).
+        if self.call.tabs.is_empty() {
+            out.push(Line::new(vec![Span::raw("  "), Span::dim(self.progress.clone())]).truncated(width));
         } else {
-            self.progress.clone()
-        };
-        out.push(Line::new(vec![Span::raw("  "), Span::dim(progress)]).truncated(width));
-        if !self.call.tabs.is_empty() {
             out.push(self.tab_row(width, focus));
         }
         if self.is_review() {
@@ -1596,20 +1677,22 @@ impl Question {
         out
     }
 
-    /// `✓ Cache  › Checks  · Scope` — the answered tabs dim, the current one
-    /// in the focus colour.
+    /// `Cache ✔   Checks   Targets   Submit` — Claude Code's tab row
+    /// (명세 H1 · H2): a check on every question with an answer, the
+    /// `Submit` tab last, the one on screen bold in the focus colour.
     fn tab_row(&self, width: usize, focus: Color) -> Line {
         let mut spans = vec![Span::raw("  ")];
-        for (index, tab) in self.call.tabs.iter().enumerate() {
+        let tabs = self.call.tabs.iter().enumerate().map(|(index, tab)| {
+            let answered = if index == self.call.index { self.has_answer() } else { tab.answered };
+            let label = if answered { format!("{} ✔", tab.label) } else { tab.label.clone() };
+            (label, index == self.call.index && !self.is_review())
+        });
+        let submit = std::iter::once(("Submit".to_string(), self.is_review()));
+        for (index, (label, current)) in tabs.chain(submit).enumerate() {
             if index > 0 {
-                spans.push(Span::raw("  "));
+                spans.push(Span::raw("   "));
             }
-            let current = tab.state == TabState::Current && !self.is_review();
-            spans.push(match (tab.state, current) {
-                (_, true) => Span::new(format!("› {}", tab.label), Style::new().bold().fg(focus)),
-                (TabState::Ahead, false) => Span::dim(format!("· {}", tab.label)),
-                _ => Span::dim(format!("✓ {}", tab.label)),
-            });
+            spans.push(if current { Span::new(label, Style::new().bold().fg(focus)) } else { Span::dim(label) });
         }
         Line::new(spans).truncated(width)
     }
@@ -1646,19 +1729,28 @@ impl Question {
         out
     }
 
-    /// The gathering screen's rows: `· <chip> → <answers>` per question.
-    fn review_rows(&self, width: usize, focus: Color) -> Vec<Line> {
-        let current = self.call.review.iter().map(|answers| (&self.call.label, answers));
+    /// The `Submit` tab's rows, as Claude Code lays them (명세 H7):
+    /// `Cache:   Redis` per question — `Not answered` for one without —
+    /// then `Submit answers` and `Cancel` to choose between.
+    fn review_rows(&self, width: usize, max_rows: usize, focus: Color) -> Vec<Line> {
+        // The labels were made safe to print when the question was built
+        // ([`super::question::label`]).
+        let longest = self.call.each_row().map(|(label, _)| unicode_width::UnicodeWidthStr::width(label)).max().unwrap_or(0);
+        // A wrapped answer goes on under the first: margin, label, colon, gap.
+        let under = Span::raw(" ".repeat(QUESTION_MARGIN.len() + longest + ":".len() + REVIEW_ANSWER_GAP));
         let mut out = vec![Line::empty()];
-        for (label, answers) in self.call.answered.iter().map(|(label, answers)| (label, answers)).chain(current) {
-            let line = Line::new(vec![
-                Span::raw("  · "),
-                Span::raw(crate::util::ansi::sanitize_inline(label)),
-                Span::dim(" → "),
-                Span::new(crate::util::ansi::sanitize_inline(&answers.join(", ")), Style::new().fg(focus)),
-            ]);
-            out.extend(wrap_line(&line, width, &Span::raw("    ")));
+        for (label, answer) in self.call.each_row() {
+            let pad = longest - unicode_width::UnicodeWidthStr::width(label) + REVIEW_ANSWER_GAP;
+            let mut spans = vec![Span::raw(QUESTION_MARGIN), Span::bold(format!("{label}:{:pad$}", ""))];
+            spans.push(match answer {
+                Some(answer) => Span::new(crate::util::ansi::sanitize_inline(&answer.join(", ")), Style::new().fg(focus)),
+                None => Span::dim("Not answered"),
+            });
+            out.extend(wrap_line(&Line::new(spans), width, &under));
         }
+        out.push(Line::empty());
+        let focused = self.call.review.map_or(0, |row| row as usize);
+        out.extend(selection_rows(&*REVIEW_CHOICES, focused, width, max_rows, focus, None, PickerRowColors::default()));
         out.push(Line::empty());
         out
     }
@@ -1673,7 +1765,7 @@ impl Question {
         let footer = self.footer_lines_with_focus(width, focus);
         if self.is_review() {
             let mut out = self.head_with_focus(width, focus);
-            out.extend(self.review_rows(width, focus));
+            out.extend(self.review_rows(width, max_rows, focus));
             out.extend(footer);
             return out;
         }
@@ -1685,24 +1777,17 @@ impl Question {
     }
 
     fn footer_lines_with_focus(&self, width: usize, focus: Color) -> Vec<Line> {
-        if self.is_review() {
-            return tip_lines_with_focus(
-                &[Tip::highlighted("enter to send answers"), Tip::new("esc to interrupt")],
-                width,
-                focus,
-            );
-        }
-        if self.other_input {
-            return tip_lines_with_focus(
-                &[
-                    Tip::new("esc to return to options"),
-                    Tip::highlighted("enter to submit answer"),
-                ],
-                width,
-                focus,
-            );
-        }
-        tip_lines_with_focus(&self.tips, width, focus)
+        // Claude Code's words for the row under the cursor (명세 H9).
+        let tips = if self.is_review() {
+            question::tips(TipsFor::Select { switch: self.call.moves })
+        } else if self.other_input {
+            question::tips(TipsFor::OwnAnswer)
+        } else if self.is_next_selected() {
+            question::tips(TipsFor::Next)
+        } else {
+            self.tips
+        };
+        tip_lines_with_focus(tips, width, focus)
     }
 
     fn option_body_with_focus(
@@ -1715,7 +1800,8 @@ impl Question {
         let mut out = self.head_with_focus(width, focus);
         // 머리(빈 줄 둘·진행·접힌 질문)와 목록 앞뒤 빈 줄 둘, 그리고 접힌 푸터.
         // 나머지가 목록의 몫이다 — 넘치면 고른 줄이 보이는 창만 그린다.
-        let chrome = out.len() + 2 + reserved_tail;
+        let next = usize::from(self.next_row.is_some());
+        let chrome = out.len() + 2 + reserved_tail + next;
         let budget = max_rows.saturating_sub(chrome).max(1);
         out.push(Line::empty());
         out.extend(selection_rows(
@@ -1727,6 +1813,16 @@ impl Question {
             None,
             PickerRowColors::default(),
         ));
+        if let Some(label) = self.next_row {
+            // Unnumbered, under the labels, as Claude Code's `Next` row stands.
+            let number = number_column(self.rows.len());
+            let (marker, style) = if self.is_next_selected() {
+                ("› ", Style::new().bold().fg(focus))
+            } else {
+                ("  ", Style::new().bold())
+            };
+            out.push(Line::new(vec![Span::new(format!("{marker}{:number$}{label}", ""), style)]).truncated(width));
+        }
         out.push(Line::empty());
         out
     }

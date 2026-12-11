@@ -2260,6 +2260,7 @@ fn question_prompt(
         options,
         multi_select,
         step: None,
+        moves: None,
         responder,
     }
 }
@@ -2339,7 +2340,7 @@ fn the_single_select_question_is_the_codex_overlay() {
             "  2. API key            Static credential.".to_string(),
             "  3. None of the above  Type your own answer.".to_string(),
             String::new(),
-            "  enter to submit answer | esc to interrupt".to_string(),
+            "  ↑/↓ to navigate | enter to select | esc to cancel".to_string(),
         ]
     );
 
@@ -2368,7 +2369,7 @@ fn the_single_select_question_is_the_codex_overlay() {
         // `ESC[2m` 이 두 번인 것은 codex 의 차분 방출 그대로다 — bold 를 끄면서
         // 새 스타일이 dim 이면 `ESC[22m ESC[2m` 을 내고, 이어 "dim 을 켠다" 가
         // 한 번 더 낸다(`tui::ansi` 머리말의 그 지문).
-        "  \u{1b}[1m\u{1b}[38;5;6;49menter to submit answer\u{1b}[22m\u{1b}[2m\u{1b}[2m\u{1b}[39;49m | esc to interrupt"
+        "  \u{1b}[2m↑/↓ to navigate | \u{1b}[22m\u{1b}[1m\u{1b}[38;5;6;49menter to select\u{1b}[22m\u{1b}[2m\u{1b}[2m\u{1b}[39;49m | esc to cancel"
     );
 }
 
@@ -2380,8 +2381,8 @@ fn the_question_footer_wraps_by_tip_not_by_character() {
     let view = question::view(&prompt);
     let plain: Vec<String> = view.lines(40, 40).iter().map(Line::plain).collect();
     let tail: Vec<&String> = plain.iter().rev().take(2).collect();
-    assert_eq!(tail[1], "  enter to submit answer");
-    assert_eq!(tail[0], "  esc to interrupt");
+    assert_eq!(tail[1], "  ↑/↓ to navigate | enter to select");
+    assert_eq!(tail[0], "  esc to cancel");
 }
 
 /// 다중 선택 — codex `multi_select_picker::build_rows` 의 `[x]`/`[ ]`.
@@ -2403,9 +2404,11 @@ fn the_multi_select_question_carries_codex_checkboxes() {
     assert_eq!(plain[5], "› 1. [ ] fmt            rustfmt --check.");
     assert_eq!(plain[6], "  2. [ ] clippy         No warnings.");
     assert_eq!(plain[7], "  3. None of the above  Type your own answer.");
+    // The unnumbered row that sends the boxes checked (t-174220 명세 H6).
+    assert_eq!(plain[8], "     Submit");
     assert_eq!(
-        plain[9],
-        "  space to toggle | enter to submit answer | esc to interrupt"
+        plain[10],
+        "  ↑/↓ to navigate | space to toggle | esc to cancel"
     );
 
     // space 로 켜고, 커서를 내려 하나 더 켠다 — 답은 켠 순서가 아니라 목록 순서다.
@@ -2415,15 +2418,15 @@ fn the_multi_select_question_carries_codex_checkboxes() {
     let plain: Vec<String> = view.lines(120, 40).iter().map(Line::plain).collect();
     assert_eq!(plain[5], "  1. [x] fmt            rustfmt --check.");
     assert_eq!(plain[6], "› 2. [x] clippy         No warnings.");
-    assert_eq!(view.answers(), vec!["fmt".to_string(), "clippy".to_string()]);
+    assert_eq!(view.standing_answer(), Some(vec!["fmt".to_string(), "clippy".to_string()]));
 
     // 하나를 끄면 남은 하나가 답이다.
     view.toggle();
-    assert_eq!(view.answers(), vec!["fmt".to_string()]);
-    // 다 끄면 커서 줄 하나로 떨어진다 — 빈 답은 responder 계약에 없다.
+    assert_eq!(view.standing_answer(), Some(vec!["fmt".to_string()]));
+    // 다 끄면 답이 없다 — Submit 줄의 Enter 는 아무것도 보내지 않는다.
     view.up();
     view.toggle();
-    assert_eq!(view.answers(), vec!["fmt".to_string()], "커서 줄이 남는다");
+    assert_eq!(view.standing_answer(), None, "켠 상자가 없으면 답도 없다");
 }
 
 /// 프레임 한 장을 조립하는 값.
@@ -2514,7 +2517,7 @@ fn a_freeform_question_stands_over_the_composer() {
             format!("│› Type your answer{}│", " ".repeat(100)),
             format!("╰{}╯", "─".repeat(118)),
             String::new(),
-            "  enter to submit answer | esc to interrupt".to_string(),
+            "  enter to submit | esc to cancel".to_string(),
         ]
     );
     // 커서는 컴포저 안이다 — 피커·다이얼로그와 달리 여기서는 사람이 친다.
@@ -2552,7 +2555,7 @@ fn selecting_other_keeps_the_options_above_an_inline_composer() {
     assert!(plain[10].contains("› device flow"), "rows were {plain:?}");
     assert_eq!(
         plain[13],
-        "  esc to return to options | enter to submit answer"
+        "  ↑/↓ to navigate | enter to submit | esc to cancel"
     );
     assert!(cursor.is_some(), "inline composer must own the cursor");
 }
@@ -2561,7 +2564,7 @@ fn selecting_other_keeps_the_options_above_an_inline_composer() {
 /// 한 줄(t-95970 C6)로 남는다.
 #[test]
 fn an_answered_question_commits_the_codex_result_cell() {
-    let cell = cells::question_cell(&[("Which auth method?".to_string(), Some(vec!["OAuth".to_string()]))], 120);
+    let cell = cells::question_cell(&[("Which auth method?".to_string(), Some(vec!["OAuth".to_string()]))], false, 120);
     let plain: Vec<String> = cell.iter().map(Line::plain).collect();
     assert_eq!(
         plain,
@@ -2582,7 +2585,7 @@ fn an_answered_question_commits_the_codex_result_cell() {
     assert!(answer.ends_with("\u{1b}[38;5;6;49mOAuth"), "the answer wears the command colour: {answer:?}");
 
     // 끊긴 질문도 흔적을 남긴다 — codex `interrupted: true` 갈래.
-    let dropped = cells::question_cell(&[("Which auth method?".to_string(), None)], 120);
+    let dropped = cells::question_cell(&[("Which auth method?".to_string(), None)], true, 120);
     let plain: Vec<String> = dropped.iter().map(Line::plain).collect();
     assert_eq!(
         plain,
