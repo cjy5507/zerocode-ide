@@ -19,6 +19,18 @@ pub(crate) struct WireStarted {
     pub(crate) session: Option<String>,
 }
 
+/// Result returned when an open wire conversation switches to another agent.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireSwitched {
+    pub(crate) old_id: wire_runtime::WireId,
+    pub(crate) started: WireStarted,
+    pub(crate) included_turns: usize,
+    pub(crate) dropped_turns: usize,
+    pub(crate) truncated: bool,
+    pub(crate) handoff_prompt: String,
+}
+
 /// `wire:update` — the session whose state the page should read now.
 #[derive(Serialize, Clone)]
 struct WireUpdate {
@@ -124,14 +136,8 @@ pub(crate) fn wire_start(
             return Err(reason);
         }
     }
-    let (version, model, protocol) = {
-        let held = session
-            .state
-            .lock()
-            .map_err(|_| "wire state lock".to_string())?;
-        let log = wire_runtime::log_of(&session, 0)?;
-        (held.version.clone(), held.model.clone(), log.protocol)
-    };
+    wire_runtime::remember_tuning(&session, model.as_deref(), effort.as_deref());
+    let (version, model, protocol) = wire_runtime::started_details(&session)?;
     Ok(WireStarted {
         id: session.id,
         agent,
@@ -927,4 +933,154 @@ pub(crate) fn wire_stop(
     // (t-31715): a card nothing forgets is a leak wearing a feature's clothes.
     state.activities().remove(&hooks::activity_wire(id));
     Ok(())
+}
+
+fn normalize_tuning_value(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+pub(crate) fn is_noop_switch(
+    current_agent: &str,
+    current_model: Option<&str>,
+    current_effort: Option<&str>,
+    to_agent: &str,
+    to_model: Option<&str>,
+    to_effort: Option<&str>,
+) -> bool {
+    current_agent == to_agent
+        && normalize_tuning_value(current_model) == normalize_tuning_value(to_model)
+        && normalize_tuning_value(current_effort) == normalize_tuning_value(to_effort)
+}
+
+pub(crate) fn handoff_turns_from_transcript(
+    turns: &[zerocode_core::transcript::TranscriptTurn],
+) -> Vec<zerocode_core::conversation_handoff::HandoffTurn<'_>> {
+    use std::borrow::Cow;
+    use zerocode_core::conversation_handoff::{HandoffRole, HandoffTurn};
+
+    turns
+        .iter()
+        .filter_map(|turn| {
+            let role = match turn.role.as_str() {
+                "user" => HandoffRole::User,
+                "assistant" => HandoffRole::Assistant,
+                "system" => HandoffRole::System,
+                _ => return None,
+            };
+            Some(HandoffTurn {
+                role,
+                text: Cow::Borrowed(turn.text.as_str()),
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_wire_switch<W>(
+    from_id: wire_runtime::WireId,
+    from_agent: &str,
+    from_turns: &[zerocode_core::transcript::TranscriptTurn],
+    to_agent: &str,
+    send_handoff: bool,
+    mut stand_new: impl FnMut() -> Result<(wire_runtime::WireId, W), String>,
+    mut send_prompt: impl FnMut(&W, &str) -> Result<(), String>,
+    mut stop_wire: impl FnMut(wire_runtime::WireId) -> Result<(), String>,
+) -> Result<(W, zerocode_core::conversation_handoff::HandoffBundle), String> {
+    let (new_id, new_wire) = stand_new()?;
+    let handoff_turns = handoff_turns_from_transcript(from_turns);
+    let bundle = match zerocode_core::conversation_handoff::build_handoff_bundle(
+        from_agent,
+        to_agent,
+        &handoff_turns,
+        &zerocode_core::conversation_handoff::HandoffPolicy::default(),
+    ) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            let _ = stop_wire(new_id);
+            return Err(error.to_string());
+        }
+    };
+    if send_handoff && bundle.included_turns > 0 {
+        if let Err(error) = send_prompt(&new_wire, &bundle.prompt) {
+            let _ = stop_wire(new_id);
+            return Err(error);
+        }
+    }
+    let _ = stop_wire(from_id);
+    Ok((new_wire, bundle))
+}
+
+#[tauri::command(async)]
+pub(crate) fn wire_switch_agent(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    from_id: wire_runtime::WireId,
+    to_agent: String,
+    model: Option<String>,
+    effort: Option<String>,
+    send_handoff: Option<bool>,
+) -> Result<WireSwitched, String> {
+    let old_session = state.shell_runtime().wires.get(from_id)?;
+    let target_agent = to_agent.trim();
+    if target_agent.is_empty() {
+        return Err("target agent id cannot be empty".to_string());
+    }
+    let tuning = wire_tuning(target_agent, model.as_deref(), effort.as_deref())?;
+    let snapshot = wire_runtime::snapshot_for_switch(&old_session)?;
+    if is_noop_switch(
+        &old_session.agent,
+        snapshot.model.as_deref(),
+        snapshot.effort.as_deref(),
+        target_agent,
+        model.as_deref(),
+        effort.as_deref(),
+    ) {
+        return Err(
+            "wire is already running with the requested agent, model, and effort".to_string(),
+        );
+    }
+
+    let (new_session, bundle) = execute_wire_switch(
+        from_id,
+        &old_session.agent,
+        &snapshot.turns,
+        target_agent,
+        send_handoff.unwrap_or(false),
+        || {
+            let session = stand_wire(
+                &app,
+                &state,
+                target_agent,
+                &snapshot.cwd,
+                None,
+                &tuning,
+                None,
+            )?;
+            wire_runtime::remember_tuning(&session, model.as_deref(), effort.as_deref());
+            Ok((session.id, session))
+        },
+        |session, prompt| session.send(prompt),
+        |id| {
+            state.shell_runtime().wires.stop(id)?;
+            state.activities().remove(&hooks::activity_wire(id));
+            Ok(())
+        },
+    )?;
+
+    let (version, resolved_model, protocol) = wire_runtime::started_details(&new_session)?;
+    Ok(WireSwitched {
+        old_id: from_id,
+        started: WireStarted {
+            id: new_session.id,
+            agent: target_agent.to_string(),
+            protocol,
+            version,
+            model: resolved_model,
+            session: None,
+        },
+        included_turns: bundle.included_turns,
+        dropped_turns: bundle.dropped_turns,
+        truncated: bundle.truncated,
+        handoff_prompt: bundle.prompt,
+    })
 }

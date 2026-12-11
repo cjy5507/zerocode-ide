@@ -43786,3 +43786,193 @@ mod bots_providers {
         rt.finish_relay_window(&info.id, admission.generation);
     }
 }
+
+mod wire_switch_tests {
+    use crate::cmd::wire::{execute_wire_switch, handoff_turns_from_transcript, is_noop_switch};
+    use zerocode_core::conversation_handoff::HandoffRole;
+    use zerocode_core::transcript::TranscriptTurn;
+
+    fn sample_turn(role: &str, text: &str) -> TranscriptTurn {
+        TranscriptTurn {
+            role: role.to_string(),
+            text: text.to_string(),
+            at_ms: None,
+            tool: None,
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn extracts_handoff_turns_filtering_non_conversational_roles() {
+        let turns = [
+            sample_turn("user", "Inspect build error"),
+            sample_turn("thinking", "Internal reasoning step"),
+            sample_turn("tool", "shell · cargo test"),
+            sample_turn("tool_result", "error[E0425]: cannot find value"),
+            sample_turn("assistant", "Found missing import in lib.rs"),
+            sample_turn("system", "Context limit approaching"),
+        ];
+
+        let mapped = handoff_turns_from_transcript(&turns);
+        assert_eq!(mapped.len(), 3);
+        assert_eq!(mapped[0].role, HandoffRole::User);
+        assert_eq!(mapped[0].text.as_ref(), "Inspect build error");
+        assert_eq!(mapped[1].role, HandoffRole::Assistant);
+        assert_eq!(mapped[1].text.as_ref(), "Found missing import in lib.rs");
+        assert_eq!(mapped[2].role, HandoffRole::System);
+        assert_eq!(mapped[2].text.as_ref(), "Context limit approaching");
+    }
+
+    #[test]
+    fn detects_noop_switch_across_agent_model_and_effort() {
+        assert!(is_noop_switch(
+            "claude",
+            Some("claude-sonnet"),
+            Some("high"),
+            "claude",
+            Some("claude-sonnet"),
+            Some(" high "),
+        ));
+        assert!(is_noop_switch(
+            "codex",
+            None,
+            None,
+            "codex",
+            Some(""),
+            Some("   "),
+        ));
+        assert!(!is_noop_switch(
+            "claude",
+            Some("claude-sonnet"),
+            Some("high"),
+            "claude",
+            Some("claude-opus"),
+            Some("high"),
+        ));
+        assert!(!is_noop_switch(
+            "claude",
+            Some("claude-sonnet"),
+            Some("high"),
+            "claude",
+            Some("claude-sonnet"),
+            Some("medium"),
+        ));
+        assert!(!is_noop_switch("claude", None, None, "codex", None, None,));
+    }
+
+    #[test]
+    fn handshake_failure_leaves_old_wire_untouched() {
+        let turns = [sample_turn("user", "Hello")];
+        let mut stopped = Vec::new();
+        let mut sent = false;
+
+        let result = execute_wire_switch(
+            10,
+            "claude",
+            &turns,
+            "codex",
+            true,
+            || Err::<(u32, ()), String>("handshake timed out".to_string()),
+            |_, _| {
+                sent = true;
+                Ok(())
+            },
+            |id| {
+                stopped.push(id);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result.unwrap_err(), "handshake timed out");
+        assert!(!sent);
+        assert!(stopped.is_empty());
+    }
+
+    #[test]
+    fn handoff_delivery_failure_stops_new_wire_and_preserves_old_wire() {
+        let turns = [sample_turn("user", "Continue refactor")];
+        let mut stopped = Vec::new();
+
+        let result = execute_wire_switch(
+            10,
+            "claude",
+            &turns,
+            "codex",
+            true,
+            || Ok((22, "new-wire")),
+            |_, _| Err("broken pipe on stdin".to_string()),
+            |id| {
+                stopped.push(id);
+                Ok(())
+            },
+        );
+
+        assert_eq!(result.unwrap_err(), "broken pipe on stdin");
+        assert_eq!(stopped, vec![22]);
+    }
+
+    #[test]
+    fn stops_old_wire_only_after_new_wire_stands_and_optional_handoff_delivers() {
+        let turns = [
+            sample_turn("user", "First message"),
+            sample_turn("assistant", "First reply"),
+        ];
+        let events = std::cell::RefCell::new(Vec::new());
+
+        let (wire, bundle) = execute_wire_switch(
+            10,
+            "claude",
+            &turns,
+            "gemini",
+            true,
+            || {
+                events.borrow_mut().push("stand:35".to_string());
+                Ok((35, "gemini-wire"))
+            },
+            |_, prompt| {
+                assert!(prompt.contains("First message"));
+                assert!(prompt.contains("First reply"));
+                events.borrow_mut().push("send:35".to_string());
+                Ok(())
+            },
+            |id| {
+                events.borrow_mut().push(format!("stop:{id}"));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(wire, "gemini-wire");
+        assert_eq!(bundle.included_turns, 2);
+        assert_eq!(events.into_inner(), vec!["stand:35", "send:35", "stop:10"]);
+    }
+
+    #[test]
+    fn skips_send_when_send_handoff_is_false_or_turns_are_empty() {
+        let turns = [sample_turn("user", "Context only")];
+        let mut sent = false;
+        let mut stopped = Vec::new();
+
+        let (_, bundle) = execute_wire_switch(
+            10,
+            "claude",
+            &turns,
+            "codex",
+            false,
+            || Ok((40, "codex-wire")),
+            |_, _| {
+                sent = true;
+                Ok(())
+            },
+            |id| {
+                stopped.push(id);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(!sent);
+        assert_eq!(bundle.included_turns, 1);
+        assert_eq!(stopped, vec![10]);
+    }
+}

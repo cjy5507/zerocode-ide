@@ -229,6 +229,7 @@ pub(crate) struct WireState {
     /// catalog is still the one place the fact is written.
     pub(crate) plan_tool: Option<&'static str>,
     pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
     pub(crate) models: Vec<WireModel>,
     pub(crate) mode: Option<String>,
     pub(crate) modes: Vec<WireMode>,
@@ -3166,6 +3167,66 @@ pub(crate) fn remember_history(session: &WireSession, path: std::path::PathBuf) 
 /// where the turns above its page's first stand (t-82901).
 pub(crate) fn history_of(session: &WireSession) -> Option<std::path::PathBuf> {
     session.state.lock().ok()?.history.clone()
+}
+
+/// Snapshot of a wire's working directory, active tuning, and settled turns,
+/// taken under one short lock before any mid-chat agent switch I/O begins.
+pub(crate) struct WireSwitchSnapshot {
+    pub(crate) cwd: String,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) turns: Vec<TranscriptTurn>,
+}
+
+pub(crate) fn snapshot_for_switch(session: &WireSession) -> Result<WireSwitchSnapshot, String> {
+    let state = session
+        .state
+        .lock()
+        .map_err(|_| "wire state lock".to_string())?;
+    let cwd = state
+        .cwd
+        .clone()
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| format!("wire {} has no working directory", session.id))?;
+    let (turns, _, _) = state.log_from(0);
+    Ok(WireSwitchSnapshot {
+        cwd,
+        model: state.model.clone(),
+        effort: state.effort.clone(),
+        turns,
+    })
+}
+
+/// Record requested startup model/effort on a newly stood wire without
+/// overwriting a model already reported by the protocol handshake.
+pub(crate) fn remember_tuning(session: &WireSession, model: Option<&str>, effort: Option<&str>) {
+    if let Ok(mut state) = session.state.lock() {
+        if state.model.is_none() {
+            state.model = model
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+        }
+        state.effort = effort
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+}
+
+/// Read `(version, model, protocol)` from a wire session in a single lock.
+pub(crate) fn started_details(
+    session: &WireSession,
+) -> Result<(Option<String>, Option<String>, &'static str), String> {
+    let state = session
+        .state
+        .lock()
+        .map_err(|_| "wire state lock".to_string())?;
+    Ok((
+        state.version.clone(),
+        state.model.clone(),
+        session.protocol.name(),
+    ))
 }
 
 /// The window log's line for a pane handing its conversation to a wire —
