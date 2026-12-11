@@ -3,7 +3,7 @@
 //! compiles this module and stays lexical-only.
 //!
 //! [`DenseMemoryRetriever`] embeds each memory entry once with
-//! MultilingualE5Small (384-d, `passage:`/`query:` prefixes) and ranks entries
+//! `MultilingualE5Small` (384-d, `passage:`/`query:` prefixes) and ranks entries
 //! by cosine similarity to the query. Entry embeddings are cached on disk
 //! (`<global-project-memory>/.embcache.bin`) keyed by model id + a content signature, so
 //! an unchanged index is never re-embedded.
@@ -54,14 +54,14 @@ impl DenseMemoryRetriever {
 
         let signature = content_signature(&entries);
         let cache_path = memory_dir.join(EMBCACHE_FILE);
-        let entry_embeddings = match load_cache(&cache_path, &signature, &entries) {
-            Some(cached) => cached,
-            None => {
+        let entry_embeddings =
+            if let Some(cached) = load_cache(&cache_path, &signature, &entries) {
+                cached
+            } else {
                 let embeddings = embed_passages(&mut model, &entries)?;
                 store_cache(&cache_path, &signature, &entries, &embeddings);
                 embeddings
-            }
-        };
+            };
 
         Ok(Self {
             entries,
@@ -102,6 +102,13 @@ impl DenseMemoryRetriever {
     }
 }
 
+/// Minimum cosine similarity for a dense embedding hit.
+///
+/// Acts as a conservative positive floor that filters non-finite, opposite,
+/// orthogonal, and near-zero vectors before RRF rank-only promotion; not
+/// empirically tuned to a single embedding model's score distribution.
+pub(crate) const MIN_DENSE_COSINE_SIMILARITY: f32 = 0.25;
+
 impl MemoryRetriever for DenseMemoryRetriever {
     fn recall(&self, query: &str, k: usize) -> Vec<MemoryHit> {
         if k == 0 || self.entries.is_empty() {
@@ -111,29 +118,43 @@ impl MemoryRetriever for DenseMemoryRetriever {
             return Vec::new();
         };
         l2_normalize(&mut query_vector);
-
-        let mut hits: Vec<MemoryHit> = self
-            .entries
-            .iter()
-            .zip(&self.entry_embeddings)
-            .map(|(entry, embedding)| {
-                // Both vectors are L2-normalized, so the dot product is cosine.
-                let cosine = dot(&query_vector, embedding).clamp(0.0, 1.0);
-                MemoryHit {
-                    entry: entry.clone(),
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    score: (cosine * 10_000.0) as u32,
-                }
-            })
-            .collect();
-        hits.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.entry.slug.cmp(&b.entry.slug))
-        });
-        hits.truncate(k);
-        hits
+        rank_dense_entries(&query_vector, &self.entries, &self.entry_embeddings, k)
     }
+}
+
+fn rank_dense_entries(
+    query_vector: &[f32],
+    entries: &[MemoryEntry],
+    embeddings: &[Vec<f32>],
+    k: usize,
+) -> Vec<MemoryHit> {
+    if k == 0 || entries.is_empty() {
+        return Vec::new();
+    }
+    let mut hits: Vec<MemoryHit> = entries
+        .iter()
+        .zip(embeddings)
+        .filter_map(|(entry, embedding)| {
+            // Both vectors are L2-normalized, so the dot product is cosine.
+            let cosine = dot(query_vector, embedding);
+            if !cosine.is_finite() || cosine < MIN_DENSE_COSINE_SIMILARITY {
+                return None;
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let score = (cosine.min(1.0) * 10_000.0) as u32;
+            Some(MemoryHit {
+                entry: entry.clone(),
+                score,
+            })
+        })
+        .collect();
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.entry.slug.cmp(&b.entry.slug))
+    });
+    hits.truncate(k);
+    hits
 }
 
 /// Build the embedding model. Shared by [`DenseMemoryRetriever::new`] and the
@@ -222,4 +243,59 @@ fn l2_normalize(vector: &mut [f32]) {
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rank_dense_entries, MIN_DENSE_COSINE_SIMILARITY};
+    use core_types::MemoryEntry;
+
+    fn entry(slug: &str) -> MemoryEntry {
+        MemoryEntry {
+            slug: slug.to_string(),
+            path: format!("{slug}.md"),
+            summary: format!("summary for {slug}"),
+        }
+    }
+
+    #[test]
+    fn rank_dense_entries_drops_orthogonal_negative_nan_and_below_floor_vectors() {
+        let query = vec![1.0_f32, 0.0_f32];
+        let below = MIN_DENSE_COSINE_SIMILARITY - 0.01;
+        let below_y = (1.0 - below * below).sqrt();
+        let entries = vec![
+            entry("orthogonal"),
+            entry("negative"),
+            entry("nan"),
+            entry("below-floor"),
+            entry("zero-query-like"),
+        ];
+        let embeddings = vec![
+            vec![0.0_f32, 1.0_f32],
+            vec![-0.9_f32, 0.0_f32],
+            vec![f32::NAN, 0.0_f32],
+            vec![below, below_y],
+            vec![0.0_f32, 0.0_f32],
+        ];
+
+        assert!(rank_dense_entries(&query, &entries, &embeddings, 5).is_empty());
+    }
+
+    #[test]
+    fn rank_dense_entries_ranks_above_floor_entries_by_cosine_and_slug() {
+        let query = vec![1.0_f32, 0.0_f32];
+        let entries = vec![entry("mid"), entry("tie-b"), entry("tie-a"), entry("low")];
+        let embeddings = vec![
+            vec![0.5_f32, (1.0_f32 - 0.25).sqrt()],
+            vec![0.8_f32, 0.6_f32],
+            vec![0.8_f32, 0.6_f32],
+            vec![0.25_f32, (1.0_f32 - 0.0625).sqrt()],
+        ];
+
+        let hits = rank_dense_entries(&query, &entries, &embeddings, 3);
+        let slugs: Vec<&str> = hits.iter().map(|hit| hit.entry.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["tie-a", "tie-b", "mid"]);
+        assert_eq!(hits[0].score, 8_000);
+        assert_eq!(hits[2].score, 5_000);
+    }
 }

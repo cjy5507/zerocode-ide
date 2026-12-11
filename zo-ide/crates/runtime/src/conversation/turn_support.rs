@@ -195,6 +195,33 @@ impl TurnStopOrigin {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RecallQuery<'a> {
+    /// Recall is withheld by gateway or no user turn exists yet -> emit `withheld_reminder()`.
+    Withheld,
+    /// Recall is allowed and a user turn exists, but the turn asks nothing -> skip vault recall while keeping saved preferences active.
+    SkipRecall,
+    /// Substantive recall query.
+    Query(Cow<'a, str>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OwnedRecallQuery {
+    Withheld,
+    SkipRecall,
+    Query(String),
+}
+
+impl RecallQuery<'_> {
+    pub(super) fn into_owned(self) -> OwnedRecallQuery {
+        match self {
+            Self::Withheld => OwnedRecallQuery::Withheld,
+            Self::SkipRecall => OwnedRecallQuery::SkipRecall,
+            Self::Query(query) => OwnedRecallQuery::Query(query.into_owned()),
+        }
+    }
+}
+
 impl<C, T> ConversationRuntime<C, T>
 where
     C: ApiClient,
@@ -409,17 +436,21 @@ where
     /// byte-identical (the old wire-only injection re-billed the prior tail on
     /// every request).
     pub(super) fn request_wire_reminders(&self) -> Arc<[String]> {
-        let query = self.recall_query_text();
-        let recalled = self
-            .memory_retriever
-            .as_ref()
-            .zip(query.as_deref())
-            .map(|(retriever, query)| retriever.recall(query, RECALL_AND_REMINDER_LIMIT))
-            .unwrap_or_default();
+        let query = self.recall_query();
+        let recalled = match (&self.memory_retriever, &query) {
+            (Some(retriever), RecallQuery::Query(query)) => {
+                retriever.recall(query.as_ref(), RECALL_AND_REMINDER_LIMIT)
+            }
+            _ => Vec::new(),
+        };
         let mut reminders = self.transient_reminders.clone();
         reminders.extend(recall_and_reminder_sections(&recalled));
         if let Some(source) = &self.user_preference_source {
-            reminders.extend(if query.is_some() { source.reminder() } else { source.withheld_reminder() });
+            let preference = match query {
+                RecallQuery::Withheld => source.withheld_reminder(),
+                RecallQuery::SkipRecall | RecallQuery::Query(_) => source.reminder(),
+            };
+            reminders.extend(preference);
         }
         Arc::from(reminders)
     }
@@ -438,14 +469,26 @@ where
     /// await would fail to compile.
     pub(super) async fn recall_reminder_section(
         retriever: Option<Arc<dyn MemoryRetriever + Send + Sync>>,
-        query: Option<String>,
+        query: OwnedRecallQuery,
         tracer: Option<SessionTracer>,
         seat: Option<Arc<dyn crate::RecallSeat>>,
         attempt: String,
         preferences: Option<Arc<crate::memory::user_preferences::UserPreferenceSource>>,
     ) -> Vec<String> {
-        let Some(query) = query else {
-            return preferences.and_then(|source| source.withheld_reminder()).into_iter().collect();
+        let query = match query {
+            OwnedRecallQuery::Withheld => {
+                return preferences
+                    .and_then(|source| source.withheld_reminder())
+                    .into_iter()
+                    .collect();
+            }
+            OwnedRecallQuery::SkipRecall => {
+                return preferences
+                    .and_then(|source| source.reminder())
+                    .into_iter()
+                    .collect();
+            }
+            OwnedRecallQuery::Query(query) => query,
         };
         if retriever.is_none() && preferences.is_none() { return Vec::new(); }
         let section = match tokio::task::spawn_blocking(move || {
@@ -522,13 +565,21 @@ where
         })
     }
 
-    pub(super) fn recall_query_text(&self) -> Option<Cow<'_, str>> {
+    pub(super) fn recall_query(&self) -> RecallQuery<'_> {
         // The one gate both recall roads (streaming and synchronous) pass: a
         // gateway that refused recalled memory this session is asked without it.
         if self.recall_withheld() {
-            return None;
+            return RecallQuery::Withheld;
         }
-        let latest = self.latest_user_text()?;
+        let Some(latest) = self.latest_user_text() else {
+            return RecallQuery::Withheld;
+        };
+        let latest_asked = zerocode_core::second_brain_related::recall_words(&latest);
+        let latest_is_follow_up = is_short_follow_up(&latest);
+        if latest_asked.is_none() && !latest_is_follow_up {
+            return RecallQuery::SkipRecall;
+        }
+        let latest_part = latest_asked.as_deref().unwrap_or_else(|| latest.trim());
         // Keep one substantive earlier user turn in the lexical query even
         // when the latest request is long. A long request can still refer to
         // context from the preceding turn, while assistant/tool text must not
@@ -548,10 +599,28 @@ where
             if is_short_follow_up(text.as_ref()) {
                 continue;
             }
-            return Some(Cow::Owned(format!("{}\n{}", asked_words(&text).trim(), asked_words(&latest).trim())));
+            let Some(prior_asked) = zerocode_core::second_brain_related::recall_words(text.as_ref())
+            else {
+                continue;
+            };
+            return RecallQuery::Query(Cow::Owned(format!(
+                "{}\n{}",
+                prior_asked.trim(),
+                latest_part.trim()
+            )));
         }
 
-        Some(zerocode_core::second_brain_related::recall_words(&latest).map_or(latest, Cow::Owned))
+        latest_asked.map_or(RecallQuery::SkipRecall, |words| {
+            RecallQuery::Query(Cow::Owned(words))
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn recall_query_text(&self) -> Option<Cow<'_, str>> {
+        match self.recall_query() {
+            RecallQuery::Query(query) => Some(query),
+            RecallQuery::Withheld | RecallQuery::SkipRecall => None,
+        }
     }
 
     pub(super) fn build_request(
@@ -952,15 +1021,6 @@ fn log_build_segment(label: &str, started_at: std::time::Instant) {
     if ms >= 10 {
         eprintln!("[TURN-SEG]   build_request/{label} = {ms}ms (synchronous; starves render_tick)");
     }
-}
-
-/// What a user message asks recall with: the window's own reading of a
-/// prompt ([`zerocode_core::second_brain_related::recall_words`]) — above all
-/// the task after a worker's briefing, whose words are the same in every
-/// worker's prompt and recalled another project's pages (t-115139 Z5) — or
-/// the message as it stands when that reading finds nothing.
-fn asked_words(text: &str) -> Cow<'_, str> {
-    zerocode_core::second_brain_related::recall_words(text).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
 fn message_text(message: &ConversationMessage) -> Option<Cow<'_, str>> {

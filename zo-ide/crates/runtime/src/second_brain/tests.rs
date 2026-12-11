@@ -748,6 +748,32 @@ fn a_superseded_page_ranks_below_the_page_that_replaced_it() {
     );
 }
 
+#[test]
+fn corpus_scan_reads_project_frontmatter_and_preserves_across_relink() {
+    let world = World::new("corpus-project-relink");
+    world.page(
+        "scoped.md",
+        "---\ntitle: scoped\nproject: \"Alpha-App\"\n---\n\nSee [[late]].\n",
+    );
+    let first = corpus::scan(&world.brain());
+    let scoped_first = first
+        .pages
+        .iter()
+        .find(|page| page.entry().slug == "wiki/scoped")
+        .expect("scoped");
+    assert_eq!(scoped_first.page_project(), Some("alpha-app"));
+
+    world.page("late.md", "---\ntitle: late\n---\n\nwritten afterwards\n");
+    let second = corpus::scan(&world.brain());
+    let scoped_second = second
+        .pages
+        .iter()
+        .find(|page| page.entry().slug == "wiki/scoped")
+        .expect("scoped after relink");
+    assert_eq!(scoped_second.page_project(), Some("alpha-app"));
+    assert_eq!(relations_of(&second, "wiki/scoped"), vec!["mentions wiki/late"]);
+}
+
 // ---------------------------------------------------------------------------
 // Prompt
 // ---------------------------------------------------------------------------
