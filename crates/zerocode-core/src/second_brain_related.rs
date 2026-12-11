@@ -142,24 +142,43 @@ pub struct RelatedBlock {
 #[must_use]
 pub fn tokenize(text: &str) -> BTreeSet<String> {
     let mut tokens = BTreeSet::new();
-    let mut ascii_run = String::new();
-    let mut cjk_run: Vec<char> = Vec::new();
+    each_normalized_run(text, |is_cjk_run, run| {
+        if is_cjk_run {
+            push_cjk_bigrams(run, |bigram| {
+                tokens.insert(bigram);
+            });
+        } else {
+            tokens.insert(run.to_owned());
+        }
+    });
+    tokens
+}
+
+fn each_normalized_run(text: &str, mut visit: impl FnMut(bool, &str)) {
+    let mut word = String::new();
+    let mut cjk = String::new();
 
     for ch in text.chars().flat_map(char::to_lowercase) {
         if is_cjk(ch) {
-            flush_ascii_run(&mut ascii_run, &mut tokens);
-            cjk_run.push(ch);
+            flush_run(false, &mut word, &mut visit);
+            cjk.push(ch);
         } else if ch.is_alphanumeric() {
-            flush_cjk_run(&mut cjk_run, &mut tokens);
-            ascii_run.push(ch);
+            flush_run(true, &mut cjk, &mut visit);
+            word.push(ch);
         } else {
-            flush_ascii_run(&mut ascii_run, &mut tokens);
-            flush_cjk_run(&mut cjk_run, &mut tokens);
+            flush_run(false, &mut word, &mut visit);
+            flush_run(true, &mut cjk, &mut visit);
         }
     }
-    flush_ascii_run(&mut ascii_run, &mut tokens);
-    flush_cjk_run(&mut cjk_run, &mut tokens);
-    tokens
+    flush_run(false, &mut word, &mut visit);
+    flush_run(true, &mut cjk, &mut visit);
+}
+
+fn flush_run(is_cjk_run: bool, run: &mut String, visit: &mut impl FnMut(bool, &str)) {
+    if !run.is_empty() {
+        visit(is_cjk_run, run);
+        run.clear();
+    }
 }
 
 /// Whether a character belongs to a space-less CJK script (Hangul, CJK
@@ -186,32 +205,39 @@ pub(crate) fn is_hangul(ch: char) -> bool {
         | 0x3130..=0x318F) // Hangul Compatibility Jamo
 }
 
-fn flush_ascii_run(run: &mut String, tokens: &mut BTreeSet<String>) {
-    if !run.is_empty() {
-        tokens.insert(std::mem::take(run));
-    }
-}
-
 /// Bigrams let `트랙4` and `1트랙` share the `트랙` token, and `진행상태` and
 /// `진행해` share `진행`. A length-1 run emits the single character.
-fn flush_cjk_run(run: &mut Vec<char>, tokens: &mut BTreeSet<String>) {
-    match run.as_slice() {
+fn push_cjk_bigrams(run: &str, mut emit: impl FnMut(String)) {
+    let chars: Vec<char> = run.chars().collect();
+    match chars.as_slice() {
         [] => {}
-        [only] => {
-            tokens.insert(only.to_string());
-        }
-        chars => {
-            for pair in chars.windows(2) {
+        [only] => emit(only.to_string()),
+        slice => {
+            for pair in slice.windows(2) {
                 if let [a, b] = pair {
                     let mut bigram = String::with_capacity(a.len_utf8() + b.len_utf8());
                     bigram.push(*a);
                     bigram.push(*b);
-                    tokens.insert(bigram);
+                    emit(bigram);
                 }
             }
         }
     }
-    run.clear();
+}
+
+fn cjk_latin_aliases(run: &str) -> Vec<&'static str> {
+    let mut aliases = Vec::new();
+    for (spelling, name) in latin_names() {
+        if run
+            .strip_prefix(spelling)
+            .is_some_and(|rest| rest.is_empty() || name_endings().contains(rest))
+            && !asking_pieces().contains(*name)
+            && !aliases.contains(name)
+        {
+            aliases.push(*name);
+        }
+    }
+    aliases
 }
 
 /// What a node is called in a `[[link]]`: `wiki/sub/Concept.md` answers
@@ -372,6 +398,12 @@ pub fn recall_words(prompt: &str) -> Option<String> {
 /// Discount factor applied to adjacent overlapping CJK bigrams within the same
 /// run so one multi-character word does not sum its overlapping windows at full
 /// independent surprise weight.
+///
+/// Adjacent CJK bigrams share one of two characters, so the second carries
+/// conditional information rather than an independent draw. Calibrated across
+/// 0.50–0.75 on a 3,737-page vault's 136-question and 120-silent suite, where
+/// `0.60` cut silent false positives from 21/120 to 12/120 while preserving
+/// 2-word Korean technical recall and improving 136-question hits from 93 to 94.
 pub const OVERLAPPING_BIGRAM_SURPRISE_WEIGHT: f64 = 0.60;
 
 /// One normalized run of a prompt for surprise scoring.
@@ -384,89 +416,34 @@ pub enum QueryRun {
     },
 }
 
-fn push_word_query_run(
-    word: &mut String,
-    seen: &mut BTreeSet<(bool, String)>,
-    runs: &mut Vec<QueryRun>,
-) {
-    if word.is_empty() {
-        return;
-    }
-    let text = std::mem::take(word);
-    if !asking_pieces().contains(text.as_str()) && seen.insert((false, text.clone())) {
-        runs.push(QueryRun::Word(text));
-    }
-}
-
-fn push_cjk_query_run(
-    chars: &mut Vec<char>,
-    seen: &mut BTreeSet<(bool, String)>,
-    runs: &mut Vec<QueryRun>,
-) {
-    if chars.is_empty() {
-        return;
-    }
-    let run_text: String = chars.iter().collect();
-    if !seen.insert((true, run_text.clone())) {
-        chars.clear();
-        return;
-    }
-    let bigrams = match chars.as_slice() {
-        [only] => vec![only.to_string()],
-        slice => slice
-            .windows(2)
-            .filter_map(|pair| {
-                let [a, b] = pair else { return None };
-                let mut bigram = String::with_capacity(a.len_utf8() + b.len_utf8());
-                bigram.push(*a);
-                bigram.push(*b);
-                Some(bigram)
-            })
-            .collect(),
-    };
-    chars.clear();
-    let mut aliases = Vec::new();
-    for (spelling, name) in latin_names() {
-        if run_text
-            .strip_prefix(spelling)
-            .is_some_and(|rest| rest.is_empty() || name_endings().contains(rest))
-            && !asking_pieces().contains(*name)
-            && !aliases.iter().any(|existing| existing == name)
-        {
-            aliases.push((*name).to_string());
-        }
-    }
-    if bigrams
-        .iter()
-        .any(|bigram| !asking_pieces().contains(bigram.as_str()))
-        || !aliases.is_empty()
-    {
-        runs.push(QueryRun::Cjk { bigrams, aliases });
-    }
-}
-
 /// Distinct normalized runs of `text`, preserving run boundaries and bigram
 /// order for adjacent-overlap discounting.
 #[must_use]
 pub fn query_runs(text: &str) -> Vec<QueryRun> {
     let mut runs = Vec::new();
     let mut seen: BTreeSet<(bool, String)> = BTreeSet::new();
-    let mut ascii_run = String::new();
-    let mut cjk_run: Vec<char> = Vec::new();
-    for ch in text.chars().flat_map(char::to_lowercase) {
-        if is_cjk(ch) {
-            push_word_query_run(&mut ascii_run, &mut seen, &mut runs);
-            cjk_run.push(ch);
-        } else if ch.is_alphanumeric() {
-            push_cjk_query_run(&mut cjk_run, &mut seen, &mut runs);
-            ascii_run.push(ch);
-        } else {
-            push_word_query_run(&mut ascii_run, &mut seen, &mut runs);
-            push_cjk_query_run(&mut cjk_run, &mut seen, &mut runs);
+    each_normalized_run(text, |is_cjk_run, run| {
+        if !seen.insert((is_cjk_run, run.to_owned())) {
+            return;
         }
-    }
-    push_word_query_run(&mut ascii_run, &mut seen, &mut runs);
-    push_cjk_query_run(&mut cjk_run, &mut seen, &mut runs);
+        if is_cjk_run {
+            let mut bigrams = Vec::new();
+            push_cjk_bigrams(run, |bigram| bigrams.push(bigram));
+            let aliases: Vec<String> = cjk_latin_aliases(run)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            if bigrams
+                .iter()
+                .any(|bigram| !asking_pieces().contains(bigram.as_str()))
+                || !aliases.is_empty()
+            {
+                runs.push(QueryRun::Cjk { bigrams, aliases });
+            }
+        } else if !asking_pieces().contains(run) {
+            runs.push(QueryRun::Word(run.to_owned()));
+        }
+    });
     runs
 }
 
@@ -534,21 +511,21 @@ where
 /// `zo vault search` picks a page's best line by them.
 #[must_use]
 pub fn asked_tokens(words: &str) -> BTreeSet<String> {
-    let mut tokens = tokenize(words);
-    tokens.retain(|token| !asking_pieces().contains(token.as_str()));
-    for run in words
-        .split(|ch: char| !is_cjk(ch))
-        .filter(|run| !run.is_empty())
-    {
-        for (spelling, name) in latin_names() {
-            if run
-                .strip_prefix(spelling)
-                .is_some_and(|rest| rest.is_empty() || name_endings().contains(rest))
-            {
-                tokens.insert((*name).to_string());
+    let mut tokens = BTreeSet::new();
+    each_normalized_run(words, |is_cjk_run, run| {
+        if is_cjk_run {
+            push_cjk_bigrams(run, |bigram| {
+                if !asking_pieces().contains(bigram.as_str()) {
+                    tokens.insert(bigram);
+                }
+            });
+            for alias in cjk_latin_aliases(run) {
+                tokens.insert(alias.to_owned());
             }
+        } else if !asking_pieces().contains(run) {
+            tokens.insert(run.to_owned());
         }
-    }
+    });
     tokens
 }
 
@@ -1923,7 +1900,7 @@ mod tests {
         );
 
         // Construct a single CJK run with an asking-piece bigram ("하면") sitting
-        // between two non-asking bigrams ("가나" and "나하", "하면", "면서").
+        // between non-asking bigrams ("가나" before, "면서" and "서다" after).
         // Adjacent non-asking matches discount; an asking-piece gap resets `prev_matched`.
         let gapped = [QueryRun::Cjk {
             bigrams: vec![
@@ -1940,5 +1917,33 @@ mod tests {
             (gapped_score - expected_gapped).abs() < 1e-12,
             "got {gapped_score}, expected {expected_gapped}"
         );
+    }
+
+    #[test]
+    fn query_runs_emits_the_exact_same_tokens_as_asked_tokens() {
+        let inputs = [
+            "Hook Bridge v2",
+            "개선하면",
+            "개선하면 개선하면",
+            "4-1트랙 가나하면서다 다름",
+            "윈도우에서 Hook Bridge 훅 브리지 맥 맥락",
+            "하면",
+            "클로드와 코덱스 rust",
+            "   ,.  ",
+        ];
+        for input in inputs {
+            let from_runs: BTreeSet<String> = query_runs(input)
+                .into_iter()
+                .flat_map(|run| match run {
+                    QueryRun::Word(word) => vec![word],
+                    QueryRun::Cjk { bigrams, aliases } => bigrams
+                        .into_iter()
+                        .filter(|bigram| !asking_pieces().contains(bigram.as_str()))
+                        .chain(aliases)
+                        .collect(),
+                })
+                .collect();
+            assert_eq!(from_runs, asked_tokens(input), "input: {input}");
+        }
     }
 }

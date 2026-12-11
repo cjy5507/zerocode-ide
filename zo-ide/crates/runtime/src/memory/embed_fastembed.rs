@@ -102,9 +102,12 @@ impl DenseMemoryRetriever {
     }
 }
 
-/// Minimum cosine similarity for a dense embedding hit. A positive floor is
-/// required so orthogonal, opposite, or noise vectors are not emitted as top-k
-/// hits and promoted by RRF rank-only scoring.
+/// Minimum cosine similarity for a dense embedding hit.
+///
+/// Acts as a conservative positive floor that filters non-finite, opposite,
+/// orthogonal, and near-zero vectors before RRF rank-only promotion without
+/// risking rejection of cross-lingual or synonym matches across embedding
+/// models (mirrors OpenClaw `minScore` / Mem0 `threshold`).
 pub(crate) const MIN_DENSE_COSINE_SIMILARITY: f32 = 0.25;
 
 impl MemoryRetriever for DenseMemoryRetriever {

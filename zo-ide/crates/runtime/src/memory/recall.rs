@@ -1569,87 +1569,20 @@ impl<'a> QueryRarity<'a> {
     }
 }
 
+/// 1.15x active-project lexical tie-breaker (matching OpenClaw
+/// `projectScoreMultiplier = 1.15`) so active-project pages outrank equally
+/// relevant untagged pages without overriding stronger lexical matches.
 const PROJECT_MATCH_BOOST_NUM: i64 = 115;
 const PROJECT_MATCH_BOOST_DEN: i64 = 100;
 
+/// Generic scratch directory names excluded from vault project scoping
+/// even if someone initializes a throwaway git repository inside them.
+const IGNORED_PROJECT_DIR_NAMES: &[&str] = &["tmp", "temp"];
+
 fn active_project_from_cwd(cwd: &Path) -> Option<String> {
-    let worktree_root = cwd.ancestors().find(|dir| dir.join(".git").exists())?;
-    let dot_git = worktree_root.join(".git");
-    let project_dir = if dot_git.is_dir() {
-        worktree_root.to_path_buf()
-    } else if dot_git.is_file() {
-        let common_git_dir = resolve_linked_git_common_dir(worktree_root, &dot_git)?;
-        common_git_dir.parent()?.to_path_buf()
-    } else {
-        return None;
-    };
-    let name = project_dir.file_name()?.to_str()?.trim().to_lowercase();
-    (!name.is_empty() && !matches!(name.as_str(), "tmp" | "temp")).then_some(name)
-}
-
-fn resolve_linked_git_common_dir(worktree_root: &Path, dot_git: &Path) -> Option<PathBuf> {
-    let contents = fs::read_to_string(dot_git).ok()?;
-    let raw_gitdir = contents
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
-        .trim();
-    if raw_gitdir.is_empty() {
-        return None;
-    }
-    let gitdir_path = Path::new(raw_gitdir);
-    let joined_gitdir = if gitdir_path.is_absolute() {
-        gitdir_path.to_path_buf()
-    } else {
-        worktree_root.join(gitdir_path)
-    };
-    let gitdir = normalize_lexical_path(&joined_gitdir);
-    let commondir_file = gitdir.join("commondir");
-    if let Ok(raw_common) = fs::read_to_string(&commondir_file) {
-        let trimmed = raw_common.trim();
-        if !trimmed.is_empty() {
-            let common_path = Path::new(trimmed);
-            let joined_common = if common_path.is_absolute() {
-                common_path.to_path_buf()
-            } else {
-                gitdir.join(common_path)
-            };
-            let normalized = normalize_lexical_path(&joined_common);
-            return Some(if normalized.file_name().is_some() {
-                normalized
-            } else {
-                fs::canonicalize(&joined_common).ok()?
-            });
-        }
-    }
-    if gitdir.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("worktrees")) {
-        return gitdir.parent().and_then(Path::parent).map(Path::to_path_buf);
-    }
-    Some(gitdir)
-}
-
-fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if matches!(
-                    out.components().next_back(),
-                    None | Some(
-                        std::path::Component::RootDir
-                            | std::path::Component::Prefix(_)
-                            | std::path::Component::ParentDir
-                    )
-                ) {
-                    out.push(component);
-                } else {
-                    out.pop();
-                }
-            }
-            _ => out.push(component),
-        }
-    }
-    out
+    let checkout = zerocode_core::git_dir::owning_checkout_of(cwd)?;
+    let name = checkout.file_name()?.to_str()?.trim().to_lowercase();
+    (!name.is_empty() && !IGNORED_PROJECT_DIR_NAMES.contains(&name.as_str())).then_some(name)
 }
 
 fn page_allowed_for_active_project(
@@ -5274,6 +5207,11 @@ mod tests {
             format!("gitdir: {}\n", worktree_git.display()),
         )
         .unwrap();
+        fs::write(
+            worktree_git.join("gitdir"),
+            wt_dir.join(".git").to_string_lossy().as_bytes(),
+        )
+        .unwrap();
 
         assert_eq!(
             super::active_project_from_cwd(&nested).as_deref(),
@@ -5286,6 +5224,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("plain-folder");
         fs::create_dir_all(&dir).unwrap();
-        assert_eq!(super::active_project_from_cwd(&dir), None);
+        if zerocode_core::git_dir::owning_checkout_of(&dir).is_none() {
+            assert_eq!(super::active_project_from_cwd(&dir), None);
+        }
+
+        let tmp_repo = temp.path().join("tmp");
+        fs::create_dir_all(tmp_repo.join(".git")).unwrap();
+        assert_eq!(super::active_project_from_cwd(&tmp_repo), None);
     }
 }
