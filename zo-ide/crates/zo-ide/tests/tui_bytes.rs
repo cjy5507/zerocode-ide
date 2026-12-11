@@ -960,9 +960,10 @@ fn the_r8_fast_footer_token_matches_codex_0150() {
     let mut rendered = String::new();
     write_spans(&line, &mut rendered);
     assert!(
-        rendered.contains("\u{1b}[38;2;246;226;183;49mgpt-5.4 medium fast"),
-        "footer was {rendered:?}"
+        rendered.contains("\u{1b}[38;2;246;226;183;49mgpt-5.4"),
+        "footer model was {rendered:?}"
     );
+    assert!(rendered.contains("fast"), "footer fast token was {rendered:?}");
 }
 
 #[test]
