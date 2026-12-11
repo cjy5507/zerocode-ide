@@ -869,7 +869,10 @@ impl BrowserPane {
             };
             let seen = look(&pane);
             pane.fail_pending("Chromium pane was closed");
-            take_down(&mut pane.browser)?;
+            take_down(&mut Going {
+                app: &pane.app,
+                browser: &pane.browser,
+            })?;
             Ok(seen)
         })
     }
@@ -895,34 +898,36 @@ impl BrowserPane {
     }
 }
 
-/// The two native moves that take a Chromium pane down (t-175865); the tests
+/// The native moves that take a Chromium pane down (t-175865); the tests
 /// stand a fake here to pin their order ([`take_down`]).
 trait TakeDown {
+    /// Give the keyboard back to the window, if the pane's view holds it.
+    fn hand_keys_back(&mut self);
     /// Hide the pane's view.
     fn hide(&mut self) -> Result<(), String>;
     /// Ask Chromium to close the browser.
     fn close(&mut self) -> Result<(), String>;
 }
 
-impl TakeDown for Browser {
+/// A pane's browser on its way down, and the app whose window takes the keys
+/// back.
+struct Going<'a> {
+    app: &'a AppHandle,
+    browser: &'a Browser,
+}
+
+impl TakeDown for Going<'_> {
+    fn hand_keys_back(&mut self) {
+        return_keys(self.app, self.browser);
+    }
+
     fn hide(&mut self) -> Result<(), String> {
-        let view = self
-            .host()
-            .ok_or_else(|| "Chromium browser host is unavailable".to_string())?
-            .window_handle();
-        if view.is_null() {
-            return Err("Chromium NSView is unavailable".to_string());
-        }
-        // SAFETY: CEF calls and runs pane operations on its UI thread, which
-        // is the main thread, and a live browser's view is live.
-        unsafe {
-            let _: () = objc2::msg_send![view.cast::<objc2::runtime::AnyObject>(), setHidden: true];
-        }
-        Ok(())
+        set_browser_hidden(self.browser, true)
     }
 
     fn close(&mut self) -> Result<(), String> {
-        self.host()
+        self.browser
+            .host()
             .ok_or_else(|| "Chromium browser host is unavailable".to_string())?
             .close_browser(1);
         Ok(())
@@ -1391,24 +1396,45 @@ impl NativePane {
     }
 
     fn set_hidden(&self, hidden: bool) -> Result<(), String> {
-        let view = self.native_view()?;
-        unsafe {
-            let _: () = objc2::msg_send![view, setHidden: hidden];
-        }
-        Ok(())
+        set_browser_hidden(&self.browser, hidden)
     }
 
     fn native_view(&self) -> Result<*mut objc2::runtime::AnyObject, String> {
-        let handle = self
-            .browser
-            .host()
-            .ok_or_else(|| "Chromium browser host is unavailable".to_string())?
-            .window_handle();
-        if handle.is_null() {
-            Err("Chromium NSView is unavailable".to_string())
-        } else {
-            Ok(handle.cast())
-        }
+        browser_view(&self.browser)
+    }
+}
+
+/// A browser's NSView, while Chromium has one.
+fn browser_view(browser: &Browser) -> Result<*mut objc2::runtime::AnyObject, String> {
+    let handle = browser
+        .host()
+        .ok_or_else(|| "Chromium browser host is unavailable".to_string())?
+        .window_handle();
+    if handle.is_null() {
+        Err("Chromium NSView is unavailable".to_string())
+    } else {
+        Ok(handle.cast())
+    }
+}
+
+fn set_browser_hidden(browser: &Browser, hidden: bool) -> Result<(), String> {
+    let view = browser_view(browser)?;
+    // SAFETY: CEF calls and runs pane operations on its UI thread, which is
+    // the main thread, and a live browser's view is live.
+    unsafe {
+        let _: () = objc2::msg_send![view, setHidden: hidden];
+    }
+    Ok(())
+}
+
+/// Gives the keyboard back to the window when the browser's view holds it:
+/// keys left with a view that goes reach nothing until the next click.
+fn return_keys(app: &AppHandle, browser: &Browser) {
+    let owned = browser_view(browser).is_ok_and(|view| unsafe {
+        crate::browser_runtime::browser_view_owns_first_responder(view)
+    });
+    if owned && let Some(main) = app.get_webview("main") {
+        let _ = main.set_focus();
     }
 }
 
@@ -2530,7 +2556,7 @@ wrap_life_span_handler! {
                 finish_create_pane(pending.options, pending.ready, browser.clone())
             };
             if result.is_err() {
-                let _ = take_down(browser);
+                let _ = take_down(&mut Going { app: &self.inner.app, browser });
             }
             if let Err(std::sync::mpsc::SendError(Ok(pane))) = pending.created.send(result) {
                 let _ = pane.close();
@@ -2554,12 +2580,7 @@ wrap_life_span_handler! {
                 pane.fail_pending("Chromium pane was closed by its page");
                 // As the window's own close does through `hide`: the keys go back
                 // to the window, or they reach nothing until the next click.
-                let owned = pane.native_view().is_ok_and(|view| unsafe {
-                    crate::browser_runtime::browser_view_owns_first_responder(view)
-                });
-                if owned && let Some(main) = self.inner.app.get_webview("main") {
-                    let _ = main.set_focus();
-                }
+                return_keys(&self.inner.app, &pane.browser);
                 crate::cmd::browser::pane_closed_by_its_page(&self.inner.app, &self.inner.label);
             }
             // Detaching destroys the CEF host view; do it after DoClose unwinds.
@@ -3022,9 +3043,16 @@ mod tests {
     struct Down {
         moves: Vec<&'static str>,
         no_view: bool,
+        holds_keys: bool,
     }
 
     impl TakeDown for Down {
+        fn hand_keys_back(&mut self) {
+            if self.holds_keys {
+                self.moves.push("keys");
+            }
+        }
+
         fn hide(&mut self) -> Result<(), String> {
             self.moves.push("hide");
             if self.no_view {
@@ -3058,6 +3086,22 @@ mod tests {
         };
         take_down(&mut gone).unwrap();
         assert_eq!(gone.moves, ["hide", "close"]);
+    }
+
+    /// A pane taken down while its view holds the keyboard gives it back to
+    /// the window before the view goes out of sight (t-176431), as the
+    /// window's own hide and a page's close do. Without it a visible pane
+    /// whose birth failed while it held the keys took them out of sight with
+    /// it, and they reached nothing until the next click. A pane without the
+    /// keys leaves them where they are (the test above).
+    #[test]
+    fn a_pane_taken_down_with_the_keys_gives_them_back_before_it_goes_out_of_sight() {
+        let mut pane = Down {
+            holds_keys: true,
+            ..Down::default()
+        };
+        take_down(&mut pane).unwrap();
+        assert_eq!(pane.moves, ["keys", "hide", "close"]);
     }
 
     /// The pump runs on its own while a pane is being born, not only while a

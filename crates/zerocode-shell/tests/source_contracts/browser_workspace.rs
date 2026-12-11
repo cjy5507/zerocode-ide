@@ -212,9 +212,11 @@ fn managed_popups_use_one_deferred_backend_route_with_the_captured_revision() {
 
     // A page's own close hands the keys back as the window's close does.
     let closed = block_after(CEF, "fn do_close(");
+    assert!(closed.contains("return_keys(&self.inner.app, &pane.browser)"));
+    let keys = block_after(CEF, "fn return_keys(");
     assert!(
-        closed.find("browser_view_owns_first_responder").unwrap()
-            < closed.find("main.set_focus()").unwrap()
+        keys.find("browser_view_owns_first_responder").unwrap()
+            < keys.find("main.set_focus()").unwrap()
     );
 
     // A closed browser's cut download has no last word from CEF.
