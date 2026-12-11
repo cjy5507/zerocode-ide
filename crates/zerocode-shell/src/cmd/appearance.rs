@@ -720,6 +720,55 @@ pub(crate) fn set_theme(
     )
 }
 
+pub(crate) fn validate_ide_theme_selection(
+    themes_dir: &Path,
+    theme_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = theme_id else {
+        return Ok(None);
+    };
+    zerocode_core::ide_theme::validate_theme_id(raw)
+        .map_err(|error| format!("invalid IDE theme id `{raw}`: {error}"))?;
+    let report = zerocode_core::ide_theme::load_themes(themes_dir);
+    if report.themes.iter().any(|theme| theme.id == raw) {
+        Ok(Some(raw.to_string()))
+    } else {
+        Err(format!("unknown IDE theme `{raw}`"))
+    }
+}
+
+/// List built-in and user declarative IDE themes together with non-fatal load
+/// warnings from `<config_root>/themes`.
+#[tauri::command(async)]
+pub(crate) fn list_ide_themes(
+    state: State<'_, AppState>,
+) -> zerocode_core::ide_theme::ThemeLoadReport {
+    zerocode_core::ide_theme::load_themes(&state.config_root().join("themes"))
+}
+
+/// Select a declarative custom IDE theme by ID, or pass `None` to fall back
+/// to the built-in `system`/`dark`/`light` `theme` setting.
+#[tauri::command(async)]
+pub(crate) fn set_ide_theme(
+    app: AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    theme_id: Option<String>,
+) -> Result<SettingsSnapshot, String> {
+    let selected =
+        validate_ide_theme_selection(&state.config_root().join("themes"), theme_id.as_deref())?;
+    commit_setting(
+        &app,
+        &webview,
+        &state,
+        &[setting_key::CUSTOM_THEME],
+        move |settings| {
+            settings.custom_theme = selected;
+            Ok(())
+        },
+    )
+}
+
 /// Apply Orca's logarithmic UI zoom to this renderer only. Persistence is a
 /// separate field patch below, so every app-owned webview can consume the
 /// canonical snapshot through the same live path without a global window
