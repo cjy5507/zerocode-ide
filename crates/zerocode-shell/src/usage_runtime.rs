@@ -1393,6 +1393,7 @@ pub(super) fn note_pane_account(state: &AppState, term: TermId, env: &[(String, 
             state.pane_accounts().remove(&term);
         }
     }
+    crate::live_account_switch::note_launched_pane_account(state, term, env);
 }
 
 /// The account environment a launch of `agent` gets.
@@ -2774,6 +2775,7 @@ fn compute_antigravity_plan(
 }
 
 pub(super) fn antigravity_account_usage_report(
+    app: &AppHandle,
     state: &State<'_, AppState>,
     force: bool,
     on_switched: impl FnOnce(),
@@ -2793,13 +2795,18 @@ pub(super) fn antigravity_account_usage_report(
     if usage_enabled
         && mode == zerocode_core::account_autoswitch::AutoSwitchMode::Auto
         && let zerocode_core::account_autoswitch::Decision::Switch { ref to, .. } = plan.decision
-        && antigravity_accounts::select_account(config_root, to).is_ok()
+        && let Ok(selected) = antigravity_accounts::select_account(config_root, to)
     {
         *antigravity_last_switch()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now_ms, to.clone()));
         remember_antigravity_pick(local_data_root, None);
         clear_antigravity_usage_cache(local_data_root);
+        crate::live_account_switch::on_account_switched(
+            app,
+            zerocode_core::live_account_switch::LiveProvider::Google,
+            Some(selected.label().as_str()),
+        );
         let refreshed = compute_antigravity_plan(config_root, local_data_root, mode, now_ms);
         plan = refreshed.0;
         accounts = refreshed.1;
@@ -2816,6 +2823,7 @@ pub(super) fn antigravity_account_usage_report(
 }
 
 pub(super) fn apply_antigravity_account_switch(
+    app: &AppHandle,
     state: &State<'_, AppState>,
     token: &str,
     on_switched: impl FnOnce(),
@@ -2832,13 +2840,20 @@ pub(super) fn apply_antigravity_account_switch(
     let zerocode_core::account_autoswitch::Decision::Switch { to, .. } = plan.decision else {
         return Err("지금은 전환할 Antigravity 계정이 없습니다.".to_string());
     };
-    antigravity_accounts::select_account(config_root, &to)?;
+    let selected = antigravity_accounts::select_account(config_root, &to)?;
+    let label = selected.label();
     *antigravity_last_switch()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((now_ms, to));
     remember_antigravity_pick(local_data_root, None);
     clear_antigravity_usage_cache(local_data_root);
-    let report = antigravity_account_usage_report(state, settings.antigravity_usage_enabled, || {});
+    crate::live_account_switch::on_account_switched(
+        app,
+        zerocode_core::live_account_switch::LiveProvider::Google,
+        Some(label.as_str()),
+    );
+    let report =
+        antigravity_account_usage_report(app, state, settings.antigravity_usage_enabled, || {});
     on_switched();
     Ok(report)
 }

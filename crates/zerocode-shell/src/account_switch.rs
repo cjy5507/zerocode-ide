@@ -402,7 +402,7 @@ pub(crate) fn pane_tuning(host: &dyn Host, term: u32) -> Option<PaneTuning> {
 /// tail no longer holds the newest word (a long tool output after it), or
 /// a CLI that never wrote one, leaves the pane where it is, and the answer
 /// says which part.
-fn known_tuning(tuning: &PaneTuning) -> Result<(String, String, String), String> {
+pub(crate) fn known_tuning(tuning: &PaneTuning) -> Result<(String, String, String), String> {
     let known = |held: &Option<String>| {
         held.as_deref()
             .map(str::trim)
@@ -464,7 +464,7 @@ fn relaunch_model(row: Option<&str>, pane: &str) -> String {
 /// `default`, and a launch somebody edited by hand says nothing a mode
 /// could be compared with. The pane's mode is always a word its transcript
 /// said ([`known_tuning`]).
-fn relaunch_keeps_permission(
+pub(crate) fn relaunch_keeps_permission(
     pane_mode: &str,
     overrides: &[(String, LaunchOverride)],
 ) -> Result<(), String> {

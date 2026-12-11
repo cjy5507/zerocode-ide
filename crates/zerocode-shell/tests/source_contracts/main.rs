@@ -27493,7 +27493,7 @@ mod tests {
                 "person_switched(app, None)",
             ),
             (
-                "pub(crate) fn select_codex_account(",
+                "pub(crate) async fn select_codex_account(",
                 "announce_account_switch(&state, zerocode_core::account::Provider::OpenAi)",
             ),
             (

@@ -159,6 +159,7 @@ mod landing_watch_sweep;
 mod last_status;
 mod launch_budget_door;
 mod library_runtime;
+mod live_account_switch;
 mod low_memory;
 mod model_connection_checks;
 #[path = "model_connections.rs"]

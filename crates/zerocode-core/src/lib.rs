@@ -90,6 +90,7 @@ pub mod launch_limits;
 pub mod library;
 pub mod line;
 pub mod linear;
+pub mod live_account_switch;
 pub mod live_hook_turns;
 pub mod localhost_label;
 pub mod login_renewal;

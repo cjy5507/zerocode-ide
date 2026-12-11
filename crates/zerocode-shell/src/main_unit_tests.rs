@@ -43976,3 +43976,269 @@ mod wire_switch_tests {
         assert_eq!(stopped, vec![10]);
     }
 }
+
+mod live_account_switch_tests {
+    use super::*;
+    use crate::live_account_switch::{
+        MAX_PENDING_SWITCHES, PendingSwitch, codex_home_matches_target, enter_relaunch_or_queue,
+        on_pane_closed, pending_count, pending_switch_for, queue_pending_switch,
+        queue_pending_switch_in,
+    };
+    use zerocode_core::live_account_switch::LiveProvider;
+    use zerocode_core::{AgentKind, ProviderSession, SessionKey};
+
+    #[test]
+    fn pending_queue_is_bounded_and_evicts_oldest() {
+        let mut map: HashMap<TermId, PendingSwitch> = HashMap::new();
+        for idx in 0..(MAX_PENDING_SWITCHES + 25) {
+            let term = (idx as TermId) + 1;
+            queue_pending_switch_in(
+                &mut map,
+                term,
+                LiveProvider::Anthropic,
+                AgentKind::Claude,
+                Some(format!("acct-{idx}")),
+                (idx as u64) + 1,
+            );
+            assert!(map.len() <= MAX_PENDING_SWITCHES);
+        }
+        assert_eq!(map.len(), MAX_PENDING_SWITCHES);
+        assert!(!map.contains_key(&1), "oldest entry should be evicted");
+        assert!(
+            map.contains_key(&((MAX_PENDING_SWITCHES + 25) as TermId)),
+            "newest entry should be retained"
+        );
+    }
+
+    #[test]
+    fn reswitch_replaces_pending_target_for_same_pane_and_close_clears_it() {
+        let term: TermId = 9_800_001;
+        on_pane_closed(term);
+        let before = pending_count();
+
+        queue_pending_switch(
+            term,
+            LiveProvider::OpenAi,
+            AgentKind::Codex,
+            Some("codex-a"),
+        );
+        assert_eq!(
+            pending_switch_for(term).and_then(|entry| entry.target_account),
+            Some("codex-a".to_string())
+        );
+
+        queue_pending_switch(term, LiveProvider::OpenAi, AgentKind::Codex, None);
+        assert_eq!(pending_count(), before + 1);
+        assert_eq!(
+            pending_switch_for(term).and_then(|entry| entry.target_account),
+            None,
+            "newer switch must replace older pending target rather than queueing twice"
+        );
+
+        on_pane_closed(term);
+        assert!(pending_switch_for(term).is_none());
+        assert_eq!(pending_count(), before);
+    }
+
+    #[test]
+    fn account_switch_callers_and_pane_lifecycle_hooks_are_wired() {
+        let usage_cmd = include_str!("cmd/usage.rs");
+        for fn_sig in [
+            "pub(crate) async fn select_antigravity_account(",
+            "pub(crate) async fn select_codex_account(",
+            "async fn person_switched(",
+        ] {
+            let body = block_after(usage_cmd, fn_sig);
+            assert!(
+                body.contains("live_account_switch::on_account_switched("),
+                "{fn_sig} must notify live_account_switch::on_account_switched:\n{body}"
+            );
+        }
+
+        let usage_rt = include_str!("usage_runtime.rs");
+        let apply_agy = block_after(usage_rt, "pub(super) fn apply_antigravity_account_switch(");
+        assert!(
+            apply_agy.contains("live_account_switch::on_account_switched("),
+            "apply_antigravity_account_switch must notify live_account_switch::on_account_switched"
+        );
+
+        let pane_rt = include_str!("pane_runtime.rs");
+        let note_state = block_after(pane_rt, "pub(super) fn note_pane_state(");
+        assert!(
+            note_state.contains("live_account_switch::on_pane_turn_finished("),
+            "note_pane_state must notify live_account_switch::on_pane_turn_finished"
+        );
+
+        let shell_rt = include_str!("shell_runtime.rs");
+        let forget_pane = block_after(shell_rt, "pub(super) fn forget_term_state(");
+        assert!(
+            forget_pane.contains("live_account_switch::on_pane_closed("),
+            "forget_term_state must clear live_account_switch state on pane close"
+        );
+    }
+
+    #[test]
+    fn live_switch_enforces_worker_permission_retirement_and_wire_safety_contracts() {
+        let live_src = include_str!("live_account_switch.rs");
+        assert!(
+            live_src.contains("use crate::{ShellStateExt as _, TermId};")
+                || live_src.contains("use crate::ShellStateExt as _;"),
+            "live_account_switch.rs must import ShellStateExt"
+        );
+        assert!(
+            live_src.contains("seated_live_workers_read()")
+                && !live_src.contains("seated_live_workers()"),
+            "live_account_switch.rs must fail closed on seated_live_workers_read()"
+        );
+        assert!(
+            live_src.contains("relaunch_keeps_permission(")
+                && live_src.contains("known_tuning(")
+                && live_src.contains("cmd::board::resume_command(")
+                && live_src.contains("ResumeDoor::for_live_relaunch("),
+            "live_account_switch.rs must reuse permission/tuning/resume/door helpers"
+        );
+        assert!(
+            live_src.contains("Protocol::ClaudeStream") && !live_src.contains("\"claude-stream\""),
+            "live_account_switch.rs must use Protocol::ClaudeStream rather than a string literal"
+        );
+        assert!(
+            live_src.contains("codex_home_matches_target(")
+                && live_src.contains("codex-home-differs"),
+            "live_account_switch.rs must skip Codex panes whose CODEX_HOME differs from target"
+        );
+        let once_body = block_after(live_src, "fn relaunch_pane_once(");
+        let input_recheck_idx = once_body
+            .find("human_input::line_of(term)")
+            .expect("relaunch_pane_once must re-check human_input::line_of");
+        let remove_term_idx = once_body
+            .find("state.terminals().remove(&term)")
+            .expect("relaunch_pane_once must remove old terminal");
+        assert!(
+            input_recheck_idx < remove_term_idx,
+            "human_input::line_of must be checked before removing old terminal"
+        );
+        assert!(
+            live_src.contains("forget_term_state(")
+                && live_src.contains("announce_retired_terminal("),
+            "live_account_switch.rs must retire failed relaunches cleanly"
+        );
+
+        let usage_rt = include_str!("usage_runtime.rs");
+        let auto_report = block_after(usage_rt, "pub(super) fn antigravity_account_usage_report(");
+        assert!(
+            auto_report.contains("live_account_switch::on_account_switched(")
+                && !auto_report.contains("announce_google_login("),
+            "Google auto-switch must route through live_account_switch::on_account_switched"
+        );
+
+        let wire_src = include_str!("wire_runtime.rs");
+        let pending_body = block_after(wire_src, "pub(crate) fn pending_account_switch_for(");
+        let pending_idx = pending_body
+            .find("pending_switches.load(")
+            .expect("pending_switches fast-path check");
+        let running_idx = pending_body
+            .find("session.running()")
+            .expect("session.running() check");
+        assert!(
+            pending_idx < running_idx,
+            "pending_account_switch_for must check pending_switches before running()"
+        );
+        let reload_body = block_after(wire_src, "pub(crate) fn reload_claude_session(");
+        assert!(
+            reload_body.contains("state.switching = true")
+                && reload_body.contains("spawn_and_handshake_wire(")
+                && reload_body.contains("apply_mode("),
+            "reload_claude_session must guard switching, reuse spawn_and_handshake_wire, and reapply mode"
+        );
+    }
+
+    #[test]
+    fn codex_live_switch_checks_codex_home_match() {
+        let system_home = PathBuf::from("/Users/dev/.codex");
+        let runtime_home = PathBuf::from("/Users/dev/zerocode/codex/runtime");
+        let session_id = "019a1111-2222-7333-8444-555566667777";
+        let codex_session = |home: &Path| ProviderSession {
+            key: SessionKey::SessionId,
+            id: session_id.to_string(),
+            transcript_path: Some(
+                home.join("sessions/2026/12/11")
+                    .join(format!("rollout-2026-12-11T10-00-00-{session_id}.jsonl"))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        };
+        let system_session = codex_session(&system_home);
+        let managed_session = codex_session(&runtime_home);
+        let managed_env = vec![(
+            zerocode_core::codex_account::HOME_VAR.to_string(),
+            runtime_home.to_string_lossy().into_owned(),
+        )];
+        let system_env: Vec<(String, String)> = Vec::new();
+
+        // Managed -> managed shares the runtime CODEX_HOME: allowed.
+        assert!(codex_home_matches_target(
+            &managed_session,
+            &managed_env,
+            Some(&system_home),
+        ));
+        // System -> system shares ~/.codex: allowed.
+        assert!(codex_home_matches_target(
+            &system_session,
+            &system_env,
+            Some(&system_home),
+        ));
+        // System ~/.codex -> managed runtime home differs: skipped cleanly.
+        assert!(!codex_home_matches_target(
+            &system_session,
+            &managed_env,
+            Some(&system_home),
+        ));
+        // Managed runtime home -> system ~/.codex differs: skipped cleanly.
+        assert!(!codex_home_matches_target(
+            &managed_session,
+            &system_env,
+            Some(&system_home),
+        ));
+    }
+
+    #[test]
+    fn in_flight_relaunch_queues_newer_switch_instead_of_dropping() {
+        let term: TermId = 9_800_002;
+        on_pane_closed(term);
+
+        let guard = enter_relaunch_or_queue(
+            term,
+            LiveProvider::Anthropic,
+            AgentKind::Claude,
+            Some("acct-b"),
+        )
+        .expect("first switch should hold in-flight guard");
+
+        assert!(
+            enter_relaunch_or_queue(
+                term,
+                LiveProvider::Anthropic,
+                AgentKind::Claude,
+                Some("acct-c"),
+            )
+            .is_none(),
+            "concurrent switch while in-flight must not start a second relaunch"
+        );
+        assert_eq!(
+            pending_switch_for(term).and_then(|entry| entry.target_account),
+            Some("acct-c".to_string()),
+            "concurrent switch while in-flight must be queued rather than dropped"
+        );
+
+        drop(guard);
+        let resumed = enter_relaunch_or_queue(
+            term,
+            LiveProvider::Anthropic,
+            AgentKind::Claude,
+            Some("acct-c"),
+        );
+        assert!(resumed.is_some(), "dropping guard must release the slot");
+        drop(resumed);
+        on_pane_closed(term);
+    }
+}

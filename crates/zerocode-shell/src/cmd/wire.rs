@@ -465,7 +465,7 @@ pub(crate) fn transcript_in_store_of(transcript: &Path, cwd: &Path) -> bool {
 /// them as flags, Claude's stream-json; app-server (Codex) takes its model per
 /// turn (`wire_set_model`) and names no effort at its start, so asking it for
 /// either is refused rather than dropped. Neither, and there are no words.
-fn wire_tuning(
+pub(crate) fn wire_tuning(
     agent: &str,
     model: Option<&str>,
     effort: Option<&str>,
@@ -483,6 +483,35 @@ fn wire_tuning(
         ));
     }
     zerocode_core::orchestration::tuning_words(agent, model, effort)
+}
+
+pub(crate) fn wire_binary(agent: &str) -> Result<std::path::PathBuf, String> {
+    let found = scm_runtime::detected_agents(false)
+        .into_iter()
+        .find(|row| row.id == agent)
+        .ok_or_else(|| format!("{agent} is not in the catalog"))?;
+    let name = found
+        .found_as
+        .ok_or_else(|| format!("{} is not installed here", found.name))?;
+    let path = shell_path::launch_path();
+    zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
+        .ok_or_else(|| format!("{name} is not on the shell's PATH"))
+}
+
+pub(crate) fn wire_news(app: &AppHandle) -> wire_runtime::WireNews {
+    let page = app.clone();
+    let app = app.clone();
+    wire_runtime::WireNews {
+        changed: Box::new(move |id| {
+            let _ = page.emit("wire:update", WireUpdate { id });
+            crate::live_account_switch::on_wire_settled(&page, id);
+        }),
+        // The tool calls the session said, on the road every pane's
+        // travel — the file tree hears a wire session's writes (t-31715).
+        acted: Box::new(move |id, activities| {
+            pane_runtime::note_wire_activities(&app, id, activities);
+        }),
+    }
 }
 
 fn stand_wire(
@@ -514,21 +543,13 @@ fn stand_wire(
     {
         return Err(reason.into());
     }
-    let found = scm_runtime::detected_agents(false)
-        .into_iter()
-        .find(|row| row.id == agent)
-        .ok_or_else(|| format!("{agent} is not in the catalog"))?;
-    let name = found
-        .found_as
-        .ok_or_else(|| format!("{} is not installed here", found.name))?;
-    let path = shell_path::launch_path();
-    let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
-        .ok_or_else(|| format!("{name} is not on the shell's PATH"))?;
+    let binary = wire_binary(agent)?;
     // Which account it runs as — the door every launch of this agent takes.
     let launch_env = account_env_for(state.config_root(), agent)?;
-    let page = app.clone();
-    let app = app.clone();
-    state.shell_runtime().wires.start(
+    let launched_account = zerocode_core::AgentKind::from_slug(agent).and_then(|kind| {
+        crate::live_account_switch::resolved_account_for_env(state.config_root(), kind, &launch_env)
+    });
+    let session = state.shell_runtime().wires.start(
         agent,
         &binary,
         Path::new(cwd),
@@ -537,17 +558,13 @@ fn stand_wire(
         from_pane,
         tuning,
         &launch_env,
-        wire_runtime::WireNews {
-            changed: Box::new(move |id| {
-                let _ = page.emit("wire:update", WireUpdate { id });
-            }),
-            // The tool calls the session said, on the road every pane's
-            // travel — the file tree hears a wire session's writes (t-31715).
-            acted: Box::new(move |id, activities| {
-                pane_runtime::note_wire_activities(&app, id, activities);
-            }),
-        },
-    )
+        wire_news(app),
+    )?;
+    state
+        .shell_runtime()
+        .wires
+        .set_account(session.id, launched_account);
+    Ok(session)
 }
 
 /// Why a conversation is not continued on a wire (152): another live pane,
