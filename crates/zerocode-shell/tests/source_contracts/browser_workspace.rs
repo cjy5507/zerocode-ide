@@ -560,10 +560,13 @@ fn only_a_refusal_before_dispatch_is_known_to_have_no_effect() {
         );
     }
     let fill = arm(dispatch, "(\"fill\", _) =>", "(\"screenshot\", _) =>");
-    assert!(fill.contains("page_refused(&label, words)"));
+    assert!(fill.contains("fill_answer(dispatched, &label, &report)"));
+    let fill_answer = block_after(RUNTIME, "fn fill_answer(");
+    assert!(fill_answer.contains("Dispatch::Completed"));
+    assert!(fill_answer.contains("page_refused(label, words)"));
     // A form other than the one read is the executor's own refusal, unsent
     // (t-66200): the arm infers nothing from the report.
-    assert!(!fill.contains("report.stale"));
+    assert!(!fill_answer.contains("report.stale"));
     let usage = &dispatch[dispatch.rfind("_ => ").unwrap()..];
     assert!(usage.starts_with("_ => refused_unsent("));
     assert!(usage.contains("zerocode_core::agent_browser::usage()"));
