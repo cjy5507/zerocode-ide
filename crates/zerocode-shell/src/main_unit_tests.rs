@@ -43786,3 +43786,81 @@ mod bots_providers {
         rt.finish_relay_window(&info.id, admission.generation);
     }
 }
+
+mod scm_git_blame_tests {
+    use super::*;
+    use crate::cmd::scm::git_blame_for_file;
+    use zerocode_core::git_blame::GitBlameResult;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = crate::proc::quiet_command("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[test]
+    fn git_blame_reads_commits_hits_cache_and_detects_unchanged_head() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.name", "Hana"]);
+        git(repo.path(), &["config", "user.email", "hana@example.com"]);
+        git(repo.path(), &["config", "commit.gpgsign", "false"]);
+
+        std::fs::create_dir_all(repo.path().join("src")).expect("mkdir");
+        std::fs::write(repo.path().join("src/lib.rs"), "line 1\nline 2\n").expect("write");
+        git(repo.path(), &["add", "src/lib.rs"]);
+        git(repo.path(), &["commit", "-q", "-m", "Initial commit"]);
+
+        let first = git_blame_for_file(repo.path(), "src/lib.rs", None).expect("first blame");
+        let GitBlameResult::Ready { data } = first else {
+            panic!("expected Ready, got {first:?}");
+        };
+        assert_eq!(data.commits.len(), 1);
+        assert_eq!(data.commits[0].author, "Hana");
+        assert_eq!(data.commits[0].summary, "Initial commit");
+        assert_eq!(data.line_commits, vec![Some(0), Some(0)]);
+
+        let unchanged =
+            git_blame_for_file(repo.path(), "src/lib.rs", Some(&data.head_oid)).expect("unchanged");
+        assert_eq!(unchanged, GitBlameResult::Unchanged);
+
+        let cached =
+            git_blame_for_file(repo.path(), "src/lib.rs", Some("stale-oid")).expect("cached blame");
+        assert_eq!(cached, GitBlameResult::Ready { data });
+    }
+
+    #[test]
+    fn git_blame_rejects_escape_and_marks_untracked_or_missing_unavailable() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.name", "Hana"]);
+        git(repo.path(), &["config", "user.email", "hana@example.com"]);
+        git(repo.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.path().join("tracked.txt"), "hi\n").expect("write");
+        git(repo.path(), &["add", "tracked.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "init"]);
+
+        std::fs::write(repo.path().join("untracked.txt"), "new\n").expect("write");
+
+        assert!(git_blame_for_file(repo.path(), "", None).is_err());
+        assert!(git_blame_for_file(repo.path(), "../../etc/passwd", None).is_err());
+        assert_eq!(
+            git_blame_for_file(repo.path(), "missing.txt", None).expect("missing"),
+            GitBlameResult::Unavailable
+        );
+        assert_eq!(
+            git_blame_for_file(repo.path(), "untracked.txt", None).expect("untracked"),
+            GitBlameResult::Unavailable
+        );
+    }
+}

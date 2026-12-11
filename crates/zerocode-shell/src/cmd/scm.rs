@@ -1109,3 +1109,153 @@ pub(crate) fn set_worktree_compare_base(
         .source_control_compare_base;
     Ok(resolve_source_control_compare(&here.root, &repo_root, state.settings(), mode)?.context)
 }
+
+const BLAME_CACHE_MAX: usize = 64;
+static BLAME_CACHE: std::sync::Mutex<
+    std::collections::VecDeque<(String, zerocode_core::git_blame::GitBlameData)>,
+> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn blame_cache_get(key: &str) -> Option<zerocode_core::git_blame::GitBlameData> {
+    let mut cache = BLAME_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pos = cache.iter().position(|(cached_key, _)| cached_key == key)?;
+    let entry = cache.remove(pos)?;
+    let data = entry.1.clone();
+    cache.push_back(entry);
+    Some(data)
+}
+
+fn blame_cache_put(key: String, data: zerocode_core::git_blame::GitBlameData) {
+    let mut cache = BLAME_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = cache.iter().position(|(cached_key, _)| cached_key == &key) {
+        cache.remove(pos);
+    }
+    while cache.len() >= BLAME_CACHE_MAX {
+        cache.pop_front();
+    }
+    cache.push_back((key, data));
+}
+
+pub(crate) fn git_blame_for_file(
+    root: &Path,
+    path: &str,
+    known_head_oid: Option<&str>,
+) -> Result<zerocode_core::git_blame::GitBlameResult, String> {
+    if path.trim().is_empty() {
+        return Err("파일 경로가 없습니다".to_string());
+    }
+    let canon_root = root.canonicalize().map_err(|error| error.to_string())?;
+    let asked = Path::new(path);
+    let joined = canon_root.join(asked);
+    let target = match joined.canonicalize() {
+        Ok(real) => {
+            if !real.starts_with(&canon_root) {
+                return Err("path escapes the project".to_string());
+            }
+            real
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !crate::file_tree_ops::inside_root(&canon_root, &joined) {
+                return Err("path escapes the project".to_string());
+            }
+            return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+        }
+        Err(_) => return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable),
+    };
+    if !target.is_file() {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    }
+    let Some(file_dir) = target.parent() else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+    let Some(file_name) = target.file_name().and_then(|name| name.to_str()) else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+
+    let host = Host::for_workspace(&canon_root);
+    let Ok(rev_parse_out) = host.vcs().text(
+        file_dir,
+        &[
+            "rev-parse",
+            "--git-common-dir",
+            "--show-prefix",
+            "--is-shallow-repository",
+            "--verify",
+            "--quiet",
+            "HEAD^{commit}",
+        ],
+    ) else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+
+    let mut lines = rev_parse_out.lines();
+    let Some(raw_common_dir) = lines.next().map(str::trim).filter(|dir| !dir.is_empty()) else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+    let Some(prefix) = lines.next() else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+    let Some(shallow_str) = lines.next().map(str::trim) else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+    let Some(head_oid) = lines.next().map(str::trim).filter(|oid| !oid.is_empty()) else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+
+    let common_dir_path = Path::new(raw_common_dir);
+    let common_dir = if common_dir_path.is_relative() {
+        let resolved = file_dir.join(common_dir_path);
+        resolved
+            .canonicalize()
+            .unwrap_or(resolved)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        raw_common_dir.to_string()
+    };
+    let baseline = if shallow_str == "true" {
+        format!("{head_oid}+shallow")
+    } else {
+        head_oid.to_string()
+    };
+
+    if known_head_oid == Some(baseline.as_str()) {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unchanged);
+    }
+
+    let repo_path = format!("{prefix}{file_name}");
+    let cache_key = format!("{common_dir}\0{baseline}\0{repo_path}");
+    if let Some(data) = blame_cache_get(&cache_key) {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Ready { data });
+    }
+
+    let Ok(blame_stdout) = host.vcs().text(
+        file_dir,
+        &["blame", "--incremental", "HEAD", "--", file_name],
+    ) else {
+        return Ok(zerocode_core::git_blame::GitBlameResult::Unavailable);
+    };
+    let data = zerocode_core::git_blame::parse_incremental(&blame_stdout, baseline);
+    blame_cache_put(cache_key, data.clone());
+    Ok(zerocode_core::git_blame::GitBlameResult::Ready { data })
+}
+
+#[tauri::command]
+pub(crate) async fn scm_git_blame(
+    state: State<'_, AppState>,
+    path: String,
+    known_head_oid: Option<String>,
+) -> Result<zerocode_core::git_blame::GitBlameResult, String> {
+    if path.trim().is_empty() {
+        return Err("파일 경로가 없습니다".to_string());
+    }
+    let root = state.active_root();
+    tauri::async_runtime::spawn_blocking(move || {
+        git_blame_for_file(&root, &path, known_head_oid.as_deref())
+    })
+    .await
+    .map_err(|join| join.to_string())?
+}

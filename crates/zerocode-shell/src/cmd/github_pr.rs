@@ -77,3 +77,80 @@ pub(crate) async fn github_pr_file_diff(
     .await
     .map_err(|join| GhFailure::ours(join.to_string()))?
 }
+
+/// Enable or disable auto-merge on a pull request.
+#[tauri::command]
+pub(crate) async fn github_set_pr_auto_merge(
+    state: State<'_, AppState>,
+    project: Option<String>,
+    number: Option<u64>,
+    method: Option<String>,
+    enabled: Option<bool>,
+) -> Result<(), GhFailure> {
+    let orchestrator =
+        known_project_orchestrator(state.config_root(), &project.unwrap_or_default())
+            .map_err(GhFailure::ours)?;
+    let root = orchestrator.repo_root().to_path_buf();
+    let item = number.ok_or_else(|| GhFailure::ours("작업 항목 번호가 없습니다".to_string()))?;
+    let enabled = enabled.unwrap_or(true);
+    let method = if enabled {
+        Some(
+            gh::PrMergeMethod::parse(method.as_deref().unwrap_or_default())
+                .map_err(GhFailure::ours)?,
+        )
+    } else {
+        method
+            .as_deref()
+            .filter(|word| !word.trim().is_empty())
+            .map(gh::PrMergeMethod::parse)
+            .transpose()
+            .map_err(GhFailure::ours)?
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        gh::set_pr_auto_merge(&root, item, method, enabled).map_err(|error| {
+            if let gh::GhError::Refused(ref message) = error
+                && gh::is_auto_merge_already_clean(message)
+            {
+                GhFailure {
+                    kind: "already_clean",
+                    message: message.clone(),
+                }
+            } else {
+                GhFailure::from(error)
+            }
+        })
+    })
+    .await
+    .map_err(|join| GhFailure::ours(join.to_string()))?
+}
+
+/// Submit a review (approve, request changes, or comment) on a pull request.
+#[tauri::command]
+pub(crate) async fn github_submit_pr_review(
+    state: State<'_, AppState>,
+    project: Option<String>,
+    number: Option<u64>,
+    event: Option<String>,
+    body: Option<String>,
+) -> Result<(), GhFailure> {
+    let orchestrator =
+        known_project_orchestrator(state.config_root(), &project.unwrap_or_default())
+            .map_err(GhFailure::ours)?;
+    let root = orchestrator.repo_root().to_path_buf();
+    let item = number.ok_or_else(|| GhFailure::ours("작업 항목 번호가 없습니다".to_string()))?;
+    let event =
+        gh::PrReviewEvent::parse(event.as_deref().unwrap_or_default()).map_err(GhFailure::ours)?;
+    if body.as_deref().unwrap_or_default().trim().is_empty()
+        && matches!(
+            event,
+            gh::PrReviewEvent::RequestChanges | gh::PrReviewEvent::Comment
+        )
+    {
+        return Err(GhFailure::ours("리뷰 내용을 입력해 주세요".to_string()));
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        gh::submit_pr_review(&root, item, event, body.as_deref()).map_err(GhFailure::from)
+    })
+    .await
+    .map_err(|join| GhFailure::ours(join.to_string()))?
+}
