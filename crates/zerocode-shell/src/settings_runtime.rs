@@ -2350,7 +2350,7 @@ pub(super) struct SettingsDocument {
     pub(super) theme: String,
     /// Optional declarative custom IDE theme ID (`None` uses the built-in
     /// `system`/`dark`/`light` `theme` selection).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) custom_theme: Option<String>,
     #[serde(default)]
     pub(super) ui_zoom_level: f64,
