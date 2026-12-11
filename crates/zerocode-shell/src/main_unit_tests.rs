@@ -6630,7 +6630,7 @@ mod browser_dispatch_outcome_tests {
     #[test]
     fn a_fill_with_replaced_or_unread_field_stays_uncertain_and_pauses_owned_tabs() {
         use zerocode_core::browser_form::{FillReport, FillResult, FillStatus, FormValue};
-        for status in [FillStatus::Replaced, FillStatus::Unread] {
+        for status in [FillStatus::Gone, FillStatus::Replaced, FillStatus::Unread] {
             let workspaces = owned_tabs();
             let report = FillReport {
                 results: vec![

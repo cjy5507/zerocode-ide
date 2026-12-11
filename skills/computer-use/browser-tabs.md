@@ -38,8 +38,8 @@ or one hidden, covered or disabled, a password field typed by keys, a form
 other than the one read), leaves control as it was. A mutation that was
 sent and then failed, timed out or was canceled, including the page's own
 error answer after its first event, an unreadable `eval` or `find` result
-and a `fill` where any field could not be read back (`Replaced` or
-`Unread`), pauses that tab and the owner's other writes. A `fill` whose
+and a `fill` where any written field could not be read back (`쓴 뒤 칸이 사라져 확인 불가`,
+`쓴 뒤 페이지가 다른 문서로 바뀜`, or `판이 답하지 않음`), pauses that tab and the owner's other writes. A `fill` whose
 fields were all read back still returns exit 1 with per-field lines when
 some fields did not take, while leaving control in the agent's hands. A
 `workspace_paused` refusal says who lifts the pause:

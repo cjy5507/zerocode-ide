@@ -2069,7 +2069,7 @@ const zcFillRead = (input, epoch) => {
     }
     const target = zcTarget(one.handle);
     if (target.code) {
-      out.status = target.code;
+      out.status = one.wrote && target.code === "not_found" ? "gone" : target.code;
       return out;
     }
     const now = target.record;

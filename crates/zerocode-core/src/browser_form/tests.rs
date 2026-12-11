@@ -1462,3 +1462,24 @@ fn a_button_that_opens_a_dialog_says_the_name_of_the_dialog() {
         "and any other button says nothing of one:\n{lines}"
     );
 }
+
+#[test]
+fn a_written_field_that_disappears_before_read_back_reads_gone() {
+    let status: FillStatus = serde_json::from_str("\"gone\"").expect("gone status");
+    assert_eq!(status, FillStatus::Gone);
+    assert!(!FillStatus::Gone.took());
+    assert!(!FillStatus::Gone.tries_again());
+    let pass: FillPass = serde_json::from_value(json!({
+        "results": [{ "handle": "#code", "status": "gone", "label": "Code" }],
+    }))
+    .expect("a pass with gone");
+    let bundle = vec![entry("#code", text("1234"))];
+    let mut ledger = FillLedger::new(bundle.clone());
+    ledger.record(&bundle, pass);
+    assert!(ledger.next().is_empty(), "gone is not retried");
+    let lines = fill_lines(&ledger.report());
+    assert!(
+        lines.contains("쓴 뒤 칸이 사라져 확인 불가 — fields로 다시 읽기"),
+        "{lines}"
+    );
+}

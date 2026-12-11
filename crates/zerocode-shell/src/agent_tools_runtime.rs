@@ -10890,11 +10890,12 @@ pub(super) fn fill_answer(
     report: &zerocode_core::browser_form::FillReport,
 ) -> zerocode_hookd::TeamAnswer {
     // All read-back fields leave a known outcome (`Completed`, even when some failed and
-    // `page_refused` exits 1); `Replaced` or `Unread` leaves the outcome unknown (`Uncertain`).
+    // `page_refused` exits 1); `Gone`, `Replaced`, or `Unread` leaves the outcome unknown (`Uncertain`).
     let all_read_back = !report.results.iter().any(|result| {
         matches!(
             result.status,
-            zerocode_core::browser_form::FillStatus::Replaced
+            zerocode_core::browser_form::FillStatus::Gone
+                | zerocode_core::browser_form::FillStatus::Replaced
                 | zerocode_core::browser_form::FillStatus::Unread
         )
     });

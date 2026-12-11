@@ -491,6 +491,10 @@ pub enum FillStatus {
     NotAField,
     /// The handle is no selector the page can read.
     InvalidHandle,
+    /// The field was written, then disappeared from the page before read-back
+    /// (such as an inline editor closing on save or an in-document step change),
+    /// so whether the write took cannot be confirmed.
+    Gone,
     /// The write took the page to another document: what it held is gone, and
     /// what stands now is the next read's.
     Replaced,
@@ -532,6 +536,7 @@ impl FillStatus {
             Self::TooLong => "칸이 받는 길이를 넘음",
             Self::NotAField => "칸이 아님",
             Self::InvalidHandle => "손잡이를 CSS로 읽을 수 없음",
+            Self::Gone => "쓴 뒤 칸이 사라져 확인 불가 — fields로 다시 읽기",
             Self::Replaced => "쓴 뒤 페이지가 다른 문서로 바뀜 — fields로 다시 읽기",
             Self::Unread => "판이 답하지 않음",
         }

@@ -562,10 +562,11 @@ fn only_a_refusal_before_dispatch_is_known_to_have_no_effect() {
     let fill = arm(dispatch, "(\"fill\", _) =>", "(\"screenshot\", _) =>");
     assert!(fill.contains("fill_answer(dispatched, &label, &report)"));
     let fill_answer = block_after(RUNTIME, "fn fill_answer(");
+    let gone = fill_answer.find("FillStatus::Gone").unwrap();
     let replaced = fill_answer.find("FillStatus::Replaced").unwrap();
     let unread = fill_answer.find("FillStatus::Unread").unwrap();
     let completed = fill_answer.find("Dispatch::Completed").unwrap();
-    assert!(replaced < completed && unread < completed);
+    assert!(gone < completed && replaced < completed && unread < completed);
     assert!(fill_answer.contains("page_refused(label, words)"));
     // A form other than the one read is the executor's own refusal, unsent
     // (t-66200): the arm infers nothing from the report.
