@@ -5,11 +5,11 @@
 //! when — and drops everything a pane holds besides: the full path, the
 //! command line, its environment, the agent's words and the screen.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
-use zerocode_core::ask::AskPrompt;
+use zerocode_core::ask::{AskPrompt, AskSelection};
 use zerocode_core::board::Bucket;
 
 use super::server::PaneView;
@@ -39,11 +39,57 @@ pub(crate) struct QuestionOptionView {
     pub(crate) description: Option<String>,
 }
 
-pub(crate) fn question_id(term: u32, agent: &str, prompt: &AskPrompt) -> String {
+/// Maximum byte length accepted for a phone answer's free-text `other` field.
+pub(crate) const MAX_PHONE_OTHER_BYTES: usize = 2048;
+
+/// Strictly validate phone-submitted `selections` against `prompt` before any
+/// keystrokes or text reach a terminal PTY.
+pub(crate) fn validate_phone_selections(prompt: &AskPrompt, selections: &[AskSelection]) -> bool {
+    if prompt.questions.is_empty()
+        || selections.is_empty()
+        || selections.len() > prompt.questions.len()
+    {
+        return false;
+    }
+    for (question, selection) in prompt.questions.iter().zip(selections.iter()) {
+        if !question.multi_select && selection.indices.len() > 1 {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(selection.indices.len());
+        for &idx in &selection.indices {
+            if idx >= question.options.len() || !seen.insert(idx) {
+                return false;
+            }
+        }
+        if selection.other.len() > MAX_PHONE_OTHER_BYTES
+            || selection.other.chars().any(|c| c.is_control() && c != '\n')
+        {
+            return false;
+        }
+    }
+    zerocode_core::ask::has_answer(prompt, selections)
+}
+
+pub(crate) fn waiting_since_ms(state_started_at: i64, at: i64) -> i64 {
+    if state_started_at > 0 {
+        state_started_at
+    } else {
+        at
+    }
+}
+
+pub(crate) fn question_id(
+    term: u32,
+    agent: &str,
+    prompt: &AskPrompt,
+    waiting_since_ms: i64,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(term.to_le_bytes());
     hasher.update([0]);
     hasher.update(agent.as_bytes());
+    hasher.update([0]);
+    hasher.update(waiting_since_ms.to_le_bytes());
     hasher.update([0]);
     hasher.update(serde_json::to_string(prompt).unwrap_or_default().as_bytes());
     let digest = hasher.finalize();
@@ -65,6 +111,7 @@ pub(crate) struct RawPane<'a> {
     pub(crate) worktree: Option<&'a str>,
     pub(crate) task_id: Option<&'a str>,
     pub(crate) approval: bool,
+    pub(crate) ask_from_hook: bool,
     pub(crate) ask: Option<&'a AskPrompt>,
 }
 
@@ -102,11 +149,12 @@ pub(crate) fn project(raw: &RawPane<'_>) -> Option<PaneView> {
     } else {
         name
     };
-    let question = if bucket == Bucket::Attention && !raw.approval {
+    let since_ms = waiting_since_ms(raw.state_started_at, raw.at);
+    let question = if bucket == Bucket::Attention && !raw.approval && raw.ask_from_hook {
         raw.ask
             .filter(|prompt| !prompt.questions.is_empty())
             .map(|prompt| QuestionView {
-                question_id: question_id(raw.term, raw.agent, prompt),
+                question_id: question_id(raw.term, raw.agent, prompt, since_ms),
                 questions: prompt
                     .questions
                     .iter()
@@ -139,11 +187,7 @@ pub(crate) fn project(raw: &RawPane<'_>) -> Option<PaneView> {
         } else {
             "question"
         }),
-        since_ms: if raw.state_started_at > 0 {
-            raw.state_started_at
-        } else {
-            raw.at
-        },
+        since_ms,
         question,
     })
 }
@@ -259,6 +303,7 @@ mod tests {
             worktree: Some("/srv/fixture/secret-client/checkout-a"),
             task_id: Some("t-123"),
             approval: false,
+            ask_from_hook: true,
             ask: None,
         }
     }
@@ -364,7 +409,7 @@ mod tests {
         pane.ask = Some(&prompt);
         let view = project(&pane).expect("attention");
         let q = view.question.expect("question projected");
-        assert_eq!(q.question_id, question_id(7, "claude", &prompt));
+        assert_eq!(q.question_id, question_id(7, "claude", &prompt, 40));
         assert_eq!(q.question_id.len(), 16);
         assert!(
             q.question_id
@@ -374,6 +419,14 @@ mod tests {
         assert_eq!(q.questions.len(), 1);
         assert_eq!(q.questions[0].question, "Pick one?");
         assert_eq!(q.questions[0].options[0].label, "Alpha");
+
+        let mut scraped = raw("waiting");
+        scraped.ask_from_hook = false;
+        scraped.ask = Some(&prompt);
+        assert!(
+            project(&scraped).unwrap().question.is_none(),
+            "screen-scraped menu must never project as a phone question"
+        );
 
         let mut permission = raw("waiting");
         permission.approval = true;
@@ -392,12 +445,164 @@ mod tests {
         assert!(project(&empty).unwrap().question.is_none());
 
         assert_ne!(
-            question_id(7, "claude", &prompt),
-            question_id(8, "claude", &prompt)
+            question_id(7, "claude", &prompt, 40),
+            question_id(8, "claude", &prompt, 40)
         );
         assert_ne!(
-            question_id(7, "claude", &prompt),
-            question_id(7, "codex", &prompt)
+            question_id(7, "claude", &prompt, 40),
+            question_id(7, "codex", &prompt, 40)
         );
+        assert_ne!(
+            question_id(7, "claude", &prompt, 40),
+            question_id(7, "claude", &prompt, 41),
+            "repeated identical question at a later timestamp gets a fresh id"
+        );
+    }
+
+    #[test]
+    fn phone_selection_validation_enforces_bounds_uniqueness_and_control_chars() {
+        use zerocode_core::ask::{AskOption, AskQuestion};
+
+        let single_prompt = AskPrompt {
+            questions: vec![AskQuestion {
+                question: "Pick one?".into(),
+                header: None,
+                multi_select: false,
+                options: vec![
+                    AskOption {
+                        label: "A".into(),
+                        description: None,
+                    },
+                    AskOption {
+                        label: "B".into(),
+                        description: None,
+                    },
+                ],
+            }],
+        };
+
+        assert!(validate_phone_selections(
+            &single_prompt,
+            &[AskSelection {
+                indices: vec![0],
+                other: String::new(),
+            }]
+        ));
+        assert!(validate_phone_selections(
+            &single_prompt,
+            &[AskSelection {
+                indices: Vec::new(),
+                other: "line one\nline two".into(),
+            }]
+        ));
+        assert!(validate_phone_selections(
+            &single_prompt,
+            &[AskSelection {
+                indices: Vec::new(),
+                other: "a".repeat(MAX_PHONE_OTHER_BYTES),
+            }]
+        ));
+
+        // 1) Empty or more selections than questions.
+        assert!(!validate_phone_selections(&single_prompt, &[]));
+        assert!(!validate_phone_selections(
+            &single_prompt,
+            &[
+                AskSelection {
+                    indices: vec![0],
+                    other: String::new(),
+                },
+                AskSelection {
+                    indices: vec![1],
+                    other: String::new(),
+                },
+            ]
+        ));
+        assert!(!validate_phone_selections(
+            &single_prompt,
+            &[AskSelection {
+                indices: Vec::new(),
+                other: "   ".into(),
+            }]
+        ));
+
+        // 2) Out-of-range index (including huge values that would overflow/OOM).
+        for bad_idx in [2, 4_000_000_000] {
+            assert!(
+                !validate_phone_selections(
+                    &single_prompt,
+                    &[AskSelection {
+                        indices: vec![bad_idx],
+                        other: String::new(),
+                    }]
+                ),
+                "bad index {bad_idx}"
+            );
+        }
+
+        // 3) Multiple indices on single-select question.
+        assert!(!validate_phone_selections(
+            &single_prompt,
+            &[AskSelection {
+                indices: vec![0, 1],
+                other: String::new(),
+            }]
+        ));
+
+        // 3b) Duplicate indices on multi-select question.
+        let multi_prompt = AskPrompt {
+            questions: vec![AskQuestion {
+                question: "Pick many?".into(),
+                header: None,
+                multi_select: true,
+                options: vec![
+                    AskOption {
+                        label: "A".into(),
+                        description: None,
+                    },
+                    AskOption {
+                        label: "B".into(),
+                        description: None,
+                    },
+                ],
+            }],
+        };
+        assert!(validate_phone_selections(
+            &multi_prompt,
+            &[AskSelection {
+                indices: vec![0, 1],
+                other: String::new(),
+            }]
+        ));
+        assert!(!validate_phone_selections(
+            &multi_prompt,
+            &[AskSelection {
+                indices: vec![0, 0],
+                other: String::new(),
+            }]
+        ));
+
+        // 4) Over-length `other` and control characters other than `\n`.
+        assert!(!validate_phone_selections(
+            &single_prompt,
+            &[AskSelection {
+                indices: Vec::new(),
+                other: "a".repeat(MAX_PHONE_OTHER_BYTES + 1),
+            }]
+        ));
+        for bad_other in [
+            "\x03", "\x1b[A", "\x04", "\r", "\0", "\t", "\x7f", "\u{009b}",
+        ] {
+            assert!(
+                !validate_phone_selections(
+                    &single_prompt,
+                    &[AskSelection {
+                        indices: Vec::new(),
+                        other: bad_other.into(),
+                    }]
+                ),
+                "control char should be rejected: {bad_other:?}"
+            );
+        }
     }
 }

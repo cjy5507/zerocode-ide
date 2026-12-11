@@ -228,6 +228,7 @@ pub(crate) fn pane_agents(state: State<'_, AppState>) -> Vec<PaneAgent> {
                 ask_prompt: held
                     .and_then(|one| one.ask_prompt.clone())
                     .or_else(|| screen_cards.get(term).cloned()),
+                ask_from_hook: held.is_some_and(|one| one.ask_prompt.is_some()),
                 approval: held.and_then(|one| one.approval.clone()),
                 autonomy: held.and_then(|one| one.autonomy.clone()),
                 parent: parents.get(term).copied(),
@@ -262,6 +263,7 @@ pub(crate) fn pane_agents(state: State<'_, AppState>) -> Vec<PaneAgent> {
                 listed.state = "working".to_string();
                 listed.ask = None;
                 listed.ask_prompt = None;
+                listed.ask_from_hook = false;
             }
             listed
         })

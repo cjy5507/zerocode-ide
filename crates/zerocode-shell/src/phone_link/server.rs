@@ -340,11 +340,7 @@ impl Core {
                 )
             }
             "/api/panes" => {
-                let can_answer = self
-                    .book
-                    .lock()
-                    .ok()
-                    .is_some_and(|book| book.can_answer(&device));
+                let can_answer = self.device_can_answer(&device);
                 let mut panes = window.panes();
                 if !can_answer {
                     for pane in &mut panes {
@@ -493,6 +489,13 @@ impl Core {
         Response::json(200, &json!({ "push": false }))
     }
 
+    fn device_can_answer(&self, device: &str) -> bool {
+        self.book
+            .lock()
+            .ok()
+            .is_some_and(|book| book.can_answer(device))
+    }
+
     fn answer(&self, device: &str, window: &dyn Window, request: &Request) -> Response {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -501,12 +504,7 @@ impl Core {
             question_id: String,
             selections: Vec<zerocode_core::ask::AskSelection>,
         }
-        let can_answer = self
-            .book
-            .lock()
-            .ok()
-            .is_some_and(|book| book.can_answer(device));
-        if !can_answer {
+        if !self.device_can_answer(device) {
             return Response::error(403, "read-only");
         }
         let Ok(req) = serde_json::from_slice::<AnswerRequest>(&request.body) else {
@@ -1556,5 +1554,116 @@ mod tests {
                 .map(|q| q.question_id.as_str()),
             Some("2222222222222222")
         );
+    }
+
+    #[test]
+    fn invalid_phone_selections_return_400_invalid_answer() {
+        use super::super::view::{MAX_PHONE_OTHER_BYTES, validate_phone_selections};
+        use zerocode_core::ask::{AskOption, AskPrompt, AskQuestion};
+
+        struct ValidatingWindow {
+            prompt: AskPrompt,
+            qid: String,
+        }
+        impl Window for ValidatingWindow {
+            fn now_ms(&self) -> i64 {
+                1_000
+            }
+            fn status(&self) -> StatusView {
+                StatusView {
+                    version: "9.9.9".into(),
+                    name: "Fixture".into(),
+                }
+            }
+            fn panes(&self) -> Vec<PaneView> {
+                Vec::new()
+            }
+            fn answer_question(
+                &self,
+                pane_id: &str,
+                question_id: &str,
+                selections: Vec<zerocode_core::ask::AskSelection>,
+            ) -> AnswerOutcome {
+                if pane_id != "term-7" {
+                    return AnswerOutcome::NotFound;
+                }
+                if question_id != self.qid {
+                    return AnswerOutcome::QuestionChanged;
+                }
+                if !validate_phone_selections(&self.prompt, &selections) {
+                    return AnswerOutcome::InvalidAnswer;
+                }
+                AnswerOutcome::Answered
+            }
+        }
+
+        let core = core();
+        let token = paired(&core, &window());
+        let device_id = core.book.lock().unwrap().devices[0].id.clone();
+        assert!(core.book.lock().unwrap().set_can_answer(&device_id, true));
+        let bearer = format!("Bearer {token}");
+
+        let win = ValidatingWindow {
+            prompt: AskPrompt {
+                questions: vec![AskQuestion {
+                    question: "Pick one?".into(),
+                    header: None,
+                    multi_select: false,
+                    options: vec![
+                        AskOption {
+                            label: "A".into(),
+                            description: None,
+                        },
+                        AskOption {
+                            label: "B".into(),
+                            description: None,
+                        },
+                    ],
+                }],
+            },
+            qid: "0123456789abcdef".into(),
+        };
+
+        let over_other = format!(
+            r#"{{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{{"indices":[],"other":"{}"}}]}}"#,
+            "x".repeat(MAX_PHONE_OTHER_BYTES + 1)
+        );
+        for payload in [
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[4000000000],"other":""}]}"#.to_string(),
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[2],"other":""}]}"#.to_string(),
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[0],"other":""},{"indices":[1],"other":""}]}"#.to_string(),
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[0,1],"other":""}]}"#.to_string(),
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[],"other":"\u0003"}]}"#.to_string(),
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[],"other":"\u001b[A"}]}"#.to_string(),
+            r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[],"other":"\u0000"}]}"#.to_string(),
+            over_other,
+        ] {
+            let resp = core.handle(
+                &win,
+                &from_tailnet(
+                    "POST",
+                    "/api/panes/answer",
+                    &[("authorization", &bearer)],
+                    &payload,
+                ),
+            );
+            assert_eq!(resp.status, 400, "{payload}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["error"],
+                "invalid-answer",
+                "{payload}"
+            );
+        }
+
+        let valid = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/panes/answer",
+                &[("authorization", &bearer)],
+                r#"{"paneId":"term-7","questionId":"0123456789abcdef","selections":[{"indices":[1],"other":"line 1\nline 2"}]}"#,
+            ),
+        );
+        assert_eq!(valid.status, 200);
     }
 }

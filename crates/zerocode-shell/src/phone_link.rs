@@ -1026,32 +1026,16 @@ impl Window for AppWindow {
             return server::AnswerOutcome::NotFound;
         };
         let agents = crate::cmd::board::pane_agents(self.app.state::<AppState>());
-        let Some(agent) = agents.into_iter().find(|row| row.term == term) else {
-            return server::AnswerOutcome::NotFound;
-        };
-        if agent.approval.is_some() {
-            return server::AnswerOutcome::PermissionExcluded;
-        }
-        if zerocode_core::board::Bucket::of_word(&agent.state)
-            != zerocode_core::board::Bucket::Attention
-        {
-            return server::AnswerOutcome::QuestionChanged;
-        }
-        let Some(prompt) = agent.ask_prompt else {
-            return server::AnswerOutcome::QuestionChanged;
-        };
-        if prompt.questions.is_empty()
-            || view::question_id(term, agent.agent, &prompt) != question_id
-        {
-            return server::AnswerOutcome::QuestionChanged;
-        }
-        if !zerocode_core::ask::has_answer(&prompt, &selections) {
-            return server::AnswerOutcome::InvalidAnswer;
-        }
+        let agent = agents.into_iter().find(|row| row.term == term);
+        let (prompt, agent_name) =
+            match validate_answer_target(agent, term, question_id, &selections) {
+                Ok(ready) => ready,
+                Err(refusal) => return refusal,
+            };
         match crate::cmd::terminal::answer_ask(
             self.app.clone(),
             term,
-            agent.agent.to_string(),
+            agent_name.to_string(),
             prompt,
             selections,
         ) {
@@ -1065,6 +1049,62 @@ impl Window for AppWindow {
             Err(error) => server::AnswerOutcome::Failed(error),
         }
     }
+}
+
+fn validate_answer_target(
+    agent: Option<crate::window_runtime::PaneAgent>,
+    term: u32,
+    question_id: &str,
+    selections: &[zerocode_core::ask::AskSelection],
+) -> Result<(zerocode_core::ask::AskPrompt, &'static str), server::AnswerOutcome> {
+    let Some(agent) = agent else {
+        return Err(server::AnswerOutcome::NotFound);
+    };
+    if agent.approval.is_some() {
+        return Err(server::AnswerOutcome::PermissionExcluded);
+    }
+    if zerocode_core::board::Bucket::of_word(&agent.state)
+        != zerocode_core::board::Bucket::Attention
+    {
+        return Err(server::AnswerOutcome::QuestionChanged);
+    }
+    let Some(prompt) = agent.ask_prompt else {
+        return Err(server::AnswerOutcome::QuestionChanged);
+    };
+    if !agent.ask_from_hook {
+        return Err(server::AnswerOutcome::PermissionExcluded);
+    }
+    let since_ms = view::waiting_since_ms(agent.state_started_at, agent.at);
+    if prompt.questions.is_empty()
+        || view::question_id(term, agent.agent, &prompt, since_ms) != question_id
+    {
+        return Err(server::AnswerOutcome::QuestionChanged);
+    }
+    if !view::validate_phone_selections(&prompt, selections) {
+        return Err(server::AnswerOutcome::InvalidAnswer);
+    }
+    Ok((prompt, agent.agent))
+}
+
+fn project_agent(
+    agent: &crate::window_runtime::PaneAgent,
+    worktree: Option<&str>,
+    task_id: Option<&str>,
+) -> Option<PaneView> {
+    view::project(&RawPane {
+        term: agent.term,
+        agent: agent.agent,
+        state: &agent.state,
+        at: agent.at,
+        state_started_at: agent.state_started_at,
+        worktree,
+        task_id,
+        approval: agent.approval.is_some(),
+        ask_from_hook: agent.ask_from_hook,
+        ask: (agent.ask_from_hook && agent.approval.is_none())
+            .then_some(agent.ask_prompt.as_ref())
+            .flatten(),
+    })
 }
 
 /// What the window hears when a phone pairs (`ui/shell-remote.js`).
@@ -1097,17 +1137,7 @@ fn panes_of(app: &AppHandle) -> Vec<PaneView> {
                 .iter()
                 .find(|row| row.term == Some(agent.term))
                 .map(|row| row.task_id.clone());
-            view::project(&RawPane {
-                term: agent.term,
-                agent: agent.agent,
-                state: &agent.state,
-                at: agent.at,
-                state_started_at: agent.state_started_at,
-                worktree: worktree.as_deref(),
-                task_id: task.as_deref(),
-                approval: agent.approval.is_some(),
-                ask: agent.ask_prompt.as_ref(),
-            })
+            project_agent(agent, worktree.as_deref(), task.as_deref())
         })
         .collect()
 }
@@ -1740,5 +1770,209 @@ mod tests {
         assert_eq!((shell, no_token, paired, with_token), (200, 401, 200, 200));
         assert_eq!(after, before, "Serve is exactly as it was found");
         runtime.shutdown_background();
+    }
+
+    #[test]
+    fn screen_scraped_numbered_menu_has_no_question_and_is_refused_on_answer() {
+        use super::server::{AnswerOutcome, Hosts, PaneView, Request, StatusView, Window};
+        use super::view;
+        use zerocode_core::ask::{AskOption, AskPrompt, AskQuestion, AskSelection};
+
+        let prompt = AskPrompt {
+            questions: vec![AskQuestion {
+                question: "Allow tool execution?".into(),
+                header: None,
+                multi_select: false,
+                options: vec![
+                    AskOption {
+                        label: "1. Yes".into(),
+                        description: None,
+                    },
+                    AskOption {
+                        label: "2. No".into(),
+                        description: None,
+                    },
+                ],
+            }],
+        };
+
+        let make_agent = |term: u32, ask_from_hook: bool, state_started_at: i64| {
+            crate::window_runtime::PaneAgent {
+                term,
+                agent: "codex",
+                state: "needs-attention".to_string(),
+                ledger: String::new(),
+                hearing: "heard",
+                hearing_at: 100,
+                at: state_started_at,
+                state_started_at,
+                resumable: false,
+                parent: None,
+                you: None,
+                said: None,
+                ask: None,
+                ask_prompt: Some(prompt.clone()),
+                ask_from_hook,
+                approval: None,
+                autonomy: None,
+            }
+        };
+
+        let scraped = make_agent(11, false, 500);
+        let scraped_view = super::project_agent(&scraped, Some("/Users/dev/repo"), None)
+            .expect("waiting pane projects");
+        assert!(
+            scraped_view.question.is_none(),
+            "screen-scraped numbered menu must expose question: None"
+        );
+
+        let forged_qid = view::question_id(11, "codex", &prompt, 500);
+        let valid_sel = vec![AskSelection {
+            indices: vec![0],
+            other: String::new(),
+        }];
+        assert_eq!(
+            super::validate_answer_target(Some(scraped.clone()), 11, &forged_qid, &valid_sel),
+            Err(AnswerOutcome::PermissionExcluded),
+            "answering a screen-scraped menu must be refused even with matching question_id"
+        );
+
+        let hook_agent = make_agent(12, true, 600);
+        let hook_view = super::project_agent(&hook_agent, Some("/Users/dev/repo"), None)
+            .expect("waiting pane projects");
+        let hook_q = hook_view
+            .question
+            .as_ref()
+            .expect("hook-sourced ask projects");
+        assert_eq!(
+            super::validate_answer_target(
+                Some(hook_agent.clone()),
+                12,
+                &hook_q.question_id,
+                &valid_sel
+            ),
+            Ok((prompt.clone(), "codex"))
+        );
+
+        // Identical question asked again at a newer timestamp invalidates the old id.
+        let repeated_hook_agent = make_agent(12, true, 700);
+        assert_eq!(
+            super::validate_answer_target(
+                Some(repeated_hook_agent),
+                12,
+                &hook_q.question_id,
+                &valid_sel
+            ),
+            Err(AnswerOutcome::QuestionChanged)
+        );
+
+        // Full HTTP router check: GET /api/panes hides scraped menu question,
+        // POST /api/panes/answer refuses it with 403.
+        struct AgentWindow(Vec<crate::window_runtime::PaneAgent>);
+        impl Window for AgentWindow {
+            fn now_ms(&self) -> i64 {
+                1_000
+            }
+            fn status(&self) -> StatusView {
+                StatusView {
+                    version: "9.9.9".into(),
+                    name: "Fixture".into(),
+                }
+            }
+            fn panes(&self) -> Vec<PaneView> {
+                self.0
+                    .iter()
+                    .filter_map(|agent| super::project_agent(agent, Some("/Users/dev/repo"), None))
+                    .collect()
+            }
+            fn answer_question(
+                &self,
+                pane_id: &str,
+                question_id: &str,
+                selections: Vec<AskSelection>,
+            ) -> AnswerOutcome {
+                let Some(term) = pane_id
+                    .strip_prefix("term-")
+                    .and_then(|digits| digits.parse::<u32>().ok())
+                else {
+                    return AnswerOutcome::NotFound;
+                };
+                let found = self.0.iter().find(|row| row.term == term).cloned();
+                match super::validate_answer_target(found, term, question_id, &selections) {
+                    Ok(_) => AnswerOutcome::Answered,
+                    Err(refusal) => refusal,
+                }
+            }
+        }
+
+        let core = Core::new(None, Book::default());
+        *core.hosts.lock().unwrap() = Hosts {
+            dns_name: Some(HOST.into()),
+            listener_port: 5000,
+        };
+        *core.owner.lock().unwrap() = Some("owner@example.test".into());
+        core.pairing.lock().unwrap().issue_exact("ABCD2345", 1_000);
+        let win = AgentWindow(vec![scraped, hook_agent]);
+        let pair_resp = core.handle(
+            &win,
+            &Request {
+                method: "POST".into(),
+                path: "/api/pair".into(),
+                headers: vec![
+                    ("host".into(), "host.example.test:8443".into()),
+                    ("tailscale-user-login".into(), "owner@example.test".into()),
+                    ("content-type".into(), "application/json".into()),
+                ],
+                body: br#"{"code":"ABCD2345","name":"Phone"}"#.to_vec(),
+            },
+        );
+        assert_eq!(pair_resp.status, 200);
+        let pair_json: serde_json::Value = serde_json::from_slice(&pair_resp.body).unwrap();
+        let token = pair_json["token"].as_str().unwrap();
+        let device_id = pair_json["deviceId"].as_str().unwrap();
+        assert!(core.book.lock().unwrap().set_can_answer(device_id, true));
+        let bearer = format!("Bearer {token}");
+
+        let panes_resp = core.handle(
+            &win,
+            &Request {
+                method: "GET".into(),
+                path: "/api/panes".into(),
+                headers: vec![
+                    ("host".into(), "host.example.test:8443".into()),
+                    ("authorization".into(), bearer.clone()),
+                ],
+                body: Vec::new(),
+            },
+        );
+        assert_eq!(panes_resp.status, 200);
+        let panes_json: serde_json::Value = serde_json::from_slice(&panes_resp.body).unwrap();
+        let listed = panes_json["panes"].as_array().unwrap();
+        let scraped_row = listed.iter().find(|p| p["id"] == "term-11").unwrap();
+        assert!(scraped_row.get("question").is_none());
+        let hook_row = listed.iter().find(|p| p["id"] == "term-12").unwrap();
+        assert!(hook_row.get("question").is_some());
+
+        let answer_scraped = core.handle(
+            &win,
+            &Request {
+                method: "POST".into(),
+                path: "/api/panes/answer".into(),
+                headers: vec![
+                    ("host".into(), "host.example.test:8443".into()),
+                    ("authorization".into(), bearer),
+                    ("content-type".into(), "application/json".into()),
+                ],
+                body: format!(
+                    r#"{{"paneId":"term-11","questionId":"{forged_qid}","selections":[{{"indices":[0],"other":""}}]}}"#
+                )
+                .into_bytes(),
+            },
+        );
+        assert_eq!(answer_scraped.status, 403);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&answer_scraped.body).unwrap()["error"],
+            "permission-not-allowed"
+        );
     }
 }
