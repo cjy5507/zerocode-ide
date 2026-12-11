@@ -42809,7 +42809,7 @@ mod bots_providers {
         let plan =
             zerocode_core::bots::parse_delegation_plan("DELEGATE:\nbot-agy: Draft", &members)
                 .unwrap();
-        let hops = crate::bots_runtime::delegation_hops(&chair.id, &plan, "Do it", 7);
+        let hops = crate::bots_runtime::BotsRuntime::delegation_hops(&chair.id, &plan, "Do it", 7);
         let window = rt
             .start_delegation_after_turn("ch-agy-del", admission.generation, 1_500, hops, 2, 1)
             .unwrap();

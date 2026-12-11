@@ -71,7 +71,6 @@
     routines: [],
     editingBotId: null,
     takeoverByBot: new Set(),
-    peerRepliesUsed: 0,
     pendingRelays: new Map(),
     discardedRelays: new Map(),
     relayDeltaVersions: new Map(),
@@ -195,6 +194,21 @@
     return svg;
   }
 
+  function trashSvg() {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", "M2.75 4.25h10.5M6 2.5h4M5 4.25v8.25a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1V4.25M6.75 6.75v4.5M9.25 6.75v4.5");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.25");
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(path);
+    return svg;
+  }
+
   function getInvoker() {
     if (window.__BOTS_BRIDGE__?.invoke) return window.__BOTS_BRIDGE__.invoke;
     if (window.__TAURI__?.core?.invoke) return window.__TAURI__.core.invoke;
@@ -242,6 +256,10 @@
     roomBar: document.getElementById("room-bar"),
     roomTopic: document.getElementById("room-topic"),
     roomMembers: document.getElementById("room-members"),
+    btnClearRoom: document.getElementById("btn-clear-room"),
+    roomClearPanel: document.getElementById("room-clear-panel"),
+    btnConfirmClearRoom: document.getElementById("btn-confirm-clear-room"),
+    btnCancelClearRoom: document.getElementById("btn-cancel-clear-room"),
     btnRoomSettings: document.getElementById("btn-room-settings"),
     roomModal: document.getElementById("room-modal"),
     roomModalForm: document.getElementById("room-modal-form"),
@@ -259,6 +277,7 @@
     roomDeleteDesc: document.getElementById("room-delete-desc"),
     btnRoomConfirmDelete: document.getElementById("btn-room-confirm-delete"),
     btnRoomCancelDelete: document.getElementById("btn-room-cancel-delete"),
+    btnRoomModalClear: document.getElementById("btn-room-modal-clear"),
     btnRoomModalDelete: document.getElementById("btn-room-modal-delete"),
     btnRoomModalSave: document.getElementById("btn-room-modal-save"),
     btnRoomModalCancel: document.getElementById("btn-room-modal-cancel"),
@@ -280,11 +299,9 @@
     onboardOAuthSummary: document.getElementById("onboard-oauth-summary"),
     activeAvatar: document.getElementById("active-bot-avatar"),
     activeName: document.getElementById("active-bot-name"),
-    activeRoom: document.getElementById("active-room-name"),
     activeWire: document.getElementById("active-bot-wire"),
     activeAccount: document.getElementById("active-bot-account"),
     activeSummary: document.getElementById("active-bot-summary"),
-    relayPill: document.getElementById("relay-status-pill"),
     relayCard: document.getElementById("relay-card"),
     relayPeers: document.getElementById("relay-peer-summary"),
     relayUsage: document.getElementById("relay-usage"),
@@ -308,10 +325,10 @@
     liveStreamStatus: document.getElementById("live-stream-status"),
     composerForm: document.getElementById("composer-form"),
     composerInput: document.getElementById("composer-input"),
+    btnDiscuss: document.getElementById("btn-discuss"),
     btnSend: document.getElementById("btn-send"),
     btnStopTurn: document.getElementById("btn-stop-turn"),
     queueUsage: document.getElementById("queue-usage"),
-    reanchorCheck: document.getElementById("chk-force-reanchor"),
     compileInfo: document.getElementById("last-compile-info"),
     roleDoc: document.getElementById("doc-role-md"),
     memoryDoc: document.getElementById("doc-memory-md"),
@@ -320,8 +337,6 @@
     inspectorFeedback: document.getElementById("inspector-feedback"),
     routineFeedback: document.getElementById("routine-feedback"),
     btnTakeControl: document.getElementById("btn-take-control"),
-    takeControlHelp: document.getElementById("take-control-help"),
-    btnPeerRelay: document.getElementById("btn-peer-relay"),
     modal: document.getElementById("bot-modal"),
     modalTitle: document.getElementById("modal-title"),
     modalPreview: document.getElementById("modal-avatar-preview"),
@@ -459,7 +474,52 @@
 
   function appendMessageIfNew(msg) {
     if (!msg) return false;
-    if (msg.seq != null) {
+    if (typeof msg.seq === "number") {
+      if (state.seenSeqs.has(msg.seq)) return false;
+      state.seenSeqs.add(msg.seq);
+      const optIdx = msg.kind === "human"
+        ? state.messages.findIndex((m) => m._optimistic && m.channel_id === msg.channel_id && m.kind === "human" && m.text === msg.text)
+        : -1;
+      if (optIdx >= 0) {
+        state.messages[optIdx] = msg;
+        let prevSeq = -Infinity;
+        let outOfOrder = false;
+        for (const item of state.messages) {
+          if (typeof item.seq === "number") {
+            if (item.seq < prevSeq) {
+              outOfOrder = true;
+              break;
+            }
+            prevSeq = item.seq;
+          }
+        }
+        if (outOfOrder) {
+          const real = state.messages.filter((m) => typeof m.seq === "number").sort((a, b) => a.seq - b.seq);
+          const pending = state.messages.filter((m) => m._optimistic);
+          state.messages = real.concat(pending);
+        }
+        reindexMessages();
+        if (document.hidden) {
+          state.dirtyWhileHidden = true;
+          return true;
+        }
+        vlist.setItems(state.messages);
+        renderTranscriptEmpty();
+        return true;
+      }
+      const outOfOrderIdx = state.messages.findIndex((m) => typeof m.seq === "number" && m.seq > msg.seq);
+      if (outOfOrderIdx >= 0) {
+        state.messages.splice(outOfOrderIdx, 0, msg);
+        reindexMessages();
+        if (document.hidden) {
+          state.dirtyWhileHidden = true;
+          return true;
+        }
+        vlist.setItems(state.messages);
+        renderTranscriptEmpty();
+        return true;
+      }
+    } else if (msg.seq != null) {
       if (state.seenSeqs.has(msg.seq)) return false;
       state.seenSeqs.add(msg.seq);
     }
@@ -546,7 +606,7 @@
     const before = at > 0 ? state.messages[at - 1] : null;
     const after = msg._live || at < 0 ? null : (state.messages[at + 1] ?? null);
     return {
-      first: !continuesVoice(before, msg),
+      first: msg._live ? true : !continuesVoice(before, msg),
       last: !continuesVoice(msg, after),
       divider: !before || !sameDay(before.created_at_ms, msg.created_at_ms),
       replyTo: replyReference(msg, before),
@@ -579,14 +639,25 @@
     return divider;
   }
 
+  function liveProviderLabel(provider) {
+    switch (provider) {
+      case "claude": return "Claude";
+      case "codex": return "Codex";
+      case "antigravity": return "Antigravity";
+      case "zo_endpoint": return "Endpoint";
+      case "acp": return "ACP";
+      default: return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : "Bot";
+    }
+  }
+
   function messageRowKey(msg) {
     const facts = rowFacts(msg);
-    const shape = [msg.seq, msg.kind, facts.first ? 1 : 0, facts.last ? 1 : 0, facts.divider ? 1 : 0, facts.replyTo, msg._relay_index || ""];
+    const shape = [msg.seq, msg.kind, facts.first ? 1 : 0, facts.last ? 1 : 0, facts.divider ? 1 : 0, facts.replyTo];
     if (msg.kind === "human") return [...shape, msg.text?.length || 0].join("|");
     const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
     const mood = facts.first ? state.moods[msg.sender_id] || sender?.appearance?.mood || "idle" : "";
     const standing = msg.kind === "delegation_plan" ? delegationSignature(msg) : "";
-    return [...shape, sender?.name || msg.sender_id, sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood, standing].join("|");
+    return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood, standing].join("|");
   }
 
   function renderMessageRow(node, msg) {
@@ -598,6 +669,7 @@
     const plan = msg.kind === "delegation_plan" && !msg._live ? delegationView(msg) : null;
     const resultCard = msg.kind === "delegation_result" && !msg._live;
     const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
+    const provider = !mine ? (sender?.binding?.provider || "default") : "";
     node.className = [
       "bots-msg",
       note ? "bots-msg-note" : mine ? "bots-msg-me" : "bots-msg-bot",
@@ -606,6 +678,8 @@
       facts.first ? "is-first" : "",
       facts.last ? "is-last" : "",
     ].filter(Boolean).join(" ");
+    if (provider) node.dataset.provider = provider;
+    else delete node.dataset.provider;
     node.setAttribute("aria-label", senderName(msg));
     node.replaceChildren();
     if (facts.divider) node.appendChild(dayDivider(msg.created_at_ms));
@@ -658,10 +732,21 @@
       name.textContent = senderName(msg);
       if (msg._live) name.id = "live-stream-sender";
       who.appendChild(name);
-      if (msg.kind === "peer_relay") {
+      if (msg._live) {
         const badge = document.createElement("span");
-        badge.className = "bots-pill";
-        badge.textContent = t("bots.relayCountFmt", "릴레이 {{n}}/2", { n: msg._relay_index || state.peerRepliesUsed || 1 });
+        badge.className = "bots-live-provider";
+        badge.dataset.provider = provider;
+        const badgeLabel = document.createElement("span");
+        badgeLabel.textContent = liveProviderLabel(provider);
+        const dots = document.createElement("span");
+        dots.className = "bots-live-dots";
+        dots.setAttribute("aria-hidden", "true");
+        for (let n = 0; n < 3; n += 1) {
+          const dot = document.createElement("i");
+          dot.className = "bots-live-dot";
+          dots.appendChild(dot);
+        }
+        badge.append(badgeLabel, dots);
         who.appendChild(badge);
       }
       if (msg.kind === "delegation_waiting") {
@@ -681,11 +766,14 @@
 
     const row = document.createElement("div");
     row.className = "bots-msg-row";
+    if (provider) row.dataset.provider = provider;
     const bubble = document.createElement("div");
     bubble.className = mine ? "bots-bubble bots-bubble-me" : "bots-bubble bots-bubble-bot";
+    if (provider) bubble.dataset.provider = provider;
     if (conclusion) bubble.classList.add("bots-conclusion");
     if (plan) bubble.classList.add("bots-delegation");
     if (resultCard) bubble.classList.add("bots-result");
+    if (msg._live && msg.text) bubble.classList.add("is-streaming");
     const words = document.createElement("div");
     words.className = "bots-msg-text";
     if (msg._live) words.id = "live-stream-text";
@@ -1132,6 +1220,7 @@
       }],
       [/^channels_meta_unreadable$/i, () => t("bots.errChannelsMetaUnreadable", "대화방 설정 파일을 읽을 수 없어 변경을 중단했습니다.")],
       [/^channel_not_found$/i, () => t("bots.errChannelNotFound", "이미 삭제되었거나 찾을 수 없는 대화방입니다.")],
+      [/^queue_unavailable$/i, () => t("bots.errQueueUnavailable", "대기 줄 상태를 확인할 수 없어 지금은 처리할 수 없습니다.")],
       // What the form's own fields can be refused for (core `BotsError`): each says which field to fix and how.
       [/invalid bot endpoint.*too long/i, () => t("bots.errEndpointLong", "끝점 주소나 모델 이름이 너무 깁니다. 줄여서 다시 입력하세요.")],
       [/invalid bot endpoint.*model/i, () => t("bots.errEndpointModel", "끝점의 모델 이름을 확인하세요. 비워 둘 수 없고, 공백이나 주소(://)가 들어 있으면 안 됩니다.")],
@@ -1141,26 +1230,6 @@
       [/invalid binding model/i, () => t("bots.errBindingModel", "모델을 확인하세요. 비워 둘 수 없고, 끝점 봇은 끝점에 적은 모델 이름과 같아야 합니다.")],
     ].find(([pattern]) => pattern.test(words));
     return known ? known[1]() : t("bots.errGeneric", "처리하지 못했습니다. 잠시 뒤에 다시 시도하세요.");
-  }
-
-  /* A relay the backend refused, in the person's words: one sentence for each reason it names (core
-   * `RelayDenyReason`, sent as the variant's name), never the name itself. */
-  function relayDenyNote(reason) {
-    switch (String(reason ?? "").replaceAll("_", "").toLowerCase()) {
-      case "budgetexhausted": return t("bots.relayDenyBudget", "봇끼리 이어 답하는 횟수를 다 썼습니다. 직접 말을 걸면 다시 시작합니다.");
-      case "deadlineexpired": return t("bots.relayDenyDeadline", "릴레이 시간이 지나 봇끼리의 답을 멈췄습니다. 직접 말을 걸면 다시 시작합니다.");
-      case "selfreply": return t("bots.relayDenySelf", "한 봇이 자기 말에 이어 답할 수는 없습니다. 다른 봇을 골라 주세요.");
-      case "messagetoolong": return t("bots.relayDenyLong", "답이 너무 길어 다른 봇에게 넘기지 못했습니다.");
-      case "nonbotspeaker": return t("bots.relayDenyNotBot", "봇의 답만 다른 봇에게 이어 줄 수 있습니다.");
-      case "chainnotstarted": return t("bots.relayDenyNotStarted", "먼저 직접 말을 걸어 대화를 시작해야 봇끼리 이어 답할 수 있습니다.");
-      default: return t("bots.relayDenyOther", "지금은 봇끼리 이어 답하게 할 수 없습니다.");
-    }
-  }
-
-  /* The pill says the rule until a relay is refused, and says why only until the next relay, send or room. */
-  function resetRelayPill() {
-    dom.relayPill.textContent = t("bots.relayHint", "봇 간 연쇄 응답 최대 2회 제한");
-    delete dom.relayPill.dataset.state;
   }
 
   function providerMeta(provider) {
@@ -1808,28 +1877,15 @@
     return isDiscussionRoom() ? roomMembers()[0] : activeBot();
   }
 
-  /* The account a bot's turn spends, as the header says it. */
-  function accountNote(bot) {
-    if (isEndpointProvider(bot.binding.provider)) return endpointHost(bot);
-    const accounts = state.accounts.filter((account) => account.provider === bot.binding.provider);
-    const acc = bot.binding.account_id
-      ? accounts.find((account) => account.id === bot.binding.account_id)
-      : activeIdeAccount(accounts);
-    return acc ? accountLabel(acc, { withId: false }) : bot.binding.account_id || t("bots.followIdeAccount", "IDE 선택을 따름");
-  }
-
-  /* What a send costs, said before it is sent: a tag runs one bot alone; otherwise the chair takes the message first and
-   * splits the work — each member once and the chair's result, so a room of N bots takes at most N + 2 turns on these
-   * accounts. A question the chair answers as the room's discussion takes N + 1, which is within that. */
+  /* What a send costs, said before it is sent: a tag runs one bot alone; otherwise topic discussion takes at most
+   * N + 1 turns and regular send takes 1 turn. */
   function renderDiscussionCost() {
     const members = roomMembers();
     const tagged = members.length >= 2 ? mentionedBots(dom.composerInput.value)[0] : null;
     const words = members.length < 2 ? ""
       : tagged ? t("bots.costTagged", "@{{name}} 단독 1턴 (분담·토론 없음)", { name: tagged.name })
-        : t("bots.costDelegation", "분담 1 + 봇 {{n}} + 결과 1 = 최대 {{turns}}턴 · 계정({{accounts}})", {
-          n: members.length,
-          turns: members.length + 2,
-          accounts: [...new Set(members.map(accountNote))].join(", "),
+        : t("bots.costDiscussionHint", "주제 토론 시 최대 {{turns}}턴 (의견이 겹치면 생략) · 기본 전송은 1턴", {
+          turns: members.length + 1,
         });
     dom.discussionCost.hidden = !words;
     if (dom.discussionCost.textContent !== words) dom.discussionCost.textContent = words;
@@ -1884,9 +1940,6 @@
   function renderRoomBar() {
     const noBots = state.registry.bots.length === 0;
     dom.roomBar.hidden = noBots;
-    // A discussion room has its own cost line and `+1 round`: the two-reply relay words would mislead there.
-    dom.relayPill.hidden = isDiscussionRoom() && !dom.relayPill.dataset.state;
-    dom.btnPeerRelay.hidden = !activeBot() || isDiscussionRoom();
     if (noBots) return;
     const room = state.rooms.get(state.activeChannelId);
     const members = roomMembers();
@@ -1996,6 +2049,7 @@
     dom.roomDeletePanel.hidden = !open;
     if (!open) pendingDeleteRoomId = null;
     dom.roomModalFoot?.classList.toggle("is-confirming-delete", open);
+    dom.btnRoomModalClear.disabled = open;
     dom.btnRoomModalDelete.disabled = open;
     dom.btnRoomModalCancel.disabled = open;
     dom.btnRoomModalSave.disabled = open;
@@ -2014,7 +2068,54 @@
     }
   }
 
-  function openRoomModal(channelId = null, opener = null) {
+  async function openRoomDeletePreview(targetId) {
+    if (!targetId || targetId === "ch-main") return;
+    roomPreviewRevision += 1;
+    const reqRev = roomPreviewRevision;
+    pendingDeleteRoomId = null;
+    showRoomHint("");
+    try {
+      const preview = await invokeCmd("bots_channel_delete_preview", { channel_id: targetId });
+      if (reqRev !== roomPreviewRevision || dom.roomModal.hidden || editingRoomId !== targetId) return;
+      const displayLabel = preview?.display_name || `#${channelLabel(targetId)}`;
+      if (preview?.can_delete) {
+        dom.roomDeletePanel.dataset.tone = "danger";
+        dom.roomDeleteTitle.textContent = t("bots.roomDeleteConfirmTitle", "방 삭제 확인");
+        dom.roomDeleteDesc.textContent = t("bots.roomDeleteConfirmDesc", "'{{name}}' 방과 대화 기록 {{count}}건을 영구 삭제합니다. 되돌릴 수 없습니다.", {
+          name: displayLabel,
+          count: preview.message_count ?? 0,
+        });
+        dom.btnRoomConfirmDelete.disabled = false;
+        pendingDeleteRoomId = targetId;
+      } else {
+        const reasons = [];
+        if ((preview?.active_turn_count ?? 0) > 0 || (preview?.pending_approval_count ?? 0) > 0 || preview?.relay_active) {
+          reasons.push(t("bots.roomDeleteBlockedBusy", "진행 중인 대화"));
+        }
+        if ((preview?.queued_count ?? 0) > 0) {
+          reasons.push(t("bots.roomDeleteBlockedQueued", "대기 메시지 {{count}}건", { count: preview.queued_count }));
+        }
+        if ((preview?.routine_count ?? 0) > 0) {
+          reasons.push(t("bots.roomDeleteBlockedRoutines", "연결된 루틴 {{count}}개", { count: preview.routine_count }));
+        }
+        if (preview?.queue_unavailable) {
+          reasons.push(t("bots.roomDeleteBlockedQueueUnavailable", "대기 줄 상태를 확인할 수 없어 삭제할 수 없습니다"));
+        }
+        dom.roomDeletePanel.dataset.tone = "warn";
+        dom.roomDeleteTitle.textContent = t("bots.roomDeleteBlockedTitle", "지금은 이 방을 삭제할 수 없습니다");
+        dom.roomDeleteDesc.textContent = reasons.join(" · ");
+        dom.btnRoomConfirmDelete.disabled = true;
+        pendingDeleteRoomId = null;
+      }
+      setRoomDeleteConfirming(true);
+      dom.btnRoomCancelDelete.focus();
+    } catch (err) {
+      if (reqRev !== roomPreviewRevision || dom.roomModal.hidden || editingRoomId !== targetId) return;
+      showRoomHint(errorWords(err) || "channel_not_found");
+    }
+  }
+
+  function openRoomModal(channelId = null, opener = null, { startDelete = false } = {}) {
     if (modalCtrl.active) modalCtrl.forceClose(false);
     roomPreviewRevision += 1;
     editingRoomId = channelId;
@@ -2029,6 +2130,7 @@
     dom.roomModalName.value = creating ? "" : (state.channelNames.get(channelId) ?? "");
     dom.roomModalTopic.value = creating ? "" : (room?.topic ?? "");
     state.roomDraft = creating ? [] : roomMembers(channelId).map((bot) => bot.id);
+    dom.btnRoomModalClear.hidden = creating;
     dom.btnRoomModalDelete.hidden = creating || channelId === "ch-main";
     setRoomDeleteConfirming(false);
     showRoomDuplicate("");
@@ -2062,12 +2164,39 @@
         syncRoomTriggersExpanded(false);
       },
     });
+    if (startDelete && channelId && channelId !== "ch-main") {
+      void openRoomDeletePreview(channelId);
+    }
   }
 
   function closeRoomModal(force = false) {
     if (dom.roomModal.hidden) return;
     if (force) modalCtrl.forceClose(true);
     else modalCtrl.requestClose();
+  }
+
+  function applyChannelCleared(channelId) {
+    if (!channelId) return;
+    state.unread.delete(channelId);
+    state.pendingRelays.delete(channelId);
+    state.discardedRelays.delete(channelId);
+    clearChannelStream(channelId);
+    if (channelId === state.activeChannelId) {
+      state.messages = [];
+      state.seenSeqs.clear();
+      state.indexBySeq = new Map();
+      state.nextBeforeOffset = null;
+      state.hasMore = false;
+      dom.roomClearPanel.hidden = true;
+      if (!document.hidden) {
+        vlist.setItems([]);
+        renderTranscriptEmpty();
+        syncSendButtonState();
+      } else {
+        state.dirtyWhileHidden = true;
+      }
+    }
+    if (!document.hidden) renderChannels();
   }
 
   function removeChannelLocally(channelId) {
@@ -2090,9 +2219,8 @@
     }
     if (wasActive) {
       state.activeChannelId = state.channels.includes("ch-main") ? "ch-main" : (state.channels[0] || "ch-main");
-      state.peerRepliesUsed = 0;
       state.liveStream = null;
-      resetRelayPill();
+      dom.roomClearPanel.hidden = true;
       syncLiveStreamBanner();
     }
     return wasActive;
@@ -2110,13 +2238,6 @@
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
-  }
-
-  function renderRoomName() {
-    const label = `#${channelLabel(state.activeChannelId)}`;
-    dom.activeRoom.hidden = false;
-    dom.activeRoom.textContent = label;
-    dom.activeRoom.title = t("bots.currentRoomNamed", "현재 대화방: {{room}}", { room: label });
   }
 
   function renderChannels() {
@@ -2162,6 +2283,21 @@
       });
 
       li.append(btn, editBtn);
+      if (ch !== "ch-main") {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "bots-row-delete";
+        delBtn.dataset.channelDelete = ch;
+        const delLabel = t("bots.deleteRoomDirectAria", "대화방 삭제: {{name}}", { name: label });
+        delBtn.setAttribute("aria-label", delLabel);
+        delBtn.title = delLabel;
+        delBtn.appendChild(trashSvg());
+        delBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          openRoomModal(ch, ev.currentTarget, { startDelete: true });
+        });
+        li.appendChild(delBtn);
+      }
       frag.appendChild(li);
     }
     dom.channelsList.replaceChildren(frag);
@@ -2194,12 +2330,10 @@
       state.channels.push(channelId);
     }
     state.unread.delete(channelId);
-    state.peerRepliesUsed = 0;
     state.liveStream = null;
-    resetRelayPill();
+    dom.roomClearPanel.hidden = true;
     syncLiveStreamBanner();
     renderChannels();
-    renderRoomName();
     closeRoomModal(true);
     renderRoomBar();
     if (!activeBot()) renderStageBanner();
@@ -2209,13 +2343,10 @@
   function renderStageBanner() {
     const bot = activeBot();
     renderTranscriptEmpty();
-    renderRoomName();
     renderRoomBar();
     dom.inspectorNoBot.hidden = Boolean(bot);
     dom.inspectorDocs.hidden = !bot;
-    dom.btnPeerRelay.hidden = !bot || isDiscussionRoom();
     dom.btnTakeControl.hidden = !bot;
-    dom.takeControlHelp.hidden = !bot;
     if (!bot) {
       renderEndpointCard();
       dom.routineSubscriptionNote.hidden = true;
@@ -2454,7 +2585,10 @@
       const info = document.createElement("div");
       const mins = Math.round(r.spec.interval_ms / 60000);
       info.textContent = `${r.spec.prompt} (${mins}m)`;
-      li.appendChild(info);
+      const meta = document.createElement("div");
+      meta.className = "bots-routine-meta";
+      meta.textContent = `${botName(r.spec.bot_id)} · #${channelLabel(r.spec.channel_id)}`;
+      li.append(info, meta);
 
       if (r.paused_for_fatigue) {
         const badge = document.createElement("span");
@@ -2543,6 +2677,10 @@
     const bot = composerTarget(text);
     const queueAction = state.queueActions.has(bot?.id);
     const mode = canQueueFor(bot) ? "queue" : isChannelLocked(state.activeChannelId) || queueAction ? "locked" : "send";
+    const discussRoom = isDiscussionRoom();
+    const tagged = discussRoom ? mentionedBots(text)[0] : null;
+    dom.btnDiscuss.hidden = !discussRoom;
+    dom.btnDiscuss.disabled = !discussRoom || mode !== "send" || Boolean(tagged);
     dom.btnSend.dataset.mode = mode;
     dom.btnSend.type = mode === "queue" ? "button" : "submit";
     dom.btnSend.disabled = mode === "queue" ? !text || queueAction : mode === "locked";
@@ -2551,7 +2689,6 @@
     else dom.btnSend.removeAttribute("aria-describedby");
     dom.btnSend.textContent = mode === "queue" ? t("bots.queueEnqueue", "대기 줄에 올리기")
       : mode === "locked" ? t("bots.sendingLabel", "전송 중...") : t("bots.sendBtn", "전송");
-    dom.btnPeerRelay.disabled = isChannelLocked(state.activeChannelId);
     renderDiscussionCost();
     renderMoreRound();
     paintQueueUsage();
@@ -2733,7 +2870,6 @@
       pending.waiting_peer_ids.includes(bot.id) && isBotBusy(bot)).map((bot) => bot.id) : [];
     const deltaVersion = relayDeltaVersion(channel_id);
     state.relayActions.set(channel_id, cmd);
-    if (continuing) resetRelayPill();
     syncSendButtonState();
     try {
       const out = continuing
@@ -2863,15 +2999,13 @@
     const bot = composerTarget(text);
     if (!text || !canQueueFor(bot) || state.queueActions.has(bot.id)) return;
     const channel_id = state.activeChannelId;
-    const force_reanchor = dom.reanchorCheck.checked;
     if (bot.id !== state.activeBotId) void selectBot(bot.id);
     if (!await actOnQueue(bot.id, ev, (triggerEvent) => invokePerson("bots_queue_enqueue", {
-      channel_id, bot_id: bot.id, text, force_reanchor,
+      channel_id, bot_id: bot.id, text, force_reanchor: false,
     }, triggerEvent))) return;
     state.failedDrafts.delete(failedDraftKey(channel_id, bot.id));
     if (state.activeChannelId === channel_id && state.activeBotId === bot.id && dom.composerInput.value === draft) {
       dom.composerInput.value = "";
-      dom.reanchorCheck.checked = false;
       closeMentionPopup();
       syncSendButtonState();
     }
@@ -3590,9 +3724,10 @@
       return;
     }
     const bot = state.registry.bots.find((b) => b.id === stream.botId);
+    const provider = bot?.binding?.provider || "default";
     const msg = { seq: "live", kind: "bot", sender_id: stream.botId, created_at_ms: Date.now(), text: stream.text, _live: true };
     const facts = rowFacts(msg);
-    const shell = [stream.botId, bot?.name, bot?.appearance?.shape, bot?.appearance?.palette, state.moods[stream.botId],
+    const shell = [stream.botId, bot?.name, provider, bot?.appearance?.shape, bot?.appearance?.palette, state.moods[stream.botId],
       facts.first, facts.divider, stream.text ? "words" : "waiting"].join("|");
     if (shell !== liveShell || !live.firstChild) {
       liveShell = shell;
@@ -3642,6 +3777,11 @@
           channelsChanged = true;
           continue;
         }
+        if (ev.kind === "channel_cleared" && ev.channel_id) {
+          applyChannelCleared(ev.channel_id);
+          channelsChanged = true;
+          continue;
+        }
         if ((ev.channel_id ?? ev.message?.channel_id) === state.activeChannelId
           && (ev.mood || ev.approval || ev.kind === "turn_cancelled")) {
           standingChanged = true;
@@ -3666,10 +3806,6 @@
         if (ev.kind === "queue_updated" && Array.isArray(ev.queued_messages)) {
           state.queuedMessages = ev.queued_messages;
           queueChanged = true;
-        }
-        if (dom.relayPill.dataset.state && (ev.channel_id ?? ev.message?.channel_id) === state.activeChannelId
-          && ["peer_reply", "relay_paused", "relay_stopped", "relay_discarded"].includes(ev.kind)) {
-          resetRelayPill();
         }
         if (ev.channel_id && ev.kind === "relay_paused") {
           setPendingRelay(ev.channel_id, ev.pending_relay);
@@ -3727,7 +3863,6 @@
       renderBotsRail();
       if (channelsChanged || unreadChanged) renderChannels();
       if (deletedActiveChanged) {
-        renderRoomName();
         renderRoomBar();
         void loadChannelTranscript(state.activeChannelId);
       }
@@ -3918,10 +4053,14 @@
         }
       }
     });
-    async function sendComposerMessage(triggerEvent) {
+    async function sendComposerMessage(triggerEvent, { discuss = false } = {}) {
       const text = dom.composerInput.value.trim();
       const targetChannelId = state.activeChannelId;
-      if (!text || isChannelLocked(targetChannelId)) return;
+      if (!text) {
+        dom.composerInput.focus();
+        return;
+      }
+      if (isChannelLocked(targetChannelId)) return;
       const bot = composerTarget(text);
       if (!bot || canQueueFor(bot) || state.queueActions.has(bot.id)) return;
       state.failedDrafts.delete(failedDraftKey(targetChannelId, bot.id));
@@ -3934,10 +4073,22 @@
       if (bot.id !== state.activeBotId) void selectBot(bot.id);
       dom.composerInput.value = "";
       closeMentionPopup();
-      state.peerRepliesUsed = 0;
-      resetRelayPill();
-      const forceReanchor = dom.reanchorCheck.checked;
-      dom.reanchorCheck.checked = false;
+      const optimisticMsg = {
+        seq: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        _optimistic: true,
+        channel_id: targetChannelId,
+        sender_id: "person",
+        kind: "human",
+        text,
+        created_at_ms: Date.now(),
+      };
+      state.messages.push(optimisticMsg);
+      reindexMessages();
+      renderTranscriptEmpty();
+      if (!document.hidden) {
+        vlist.setItems(state.messages, { scrollToBottom: true });
+        vlist.followEnd();
+      }
       syncSendButtonState();
       try {
         const out = await invokePerson(
@@ -3946,7 +4097,7 @@
             channel_id: targetChannelId,
             bot_id: bot.id,
             text,
-            force_reanchor: forceReanchor,
+            discuss: Boolean(discuss),
           },
           triggerEvent,
         );
@@ -3958,11 +4109,8 @@
           if (out?.bot_message) appendMessageIfNew(out.bot_message);
         }
         if (isActiveTarget()) {
-          resetRelayPill();
-          dom.compileInfo.textContent = `${out.binding_mode} · ${
-            out.dynamic_memory_sent ? "delta sent" : "cache-warm"
-          }`;
-          const peers = mentionedBots(`${text}\n${out.bot_message?.text ?? ""}`, bot.id);
+          dom.compileInfo.textContent = "";
+          const peers = mentionedBots(text, bot.id);
           showBusyPeers(peers.filter((peer) => busyAtStart.has(peer) || isBotBusy(peer)).map((peer) => peer.id));
         }
         renderStageBanner();
@@ -3974,6 +4122,13 @@
           dom.compileInfo.textContent = turnStoppedNote(bot);
           clearChannelStream(targetChannelId, turnStoppedNote(bot));
         } else {
+          const optIdx = state.messages.indexOf(optimisticMsg);
+          if (optIdx >= 0) {
+            state.messages.splice(optIdx, 1);
+            reindexMessages();
+            renderTranscriptEmpty();
+            if (!document.hidden) vlist.setItems(state.messages);
+          }
           dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? plainError(err)}`;
           state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
           if (isActiveTarget()) restoreFailedDraft();
@@ -4023,9 +4178,16 @@
           return;
         }
       }
+      if (ev.key === "Enter" && ev.shiftKey && (ev.ctrlKey || ev.metaKey)) {
+        if (!dom.btnDiscuss.hidden && !dom.btnDiscuss.disabled) {
+          ev.preventDefault();
+          void sendComposerMessage(ev, { discuss: true });
+        }
+        return;
+      }
       if (ev.key === "Enter" && !ev.shiftKey) {
         ev.preventDefault();
-        void sendComposerMessage(ev);
+        void sendComposerMessage(ev, { discuss: false });
       }
     });
     dom.formShape.addEventListener("change", () => {
@@ -4203,7 +4365,12 @@
 
     dom.composerForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      await sendComposerMessage(ev);
+      await sendComposerMessage(ev, { discuss: false });
+    });
+
+    dom.btnDiscuss.addEventListener("click", (ev) => {
+      if (dom.btnDiscuss.hidden || dom.btnDiscuss.disabled) return;
+      void sendComposerMessage(ev, { discuss: true });
     });
 
     dom.btnContinueRelay.addEventListener("click", (ev) => void actOnRelay("bots_continue_relay", ev));
@@ -4223,58 +4390,54 @@
       });
     }
 
-    dom.btnPeerRelay.addEventListener("click", async (ev) => {
-      const targetChannelId = state.activeChannelId;
-      if (isChannelLocked(targetChannelId)) return;
-      const peers = state.registry.bots.filter((bot) => bot.id !== state.activeBotId);
-      if (!peers.length) return;
-      const peer = peers[state.peerRepliesUsed % peers.length];
-      if (isBotBusy(peer)) {
-        showBusyPeers([peer.id]);
+    dom.btnMoreRound.addEventListener("click", (ev) => void moreRound(ev));
+    dom.btnClearRoom.addEventListener("click", () => {
+      if (!dom.roomClearPanel.hidden) {
+        dom.roomClearPanel.hidden = true;
         return;
       }
-      resetRelayPill();
-      let res;
-      try {
-        res = await invokePerson(
-          "bots_peer_reply",
-          {
-            channel_id: targetChannelId,
-            speaker_bot_id: peer.id,
-            text: "",
-          },
-          ev,
-        );
-      } catch (err) {
-        if (isTurnCancelled(err)) {
-          // The person's own Stop: the relay rule stays on the pill, and the stop is said as one.
-          if (state.activeChannelId === targetChannelId) dom.compileInfo.textContent = turnStoppedNote(peer);
-          return;
-        }
-        if (state.activeChannelId === targetChannelId) {
-          if (errorWords(err).includes("already has a turn in progress")) showBusyPeers([peer.id]);
-          else {
-            dom.relayPill.textContent = endpointFailureNote(err) ?? plainError(err);
-            dom.relayPill.dataset.state = "refused";
-          }
-        }
-        return;
-      }
-      if (state.activeChannelId !== targetChannelId) return;
-      if (res.allowed && res.message) {
-        state.peerRepliesUsed = res.reply_index || state.peerRepliesUsed + 1;
-        res.message._relay_index = state.peerRepliesUsed;
-        appendMessageIfNew(res.message);
-        dom.relayPill.textContent = res.is_winding_down
-          ? t("bots.windingDown", "마무리 2/2")
-          : t("bots.relayCountFmt", "릴레이 {{n}}/2", { n: state.peerRepliesUsed });
-      } else if (res.deny_reason) {
-        dom.relayPill.textContent = relayDenyNote(res.deny_reason);
-        dom.relayPill.dataset.state = "refused";
+      dom.roomClearPanel.hidden = false;
+      dom.btnCancelClearRoom.focus();
+    });
+    dom.btnCancelClearRoom.addEventListener("click", () => {
+      dom.roomClearPanel.hidden = true;
+      dom.btnClearRoom.focus();
+    });
+    dom.roomClearPanel.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        dom.roomClearPanel.hidden = true;
+        dom.btnClearRoom.focus();
       }
     });
-
-    dom.btnMoreRound.addEventListener("click", (ev) => void moreRound(ev));
+    dom.btnConfirmClearRoom.addEventListener("click", async (ev) => {
+      const targetId = state.activeChannelId;
+      if (!targetId || dom.btnConfirmClearRoom.disabled) return;
+      dom.btnConfirmClearRoom.disabled = true;
+      dom.btnConfirmClearRoom.setAttribute("aria-busy", "true");
+      try {
+        await invokePerson("bots_clear_channel", { channel_id: targetId }, ev);
+        applyChannelCleared(targetId);
+      } catch (err) {
+        dom.roomClearPanel.hidden = true;
+        dom.compileInfo.textContent = plainError(err);
+      } finally {
+        dom.btnConfirmClearRoom.disabled = false;
+        dom.btnConfirmClearRoom.setAttribute("aria-busy", "false");
+      }
+    });
+    dom.btnRoomModalClear.addEventListener("click", async () => {
+      const targetId = editingRoomId;
+      if (!targetId) return;
+      if (isRoomModalDirty()) {
+        modalCtrl.requestClose();
+        return;
+      }
+      closeRoomModal(true);
+      if (targetId !== state.activeChannelId) await switchChannel(targetId);
+      dom.roomClearPanel.hidden = false;
+      dom.btnCancelClearRoom.focus();
+    });
     dom.btnNewRoom?.addEventListener("click", (ev) => openRoomModal(null, ev.currentTarget));
     for (const opener of [dom.btnRoomSettings, dom.roomTopic]) {
       opener.addEventListener("click", (ev) => openRoomModal(state.activeChannelId, ev.currentTarget));
@@ -4295,49 +4458,8 @@
       closeRoomModal(true);
       if (targetId) await switchChannel(targetId);
     });
-    dom.btnRoomModalDelete.addEventListener("click", async () => {
-      const targetId = editingRoomId;
-      if (!targetId || targetId === "ch-main") return;
-      roomPreviewRevision += 1;
-      const reqRev = roomPreviewRevision;
-      pendingDeleteRoomId = null;
-      showRoomHint("");
-      try {
-        const preview = await invokeCmd("bots_channel_delete_preview", { channel_id: targetId });
-        if (reqRev !== roomPreviewRevision || dom.roomModal.hidden || editingRoomId !== targetId) return;
-        const displayLabel = preview?.display_name || `#${channelLabel(targetId)}`;
-        if (preview?.can_delete) {
-          dom.roomDeletePanel.dataset.tone = "danger";
-          dom.roomDeleteTitle.textContent = t("bots.roomDeleteConfirmTitle", "방 삭제 확인");
-          dom.roomDeleteDesc.textContent = t("bots.roomDeleteConfirmDesc", "'{{name}}' 방과 대화 기록 {{count}}건을 영구 삭제합니다. 되돌릴 수 없습니다.", {
-            name: displayLabel,
-            count: preview.message_count ?? 0,
-          });
-          dom.btnRoomConfirmDelete.disabled = false;
-          pendingDeleteRoomId = targetId;
-        } else {
-          const reasons = [];
-          if ((preview?.active_turn_count ?? 0) > 0 || (preview?.pending_approval_count ?? 0) > 0 || preview?.relay_active) {
-            reasons.push(t("bots.roomDeleteBlockedBusy", "진행 중인 대화"));
-          }
-          if ((preview?.queued_count ?? 0) > 0) {
-            reasons.push(t("bots.roomDeleteBlockedQueued", "대기 메시지 {{count}}건", { count: preview.queued_count }));
-          }
-          if ((preview?.routine_count ?? 0) > 0) {
-            reasons.push(t("bots.roomDeleteBlockedRoutines", "연결된 루틴 {{count}}개", { count: preview.routine_count }));
-          }
-          dom.roomDeletePanel.dataset.tone = "warn";
-          dom.roomDeleteTitle.textContent = t("bots.roomDeleteBlockedTitle", "지금은 이 방을 삭제할 수 없습니다");
-          dom.roomDeleteDesc.textContent = reasons.join(" · ");
-          dom.btnRoomConfirmDelete.disabled = true;
-          pendingDeleteRoomId = null;
-        }
-        setRoomDeleteConfirming(true);
-        dom.btnRoomCancelDelete.focus();
-      } catch (err) {
-        if (reqRev !== roomPreviewRevision || dom.roomModal.hidden || editingRoomId !== targetId) return;
-        showRoomHint(errorWords(err) || "channel_not_found");
-      }
+    dom.btnRoomModalDelete.addEventListener("click", () => {
+      if (editingRoomId) void openRoomDeletePreview(editingRoomId);
     });
     dom.btnRoomCancelDelete.addEventListener("click", () => {
       closeRoomDeleteStrip(true);
@@ -4351,7 +4473,6 @@
         const wasActive = removeChannelLocally(targetId);
         closeRoomModal(true);
         renderChannels();
-        renderRoomName();
         renderRoomBar();
         if (wasActive) {
           await loadChannelTranscript(state.activeChannelId);
@@ -4403,7 +4524,6 @@
         rememberChannel(saved);
         closeRoomModal(true);
         renderChannels();
-        renderRoomName();
         renderRoomBar();
         renderStageBanner();
         syncSendButtonState();
@@ -4494,15 +4614,12 @@
   /* The words drawn from data rather than markup, again in the language now in force. */
   function repaintWords() {
     applyDom();
-    // The markup's own words put the rule back on the relay pill, so a refusal's look goes with its words.
-    delete dom.relayPill.dataset.state;
     renderQueueLoadWarning();
     syncSendButtonState();
     if (!dom.mentionPopup.hidden) renderMentionPopup(true);
     if (state.providers) renderSharedContext();
     renderApprovals();
     renderChannels();
-    renderRoomName();
     renderRoomBar();
     if (!dom.roomModal.hidden) {
       dom.roomModalTitle.textContent = editingRoomId

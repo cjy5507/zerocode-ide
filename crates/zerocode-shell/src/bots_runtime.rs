@@ -12,8 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use serde::Serialize;
-#[cfg(test)]
-use zerocode_core::bots::DelegationPlan;
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::relay::DEFAULT_RESOURCE_LEASE_MS;
 use zerocode_core::bots::{
@@ -529,31 +527,6 @@ impl BotsRuntime {
                 ChainClock::PerTurn {
                     turn_ms: DEFAULT_CHAIN_BUDGET_MS,
                 },
-            )
-        })
-    }
-
-    /// Starts a delegation once the chair's split — the first turn — has ended:
-    /// each of the `assigned` members once and then the chair's result, each on a
-    /// clock of its own, so the person's message takes at most `members + 2`
-    /// turns in all on the one guard.
-    #[cfg(test)]
-    pub(crate) fn start_delegation_after_turn(
-        &self,
-        channel_id: &str,
-        generation: u64,
-        now_ms: i64,
-        hops: VecDeque<PendingRelayHop>,
-        members: usize,
-        assigned: usize,
-    ) -> Option<RelayWindow> {
-        self.start_window(channel_id, generation, hops, |relay| {
-            relay.start_delegation_chain(
-                now_ms,
-                DEFAULT_CHAIN_BUDGET_MS,
-                DEFAULT_CHAIN_BUDGET_MS,
-                members,
-                assigned,
             )
         })
     }
@@ -1995,41 +1968,6 @@ pub(crate) fn discussion_hops(
     hops
 }
 
-/// The turns that follow the chair's split, in the plan's order: each member the
-/// plan gave work, with its share, then the chair's result. Every one of them is
-/// the person's request being worked, so none is "triggered by" a bot: a chair
-/// that gave itself a share, or closes right after one, is not skipped as a bot
-/// answering itself. The person's words are handed on whole, however long: they
-/// are not a peer's reply, so the bound a relay puts on a reply does not apply.
-#[cfg(test)]
-pub(crate) fn delegation_hops(
-    chair: &str,
-    plan: &DelegationPlan,
-    person_text: &str,
-    reply_to_seq: u64,
-) -> VecDeque<PendingRelayHop> {
-    let source = person_text;
-    let of = u8::try_from(plan.assigned().count()).unwrap_or(u8::MAX);
-    let hop = |bot_id: &str, role: DiscussionRole, share: Option<&str>| PendingRelayHop {
-        bot_id: bot_id.to_string(),
-        triggered_by_bot_id: "person".to_string(),
-        source_text: source.to_string(),
-        reply_to_seq,
-        role: Some(role),
-        share: share.map(str::to_string),
-    };
-    let mut hops: VecDeque<PendingRelayHop> = plan
-        .assigned()
-        .enumerate()
-        .map(|(at, (bot_id, share))| {
-            let index = u8::try_from(at + 1).unwrap_or(u8::MAX);
-            hop(bot_id, DiscussionRole::Assigned { index, of }, Some(share))
-        })
-        .collect();
-    hops.push_back(hop(chair, DiscussionRole::Report, None));
-    hops
-}
-
 /// Resolves `@id` and `@display name` in first-mention order, omitting the speaker.
 #[must_use]
 pub(crate) fn parse_mentioned_bot_ids(
@@ -2113,7 +2051,7 @@ pub(crate) fn clamp_bounds_to_primary_monitor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zerocode_core::bots::BotAppearance;
+    use zerocode_core::bots::{BotAppearance, DelegationPlan};
 
     fn make_bot(id: &str, provider: BotProvider, account: &str) -> BotSpec {
         BotSpec {
@@ -6358,6 +6296,59 @@ mod tests {
                 .map_err(|busy| busy.0)
         }
 
+        /// Starts a delegation once the chair's split — the first turn — has ended:
+        /// each of the `assigned` members once and then the chair's result, each on a
+        /// clock of its own, so the person's message takes at most `members + 2`
+        /// turns in all on the one guard.
+        pub(crate) fn start_delegation_after_turn(
+            &self,
+            channel_id: &str,
+            generation: u64,
+            now_ms: i64,
+            hops: VecDeque<PendingRelayHop>,
+            members: usize,
+            assigned: usize,
+        ) -> Option<RelayWindow> {
+            self.start_window(channel_id, generation, hops, |relay| {
+                relay.start_delegation_chain(
+                    now_ms,
+                    DEFAULT_CHAIN_BUDGET_MS,
+                    DEFAULT_CHAIN_BUDGET_MS,
+                    members,
+                    assigned,
+                )
+            })
+        }
+
+        /// The turns that follow the chair's split, in the plan's order.
+        pub(crate) fn delegation_hops(
+            chair: &str,
+            plan: &DelegationPlan,
+            person_text: &str,
+            reply_to_seq: u64,
+        ) -> VecDeque<PendingRelayHop> {
+            let source = person_text;
+            let of = u8::try_from(plan.assigned().count()).unwrap_or(u8::MAX);
+            let hop = |bot_id: &str, role: DiscussionRole, share: Option<&str>| PendingRelayHop {
+                bot_id: bot_id.to_string(),
+                triggered_by_bot_id: "person".to_string(),
+                source_text: source.to_string(),
+                reply_to_seq,
+                role: Some(role),
+                share: share.map(str::to_string),
+            };
+            let mut hops: VecDeque<PendingRelayHop> = plan
+                .assigned()
+                .enumerate()
+                .map(|(at, (bot_id, share))| {
+                    let index = u8::try_from(at + 1).unwrap_or(u8::MAX);
+                    hop(bot_id, DiscussionRole::Assigned { index, of }, Some(share))
+                })
+                .collect();
+            hops.push_back(hop(chair, DiscussionRole::Report, None));
+            hops
+        }
+
         /// Checks whether a peer-to-peer reply turn is allowed without consuming relay budget.
         pub(crate) fn peek_peer_reply(
             &self,
@@ -6372,5 +6363,14 @@ mod tests {
                 |relay| relay.peek_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms),
             )
         }
+    }
+
+    fn delegation_hops(
+        chair: &str,
+        plan: &DelegationPlan,
+        person_text: &str,
+        reply_to_seq: u64,
+    ) -> VecDeque<PendingRelayHop> {
+        BotsRuntime::delegation_hops(chair, plan, person_text, reply_to_seq)
     }
 }
