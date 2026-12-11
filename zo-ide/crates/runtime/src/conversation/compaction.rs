@@ -2768,12 +2768,9 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 // so a summary request over a large conversation would re-bill
                 // the entire prefix as cache-write (measured: ~14-25k tokens
                 // per toggle).
-                effort_override: if self.empty_retry_effort_cap.is_some() {
-                    None
-                } else {
-                    self.effort_override
-                },
+                effort_override: self.effective_effort_override(),
                 effort_step: self.effective_effort_step(),
+                effort_ceiling: self.effective_effort_ceiling(),
                 model_override: None,
                 picture_cap: None,
                 compaction_summary: true,
@@ -2794,6 +2791,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             // untouched too — see the cache-invalidation note above).
             effort_override: None,
             effort_step: None,
+            effort_ceiling: None,
             model_override,
             picture_cap: None,
             compaction_summary: true,

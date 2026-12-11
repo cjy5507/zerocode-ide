@@ -800,24 +800,36 @@ where
             .and_then(|state| state.next)
     }
 
-    pub(super) fn effective_effort_step(&self) -> Option<EffortStep> {
-        let step = self.step_effort_for_request();
-        let Some(cap) = self.empty_retry_effort_cap else {
-            return step;
-        };
-        match step {
-            Some(s) if s.effort.rung() <= cap.rung() => Some(EffortStep {
-                effort: s.effort,
-                band_ceiling: Some(match s.band_ceiling {
-                    Some(c) if c.rung() < cap.rung() => c,
-                    _ => cap,
-                }),
-            }),
-            _ => Some(EffortStep {
-                effort: cap,
-                band_ceiling: Some(cap),
-            }),
+    /// Upper bound on reasoning effort while recovering from empty streams,
+    /// or `None` when not retrying or when the active wire keys its prompt
+    /// cache on effort (`ProviderKind::effort_keys_the_cache`), where lowering
+    /// and restoring effort would rewrite the cached prefix.
+    pub(super) fn effective_effort_ceiling(&self) -> Option<EffortLevel> {
+        let cap = self.empty_retry_effort_cap?;
+        if self
+            .wire_model()
+            .and_then(|(model, _)| ::api::metadata_for_model(model))
+            .is_some_and(|meta| meta.provider.effort_keys_the_cache())
+        {
+            return None;
         }
+        Some(cap)
+    }
+
+    pub(super) fn effective_effort_override(&self) -> Option<u32> {
+        if self.effective_effort_ceiling().is_some() {
+            None
+        } else {
+            self.effort_override
+        }
+    }
+
+    pub(super) fn effective_effort_step(&self) -> Option<EffortStep> {
+        let step = self.step_effort_for_request()?;
+        let Some(cap) = self.effective_effort_ceiling() else {
+            return Some(step);
+        };
+        Some(cap_effort_step(step, cap))
     }
 
     /// Start a turn: the counters are the turn's own, and the first request
@@ -1131,6 +1143,23 @@ fn plan_move(
 pub fn step_rubric_words() -> String {
     let questions = serde_json::to_string(step_questions()).expect("the questions serialize");
     [questions, STEP_STATE_KEYS.join(","), STEP_SIGNAL_KEYS.join(",")].join("\n")
+}
+
+fn cap_effort_step(step: EffortStep, cap: EffortLevel) -> EffortStep {
+    EffortStep {
+        effort: if step.effort.rung() > cap.rung() {
+            cap
+        } else {
+            step.effort
+        },
+        band_ceiling: step.band_ceiling.map(|c| {
+            if c.rung() > cap.rung() {
+                cap
+            } else {
+                c
+            }
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -1591,5 +1620,29 @@ mod tests {
         state.batch = BatchSeen { calls: 2, exec: true, ..BatchSeen::default() };
         state.plan(Some("m"), "s@1");
         assert_eq!(state.screen_streak, 0, "a shell command between presses is other work");
+    }
+
+    #[test]
+    fn cap_effort_step_keeps_pinned_low_pinned_under_medium_cap() {
+        let pinned_low = EffortStep { effort: EffortLevel::Low, band_ceiling: None };
+        assert_eq!(cap_effort_step(pinned_low, EffortLevel::Medium), pinned_low);
+
+        let pinned_high = EffortStep { effort: EffortLevel::High, band_ceiling: None };
+        assert_eq!(
+            cap_effort_step(pinned_high, EffortLevel::Low),
+            EffortStep { effort: EffortLevel::Low, band_ceiling: None }
+        );
+
+        let banded = EffortStep {
+            effort: EffortLevel::High,
+            band_ceiling: Some(EffortLevel::Xhigh),
+        };
+        assert_eq!(
+            cap_effort_step(banded, EffortLevel::Medium),
+            EffortStep {
+                effort: EffortLevel::Medium,
+                band_ceiling: Some(EffortLevel::Medium),
+            }
+        );
     }
 }

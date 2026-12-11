@@ -252,16 +252,13 @@ fn empty_stream_retry_notice(
     model: Option<&str>,
     stop_reason: Option<&str>,
 ) -> String {
-    match stop_reason.filter(|r| !r.is_empty()) {
-        Some(reason) => format!(
-            "empty answer; retrying (attempt {attempt} of {EMPTY_STREAM_ATTEMPTS}) — {} sent no text and no tool call ({reason})",
-            model.unwrap_or("the model")
-        ),
-        None => format!(
-            "empty answer; retrying (attempt {attempt} of {EMPTY_STREAM_ATTEMPTS}) — {} sent no text and no tool call",
-            model.unwrap_or("the model")
-        ),
-    }
+    let model_name = model.unwrap_or("the model");
+    let suffix = stop_reason
+        .filter(|r| !r.is_empty())
+        .map_or_else(String::new, |reason| format!(" ({reason})"));
+    format!(
+        "empty answer; retrying (attempt {attempt} of {EMPTY_STREAM_ATTEMPTS}) — {model_name} sent no text and no tool call{suffix}"
+    )
 }
 
 /// The screen row when the last attempt came back empty too: what the person

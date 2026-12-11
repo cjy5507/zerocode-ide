@@ -275,7 +275,7 @@ pub(crate) fn request_effort(
     effort_band_ceiling: Option<api::EffortLevel>,
     configured_budget: Option<u32>,
 ) -> RequestEffort {
-    match request.effort_step {
+    let mut resolved = match request.effort_step {
         Some(step) => RequestEffort {
             named: Some(step.effort),
             band_ceiling: step.band_ceiling,
@@ -288,7 +288,27 @@ pub(crate) fn request_effort(
             band_ceiling: effort_band_ceiling,
             budget: configured_budget,
         },
+    };
+    if let Some(ceiling) = request.effort_ceiling {
+        if let Some(named) = resolved.named {
+            if named.rung() > ceiling.rung() {
+                resolved.named = Some(ceiling);
+            }
+        }
+        if let Some(band_ceiling) = resolved.band_ceiling {
+            if band_ceiling.rung() > ceiling.rung() {
+                resolved.band_ceiling = Some(ceiling);
+            }
+        }
+        if let Some(budget) = resolved.budget {
+            if let Some(cap_budget) =
+                crate::effort::Effort::for_level(ceiling).map(crate::effort::Effort::budget)
+            {
+                resolved.budget = Some(budget.min(cap_budget));
+            }
+        }
     }
+    resolved
 }
 
 /// Merge an explicit named tier with a budget-derived escalation floor.
@@ -911,6 +931,7 @@ pub(in crate::session) mod tests {
             tool_choice: None,
             effort_override: None,
             effort_step: None,
+            effort_ceiling: None,
             model_override: None,
             picture_cap: None,
             compaction_summary: false,
@@ -954,6 +975,7 @@ pub(in crate::session) mod tests {
             tool_choice: None,
             effort_override: None,
             effort_step: None,
+            effort_ceiling: None,
             model_override: None,
             picture_cap: None,
             compaction_summary: false,
@@ -986,6 +1008,70 @@ pub(in crate::session) mod tests {
         assert_eq!(request_effort(&request, None, None, None).budget, None);
     }
 
+    #[test]
+    fn effort_ceiling_only_lowers_and_never_raises_or_enables_effort() {
+        use api::EffortLevel as L;
+        let mut request = ApiRequest {
+            system_prompt: Arc::from(Vec::<String>::new()),
+            wire_reminders: Arc::from(Vec::<String>::new()),
+            messages: Arc::new(Vec::new()),
+            tool_choice: None,
+            effort_override: None,
+            effort_step: None,
+            effort_ceiling: Some(L::Medium),
+            model_override: None,
+            picture_cap: None,
+            compaction_summary: false,
+        };
+        // Configured Low must never be raised to Medium by a Medium ceiling.
+        let low = request_effort(
+            &request,
+            Some(L::Low),
+            None,
+            Some(crate::effort::Effort::Low.budget()),
+        );
+        assert_eq!(
+            low,
+            RequestEffort {
+                named: Some(L::Low),
+                band_ceiling: None,
+                budget: Some(crate::effort::Effort::Low.budget()),
+            }
+        );
+        // Effort off must stay off under any ceiling.
+        assert_eq!(
+            request_effort(&request, None, None, None),
+            RequestEffort { named: None, band_ceiling: None, budget: None }
+        );
+        // Pinned High under Low ceiling lowers to pinned Low (no band added).
+        request.effort_ceiling = Some(L::Low);
+        let lowered_pin = request_effort(
+            &request,
+            Some(L::High),
+            None,
+            Some(crate::effort::Effort::High.budget()),
+        );
+        assert_eq!(
+            lowered_pin,
+            RequestEffort {
+                named: Some(L::Low),
+                band_ceiling: None,
+                budget: Some(crate::effort::Effort::Low.budget()),
+            }
+        );
+        // Banded Smart Xhigh..Max under Medium ceiling lowers both ends to Medium.
+        request.effort_ceiling = Some(L::Medium);
+        let lowered_band = request_effort(&request, Some(L::Xhigh), Some(L::Max), Some(28_000));
+        assert_eq!(
+            lowered_band,
+            RequestEffort {
+                named: Some(L::Medium),
+                band_ceiling: Some(L::Medium),
+                budget: Some(crate::effort::Effort::Medium.budget()),
+            }
+        );
+    }
+
     fn request_with_tool_history(name: &str) -> ApiRequest {
         ApiRequest {
             system_prompt: Arc::from(Vec::<String>::new()),
@@ -1008,6 +1094,7 @@ pub(in crate::session) mod tests {
             tool_choice: None,
             effort_override: None,
             effort_step: None,
+            effort_ceiling: None,
             model_override: None,
             picture_cap: None,
             compaction_summary: false,
@@ -1362,6 +1449,7 @@ pub(in crate::session) mod tests {
             tool_choice: None,
             effort_override: None,
             effort_step: None,
+            effort_ceiling: None,
             model_override: None,
             picture_cap: None,
             compaction_summary: false,
@@ -1401,6 +1489,7 @@ pub(in crate::session) mod tests {
             tool_choice: None,
             effort_override: None,
             effort_step: None,
+            effort_ceiling: None,
             model_override: None,
             picture_cap: None,
             compaction_summary: false,
@@ -1432,6 +1521,7 @@ pub(in crate::session) mod tests {
             tool_choice: None,
             effort_override: None,
             effort_step: None,
+            effort_ceiling: None,
             model_override: None,
             picture_cap: None,
             compaction_summary: false,
@@ -1478,6 +1568,7 @@ pub(in crate::session) mod tests {
             tool_choice: None,
             effort_override: None,
             effort_step: None,
+            effort_ceiling: None,
             model_override: None,
             picture_cap: None,
             compaction_summary: false,
@@ -1905,6 +1996,7 @@ pub(in crate::session) mod tests {
             tool_choice: None,
             effort_override: None,
             effort_step: None,
+            effort_ceiling: None,
             model_override: None,
             picture_cap: None,
             compaction_summary: false,
