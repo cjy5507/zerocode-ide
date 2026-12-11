@@ -322,15 +322,19 @@ impl PumpScheduler {
 /// as 185928bf3 made it.
 fn keeps_pumping() -> bool {
     pumps_unasked(
-        OPEN_BROWSERS.load(Ordering::Acquire),
-        BIRTHS.load(Ordering::Acquire),
-        EXIT_PENDING.load(Ordering::Acquire),
+        || OPEN_BROWSERS.load(Ordering::Acquire),
+        || BIRTHS.load(Ordering::Acquire),
+        || EXIT_PENDING.load(Ordering::Acquire),
     )
 }
 
-/// [`keeps_pumping`] on its three counts.
-fn pumps_unasked(open_browsers: usize, births: usize, exit_pending: bool) -> bool {
-    open_browsers > 0 || births > 0 || exit_pending
+/// [`keeps_pumping`] on its three reads.
+fn pumps_unasked(
+    open_browsers: impl FnOnce() -> usize,
+    births: impl FnOnce() -> usize,
+    exit_pending: impl FnOnce() -> bool,
+) -> bool {
+    open_browsers() > 0 || births() > 0 || exit_pending()
 }
 
 wrap_browser_process_handler! {
@@ -3043,10 +3047,39 @@ mod tests {
     /// timed out itself.
     #[test]
     fn a_birth_under_way_keeps_the_pump_running_with_no_browser_open() {
-        assert!(pumps_unasked(0, 1, false));
-        assert!(pumps_unasked(1, 0, false));
-        assert!(pumps_unasked(0, 0, true));
-        assert!(!pumps_unasked(0, 0, false));
+        assert!(pumps_unasked(|| 0, || 1, || false));
+        assert!(pumps_unasked(|| 1, || 0, || false));
+        assert!(pumps_unasked(|| 0, || 0, || true));
+        assert!(!pumps_unasked(|| 0, || 0, || false));
+    }
+
+    /// A birth handed over to the open browsers between the pump's reads
+    /// keeps the pump running (t-176431). `on_after_created` raises the open
+    /// count and only then lowers the birth count; a pump that read the open
+    /// count before the raise and the birth count after the fall read 0 and
+    /// 0, and slept with a browser open until the pane's 10 s timeout. Two
+    /// threads cannot be made to meet there on call, so this lays the
+    /// handover before each read in turn.
+    #[test]
+    fn a_birth_handed_over_between_the_pumps_reads_keeps_it_running() {
+        for at in 0..3 {
+            let (open, births, reads) = (
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(1),
+                std::cell::Cell::new(0),
+            );
+            let read = |count: &std::cell::Cell<usize>| {
+                if reads.replace(reads.get() + 1) == at {
+                    open.set(1);
+                    births.set(0);
+                }
+                count.get()
+            };
+            assert!(
+                pumps_unasked(|| read(&open), || read(&births), || false),
+                "the handover fell before read {at}"
+            );
+        }
     }
 
     /// A birth that stood but took longer than two seconds writes one line on
