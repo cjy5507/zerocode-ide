@@ -496,7 +496,7 @@ body {
   width: 26px;
   height: 26px;
   padding: 0;
-  border: 1px solid transparent;
+  border: var(--rule-width) solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--ink-glyph);
@@ -1164,9 +1164,9 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 1px 8px;
+  padding: 1px var(--space-2);
   border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in srgb, var(--ink-mist) 36%, var(--edge-rule));
+  border: var(--rule-width) solid color-mix(in srgb, var(--ink-mist) 36%, var(--edge-rule));
   background: color-mix(in srgb, var(--ink-mist) 10%, var(--surface-raised));
   color: var(--ink-mist);
   font: var(--type-label-12);
@@ -1247,8 +1247,8 @@ body {
 }
 
 .bots-live-dot {
-  width: 5px;
-  height: 5px;
+  width: var(--dot-size);
+  height: var(--dot-size);
 }
 
 .bots-typing-dot:nth-child(2),
@@ -2311,7 +2311,7 @@ h3.bots-md-h {
 }
 
 .bots-routine-meta {
-  font-size: 11px;
+  font-size: var(--text-3xs);
   color: var(--ink-label);
 }
 

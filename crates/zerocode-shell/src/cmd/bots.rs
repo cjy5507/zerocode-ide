@@ -33,7 +33,7 @@ use crate::bots_runtime::{
     APPROVAL_CARD, ApprovalReply, BotApproval, BotQuestionOption, BotQuestionPrompt,
     BotsRelayContinueResponse, BotsRuntime, HumanQueueError, HumanRelayAdmission, PendingRelayHop,
     PendingRelaySummary, QUESTION_CARD, QueuedHumanTurn, RelayWindow, RuntimeBudgetSnapshot,
-    TurnCancel, WarmPoolKey, WarmSessionFingerprint, binding_mode_summary,
+    TurnAdmissionError, TurnCancel, WarmPoolKey, WarmSessionFingerprint, binding_mode_summary,
     clamp_bounds_to_primary_monitor, delegation_hops, discussion_hops, format_channel_history,
     opens_discussion, peer_hops_after_reply, room_members,
 };
@@ -188,6 +188,7 @@ pub(crate) struct BotsBootstrapPayload {
     pub(crate) routines: Vec<RoutineRecord>,
     pub(crate) runtime_budget: RuntimeBudgetSnapshot,
     pub(crate) endpoint_key_present: HashMap<String, bool>,
+    pub(crate) max_composer_attachments: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -266,18 +267,18 @@ pub(crate) struct PickedContextFile {
 }
 
 #[derive(Clone, Debug, Default)]
-struct TurnResult {
-    text: String,
-    metrics: BotTurnMetrics,
+pub(crate) struct TurnResult {
+    pub(crate) text: String,
+    pub(crate) metrics: BotTurnMetrics,
 }
 
-struct TurnPromptSpec<'a> {
-    bots: &'a [BotSpec],
-    input_text: &'a str,
-    attachments_block: Option<&'a str>,
-    force_reanchor: bool,
-    exclude_seq: Option<u64>,
-    is_discussion: bool,
+pub(crate) struct TurnPromptSpec<'a> {
+    pub(crate) bots: &'a [BotSpec],
+    pub(crate) input_text: &'a str,
+    pub(crate) attachments_block: Option<&'a str>,
+    pub(crate) force_reanchor: bool,
+    pub(crate) exclude_seq: Option<u64>,
+    pub(crate) is_discussion: bool,
 }
 
 pub(crate) fn stop_warm_sessions(wires: &crate::wire_runtime::WireRuntime, ids: Vec<u64>) {
@@ -1042,6 +1043,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             routines: state.bots().routines_snapshot(),
             runtime_budget: state.bots().budget_snapshot(),
             endpoint_key_present,
+            max_composer_attachments: MAX_COMPOSER_ATTACHMENTS,
         })
     })
     .await
@@ -2164,6 +2166,8 @@ fn is_forbidden_secret_file(path: &Path) -> bool {
 /// Maximum bytes retained per agy stdout line, `live_text`, or `raw_fallback`.
 /// Chosen, not measured: prevents malformed or runaway stream-json output from exhausting memory.
 const AGY_STREAM_CAP_BYTES: usize = 512 * 1024;
+// chosen, not measured: frequent enough to clear idle wire sessions promptly after TTL without waking CPU unnecessarily
+const WARM_POOL_REAP_INTERVAL: Duration = Duration::from_secs(15);
 
 fn maybe_spawn_warm_reaper(app: &AppHandle, state: &AppState) {
     if state.bots().idle_warm_count() == 0 || !state.bots().try_start_warm_reaper() {
@@ -2175,7 +2179,7 @@ fn maybe_spawn_warm_reaper(app: &AppHandle, state: &AppState) {
         .spawn(move || {
             let state = app.state::<AppState>();
             loop {
-                std::thread::sleep(Duration::from_secs(15));
+                std::thread::sleep(WARM_POOL_REAP_INTERVAL);
                 let expired = state.bots().reap_expired_warm_sessions(Instant::now());
                 stop_warm_sessions(&state.shell_runtime().wires, expired);
                 if state.bots().idle_warm_count() == 0 {
@@ -2814,8 +2818,14 @@ fn execute_antigravity_turn(
             }
         }
     });
+    // chosen, not measured: 5s grace above agy's 120s --print-timeout so clean CLI timeouts finish before hard tree kill
+    const ANTIGRAVITY_TURN_TIMEOUT: Duration = Duration::from_secs(125);
+    // chosen, not measured: responsive cancel latency (~25 Hz) with negligible idle thread overhead
+    const ANTIGRAVITY_POLL_INTERVAL: Duration = Duration::from_millis(40);
+    // chosen, not measured: bounds agy stderr capture to prevent unbounded error output from exhausting memory
+    const MAX_STDERR_BYTES: usize = 32 * 1024;
+
     let stderr_handle = std::thread::spawn(move || {
-        const MAX_STDERR_BYTES: usize = 32 * 1024;
         let mut out = Vec::new();
         let mut limited = stderr.take(MAX_STDERR_BYTES as u64);
         let _ = limited.read_to_end(&mut out);
@@ -2823,7 +2833,7 @@ fn execute_antigravity_turn(
     });
 
     let mut acc = AgyStreamAccumulator::default();
-    let deadline = Instant::now() + Duration::from_secs(125);
+    let deadline = Instant::now() + ANTIGRAVITY_TURN_TIMEOUT;
     loop {
         if cancel.is_cancelled() {
             drop(child_guard);
@@ -2835,9 +2845,13 @@ fn execute_antigravity_turn(
             drop(child_guard);
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
-            return Err("agy turn timed out after 125s".to_string().into());
+            return Err(format!(
+                "agy turn timed out after {}s",
+                ANTIGRAVITY_TURN_TIMEOUT.as_secs()
+            )
+            .into());
         }
-        match line_rx.recv_timeout(Duration::from_millis(40)) {
+        match line_rx.recv_timeout(ANTIGRAVITY_POLL_INTERVAL) {
             Ok(line) => {
                 let prev_activity = acc.activity;
                 let prev_target = acc.activity_target.clone();
@@ -4058,19 +4072,18 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
         });
 }
 
+// chosen, not measured: caps per-message file attachments to keep prompt assembly and UI chips compact
 const MAX_COMPOSER_ATTACHMENTS: usize = 3;
+// chosen, not measured: keeps each attached file excerpt small enough to fit cleanly in turn context
 const MAX_ATTACHMENT_BYTES: usize = 24 * 1024;
+// chosen, not measured: rejects oversized files before reading into memory while allowing typical source files
 const MAX_ATTACHMENT_READ_BYTES: u64 = 4 * 1024 * 1024;
 
 fn truncate_utf8_to_bytes(text: &str, max_bytes: usize) -> (&str, bool) {
     if text.len() <= max_bytes {
         return (text, false);
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&text[..end], true)
+    (&text[..text.floor_char_boundary(max_bytes)], true)
 }
 
 fn display_path_for_attachment(canonical: &Path, canon_root: Option<&Path>) -> String {
@@ -4377,13 +4390,13 @@ struct HumanMessageTurn<'a> {
     room_discusses: bool,
 }
 
-struct ConcurrencyGate {
+pub(crate) struct ConcurrencyGate {
     avail: Mutex<usize>,
     cv: Condvar,
 }
 
 impl ConcurrencyGate {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             avail: Mutex::new(limit.max(1)),
             cv: Condvar::new(),
@@ -4434,6 +4447,28 @@ impl Drop for DiscussionActiveGuard<'_> {
     }
 }
 
+fn emit_discussion_progress_with(
+    runtime: &BotsRuntime,
+    emit_delta: &(dyn Fn(BotDeltaEvent, bool) + Sync),
+    channel_id: &str,
+    phase: DiscussionPhase,
+    completed: usize,
+    total: usize,
+    active_bot_ids: Vec<String>,
+) {
+    emit_delta(
+        BotDeltaEvent {
+            channel_id: Some(channel_id.to_string()),
+            discussion_phase: Some(phase),
+            discussion_completed: Some(completed),
+            discussion_total: Some(total),
+            active_bot_ids: Some(active_bot_ids),
+            ..BotDeltaEvent::new("discussion_progress", runtime.budget_snapshot())
+        },
+        true,
+    );
+}
+
 fn emit_discussion_progress(
     app: &AppHandle,
     state: &AppState,
@@ -4443,24 +4478,26 @@ fn emit_discussion_progress(
     total: usize,
     active_bot_ids: Vec<String>,
 ) {
-    emit_bots_delta(
-        app,
-        state,
-        BotDeltaEvent {
-            channel_id: Some(channel_id.to_string()),
-            discussion_phase: Some(phase),
-            discussion_completed: Some(completed),
-            discussion_total: Some(total),
-            active_bot_ids: Some(active_bot_ids),
-            ..BotDeltaEvent::new("discussion_progress", state.bots().budget_snapshot())
+    emit_discussion_progress_with(
+        state.bots(),
+        &|delta, force| {
+            emit_bots_delta(app, state, delta, force);
         },
-        true,
+        channel_id,
+        phase,
+        completed,
+        total,
+        active_bot_ids,
     );
 }
 
 /// Maximum wait for a busy room member's worker slot before skipping that member for the round.
 /// Chosen, not measured: prevents a busy peer from blocking room discussion indefinitely while letting available peers finish.
 const PARALLEL_SLOT_WAIT_LIMIT: Duration = Duration::from_secs(60);
+// chosen, not measured: fast wakeup when a sibling finishes without spinning CPU
+const PARALLEL_SLOT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+// chosen, not measured: caps concurrent discussion workers to protect host CPU and API rate limits
+const MAX_PARALLEL_DISCUSSION_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MemberSlotWaitError {
@@ -4471,12 +4508,6 @@ pub(crate) enum MemberSlotWaitError {
 
 pub(crate) fn discussion_slot_wait_aborts_round(err: &MemberSlotWaitError) -> bool {
     matches!(err, MemberSlotWaitError::Cancelled)
-}
-
-fn is_transient_slot_busy_reason(reason: &str) -> bool {
-    reason.contains("already has a turn")
-        || reason.contains("worker process budget")
-        || reason.contains("already leased")
 }
 
 fn acquire_discussion_slot_with_wait(
@@ -4492,17 +4523,106 @@ fn acquire_discussion_slot_with_wait(
         }
         match runtime.begin_discussion_member_turn(channel_id, bot, epoch_ms_now()) {
             Ok(cancel) => return Ok(cancel),
-            Err(reason) => {
-                if !is_transient_slot_busy_reason(&reason) {
-                    return Err(MemberSlotWaitError::Busy(reason));
-                }
+            Err(TurnAdmissionError::TransientBusy(_)) => {
                 if Instant::now() >= deadline {
                     return Err(MemberSlotWaitError::SlotTimedOut);
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(PARALLEL_SLOT_POLL_INTERVAL);
+            }
+            Err(TurnAdmissionError::Rejected(reason)) => {
+                return Err(MemberSlotWaitError::Busy(reason));
             }
         }
     }
+}
+
+struct FailedTurnRow<'a> {
+    channel_id: &'a str,
+    bot_id: &'a str,
+    trigger_seq: u64,
+    kind: ChannelMessageKind,
+    text: String,
+    error_kind: BotTurnErrorKind,
+    mood: Option<BotMood>,
+}
+
+fn persist_and_emit_turn_failed_with(
+    config_root: &Path,
+    runtime: &BotsRuntime,
+    emit_delta: &(dyn Fn(BotDeltaEvent, bool) + Sync),
+    row: FailedTurnRow<'_>,
+) {
+    let now_ms = epoch_ms_now();
+    let fail_msg = ChannelMessage {
+        seq: next_message_seq(now_ms),
+        channel_id: row.channel_id.to_string(),
+        sender_id: row.bot_id.to_string(),
+        kind: row.kind,
+        text: row.text,
+        reply_to_seq: Some(row.trigger_seq),
+        created_at_ms: now_ms,
+        metrics: None,
+        attachments: None,
+    };
+    let _ = append_channel_message(config_root, &fail_msg);
+    emit_delta(
+        BotDeltaEvent {
+            bot_id: Some(row.bot_id.to_string()),
+            channel_id: Some(row.channel_id.to_string()),
+            mood: row.mood,
+            message: Some(fail_msg),
+            error_kind: Some(row.error_kind),
+            trigger_seq: Some(row.trigger_seq),
+            ..BotDeltaEvent::new("turn_failed", runtime.budget_snapshot())
+        },
+        true,
+    );
+}
+
+fn persist_and_emit_turn_failed(app: &AppHandle, state: &AppState, row: FailedTurnRow<'_>) {
+    persist_and_emit_turn_failed_with(
+        state.config_root(),
+        state.bots(),
+        &|delta, force| {
+            emit_bots_delta(app, state, delta, force);
+        },
+        row,
+    );
+}
+
+fn persist_parallel_slot_skip_with(
+    config_root: &Path,
+    runtime: &BotsRuntime,
+    emit_delta: &(dyn Fn(BotDeltaEvent, bool) + Sync),
+    channel_id: &str,
+    bot_id: &str,
+    trigger_seq: u64,
+    err: &MemberSlotWaitError,
+) {
+    let reason = match err {
+        MemberSlotWaitError::SlotTimedOut => {
+            let wait_secs = PARALLEL_SLOT_WAIT_LIMIT.as_secs();
+            format!("bot `{bot_id}` skipped this round: busy on another turn for {wait_secs}s")
+        }
+        MemberSlotWaitError::Busy(detail) => {
+            format!("bot `{bot_id}` skipped this round: {detail}")
+        }
+        MemberSlotWaitError::Cancelled => return,
+    };
+    persist_and_emit_turn_failed_with(
+        config_root,
+        runtime,
+        emit_delta,
+        FailedTurnRow {
+            channel_id,
+            bot_id,
+            trigger_seq,
+            kind: ChannelMessageKind::TurnFailed,
+            text: reason,
+            error_kind: BotTurnErrorKind::TimedOut,
+            mood: None,
+        },
+    );
 }
 
 fn emit_parallel_member_slot_skip(
@@ -4513,40 +4633,286 @@ fn emit_parallel_member_slot_skip(
     trigger_seq: u64,
     err: &MemberSlotWaitError,
 ) {
-    let reason = match err {
-        MemberSlotWaitError::SlotTimedOut => {
-            format!("bot `{bot_id}` skipped this round: busy on another turn for 60s")
-        }
-        MemberSlotWaitError::Busy(detail) => {
-            format!("bot `{bot_id}` skipped this round: {detail}")
-        }
-        MemberSlotWaitError::Cancelled => return,
-    };
-    let now_ms = epoch_ms_now();
-    let fail_msg = ChannelMessage {
-        seq: next_message_seq(now_ms),
-        channel_id: channel_id.to_string(),
-        sender_id: bot_id.to_string(),
-        kind: ChannelMessageKind::TurnFailed,
-        text: reason,
-        reply_to_seq: Some(trigger_seq),
-        created_at_ms: now_ms,
-        metrics: None,
-        attachments: None,
-    };
-    let _ = append_channel_message(state.config_root(), &fail_msg);
-    emit_bots_delta(
-        app,
-        state,
-        BotDeltaEvent {
-            bot_id: Some(bot_id.to_string()),
-            channel_id: Some(channel_id.to_string()),
-            message: Some(fail_msg),
-            error_kind: Some(BotTurnErrorKind::TimedOut),
-            trigger_seq: Some(trigger_seq),
-            ..BotDeltaEvent::new("turn_failed", state.bots().budget_snapshot())
+    persist_parallel_slot_skip_with(
+        state.config_root(),
+        state.bots(),
+        &|delta, force| {
+            emit_bots_delta(app, state, delta, force);
         },
-        true,
+        channel_id,
+        bot_id,
+        trigger_seq,
+        err,
+    );
+}
+
+pub(crate) struct ParallelWaveHost<'a> {
+    pub(crate) config_root: &'a Path,
+    pub(crate) local_data_root: &'a Path,
+    pub(crate) runtime: &'a BotsRuntime,
+    pub(crate) emit_delta: &'a (dyn Fn(BotDeltaEvent, bool) + Sync),
+    pub(crate) finish_turn: &'a (dyn Fn(&str, BotMood) + Sync),
+}
+
+pub(crate) struct ParallelWaveContext<'a> {
+    pub(crate) registry: &'a BotRegistry,
+    pub(crate) channel_id: &'a str,
+    pub(crate) relay_generation: u64,
+    pub(crate) trigger_seq: u64,
+    pub(crate) phase: DiscussionPhase,
+    pub(crate) total: usize,
+    pub(crate) persist_pass_skip: bool,
+    pub(crate) gate: &'a ConcurrencyGate,
+    pub(crate) active: &'a Mutex<Vec<String>>,
+    pub(crate) completed: &'a std::sync::atomic::AtomicUsize,
+    pub(crate) last_msg: &'a Mutex<Option<ChannelMessage>>,
+    pub(crate) any_cancelled: &'a std::sync::atomic::AtomicBool,
+    pub(crate) disc_cancel: &'a TurnCancel,
+    pub(crate) spoken_sink: Option<&'a Mutex<Vec<(String, String)>>>,
+}
+
+struct WaveTurnFinishGuard<'a> {
+    finish: &'a (dyn Fn(&str, BotMood) + Sync),
+    bot_id: String,
+    final_mood: BotMood,
+}
+
+impl Drop for WaveTurnFinishGuard<'_> {
+    fn drop(&mut self) {
+        (self.finish)(&self.bot_id, self.final_mood);
+    }
+}
+
+pub(crate) fn run_parallel_discussion_wave_turn_with(
+    host: &ParallelWaveHost<'_>,
+    ctx: &ParallelWaveContext<'_>,
+    speaker_id: &str,
+    run_turn: impl FnOnce(&BotSpec, &TurnPromptSpec<'_>, i64) -> Result<TurnResult, TurnError>,
+    build_prompt: impl FnOnce(&BotSpec) -> String,
+    wait_slot: impl FnOnce(
+        &BotsRuntime,
+        &str,
+        &BotSpec,
+        &TurnCancel,
+    ) -> Result<TurnCancel, MemberSlotWaitError>,
+) {
+    let _permit = ctx.gate.acquire();
+    if let Some(speaker_bot) = ctx.registry.get(speaker_id) {
+        match wait_slot(host.runtime, ctx.channel_id, speaker_bot, ctx.disc_cancel) {
+            Ok(_cancel) => {
+                let mut finish_guard = WaveTurnFinishGuard {
+                    finish: host.finish_turn,
+                    bot_id: speaker_bot.id.clone(),
+                    final_mood: BotMood::Failed,
+                };
+                if ctx.disc_cancel.is_cancelled() {
+                    finish_guard.final_mood = BotMood::Idle;
+                    ctx.any_cancelled
+                        .store(true, std::sync::atomic::Ordering::Release);
+                } else if let Some(grant) = host.runtime.reserve_parallel_discussion_turn(
+                    ctx.channel_id,
+                    ctx.relay_generation,
+                    &speaker_bot.id,
+                    epoch_ms_now(),
+                ) {
+                    let prompt_text = build_prompt(speaker_bot);
+                    let prompt_input = TurnPromptSpec {
+                        bots: &ctx.registry.bots,
+                        input_text: &prompt_text,
+                        attachments_block: None,
+                        force_reanchor: false,
+                        exclude_seq: Some(ctx.trigger_seq),
+                        is_discussion: true,
+                    };
+                    let turn = run_turn(speaker_bot, &prompt_input, grant.deadline_ms);
+                    host.runtime
+                        .finish_reserved_peer_reply(ctx.channel_id, &speaker_bot.id);
+                    match turn {
+                        Ok(result) => {
+                            let is_pass = is_pass_reply(&result.text);
+                            if is_pass && !ctx.persist_pass_skip {
+                                finish_guard.final_mood = BotMood::Responded;
+                            } else {
+                                let (msg_kind, msg_text) = if is_pass {
+                                    (ChannelMessageKind::DiscussionSkip, String::new())
+                                } else {
+                                    (ChannelMessageKind::Bot, result.text.clone())
+                                };
+                                let reply_now = epoch_ms_now();
+                                let candidate = ChannelMessage {
+                                    seq: next_message_seq(reply_now),
+                                    channel_id: ctx.channel_id.to_string(),
+                                    sender_id: speaker_bot.id.clone(),
+                                    kind: msg_kind,
+                                    text: msg_text,
+                                    reply_to_seq: Some(ctx.trigger_seq),
+                                    created_at_ms: reply_now,
+                                    metrics: Some(result.metrics),
+                                    attachments: None,
+                                };
+                                if let Ok(Some(saved_msg)) = try_append_if_not_cancelled(
+                                    host.runtime,
+                                    ctx.channel_id,
+                                    &speaker_bot.id,
+                                    || {
+                                        append_channel_message(host.config_root, &candidate)?;
+                                        Ok(candidate)
+                                    },
+                                ) {
+                                    finish_guard.final_mood = BotMood::Responded;
+                                    if !is_pass && let Some(sink) = ctx.spoken_sink {
+                                        sink.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .push((speaker_bot.id.clone(), result.text));
+                                    }
+                                    *ctx.last_msg
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                        Some(saved_msg.clone());
+                                    (host.emit_delta)(
+                                        BotDeltaEvent {
+                                            bot_id: Some(speaker_bot.id.clone()),
+                                            channel_id: Some(ctx.channel_id.to_string()),
+                                            mood: Some(BotMood::Responded),
+                                            message: Some(saved_msg),
+                                            ..BotDeltaEvent::new(
+                                                "turn_completed",
+                                                host.runtime.budget_snapshot(),
+                                            )
+                                        },
+                                        true,
+                                    );
+                                } else {
+                                    finish_guard.final_mood = BotMood::Idle;
+                                    ctx.any_cancelled
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                }
+                            }
+                        }
+                        Err(err) if err.is_cancelled() || ctx.disc_cancel.is_cancelled() => {
+                            finish_guard.final_mood = BotMood::Idle;
+                            ctx.any_cancelled
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        Err(err) => {
+                            let err_kind = err.error_kind();
+                            let (kind, fail_text) =
+                                failed_turn_line(host.local_data_root, &speaker_bot.id, err);
+                            persist_and_emit_turn_failed_with(
+                                host.config_root,
+                                host.runtime,
+                                host.emit_delta,
+                                FailedTurnRow {
+                                    channel_id: ctx.channel_id,
+                                    bot_id: &speaker_bot.id,
+                                    trigger_seq: ctx.trigger_seq,
+                                    kind,
+                                    text: fail_text,
+                                    error_kind: err_kind,
+                                    mood: Some(BotMood::Failed),
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    finish_guard.final_mood = BotMood::Idle;
+                    if ctx.disc_cancel.is_cancelled() {
+                        ctx.any_cancelled
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+            Err(ref wait_err) if discussion_slot_wait_aborts_round(wait_err) => {
+                ctx.any_cancelled
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            Err(ref wait_err) => {
+                persist_parallel_slot_skip_with(
+                    host.config_root,
+                    host.runtime,
+                    host.emit_delta,
+                    ctx.channel_id,
+                    &speaker_bot.id,
+                    ctx.trigger_seq,
+                    wait_err,
+                );
+            }
+        }
+    }
+
+    let mut active = ctx
+        .active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    active.retain(|id| id != speaker_id);
+    let remaining = active.clone();
+    drop(active);
+    let done = ctx
+        .completed
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
+    emit_discussion_progress_with(
+        host.runtime,
+        host.emit_delta,
+        ctx.channel_id,
+        ctx.phase,
+        done,
+        ctx.total,
+        remaining,
+    );
+}
+
+fn run_parallel_discussion_wave_turn(
+    app: &AppHandle,
+    state: &AppState,
+    ctx: &ParallelWaveContext<'_>,
+    speaker_id: &str,
+    build_prompt: impl FnOnce(&BotSpec) -> String,
+) {
+    let emit_delta = |delta: BotDeltaEvent, force: bool| {
+        emit_bots_delta(app, state, delta, force);
+    };
+    let finish_turn = |bot_id: &str, final_mood: BotMood| {
+        let queue_changed = state.bots().finish_turn(bot_id, final_mood);
+        emit_bots_delta(
+            app,
+            state,
+            BotDeltaEvent {
+                kind: "bot_mood",
+                bot_id: Some(bot_id.to_string()),
+                channel_id: Some(ctx.channel_id.to_string()),
+                mood: Some(final_mood),
+                ..BotDeltaEvent::new("bot_mood", state.bots().budget_snapshot())
+            },
+            true,
+        );
+        if queue_changed {
+            emit_queue_updated(app, state, Some(bot_id));
+        }
+    };
+    let host = ParallelWaveHost {
+        config_root: state.config_root(),
+        local_data_root: state.local_data_root(),
+        runtime: state.bots(),
+        emit_delta: &emit_delta,
+        finish_turn: &finish_turn,
+    };
+    run_parallel_discussion_wave_turn_with(
+        &host,
+        ctx,
+        speaker_id,
+        |bot, prompt_spec, deadline_ms| {
+            execute_bot_turn_for_spec(
+                app,
+                state,
+                bot,
+                ctx.channel_id,
+                prompt_spec,
+                Some(deadline_ms),
+            )
+        },
+        build_prompt,
+        acquire_discussion_slot_with_wait,
     );
 }
 
@@ -4584,8 +4950,8 @@ fn run_parallel_discussion_after_chair(
     ) {
         return Err(TurnError::cancelled());
     }
-    // Clamp to [1, 4]: respects low-memory single-worker hosts while bounding host concurrency.
-    let budget_cap = crate::bots_runtime::worker_process_budget().clamp(1, 4);
+    let budget_cap =
+        crate::bots_runtime::worker_process_budget().clamp(1, MAX_PARALLEL_DISCUSSION_CONCURRENCY);
     let gate = ConcurrencyGate::new(budget_cap);
     let total_w1 = run.members.len();
     let remaining_members = &run.members[1..];
@@ -4606,232 +4972,30 @@ fn run_parallel_discussion_after_chair(
         remaining_members.to_vec(),
     );
 
+    let wave1_ctx = ParallelWaveContext {
+        registry,
+        channel_id,
+        relay_generation: relay.generation,
+        trigger_seq: human_msg.seq,
+        phase: DiscussionPhase::Opening,
+        total: total_w1,
+        persist_pass_skip: true,
+        gate: &gate,
+        active: &active_w1,
+        completed: &completed_w1,
+        last_msg: &last_msg,
+        any_cancelled: &any_cancelled,
+        disc_cancel: &disc_cancel,
+        spoken_sink: Some(&wave1_spoken),
+    };
+    let run_topic = run.topic.as_deref();
     std::thread::scope(|scope| {
         for member_id in remaining_members {
-            let gate_ref = &gate;
-            let active_ref = &active_w1;
-            let completed_ref = &completed_w1;
-            let spoken_ref = &wave1_spoken;
-            let last_msg_ref = &last_msg;
-            let any_cancelled_ref = &any_cancelled;
-            let disc_cancel_ref = &disc_cancel;
-            let run_topic = run.topic.as_deref();
-            let trigger_seq = human_msg.seq;
+            let ctx_ref = &wave1_ctx;
             scope.spawn(move || {
-                let _permit = gate_ref.acquire();
-                let Some(member_bot) = registry.get(member_id) else {
-                    let mut active = active_ref
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    active.retain(|id| id != member_id);
-                    let remaining = active.clone();
-                    drop(active);
-                    let done = completed_ref.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                    emit_discussion_progress(
-                        app,
-                        state,
-                        channel_id,
-                        DiscussionPhase::Opening,
-                        done,
-                        total_w1,
-                        remaining,
-                    );
-                    return;
-                };
-
-                match acquire_discussion_slot_with_wait(
-                    state.bots(),
-                    channel_id,
-                    member_bot,
-                    disc_cancel_ref,
-                ) {
-                    Ok(_cancel) => {
-                        let mut finish_guard = TurnFinishGuard {
-                            app,
-                            state,
-                            channel_id,
-                            bot_id: member_bot.id.clone(),
-                            final_mood: BotMood::Failed,
-                            primary_relay_generation: None,
-                        };
-                        if disc_cancel_ref.is_cancelled() {
-                            finish_guard.final_mood = BotMood::Idle;
-                            any_cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
-                        } else if let Some(grant) = state.bots().reserve_parallel_discussion_turn(
-                            channel_id,
-                            relay.generation,
-                            &member_bot.id,
-                            epoch_ms_now(),
-                        ) {
-                            let asked =
-                                parallel_opening_input(run_topic, text, &member_bot.name, false);
-                            let prompt_input = TurnPromptSpec {
-                                bots: &registry.bots,
-                                input_text: &asked,
-                                attachments_block: None,
-                                force_reanchor: false,
-                                exclude_seq: Some(trigger_seq),
-                                is_discussion: true,
-                            };
-                            let turn = execute_bot_turn_for_spec(
-                                app,
-                                state,
-                                member_bot,
-                                channel_id,
-                                &prompt_input,
-                                Some(grant.deadline_ms),
-                            );
-                            state
-                                .bots()
-                                .finish_reserved_peer_reply(channel_id, &member_bot.id);
-                            match turn {
-                                Ok(result) => {
-                                    let is_pass = is_pass_reply(&result.text);
-                                    let (msg_kind, msg_text) = if is_pass {
-                                        (ChannelMessageKind::DiscussionSkip, String::new())
-                                    } else {
-                                        (ChannelMessageKind::Bot, result.text.clone())
-                                    };
-                                    let reply_now = epoch_ms_now();
-                                    let candidate = ChannelMessage {
-                                        seq: next_message_seq(reply_now),
-                                        channel_id: channel_id.to_string(),
-                                        sender_id: member_bot.id.clone(),
-                                        kind: msg_kind,
-                                        text: msg_text,
-                                        reply_to_seq: Some(trigger_seq),
-                                        created_at_ms: reply_now,
-                                        metrics: Some(result.metrics),
-                                        attachments: None,
-                                    };
-                                    if let Ok(Some(saved_msg)) = try_append_if_not_cancelled(
-                                        state.bots(),
-                                        channel_id,
-                                        &member_bot.id,
-                                        || {
-                                            append_channel_message(
-                                                state.config_root(),
-                                                &candidate,
-                                            )?;
-                                            Ok(candidate)
-                                        },
-                                    ) {
-                                        finish_guard.final_mood = BotMood::Responded;
-                                        if !is_pass {
-                                            spoken_ref
-                                                .lock()
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                                .push((member_bot.id.clone(), result.text));
-                                        }
-                                        *last_msg_ref
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                            Some(saved_msg.clone());
-                                        emit_bots_delta(
-                                            app,
-                                            state,
-                                            BotDeltaEvent {
-                                                bot_id: Some(member_bot.id.clone()),
-                                                channel_id: Some(channel_id.to_string()),
-                                                mood: Some(BotMood::Responded),
-                                                message: Some(saved_msg),
-                                                ..BotDeltaEvent::new(
-                                                    "turn_completed",
-                                                    state.bots().budget_snapshot(),
-                                                )
-                                            },
-                                            true,
-                                        );
-                                    } else {
-                                        finish_guard.final_mood = BotMood::Idle;
-                                        any_cancelled_ref
-                                            .store(true, std::sync::atomic::Ordering::Release);
-                                    }
-                                }
-                                Err(err)
-                                    if err.is_cancelled() || disc_cancel_ref.is_cancelled() =>
-                                {
-                                    finish_guard.final_mood = BotMood::Idle;
-                                    any_cancelled_ref
-                                        .store(true, std::sync::atomic::Ordering::Release);
-                                }
-                                Err(err) => {
-                                    let err_kind = err.error_kind();
-                                    let (kind, fail_text) = failed_turn_line(
-                                        state.local_data_root(),
-                                        &member_bot.id,
-                                        err,
-                                    );
-                                    let now_ms = epoch_ms_now();
-                                    let fail_msg = ChannelMessage {
-                                        seq: next_message_seq(now_ms),
-                                        channel_id: channel_id.to_string(),
-                                        sender_id: member_bot.id.clone(),
-                                        kind,
-                                        text: fail_text,
-                                        reply_to_seq: Some(trigger_seq),
-                                        created_at_ms: now_ms,
-                                        metrics: None,
-                                        attachments: None,
-                                    };
-                                    let _ = append_channel_message(state.config_root(), &fail_msg);
-                                    emit_bots_delta(
-                                        app,
-                                        state,
-                                        BotDeltaEvent {
-                                            bot_id: Some(member_bot.id.clone()),
-                                            channel_id: Some(channel_id.to_string()),
-                                            mood: Some(BotMood::Failed),
-                                            message: Some(fail_msg),
-                                            error_kind: Some(err_kind),
-                                            trigger_seq: Some(trigger_seq),
-                                            ..BotDeltaEvent::new(
-                                                "turn_failed",
-                                                state.bots().budget_snapshot(),
-                                            )
-                                        },
-                                        true,
-                                    );
-                                }
-                            }
-                        } else {
-                            finish_guard.final_mood = BotMood::Idle;
-                            if disc_cancel_ref.is_cancelled() {
-                                any_cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                        }
-                    }
-                    Err(ref wait_err) if discussion_slot_wait_aborts_round(wait_err) => {
-                        any_cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                    Err(ref wait_err) => {
-                        emit_parallel_member_slot_skip(
-                            app,
-                            state,
-                            channel_id,
-                            &member_bot.id,
-                            trigger_seq,
-                            wait_err,
-                        );
-                    }
-                }
-
-                let mut active = active_ref
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                active.retain(|id| id != member_id);
-                let remaining = active.clone();
-                drop(active);
-                let done = completed_ref.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                emit_discussion_progress(
-                    app,
-                    state,
-                    channel_id,
-                    DiscussionPhase::Opening,
-                    done,
-                    total_w1,
-                    remaining,
-                );
+                run_parallel_discussion_wave_turn(app, state, ctx_ref, member_id, |member_bot| {
+                    parallel_opening_input(run_topic, text, &member_bot.name, false)
+                });
             });
         }
     });
@@ -4860,7 +5024,12 @@ fn run_parallel_discussion_after_chair(
     });
 
     // Wave 2 (Targeted Cross-Reaction — naturally skipped when fewer than 2 spoke in Wave 1).
-    let selected = select_rebuttal_speakers(&run.members, &w1_ordered, MAX_REBUTTAL_SPEAKERS);
+    let selected = select_rebuttal_speakers(
+        &run.members,
+        &registry.bots,
+        &w1_ordered,
+        MAX_REBUTTAL_SPEAKERS,
+    );
     if !selected.is_empty() && !disc_cancel.is_cancelled() {
         let total_w2 = selected.len();
         let active_w2: Mutex<Vec<String>> = Mutex::new(selected.clone());
@@ -4876,227 +5045,40 @@ fn run_parallel_discussion_after_chair(
             selected.clone(),
         );
 
+        let wave2_ctx = ParallelWaveContext {
+            registry,
+            channel_id,
+            relay_generation: relay.generation,
+            trigger_seq: human_msg.seq,
+            phase: DiscussionPhase::Rebuttal,
+            total: total_w2,
+            persist_pass_skip: false,
+            gate: &gate,
+            active: &active_w2,
+            completed: &completed_w2,
+            last_msg: &last_msg,
+            any_cancelled: &any_cancelled,
+            disc_cancel: &disc_cancel,
+            spoken_sink: None,
+        };
         std::thread::scope(|scope| {
             for speaker_id in &selected {
-                let gate_ref = &gate;
-                let active_ref = &active_w2;
-                let completed_ref = &completed_w2;
+                let ctx_ref = &wave2_ctx;
                 let w1_ref = &w1_ordered;
-                let last_msg_ref = &last_msg;
-                let any_cancelled_ref = &any_cancelled;
-                let disc_cancel_ref = &disc_cancel;
-                let run_topic = run.topic.as_deref();
-                let trigger_seq = human_msg.seq;
                 scope.spawn(move || {
-                    let _permit = gate_ref.acquire();
-                    if let Some(speaker_bot) = registry.get(speaker_id) {
-                        match acquire_discussion_slot_with_wait(
-                            state.bots(),
-                            channel_id,
-                            speaker_bot,
-                            disc_cancel_ref,
-                        ) {
-                            Ok(_cancel) => {
-                                let mut finish_guard = TurnFinishGuard {
-                                    app,
-                                    state,
-                                    channel_id,
-                                    bot_id: speaker_bot.id.clone(),
-                                    final_mood: BotMood::Failed,
-                                    primary_relay_generation: None,
-                                };
-                                if disc_cancel_ref.is_cancelled() {
-                                    finish_guard.final_mood = BotMood::Idle;
-                                    any_cancelled_ref
-                                        .store(true, std::sync::atomic::Ordering::Release);
-                                } else if let Some(grant) =
-                                    state.bots().reserve_parallel_discussion_turn(
-                                        channel_id,
-                                        relay.generation,
-                                        &speaker_bot.id,
-                                        epoch_ms_now(),
-                                    )
-                                {
-                                    let prior_other: Vec<(String, String)> = w1_ref
-                                        .iter()
-                                        .filter(|(id, _)| id != speaker_id)
-                                        .map(|(id, reply)| {
-                                            let name = registry
-                                                .get(id)
-                                                .map_or_else(|| id.clone(), |b| b.name.clone());
-                                            (name, reply.clone())
-                                        })
-                                        .collect();
-                                    let reb_prompt = rebuttal_input(run_topic, text, &prior_other);
-                                    let prompt_input = TurnPromptSpec {
-                                        bots: &registry.bots,
-                                        input_text: &reb_prompt,
-                                        attachments_block: None,
-                                        force_reanchor: false,
-                                        exclude_seq: Some(trigger_seq),
-                                        is_discussion: true,
-                                    };
-                                    let turn = execute_bot_turn_for_spec(
-                                        app,
-                                        state,
-                                        speaker_bot,
-                                        channel_id,
-                                        &prompt_input,
-                                        Some(grant.deadline_ms),
-                                    );
-                                    state
-                                        .bots()
-                                        .finish_reserved_peer_reply(channel_id, &speaker_bot.id);
-                                    match turn {
-                                        Ok(result) => {
-                                            if is_pass_reply(&result.text) {
-                                                finish_guard.final_mood = BotMood::Responded;
-                                            } else {
-                                                let reply_now = epoch_ms_now();
-                                                let candidate = ChannelMessage {
-                                                    seq: next_message_seq(reply_now),
-                                                    channel_id: channel_id.to_string(),
-                                                    sender_id: speaker_bot.id.clone(),
-                                                    kind: ChannelMessageKind::Bot,
-                                                    text: result.text,
-                                                    reply_to_seq: Some(trigger_seq),
-                                                    created_at_ms: reply_now,
-                                                    metrics: Some(result.metrics),
-                                                    attachments: None,
-                                                };
-                                                if let Ok(Some(saved_msg)) =
-                                                    try_append_if_not_cancelled(
-                                                        state.bots(),
-                                                        channel_id,
-                                                        &speaker_bot.id,
-                                                        || {
-                                                            append_channel_message(
-                                                                state.config_root(),
-                                                                &candidate,
-                                                            )?;
-                                                            Ok(candidate)
-                                                        },
-                                                    )
-                                                {
-                                                    finish_guard.final_mood = BotMood::Responded;
-                                                    *last_msg_ref.lock().unwrap_or_else(
-                                                        std::sync::PoisonError::into_inner,
-                                                    ) = Some(saved_msg.clone());
-                                                    emit_bots_delta(
-                                                        app,
-                                                        state,
-                                                        BotDeltaEvent {
-                                                            bot_id: Some(speaker_bot.id.clone()),
-                                                            channel_id: Some(
-                                                                channel_id.to_string(),
-                                                            ),
-                                                            mood: Some(BotMood::Responded),
-                                                            message: Some(saved_msg),
-                                                            ..BotDeltaEvent::new(
-                                                                "turn_completed",
-                                                                state.bots().budget_snapshot(),
-                                                            )
-                                                        },
-                                                        true,
-                                                    );
-                                                } else {
-                                                    finish_guard.final_mood = BotMood::Idle;
-                                                    any_cancelled_ref.store(
-                                                        true,
-                                                        std::sync::atomic::Ordering::Release,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        Err(err)
-                                            if err.is_cancelled()
-                                                || disc_cancel_ref.is_cancelled() =>
-                                        {
-                                            finish_guard.final_mood = BotMood::Idle;
-                                            any_cancelled_ref
-                                                .store(true, std::sync::atomic::Ordering::Release);
-                                        }
-                                        Err(err) => {
-                                            let err_kind = err.error_kind();
-                                            let (kind, fail_text) = failed_turn_line(
-                                                state.local_data_root(),
-                                                &speaker_bot.id,
-                                                err,
-                                            );
-                                            let now_ms = epoch_ms_now();
-                                            let fail_msg = ChannelMessage {
-                                                seq: next_message_seq(now_ms),
-                                                channel_id: channel_id.to_string(),
-                                                sender_id: speaker_bot.id.clone(),
-                                                kind,
-                                                text: fail_text,
-                                                reply_to_seq: Some(trigger_seq),
-                                                created_at_ms: now_ms,
-                                                metrics: None,
-                                                attachments: None,
-                                            };
-                                            let _ = append_channel_message(
-                                                state.config_root(),
-                                                &fail_msg,
-                                            );
-                                            emit_bots_delta(
-                                                app,
-                                                state,
-                                                BotDeltaEvent {
-                                                    bot_id: Some(speaker_bot.id.clone()),
-                                                    channel_id: Some(channel_id.to_string()),
-                                                    mood: Some(BotMood::Failed),
-                                                    message: Some(fail_msg),
-                                                    error_kind: Some(err_kind),
-                                                    trigger_seq: Some(trigger_seq),
-                                                    ..BotDeltaEvent::new(
-                                                        "turn_failed",
-                                                        state.bots().budget_snapshot(),
-                                                    )
-                                                },
-                                                true,
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    finish_guard.final_mood = BotMood::Idle;
-                                    if disc_cancel_ref.is_cancelled() {
-                                        any_cancelled_ref
-                                            .store(true, std::sync::atomic::Ordering::Release);
-                                    }
-                                }
-                            }
-                            Err(ref wait_err) if discussion_slot_wait_aborts_round(wait_err) => {
-                                any_cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                            Err(ref wait_err) => {
-                                emit_parallel_member_slot_skip(
-                                    app,
-                                    state,
-                                    channel_id,
-                                    &speaker_bot.id,
-                                    trigger_seq,
-                                    wait_err,
-                                );
-                            }
-                        }
-                    }
-                    let mut active = active_ref
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    active.retain(|id| id != speaker_id);
-                    let remaining = active.clone();
-                    drop(active);
-                    let done = completed_ref.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-                    emit_discussion_progress(
-                        app,
-                        state,
-                        channel_id,
-                        DiscussionPhase::Rebuttal,
-                        done,
-                        total_w2,
-                        remaining,
-                    );
+                    run_parallel_discussion_wave_turn(app, state, ctx_ref, speaker_id, |_| {
+                        let prior_other: Vec<(String, String)> = w1_ref
+                            .iter()
+                            .filter(|(id, _)| id != speaker_id)
+                            .map(|(id, reply)| {
+                                let name = registry
+                                    .get(id)
+                                    .map_or_else(|| id.clone(), |b| b.name.clone());
+                                (name, reply.clone())
+                            })
+                            .collect();
+                        rebuttal_input(run_topic, text, &prior_other)
+                    });
                 });
             }
         });
@@ -5241,35 +5223,18 @@ fn run_parallel_discussion_after_chair(
                                 let err_kind = err.error_kind();
                                 let (kind, fail_text) =
                                     failed_turn_line(state.local_data_root(), &synth_bot.id, err);
-                                let now_ms = epoch_ms_now();
-                                let fail_msg = ChannelMessage {
-                                    seq: next_message_seq(now_ms),
-                                    channel_id: channel_id.to_string(),
-                                    sender_id: synth_bot.id.clone(),
-                                    kind,
-                                    text: fail_text,
-                                    reply_to_seq: Some(human_msg.seq),
-                                    created_at_ms: now_ms,
-                                    metrics: None,
-                                    attachments: None,
-                                };
-                                let _ = append_channel_message(state.config_root(), &fail_msg);
-                                emit_bots_delta(
+                                persist_and_emit_turn_failed(
                                     app,
                                     state,
-                                    BotDeltaEvent {
-                                        bot_id: Some(synth_bot.id.clone()),
-                                        channel_id: Some(channel_id.to_string()),
+                                    FailedTurnRow {
+                                        channel_id,
+                                        bot_id: &synth_bot.id,
+                                        trigger_seq: human_msg.seq,
+                                        kind,
+                                        text: fail_text,
+                                        error_kind: err_kind,
                                         mood: Some(BotMood::Failed),
-                                        message: Some(fail_msg),
-                                        error_kind: Some(err_kind),
-                                        trigger_seq: Some(human_msg.seq),
-                                        ..BotDeltaEvent::new(
-                                            "turn_failed",
-                                            state.bots().budget_snapshot(),
-                                        )
                                     },
-                                    true,
                                 );
                             }
                         }
@@ -6862,6 +6827,9 @@ pub(crate) async fn bots_workspace_context(
     .map_err(|error| error.to_string())?
 }
 
+// chosen, not measured: bounds reply_to_seq walks against malformed cycles while covering multi-hop threads
+const MAX_RETRY_ANCESTOR_HOPS: usize = 8;
+
 fn find_human_ancestor<'a>(
     messages: &'a [ChannelMessage],
     start: &'a ChannelMessage,
@@ -6869,7 +6837,7 @@ fn find_human_ancestor<'a>(
     let mut seen = HashSet::new();
     seen.insert(start.seq);
     let mut next_seq = start.reply_to_seq;
-    for _ in 0..8 {
+    for _ in 0..MAX_RETRY_ANCESTOR_HOPS {
         let seq = next_seq?;
         if !seen.insert(seq) {
             return None;

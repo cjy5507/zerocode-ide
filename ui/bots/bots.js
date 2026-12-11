@@ -97,6 +97,7 @@
     savingMemorySeqs: new Set(),
     failedTurnsByChannel: new Map(),
     composerAttachments: [],
+    maxComposerAttachments: null,
   };
 
   const deletedChannelIds = new Set();
@@ -2150,18 +2151,15 @@
     return state.rooms.get(channelId) ?? null;
   }
 
-  function roomTurnCaps(info, memberCount = roomMembers().length) {
-    const count = Math.max(0, memberCount);
+  function positiveIntOrNull(value) {
+    return Number.isInteger(value) && value > 0 ? value : null;
+  }
+
+  function roomTurnCaps(info) {
     return {
-      discussionMaxTurns: Number.isFinite(info?.discussion_max_turns)
-        ? info.discussion_max_turns
-        : (count < 2 ? 1 : count + Math.min(count - 1, 2) + 1),
-      extraRoundMaxTurns: Number.isFinite(info?.extra_round_max_turns)
-        ? info.extra_round_max_turns
-        : count + 1,
-      delegationMaxTurns: Number.isFinite(info?.delegation_max_turns)
-        ? info.delegation_max_turns
-        : count + 2,
+      discussionMaxTurns: positiveIntOrNull(info?.discussion_max_turns),
+      extraRoundMaxTurns: positiveIntOrNull(info?.extra_round_max_turns),
+      delegationMaxTurns: positiveIntOrNull(info?.delegation_max_turns),
     };
   }
 
@@ -2194,15 +2192,20 @@
     const members = roomMembers();
     const chair = members[0];
     const tagged = members.length >= 2 ? mentionedBots(dom.composerInput.value)[0] : null;
-    const caps = roomTurnCaps(activeChannelInfo(), members.length);
+    const caps = roomTurnCaps(activeChannelInfo());
     const words = members.length < 2 ? ""
       : tagged ? t("bots.costTagged", "@{{name}} 단독 1턴 (분담·토론 없음)", { name: tagged.name })
-        : t("bots.costDiscussionHint", "진행자 {{chair}}가 받아 인사면 바로 답하고, 주제면 토론(최대 {{turns}}턴)·업무면 분담(최대 {{delegateTurns}}턴)합니다 · 사용 계정: {{accounts}} · 한 봇만 부르려면 @태그", {
-          chair: chair.name,
-          turns: caps.discussionMaxTurns,
-          delegateTurns: caps.delegationMaxTurns,
-          accounts: roomAccountSummary(members),
-        });
+        : (caps.discussionMaxTurns !== null && caps.delegationMaxTurns !== null)
+          ? t("bots.costDiscussionHint", "진행자({{chair}})가 받아 인사면 바로 답하고, 주제면 토론(최대 {{turns}}턴)·업무면 분담(최대 {{delegateTurns}}턴)합니다 · 사용 계정: {{accounts}} · 한 봇만 부르려면 @태그", {
+            chair: chair.name,
+            turns: caps.discussionMaxTurns,
+            delegateTurns: caps.delegationMaxTurns,
+            accounts: roomAccountSummary(members),
+          })
+          : t("bots.costDiscussionHintNoCaps", "진행자({{chair}})가 받아 인사면 바로 답하고, 주제면 토론·업무면 분담합니다 · 사용 계정: {{accounts}} · 한 봇만 부르려면 @태그", {
+            chair: chair.name,
+            accounts: roomAccountSummary(members),
+          });
     dom.discussionCost.hidden = !words;
     if (dom.discussionCost.textContent !== words) dom.discussionCost.textContent = words;
     dom.discussionCost.dataset.tagged = String(Boolean(tagged));
@@ -2223,11 +2226,13 @@
     const shown = members.length >= 2 && lastNonSkip?.kind === "discussion_conclusion";
     dom.btnMoreRound.hidden = !shown;
     if (!shown) return;
-    const caps = roomTurnCaps(activeChannelInfo(), members.length);
+    const caps = roomTurnCaps(activeChannelInfo());
     const running = state.roundActions.has(state.activeChannelId);
     dom.btnMoreRound.textContent = running
       ? t("bots.moreRoundRunning", "토론 중…")
-      : t("bots.moreRound", "+1바퀴 더 (최대 {{turns}}턴)", { turns: caps.extraRoundMaxTurns });
+      : caps.extraRoundMaxTurns !== null
+        ? t("bots.moreRound", "+1바퀴 더 (최대 {{turns}}턴)", { turns: caps.extraRoundMaxTurns })
+        : t("bots.moreRoundNoCap", "+1바퀴 더");
     dom.btnMoreRound.disabled = isChannelLocked(state.activeChannelId);
     dom.btnMoreRound.setAttribute("aria-busy", String(running));
   }
@@ -3178,8 +3183,9 @@
    * and the backend says whether anything was running there. */
   function stoppableTurn() {
     const channelId = state.activeChannelId;
-    const bot = [activeBot(), ...state.registry.bots].find((candidate) => candidate
-      && isTurnMood(botMood(candidate)) && (state.turnChannels.get(candidate.id) ?? channelId) === channelId);
+    const active = activeBot();
+    const running = activeTurnBotsInChannel(channelId);
+    const bot = (active && running.find((candidate) => candidate.id === active.id)) || running[0];
     if (bot) return { bot, channelId };
     // Between two turns of a delegation or discussion nothing runs, yet the chain is open: the person's Stop
     // stays available, naming the chair, and ends the remaining hops.
@@ -3226,9 +3232,7 @@
     const { bot, channelId } = turn;
     const delegating = Boolean(openDelegationPlan());
     const runningAgy = delegating
-      ? state.registry.bots.find((candidate) => candidate.binding?.provider === "antigravity"
-        && isTurnMood(botMood(candidate))
-        && (state.turnChannels.get(candidate.id) ?? channelId) === channelId)
+      ? activeTurnBotsInChannel(channelId).find((candidate) => candidate.binding?.provider === "antigravity")
       : null;
     state.stopActions.add(bot.id);
     syncStopButton();
@@ -3418,11 +3422,16 @@
     });
   }
 
+  function composerAttachmentLimit() {
+    return state.maxComposerAttachments;
+  }
+
   function renderComposerAttachments() {
     if (!dom.composerAttachments) return;
     const list = state.composerAttachments;
+    const limit = composerAttachmentLimit();
     dom.composerAttachments.hidden = list.length === 0;
-    if (dom.btnAttachFiles) dom.btnAttachFiles.disabled = list.length >= 3;
+    if (dom.btnAttachFiles) dom.btnAttachFiles.disabled = limit !== null && list.length >= limit;
     if (!list.length) {
       dom.composerAttachments.replaceChildren();
       return;
@@ -4757,10 +4766,11 @@
       try {
         const picked = await invokePerson("bots_pick_context_files", { channel_id: state.activeChannelId }, ev);
         if (!Array.isArray(picked) || !picked.length) return;
+        const limit = composerAttachmentLimit();
         for (const file of picked) {
           if (!file?.path) continue;
           if (state.composerAttachments.some((item) => item.path === file.path)) continue;
-          if (state.composerAttachments.length >= 3) break;
+          if (limit !== null && state.composerAttachments.length >= limit) break;
           state.composerAttachments.push(file);
         }
         renderComposerAttachments();
@@ -5586,6 +5596,9 @@
     ]);
     applyDom();
     deletedChannelIds.clear();
+    state.maxComposerAttachments = Number.isInteger(snap.max_composer_attachments) && snap.max_composer_attachments > 0
+      ? snap.max_composer_attachments
+      : null;
     state.registry = snap.registry || { schema_version: 1, bots: [] };
     applySharedContext(snap);
     state.activeChannelId = snap.active_channel_id || "ch-main";

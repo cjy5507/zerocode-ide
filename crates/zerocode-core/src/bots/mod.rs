@@ -13,9 +13,9 @@ pub mod routine;
 pub mod zo_isolation;
 
 pub use memory::{
-    CompiledTurnContext, MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, MemoryProposal,
-    RoleDocument, SECTION_DECISIONS, SECTION_FACTS, SECTION_OPEN_THREADS, TurnContextCursor,
-    compile_turn_context, compile_turn_context_for_session, extract_memory_proposal,
+    CompiledTurnContext, MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, RoleDocument,
+    SECTION_DECISIONS, SECTION_FACTS, SECTION_OPEN_THREADS, TurnContextCursor,
+    compile_turn_context, compile_turn_context_for_session,
 };
 pub use model::{
     BotActivityKind, BotAppearance, BotCustomEndpoint, BotMessageAttachmentMeta, BotMood,
@@ -36,8 +36,8 @@ pub use relay::{
     classify_chair_triage_reply, delegation_input, delegation_ledger, delegation_member_kind,
     delegation_outcomes, delegation_split_input, delegation_turns, discussion_input,
     discussion_reply, discussion_turns, extra_round_max_turns, is_pass_reply,
-    parallel_discussion_max_turns, parallel_opening_input, parse_delegation_plan, rebuttal_input,
-    select_rebuttal_speakers, strip_solo_marker,
+    parallel_discussion_max_turns, parallel_opening_input, parse_delegation_plan,
+    parse_mentioned_bot_ids, rebuttal_input, select_rebuttal_speakers, strip_solo_marker,
 };
 pub use routine::{
     FATIGUE_FAILURE_LIMIT, MAX_ACTIVE_ROUTINES, MAX_ROUTINES_TOTAL, MIN_INTERVAL_MS, RoutineRecord,

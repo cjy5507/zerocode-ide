@@ -29,9 +29,14 @@ use crate::bots_store::{QueueLoadWarning, load_pending_human_queue, save_pending
 pub(crate) const MAX_PENDING_APPROVALS: usize = 64;
 pub(crate) const LIVE_NOTIFY_GAP_MS: i64 = 33;
 pub(crate) const DEFAULT_CHAIN_BUDGET_MS: i64 = 120_000;
+// chosen, not measured: keeps warm wire processes alive briefly across back-to-back turns while reaping idle RAM quickly
 pub(crate) const WARM_WIRE_IDLE_TTL: Duration = Duration::from_secs(120);
+// chosen, not measured: avoids repeated `git status` subprocess spawns during rapid composer updates while staying fresh
 pub(crate) const WORKSPACE_BRIEF_CACHE_TTL: Duration = Duration::from_secs(10);
+// chosen, not measured: bounds picked external file allowlist memory across long sessions
 const MAX_PICKED_CONTEXT_ALLOWLIST: usize = 256;
+// chosen, not measured: bounds cached git workspace summaries across multi-project switches
+const MAX_WORKSPACE_BRIEF_CACHE_ENTRIES: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct WarmPoolKey {
@@ -653,9 +658,20 @@ impl BotsRuntimeState {
     }
 }
 
-/// Turn admission only refuses while a bot, process slot, or workspace is busy.
-#[derive(Debug)]
-struct TurnSlotBusy(String);
+/// Reason a bot turn could not be admitted immediately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TurnAdmissionError {
+    TransientBusy(String),
+    Rejected(String),
+}
+
+impl TurnAdmissionError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::TransientBusy(msg) | Self::Rejected(msg) => msg,
+        }
+    }
+}
 
 /// Shared host runtime state for ZeroCode Bots.
 pub(crate) struct BotsRuntime {
@@ -893,9 +909,9 @@ impl BotsRuntime {
         channel_id: &str,
         bot: &BotSpec,
         now_ms: i64,
-    ) -> Result<TurnCancel, String> {
+    ) -> Result<TurnCancel, TurnAdmissionError> {
         let mut state = self.lock_state();
-        begin_system_turn_locked(&mut state, channel_id, bot, now_ms).map_err(|busy| busy.0)?;
+        begin_system_turn_locked(&mut state, channel_id, bot, now_ms)?;
         Ok(state
             .turn_cancels
             .get(&(channel_id.to_string(), bot.id.clone()))
@@ -928,7 +944,7 @@ impl BotsRuntime {
         state
             .workspace_brief_cache
             .retain(|_, (at, _)| now.saturating_duration_since(*at) < WORKSPACE_BRIEF_CACHE_TTL);
-        if state.workspace_brief_cache.len() >= 16 {
+        if state.workspace_brief_cache.len() >= MAX_WORKSPACE_BRIEF_CACHE_ENTRIES {
             state.workspace_brief_cache.clear();
         }
         state.workspace_brief_cache.insert(root, (now, brief));
@@ -1018,7 +1034,8 @@ impl BotsRuntime {
         if state.active_discussions.contains_key(channel_id) {
             return Err("channel_busy".to_string());
         }
-        begin_system_turn_locked(&mut state, channel_id, bot, now_ms).map_err(|busy| busy.0)?;
+        begin_system_turn_locked(&mut state, channel_id, bot, now_ms)
+            .map_err(TurnAdmissionError::into_message)?;
         Ok(reserve_human_relay(&mut state, channel_id, &bot.id))
     }
 
@@ -1699,7 +1716,7 @@ impl BotsRuntime {
         bot: Option<&BotSpec>,
     ) -> Result<RelayDecision, String> {
         self.try_relay_reply(channel_id, speaker_bot_id, text, now_ms, bot, Slot::Manual)
-            .map_err(|busy| busy.0)
+            .map_err(TurnAdmissionError::into_message)
     }
 
     fn try_relay_reply(
@@ -1710,7 +1727,7 @@ impl BotsRuntime {
         now_ms: i64,
         bot: Option<&BotSpec>,
         slot: Slot,
-    ) -> Result<RelayDecision, TurnSlotBusy> {
+    ) -> Result<RelayDecision, TurnAdmissionError> {
         let (generation, closing, unbounded_source) = match slot {
             Slot::Manual => (None, false, false),
             Slot::Window {
@@ -2172,7 +2189,7 @@ fn begin_system_turn_locked(
     channel_id: &str,
     bot: &BotSpec,
     now_ms: i64,
-) -> Result<(), TurnSlotBusy> {
+) -> Result<(), TurnAdmissionError> {
     let mux_key = acquire_turn_slot_locked(state, bot, now_ms)?;
     record_active_turn_locked(state, channel_id, bot, mux_key, now_ms);
     Ok(())
@@ -2182,9 +2199,9 @@ fn acquire_turn_slot_locked(
     state: &mut BotsRuntimeState,
     bot: &BotSpec,
     now_ms: i64,
-) -> Result<Option<String>, TurnSlotBusy> {
+) -> Result<Option<String>, TurnAdmissionError> {
     if state.active_turns.contains_key(&bot.id) {
-        return Err(TurnSlotBusy(format!(
+        return Err(TurnAdmissionError::TransientBusy(format!(
             "bot `{}` already has a turn in progress",
             bot.id
         )));
@@ -2199,7 +2216,7 @@ fn acquire_turn_slot_locked(
             .any(|turn| turn.multiplex_key.as_deref() == Some(key.as_str()))
     });
     if !shares_existing && current_procs >= max_procs {
-        return Err(TurnSlotBusy(format!(
+        return Err(TurnAdmissionError::TransientBusy(format!(
             "worker process budget reached ({current_procs}/{max_procs})"
         )));
     }
@@ -2218,7 +2235,12 @@ fn acquire_turn_slot_locked(
                 now_ms,
                 DEFAULT_RESOURCE_LEASE_MS,
             )
-            .map_err(|err| TurnSlotBusy(err.to_string()))?;
+            .map_err(|err| match err {
+                BotsError::ResourceConflict { .. } => {
+                    TurnAdmissionError::TransientBusy(err.to_string())
+                }
+                other => TurnAdmissionError::Rejected(other.to_string()),
+            })?;
     }
 
     Ok(mux_key)
@@ -2554,58 +2576,7 @@ pub(crate) fn parse_mentioned_bot_ids(
     bots: &[BotSpec],
     exclude_bot_id: &str,
 ) -> Vec<String> {
-    let mut suffixes = text
-        .match_indices('@')
-        .filter_map(|(at, _)| {
-            let inside_word = text[..at]
-                .chars()
-                .next_back()
-                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
-            (!inside_word).then_some(&text[at + 1..])
-        })
-        .peekable();
-    if suffixes.peek().is_none() {
-        return Vec::new();
-    }
-
-    let eligible = bots
-        .iter()
-        .filter(|bot| !bot.id.eq_ignore_ascii_case(exclude_bot_id));
-    let mut candidates: Vec<_> = eligible
-        .clone()
-        .map(|bot| (bot.id.as_str(), bot.id.as_str(), true))
-        .chain(eligible.map(|bot| (bot.id.as_str(), bot.name.trim(), false)))
-        .filter(|(_, alias, _)| !alias.is_empty())
-        .collect();
-    candidates.sort_by_cached_key(|(_, alias, _)| std::cmp::Reverse(alias.chars().count()));
-
-    let Ok(aliases) = regex::RegexSet::new(candidates.iter().map(|(_, alias, is_id)| {
-        let case = if *is_id { "i-u" } else { "i" };
-        let boundary = if alias.as_bytes().last().is_some_and(u8::is_ascii) {
-            r"(?:\z|[^A-Za-z0-9_-])"
-        } else {
-            // Hangul particles attach directly, without a word break.
-            r"(?:\z|[^\p{L}\p{M}\p{N}]|\p{Hangul})"
-        };
-        format!(r"\A(?{case}:{}){boundary}", regex::escape(alias))
-    })) else {
-        return Vec::new();
-    };
-
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for suffix in suffixes {
-        if let Some(id) = aliases
-            .matches(suffix)
-            .iter()
-            .next()
-            .map(|i| candidates[i].0)
-            && seen.insert(id)
-        {
-            out.push(id.to_owned());
-        }
-    }
-    out
+    zerocode_core::bots::parse_mentioned_bot_ids(text, bots, exclude_bot_id)
 }
 
 /// Clamps logical `(x, y, width, height)` inside `primary` monitor bounds after display unplugging.
@@ -6950,7 +6921,7 @@ mod tests {
             now_ms: i64,
         ) -> Result<(), String> {
             begin_system_turn_locked(&mut self.lock_state(), channel_id, bot, now_ms)
-                .map_err(|busy| busy.0)
+                .map_err(TurnAdmissionError::into_message)
         }
 
         /// Checks whether a peer-to-peer reply turn is allowed without consuming relay budget.
@@ -7238,5 +7209,117 @@ mod tests {
         drop(disc_cancel);
         rt.finish_discussion("ch-par");
         rt.finish_relay_window("ch-par", admission.generation);
+    }
+
+    #[test]
+    fn begin_discussion_member_turn_distinguishes_transient_busy_from_rejected() {
+        let rt = BotsRuntime::default();
+        let bot_a = make_bot("bot-a", BotProvider::Claude, "acc-a");
+        let mut bot_b = make_bot("bot-b", BotProvider::Codex, "acc-b");
+        bot_b.workspace_path = bot_a.workspace_path.clone();
+
+        assert!(
+            rt.begin_discussion_member_turn("ch-1", &bot_a, 1_000)
+                .is_ok()
+        );
+
+        // Same bot already running -> TransientBusy
+        assert!(matches!(
+            rt.begin_discussion_member_turn("ch-1", &bot_a, 1_050),
+            Err(TurnAdmissionError::TransientBusy(_))
+        ));
+
+        // Different bot sharing same workspace_path -> TransientBusy (ResourceConflict)
+        assert!(matches!(
+            rt.begin_discussion_member_turn("ch-1", &bot_b, 1_100),
+            Err(TurnAdmissionError::TransientBusy(_))
+        ));
+
+        rt.finish_turn(&bot_a.id, BotMood::Idle);
+
+        // Fill lock table to MAX_RESOURCE_LOCKS -> next distinct workspace is Rejected
+        for idx in 0..zerocode_core::bots::MAX_RESOURCE_LOCKS {
+            let mut filler = make_bot(&format!("filler-{idx}"), BotProvider::Codex, "acc-f");
+            filler.workspace_path = Some(format!("/Users/dev/ws-{idx}"));
+            let mut state = rt.lock_state();
+            state
+                .locks
+                .acquire(
+                    ResourceKey::WorkspacePath(format!("/Users/dev/ws-{idx}")),
+                    &filler.id,
+                    1_200,
+                    60_000,
+                )
+                .expect("fill lock table");
+        }
+        let mut overflow = make_bot("bot-overflow", BotProvider::Codex, "acc-o");
+        overflow.workspace_path = Some("/Users/dev/ws-overflow".to_string());
+        assert!(matches!(
+            rt.begin_discussion_member_turn("ch-1", &overflow, 1_250),
+            Err(TurnAdmissionError::Rejected(_))
+        ));
+    }
+
+    #[test]
+    fn parallel_discussion_slot_timeout_skips_member_without_blocking_conclusion_or_exceeding_cap()
+    {
+        use zerocode_core::bots::parallel_discussion_max_turns;
+
+        let rt = BotsRuntime::default();
+        let chair = make_bot("bot-a", BotProvider::Claude, "acc-a");
+        let mut bot_b = make_bot("bot-b", BotProvider::Codex, "acc-b");
+        bot_b.workspace_path = Some("/Users/dev/acme-b".to_string());
+        let mut bot_c = make_bot("bot-c", BotProvider::Codex, "acc-c");
+        bot_c.workspace_path = Some("/Users/dev/acme-c".to_string());
+
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, "ch-skip", &chair, 1_000)
+            .expect("chair opening");
+        rt.finish_turn(&chair.id, BotMood::Responded);
+
+        let _disc_cancel = rt
+            .begin_discussion_if_generation("ch-skip", admission.generation)
+            .expect("discussion begins");
+        assert!(rt.start_parallel_discussion_guard("ch-skip", admission.generation, 1_100, 3));
+
+        // bot-b is busy on another room's turn, so its discussion slot request hits TransientBusy.
+        assert!(
+            rt.begin_discussion_member_turn("ch-other", &bot_b, 1_150)
+                .is_ok()
+        );
+        assert!(matches!(
+            rt.begin_discussion_member_turn("ch-skip", &bot_b, 1_160),
+            Err(TurnAdmissionError::TransientBusy(_))
+        ));
+
+        // bot-c speaks in Wave 1 and Wave 2, then Chair Conclusion still gets a reserved slot.
+        let mut reserved_turns = 1_usize; // Chair opening turn
+        assert!(
+            rt.reserve_parallel_discussion_turn("ch-skip", admission.generation, "bot-c", 1_200)
+                .is_some()
+        );
+        reserved_turns += 1;
+        rt.finish_reserved_peer_reply("ch-skip", "bot-c");
+
+        assert!(
+            rt.reserve_parallel_discussion_turn("ch-skip", admission.generation, "bot-c", 1_300)
+                .is_some()
+        );
+        reserved_turns += 1;
+        rt.finish_reserved_peer_reply("ch-skip", "bot-c");
+
+        assert!(
+            rt.reserve_parallel_discussion_turn("ch-skip", admission.generation, "bot-a", 1_400)
+                .is_some(),
+            "Chair Conclusion must still reserve its turn after sibling slot timeout"
+        );
+        reserved_turns += 1;
+        rt.finish_reserved_peer_reply("ch-skip", "bot-a");
+
+        assert!(reserved_turns <= parallel_discussion_max_turns(3));
+
+        rt.finish_turn(&bot_b.id, BotMood::Idle);
+        rt.finish_discussion("ch-skip");
+        rt.finish_relay_window("ch-skip", admission.generation);
     }
 }

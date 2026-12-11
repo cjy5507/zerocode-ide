@@ -43305,4 +43305,295 @@ mod bots_providers {
         assert_eq!(info.extra_round_max_turns, extra_round_max_turns(3));
         assert_eq!(info.delegation_max_turns, usize::from(delegation_turns(3)));
     }
+
+    #[test]
+    fn parallel_discussion_wave_turn_handles_slot_timeout_runs_conclusion_and_stays_within_max_turns()
+     {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::{append_channel_message, create_room, read_channel_page};
+        use crate::cmd::bots::{
+            BotDeltaEvent, ConcurrencyGate, MemberSlotWaitError, ParallelWaveContext,
+            ParallelWaveHost, TurnResult, run_parallel_discussion_wave_turn_with,
+        };
+        use zerocode_core::bots::{
+            BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec,
+            BotTurnErrorKind, BotTurnMetrics, ChannelMessage, ChannelMessageKind, DiscussionPhase,
+            MAX_REBUTTAL_SPEAKERS, TurnHand, parallel_discussion_max_turns, parallel_opening_input,
+            rebuttal_input, select_rebuttal_speakers,
+        };
+
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let make_bot = |id: &str, name: &str| BotSpec {
+            id: id.to_string(),
+            name: name.to_string(),
+            summary: String::new(),
+            appearance: BotAppearance {
+                shape: "pebble".to_string(),
+                palette: "cobalt".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider: BotProvider::Codex,
+                account_id: None,
+                model: "gpt-5".to_string(),
+                effort: None,
+            },
+            workspace_path: None,
+            custom_endpoint: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let registry = BotRegistry {
+            schema_version: zerocode_core::bots::SCHEMA_VERSION,
+            bots: vec![
+                make_bot("bot-a", "Chair"),
+                make_bot("bot-b", "Builder"),
+                make_bot("bot-c", "Reviewer"),
+            ],
+        };
+        let members = vec![
+            "bot-a".to_string(),
+            "bot-b".to_string(),
+            "bot-c".to_string(),
+        ];
+        let info = create_room(
+            config_dir.path(),
+            TurnHand::Person,
+            "Parallel Room",
+            "Design",
+            &members,
+            &members,
+            1_000,
+        )
+        .expect("create room");
+        assert_eq!(info.discussion_max_turns, parallel_discussion_max_turns(3));
+
+        let rt = BotsRuntime::default();
+        let chair = &registry.bots[0];
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, &info.id, chair, 1_000)
+            .expect("chair opening admitted");
+        let human_msg = ChannelMessage {
+            seq: 100,
+            channel_id: info.id.clone(),
+            sender_id: "person".to_string(),
+            kind: ChannelMessageKind::Human,
+            text: "Review the plan".to_string(),
+            reply_to_seq: None,
+            created_at_ms: 1_000,
+            metrics: None,
+            attachments: None,
+        };
+        let chair_msg = ChannelMessage {
+            seq: 101,
+            channel_id: info.id.clone(),
+            sender_id: chair.id.clone(),
+            kind: ChannelMessageKind::Bot,
+            text: "Initial chair framing".to_string(),
+            reply_to_seq: Some(human_msg.seq),
+            created_at_ms: 1_050,
+            metrics: None,
+            attachments: None,
+        };
+        append_channel_message(config_dir.path(), &human_msg).expect("human saved");
+        append_channel_message(config_dir.path(), &chair_msg).expect("chair saved");
+        rt.finish_turn(&chair.id, BotMood::Responded);
+
+        let disc_cancel = rt
+            .begin_discussion_if_generation(&info.id, admission.generation)
+            .expect("discussion begins");
+        assert!(rt.start_parallel_discussion_guard(
+            &info.id,
+            admission.generation,
+            1_100,
+            members.len(),
+        ));
+
+        let gate = ConcurrencyGate::new(2);
+        let events: Mutex<Vec<BotDeltaEvent>> = Mutex::new(Vec::new());
+        let emit_delta = |delta: BotDeltaEvent, _force: bool| {
+            events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(delta);
+        };
+        let finish_turn = |bot_id: &str, mood: BotMood| {
+            rt.finish_turn(bot_id, mood);
+        };
+        let host = ParallelWaveHost {
+            config_root: config_dir.path(),
+            local_data_root: data_dir.path(),
+            runtime: &rt,
+            emit_delta: &emit_delta,
+            finish_turn: &finish_turn,
+        };
+
+        let executed_turns = AtomicUsize::new(1); // Chair opening turn already executed.
+        let active_w1 = Mutex::new(vec!["bot-b".to_string(), "bot-c".to_string()]);
+        let completed_w1 = AtomicUsize::new(1);
+        let wave1_spoken = Mutex::new(vec![(chair.id.clone(), chair_msg.text.clone())]);
+        let last_msg = Mutex::new(Some(chair_msg));
+        let any_cancelled = AtomicBool::new(false);
+
+        let wave1_ctx = ParallelWaveContext {
+            registry: &registry,
+            channel_id: &info.id,
+            relay_generation: admission.generation,
+            trigger_seq: human_msg.seq,
+            phase: DiscussionPhase::Opening,
+            total: members.len(),
+            persist_pass_skip: true,
+            gate: &gate,
+            active: &active_w1,
+            completed: &completed_w1,
+            last_msg: &last_msg,
+            any_cancelled: &any_cancelled,
+            disc_cancel: &disc_cancel,
+            spoken_sink: Some(&wave1_spoken),
+        };
+
+        for member_id in ["bot-b", "bot-c"] {
+            run_parallel_discussion_wave_turn_with(
+                &host,
+                &wave1_ctx,
+                member_id,
+                |bot, _spec, _deadline_ms| {
+                    executed_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Ok(TurnResult {
+                        text: format!("Wave 1 view from {}", bot.name),
+                        metrics: BotTurnMetrics::default(),
+                    })
+                },
+                |bot| parallel_opening_input(Some("Design"), &human_msg.text, &bot.name, false),
+                |runtime, ch, bot, _cancel| {
+                    if bot.id == "bot-b" {
+                        Err(MemberSlotWaitError::SlotTimedOut)
+                    } else {
+                        runtime
+                            .begin_discussion_member_turn(ch, bot, 1_200)
+                            .map_err(|err| MemberSlotWaitError::Busy(err.into_message()))
+                    }
+                },
+            );
+        }
+
+        let w1_ordered = wave1_spoken
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let selected =
+            select_rebuttal_speakers(&members, &registry.bots, &w1_ordered, MAX_REBUTTAL_SPEAKERS);
+        assert_eq!(selected, vec!["bot-c".to_string()]);
+
+        let active_w2 = Mutex::new(selected.clone());
+        let completed_w2 = AtomicUsize::new(0);
+        let wave2_ctx = ParallelWaveContext {
+            registry: &registry,
+            channel_id: &info.id,
+            relay_generation: admission.generation,
+            trigger_seq: human_msg.seq,
+            phase: DiscussionPhase::Rebuttal,
+            total: selected.len(),
+            persist_pass_skip: false,
+            gate: &gate,
+            active: &active_w2,
+            completed: &completed_w2,
+            last_msg: &last_msg,
+            any_cancelled: &any_cancelled,
+            disc_cancel: &disc_cancel,
+            spoken_sink: None,
+        };
+        for speaker_id in &selected {
+            run_parallel_discussion_wave_turn_with(
+                &host,
+                &wave2_ctx,
+                speaker_id,
+                |_bot, _spec, _deadline_ms| {
+                    executed_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    Ok(TurnResult {
+                        text: "Wave 2 rebuttal from Reviewer".to_string(),
+                        metrics: BotTurnMetrics::default(),
+                    })
+                },
+                |_| rebuttal_input(Some("Design"), &human_msg.text, &w1_ordered),
+                |runtime, ch, bot, _cancel| {
+                    runtime
+                        .begin_discussion_member_turn(ch, bot, 1_300)
+                        .map_err(|err| MemberSlotWaitError::Busy(err.into_message()))
+                },
+            );
+        }
+
+        // Wave 3: Chair Conclusion still reserves and persists after bot-b's SlotTimedOut.
+        assert!(
+            rt.reserve_parallel_discussion_turn(&info.id, admission.generation, &chair.id, 1_400)
+                .is_some(),
+            "Chair Conclusion must still run after 1 member SlotTimedOut"
+        );
+        executed_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        rt.finish_reserved_peer_reply(&info.id, &chair.id);
+        let conclusion_msg = ChannelMessage {
+            seq: 200,
+            channel_id: info.id.clone(),
+            sender_id: chair.id.clone(),
+            kind: ChannelMessageKind::DiscussionConclusion,
+            text: "CONCLUSION: Ship the unified discussion path.".to_string(),
+            reply_to_seq: Some(human_msg.seq),
+            created_at_ms: 1_450,
+            metrics: None,
+            attachments: None,
+        };
+        append_channel_message(config_dir.path(), &conclusion_msg).expect("conclusion saved");
+
+        let total_executed = executed_turns.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(total_executed, 4);
+        assert!(
+            total_executed <= info.discussion_max_turns,
+            "executed turns ({total_executed}) exceeded ChannelInfo cap ({})",
+            info.discussion_max_turns
+        );
+
+        let page = read_channel_page(config_dir.path(), &info.id, None, 50).expect("read page");
+        assert!(
+            page.messages.iter().any(|m| {
+                m.sender_id == "bot-b"
+                    && m.kind == ChannelMessageKind::TurnFailed
+                    && m.text.contains("busy on another turn")
+            }),
+            "bot-b SlotTimedOut must emit a skip TurnFailed row"
+        );
+        assert!(
+            page.messages
+                .iter()
+                .any(|m| m.sender_id == "bot-a"
+                    && m.kind == ChannelMessageKind::DiscussionConclusion),
+            "Chair Conclusion must still be persisted"
+        );
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(recorded.iter().any(|ev| {
+            ev.kind == "turn_failed"
+                && ev.bot_id.as_deref() == Some("bot-b")
+                && ev.error_kind == Some(BotTurnErrorKind::TimedOut)
+        }));
+
+        // Guard enforces exact UI ChannelInfo cap (parallel_discussion_max_turns(3) == 6).
+        let mut guard_reserved = total_executed;
+        while rt
+            .reserve_parallel_discussion_turn(&info.id, admission.generation, "bot-c", 1_500)
+            .is_some()
+        {
+            guard_reserved += 1;
+            rt.finish_reserved_peer_reply(&info.id, "bot-c");
+        }
+        assert_eq!(guard_reserved, info.discussion_max_turns);
+
+        rt.finish_discussion(&info.id);
+        rt.finish_relay_window(&info.id, admission.generation);
+    }
 }

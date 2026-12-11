@@ -1,12 +1,12 @@
 //! Bounded bot-to-bot peer relay state machine and auto-expiring exclusive
 //! resource lock table.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::memory::MemoryDocument;
-use super::{BotsError, ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN};
+use super::{BotSpec, BotsError, ChannelMessageKind, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN};
 
 /// Maximum consecutive peer-bot replies allowed per direct human prompt.
 pub const MAX_PEER_REPLIES: u8 = 2;
@@ -38,6 +38,7 @@ pub const MAX_ROSTER_MEMORY_BYTES: usize = 1_000;
 /// at the two caps above, each member's caps shrink alike so none is left out.
 pub const MAX_ROSTER_TOTAL_BYTES: usize = 12_000;
 /// Maximum total bytes for the compact chair triage roster (`[ROOM MEMBERS]`).
+// chosen, not measured: keeps chair triage prompts under ~400 tokens while preserving all room members
 pub const MAX_COMPACT_ROSTER_BYTES: usize = 1_500;
 /// The longest share of the person's request one member is handed, in characters.
 pub const MAX_SHARE_CHARS: usize = 200;
@@ -576,8 +577,10 @@ pub fn is_pass_reply(text: &str) -> bool {
 }
 
 /// Maximum byte budget per prior reply excerpt in a Wave-2 rebuttal prompt.
+// chosen, not measured: fits 2-3 key points per Wave-1 reply without bloating Wave-2 context
 const MAX_REBUTTAL_EXCERPT_BYTES: usize = 280;
 /// Maximum combined byte budget for the prior replies list in [`rebuttal_input`].
+// chosen, not measured: keeps the combined Wave-1 summary compact across max-sized rooms
 const MAX_REBUTTAL_PRIOR_BYTES: usize = 2_400;
 
 /// Builds a Wave-1 parallel discussion prompt for `speaker_name`.
@@ -661,30 +664,61 @@ pub fn rebuttal_input(
     input
 }
 
-fn reply_mentions_member(reply_text: &str, member_id: &str) -> bool {
-    if member_id.is_empty() {
-        return false;
+/// Resolves `@id` and `@display name` in first-mention order, omitting the speaker.
+#[must_use]
+pub fn parse_mentioned_bot_ids(text: &str, bots: &[BotSpec], exclude_bot_id: &str) -> Vec<String> {
+    let mut suffixes = text
+        .match_indices('@')
+        .filter_map(|(at, _)| {
+            let inside_word = text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+            (!inside_word).then_some(&text[at + 1..])
+        })
+        .peekable();
+    if suffixes.peek().is_none() {
+        return Vec::new();
     }
-    let lower_reply = reply_text.to_ascii_lowercase();
-    let needle = format!("@{}", member_id.to_ascii_lowercase());
-    let mut from = 0_usize;
-    while let Some(pos) = lower_reply[from..].find(&needle) {
-        let abs = from + pos;
-        let prev_ok = reply_text[..abs]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-        let after = abs + needle.len();
-        let next_ok = reply_text[after..]
-            .chars()
+
+    let eligible = bots
+        .iter()
+        .filter(|bot| !bot.id.eq_ignore_ascii_case(exclude_bot_id));
+    let mut candidates: Vec<_> = eligible
+        .clone()
+        .map(|bot| (bot.id.as_str(), bot.id.as_str(), true))
+        .chain(eligible.map(|bot| (bot.id.as_str(), bot.name.trim(), false)))
+        .filter(|(_, alias, _)| !alias.is_empty())
+        .collect();
+    candidates.sort_by_cached_key(|(_, alias, _)| std::cmp::Reverse(alias.chars().count()));
+
+    let Ok(aliases) = regex::RegexSet::new(candidates.iter().map(|(_, alias, is_id)| {
+        let case = if *is_id { "i-u" } else { "i" };
+        let boundary = if alias.as_bytes().last().is_some_and(u8::is_ascii) {
+            r"(?:\z|[^A-Za-z0-9_-])"
+        } else {
+            // Hangul particles attach directly, without a word break.
+            r"(?:\z|[^\p{L}\p{M}\p{N}]|\p{Hangul})"
+        };
+        format!(r"\A(?{case}:{}){boundary}", regex::escape(alias))
+    })) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for suffix in suffixes {
+        if let Some(id) = aliases
+            .matches(suffix)
+            .iter()
             .next()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-        if prev_ok && next_ok {
-            return true;
+            .map(|i| candidates[i].0)
+            && seen.insert(id)
+        {
+            out.push(id.to_owned());
         }
-        from = abs + 1;
     }
-    false
+    out
 }
 
 /// Selects up to `max_rebuttals` non-chair speakers (`members[1..]`) for Wave 2:
@@ -695,6 +729,7 @@ fn reply_mentions_member(reply_text: &str, member_id: &str) -> bool {
 #[must_use]
 pub fn select_rebuttal_speakers(
     members: &[String],
+    bots: &[BotSpec],
     wave1_spoken: &[(String, String)],
     max_rebuttals: usize,
 ) -> Vec<String> {
@@ -705,7 +740,10 @@ pub fn select_rebuttal_speakers(
 
     for member in members.iter().skip(1) {
         let mentioned = wave1_spoken.iter().any(|(speaker_id, reply_text)| {
-            !speaker_id.eq_ignore_ascii_case(member) && reply_mentions_member(reply_text, member)
+            !speaker_id.eq_ignore_ascii_case(member)
+                && parse_mentioned_bot_ids(reply_text, bots, speaker_id)
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(member))
         });
         if mentioned && !selected.iter().any(|id| id == member) {
             selected.push(member.clone());
@@ -2858,14 +2896,46 @@ mod tests {
         assert_eq!(multi.holder(&k3, 1_500), Some("bot-other"));
     }
 
+    fn make_bot(id: &str, name: &str) -> BotSpec {
+        use crate::bots::{BotAppearance, BotMood, BotProvider, BotRuntimeBinding};
+
+        BotSpec {
+            id: id.to_string(),
+            name: name.to_string(),
+            summary: String::new(),
+            appearance: BotAppearance {
+                shape: "pebble".to_string(),
+                palette: "cobalt".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider: BotProvider::Codex,
+                account_id: None,
+                model: "gpt-5".to_string(),
+                effort: None,
+            },
+            workspace_path: None,
+            custom_endpoint: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
     #[test]
     fn select_rebuttal_speakers_prioritizes_mentions_skips_passers_and_caps() {
         let members = ids(&["bot-chair", "bot-b", "bot-c", "bot-d"]);
+        let bots = vec![
+            make_bot("bot-chair", "Chair"),
+            make_bot("bot-b", "Builder"),
+            make_bot("bot-c", "Critic"),
+            make_bot("bot-d", "Defender"),
+        ];
 
         // Fewer than 2 speakers or zero cap yields empty.
         assert!(
             select_rebuttal_speakers(
                 &members,
+                &bots,
                 &[("bot-chair".to_string(), "only one".to_string())],
                 2
             )
@@ -2874,6 +2944,7 @@ mod tests {
         assert!(
             select_rebuttal_speakers(
                 &members,
+                &bots,
                 &[
                     ("bot-chair".to_string(), "one".to_string()),
                     ("bot-b".to_string(), "two".to_string()),
@@ -2896,13 +2967,13 @@ mod tests {
             ),
         ];
         assert_eq!(
-            select_rebuttal_speakers(&members, &wave1, 4),
+            select_rebuttal_speakers(&members, &bots, &wave1, 4),
             ids(&["bot-d", "bot-c"])
         );
 
         // Capping respects priority order.
         assert_eq!(
-            select_rebuttal_speakers(&members, &wave1, 1),
+            select_rebuttal_speakers(&members, &bots, &wave1, 1),
             ids(&["bot-d"])
         );
 
@@ -2912,8 +2983,29 @@ mod tests {
             ("bot-c".to_string(), "Counterpoint".to_string()),
         ];
         assert_eq!(
-            select_rebuttal_speakers(&members, &no_mentions, 3),
+            select_rebuttal_speakers(&members, &bots, &no_mentions, 3),
             ids(&["bot-c"])
+        );
+    }
+
+    #[test]
+    fn select_rebuttal_speakers_picks_member_mentioned_by_unicode_display_name() {
+        let members = ids(&["bot-chair", "bot-ko", "bot-fr"]);
+        let bots = vec![
+            make_bot("bot-chair", "의장"),
+            make_bot("bot-ko", "성능 리뷰어"),
+            make_bot("bot-fr", "Équipe QA"),
+        ];
+        let wave1 = vec![
+            (
+                "bot-chair".to_string(),
+                "@성능 리뷰어와 @ÉQUIPE QA가 쟁점을 짚어 주세요.".to_string(),
+            ),
+            ("bot-fr".to_string(), "PASS".to_string()),
+        ];
+        assert_eq!(
+            select_rebuttal_speakers(&members, &bots, &wave1, 2),
+            ids(&["bot-ko", "bot-fr"])
         );
     }
 

@@ -2335,7 +2335,7 @@ async function checkDiscussion(page, baseUrl) {
     const labels = await chips.evaluateAll((nodes) => nodes.map((node) => ({ text: node.textContent, chair: node.classList.contains("is-chair"), pressed: node.getAttribute("aria-pressed") })));
     expect(labels.length === 3 && labels[0].chair && labels[0].text.includes("기획봇") && labels[0].text.includes("진행자 · 맺는 이") && labels[0].pressed === "true" && !labels[1].chair && !labels[2].text.includes("진행자"), `discussion: three chips, the first the chair: ${JSON.stringify(labels)}`);
 
-    const expectedChairHint = "진행자 기획봇가 받아 인사면 바로 답하고, 주제면 토론(최대 6턴)·업무면 분담(최대 5턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그";
+    const expectedChairHint = "진행자(기획봇)가 받아 인사면 바로 답하고, 주제면 토론(최대 6턴)·업무면 분담(최대 5턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그";
     const line = (await cost.textContent()).trim();
     expect(line === expectedChairHint, `discussion: the cost is said before the send: ${line}`);
     const discussBtn = page.locator("#btn-discuss");
@@ -2455,7 +2455,7 @@ async function checkDiscussion(page, baseUrl) {
     expect(saved.hand === "person" && saved.topic === "  출시   일정  " && saved.member_bot_ids.join() === "bot-writer,bot-research", `discussion: the settings are the person's press: ${JSON.stringify(saved)}`);
     await page.locator("#room-modal").waitFor({ state: "hidden" });
     expect((await page.locator("#room-topic").textContent()) === "출시 일정", "discussion: the saved topic is the one the backend kept");
-    expect((await cost.textContent()).trim() === "진행자 문서봇가 받아 인사면 바로 답하고, 주제면 토론(최대 4턴)·업무면 분담(최대 4턴)합니다 · 사용 계정: 예제 API 계정, 예제 구독 계정 · 한 봇만 부르려면 @태그", `discussion: the cost follows the members: ${await cost.textContent()}`);
+    expect((await cost.textContent()).trim() === "진행자(문서봇)가 받아 인사면 바로 답하고, 주제면 토론(최대 4턴)·업무면 분담(최대 4턴)합니다 · 사용 계정: 예제 API 계정, 예제 구독 계정 · 한 봇만 부르려면 @태그", `discussion: the cost follows the members: ${await cost.textContent()}`);
 
     // A refusal is told in words, and a room of one bot discusses nothing.
     await page.locator("#btn-room-settings").click();
@@ -2609,7 +2609,7 @@ async function checkDiscussion(page, baseUrl) {
       const words = locale === "ko" ? null : await catalogWords(locale);
       const want = (key, args = {}) => Object.entries(args).reduce((out, [name, value]) => out.replace(`{{${name}}}`, value), words[key]);
       if (locale === "ko") {
-        expect((await cost.textContent()).trim() === "진행자 기획봇가 받아 인사면 바로 답하고, 주제면 토론(최대 6턴)·업무면 분담(최대 5턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그", "discussion: the cost line in Korean");
+        expect((await cost.textContent()).trim() === "진행자(기획봇)가 받아 인사면 바로 답하고, 주제면 토론(최대 6턴)·업무면 분담(최대 5턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그", "discussion: the cost line in Korean");
         continue;
       }
       const shown = (await cost.textContent()).trim();
@@ -2624,6 +2624,23 @@ async function checkDiscussion(page, baseUrl) {
       await composer.fill("");
     }
   }, scene);
+
+  await stageB2Case(page, baseUrl, "discussion: omitted turn caps leave out numbers", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    expect(
+      (await cost.textContent()).trim() === "진행자(기획봇)가 받아 인사면 바로 답하고, 주제면 토론·업무면 분담합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그",
+      `discussion: omitted turn caps omit turn numbers in cost line: ${await cost.textContent()}`,
+    );
+    expect((await more.textContent()).trim() === "+1바퀴 더", `discussion: omitted turn cap omits turn number in +1 round: ${await more.textContent()}`);
+    await setLocale("en");
+    const words = await catalogWords("en");
+    const want = (key, args = {}) => Object.entries(args).reduce((out, [name, value]) => out.replace(`{{${name}}}`, value), words[key]);
+    expect(
+      (await cost.textContent()).trim() === want("bots.costDiscussionHintNoCaps", { chair: "기획봇", accounts: "예제 구독 계정, 예제 API 계정" }),
+      `discussion: omitted turn caps in en: ${await cost.textContent()}`,
+    );
+    expect((await more.textContent()).trim() === words["bots.moreRoundNoCap"], `discussion: omitted turn cap in en: ${await more.textContent()}`);
+  }, `${scene}&no-turn-caps`);
 }
 
 /* The delegation scene as pictures, dark and light, in Korean (1.1.203): a room of five bots, the chair's finished split
@@ -2803,7 +2820,7 @@ async function checkDelegation(page, baseUrl) {
     await page.evaluate(() => { window.__TEST_STATE__.sendStreamOnly = true; });
     await composer.fill("베타 공개 준비도 나눠서 진행해 주세요.");
     await frames();
-    expect((await cost.textContent()).trim() === "진행자 기획봇가 받아 인사면 바로 답하고, 주제면 토론(최대 8턴)·업무면 분담(최대 7턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정, 예제 구독 프로필 · 한 봇만 부르려면 @태그", `delegation: the cost is said before the send: ${await cost.textContent()}`);
+    expect((await cost.textContent()).trim() === "진행자(기획봇)가 받아 인사면 바로 답하고, 주제면 토론(최대 8턴)·업무면 분담(최대 7턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정, 예제 구독 프로필 · 한 봇만 부르려면 @태그", `delegation: the cost is said before the send: ${await cost.textContent()}`);
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-research", "delegation: an untagged send goes to the chair, who splits");
@@ -4754,17 +4771,22 @@ async function checkBotsV2Slice3(page, baseUrl) {
     await frames();
     expect(await failedRowRetry.isEnabled(), "failed row retry re-enables automatically once channel unlocks");
 
-    // Composer file attachments
+    // Composer file attachments (server max_composer_attachments = 3)
     await page.evaluate(() => {
       window.__TEST_STATE__.pickedFiles = [
         { path: "/Users/dev/acme/ui/bots/bots.js", display_path: "ui/bots/bots.js", line_start: 10, line_end: 25, byte_len: 320, truncated: false },
         { path: "/Users/dev/acme/README.md", display_path: "README.md", line_start: null, line_end: null, byte_len: 16000, truncated: true },
+        { path: "/Users/dev/acme/ui/bots/bots.css", display_path: "ui/bots/bots.css", line_start: 1, line_end: 10, byte_len: 120, truncated: false },
+        { path: "/Users/dev/acme/ui/tokens.css", display_path: "ui/tokens.css", line_start: 1, line_end: 10, byte_len: 120, truncated: false },
       ];
     });
     await page.click("#btn-attach-files");
-    await page.waitForFunction(() => document.querySelectorAll("#composer-attachments .bots-attachment-chip").length === 2);
+    await page.waitForFunction(() => document.querySelectorAll("#composer-attachments .bots-attachment-chip").length === 3);
+    expect(await page.locator("#btn-attach-files").isDisabled(), "attach button disables at max_composer_attachments limit");
+    await page.locator("#composer-attachments .bots-attachment-chip").nth(2).locator(".bots-attachment-remove").click();
     await page.locator("#composer-attachments .bots-attachment-chip").nth(1).locator(".bots-attachment-remove").click();
     await page.waitForFunction(() => document.querySelectorAll("#composer-attachments .bots-attachment-chip").length === 1);
+    expect(await page.locator("#btn-attach-files").isEnabled(), "attach button re-enables below max_composer_attachments limit");
 
     // Failed send restores composerAttachments alongside the draft text
     await page.evaluate(() => { window.__TEST_STATE__.nextSendError = "send_failed_fixture"; });
@@ -5200,6 +5222,7 @@ async function main() {
           },
         ],
         runtime_budget: { active_processes: 0, max_processes: 3, idle_processes: 0, active_turns: 0 },
+        max_composer_attachments: 3,
       },
       holdSendForBot: null,
       pendingSend: null,
@@ -5294,7 +5317,13 @@ async function main() {
       state.bootstrap.pending_relays = [];
       state.bootstrap.channels = ["ch-main", "ch-3f9a7c10", "ch-design"];
       state.bootstrap.channel_infos = [
-        { id: "ch-main", display_name: null, topic: "신제품 출시 순서 정하기", member_bot_ids: ["bot-research", "bot-reviewer", "bot-writer"] },
+        {
+          id: "ch-main",
+          display_name: null,
+          topic: "신제품 출시 순서 정하기",
+          member_bot_ids: ["bot-research", "bot-reviewer", "bot-writer"],
+          ...(query.has("no-turn-caps") ? { discussion_max_turns: null, extra_round_max_turns: null, delegation_max_turns: null } : {}),
+        },
         { id: "ch-3f9a7c10", display_name: "기획 회의방", topic: null, member_bot_ids: [] },
         { id: "ch-design", display_name: "디자인 리뷰", topic: null, member_bot_ids: ["bot-reviewer"] },
       ];
@@ -5397,20 +5426,30 @@ async function main() {
       ...(state.extraReservedBotIds ?? []),
     ])].sort();
     // What the backend says about keys: whether one is kept for each endpoint bot, never the key.
+    // Explicit static fixture turn caps keyed by room size (never mirror the server formula in test code).
+    const ROOM_TURN_CAPS_FIXTURES = {
+      0: { discussion_max_turns: 1, extra_round_max_turns: 1, delegation_max_turns: 2 },
+      1: { discussion_max_turns: 1, extra_round_max_turns: 2, delegation_max_turns: 3 },
+      2: { discussion_max_turns: 4, extra_round_max_turns: 3, delegation_max_turns: 4 },
+      3: { discussion_max_turns: 6, extra_round_max_turns: 4, delegation_max_turns: 5 },
+      4: { discussion_max_turns: 7, extra_round_max_turns: 5, delegation_max_turns: 6 },
+      5: { discussion_max_turns: 8, extra_round_max_turns: 6, delegation_max_turns: 7 },
+      6: { discussion_max_turns: 9, extra_round_max_turns: 7, delegation_max_turns: 8 },
+    };
     const channelTurnCaps = (memberIds = []) => {
-      const n = Array.isArray(memberIds) ? memberIds.length : 0;
-      return {
-        discussion_max_turns: n < 2 ? 1 : n + Math.min(n - 1, 2) + 1,
-        extra_round_max_turns: n + 1,
-        delegation_max_turns: n + 2,
+      const count = Array.isArray(memberIds) ? memberIds.length : 0;
+      return ROOM_TURN_CAPS_FIXTURES[count] ?? {
+        discussion_max_turns: null,
+        extra_round_max_turns: null,
+        delegation_max_turns: null,
       };
     };
     const makeChannelInfo = (info) => ({
       display_name: null,
       topic: null,
       member_bot_ids: [],
-      ...info,
       ...channelTurnCaps(info?.member_bot_ids),
+      ...info,
     });
     const endpointKeyPresent = () => Object.fromEntries(
       state.bootstrap.registry.bots
