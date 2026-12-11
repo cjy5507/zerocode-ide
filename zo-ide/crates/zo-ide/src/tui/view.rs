@@ -1808,87 +1808,55 @@ fn tagged(line: Line, tag: &str, width: usize, selected: bool, focus: Color) -> 
 /// Between the footer's permission mark and the model.
 const FOOTER_MARK_GAP: &str = "   ";
 
-/// High-legibility Devin-style rainbow stops on dark grounds: coral, warm amber,
-/// soft yellow, mint green, sky cyan, and lavender violet.
-const DARK_EFFORT_RAINBOW: [(u8, u8, u8); 6] = [
-    (255, 130, 145),
-    (255, 179, 107),
-    (249, 232, 128),
-    (128, 235, 175),
-    (115, 215, 255),
-    (196, 155, 255),
-];
+const SMART_EFFORT_ARROW: &str = " → ";
 
-/// Deeper saturated equivalents for light grounds so WCAG contrast stays above 4.5:1.
-const LIGHT_EFFORT_RAINBOW: [(u8, u8, u8); 6] = [
-    (178, 28, 56),
-    (150, 66, 0),
-    (116, 86, 0),
-    (12, 106, 58),
-    (10, 96, 142),
-    (108, 58, 178),
-];
-
-fn lerp_channel(start: u8, end: u8, numer: usize, denom: usize) -> u8 {
-    let start_i = i64::from(start);
-    let end_i = i64::from(end);
-    let numer_i = i64::try_from(numer).unwrap_or(0);
-    let denom_i = i64::try_from(denom).unwrap_or(1).max(1);
-    let rounded = (end_i - start_i) * numer_i;
-    let delta = if rounded >= 0 {
-        (rounded + denom_i / 2) / denom_i
-    } else {
-        (rounded - denom_i / 2) / denom_i
-    };
-    u8::try_from((start_i + delta).clamp(0, 255)).unwrap_or(start)
+/// Formats the footer's live smart-effort label (`smart → <active>`).
+/// Paired with [`split_smart_active_effort`] so production formatting and
+/// rainbow span splitting share one definition.
+#[must_use]
+pub(crate) fn format_smart_active_effort(base: &str, active: &str) -> String {
+    format!("{base}{SMART_EFFORT_ARROW}{active}")
 }
 
-fn interpolate_rainbow_stop(
-    stops: &[(u8, u8, u8); 6],
-    index: usize,
-    total: usize,
-) -> (u8, u8, u8) {
-    if total <= 1 {
-        return stops[0];
+fn split_smart_active_effort(label: &str) -> (Option<&str>, &str) {
+    let smart = crate::effort::Effort::Smart.canonical();
+    if let Some(after_smart) = label.strip_prefix(smart) {
+        if let Some(active) = after_smart.strip_prefix(SMART_EFFORT_ARROW) {
+            let prefix_len = smart.len() + SMART_EFFORT_ARROW.len();
+            return (Some(&label[..prefix_len]), active);
+        }
     }
-    let denom = total - 1;
-    let scaled = index * (stops.len() - 1);
-    let seg = (scaled / denom).min(stops.len() - 2);
-    let rem = scaled - seg * denom;
-    let start = stops[seg];
-    let end = stops[seg + 1];
-    (
-        lerp_channel(start.0, end.0, rem, denom),
-        lerp_channel(start.1, end.1, rem, denom),
-        lerp_channel(start.2, end.2, rem, denom),
-    )
+    (None, label)
 }
 
 /// Renders an effort label (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`,
 /// `smart`, or `smart → xhigh`) as smooth Devin-style rainbow `Span`s while
-/// keeping exact plain text and display width. A `"smart → "` prefix and a
-/// trailing `" fast"` token stay subtle (`dim`) so the active effort pops.
+/// keeping exact plain text and display width. A live smart prefix and a
+/// [`super::fast::FOOTER_TOKEN`] suffix (or standalone fast token) stay subtle
+/// (`dim`) so the active effort pops.
 #[must_use]
-pub fn rainbow_effort_spans(label: &str, light_theme: bool) -> Vec<Span> {
+pub(crate) fn rainbow_effort_spans(label: &str, light_theme: bool) -> Vec<Span> {
     if label.is_empty() {
         return Vec::new();
     }
     let mut spans = Vec::new();
-    let rest = if let Some(after_arrow) = label.strip_prefix("smart → ") {
-        spans.push(Span::dim("smart → "));
-        after_arrow
-    } else {
-        label
-    };
-    let (core, fast_suffix) = match rest.strip_suffix(" fast") {
+    let (smart_prefix, rest) = split_smart_active_effort(label);
+    if let Some(prefix) = smart_prefix {
+        spans.push(Span::dim(prefix));
+    }
+    let fast_token = super::fast::FOOTER_TOKEN;
+    if rest == fast_token {
+        spans.push(Span::dim(fast_token));
+        return spans;
+    }
+    let (core, fast_suffix) = match rest
+        .strip_suffix(fast_token)
+        .and_then(|before| before.strip_suffix(' '))
+    {
         Some(core) if !core.is_empty() => (core, true),
         _ => (rest, false),
     };
-    let stops = if light_theme {
-        &LIGHT_EFFORT_RAINBOW
-    } else {
-        &DARK_EFFORT_RAINBOW
-    };
+    let ground = super::ground::current();
     let visible_total = core
         .chars()
         .filter(|ch| !ch.is_whitespace() && super::ansi::char_width(*ch) > 0)
@@ -1905,15 +1873,17 @@ pub fn rainbow_effort_spans(label: &str, light_theme: bool) -> Vec<Span> {
             spans.push(Span::raw(ch.to_string()));
             continue;
         }
-        let (red, green, blue) = interpolate_rainbow_stop(stops, visible_index, visible_total);
-        spans.push(Span::new(
-            ch.to_string(),
-            Style::new().fg(Color::Rgb(red, green, blue)),
-        ));
+        let fg = super::palette::effort_rainbow_color(
+            ground,
+            light_theme,
+            visible_index,
+            visible_total,
+        );
+        spans.push(Span::new(ch.to_string(), Style::new().fg(fg)));
         visible_index += 1;
     }
     if fast_suffix {
-        spans.push(Span::dim(" fast"));
+        spans.push(Span::dim(format!(" {fast_token}")));
     }
     spans
 }
@@ -4809,9 +4779,25 @@ mod footer_mark_tests {
         use std::collections::BTreeSet;
         use crate::tui::ansi::Color;
 
+        let smart_label = format_smart_active_effort(crate::effort::Effort::Smart.canonical(), "xhigh");
+        let smart_fast_label = crate::tui::fast::display_effort(&smart_label, true);
+        let smart_fast_spans = rainbow_effort_spans(&smart_fast_label, false);
+        assert_eq!(
+            smart_fast_spans.iter().map(|s| s.text.as_str()).collect::<String>(),
+            smart_fast_label
+        );
+        assert!(smart_fast_spans.first().expect("prefix").style.dim);
+        assert!(smart_fast_spans.last().expect("fast suffix").style.dim);
+
+        let lone_fast = crate::tui::fast::display_effort("", true);
+        let lone_fast_spans = rainbow_effort_spans(&lone_fast, false);
+        assert_eq!(lone_fast_spans.len(), 1);
+        assert_eq!(lone_fast_spans[0].text, crate::tui::fast::FOOTER_TOKEN);
+        assert!(lone_fast_spans[0].style.dim, "standalone fast token must stay dim");
+
         let line = footer(
-            "gemini-4-neon",
-            "smart → xhigh",
+            "example-model",
+            &smart_label,
             None,
             "/tmp",
             80,
@@ -4823,8 +4809,8 @@ mod footer_mark_tests {
             None,
             Some(EffortTier::Smart.caret_span()),
         );
-        assert_eq!(line.plain(), "  gemini-4-neon ◆ smart → xhigh · /tmp");
-        assert_eq!(line.width(), "  gemini-4-neon ◆ smart → xhigh · /tmp".chars().count());
+        assert_eq!(line.plain(), "  example-model ◆ smart → xhigh · /tmp");
+        assert_eq!(line.width(), "  example-model ◆ smart → xhigh · /tmp".chars().count());
         if !crate::render::colour_off() {
             let colors: BTreeSet<(u8, u8, u8)> = line
                 .spans

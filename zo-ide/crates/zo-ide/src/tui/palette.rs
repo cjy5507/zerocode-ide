@@ -75,6 +75,65 @@ const LIGHT_FOOTER_CWD: Color = Color::Rgb(40, 96, 48);
 const LIGHT_TABLE_HEADER: Color = Color::Rgb(108, 76, 21);
 const LIGHT_WARNING_NOTICE: Color = Color::Rgb(139, 98, 20);
 
+/// Six-stop Devin-style rainbow ramp for the footer effort badge on dark
+/// grounds (coral, warm amber, soft yellow, mint green, sky cyan, lavender
+/// violet). Values were chosen directly for >= 4.5:1 WCAG contrast on the dark
+/// stand-in ground (`#2d353b`, measured minimum 5.26:1) and are additionally
+/// lifted against measured grounds through [`ensure_marks_fg_contrast_on`].
+pub(crate) const DARK_EFFORT_RAINBOW: [(u8, u8, u8); 6] = [
+    (255, 130, 145),
+    (255, 179, 107),
+    (249, 232, 128),
+    (128, 235, 175),
+    (115, 215, 255),
+    (196, 155, 255),
+];
+
+/// Deeper saturated six-stop rainbow ramp for light grounds, chosen for
+/// >= 4.5:1 WCAG contrast on the light stand-in ground (`#d5d6db`, measured
+/// minimum 4.60:1) and lifted via [`ensure_marks_fg_contrast_on`] on measured
+/// backgrounds.
+pub(crate) const LIGHT_EFFORT_RAINBOW: [(u8, u8, u8); 6] = [
+    (178, 28, 56),
+    (150, 66, 0),
+    (116, 86, 0),
+    (12, 106, 58),
+    (10, 96, 142),
+    (108, 58, 178),
+];
+
+/// Interpolated rainbow stop for character `index` of `total` in the footer
+/// effort badge, contrast-fitted against `ground` when measured.
+#[must_use]
+pub(crate) fn effort_rainbow_color(
+    ground: Ground,
+    light_theme: bool,
+    index: usize,
+    total: usize,
+) -> Color {
+    let stops = if light_theme {
+        &LIGHT_EFFORT_RAINBOW
+    } else {
+        &DARK_EFFORT_RAINBOW
+    };
+    let (red, green, blue) = if total <= 1 {
+        stops[0]
+    } else {
+        let denom = total - 1;
+        let scaled = index * (stops.len() - 1);
+        let seg = (scaled / denom).min(stops.len() - 2);
+        let rem = scaled - seg * denom;
+        #[allow(clippy::cast_precision_loss)]
+        let alpha = rem as f32 / denom as f32;
+        blend_rgb(stops[seg + 1], stops[seg], alpha)
+    };
+    ensure_marks_fg_contrast_on(
+        ground,
+        Color::Rgb(red, green, blue),
+        TerminalPalette::background,
+    )
+}
+
 /// codex 가 `.cyan()` 으로 칠하는 명령 토큰.
 pub const COMMAND_TOKEN: Color = Color::Indexed(6);
 /// The `@` popup's file name and `File` tag — codex `mentions_v2/render.rs`
