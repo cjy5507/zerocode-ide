@@ -17,11 +17,11 @@ use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::relay::DEFAULT_RESOURCE_LEASE_MS;
 use zerocode_core::bots::{
     BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotWorkspaceBrief, BotsError,
-    ChainClock, ChannelMessage, ChannelMessageKind, DelegationPlan, DiscussionRole,
-    MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT, QueuedHumanMessage,
-    QueuedMessageStatus, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
-    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction,
-    TurnFailure, TurnHand, discussion_turns,
+    ChainClock, ChannelMessage, ChannelMessageKind, ChannelUsageRollup, DelegationPlan,
+    DiscussionRole, MAX_PEER_REPLIES, MAX_PEER_REPLY_CHARS, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT,
+    QueuedHumanMessage, QueuedMessageStatus, RelayDecision, RelayDenyReason, RelayGuardState,
+    ResourceKey, ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec,
+    RoutineTickAction, TurnFailure, TurnHand, discussion_turns,
 };
 
 use crate::bots_store::{QueueLoadWarning, load_pending_human_queue, save_pending_human_queue};
@@ -37,6 +37,9 @@ pub(crate) const WORKSPACE_BRIEF_CACHE_TTL: Duration = Duration::from_secs(10);
 const MAX_PICKED_CONTEXT_ALLOWLIST: usize = 256;
 // chosen, not measured: bounds cached git workspace summaries across multi-project switches
 const MAX_WORKSPACE_BRIEF_CACHE_ENTRIES: usize = 16;
+// Chosen, not measured: bound cached room rollups to 32 entries so switching rooms
+// avoids re-reading JSONL logs without unbounded memory growth.
+const MAX_USAGE_ROLLUP_CACHE_ENTRIES: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct WarmPoolKey {
@@ -50,6 +53,7 @@ pub(crate) struct WarmSessionFingerprint {
     pub(crate) account_id: Option<String>,
     pub(crate) model: String,
     pub(crate) effort: Option<String>,
+    pub(crate) acp_agent_id: Option<String>,
     pub(crate) workspace_path: PathBuf,
     pub(crate) role_hash: u64,
 }
@@ -595,6 +599,7 @@ struct BotsRuntimeState {
     active_discussions: HashMap<String, TurnCancel>,
     last_emit_ms: HashMap<(String, String), i64>,
     workspace_brief_cache: HashMap<PathBuf, (Instant, Option<BotWorkspaceBrief>)>,
+    usage_rollup_cache: HashMap<(String, u64, u128), ChannelUsageRollup>,
     picked_context_files: HashSet<PathBuf>,
 }
 
@@ -703,14 +708,16 @@ pub(crate) fn multiplex_key_for(bot: &BotSpec) -> Option<String> {
     if !bot.binding.provider.supports_multiplexing() {
         return None;
     }
-    let provider = match bot.binding.provider {
-        BotProvider::Codex => "codex",
-        BotProvider::Acp => "acp",
-        _ => return None,
-    };
     let account = bot.binding.account_id.as_deref().unwrap_or("system");
     let workspace = bot.workspace_path.as_deref().unwrap_or("global");
-    Some(format!("{provider}:{account}:{workspace}"))
+    match bot.binding.provider {
+        BotProvider::Codex => Some(format!("codex:{account}:{workspace}")),
+        BotProvider::Acp => {
+            let acp_agent = bot.binding.acp_agent_id.as_deref().unwrap_or("acp");
+            Some(format!("acp:{acp_agent}:{account}:{workspace}"))
+        }
+        _ => None,
+    }
 }
 
 /// Maximum concurrent active Bot worker OS processes allowed on this host.
@@ -1012,6 +1019,21 @@ impl BotsRuntime {
             state.workspace_brief_cache.clear();
         }
         state.workspace_brief_cache.insert(root, (now, brief));
+    }
+
+    pub(crate) fn cached_usage_rollup(
+        &self,
+        key: &(String, u64, u128),
+    ) -> Option<ChannelUsageRollup> {
+        self.lock_state().usage_rollup_cache.get(key).cloned()
+    }
+
+    pub(crate) fn cache_usage_rollup(&self, key: (String, u64, u128), rollup: ChannelUsageRollup) {
+        let mut state = self.lock_state();
+        if state.usage_rollup_cache.len() >= MAX_USAGE_ROLLUP_CACHE_ENTRIES {
+            state.usage_rollup_cache.clear();
+        }
+        state.usage_rollup_cache.insert(key, rollup);
     }
 
     pub(crate) fn allow_picked_context_files(&self, paths: &[PathBuf]) {
@@ -2228,6 +2250,9 @@ impl BotsRuntime {
             .approvals
             .retain(|card| !(card.channel_id == channel_id && card.status != "pending"));
         state.last_emit_ms.retain(|(ch, _), _| ch != channel_id);
+        state
+            .usage_rollup_cache
+            .retain(|(ch, _, _), _| ch != channel_id);
     }
 }
 
@@ -2691,6 +2716,7 @@ mod tests {
                 account_id: Some(account.to_string()),
                 model: "gpt-6.2-astra".to_string(),
                 effort: Some("high".to_string()),
+                acp_agent_id: None,
             },
             workspace_path: Some("/Users/dev/acme".to_string()),
             custom_endpoint: None,
@@ -3414,6 +3440,7 @@ mod tests {
                 account_id: None,
                 model: "qwen2.5-coder:14b".to_string(),
                 effort: None,
+                acp_agent_id: None,
             },
             custom_endpoint: Some(zerocode_core::bots::BotCustomEndpoint {
                 base_url: "http://127.0.0.1:11434/v1".to_string(),
@@ -7043,6 +7070,7 @@ mod tests {
             account_id: Some("profile-a1".to_string()),
             model: model.to_string(),
             effort: Some("high".to_string()),
+            acp_agent_id: None,
             workspace_path: PathBuf::from("/Users/dev/acme"),
             role_hash,
         }

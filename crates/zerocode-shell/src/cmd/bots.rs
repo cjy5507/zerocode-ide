@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -14,7 +14,7 @@ use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
     BotActivityKind, BotAppearance, BotCustomEndpoint, BotMessageAttachmentMeta, BotMood,
     BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotTurnErrorKind, BotTurnMetrics,
-    BotWorkspaceBrief, ChairTriageOutcome, ChannelMessage, ChannelMessageKind,
+    BotWorkspaceBrief, ChairTriageOutcome, ChannelMessage, ChannelMessageKind, ChannelUsageRollup,
     ComposerAttachmentInput, DiscussionPhase, DiscussionRole, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
     MAX_MEMORY_BYTES, MAX_REBUTTAL_SPEAKERS, MAX_ROLE_BYTES, MemoryDocument, QueuedHumanMessage,
     QueuedMessageStatus, RelayDecision, RoleDocument, RosterMember, RoutineRecord, RoutineSpec,
@@ -38,12 +38,13 @@ use crate::bots_runtime::{
     opens_discussion, peer_hops_after_reply, room_members,
 };
 use crate::bots_store::{
-    BotChannelInfo, BotDocsPayload, ChannelPage, QueueLoadWarning, append_channel_message,
-    bot_workspace_dir, clear_channel, count_channel_messages, create_room, delete_channel,
-    effective_channel_members, ensure_bot_docs, list_channel_infos,
-    list_channel_infos_for_registry, load_registry, load_routines, read_bot_docs,
-    read_channel_messages_since_seq, read_channel_page, remove_bot_dir, room_discussion,
-    save_bot_docs, save_registry, save_routines, update_channel_meta,
+    BotChannelInfo, BotDocsPayload, ChannelPage, QueueLoadWarning, RewindChannelOutcome,
+    append_channel_message, bot_workspace_dir, clear_channel, count_channel_messages, create_room,
+    delete_channel, effective_channel_members, ensure_bot_docs, fork_channel, is_memory_seq_saved,
+    list_channel_infos, list_channel_infos_for_registry, load_registry, load_routines,
+    read_bot_docs, read_channel_messages_since_seq, read_channel_page, record_saved_memory_seq,
+    remove_bot_dir, rewind_channel, room_discussion, save_bot_docs, save_registry, save_routines,
+    undo_rewind_channel, update_channel_meta,
 };
 use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
@@ -229,6 +230,8 @@ pub(crate) struct BotDeltaEvent {
     pub(crate) doc_kind: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) source_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) channel_info: Option<BotChannelInfo>,
     pub(crate) runtime_budget: RuntimeBudgetSnapshot,
 }
 
@@ -252,6 +255,7 @@ impl BotDeltaEvent {
             active_bot_ids: None,
             doc_kind: None,
             source_seq: None,
+            channel_info: None,
             runtime_budget,
         }
     }
@@ -549,19 +553,22 @@ pub(crate) fn collect_account_options(
 }
 
 fn provider_supports_effort(provider: BotProvider) -> bool {
-    !matches!(provider, BotProvider::Codex | BotProvider::ZoEndpoint)
+    !matches!(
+        provider,
+        BotProvider::Codex | BotProvider::ZoEndpoint | BotProvider::Acp
+    )
 }
 
 fn provider_reports_system_login(provider: BotProvider) -> bool {
     matches!(provider, BotProvider::Codex)
 }
 
-/// The providers a bot is made on, in the order the form lists them. One that is not here — ACP, which no cataloged
-/// CLI backs yet — is never offered and never saved.
-const RUNNABLE_PROVIDERS: [BotProvider; 4] = [
+/// The providers a bot is made on, in the order the form lists them.
+const RUNNABLE_PROVIDERS: [BotProvider; 5] = [
     BotProvider::Codex,
     BotProvider::Claude,
     BotProvider::Antigravity,
+    BotProvider::Acp,
     BotProvider::ZoEndpoint,
 ];
 
@@ -606,6 +613,7 @@ pub(crate) fn collect_providers() -> Vec<BotProviderMeta> {
 /// for them is on the screen either way.
 const NAMED_EXTERNAL_AGENTS: [AgentKind; 2] = [AgentKind::Opencode, AgentKind::Devin];
 
+const STATUS_SUPPORTED: &str = "supported";
 const STATUS_NOT_YET_SUPPORTED: &str = "not_yet_supported";
 /// The tool could be driven over ACP, but the window has no road to it as a bot yet.
 const REASON_ACP_NOT_WIRED: &str = "acp_not_wired";
@@ -613,7 +621,7 @@ const REASON_ACP_NOT_WIRED: &str = "acp_not_wired";
 const REASON_INTERACTIVE_ONLY: &str = "interactive_only";
 
 /// The IDE's other tools, as `agents` says they are installed: every one that is, and the two named ones either way.
-/// None of them runs as a bot, so none is offered as a provider and none is run in place of another.
+/// Catalog agents allowlisted by `acp_bot_wire_road` are runnable via `BotProvider::Acp`.
 pub(crate) fn collect_external_providers(
     agents: &[zerocode_core::AgentPresence],
 ) -> Vec<BotExternalProviderMeta> {
@@ -627,17 +635,28 @@ pub(crate) fn collect_external_providers(
     agents
         .iter()
         .filter(|row| !names(row, &own) && (row.installed || names(row, &NAMED_EXTERNAL_AGENTS)))
-        .map(|row| BotExternalProviderMeta {
-            id: row.id.to_string(),
-            label: row.name.to_string(),
-            installed: row.installed,
-            runnable_as_bot: false,
-            status: STATUS_NOT_YET_SUPPORTED,
-            reason_code: Some(if row.id == AgentKind::Devin.slug() {
-                REASON_INTERACTIVE_ONLY
-            } else {
-                REASON_ACP_NOT_WIRED
-            }),
+        .map(|row| {
+            let acp_runnable = zerocode_core::agent::acp_bot_wire_road(row.id).is_some();
+            BotExternalProviderMeta {
+                id: row.id.to_string(),
+                label: row.name.to_string(),
+                installed: row.installed,
+                runnable_as_bot: acp_runnable,
+                status: if acp_runnable {
+                    STATUS_SUPPORTED
+                } else {
+                    STATUS_NOT_YET_SUPPORTED
+                },
+                reason_code: if acp_runnable {
+                    None
+                } else {
+                    Some(if row.id == AgentKind::Devin.slug() {
+                        REASON_INTERACTIVE_ONLY
+                    } else {
+                        REASON_ACP_NOT_WIRED
+                    })
+                },
+            }
         })
         .collect()
 }
@@ -1291,6 +1310,117 @@ pub(crate) fn bots_clear_channel(
     Ok(())
 }
 
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_fork_channel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    source_channel_id: String,
+    up_to_seq: u64,
+    name: Option<String>,
+) -> Result<BotChannelInfo, String> {
+    let turn_hand = turn_hand_of(hand);
+    if turn_hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    let info = fork_channel(
+        state.config_root(),
+        turn_hand,
+        &source_channel_id,
+        up_to_seq,
+        name.as_deref(),
+    )?;
+    emit_bots_delta(
+        &app,
+        &state,
+        BotDeltaEvent {
+            channel_id: Some(info.id.clone()),
+            channel_info: Some(info.clone()),
+            ..BotDeltaEvent::new("room_created", state.bots().budget_snapshot())
+        },
+        true,
+    );
+    Ok(info)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_rewind_channel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    channel_id: String,
+    up_to_seq: u64,
+) -> Result<RewindChannelOutcome, String> {
+    let turn_hand = turn_hand_of(hand);
+    if turn_hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    hydrate_room_runtime_for_checks(state.config_root(), state.bots());
+    let outcome = rewind_channel(
+        state.config_root(),
+        turn_hand,
+        &channel_id,
+        up_to_seq,
+        || state.bots().check_channel_clearable(&channel_id),
+    )?;
+    stop_warm_sessions(
+        &state.shell_runtime().wires,
+        state.bots().evict_warm_for_channel(&channel_id),
+    );
+    state.bots().clear_channel_runtime(&channel_id);
+    emit_bots_delta(
+        &app,
+        &state,
+        BotDeltaEvent {
+            channel_id: Some(channel_id),
+            source_seq: Some(up_to_seq),
+            ..BotDeltaEvent::new("channel_rewound", state.bots().budget_snapshot())
+        },
+        true,
+    );
+    Ok(outcome)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_undo_rewind_channel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    channel_id: String,
+) -> Result<usize, String> {
+    let turn_hand = turn_hand_of(hand);
+    if turn_hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    hydrate_room_runtime_for_checks(state.config_root(), state.bots());
+    let restored_count = undo_rewind_channel(state.config_root(), turn_hand, &channel_id, || {
+        state.bots().check_channel_clearable(&channel_id)
+    })?;
+    stop_warm_sessions(
+        &state.shell_runtime().wires,
+        state.bots().evict_warm_for_channel(&channel_id),
+    );
+    state.bots().clear_channel_runtime(&channel_id);
+    emit_bots_delta(
+        &app,
+        &state,
+        BotDeltaEvent {
+            channel_id: Some(channel_id),
+            ..BotDeltaEvent::new("channel_rewound", state.bots().budget_snapshot())
+        },
+        true,
+    );
+    Ok(restored_count)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_channel_usage_rollup(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<ChannelUsageRollup, String> {
+    crate::bots_usage::compute_channel_usage_rollup(state.config_root(), state.bots(), &channel_id)
+}
+
 /// For each endpoint bot, whether a key is saved for it. A keychain that cannot
 /// say counts as no key: the window never claims a key it cannot confirm.
 pub(crate) fn endpoint_key_presence(
@@ -1669,12 +1799,26 @@ pub(crate) fn bots_create(
     app: AppHandle,
     state: State<'_, AppState>,
     hand: Hand<'_>,
-    draft: BotDraftInput,
+    mut draft: BotDraftInput,
 ) -> Result<BotSpec, String> {
     if turn_hand_of(hand) != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
     ensure_runnable_provider(draft.binding.provider)?;
+    if draft.binding.provider == BotProvider::Acp {
+        let valid_acp = draft
+            .binding
+            .acp_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .is_some_and(|id| zerocode_core::agent::acp_bot_wire_road(id).is_some());
+        if !valid_acp {
+            return Err("acp_agent_not_allowed".to_string());
+        }
+    } else {
+        draft.binding.acp_agent_id = None;
+    }
     let now_ms = epoch_ms_now();
     let spec = BotSpec {
         id: draft.id,
@@ -1711,7 +1855,7 @@ pub(crate) fn bots_update(
     app: AppHandle,
     state: State<'_, AppState>,
     hand: Hand<'_>,
-    draft: BotDraftInput,
+    mut draft: BotDraftInput,
 ) -> Result<BotSpec, String> {
     if turn_hand_of(hand) != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
@@ -1722,6 +1866,20 @@ pub(crate) fn bots_update(
     // A bot already on such a provider may still be edited; moving one onto it is what is refused.
     if before.as_ref().map(|bot| bot.binding.provider) != Some(draft.binding.provider) {
         ensure_runnable_provider(draft.binding.provider)?;
+    }
+    if draft.binding.provider == BotProvider::Acp {
+        let valid_acp = draft
+            .binding
+            .acp_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .is_some_and(|id| zerocode_core::agent::acp_bot_wire_road(id).is_some());
+        if !valid_acp {
+            return Err("acp_agent_not_allowed".to_string());
+        }
+    } else {
+        draft.binding.acp_agent_id = None;
     }
     let created_at_ms = before
         .as_ref()
@@ -2780,7 +2938,7 @@ fn execute_antigravity_turn(
     state: &AppState,
     bot: &BotSpec,
     channel_id: &str,
-    prompt_text: &str,
+    spec: &TurnPromptSpec<'_>,
     cancel: &TurnCancel,
 ) -> Result<TurnResult, TurnError> {
     let started_at = Instant::now();
@@ -2792,24 +2950,69 @@ fn execute_antigravity_turn(
     if cancel.is_cancelled() {
         return Err(TurnError::cancelled());
     }
-    // `agy` runs as whoever holds its one login slot when it starts, and the
-    // wait above may have lasted minutes: the bound account is checked here,
+    // The Antigravity CLI runs as whoever holds its one login slot when it starts,
+    // and the wait above may have lasted minutes: the bound account is checked here,
     // against that login, not before (review 1.1.200, round 2, items 1 and 6).
-    if let Some(bound) = bound_account(bot) {
+    let active_account_id = if let Some(bound) = bound_account(bot) {
         crate::antigravity_accounts::require_signed_in_as(state.config_root(), bound)
             .map_err(TurnError::account)?;
-    }
+        Some(bound.to_string())
+    } else {
+        let store = crate::antigravity_accounts::read_store(state.config_root());
+        crate::antigravity_accounts::active_account(&store).map(|account| account.id.clone())
+    };
     let path = shell_path::launch_path();
     let binary = agent_program("antigravity")
         .and_then(|program| zerocode_core::agent::resolve_on_path(path.as_deref(), &program))
         .ok_or_else(|| "the Antigravity CLI was not found on PATH".to_string())?;
     let cwd = bot_cwd(state.config_root(), bot)?;
+    if agy_supports_stream_input(&binary) {
+        let mut tuning = Vec::new();
+        if !bot.binding.model.trim().is_empty() && bot.binding.model != "auto" {
+            tuning.push("--model".to_string());
+            tuning.push(bot.binding.model.trim().to_string());
+        }
+        if let Some(effort) = bot
+            .binding
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tuning.push("--effort".to_string());
+            tuning.push(effort.to_string());
+        }
+        return run_warm_wire_turn(
+            app,
+            state,
+            bot,
+            channel_id,
+            spec,
+            cancel,
+            started_at,
+            cwd,
+            active_account_id,
+            || {
+                Ok(WireLaunchPlan {
+                    agent: "antigravity".to_string(),
+                    road: wire_runtime::AGY_STREAM_WIRE_ROAD,
+                    binary: binary.clone(),
+                    tuning: tuning.clone(),
+                    launch_env: Vec::new(),
+                    set_model_after_start: false,
+                })
+            },
+        );
+    }
+
     // chosen, not measured: single Antigravity CLI turn timeout; the outer process guard adds 5s
     // grace so clean CLI timeouts finish before hard tree kill
     const ANTIGRAVITY_PRINT_TIMEOUT_SECS: u64 = 120;
     const ANTIGRAVITY_TURN_TIMEOUT: Duration =
         Duration::from_secs(ANTIGRAVITY_PRINT_TIMEOUT_SECS + 5);
     let print_timeout_arg = format!("{ANTIGRAVITY_PRINT_TIMEOUT_SECS}s");
+    let prompt_text =
+        resolve_prompt_text_for_non_wire(state.config_root(), channel_id, &bot.id, spec)?;
     let mut command = crate::proc::quiet_command_on_path(&binary, path);
     command
         .args([
@@ -2835,11 +3038,11 @@ fn execute_antigravity_turn(
         command.args(["--effort", effort]);
     }
     // `-p`/`--print` consumes its immediate next token as the prompt value.
-    command.args(["--print", prompt_text]);
+    command.args(["--print", &prompt_text]);
     zerocode_core::process_tree::lead_own_tree(&mut command);
 
     let mut child = std::process::Command::spawn(&mut command)
-        .map_err(|error| TurnError::from(format!("failed starting agy: {error}")))?;
+        .map_err(|error| TurnError::from(format!("failed starting antigravity CLI: {error}")))?;
     struct ChildReapGuard(Option<std::process::Child>);
     impl Drop for ChildReapGuard {
         fn drop(&mut self) {
@@ -2851,11 +3054,11 @@ fn execute_antigravity_turn(
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| TurnError::from("agy stdout pipe unavailable".to_string()))?;
+        .ok_or_else(|| TurnError::from("antigravity stdout pipe unavailable".to_string()))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| TurnError::from("agy stderr pipe unavailable".to_string()))?;
+        .ok_or_else(|| TurnError::from("antigravity stderr pipe unavailable".to_string()))?;
     let mut child_guard = ChildReapGuard(Some(child));
 
     let (line_tx, line_rx) = mpsc::channel::<String>();
@@ -2900,7 +3103,7 @@ fn execute_antigravity_turn(
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
             return Err(format!(
-                "agy turn timed out after {}s",
+                "antigravity turn timed out after {}s",
                 ANTIGRAVITY_TURN_TIMEOUT.as_secs()
             )
             .into());
@@ -2942,7 +3145,7 @@ fn execute_antigravity_turn(
         .take()
         .expect("child present")
         .wait()
-        .map_err(|error| TurnError::from(format!("failed waiting on agy: {error}")))?;
+        .map_err(|error| TurnError::from(format!("failed waiting on antigravity: {error}")))?;
     let _ = stdout_handle.join();
     let err_buf = stderr_handle.join().unwrap_or_default();
 
@@ -2952,7 +3155,7 @@ fn execute_antigravity_turn(
         } else {
             acc.finish_reply().err().unwrap_or_default()
         };
-        return Err(format!("agy exited with status {status}: {reason}").into());
+        return Err(format!("antigravity exited with status {status}: {reason}").into());
     }
     let reply = acc.finish_reply().map_err(TurnError::from)?;
 
@@ -2970,6 +3173,39 @@ fn execute_antigravity_turn(
     })
 }
 
+fn agy_supports_stream_input(binary: &Path) -> bool {
+    type AgyProbeCache = Mutex<HashMap<(PathBuf, Option<SystemTime>), bool>>;
+    static CACHE: OnceLock<AgyProbeCache> = OnceLock::new();
+    let mtime = std::fs::metadata(binary).and_then(|m| m.modified()).ok();
+    let key = (binary.to_path_buf(), mtime);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&supported) = guard.get(&key)
+    {
+        return supported;
+    }
+    // Chosen, not measured: 5s probe wait prevents an unresponsive CLI binary from stalling turns.
+    let supported =
+        crate::slash_catalog::captured_lines(binary, &["--help"], Duration::from_secs(5))
+            .is_some_and(|lines| lines.iter().any(|line| line.contains("--input-format")));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, supported);
+    }
+    supported
+}
+
+struct WireLaunchPlan {
+    agent: String,
+    road: zerocode_core::agent::WireRoad,
+    binary: PathBuf,
+    tuning: Vec<String>,
+    launch_env: Vec<(String, String)>,
+    set_model_after_start: bool,
+}
+
 fn execute_bot_turn_on_wire(
     app: &AppHandle,
     state: &AppState,
@@ -2979,8 +3215,103 @@ fn execute_bot_turn_on_wire(
     cancel: &TurnCancel,
 ) -> Result<TurnResult, TurnError> {
     let started_at = Instant::now();
-    let agent = wire_agent_for_provider(bot.binding.provider)?;
     let cwd = bot_cwd(state.config_root(), bot)?;
+    let model_opt = (!bot.binding.model.trim().is_empty() && bot.binding.model != "auto")
+        .then_some(bot.binding.model.as_str());
+
+    run_warm_wire_turn(
+        app,
+        state,
+        bot,
+        channel_id,
+        spec,
+        cancel,
+        started_at,
+        cwd,
+        bot.binding.account_id.clone(),
+        || {
+            let (agent, road, binary, tuning, set_model_after_start) = if bot.binding.provider
+                == BotProvider::Acp
+            {
+                let acp_id = bot
+                    .binding
+                    .acp_agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "acp_agent_not_allowed".to_string())?;
+                let road = zerocode_core::agent::acp_bot_wire_road(acp_id)
+                    .ok_or_else(|| "acp_agent_not_allowed".to_string())?;
+                let binary_name = zerocode_core::agent::acp_bot_binary(acp_id)
+                    .ok_or_else(|| "acp_agent_not_allowed".to_string())?;
+                let path = shell_path::launch_path();
+                let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), binary_name)
+                    .ok_or_else(|| format!("{acp_id} CLI is not installed on PATH"))?;
+                (acp_id.to_string(), road, binary, Vec::new(), true)
+            } else {
+                let agent = wire_agent_for_provider(bot.binding.provider)?;
+                let road = zerocode_core::agent::wire_road(agent)
+                    .ok_or_else(|| format!("{agent} has no wire"))?;
+                let found = scm_runtime::detected_agents(false)
+                    .into_iter()
+                    .find(|row| row.id == agent)
+                    .ok_or_else(|| format!("{agent} is not in the ZeroCode agent catalog"))?;
+                let name = found.found_as.ok_or_else(|| {
+                    format!("{} CLI is not installed on this machine", found.name)
+                })?;
+                let path = shell_path::launch_path();
+                let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
+                    .ok_or_else(|| format!("{name} was not found on PATH"))?;
+                let effort_opt = bot
+                    .binding
+                    .effort
+                    .as_deref()
+                    .filter(|e| !e.trim().is_empty());
+                let tuning = if road.protocol == "claude-stream" {
+                    zerocode_core::orchestration::tuning_words(agent, model_opt, effort_opt)?
+                } else {
+                    Vec::new()
+                };
+                (
+                    agent.to_string(),
+                    road,
+                    binary,
+                    tuning,
+                    matches!(bot.binding.provider, BotProvider::Codex),
+                )
+            };
+            let launch_env =
+                bot_launch_env(state.config_root(), bot, &agent).map_err(TurnError::account)?;
+            let launch_env = with_second_brain(
+                launch_env,
+                bot.binding.provider,
+                crate::hooks::second_brain_vault().as_deref(),
+            );
+            Ok(WireLaunchPlan {
+                agent,
+                road,
+                binary,
+                tuning,
+                launch_env,
+                set_model_after_start,
+            })
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_warm_wire_turn(
+    app: &AppHandle,
+    state: &AppState,
+    bot: &BotSpec,
+    channel_id: &str,
+    spec: &TurnPromptSpec<'_>,
+    cancel: &TurnCancel,
+    started_at: Instant,
+    cwd: PathBuf,
+    fingerprint_account_id: Option<String>,
+    build_plan: impl FnOnce() -> Result<WireLaunchPlan, TurnError>,
+) -> Result<TurnResult, TurnError> {
     let wires = &state.shell_runtime().wires;
     let pool_key = WarmPoolKey {
         channel_id: channel_id.to_string(),
@@ -2997,9 +3328,10 @@ fn execute_bot_turn_on_wire(
 
     let fingerprint = WarmSessionFingerprint {
         provider: bot.binding.provider,
-        account_id: bot.binding.account_id.clone(),
+        account_id: fingerprint_account_id,
         model: bot.binding.model.clone(),
         effort: bot.binding.effort.clone(),
+        acp_agent_id: bot.binding.acp_agent_id.clone(),
         workspace_path: cwd.clone(),
         role_hash,
     };
@@ -3029,69 +3361,50 @@ fn execute_bot_turn_on_wire(
     let model_opt = (!bot.binding.model.trim().is_empty() && bot.binding.model != "auto")
         .then_some(bot.binding.model.as_str());
 
-    let (session, parked_in_pool, is_warm, log_after, last_seen_seq, last_memory_hash) =
-        if let Some(acq) = warm_hit {
-            (
-                acq.session,
-                true,
-                true,
-                acq.log_after,
-                acq.last_seen_seq,
-                acq.last_memory_hash,
-            )
-        } else {
-            let found = scm_runtime::detected_agents(false)
-                .into_iter()
-                .find(|row| row.id == agent)
-                .ok_or_else(|| format!("{agent} is not in the ZeroCode agent catalog"))?;
-            let name = found
-                .found_as
-                .ok_or_else(|| format!("{} CLI is not installed on this machine", found.name))?;
-            let path = shell_path::launch_path();
-            let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
-                .ok_or_else(|| format!("{name} was not found on PATH"))?;
-            let launch_env =
-                bot_launch_env(state.config_root(), bot, agent).map_err(TurnError::account)?;
-            let launch_env = with_second_brain(
-                launch_env,
-                bot.binding.provider,
-                crate::hooks::second_brain_vault().as_deref(),
-            );
-            let effort_opt = bot
-                .binding
-                .effort
-                .as_deref()
-                .filter(|e| !e.trim().is_empty());
-            let tuning = if zerocode_core::agent::wire_road(agent)
-                .is_some_and(|road| road.protocol == "claude-stream")
-            {
-                zerocode_core::orchestration::tuning_words(agent, model_opt, effort_opt)?
-            } else {
-                Vec::new()
-            };
-            let session = wires.start(
-                agent,
-                &binary,
-                &cwd,
-                env!("CARGO_PKG_VERSION"),
-                None,
-                None,
-                &tuning,
-                &launch_env,
-                wire_runtime::WireNews {
-                    changed: Box::new(|_| {}),
-                    acted: Box::new(|_, _| {}),
-                },
-            )?;
-            let (parked, evicted) = state.bots().register_cold_warm_session(
-                pool_key.clone(),
-                Arc::clone(&session),
-                fingerprint,
-                Instant::now(),
-            );
-            stop_warm_sessions(wires, evicted);
-            (session, parked, false, 0, 0, 0)
-        };
+    let (
+        session,
+        parked_in_pool,
+        is_warm,
+        log_after,
+        last_seen_seq,
+        last_memory_hash,
+        set_model_after_start,
+    ) = if let Some(acq) = warm_hit {
+        (
+            acq.session,
+            true,
+            true,
+            acq.log_after,
+            acq.last_seen_seq,
+            acq.last_memory_hash,
+            false,
+        )
+    } else {
+        let plan = build_plan()?;
+        let session = wires.start_with_road(
+            &plan.agent,
+            &plan.road,
+            &plan.binary,
+            &cwd,
+            env!("CARGO_PKG_VERSION"),
+            None,
+            None,
+            &plan.tuning,
+            &plan.launch_env,
+            wire_runtime::WireNews {
+                changed: Box::new(|_| {}),
+                acted: Box::new(|_, _| {}),
+            },
+        )?;
+        let (parked, evicted) = state.bots().register_cold_warm_session(
+            pool_key.clone(),
+            Arc::clone(&session),
+            fingerprint,
+            Instant::now(),
+        );
+        stop_warm_sessions(wires, evicted);
+        (session, parked, false, 0, 0, 0, plan.set_model_after_start)
+    };
 
     let mut lease_guard = WarmWireLeaseGuard::new(
         state.bots(),
@@ -3161,7 +3474,7 @@ fn execute_bot_turn_on_wire(
     };
 
     if !is_warm
-        && matches!(bot.binding.provider, BotProvider::Codex)
+        && set_model_after_start
         && let Some(model) = model_opt
     {
         let _ = session.set_model(model);
@@ -3217,14 +3530,22 @@ fn execute_bot_turn_on_wire(
         }
     }
 
+    let (turn_usage, wire_model) = session.last_turn_metrics();
+    let resolved_model = if bot.binding.model.trim() == "auto" {
+        wire_model.unwrap_or_else(|| bot.binding.model.clone())
+    } else {
+        bot.binding.model.clone()
+    };
     let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(TurnResult {
         text: reply_text,
         metrics: BotTurnMetrics {
             duration_ms,
-            model: bot.binding.model.clone(),
+            model: resolved_model,
             warm: is_warm,
-            ..BotTurnMetrics::default()
+            input_tokens: turn_usage.and_then(|u| u.input_tokens),
+            output_tokens: turn_usage.and_then(|u| u.output_tokens),
+            cached_tokens: turn_usage.and_then(|u| u.cached_tokens),
         },
     })
 }
@@ -3838,13 +4159,7 @@ fn execute_bot_turn_for_spec(
             Err(detail) => Err(TurnError::account(detail)),
             Ok(()) => match bot.binding.provider {
                 BotProvider::Antigravity => {
-                    let prompt_text = resolve_prompt_text_for_non_wire(
-                        state.config_root(),
-                        channel_id,
-                        &bot.id,
-                        spec,
-                    )?;
-                    execute_antigravity_turn(app, state, bot, channel_id, &prompt_text, &cancel)
+                    execute_antigravity_turn(app, state, bot, channel_id, spec, &cancel)
                 }
                 _ => execute_bot_turn_on_wire(app, state, bot, channel_id, spec, &cancel),
             },
@@ -6738,6 +7053,7 @@ pub(crate) fn append_memory_to_bot_docs(
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn bots_append_memory(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -6746,16 +7062,32 @@ pub(crate) fn bots_append_memory(
     heading: String,
     items: Vec<String>,
     source_seq: Option<u64>,
+    channel_id: Option<String>,
 ) -> Result<BotDocsPayload, String> {
-    if turn_hand_of(hand) != TurnHand::Person {
+    let turn_hand = turn_hand_of(hand);
+    if turn_hand != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
+    let clean_channel = channel_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let (Some(ch), Some(seq)) = (clean_channel.as_deref(), source_seq)
+        && is_memory_seq_saved(state.config_root(), ch, seq)?
+    {
+        return read_bot_docs(state.config_root(), &bot_id);
+    }
     let payload = append_memory_to_bot_docs(state.config_root(), &bot_id, &heading, &items)?;
+    if let (Some(ch), Some(seq)) = (clean_channel.as_deref(), source_seq) {
+        let _ = record_saved_memory_seq(state.config_root(), turn_hand, ch, seq)?;
+    }
     emit_bots_delta(
         &app,
         &state,
         BotDeltaEvent {
             bot_id: Some(bot_id),
+            channel_id: clean_channel,
             doc_kind: Some("memory"),
             source_seq,
             ..BotDeltaEvent::new("doc_saved", state.bots().budget_snapshot())

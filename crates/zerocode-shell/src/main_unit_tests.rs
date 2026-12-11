@@ -38458,6 +38458,7 @@ mod bot_turns {
                 account_id: account_id.map(str::to_string),
                 model: "auto".to_string(),
                 effort: None,
+                acp_agent_id: None,
             },
             workspace_path: workspace_path.map(str::to_string),
             custom_endpoint: None,
@@ -40863,6 +40864,7 @@ mod bot_turns {
                 account_id: None,
                 model: "qwen2.5-coder:14b".to_string(),
                 effort: None,
+                acp_agent_id: None,
             },
             custom_endpoint: Some(zerocode_core::bots::BotCustomEndpoint {
                 base_url: base_url.to_string(),
@@ -42580,7 +42582,7 @@ mod bots_providers {
     }
 
     #[test]
-    fn the_forms_providers_are_the_four_a_bot_runs_on_and_acp_is_refused() {
+    fn the_forms_providers_are_the_five_a_bot_runs_on_including_acp() {
         let providers = collect_providers();
         assert_eq!(
             providers
@@ -42591,6 +42593,7 @@ mod bots_providers {
                 BotProvider::Codex,
                 BotProvider::Claude,
                 BotProvider::Antigravity,
+                BotProvider::Acp,
                 BotProvider::ZoEndpoint
             ]
         );
@@ -42598,17 +42601,13 @@ mod bots_providers {
         for meta in &providers {
             assert_eq!(ensure_runnable_provider(meta.provider), Ok(()));
         }
-        assert_eq!(
-            ensure_runnable_provider(BotProvider::Acp),
-            Err("provider_not_runnable".to_string()),
-            "a bot is not saved on a provider that has no road, and none is run in its place"
-        );
     }
 
-    /// The tools of the catalog that no bot runs on are listed as they are: installed or not, never runnable, each
-    /// with a reason in a word the window words, and the four a bot does run on are not among them.
+    /// The tools of the catalog outside the four named providers are listed as installed or not;
+    /// allowlisted ACP tools (`opencode`, `goose`) are runnable as bots while interactive-only or
+    /// unwired tools stay non-runnable.
     #[test]
-    fn the_ides_other_tools_are_listed_with_a_status_and_none_runs_as_a_bot() {
+    fn the_ides_other_tools_are_listed_with_a_status_and_allowlisted_acp_runs_as_a_bot() {
         let rows = collect_external_providers(&presence(&[
             AgentKind::Zo,
             AgentKind::Claude,
@@ -42617,22 +42616,38 @@ mod bots_providers {
             AgentKind::Grok,
             AgentKind::Devin,
         ]));
-        let listed: Vec<(&str, bool, Option<&str>)> = rows
+        let listed: Vec<(&str, bool, bool, Option<&str>)> = rows
             .iter()
-            .map(|row| (row.id.as_str(), row.installed, row.reason_code))
+            .map(|row| {
+                (
+                    row.id.as_str(),
+                    row.installed,
+                    row.runnable_as_bot,
+                    row.reason_code,
+                )
+            })
             .collect();
         assert_eq!(
             listed,
             [
-                (AgentKind::Devin.slug(), true, Some("interactive_only")),
-                (AgentKind::Opencode.slug(), false, Some("acp_not_wired")),
-                (AgentKind::Grok.slug(), true, Some("acp_not_wired")),
+                (
+                    AgentKind::Devin.slug(),
+                    true,
+                    false,
+                    Some("interactive_only")
+                ),
+                (AgentKind::Opencode.slug(), false, true, None),
+                (AgentKind::Grok.slug(), true, false, Some("acp_not_wired")),
             ],
-            "the installed ones and the two the person named, in the catalog's order, without the four bots run on"
+            "the installed ones and the two the person named, in the catalog's order"
         );
         for row in &rows {
-            assert!(!row.runnable_as_bot, "{} is runnable as a bot", row.id);
-            assert_eq!(row.status, "not_yet_supported", "{}", row.id);
+            let expected_status = if row.runnable_as_bot {
+                "supported"
+            } else {
+                "not_yet_supported"
+            };
+            assert_eq!(row.status, expected_status, "{}", row.id);
             assert_eq!(
                 row.label,
                 zerocode_core::agent::agent_spec(&row.id)
@@ -42880,6 +42895,7 @@ mod bots_providers {
                 account_id: None,
                 model: "acme-large".to_string(),
                 effort: None,
+                acp_agent_id: None,
             },
             workspace_path: None,
             custom_endpoint: Some(BotCustomEndpoint {
@@ -43055,6 +43071,7 @@ mod bots_providers {
                 account_id: None,
                 model: "gpt-5".to_string(),
                 effort: None,
+                acp_agent_id: None,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43136,6 +43153,7 @@ mod bots_providers {
                 account_id: None,
                 model: "gpt-5".to_string(),
                 effort: None,
+                acp_agent_id: None,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43219,6 +43237,7 @@ mod bots_providers {
                 account_id: None,
                 model: "model-x".to_string(),
                 effort: None,
+                acp_agent_id: None,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43415,6 +43434,7 @@ mod bots_providers {
                 account_id: Some("profile-a1".to_string()),
                 model: "claude-sonnet".to_string(),
                 effort: None,
+                acp_agent_id: None,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -44632,6 +44652,65 @@ mod scm_git_blame_tests {
         assert_eq!(
             git_blame_for_file(repo.path(), "untracked.txt", None).expect("untracked"),
             GitBlameResult::Unavailable
+        );
+    }
+
+    #[test]
+    fn warm_session_fingerprint_isolates_acp_agent_id_and_antigravity_account() {
+        use crate::bots_runtime::WarmSessionFingerprint;
+        use zerocode_core::bots::{BotProvider, BotRegistry, BotRuntimeBinding, BotSpec};
+
+        let fp_opencode = WarmSessionFingerprint {
+            provider: BotProvider::Acp,
+            account_id: None,
+            model: "auto".to_string(),
+            effort: None,
+            acp_agent_id: Some("opencode".to_string()),
+            workspace_path: std::path::PathBuf::from("/Users/dev/acme"),
+            role_hash: 1,
+        };
+        let mut fp_goose = fp_opencode.clone();
+        fp_goose.acp_agent_id = Some("goose".to_string());
+        assert_ne!(fp_opencode, fp_goose);
+
+        let fp_agy_a = WarmSessionFingerprint {
+            provider: BotProvider::Antigravity,
+            account_id: Some("agy-acc-a".to_string()),
+            model: "gemini-3-pro".to_string(),
+            effort: None,
+            acp_agent_id: None,
+            workspace_path: std::path::PathBuf::from("/Users/dev/acme"),
+            role_hash: 1,
+        };
+        let mut fp_agy_b = fp_agy_a.clone();
+        fp_agy_b.account_id = Some("agy-acc-b".to_string());
+        assert_ne!(fp_agy_a, fp_agy_b);
+
+        let mut reg = BotRegistry::default();
+        let bad = BotSpec {
+            id: "bot-bad-acp".to_string(),
+            name: "Bad ACP".to_string(),
+            summary: "test".to_string(),
+            appearance: BotAppearance {
+                shape: "bloub".to_string(),
+                palette: "emerald".to_string(),
+                mood: BotMood::Idle,
+            },
+            binding: BotRuntimeBinding {
+                provider: BotProvider::Acp,
+                account_id: None,
+                model: "auto".to_string(),
+                effort: None,
+                acp_agent_id: Some("bash".to_string()),
+            },
+            workspace_path: None,
+            custom_endpoint: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        assert_eq!(
+            reg.add_bot(bad).unwrap_err().to_string(),
+            "acp_agent_not_allowed"
         );
     }
 }

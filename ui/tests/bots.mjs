@@ -1670,7 +1670,7 @@ async function checkBubbles(page, baseUrl) {
         overflowY: style.overflowY,
         clamp: style.webkitLineClamp,
         clipped: words.scrollHeight > words.clientHeight + 1,
-        folds: node.querySelectorAll("button, summary, details, [aria-expanded]").length,
+        folds: node.querySelectorAll("button:not(.bots-msg-action-btn), summary, details, [aria-expanded]").length,
         last: words.querySelector("p:last-child")?.textContent,
       };
     });
@@ -5236,6 +5236,189 @@ async function checkBots208Fixes(page, baseUrl) {
   });
 }
 
+async function checkBotsV3Phase1(page, baseUrl) {
+  const frames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+  await stageB2Case(page, baseUrl, "v3 phase 1: #6D persisted saved_memory_seqs, #6C usage rollup, #3 fork/rewind/undo/edit-resend, #5 ACP bot", async () => {
+    await page.evaluate(() => sessionStorage.removeItem("bots_v3_saved_memory"));
+    await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
+
+    // 1. Pillar #6C: Offline Usage & Cost Rollup Pill (priced vs unpriced vs 0 turns)
+    const rollupPill = page.locator("#room-usage-rollup");
+    await rollupPill.waitFor({ state: "visible" });
+    const mainRollupText = (await rollupPill.textContent()).trim();
+    const mainRollupTitle = await rollupPill.getAttribute("title");
+    assert(
+      mainRollupText === "1,500 토큰 · 약 $0.04 (+미집계 1건)",
+      `#6C priced rollup mismatch: got ${JSON.stringify(mainRollupText)}`,
+    );
+    assert(
+      mainRollupTitle && mainRollupTitle.includes("기획봇") && mainRollupTitle.includes("디자이너"),
+      `#6C tooltip per-bot breakdown missing: ${JSON.stringify(mainRollupTitle)}`,
+    );
+
+    // Switch to ch-design (all turns unpriced -> NEVER "$0.00"!)
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    const designRollupText = (await rollupPill.textContent()).trim();
+    assert(
+      designRollupText === "500 토큰 · 비용 미집계" && !designRollupText.includes("$0.00"),
+      `#6C unpriced rollup mismatch (must never say $0.00): got ${JSON.stringify(designRollupText)}`,
+    );
+
+    // Switch to empty-usage room (0 turns -> hidden)
+    await page.locator('.bots-channel-btn[data-channel-id="ch-empty-usage"]').click();
+    await page.waitForFunction(() => document.getElementById("room-usage-rollup").hidden === true);
+
+    // 2. Pillar #6D: Per-Channel Persisted saved_memory_seqs (no collision on seq 5 + survives reload)
+    await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').click();
+    const mainSaveBtn = page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-memory-save');
+    await mainSaveBtn.waitFor({ state: "visible" });
+    assert((await mainSaveBtn.textContent()).trim() === "기억에 추가", "ch-main seq 5 must start unsaved");
+    await mainSaveBtn.click();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('#transcript-items .bots-msg[data-seq="5"] .bots-btn-memory-save');
+      return btn?.dataset.saved === "true" && btn.disabled === true;
+    });
+    assert((await mainSaveBtn.textContent()).trim() === "기억에 저장됨", "ch-main seq 5 must transition to 기억에 저장됨");
+    const lastMemCall = await page.evaluate(() => window.__TEST_STATE__.appendMemoryCalls.at(-1));
+    assert(lastMemCall?.channel_id === "ch-main" && lastMemCall?.source_seq === 5, `bots_append_memory must pass channel_id: ${JSON.stringify(lastMemCall)}`);
+
+    // Switch to ch-design (also has seq 5!) — must NOT collide with ch-main seq 5
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    const designSaveBtn = page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-memory-save');
+    await designSaveBtn.waitFor({ state: "visible" });
+    assert((await designSaveBtn.textContent()).trim() === "기억에 추가" && await designSaveBtn.isEnabled(), "ch-design seq 5 must NOT collide with ch-main seq 5");
+
+    // Reload window -> ch-main seq 5 must STILL be saved while ch-design seq 5 remains unsaved
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
+    const reloadedMainBtn = page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-memory-save');
+    await reloadedMainBtn.waitFor({ state: "visible" });
+    assert((await reloadedMainBtn.textContent()).trim() === "기억에 저장됨" && await reloadedMainBtn.isDisabled(), "#6D saved_memory_seqs must survive window reload");
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    await designSaveBtn.waitFor({ state: "visible" });
+    assert((await designSaveBtn.textContent()).trim() === "기억에 추가", "after reload, ch-design seq 5 must still remain unsaved");
+
+    // 3. Pillar #3: 1-click Fork -> #room-fork-badge -> source room stays intact
+    await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').click();
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    const msg2ForkBtn = page.locator('#transcript-items .bots-msg[data-seq="2"] .bots-msg-fork-btn');
+    await msg2ForkBtn.click();
+    await page.waitForFunction(() => !document.getElementById("room-fork-badge").hidden);
+    const forkBadgeText = (await page.locator("#room-fork-badge").textContent()).trim();
+    assert(forkBadgeText === "#ch-main에서 분기됨", `expected fork badge #ch-main에서 분기됨, got ${JSON.stringify(forkBadgeText)}`);
+    const forkedSeqs = await page.locator("#transcript-items .bots-msg").evaluateAll((els) => els.map((el) => Number(el.dataset.seq)));
+    assert(JSON.stringify(forkedSeqs) === JSON.stringify([1, 2]), `forked room must keep only seq <= 2: ${JSON.stringify(forkedSeqs)}`);
+    const forkCall = await page.evaluate(() => window.__TEST_STATE__.forkCalls.at(-1));
+    assert(forkCall?.hand === "person" && forkCall?.source_channel_id === "ch-main" && forkCall?.up_to_seq === 2, `fork call mismatch: ${JSON.stringify(forkCall)}`);
+
+    // Clicking #room-fork-badge returns to ch-main with all 5 messages intact
+    await page.locator("#room-fork-badge").click();
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    const sourceSeqs = await page.locator("#transcript-items .bots-msg").evaluateAll((els) => els.map((el) => Number(el.dataset.seq)));
+    assert(sourceSeqs.length === 5 && sourceSeqs[4] === 5, `source room must stay intact after fork: ${JSON.stringify(sourceSeqs)}`);
+
+    // 4. Pillar #3: Rewind confirmation -> trims trailing -> Undo Rewind restores
+    await page.locator('#transcript-items .bots-msg[data-seq="2"] .bots-msg-rewind-btn').click();
+    await page.locator("#room-rewind-panel").waitFor({ state: "visible" });
+    assert((await page.locator("#room-rewind-desc").textContent()).includes("3개"), "rewind confirm must count trailing 3 messages");
+    await page.click("#btn-confirm-rewind");
+    await page.locator("#room-rewind-panel").waitFor({ state: "hidden" });
+    await page.locator("#room-undo-rewind-bar").waitFor({ state: "visible" });
+    await frames();
+    const rewoundSeqs = await page.locator("#transcript-items .bots-msg").evaluateAll((els) => els.map((el) => Number(el.dataset.seq)));
+    assert(JSON.stringify(rewoundSeqs) === JSON.stringify([1, 2]), `rewind must trim trailing messages > 2: ${JSON.stringify(rewoundSeqs)}`);
+    assert((await page.locator("#btn-undo-rewind").textContent()).trim() === "되돌리기 취소", "undo rewind button label mismatch");
+
+    await page.click("#btn-undo-rewind");
+    await page.locator("#room-undo-rewind-bar").waitFor({ state: "hidden" });
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    const restoredSeqs = await page.locator("#transcript-items .bots-msg").evaluateAll((els) => els.map((el) => Number(el.dataset.seq)));
+    assert(restoredSeqs.length === 5 && restoredSeqs[4] === 5, `undo rewind must restore all 5 messages: ${JSON.stringify(restoredSeqs)}`);
+
+    // 5. Pillar #3: Inline Human Edit & Resend (Fork-and-Send AND Rewind-and-Send)
+    const msg3EditBtn = page.locator('#transcript-items .bots-msg[data-seq="3"] .bots-msg-edit-btn');
+    await msg3EditBtn.click();
+    const editBox = page.locator('#transcript-items .bots-msg[data-seq="3"] .bots-msg-edit-box');
+    await editBox.waitFor({ state: "visible" });
+    const editInput = editBox.locator(".bots-msg-edit-input");
+    assert((await editInput.inputValue()) === "세 번째 사람 질문", `inline edit must pre-fill original text, got ${JSON.stringify(await editInput.inputValue())}`);
+    await editInput.fill("수정해서 새 방으로");
+    await editBox.locator(".bots-msg-edit-fork-send").click();
+    await page.waitForFunction(() => {
+      const badge = document.getElementById("room-fork-badge");
+      return badge && !badge.hidden && window.__TEST_STATE__.lastSendArgs?.text === "수정해서 새 방으로";
+    });
+    const forkSendTexts = await page.locator("#transcript-items .bots-msg-text").allTextContents();
+    assert(
+      forkSendTexts.some((t) => t.includes("수정해서 새 방으로")) && !forkSendTexts.some((t) => t.includes("세 번째 사람 질문")),
+      `fork-and-send must fork up to prevSeq (2) and send edited text: ${JSON.stringify(forkSendTexts)}`,
+    );
+
+    // Switch back to ch-main and test Rewind-and-Send on seq 3
+    await page.locator("#room-fork-badge").click();
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.locator('#transcript-items .bots-msg[data-seq="3"] .bots-msg-edit-btn').click();
+    await editBox.waitFor({ state: "visible" });
+    await editInput.fill("수정해서 이 방에서 다시");
+    await editBox.locator(".bots-msg-edit-rewind-send").click();
+    await page.waitForFunction(() => {
+      return window.__TEST_STATE__.lastSendArgs?.text === "수정해서 이 방에서 다시"
+        && !document.querySelector('#transcript-items .bots-msg[data-seq="5"]');
+    });
+    const rewindSendTexts = await page.locator("#transcript-items .bots-msg-text").allTextContents();
+    assert(
+      rewindSendTexts.some((t) => t.includes("수정해서 이 방에서 다시")) && !rewindSendTexts.some((t) => t.includes("다섯 번째")),
+      `rewind-and-send must trim seq >= 3 and resend edited text: ${JSON.stringify(rewindSendTexts)}`,
+    );
+
+    // 6. Pillar #5: ACP Bot Creation from External Providers + Bot Modal + [data-provider="acp"] live dots
+    await page.click("#inspector-tab-shared");
+    const openCodeRow = page.locator('#shared-external-list li', { hasText: "OpenCode" });
+    await openCodeRow.waitFor({ state: "visible" });
+    await openCodeRow.locator(".bots-external-create-btn").click();
+    await page.locator("#bot-modal").waitFor({ state: "visible" });
+    assert(await page.inputValue("#form-provider") === "acp", "Create bot from OpenCode must pre-select acp provider");
+    assert(await page.locator("#form-acp-agent-field").isVisible(), "ACP agent selector must show when provider=acp");
+    assert(await page.inputValue("#form-acp-agent") === "opencode", "ACP agent selector must pre-select opencode");
+    assert(await page.locator("#form-account-field").isHidden(), "account selector must hide when provider=acp");
+
+    await page.selectOption("#form-acp-agent", "gemini");
+    await page.fill("#form-bot-name", "제미니 ACP");
+    await page.fill("#form-bot-summary", "ACP CLI로 동작하는 봇");
+    await page.click("#btn-submit-bot");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+
+    const createdAcp = await page.evaluate(() => window.__TEST_STATE__.createdPayloads.at(-1));
+    assert(
+      createdAcp?.binding?.provider === "acp" && createdAcp?.binding?.acp_agent_id === "gemini",
+      `ACP bot creation payload mismatch: ${JSON.stringify(createdAcp)}`,
+    );
+    assert((await page.locator("#active-bot-wire").textContent()).trim() === "ACP", "ACP stage banner must display ACP badge");
+    assert((await page.locator("#active-bot-account").textContent()).trim() === "Gemini", "ACP stage banner must display selected ACP agent label");
+
+    // Emit live turn_streaming for the newly created ACP bot and check [data-provider="acp"] styling + 3 dots
+    await page.evaluate((botId) => {
+      window.__TEST_STATE__.deltaListener({
+        kind: "turn_streaming",
+        channel_id: "ch-main",
+        bot_id: botId,
+        mood: "working",
+        live_text: "ACP 스트리밍 중",
+      });
+    }, createdAcp.id);
+    await page.waitForFunction(() => document.querySelector('#live-stream-banner [data-provider="acp"]') !== null);
+    const acpDotCount = await page.locator('#live-stream-banner [data-provider="acp"] .bots-live-dot').count();
+    assert(acpDotCount === 3, `expected 3 ACP live dots, got ${acpDotCount}`);
+    await page.evaluate((botId) => {
+      window.__TEST_STATE__.deltaListener({ kind: "turn_cancelled", channel_id: "ch-main", bot_id: botId, mood: "idle" });
+    }, createdAcp.id);
+
+    await page.evaluate(() => sessionStorage.removeItem("bots_v3_saved_memory"));
+  }, "&v3-phase1");
+}
+
 async function main() {
   if (!process.env.BOTS_SHOTS_ONLY) await checkBotsCatalogs();
   await mkdir(SCREENSHOT_DIR, { recursive: true });
@@ -5579,6 +5762,120 @@ async function main() {
         { id: "connection-client", label: "클라이언트가 필요한 게이트웨이", base_url: "https://client.example.com/v1", api_style: "other", models: ["client-model"], has_api_key: true },
       ];
     }
+    if (query.has("v3-phase1")) {
+      state.v3Phase1Enabled = true;
+      const at = Date.UTC(2026, 2, 4, 10, 0, 0);
+      const persistedSaved = JSON.parse(sessionStorage.getItem("bots_v3_saved_memory") || "{}");
+      state.bootstrap.channels = ["ch-main", "ch-design", "ch-empty-usage"];
+      state.bootstrap.channel_infos = [
+        {
+          id: "ch-main",
+          display_name: null,
+          topic: "Phase 1 검증",
+          member_bot_ids: ["bot-research", "bot-reviewer"],
+          saved_memory_seqs: persistedSaved["ch-main"] ?? [],
+          forked_from: null,
+        },
+        {
+          id: "ch-design",
+          display_name: "디자인 리뷰",
+          topic: "미집계 테스트",
+          member_bot_ids: ["bot-reviewer"],
+          saved_memory_seqs: persistedSaved["ch-design"] ?? [],
+          forked_from: null,
+        },
+        {
+          id: "ch-empty-usage",
+          display_name: "빈 사용량",
+          topic: "턴 없음",
+          member_bot_ids: ["bot-research"],
+          saved_memory_seqs: [],
+          forked_from: null,
+        },
+      ];
+      state.bootstrap.recent_page.messages = [
+        { seq: 1, channel_id: "ch-main", sender_id: "person", kind: "human", text: "첫 번째 질문", reply_to_seq: null, created_at_ms: at },
+        { seq: 2, channel_id: "ch-main", sender_id: "bot-research", kind: "bot", text: "첫 번째 답변", reply_to_seq: 1, created_at_ms: at + 10_000 },
+        { seq: 3, channel_id: "ch-main", sender_id: "person", kind: "human", text: "세 번째 사람 질문", reply_to_seq: null, created_at_ms: at + 20_000 },
+        { seq: 4, channel_id: "ch-main", sender_id: "bot-reviewer", kind: "bot", text: "네 번째 봇 답변", reply_to_seq: 3, created_at_ms: at + 30_000 },
+        {
+          seq: 5,
+          channel_id: "ch-main",
+          sender_id: "bot-research",
+          kind: "discussion_conclusion",
+          text: "CONCLUSION: ch-main 결론\nDECISION: 결정 하나\nNEXT: 다음 할 일",
+          reply_to_seq: 3,
+          created_at_ms: at + 40_000,
+        },
+      ];
+      state.channelMessages = {
+        "ch-main": structuredClone(state.bootstrap.recent_page.messages),
+        "ch-design": [
+          {
+            seq: 5,
+            channel_id: "ch-design",
+            sender_id: "bot-reviewer",
+            kind: "discussion_conclusion",
+            text: "CONCLUSION: ch-design 결론\nDECISION: 디자인 결정\nNEXT: 시안 반영",
+            reply_to_seq: null,
+            created_at_ms: at + 50_000,
+          },
+        ],
+        "ch-empty-usage": [],
+      };
+      state.usageRollupsByChannel = {
+        "ch-main": {
+          channel_id: "ch-main",
+          total_input_tokens: 1000,
+          total_output_tokens: 500,
+          total_cached_tokens: 200,
+          total_turns: 3,
+          warm_turns: 1,
+          priced_turns: 2,
+          unpriced_turns: 1,
+          estimated_cost_usd: 0.04,
+          by_bot: [
+            { bot_id: "bot-research", input_tokens: 700, output_tokens: 300, cached_tokens: 200, turns: 2, warm_turns: 1, priced_turns: 2, unpriced_turns: 0, estimated_cost_usd: 0.04 },
+            { bot_id: "bot-reviewer", input_tokens: 300, output_tokens: 200, cached_tokens: 0, turns: 1, warm_turns: 0, priced_turns: 0, unpriced_turns: 1, estimated_cost_usd: null },
+          ],
+        },
+        "ch-design": {
+          channel_id: "ch-design",
+          total_input_tokens: 400,
+          total_output_tokens: 100,
+          total_cached_tokens: 0,
+          total_turns: 2,
+          warm_turns: 0,
+          priced_turns: 0,
+          unpriced_turns: 2,
+          estimated_cost_usd: null,
+          by_bot: [
+            { bot_id: "bot-reviewer", input_tokens: 400, output_tokens: 100, cached_tokens: 0, turns: 2, warm_turns: 0, priced_turns: 0, unpriced_turns: 2, estimated_cost_usd: null },
+          ],
+        },
+        "ch-empty-usage": {
+          channel_id: "ch-empty-usage",
+          total_input_tokens: 0,
+          total_output_tokens: 0,
+          total_cached_tokens: 0,
+          total_turns: 0,
+          warm_turns: 0,
+          priced_turns: 0,
+          unpriced_turns: 0,
+          estimated_cost_usd: null,
+          by_bot: [],
+        },
+      };
+      state.bootstrap.external_providers = [
+        { id: "opencode", label: "OpenCode", installed: true, runnable_as_bot: true, status: "ready", reason_code: "acp_ready" },
+        { id: "gemini", label: "Gemini", installed: true, runnable_as_bot: true, status: "ready", reason_code: "acp_ready" },
+        { id: "devin", label: "Devin", installed: true, runnable_as_bot: false, status: "not_yet_supported", reason_code: "interactive_only" },
+      ];
+      state.bootstrap.queued_messages = [];
+      state.bootstrap.pending_relays = [];
+      state.nextForkId = 0;
+      state.rewindUndoBackups = {};
+    }
     if (query.has("queue-warning")) {
       state.bootstrap.queue_load_warning = "preserved_aside";
       state.bootstrap.queued_messages = [];
@@ -5729,7 +6026,13 @@ async function main() {
               state.nextCreateError = null;
               throw failure;
             }
-            if (args.draft.binding.provider === "acp") throw "provider_not_runnable";
+            if (args.draft.binding.provider === "acp") {
+              const acpAgentId = args.draft.binding.acp_agent_id ?? args.draft.acp_agent_id;
+              const runnableAcp = (state.bootstrap.external_providers ?? []).some(
+                (p) => p.runnable_as_bot === true && p.id === acpAgentId,
+              );
+              if (!runnableAcp) throw "provider_not_runnable";
+            }
             // What the backend says of an address that is not a full http(s) one (`zo_isolation::validate_base_url`).
             if (args.draft.custom_endpoint && !/^https?:\/\/[^\s/?#@]+/i.test(args.draft.custom_endpoint.base_url.trim())) {
               throw "invalid bot endpoint: bot base URL must be HTTP(S) with an explicit host and no credentials, query, or fragment";
@@ -5901,25 +6204,29 @@ async function main() {
             if (holdSend && relayToReviewer) await waitForRelease();
             const relayOutcome = state.nextSendOutcome;
             state.nextSendOutcome = null;
+            const human_message = {
+              seq: now,
+              channel_id: args.channel_id,
+              sender_id: "person",
+              kind: "human",
+              text: args.text,
+              ...(Array.isArray(args.attachments) && args.attachments.length ? {
+                attachments: args.attachments.map((att) => ({
+                  display_path: att.path.split("/").slice(-2).join("/"),
+                  line_start: att.line_start ?? null,
+                  line_end: att.line_end ?? null,
+                  byte_len: 128,
+                  truncated: false,
+                })),
+              } : {}),
+              reply_to_seq: null,
+              created_at_ms: now,
+            };
+            if (state.v3Phase1Enabled) {
+              (state.channelMessages[args.channel_id] ??= []).push(human_message, botMsg);
+            }
             return {
-              human_message: {
-                seq: now,
-                channel_id: args.channel_id,
-                sender_id: "person",
-                kind: "human",
-                text: args.text,
-                ...(Array.isArray(args.attachments) && args.attachments.length ? {
-                  attachments: args.attachments.map((att) => ({
-                    display_path: att.path.split("/").slice(-2).join("/"),
-                    line_start: att.line_start ?? null,
-                    line_end: att.line_end ?? null,
-                    byte_len: 128,
-                    truncated: false,
-                  })),
-                } : {}),
-                reply_to_seq: null,
-                created_at_ms: now,
-              },
+              human_message,
               bot_message: botMsg,
               binding_mode: "multiplexed",
               reanchored: Boolean(args.force_reanchor),
@@ -6135,6 +6442,8 @@ async function main() {
             const messages =
               state.clearedChannels?.has(args.channel_id)
                 ? []
+                : state.channelMessages?.[args.channel_id]
+                ? structuredClone(state.channelMessages[args.channel_id])
                 : args.channel_id === "ch-main"
                 ? structuredClone(state.bootstrap.recent_page.messages)
                 : args.channel_id === "arch-review" || args.channel_id === "ch-design"
@@ -6288,8 +6597,110 @@ async function main() {
             const addition = `${args.heading}\n${bullets}\n`;
             cur.memory_md = cur.memory_md ? `${cur.memory_md.trimEnd()}\n\n${addition}` : addition;
             cur.memory_bytes = new TextEncoder().encode(cur.memory_md).length;
-            state.deltaListener?.({ kind: "doc_saved", bot_id: args.bot_id, doc_kind: "memory", source_seq: args.source_seq ?? null });
+            if (args.channel_id && args.source_seq != null) {
+              const room = (state.bootstrap.channel_infos ?? []).find((r) => r.id === args.channel_id);
+              if (room) {
+                room.saved_memory_seqs ??= [];
+                if (!room.saved_memory_seqs.includes(args.source_seq)) room.saved_memory_seqs.push(args.source_seq);
+              }
+              if (state.v3Phase1Enabled) {
+                const persistedSaved = JSON.parse(sessionStorage.getItem("bots_v3_saved_memory") || "{}");
+                const arr = (persistedSaved[args.channel_id] ??= []);
+                if (!arr.includes(args.source_seq)) arr.push(args.source_seq);
+                sessionStorage.setItem("bots_v3_saved_memory", JSON.stringify(persistedSaved));
+              }
+            }
+            state.deltaListener?.({
+              kind: "doc_saved",
+              bot_id: args.bot_id,
+              channel_id: args.channel_id ?? null,
+              doc_kind: "memory",
+              source_seq: args.source_seq ?? null,
+            });
             return structuredClone(cur);
+          }
+          case "bots_channel_usage_rollup": {
+            return structuredClone(state.usageRollupsByChannel?.[args.channel_id] ?? {
+              channel_id: args.channel_id,
+              total_input_tokens: 0,
+              total_output_tokens: 0,
+              total_cached_tokens: 0,
+              total_turns: 0,
+              warm_turns: 0,
+              priced_turns: 0,
+              unpriced_turns: 0,
+              estimated_cost_usd: null,
+              by_bot: [],
+            });
+          }
+          case "bots_fork_channel": {
+            if (hand !== "person") throw "human_hand_required";
+            (state.forkCalls ??= []).push({ ...args, hand });
+            const sourceId = args.source_channel_id;
+            const upToSeq = Number(args.up_to_seq ?? 0);
+            const sourceInfo = (state.bootstrap.channel_infos ?? []).find((r) => r.id === sourceId);
+            const forkedId = args.name?.trim() || `ch-fork-${++state.nextForkId}`;
+            const sourceMsgs = state.channelMessages?.[sourceId] ?? (sourceId === "ch-main" ? state.bootstrap.recent_page.messages : []);
+            const copied = sourceMsgs
+              .filter((m) => typeof m.seq === "number" && m.seq <= upToSeq)
+              .map((m) => ({ ...structuredClone(m), channel_id: forkedId }));
+            state.channelMessages ??= {};
+            state.channelMessages[forkedId] = copied;
+            if (!state.bootstrap.channels.includes(forkedId)) state.bootstrap.channels.push(forkedId);
+            const info = makeChannelInfo({
+              id: forkedId,
+              display_name: args.name?.trim() || `분기 #${state.nextForkId}`,
+              topic: sourceInfo?.topic ?? null,
+              member_bot_ids: [...(sourceInfo?.member_bot_ids ?? [])],
+              saved_memory_seqs: [],
+              forked_from: { channel_id: sourceId, seq: upToSeq },
+            });
+            (state.bootstrap.channel_infos ??= []).push(info);
+            state.deltaListener?.({ kind: "room_created", channel_info: structuredClone(info) });
+            return structuredClone(info);
+          }
+          case "bots_rewind_channel": {
+            if (hand !== "person") throw "human_hand_required";
+            (state.rewindCalls ??= []).push({ ...args, hand });
+            const ch = args.channel_id;
+            const upToSeq = Number(args.up_to_seq ?? 0);
+            state.channelMessages ??= {};
+            const current = state.channelMessages[ch] ?? (ch === "ch-main" ? state.bootstrap.recent_page.messages : []);
+            state.rewindUndoBackups ??= {};
+            state.rewindUndoBackups[ch] = structuredClone(current);
+            const kept = current.filter((m) => typeof m.seq !== "number" || m.seq <= upToSeq);
+            const removedCount = current.length - kept.length;
+            state.channelMessages[ch] = kept;
+            if (ch === "ch-main") state.bootstrap.recent_page.messages = structuredClone(kept);
+            state.deltaListener?.({
+              kind: "channel_rewound",
+              channel_id: ch,
+              up_to_seq: upToSeq,
+              removed_count: removedCount,
+              has_undo_backup: true,
+            });
+            return {
+              channel_id: ch,
+              up_to_seq: upToSeq,
+              removed_count: removedCount,
+              has_undo_backup: true,
+            };
+          }
+          case "bots_undo_rewind_channel": {
+            if (hand !== "person") throw "human_hand_required";
+            (state.undoRewindCalls ??= []).push({ ...args, hand });
+            const ch = args.channel_id;
+            const backup = state.rewindUndoBackups?.[ch] ?? [];
+            delete state.rewindUndoBackups?.[ch];
+            state.channelMessages ??= {};
+            state.channelMessages[ch] = structuredClone(backup);
+            if (ch === "ch-main") state.bootstrap.recent_page.messages = structuredClone(backup);
+            state.deltaListener?.({
+              kind: "channel_rewound",
+              channel_id: ch,
+              has_undo_backup: false,
+            });
+            return backup.length;
           }
           case "bots_retry_turn": {
             if (hand !== "person") throw "human_hand_required";
@@ -7451,6 +7862,7 @@ async function main() {
   await checkBotsEfficiencySlice2(page, baseUrl);
   await checkBotsV2Slice3(page, baseUrl);
   await checkBots208Fixes(page, baseUrl);
+  await checkBotsV3Phase1(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();

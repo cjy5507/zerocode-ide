@@ -109,7 +109,7 @@ pub struct BotAppearance {
     pub mood: BotMood,
 }
 
-/// Bound provider, managed account (`short_profile_id`), model, and reasoning effort.
+/// Bound provider, managed account (`short_profile_id`), model, reasoning effort, and ACP agent slug.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotRuntimeBinding {
     pub provider: BotProvider,
@@ -118,6 +118,9 @@ pub struct BotRuntimeBinding {
     pub model: String,
     #[serde(default)]
     pub effort: Option<String>,
+    /// Cataloged ACP agent slug (`"opencode"`, `"gemini"`, `"goose"`) when `provider == Acp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
 }
 
 /// The one endpoint a [`BotProvider::ZoEndpoint`] bot talks to. It holds no API
@@ -196,7 +199,29 @@ impl BotSpec {
         if self.binding.model.trim().is_empty() {
             return Err(BotsError::InvalidBindingModel(self.binding.model.clone()));
         }
+        self.validate_acp_binding()?;
         self.validate_endpoint_binding()
+    }
+
+    fn validate_acp_binding(&self) -> Result<(), BotsError> {
+        let acp_id = self
+            .binding
+            .acp_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        if self.binding.provider == BotProvider::Acp {
+            match acp_id {
+                Some(id) if crate::agent::acp_bot_wire_road(id).is_some() => Ok(()),
+                other => Err(BotsError::InvalidAcpAgent(
+                    other.unwrap_or_default().to_string(),
+                )),
+            }
+        } else if let Some(id) = acp_id {
+            Err(BotsError::InvalidAcpAgent(id.to_string()))
+        } else {
+            Ok(())
+        }
     }
 
     /// An endpoint bot is exactly its endpoint: no account and no effort, and
@@ -633,6 +658,55 @@ pub struct ChannelMessage {
     pub attachments: Option<Vec<BotMessageAttachmentMeta>>,
 }
 
+/// Normalizes reported `input_tokens` into uncached input tokens for offline pricing.
+/// Claude reports uncached `input_tokens` separately from `cache_read_input_tokens`;
+/// Codex/OpenAI and Gemini report `input_tokens` inclusive of cached tokens.
+#[must_use]
+pub fn uncached_input_tokens(provider: BotProvider, model: &str, input: u64, cached: u64) -> u64 {
+    match provider {
+        BotProvider::Claude => input,
+        BotProvider::Codex => input.saturating_sub(cached),
+        BotProvider::Antigravity | BotProvider::Acp | BotProvider::ZoEndpoint => {
+            if model.trim().to_ascii_lowercase().starts_with("claude") {
+                input
+            } else {
+                input.saturating_sub(cached)
+            }
+        }
+    }
+}
+
+/// Per-bot offline token and estimated USD cost rollup inside a room.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BotUsageRollupRow {
+    pub bot_id: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub turns: usize,
+    pub warm_turns: usize,
+    pub priced_turns: usize,
+    pub unpriced_turns: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+}
+
+/// Offline token and estimated USD cost rollup across all bots in a room.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChannelUsageRollup {
+    pub channel_id: String,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cached_tokens: u64,
+    pub total_turns: usize,
+    pub warm_turns: usize,
+    pub priced_turns: usize,
+    pub unpriced_turns: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+    pub by_bot: Vec<BotUsageRollupRow>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,6 +726,7 @@ mod tests {
                 account_id: Some("profile-a1".to_string()),
                 model: "gpt-6.2-astra".to_string(),
                 effort: Some("high".to_string()),
+                acp_agent_id: None,
             },
             workspace_path: Some("/Users/dev/acme".to_string()),
             custom_endpoint: None,
@@ -667,6 +742,7 @@ mod tests {
                 account_id: None,
                 model: model_id.to_string(),
                 effort: None,
+                acp_agent_id: None,
             },
             custom_endpoint: Some(BotCustomEndpoint {
                 base_url: base_url.to_string(),
@@ -1141,5 +1217,68 @@ mod tests {
             .expect("brief back"),
             brief
         );
+    }
+
+    #[test]
+    fn uncached_input_tokens_normalizes_by_provider_and_model() {
+        // Claude reports input_tokens already excluding cached tokens.
+        assert_eq!(
+            uncached_input_tokens(BotProvider::Claude, "claude-opus-4-6", 1_000, 800),
+            1_000
+        );
+        // Codex reports input_tokens inclusive of cached tokens.
+        assert_eq!(
+            uncached_input_tokens(BotProvider::Codex, "gpt-5.4", 1_000, 800),
+            200
+        );
+        assert_eq!(
+            uncached_input_tokens(BotProvider::Codex, "gpt-5.4", 500, 900),
+            0
+        );
+        // Antigravity / Acp / ZoEndpoint branch on claude vs non-claude model names.
+        assert_eq!(
+            uncached_input_tokens(BotProvider::Antigravity, "claude-sonnet-4-6", 1_200, 900),
+            1_200
+        );
+        assert_eq!(
+            uncached_input_tokens(BotProvider::Antigravity, "gemini-3-pro", 1_200, 900),
+            300
+        );
+        assert_eq!(
+            uncached_input_tokens(BotProvider::Acp, "gemini-2.5-pro", 2_000, 500),
+            1_500
+        );
+        assert_eq!(
+            uncached_input_tokens(BotProvider::ZoEndpoint, "claude-haiku-4-5", 400, 200),
+            400
+        );
+        assert_eq!(
+            uncached_input_tokens(BotProvider::ZoEndpoint, "qwen3-coder", 400, 100),
+            300
+        );
+    }
+
+    #[test]
+    fn acp_binding_requires_allowlisted_agent_id() {
+        let mut bot = sample_bot("bot-acp");
+        bot.binding = BotRuntimeBinding {
+            provider: BotProvider::Acp,
+            account_id: None,
+            model: "auto".to_string(),
+            effort: None,
+            acp_agent_id: Some("opencode".to_string()),
+        };
+        assert!(bot.validate().is_ok());
+
+        for allowed in ["opencode", "gemini", "goose"] {
+            bot.binding.acp_agent_id = Some(allowed.to_string());
+            assert!(bot.validate().is_ok(), "{allowed} should validate");
+        }
+
+        for denied in [Some("bash"), Some("antigravity"), Some(""), None] {
+            bot.binding.acp_agent_id = denied.map(str::to_string);
+            let err = bot.validate().expect_err("denied acp agent must fail");
+            assert_eq!(err.to_string(), "acp_agent_not_allowed");
+        }
     }
 }

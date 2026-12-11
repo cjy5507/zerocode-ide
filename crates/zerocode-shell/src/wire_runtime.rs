@@ -64,15 +64,34 @@ pub(crate) enum Protocol {
     /// question as a `control_request` answered on stdin
     /// (`--permission-prompt-tool stdio`; 2.1.272 read 2026-09-16).
     ClaudeStream,
+    /// Antigravity CLI `--input-format stream-json --output-format stream-json`:
+    /// bidirectional NDJSON stream where stdin takes `{"type":"user","content":"..."}`
+    /// and stdout emits `init`, `step_update`, and `result` frames.
+    AgyStream,
 }
 
 /// The protocols by the name the catalog's wire road gives them
 /// (`zerocode_core::agent::WireRoad::protocol`).
-const PROTOCOL_NAMES: [(&str, Protocol); 3] = [
+const PROTOCOL_NAMES: [(&str, Protocol); 4] = [
     ("app-server", Protocol::AppServer),
     ("acp", Protocol::Acp),
     ("claude-stream", Protocol::ClaudeStream),
+    ("agy-stream", Protocol::AgyStream),
 ];
+
+/// Verified bidirectional stream-json wire road for Antigravity CLI when the
+/// installed binary supports `--input-format stream-json`.
+pub(crate) const AGY_STREAM_WIRE_ROAD: zerocode_core::agent::WireRoad =
+    zerocode_core::agent::WireRoad {
+        protocol: "agy-stream",
+        args: &[
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ],
+        resume: None,
+    };
 
 impl Protocol {
     fn named(protocol: &str) -> Option<Self> {
@@ -104,10 +123,10 @@ impl Protocol {
         matches!(self, Self::AppServer | Self::ClaudeStream)
     }
 
-    /// JSON-RPC 2.0 on the wire (Codex, ACP); Claude Code's lines are its
-    /// own event shapes.
+    /// JSON-RPC 2.0 on the wire (Codex, ACP); Claude Code and Antigravity
+    /// stream-json lines are their own NDJSON event shapes.
     fn json_rpc(self) -> bool {
-        !matches!(self, Self::ClaudeStream)
+        !matches!(self, Self::ClaudeStream | Self::AgyStream)
     }
 }
 
@@ -251,6 +270,8 @@ pub(crate) struct WireState {
     /// meter. `None` for a wire that never reports one (ACP says nothing
     /// about tokens), and the meter then does not stand.
     pub(crate) usage: Option<WireUsage>,
+    /// Token breakdown reported by the most recent completed turn on this wire.
+    pub(crate) last_turn_usage: Option<WireTurnUsage>,
     /// The helpers the session runs, while they run — the rows at the foot
     /// of its page (t-6323 A6).
     pub(crate) tasks: Vec<WireTask>,
@@ -334,6 +355,13 @@ pub(crate) struct WireTask {
 pub(crate) struct WireUsage {
     pub(crate) tokens: u64,
     pub(crate) window: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct WireTurnUsage {
+    pub(crate) input_tokens: Option<u64>,
+    pub(crate) output_tokens: Option<u64>,
+    pub(crate) cached_tokens: Option<u64>,
 }
 
 /// One voice the agent is streaming in — `thinking` or `assistant` — and its
@@ -983,9 +1011,21 @@ fn codex_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoin
             // `modelContextWindow` is null where the model's window is not
             // known, and 0 then says so.
             let told = params.get("tokenUsage").unwrap_or(&serde_json::Value::Null);
-            let tokens = told
-                .get("last")
-                .and_then(|last| last.get("totalTokens"))
+            let last = told.get("last").unwrap_or(&serde_json::Value::Null);
+            let input_tokens = last.get("inputTokens").and_then(serde_json::Value::as_u64);
+            let cached_tokens = last
+                .get("cachedInputTokens")
+                .and_then(serde_json::Value::as_u64);
+            let output_tokens = last.get("outputTokens").and_then(serde_json::Value::as_u64);
+            if input_tokens.is_some() || output_tokens.is_some() || cached_tokens.is_some() {
+                state.last_turn_usage = Some(WireTurnUsage {
+                    input_tokens,
+                    output_tokens,
+                    cached_tokens,
+                });
+            }
+            let tokens = last
+                .get("totalTokens")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
             if tokens > 0 {
@@ -1595,6 +1635,24 @@ fn claude_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoi
         }
         Some("result") => {
             state.live.clear();
+            if let Some(usage) = message.get("usage") {
+                let input_tokens = usage
+                    .get("input_tokens")
+                    .and_then(serde_json::Value::as_u64);
+                let output_tokens = usage
+                    .get("output_tokens")
+                    .and_then(serde_json::Value::as_u64);
+                let cached_tokens = usage
+                    .get("cache_read_input_tokens")
+                    .and_then(serde_json::Value::as_u64);
+                if input_tokens.is_some() || output_tokens.is_some() || cached_tokens.is_some() {
+                    state.last_turn_usage = Some(WireTurnUsage {
+                        input_tokens,
+                        output_tokens,
+                        cached_tokens,
+                    });
+                }
+            }
             if let Some(usage) = claude_result_usage(state, message) {
                 state.usage = Some(usage);
             }
@@ -1854,6 +1912,165 @@ fn help_choices(lines: &[String], flag: &str) -> Vec<String> {
         .collect()
 }
 
+/// Antigravity CLI `--output-format stream-json` NDJSON event adapter.
+fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing> {
+    let event = message
+        .get("event")
+        .or_else(|| message.get("type"))
+        .and_then(serde_json::Value::as_str);
+    match event {
+        Some("init") => {
+            if let Some(session_id) = message
+                .get("session_id")
+                .or_else(|| message.get("conversation_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                state.thread = Some(session_id.to_string());
+            }
+            if let Some(model) = message
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                state.model = Some(model.to_string());
+            }
+            state.becomes("working");
+        }
+        Some("step_update") => {
+            let step_type = message
+                .get("step_type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let tool_name = message
+                .get("tool_name")
+                .or_else(|| message.pointer("/tool_info/tool_name"))
+                .or_else(|| message.pointer("/tool_info/name"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if !tool_name.is_empty()
+                || (!step_type.is_empty()
+                    && !matches!(step_type, "text" | "assistant" | "response"))
+            {
+                let call_id = message
+                    .get("step_id")
+                    .or_else(|| message.get("tool_use_id"))
+                    .or_else(|| message.get("call_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("agy-step")
+                    .to_string();
+                let name = if !tool_name.is_empty() {
+                    tool_name
+                } else {
+                    step_type
+                };
+                let params = message
+                    .pointer("/tool_info/parameters")
+                    .or_else(|| message.get("parameters"));
+                let target = params
+                    .and_then(|p| {
+                        p.get("path")
+                            .or_else(|| p.get("file_path"))
+                            .or_else(|| p.get("command"))
+                    })
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let input = params
+                    .map(|p| serde_json::to_string(p).unwrap_or_default())
+                    .unwrap_or_default();
+                if !state.open.contains_key(&call_id) {
+                    state.open.insert(call_id.clone(), OpenItem::default());
+                    state.call(&call_id, name, target, input, Vec::new());
+                }
+            }
+            if let Some(delta) = message
+                .get("delta")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                state.stream("assistant", delta);
+            } else if let Some(resp) = message
+                .get("response")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                match state.live.last_mut() {
+                    Some(last) if last.role == "assistant" => {
+                        last.text = resp.to_string();
+                    }
+                    _ => state.stream("assistant", resp),
+                }
+            }
+        }
+        Some("result") => {
+            if let Some(usage) = message.get("usage") {
+                let input_tokens = usage
+                    .get("input_tokens")
+                    .and_then(serde_json::Value::as_u64);
+                let output_tokens = usage
+                    .get("output_tokens")
+                    .and_then(serde_json::Value::as_u64);
+                let cached_tokens = usage
+                    .get("cache_read_tokens")
+                    .or_else(|| usage.get("cached_tokens"))
+                    .and_then(serde_json::Value::as_u64);
+                if input_tokens.is_some() || output_tokens.is_some() || cached_tokens.is_some() {
+                    state.last_turn_usage = Some(WireTurnUsage {
+                        input_tokens,
+                        output_tokens,
+                        cached_tokens,
+                    });
+                    let context_tokens = input_tokens
+                        .unwrap_or(0)
+                        .saturating_add(cached_tokens.unwrap_or(0));
+                    if context_tokens > 0 {
+                        state.usage = Some(WireUsage {
+                            tokens: context_tokens,
+                            window: 0,
+                        });
+                    }
+                }
+            }
+            let finished_reason = message
+                .get("finished_reason")
+                .and_then(serde_json::Value::as_str);
+            let status = message.get("status").and_then(serde_json::Value::as_str);
+            let failed = finished_reason == Some("print_timeout")
+                || matches!(status, Some("error" | "failed"));
+            if failed {
+                let err_msg = message
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| message.get("response").and_then(serde_json::Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| finished_reason.or(status).unwrap_or("agy turn failed"));
+                state.say("system", err_msg);
+            } else {
+                let streamed = state.take_live("assistant");
+                let final_resp = message
+                    .get("response")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(resp) = final_resp {
+                    state.say("assistant", resp);
+                } else if !streamed.trim().is_empty() {
+                    state.say("assistant", streamed.trim());
+                }
+            }
+            state.live.clear();
+            state.open.clear();
+            state.turn_ended(failed, "idle");
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
 /// One message from the wire, taken into the state. Pure: what to send back
 /// comes out as [`Outgoing`].
 pub(crate) fn take(
@@ -1865,6 +2082,7 @@ pub(crate) fn take(
         Protocol::AppServer => codex_take(state, message),
         Protocol::Acp => acp_take(state, message),
         Protocol::ClaudeStream => claude_take(state, message),
+        Protocol::AgyStream => agy_take(state, message),
     }
 }
 
@@ -2191,6 +2409,7 @@ impl WireSession {
                     .state
                     .lock()
                     .map_err(|_| "wire state lock".to_string())?;
+                state.last_turn_usage = None;
                 state.say("user", text);
                 state.becomes("working");
                 drop(state);
@@ -2212,6 +2431,7 @@ impl WireSession {
                     .state
                     .lock()
                     .map_err(|_| "wire state lock".to_string())?;
+                state.last_turn_usage = None;
                 state.say("user", text);
                 state.becomes("working");
                 drop(state);
@@ -2231,12 +2451,26 @@ impl WireSession {
                     .state
                     .lock()
                     .map_err(|_| "wire state lock".to_string())?;
+                state.last_turn_usage = None;
                 state.say("user", text);
                 state.becomes("working");
                 state.live.clear();
                 drop(state);
                 self.settled();
                 self.write(&serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } }))
+            }
+            Protocol::AgyStream => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "wire state lock".to_string())?;
+                state.last_turn_usage = None;
+                state.say("user", text);
+                state.becomes("working");
+                state.live.clear();
+                drop(state);
+                self.settled();
+                self.write(&serde_json::json!({ "type": "user", "content": text }))
             }
         }
     }
@@ -2295,13 +2529,45 @@ impl WireSession {
                 // (t-86909 r2, P3-4: left, as it costs no words).
                 self.write(&serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } }))?;
             }
-            Protocol::Acp => return Err(UNSUPPORTED.to_string()),
+            Protocol::Acp | Protocol::AgyStream => return Err(UNSUPPORTED.to_string()),
         }
         if let Ok(mut state) = self.state.lock() {
             state.say("user", text);
         }
         self.settled();
         Ok(())
+    }
+
+    pub(crate) fn last_turn_metrics(&self) -> (Option<WireTurnUsage>, Option<String>) {
+        self.state
+            .lock()
+            .map(|state| (state.last_turn_usage, state.model.clone()))
+            .unwrap_or((None, None))
+    }
+
+    fn cancel_pending_asks(&self) {
+        let pending = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.asks.is_empty() {
+                return;
+            }
+            if state.status == "asking" {
+                state.becomes("working");
+            }
+            std::mem::take(&mut state.asks)
+        };
+        for ask in pending {
+            let result = match self.protocol {
+                Protocol::AppServer => codex_answer(&ask, None, &[]),
+                Protocol::Acp => acp_answer(None),
+                Protocol::ClaudeStream => claude_answer(&ask, None, &[], Some("Cancelled")),
+                Protocol::AgyStream => continue,
+            };
+            let _ = self.reply(&ask.id, result);
+        }
+        self.settled();
     }
 
     /// Answer one open question. `message` is the words a refusal carries
@@ -2335,6 +2601,7 @@ impl WireSession {
             Protocol::AppServer => codex_answer(&ask, option, answers),
             Protocol::Acp => acp_answer(option),
             Protocol::ClaudeStream => claude_answer(&ask, option, answers, message),
+            Protocol::AgyStream => return Ok(()),
         };
         let written = self.reply(&ask.id, result);
         self.settled();
@@ -2346,6 +2613,7 @@ impl WireSession {
     }
 
     pub(crate) fn interrupt_within(&self, wait: Duration) -> Result<(), String> {
+        self.cancel_pending_asks();
         let (thread, turn) = {
             let state = self
                 .state
@@ -2374,6 +2642,15 @@ impl WireSession {
             Protocol::ClaudeStream => self
                 .request("interrupt", serde_json::json!({}), wait)
                 .map(|_| ()),
+            Protocol::AgyStream => {
+                self.kill();
+                if let Ok(mut state) = self.state.lock() {
+                    state.status = "ended";
+                    state.tasks.clear();
+                }
+                self.settled();
+                Ok(())
+            }
         }
     }
 
@@ -2416,6 +2693,7 @@ impl WireSession {
                 self.settled();
                 Ok(())
             }
+            Protocol::AgyStream => Err("agy-stream sets model at launch".to_string()),
         }
     }
 
@@ -2457,6 +2735,7 @@ impl WireSession {
                 self.settled();
                 Ok(())
             }
+            Protocol::AgyStream => Err("agy-stream does not switch modes mid-session".to_string()),
         }
     }
 
@@ -2666,8 +2945,10 @@ impl WireRuntime {
             .map_err(|_| "wire sessions lock".to_string())?
             .remove(&id);
         if let Some(session) = held {
+            session.cancel_pending_asks();
             session.kill();
             if let Ok(mut state) = session.state.lock() {
+                state.asks.clear();
                 state.status = "ended";
                 state.tasks.clear();
             }
@@ -2788,12 +3069,31 @@ impl WireRuntime {
     ) -> Result<Arc<WireSession>, String> {
         let road =
             zerocode_core::agent::wire_road(agent).ok_or_else(|| format!("{agent} has no wire"))?;
+        self.start_with_road(
+            agent, &road, binary, cwd, version, resume, from_pane, tuning, env, news,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // Each is one independent fact of one launch.
+    pub(crate) fn start_with_road(
+        &self,
+        agent: &str,
+        road: &zerocode_core::agent::WireRoad,
+        binary: &Path,
+        cwd: &Path,
+        version: &str,
+        resume: Option<&str>,
+        from_pane: Option<crate::TermId>,
+        tuning: &[String],
+        env: &[(String, String)],
+        news: WireNews,
+    ) -> Result<Arc<WireSession>, String> {
         let protocol = Protocol::named(road.protocol)
             .ok_or_else(|| format!("unknown wire {}", road.protocol))?;
         let mut command =
             crate::proc::quiet_command_on_path(binary, crate::shell_path::launch_path());
         command
-            .args(wire_argv(agent, &road, resume)?)
+            .args(wire_argv(agent, road, resume)?)
             .args(tuning)
             .current_dir(cwd);
         // A wire child is not a pane: the hook environment that names panes
@@ -2926,6 +3226,14 @@ fn handshake(
 ) -> Result<(), String> {
     let cwd = cwd.to_string_lossy().into_owned();
     match session.protocol {
+        Protocol::AgyStream => {
+            let mut state = session
+                .state
+                .lock()
+                .map_err(|_| "wire state lock".to_string())?;
+            state.becomes("idle");
+            Ok(())
+        }
         Protocol::ClaudeStream => {
             // Claude Code announces itself (`system/init`: version, model,
             // mode, the session's commands) with its first turn, not before:
@@ -5047,5 +5355,124 @@ mod tests {
             &serde_json::json!({"type":"result","subtype":"success","is_error":false,"session_id":"s1"}),
         );
         assert_eq!(live.status, "idle", "a live wire still moves");
+    }
+
+    #[test]
+    fn agy_stream_parses_init_step_update_and_result_into_idle_with_usage() {
+        let mut state = WireState {
+            status: "idle",
+            ..WireState::default()
+        };
+        assert_eq!(Protocol::named("agy-stream"), Some(Protocol::AgyStream));
+        assert!(!Protocol::AgyStream.json_rpc());
+        assert!(!Protocol::AgyStream.steers());
+
+        take(
+            Protocol::AgyStream,
+            &mut state,
+            &serde_json::json!({
+                "event": "init",
+                "session_id": "agy-sess-1",
+                "model": "gemini-3-pro"
+            }),
+        );
+        assert_eq!(state.status, "working");
+        assert_eq!(state.thread.as_deref(), Some("agy-sess-1"));
+        assert_eq!(state.model.as_deref(), Some("gemini-3-pro"));
+
+        take(
+            Protocol::AgyStream,
+            &mut state,
+            &serde_json::json!({
+                "event": "step_update",
+                "step_id": "s-1",
+                "step_type": "tool",
+                "tool_name": "read_file",
+                "tool_info": { "parameters": { "file_path": "/Users/dev/acme/src/lib.rs" } }
+            }),
+        );
+        assert_eq!(state.turns.len(), 1);
+        assert_eq!(
+            state.turns[0].turn.tool.as_ref().expect("tool turn").name,
+            "read_file"
+        );
+
+        take(
+            Protocol::AgyStream,
+            &mut state,
+            &serde_json::json!({
+                "event": "step_update",
+                "step_type": "text",
+                "delta": "Hello "
+            }),
+        );
+        take(
+            Protocol::AgyStream,
+            &mut state,
+            &serde_json::json!({
+                "event": "step_update",
+                "step_type": "text",
+                "delta": "world"
+            }),
+        );
+        assert_eq!(state.live.len(), 1);
+        assert_eq!(state.live[0].text, "Hello world");
+
+        take(
+            Protocol::AgyStream,
+            &mut state,
+            &serde_json::json!({
+                "event": "result",
+                "status": "success",
+                "response": "Hello world",
+                "usage": {
+                    "input_tokens": 1200,
+                    "output_tokens": 45,
+                    "cache_read_tokens": 800
+                }
+            }),
+        );
+        assert_eq!(state.status, "idle");
+        assert!(state.live.is_empty());
+        assert_eq!(state.turns.len(), 2);
+        assert_eq!(state.turns[1].turn.role, "assistant");
+        assert_eq!(state.turns[1].turn.text, "Hello world");
+        assert_eq!(
+            state.last_turn_usage,
+            Some(WireTurnUsage {
+                input_tokens: Some(1200),
+                output_tokens: Some(45),
+                cached_tokens: Some(800),
+            })
+        );
+    }
+
+    #[test]
+    fn acp_permission_request_cancels_cleanly_on_interrupt_style_drain() {
+        let mut state = WireState {
+            status: "working",
+            thread: Some("acp-1".to_string()),
+            ..WireState::default()
+        };
+        take(
+            Protocol::Acp,
+            &mut state,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "acp-1",
+                    "toolCall": { "title": "Run shell" },
+                    "options": [{ "optionId": "allow", "kind": "allow_once", "name": "Allow once" }]
+                }
+            }),
+        );
+        assert_eq!(state.status, "asking");
+        assert_eq!(state.asks.len(), 1);
+        assert_eq!(
+            acp_answer(None),
+            serde_json::json!({ "outcome": { "outcome": "cancelled" } })
+        );
     }
 }

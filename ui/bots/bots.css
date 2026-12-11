@@ -1197,6 +1197,12 @@ body {
   background: color-mix(in srgb, var(--agent-accent-zo) 10%, var(--surface-raised));
 }
 
+.bots-live-provider[data-provider="acp"],
+[data-provider="acp"] .bots-live-provider {
+  border-color: color-mix(in srgb, var(--signal-done) 36%, var(--edge-rule));
+  background: color-mix(in srgb, var(--signal-done) 10%, var(--surface-raised));
+}
+
 .bots-live-dots {
   display: inline-flex;
   align-items: center;
@@ -1232,6 +1238,10 @@ body {
 
 .bots-bubble.is-streaming[data-provider="zo_endpoint"] {
   border-color: color-mix(in srgb, var(--agent-accent-zo) 48%, var(--edge-mark));
+}
+
+.bots-bubble.is-streaming[data-provider="acp"] {
+  border-color: color-mix(in srgb, var(--signal-done) 48%, var(--edge-mark));
 }
 
 .bots-typing-dot,
@@ -1328,6 +1338,37 @@ body {
 [data-provider="zo_endpoint"] .bots-typing-dot:nth-child(3),
 [data-provider="zo_endpoint"] .bots-live-dot:nth-child(3) {
   animation-delay: 320ms;
+}
+
+[data-provider="acp"] .bots-typing-dot,
+[data-provider="acp"] .bots-live-dot {
+  border-radius: 1px;
+  background: var(--signal-done);
+  transform: rotate(45deg);
+  animation: bots-dot-acp 1.25s steps(3, end) infinite;
+}
+
+[data-provider="acp"] .bots-typing-dot:nth-child(2),
+[data-provider="acp"] .bots-live-dot:nth-child(2) {
+  animation-delay: 140ms;
+}
+
+[data-provider="acp"] .bots-typing-dot:nth-child(3),
+[data-provider="acp"] .bots-live-dot:nth-child(3) {
+  animation-delay: 280ms;
+}
+
+@keyframes bots-dot-acp {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: rotate(45deg) scale(0.8);
+  }
+
+  50% {
+    opacity: 1;
+    transform: rotate(45deg) scale(1.18) translateY(-2px);
+  }
 }
 
 @keyframes bots-typing {
@@ -2951,6 +2992,168 @@ h3.bots-md-h {
   font: var(--type-label-12);
 }
 
+/* Bots v3 Phase 1: room usage rollup, fork badge, undo rewind strip, message actions & inline edit-resend */
+.bots-room-usage-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 280px;
+  padding: 2px var(--space-2);
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-pill);
+  background: var(--surface-well);
+  color: var(--ink-mist);
+  font: var(--type-label-12-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bots-room-usage-pill[hidden] {
+  display: none;
+}
+
+.bots-room-fork-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 240px;
+  padding: 2px var(--space-2);
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-pill);
+  background: var(--surface-well);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition:
+    color var(--motion-fast) var(--ease-standard),
+    background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-room-fork-badge:hover:not(:disabled) {
+  color: var(--ink-chalk);
+  background: var(--row-hover);
+  border-color: var(--edge-mark);
+}
+
+.bots-room-fork-badge:disabled {
+  cursor: default;
+  color: var(--ink-label);
+}
+
+.bots-room-fork-badge[hidden] {
+  display: none;
+}
+
+.bots-undo-rewind-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-4);
+  background: var(--surface-deck);
+  border-bottom: var(--rule-width) solid var(--signal-wait);
+  color: var(--ink-chalk);
+  font: var(--type-label-12);
+}
+
+.bots-undo-rewind-bar[hidden] {
+  display: none;
+}
+
+.bots-msg-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-top: 2px;
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--ease-standard);
+}
+
+.bots-msg:hover .bots-msg-actions,
+.bots-msg:focus-within .bots-msg-actions {
+  opacity: 1;
+}
+
+.bots-msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-height: 22px;
+  padding: 1px var(--space-2);
+  border: var(--rule-width) solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-label);
+  font: var(--type-label-12);
+  cursor: pointer;
+  transition:
+    color var(--motion-fast) var(--ease-standard),
+    background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-msg-action-btn:hover:not(:disabled),
+.bots-msg-action-btn:focus-visible {
+  color: var(--ink-chalk);
+  background: var(--row-hover);
+  border-color: var(--edge-rule);
+}
+
+.bots-msg-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.bots-msg-rewind-btn {
+  transition:
+    color var(--motion-fast) var(--ease-standard),
+    background-color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-msg-rewind-btn:hover:not(:disabled) {
+  color: var(--signal-halt-ink);
+  border-color: var(--signal-halt);
+}
+
+.bots-msg-edit-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: min(100%, 520px);
+  padding: var(--space-2) var(--space-3);
+  border: var(--rule-width) solid var(--edge-mark);
+  border-radius: var(--radius-edge);
+  background: var(--surface-deck);
+}
+
+.bots-msg-edit-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  justify-content: flex-end;
+}
+
+.bots-external-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.bots-external-create-btn {
+  min-height: var(--control-height-sm);
+  padding: 2px var(--space-2);
+  font: var(--type-label-12);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .bot-avatar,
   .bot-avatar *,
@@ -2969,12 +3172,16 @@ h3.bots-md-h {
   .bots-mention-chip,
   .bots-room-chip,
   .bots-room-topic,
+  .bots-room-fork-badge,
   .bots-delegation-badge,
   .bots-delegation-fill,
   .bots-mention-option,
   .bots-routine-card,
   .bots-rail,
   .bots-msg,
+  .bots-msg-actions,
+  .bots-msg-action-btn,
+  .bots-msg-rewind-btn,
   .bots-input,
   .bots-select,
   .bots-textarea,

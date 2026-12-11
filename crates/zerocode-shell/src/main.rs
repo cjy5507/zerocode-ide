@@ -84,6 +84,7 @@ mod boot_timeline;
 mod bot_endpoint_keychain;
 mod bots_runtime;
 mod bots_store;
+mod bots_usage;
 mod bots_zo_endpoint;
 mod browser_cookie_import;
 mod browser_cookies;
@@ -3409,6 +3410,10 @@ fn main() -> ExitCode {
             bots_channel_delete_preview,
             bots_delete_channel,
             cmd::bots::bots_clear_channel,
+            cmd::bots::bots_fork_channel,
+            cmd::bots::bots_rewind_channel,
+            cmd::bots::bots_undo_rewind_channel,
+            cmd::bots::bots_channel_usage_rollup,
             bots_discussion_round,
             bots_take_control,
             bots_routine_save,

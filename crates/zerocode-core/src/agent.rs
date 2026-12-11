@@ -2680,6 +2680,39 @@ pub fn wire_road(id: &str) -> Option<WireRoad> {
     agent_voice(id).wire
 }
 
+/// Verified ACP stdio launch roads for cataloged CLIs allowed as Bots.
+/// Never accepts arbitrary shell commands or uncataloged binaries.
+#[must_use]
+pub fn acp_bot_wire_road(agent_id: &str) -> Option<WireRoad> {
+    match agent_id {
+        "opencode" => Some(WireRoad {
+            protocol: "acp",
+            args: &["acp"],
+            resume: None,
+        }),
+        "goose" => Some(WireRoad {
+            protocol: "acp",
+            args: &["acp"],
+            resume: None,
+        }),
+        "gemini" => Some(WireRoad {
+            protocol: "acp",
+            args: &["--acp"],
+            resume: None,
+        }),
+        _ => None,
+    }
+}
+
+/// Binary name on `PATH` for an allowlisted ACP bot agent.
+#[must_use]
+pub fn acp_bot_binary(agent_id: &str) -> Option<&'static str> {
+    acp_bot_wire_road(agent_id)?;
+    agent_spec(agent_id)
+        .map(|spec| spec.detect)
+        .or_else(|| (agent_id == "gemini").then_some("gemini"))
+}
+
 /// How far `mode` lets `agent` act on its own — [`PermissionReach::Ask`] for
 /// a mode the console does not name, or no mode at all. A mode is known by
 /// its reported spelling or any other the CLI gives it.
@@ -3898,6 +3931,32 @@ mod tests {
         // Nothing to say is not the same as an empty instruction.
         for spec in AGENT_SPECS {
             assert_eq!(prompt_injection(&spec, "   "), None, "{}", spec.id);
+        }
+    }
+
+    #[test]
+    fn acp_bot_wire_road_allowlists_verified_clis_only() {
+        let opencode = super::acp_bot_wire_road("opencode").expect("opencode allowed");
+        assert_eq!(opencode.protocol, "acp");
+        assert_eq!(opencode.args, &["acp"]);
+        assert_eq!(super::acp_bot_binary("opencode"), Some("opencode"));
+
+        let goose = super::acp_bot_wire_road("goose").expect("goose allowed");
+        assert_eq!(goose.protocol, "acp");
+        assert_eq!(goose.args, &["acp"]);
+        assert_eq!(super::acp_bot_binary("goose"), Some("goose"));
+
+        let gemini = super::acp_bot_wire_road("gemini").expect("gemini allowed");
+        assert_eq!(gemini.protocol, "acp");
+        assert_eq!(gemini.args, &["--acp"]);
+        assert_eq!(super::acp_bot_binary("gemini"), Some("gemini"));
+
+        for denied in ["", "bash", "sh", "antigravity", "claude", "codex", "devin"] {
+            assert!(
+                super::acp_bot_wire_road(denied).is_none(),
+                "`{denied}` must not be allowlisted as an ACP bot"
+            );
+            assert!(super::acp_bot_binary(denied).is_none());
         }
     }
 }
