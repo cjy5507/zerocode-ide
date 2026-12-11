@@ -18,7 +18,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import * as acorn from "acorn";
 import * as eslintScope from "eslint-scope";
-import { BROWSER, ECMASCRIPT, PANE_NAMED_NOT_OWNED, VENDORED, checkWindowScope, run, scriptsOf } from "../../scripts/window-scope.mjs";
+import { BROWSER, ECMASCRIPT, PANE_NAMED_NOT_OWNED, VENDORED, checkWindowScope, readWindowScripts, run, scriptsOf } from "../../scripts/window-scope.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const script = join(root, "scripts", "window-scope.mjs");
@@ -282,6 +282,21 @@ test("a vendored bundle's names are the page's only while the page loads the bun
   assert.equal(without.code, 1);
 });
 
+test("lazy shell scripts loaded via loadShellScript are included in scope and duplicate checks", async () => {
+  const ok = await ran({
+    "index.html": html("main.js"),
+    "main.js": "function loadShellScript(s, r) { return s + r(); }\nloadShellScript(\"./lazy.js\", () => true);\nlazyOpen();\n",
+    "lazy.js": "function lazyOpen() {}\n",
+  });
+  assert.equal(ok.code, 0);
+  const missing = await ran({
+    "index.html": html("main.js"),
+    "main.js": "function loadShellScript(s, r) { return s + r(); }\nloadShellScript(\"./gone.js\", () => true);\n",
+  });
+  assert.equal(missing.code, 2);
+  assert.match(missing.lines[0], /lazy-loads ui\/gone\.js, which is not there/);
+});
+
 test("a check that cannot be made fails: a missing page, a missing script, a syntax error, a double declaration, a module script", async () => {
   const noPage = await ran({});
   assert.equal(noPage.code, 2);
@@ -345,10 +360,7 @@ test("the machine-readable answer carries the same findings, and the process exi
 
 /* The real window. */
 async function realScripts() {
-  const loaded = scriptsOf(await readFile(join(root, "ui", "index.html"), "utf8"));
-  const names = loaded.filter((one) => !one.name.startsWith("vendor/")).map((one) => one.name);
-  const scripts = await Promise.all(names.map(async (name) => ({ name: `ui/${name}`, text: await readFile(join(root, "ui", name), "utf8") })));
-  return { scripts, vendored: loaded.map((one) => one.name).filter((name) => name.startsWith("vendor/")) };
+  return readWindowScripts(root);
 }
 
 test("the window as it stands uses nothing it does not declare, and every excuse in the list is still needed", async () => {

@@ -43,16 +43,7 @@
  * 쓰지 않는다 — 투영은 셰이더의 두 줄(`KNOWLEDGE_GL_PROJECT`)이고, 렌더러에 주는
  * 직교 카메라는 `render(scene, camera)`의 서명을 채우는 것뿐이다. */
 
-/* 이 손만의 수. 그림의 나머지 수는 전부 `knowledgeTuning`의 토큰이고 색은 CSS다. */
-const KNOWLEDGE_GL_TOKENS = Object.freeze({
-  /* SDF 가장자리가 부드러워지는 폭(px). 0이면 계단이 보이고, 크면 점이 흐려진다. */
-  feather: "--knowledge-3d-feather",
-  /* 활동 고리가 점의 몸에서 떨어지는 거리(px) — SVG의 `--knowledge-halo-scale`이
-   * 배수로 말하던 것을 픽셀로. */
-  ringGap: "--knowledge-3d-ring-gap",
-  /* 기기 픽셀의 상한 — 레티나에서 몇 배까지 그리는가. */
-  pixelCap: "--knowledge-3d-pixel-cap",
-});
+/* 이 손만의 수(`glFeather`, `glRingGap`, `glPixelCap`)도 `KNOWLEDGE_TOKENS` 한 표에 있고 `layout.tuning`이 읽는다. */
 
 /* 인스턴스 하나가 덮는 사각형. 네 꼭짓점을 두 삼각형으로 — three.js의 `Mesh`는
  * `TRIANGLES`만 그리므로 스트립 대신 인덱스 여섯이다(같은 두 삼각형). 인덱스는 그릴

@@ -247,9 +247,9 @@ const KNOWLEDGE_TOKENS = Object.freeze({
   activityRingWidth: "--knowledge-activity-ring-width",
   activityRingDash: "--knowledge-activity-ring-dash",
   /* GL만의 둘 — SDF 가장자리의 부드러움과 활동 고리가 몸에서 떨어지는 거리. */
-  glFeather: KNOWLEDGE_GL_TOKENS.feather,
-  glRingGap: KNOWLEDGE_GL_TOKENS.ringGap,
-  glPixelCap: KNOWLEDGE_GL_TOKENS.pixelCap,
+  glFeather: "--knowledge-3d-feather",
+  glRingGap: "--knowledge-3d-ring-gap",
+  glPixelCap: "--knowledge-3d-pixel-cap",
 });
 /* 간선의 종류. 0은 본문의 `[[위키링크]]`이고 나머지 다섯은 프론트매터가 제
  * 이름으로 선언한 관계다 — 백엔드의 `kind` 문자열이 이 순서 그대로다.
@@ -918,6 +918,20 @@ function knowledgeSeatNode(note) {
   return seat;
 }
 
+function knowledgePartsReady() {
+  return typeof makeKnowledgeGlPainter === "function"
+    && typeof knowledgeSupplyView === "function"
+    && typeof paintKnowledgeUniverse === "function";
+}
+
+function ensureKnowledgeParts() {
+  return Promise.all([
+    ensureKnowledge3d(),
+    ensureKnowledgeSupply(),
+    ensureKnowledgeUniverse(),
+  ]);
+}
+
 function openKnowledgeGraph() {
   /* 문을 여는 것은 보겠다는 청이므로 들고 있던 답을 낡은 것으로 표시한다. 다시
    * 읽는 일 자체는 무대의 문(`paintKnowledgeStage`)이 한다 — 여기서 한 번 더
@@ -925,7 +939,11 @@ function openKnowledgeGraph() {
   knowledgeAskedAt = 0;
   /* 문을 여는 것은 「어느 모드로 서는가」를 한 번 묻는 일이기도 하다(S2). */
   knowledgeEntryPending = true;
-  if (knowledgeGlSupported()) void ensureVendorThree().catch(() => {});
+  void ensureKnowledgeParts()
+    .then(() => {
+      if (knowledgeGlSupported()) return ensureVendorThree();
+    })
+    .catch(() => {});
   openTab({ ...KNOWLEDGE_TAB });
 }
 
@@ -958,6 +976,30 @@ function knowledgeLegendShape(kind, shape) {
   ink.setAttribute("class", "knowledge-legend-ink");
   mark.appendChild(ink);
   return mark;
+}
+
+function buildKnowledgeLegendNodeRow(row) {
+  const item = document.createElement("li");
+  item.dataset.nodeKind = row.kind;
+  const mark = knowledgeLegendShape(row.kind, row.shape ?? knowledgeShapeOf(row.kind));
+  for (const [name, value] of Object.entries(row.words ?? {})) mark.dataset[name] = value;
+  const word = document.createElement("span");
+  if (row.key === undefined) {
+    word.textContent = row.label;
+  } else {
+    word.dataset.i18n = row.key;
+    word.textContent = t(row.key, row.word);
+  }
+  if (row.code) {
+    item.dataset.legendCode = "true";
+    item.hidden = true;
+  }
+  if (row.supply) {
+    item.dataset.legendSupply = "true";
+    item.hidden = true;
+  }
+  item.append(mark, word);
+  return item;
 }
 
 function buildKnowledgeView() {
@@ -1007,17 +1049,6 @@ function buildKnowledgeView() {
   dimensions.setAttribute("role", "group");
   dimensions.dataset.i18nAria = "knowledge.dimensions";
   dimensions.setAttribute("aria-label", t("knowledge.dimensions", "평면 지도와 우주"));
-  for (const row of KNOWLEDGE_DIMENSIONS) {
-    const one = document.createElement("button");
-    one.type = "button";
-    one.className = "btn knowledge-dimension-step";
-    one.dataset.knowledgeDimension = row.id;
-    one.setAttribute("aria-pressed", "false");
-    one.setAttribute("aria-label", t(row.key, row.word));
-    one.dataset.tip = t(row.key, row.word);
-    one.textContent = row.short;
-    dimensions.appendChild(one);
-  }
 
   const searchBox = document.createElement("div");
   searchBox.className = "knowledge-search";
@@ -1218,7 +1249,7 @@ function buildKnowledgeView() {
     one.appendChild(word);
     kindGroup.appendChild(one);
   }
-  lenses.append(sift, provenance, kindGroup, tags, buildKnowledgeUniverseControls());
+  lenses.append(sift, provenance, kindGroup, tags);
 
   const gap = document.createElement("span");
   gap.className = "knowledge-gap";
@@ -1449,43 +1480,11 @@ function buildKnowledgeView() {
     /* 회상은 점의 종류가 아니라 페이지를 두른 점선 고리다(`.knowledge-halo`, GL의 고리
      * 패스) — 그래서 모양을 종류에게 묻지 않고 제 이름으로 든다. */
     { kind: "recalled", shape: "ring", key: "knowledge.nodeRecalled", word: "회상됨" },
-    /* 공급망(P4)의 줄은 렌즈가 켜졌을 때만 선다(`supply`) — 모양 둘, 생태계 둘, 멤버의 테두리,
-     * 심각도 여섯, 정보성 권고. 표본은 그림의 점과 같은 낱말(`words`)을 들어 같은 잉크를 입는다. */
-    { kind: "component", key: "knowledge.nodeComponent", word: "구성요소", supply: true },
-    ...KNOWLEDGE_SUPPLY_ECOSYSTEMS.map((one) => ({ kind: "component", label: one.registry, supply: true,
-      words: { ecosystem: one.id, member: "false" } })),
-    { kind: "component", key: "knowledge.nodeMember", word: "워크스페이스 멤버", supply: true,
-      words: { ecosystem: KNOWLEDGE_SUPPLY_ECOSYSTEMS[0].id, member: "true" } },
-    { kind: "vulnerability", key: "knowledge.nodeVulnerability", word: "취약점", supply: true },
-    ...KNOWLEDGE_SUPPLY_SEVERITIES.map((one) => ({ kind: "vulnerability", key: one.key, word: one.word, supply: true,
-      words: { severity: one.id } })),
-    { kind: "vulnerability", key: "knowledge.supplyInformational", word: "정보성 권고", supply: true,
-      words: { severity: "unknown", informational: "unmaintained" } },
     /* 코드 층(t-5970)의 줄도 렌즈가 켜졌을 때만 선다(`code`). */
     { kind: "code_file", key: "knowledge.nodeCodeFile", word: "코드 파일", code: true },
     { kind: "code_symbol", key: "knowledge.nodeCodeSymbol", word: "코드 정의", code: true },
   ]) {
-    const item = document.createElement("li");
-    item.dataset.nodeKind = row.kind;
-    const mark = knowledgeLegendShape(row.kind, row.shape ?? knowledgeShapeOf(row.kind));
-    for (const [name, value] of Object.entries(row.words ?? {})) mark.dataset[name] = value;
-    const word = document.createElement("span");
-    if (row.key === undefined) {
-      word.textContent = row.label;
-    } else {
-      word.dataset.i18n = row.key;
-      word.textContent = t(row.key, row.word);
-    }
-    if (row.supply) {
-      item.dataset.legendSupply = "true";
-      item.hidden = true;
-    }
-    if (row.code) {
-      item.dataset.legendCode = "true";
-      item.hidden = true;
-    }
-    item.append(mark, word);
-    legendList.appendChild(item);
+    legendList.appendChild(buildKnowledgeLegendNodeRow(row));
   }
   for (const row of [
     { kind: "mentions", key: "knowledge.edgeMentions", word: "mentions" },
@@ -1533,8 +1532,6 @@ function buildKnowledgeView() {
     item.append(mark, word, why);
     legendList.appendChild(item);
   }
-  /* 우주의 네 줄(t-12443) — 우주가 서 있는 동안만 보이고, 그동안 평면의 줄은 가려진다. */
-  appendKnowledgeUniverseLegend(legendList);
   legend.append(legendHead, legendList);
 
   const inspector = document.createElement("aside");
@@ -1806,8 +1803,6 @@ function buildKnowledgeOverview() {
   box.append(
     title,
     counts,
-    /* 공급망(P4)의 절 — 렌즈가 켜졌을 때만 선다. 조회 상태의 한 줄과 「다시 확인」이 여기 산다. */
-    buildKnowledgeSupplyOverview(),
     health,
     knowledgeListSection("knowledge-overview-clusters", "knowledge.clusters", t("knowledge.clusters", "군집")),
     /* 그림 옆의 「강한 묶음」(t-12029) — 지도가 굵은 줄 하나로 묶은 군집 쌍을 글로. */
@@ -1941,8 +1936,6 @@ function buildKnowledgeCard() {
     tags,
     cluster,
     excerpt,
-    /* 고른 점이 구성요소·취약점이면 그 사실들(P4) — 페이지의 절들은 비어 물러선다. */
-    buildKnowledgeSupplyCard(),
     acts,
     buildKnowledgeLinkForm(),
     knowledgeListSection("knowledge-relations-outgoing", "knowledge.outgoing", t("knowledge.outgoing", "나가는 관계")),
@@ -2874,6 +2867,7 @@ function captureCurrentKnowledgeScene(name, view, layout) {
 
 async function restoreKnowledgeScene(view, scene) {
   if (!scene) return;
+  if (!knowledgePartsReady()) await ensureKnowledgeParts();
   knowledgeOrphansOnly = !!scene.lens?.orphans;
   knowledgeGhostsOnly = !!scene.lens?.ghosts;
   knowledgeTypedOnly = !!scene.lens?.typed;
@@ -4919,7 +4913,11 @@ const knowledgePainters = new WeakMap();
  * 문턱을 새로 만들지 않는다. WebGL2가 없는 판(크로미엄 게이트)과 문맥을 잃은 판에서는
  * SVG가 선다. */
 const KNOWLEDGE_PAINTERS = Object.freeze([
-  Object.freeze({ id: "gl", make: () => makeKnowledgeGlPainter(), able: () => knowledgeGlSupported() }),
+  Object.freeze({
+    id: "gl",
+    make: () => makeKnowledgeGlPainter(),
+    able: () => typeof knowledgeGlSupported === "function" && knowledgeGlSupported(),
+  }),
   Object.freeze({ id: "svg", make: () => makeKnowledgeSvgPainter(), able: () => true }),
 ]);
 
@@ -5302,7 +5300,7 @@ function paintKnowledgeFrame(view, layout, { cameraOnly = false } = {}) {
    * 그릴 까닭이 없고, GL 손이 쥔 그리기 버퍼(판 1,365 × 1,137 · dpr 2에서 약 25 MB)도 그동안 돌려준다. 카메라와 세로
    * 눌림은 그대로 잰다 — 우주가 떠오르고 내려앉는 자세가 그 수를 읽는다. 우주가 떠나면 그 문
    * (`leaveKnowledgeUniverse`)이 이 프레임을 다시 불러 평면이 제 크기로 선다. */
-  if (knowledgeUniverseCovers(view)) {
+  if (typeof knowledgeUniverseCovers === "function" && knowledgeUniverseCovers(view)) {
     knowledgeSeatDrawY(layout, camera);
     knowledgePainters.get(view)?.park?.();
     dressKnowledgeUniverse(view);
@@ -5318,7 +5316,7 @@ function paintKnowledgeFrame(view, layout, { cameraOnly = false } = {}) {
     1 - (layout.zoom - tuning.clusterFadeFrom) / tuning.clusterFadeSpan));
   writeCustomProperty(view.querySelector(".knowledge-picture"), "--knowledge-cluster-fade", fade.toFixed(3));
   /* 서 있는 우주는 같은 옷(고름·밝힘·찾기·군집)을 다음 한 장으로 따른다(t-12443). */
-  dressKnowledgeUniverse(view);
+  if (typeof dressKnowledgeUniverse === "function") dressKnowledgeUniverse(view);
 }
 
 /* 묶음의 줄들(t-12029) — 밑층 <svg>에, 두 손에 한 벌. 줄은 두 원반의 가장자리(눌린 판에서는 타원)에서
@@ -6058,7 +6056,7 @@ function toggleKnowledgeCluster(view, rank) {
   paintKnowledgeFrame(view, layout);
   /* 고리 위에서는 날지 않는다 — 고리는 이미 다 보인다. 서 있는 우주(t-12443)에서는 우주의 카메라가 그 은하로
    * 날고(`dressKnowledgeUniverse`), 평면 지도의 카메라는 사람이 두고 간 자리에 그대로 둔다. */
-  if (layout.ring !== null || knowledgeUniverses.has(view)) return;
+  if (layout.ring !== null || (typeof knowledgeUniverses !== "undefined" && knowledgeUniverses.has(view))) return;
   const { minX, maxX, minY, maxY } = layout.bounds;
   /* 주제를 고르는 것은 「그 주제를 펼쳐 달라」는 뜻이다(09-16): 카메라가 그 원반을
    * 판에 맞게 채우도록 날아가고, 그 배율에서 점들이 벌어지므로 세부 지식의 제목이
@@ -7720,7 +7718,7 @@ function paintKnowledgeCard(layout, box, seat) {
   const when = box.querySelector(".knowledge-modified");
   when.hidden = ghost || !model.modified[seat];
   /* 우주(t-12443)에서는 별의 빛깔이 곧 최근 고침이라 「얼마 전」을 함께 말한다 — 확인할 자리(디자이너 m-12467의 6). */
-  if (!when.hidden && knowledgeUniverses.has(layout.view)) {
+  if (!when.hidden && typeof knowledgeUniverses !== "undefined" && knowledgeUniverses.has(layout.view)) {
     say(when, () => t("knowledge.modifiedAgo", "수정 {{when}} · {{ago}}", {
       when: knowledgeWhen(model.modified[seat]), ago: knowledgeUniverseAgo(model.modified[seat], model.nowMs),
     }));
@@ -8184,9 +8182,10 @@ function wireKnowledgeView(view) {
   for (const step of view.querySelectorAll(".knowledge-mode-step")) {
     step.onclick = () => setKnowledgeMode(view, step.dataset.knowledgeMode);
   }
-  for (const step of view.querySelectorAll("[data-knowledge-dimension]")) {
-    step.onclick = () => setKnowledgeDimension(view, step.dataset.knowledgeDimension);
-  }
+  view.querySelector(".knowledge-dimension").onclick = (event) => {
+    const step = event.target.closest("[data-knowledge-dimension]");
+    if (step) setKnowledgeDimension(view, step.dataset.knowledgeDimension);
+  };
   view.querySelector(".knowledge-crumb-back").onclick = () => knowledgeBack(view);
   view.querySelector(".knowledge-crumb-root").onclick = () => setKnowledgeMode(view, KNOWLEDGE_MODES[0].id);
   view.querySelector(".knowledge-depth").onclick = (event) => {
@@ -8489,7 +8488,7 @@ function wireKnowledgeView(view) {
     const flow = event.target.closest("[data-knowledge-flow]");
     if (flow) {
       const [from, to] = flow.dataset.knowledgeFlow.split(",").map(Number);
-      knowledgeUniverseFlow(view, from, to);
+      if (typeof knowledgeUniverseFlow === "function") knowledgeUniverseFlow(view, from, to);
       return;
     }
     const cluster = event.target.closest("[data-knowledge-cluster]");
@@ -9004,6 +9003,7 @@ function collectKnowledgeExport(view, layout) {
 }
 
 async function exportKnowledgeHtml(view) {
+  if (!knowledgePartsReady()) await ensureKnowledgeParts();
   const layout = knowledgeLayouts.get(view);
   if (!layout || layout.count === 0) {
     toast(t("knowledge.exportEmpty", "내보낼 그림이 없습니다"));
@@ -9037,9 +9037,11 @@ function releaseKnowledgeView(tab) {
  * 크기 관찰도 여기서 푼다 — 관찰자는 창에 하나라(`watchGraphResize`) 풀지 않은 화면과 캔버스를 콜백째 쥔다. 우주의
  * 자리는 우주가 놓일 때(`dispose`) 스스로 푼다. */
 function dropKnowledgeView(view) {
-  const universe = knowledgeUniverses.get(view);
-  knowledgeUniverses.delete(view);
-  universe?.dispose();
+  if (typeof knowledgeUniverses !== "undefined") {
+    const universe = knowledgeUniverses.get(view);
+    knowledgeUniverses.delete(view);
+    universe?.dispose();
+  }
   knowledgePainters.get(view)?.dispose();
   knowledgePainters.delete(view);
   unwatchGraphResize(view);
@@ -9052,7 +9054,7 @@ function paintKnowledgeStage(tab) {
   void refreshKnowledgeGraph();
   /* 공급망 렌즈가 켜져 있으면 그 답도 — 잠금 파일은 판을 보지 않는 동안에도 바뀐다(바닥 시간 안의
    * 청은 버린다, `refreshKnowledgeSupply`). */
-  void refreshKnowledgeSupply();
+  void ensureKnowledgeSupply().then(() => refreshKnowledgeSupply()).catch(() => {});
   return paintKnowledgeView(tab);
 }
 
@@ -9072,9 +9074,76 @@ function noteKnowledgeAgentState(state) {
   void refreshKnowledgeGraph();
 }
 
+function dressKnowledgeViewParts(view) {
+  let changed = false;
+  const dimensions = view.querySelector(".knowledge-dimension");
+  if (dimensions && !dimensions.querySelector("[data-knowledge-dimension]")) {
+    for (const row of KNOWLEDGE_DIMENSIONS) {
+      const one = document.createElement("button");
+      one.type = "button";
+      one.className = "btn knowledge-dimension-step";
+      one.dataset.knowledgeDimension = row.id;
+      one.setAttribute("aria-pressed", "false");
+      one.setAttribute("aria-label", t(row.key, row.word));
+      one.dataset.tip = t(row.key, row.word);
+      one.textContent = row.short;
+      dimensions.appendChild(one);
+    }
+    changed = true;
+  }
+  const lenses = view.querySelector(".knowledge-lens-popover");
+  if (lenses && !lenses.querySelector(".knowledge-universe-controls")) {
+    lenses.append(buildKnowledgeUniverseControls());
+    changed = true;
+  }
+  const motion = view.querySelector(".knowledge-universe-motion");
+  if (motion && !motion.onclick) {
+    motion.onclick = () => setKnowledgeUniverseMotion(view, !knowledgeUniverseMotion);
+  }
+  const legendList = view.querySelector(".knowledge-legend-list");
+  if (legendList && !legendList.querySelector('[data-node-kind="component"]')) {
+    const before = legendList.querySelector('[data-node-kind="code_file"]') ?? null;
+    for (const row of [
+      { kind: "component", key: "knowledge.nodeComponent", word: "구성요소" },
+      ...KNOWLEDGE_SUPPLY_ECOSYSTEMS.map((one) => ({ kind: "component", label: one.registry,
+        words: { ecosystem: one.id, member: "false" } })),
+      { kind: "component", key: "knowledge.nodeMember", word: "워크스페이스 멤버",
+        words: { ecosystem: KNOWLEDGE_SUPPLY_ECOSYSTEMS[0].id, member: "true" } },
+      { kind: "vulnerability", key: "knowledge.nodeVulnerability", word: "취약점" },
+      ...KNOWLEDGE_SUPPLY_SEVERITIES.map((one) => ({ kind: "vulnerability", key: one.key, word: one.word,
+        words: { severity: one.id } })),
+      { kind: "vulnerability", key: "knowledge.supplyInformational", word: "정보성 권고",
+        words: { severity: "unknown", informational: "unmaintained" } },
+    ]) {
+      legendList.insertBefore(buildKnowledgeLegendNodeRow({ ...row, supply: true }), before);
+    }
+    changed = true;
+  }
+  if (legendList && !legendList.querySelector('[data-legend-universe="true"]')) {
+    appendKnowledgeUniverseLegend(legendList);
+    changed = true;
+  }
+  const overview = view.querySelector(".knowledge-overview");
+  if (overview && !overview.querySelector(".knowledge-overview-supply")) {
+    overview.insertBefore(buildKnowledgeSupplyOverview(), overview.querySelector(".knowledge-overview-health"));
+    changed = true;
+  }
+  const card = view.querySelector(".knowledge-card");
+  if (card && !card.querySelector(".knowledge-inspector-supply")) {
+    card.insertBefore(buildKnowledgeSupplyCard(), card.querySelector(".knowledge-inspector-acts"));
+    changed = true;
+  }
+  if (changed) applyLocale(view);
+}
+
 async function paintKnowledgeView(tab = knowledgeTab()) {
   if (!tab) return;
+  if (!knowledgePartsReady()) {
+    await ensureKnowledgeParts();
+    if (!groups.has(tab.pane) || !tabs.some((one) => one.id === tab.id)) return;
+  }
   const view = docHost(tab.pane, KNOWLEDGE_TAB.kind);
+  dressKnowledgeViewParts(view);
   wireKnowledgeView(view);
   const trouble = view.querySelector(".knowledge-error");
   trouble.hidden = knowledgeError === null;

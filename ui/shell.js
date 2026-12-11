@@ -692,6 +692,63 @@ async function resumeSession(known, worktree = null, road = "reopen") {
 /* ---- the agent ontology graph ------------------------------------------- */
 let boardQuery = "";
 let agentBoardMode = "tasks";
+const BOARD_RELATIONS_VIEW_KEY = "zerocode.board-relations-view.v1";
+const BOARD_RELATIONS_ORBIT = "orbit";
+const BOARD_RELATIONS_CARDS = "cards";
+const BOARD_RELATIONS_REDUCED_QUERY = "(prefers-reduced-motion: reduce)";
+const AGENT_GRAPH_FAMILIES = Object.freeze({ claude: "claude", codex: "codex", other: "other" });
+const agentOrbitMotion = typeof window.matchMedia === "function"
+  ? window.matchMedia(BOARD_RELATIONS_REDUCED_QUERY) : null;
+let agentOrbitHeld = null;
+
+function agentOrbitReduced() {
+  return agentOrbitMotion?.matches === true;
+}
+
+function agentOrbitDefaultChoice() {
+  return agentOrbitReduced() ? BOARD_RELATIONS_CARDS : BOARD_RELATIONS_ORBIT;
+}
+
+function agentOrbitChoice() {
+  if (agentOrbitHeld !== null) return agentOrbitHeld;
+  let kept = null;
+  try {
+    kept = localStorage.getItem(BOARD_RELATIONS_VIEW_KEY);
+  } catch {
+    // Storage may be closed.
+  }
+  agentOrbitHeld = kept === BOARD_RELATIONS_ORBIT || kept === BOARD_RELATIONS_CARDS
+    ? kept : agentOrbitDefaultChoice();
+  return agentOrbitHeld;
+}
+
+function agentOrbitRepaint(view) {
+  const model = agentGraphFullModel(view);
+  if (model) paintAgentGraph(view, model);
+  else if (typeof wireAgentOrbitToggle === "function") wireAgentOrbitToggle(view);
+}
+
+function setAgentOrbitChoice(view, choice) {
+  if (choice !== BOARD_RELATIONS_ORBIT && choice !== BOARD_RELATIONS_CARDS) return;
+  if (choice === BOARD_RELATIONS_ORBIT && typeof agentOrbitCapable === "function" && !agentOrbitCapable()) return;
+  if (agentOrbitChoice() === choice) return;
+  agentOrbitHeld = choice;
+  try {
+    localStorage.setItem(BOARD_RELATIONS_VIEW_KEY, choice);
+  } catch {
+    // Keep the choice in memory when storage is unavailable.
+  }
+  if (choice === BOARD_RELATIONS_ORBIT && !agentGraphZoomTaken) setAgentGraphZoom(view, 1);
+  if (choice === BOARD_RELATIONS_ORBIT && typeof paintAgentOrbit !== "function") {
+    void ensureBoardOrbit().then(() => {
+      if (typeof agentOrbitCapable === "function" && !agentOrbitCapable()) return;
+      agentOrbitRepaint(view);
+    }).catch(() => {});
+    return;
+  }
+  agentOrbitRepaint(view);
+}
+
 let taskBoardFilter = "all";
 const taskBoardModels = new WeakMap();
 const taskBoardHistoryOpen = new WeakSet();
@@ -3432,13 +3489,25 @@ function wireBoardHead(view) {
     button.onclick = () => {
       agentBoardMode = button.dataset.boardMode;
       setAgentGraphInspectorOpen(view, false);
-      const model = agentGraphFullModel(view);
-      if (model && agentBoardMode === "graph" && agentGraphScopeKey && agentGraphSelectedKey) {
-        const group = agentGraphTasksFor(view, model).groups.find((one) =>
-          one.members.some((entry) => entry.key === agentGraphSelectedKey));
-        if (group?.key !== agentGraphScopeKey) setAgentGraphScope(view, group?.key ?? "");
-        else paintAgentGraph(view, model);
-      } else if (model) paintAgentGraph(view, model);
+      const finishSwitch = () => {
+        const model = agentGraphFullModel(view);
+        if (model && agentBoardMode === "graph" && agentGraphScopeKey && agentGraphSelectedKey) {
+          const group = agentGraphTasksFor(view, model).groups.find((one) =>
+            one.members.some((entry) => entry.key === agentGraphSelectedKey));
+          if (group?.key !== agentGraphScopeKey) setAgentGraphScope(view, group?.key ?? "");
+          else paintAgentGraph(view, model);
+        } else if (model) paintAgentGraph(view, model);
+      };
+      if (agentBoardMode === "graph" && typeof paintAgentOrbit !== "function") {
+        finishSwitch();
+        void ensureBoardOrbit()
+          .then(() => {
+            if (agentBoardMode === "graph" && view.isConnected) finishSwitch();
+          })
+          .catch(() => {});
+      } else {
+        finishSwitch();
+      }
       wireBoardHead(view);
       void syncPreviewedTerms();
     };
@@ -4960,7 +5029,7 @@ function agentGraphNodeIcon(entity) {
   host.className = "agent-graph-node-icon";
   if (entity.type === "agent") {
     /* 타일의 몸색은 모델의 계열 — 오르빗의 로봇이 입는 그 계열(`ORBIT.families`)이다. */
-    host.classList.add(`is-family-${ORBIT.families[entity.card.agent] ?? ORBIT.families.other}`);
+    host.classList.add(`is-family-${AGENT_GRAPH_FAMILIES[entity.card.agent] ?? AGENT_GRAPH_FAMILIES.other}`);
     /* 발치의 벤더 칩이 물러났으므로 벤더의 이름은 타일이 든다 — 읽는 이에게도, 마우스에도. */
     const vendor = agentName(entity.card.agent);
     host.setAttribute("role", "img");
@@ -6715,7 +6784,7 @@ function selectAgentGraphEntity(view, key, { focus = false } = {}) {
 
 function focusAgentGraphSelection(view) {
   if (!agentGraphSelectedKey) return;
-  if (agentOrbitShowing(view)) {
+  if (typeof agentOrbitShowing === "function" && agentOrbitShowing(view)) {
     agentOrbitFocus(view, agentGraphSelectedKey);
     return;
   }
@@ -6726,7 +6795,7 @@ function focusAgentGraphSelection(view) {
 }
 
 function softlyFollowAgentGraphSelection(view) {
-  if (!agentGraphSelectedKey || agentOrbitShowing(view)) return;
+  if (!agentGraphSelectedKey || (typeof agentOrbitShowing === "function" && agentOrbitShowing(view))) return;
   const node = [...view.querySelectorAll("[data-graph-key]")]
     .find((candidate) => candidate.dataset.graphKey === agentGraphSelectedKey);
   node?.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" });
@@ -6939,7 +7008,7 @@ function applyAgentGraphZoom(view, { remeasure = true } = {}) {
   // 노드를 갈아 끼우는 것도 그 자리의 스타일을 다시 계산시키는 쓰기다.
   if (label) writeTextContent(label, `${Math.round(agentGraphZoom * 100)}%`);
   /* 행성계의 배율은 맞춤 × 이 배율이다 — 움직였을 때만 다시 앉는다 (t-9444). */
-  agentOrbitZoomed(view);
+  if (typeof agentOrbitZoomed === "function") agentOrbitZoomed(view);
   // A repaint spends this to restore the zoom on a freshly built view; it must
   // not also remeasure, or the topology guard below stops meaning anything and
   // every hook event walks every edge again.
@@ -6973,12 +7042,12 @@ function takeAgentGraphZoom(view, next) {
  * 늘 판에 맞춰 서므로 청한 맞춤은 배율 1과 제자리다(`agentOrbitFit`). 그래서 카드 그림에는 저절로
  * 앉는 판도, 배율의 단추도 없다 — 단추는 입체가 선 판에만 선다(shell.css `.agent-graph-zoom`). */
 function fitAgentGraph(view) {
-  if (agentOrbitShowing(view)) agentOrbitFit(view);
+  if (typeof agentOrbitShowing === "function" && agentOrbitShowing(view)) agentOrbitFit(view);
 }
 
 function agentGraphShortcut(view, key) {
   /* Shift+1·2는 입체의 배율이다 (방향 E2) — 카드 그림에는 맞출 그림도 키울 그림도 없다. */
-  if (!agentOrbitShowing(view)) return false;
+  if (typeof agentOrbitShowing !== "function" || !agentOrbitShowing(view)) return false;
   if (key === "1") {
     agentGraphZoomTaken = true;
     fitAgentGraph(view);
@@ -7281,7 +7350,7 @@ function agentGraphListMode(view) {
 function syncAgentGraphTier(view) {
   /* 행성계는 목록 티어가 없다 (t-9444): 판에 맞춰 서는 그림이라 좁은 판에서도 배율이
    * 뜻을 가진다. 카드로 돌아가면 카드 판의 관찰자가 다시 묻는다. */
-  const list = agentGraphListMode(view) && !agentOrbitShowing(view);
+  const list = agentGraphListMode(view) && !(typeof agentOrbitShowing === "function" && agentOrbitShowing(view));
   view.classList.toggle("is-graph-list", list);
   return list;
 }
@@ -7356,7 +7425,8 @@ function agentGraphRailFolds(view, scroll) {
  * (레일이 서지 않는 목록 티어에서는 CSS가 단추를 거둔다). 접힘이 바뀌면 그림의 폭이 바뀌므로
  * 오버레이 선을 다시 잰다. */
 function syncAgentGraphRail(view) {
-  const cards = !view.classList.contains("is-task-board") && !agentOrbitShowing(view);
+  const cards = !view.classList.contains("is-task-board")
+    && !(typeof agentOrbitShowing === "function" && agentOrbitShowing(view));
   const auto = agentGraphRailAuto.get(view) === true;
   const choice = agentGraphRailChoice();
   const folded = cards && (choice === "auto" ? auto : choice === "folded");
@@ -7454,7 +7524,7 @@ function paintAgentGraphEdges(view, { styleOnly = false } = {}) {
   const canvas = view.querySelector(".agent-graph-canvas");
   /* 행성계가 선 판의 간선은 접힌 카드 판에 있다 — 재지도 쓰지도 않는다 (t-9532). 크기 관찰자·
    * 상세도가 예약한 박자도 여기서 멎고, 카드로 돌아온 판의 관찰자가 다시 부른다. */
-  if (!model || view.hidden || agentOrbitShowing(view) || !canvas.isConnected) return;
+  if (!model || view.hidden || (typeof agentOrbitShowing === "function" && agentOrbitShowing(view)) || !canvas.isConnected) return;
   const svg = canvas.querySelector(".agent-graph-edges");
   const drawn = [...(model.overlayEdges ?? []), ...(model.liveEdges ?? [])];
   /* 그을 선이 없으면 아무것도 재지 않는다 (방향 E2) — 계보는 줄기가 말하므로, 오버레이를 끈 판(보드의
@@ -8310,7 +8380,13 @@ function paintAgentGraph(view, model) {
   writeHidden(view.querySelector(".task-board-surface"), !taskMode);
   writeHidden(view.querySelector(".agent-graph-surface"), taskMode);
   /* 관계 그림의 두 보기 (t-9444): 고른 것이 행성계면 카드의 판이 접히고 무대가 선다. */
-  dressAgentOrbitMode(view, model, taskMode);
+  if (typeof dressAgentOrbitMode === "function") {
+    dressAgentOrbitMode(view, model, taskMode);
+  } else {
+    view.classList.toggle("is-orbit", false);
+    writeHidden(view.querySelector(".agent-graph-scroll"), false);
+    writeHidden(view.querySelector(".agent-orbit"), true);
+  }
   /* 범위 목록의 접힘 (t-69978) — 카드 보기에서만 접히므로 보기가 정해진 바로 뒤다. */
   syncAgentGraphRail(view);
   /* 작업 목록으로 돌아간 판에는 지도가 없다 — 다른 판도 지도를 보이지 않으면
@@ -8372,7 +8448,7 @@ function paintAgentGraph(view, model) {
   const drawnNothing = model.teams.length === 0;
   view.querySelector(".agent-graph-surface").classList.toggle("is-empty", drawnNothing);
   /* 행성계가 선 판은 카드 그림을 접어 둔다 (t-9444). */
-  const cardsFolded = agentOrbitShowing(view);
+  const cardsFolded = typeof agentOrbitShowing === "function" && agentOrbitShowing(view);
 
   const run = view.querySelector(".agent-graph-run");
   if (run) {
@@ -8428,7 +8504,7 @@ function paintAgentGraph(view, model) {
     writeAttribute(liveButton, "aria-label", words);
     if (!liveButton.onclick) {
       liveButton.onclick = () => {
-        if (agentOrbitShowing(view)) return;
+        if (typeof agentOrbitShowing === "function" && agentOrbitShowing(view)) return;
         setAgentGraphLive(view, !agentGraphLiveOn());
         void paintBoardView(undefined, { force: true });
       };
@@ -8438,7 +8514,7 @@ function paintAgentGraph(view, model) {
   wireAgentGraphCanvas(view);
   applyAgentGraphZoom(view, { remeasure: false });
   /* 행성계는 이 판이 그린 그 모델을 읽는다 — 서명이 움직인 판에서만 적용한다. */
-  paintAgentOrbit(view, model);
+  if (typeof paintAgentOrbit === "function") paintAgentOrbit(view, model);
   /* 접힌 카드 그림에는 아무것도 쓰지 않는다 (t-9532) — 아래의 격자·레인·띠·노드·빈 문장·
    * 박자·간선·맞춤 모두. 행성계가 기본인 판에서 이것들은 아무도 보지 못할 격자에 쓰였다
    * (실측, 에이전트 12의 판: 같은 판마다 변이 4, 카드 하나가 끝나면 27, 새 에이전트면 37에
@@ -8650,6 +8726,8 @@ async function paintAgentGraphView(
   try {
     wireBoardHead(view);
     if (agentBoardMode === "tasks") primeCoordinatorDesk();
+    const orbitReady = agentBoardMode !== "tasks" && typeof paintAgentOrbit !== "function"
+      ? ensureBoardOrbit() : null;
     const bundle = snapshot ?? await boardCardsAndLedger(ask, "graph");
     const { cards } = bundle;
     /* 이 판의 카드를 지은 그 원장 행. 모델이 `source`에 들고 가므로, 다시 짓는
@@ -8679,6 +8757,8 @@ async function paintAgentGraphView(
       cards,
       query: agentGraphSnapshotQuery(),
     });
+    if (orbitReady) await orbitReady;
+    else if (agentBoardMode !== "tasks" && typeof paintAgentOrbit !== "function") await ensureBoardOrbit();
     /* 그 사이 다른 답의 실패가 판을 멈춰 세웠으면 이 답은 — 더 늦게 떠났어도 —
      * 쓰지 않는다 (t-7288). 멈춘 판을 여는 것은 다시 시도뿐이다(`retryBoardPaint`):
      * 이미 떠나 있던 답의 성공이 복구 카드를 덮으면, 판은 멈춤 깃발을 든 채 그림을

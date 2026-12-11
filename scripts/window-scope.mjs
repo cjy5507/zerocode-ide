@@ -251,6 +251,44 @@ async function loadParsers() {
   }
 }
 
+export async function readWindowScripts(root) {
+  let markup;
+  try {
+    markup = await readFile(join(root, "ui", "index.html"), "utf8");
+  } catch {
+    return { cannot: { message: `${join(root, "ui", "index.html")} cannot be read`, extra: { kind: "index" } } };
+  }
+  const loaded = scriptsOf(markup);
+  if (loaded.some((one) => one.type !== "" && one.type !== "text/javascript")) {
+    return { cannot: { message: "index.html loads a script that is not a classic script, which share one scope", extra: { kind: "unsupported" } } };
+  }
+  const vendored = loaded.map((one) => one.name).filter((name) => name.startsWith("vendor/"));
+  const scripts = [];
+  const seen = new Set();
+  for (const { name } of loaded.filter((one) => !one.name.startsWith("vendor/"))) {
+    seen.add(name);
+    try {
+      scripts.push({ name: `ui/${name}`, text: await readFile(join(root, "ui", name), "utf8") });
+    } catch {
+      return { cannot: { message: `index.html loads ui/${name}, which is not there`, extra: { kind: "missing", file: `ui/${name}` } } };
+    }
+  }
+  if (scripts.length === 0) return { cannot: { message: "index.html loads no window script", extra: { kind: "index" } } };
+  for (let at = 0; at < scripts.length; at += 1) {
+    for (const [, lazy] of scripts[at].text.matchAll(/loadShellScript\(\s*["']\.\/([^"']+)["']/g)) {
+      const name = lazy.split(/[?#]/)[0];
+      if (seen.has(name)) continue;
+      seen.add(name);
+      try {
+        scripts.push({ name: `ui/${name}`, text: await readFile(join(root, "ui", name), "utf8") });
+      } catch {
+        return { cannot: { message: `${scripts[at].name} lazy-loads ui/${name}, which is not there`, extra: { kind: "missing", file: `ui/${name}` } } };
+      }
+    }
+  }
+  return { scripts, vendored };
+}
+
 /* The command: the page under `root`, read and checked, and what it found said
  * on `out`. Answers the exit code. */
 export async function run({
@@ -271,26 +309,9 @@ export async function run({
   const parsers = await loadParsers();
   if (parsers.missing) return cannot(`${parsers.missing} (run \`npm ci\`)`, { kind: "dependency" });
 
-  let markup;
-  try {
-    markup = await readFile(join(root, "ui", "index.html"), "utf8");
-  } catch {
-    return cannot(`${join(root, "ui", "index.html")} cannot be read`, { kind: "index" });
-  }
-  const loaded = scriptsOf(markup);
-  if (loaded.some((one) => one.type !== "" && one.type !== "text/javascript")) {
-    return cannot("index.html loads a script that is not a classic script, which share one scope", { kind: "unsupported" });
-  }
-  const vendored = loaded.map((one) => one.name).filter((name) => name.startsWith("vendor/"));
-  const scripts = [];
-  for (const { name } of loaded.filter((one) => !one.name.startsWith("vendor/"))) {
-    try {
-      scripts.push({ name: `ui/${name}`, text: await readFile(join(root, "ui", name), "utf8") });
-    } catch {
-      return cannot(`index.html loads ui/${name}, which is not there`, { kind: "missing", file: `ui/${name}` });
-    }
-  }
-  if (scripts.length === 0) return cannot("index.html loads no window script", { kind: "index" });
+  const read = await readWindowScripts(root);
+  if (read.cannot) return cannot(read.cannot.message, read.cannot.extra);
+  const { scripts, vendored } = read;
 
   const result = checkWindowScope({ scripts, vendored, notOwned, ...parsers });
   if (result.error) {

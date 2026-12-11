@@ -140,7 +140,7 @@ function agentGraphLiveOn() {
  * 채로 그 까닭을 말한다(`paintAgentGraph`). 켜 둔 손잡이는 그대로다: 카드로 돌아온 판에서
  * 지도는 조용한 기준선으로 다시 선다. */
 function agentGraphLiveDrawn(view) {
-  return agentGraphLive && !agentOrbitShowing(view);
+  return agentGraphLive && !(typeof agentOrbitShowing === "function" && agentOrbitShowing(view));
 }
 
 /* 맥박이 **도는가**. 숨긴 판에서는 돌지 않는다 — 보이지 않는 그림의 애니메이션은
@@ -667,7 +667,7 @@ function agentGraphLiveTuning() {
  * 묻는 쪽은 본창·팝아웃·복제된 판을 모두 같은 규칙으로 답한다. */
 function agentGraphLiveViews() {
   return [...document.querySelectorAll(".agent-board")]
-    .filter((view) => agentGraphViewStands(view) && !agentOrbitShowing(view));
+    .filter((view) => agentGraphViewStands(view) && !(typeof agentOrbitShowing === "function" && agentOrbitShowing(view)));
 }
 
 /* 판 한 장이 관계 그림으로 서서 숨지 않았는가 — 제 자신이나 품은 자리가 `hidden`이면
