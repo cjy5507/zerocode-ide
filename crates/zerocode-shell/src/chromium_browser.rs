@@ -94,6 +94,9 @@ static EXIT_PENDING: AtomicBool = AtomicBool::new(false);
 static LOADED: AtomicBool = AtomicBool::new(false);
 static NEXT_DEVTOOLS_ID: AtomicI32 = AtomicI32::new(1);
 static OPEN_BROWSERS: AtomicUsize = AtomicUsize::new(0);
+/// Pane births CEF was asked for and has not handed over yet
+/// (`on_after_created`), t-175865.
+static BIRTHS: AtomicUsize = AtomicUsize::new(0);
 static PUMP: OnceLock<Arc<PumpScheduler>> = OnceLock::new();
 static LIVE_PANES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -242,10 +245,7 @@ impl PumpScheduler {
         loop {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             while !state.stopped && state.deadline.is_none() {
-                if !INITIALIZED.load(Ordering::Acquire)
-                    || (OPEN_BROWSERS.load(Ordering::Acquire) == 0
-                        && !EXIT_PENDING.load(Ordering::Acquire))
-                {
+                if !INITIALIZED.load(Ordering::Acquire) || !keeps_pumping() {
                     state = self
                         .wake
                         .wait(state)
@@ -259,8 +259,7 @@ impl PumpScheduler {
                 state = next;
                 if state.deadline.is_none()
                     && INITIALIZED.load(Ordering::Acquire)
-                    && (OPEN_BROWSERS.load(Ordering::Acquire) > 0
-                        || EXIT_PENDING.load(Ordering::Acquire))
+                    && keeps_pumping()
                 {
                     break;
                 }
@@ -313,6 +312,33 @@ impl PumpScheduler {
         state.deadline = None;
         self.wake.notify_all();
     }
+}
+
+/// Whether the pump runs every 15 ms on its own, or sleeps until CEF asks
+/// for work. It runs while a browser is open or being born (t-175865): CEF's
+/// own pump ends a turn after 10 ms whatever work is left and does not ask
+/// again, so a birth begun with no browser open stood still until the next
+/// birth woke the pump. With nothing open and nothing being born it sleeps,
+/// as 185928bf3 made it.
+fn keeps_pumping() -> bool {
+    pumps_unasked(
+        || OPEN_BROWSERS.load(Ordering::Acquire),
+        || BIRTHS.load(Ordering::Acquire),
+        || EXIT_PENDING.load(Ordering::Acquire),
+    )
+}
+
+/// [`keeps_pumping`] on its three reads, births first (t-176431).
+/// `on_after_created` raises the open count and only then lowers the birth
+/// count, so a birth read as gone was already counted open when the open
+/// count is read after it. Read the other way round, the handover can fall
+/// between the two reads, both read 0, and the pump sleeps with a browser open.
+fn pumps_unasked(
+    open_browsers: impl FnOnce() -> usize,
+    births: impl FnOnce() -> usize,
+    exit_pending: impl FnOnce() -> bool,
+) -> bool {
+    births() > 0 || open_browsers() > 0 || exit_pending()
 }
 
 wrap_browser_process_handler! {
@@ -843,10 +869,10 @@ impl BrowserPane {
             };
             let seen = look(&pane);
             pane.fail_pending("Chromium pane was closed");
-            pane.browser
-                .host()
-                .ok_or_else(|| "Chromium browser host is unavailable".to_string())?
-                .close_browser(1);
+            take_down(&mut Going {
+                app: &pane.app,
+                browser: &pane.browser,
+            })?;
             Ok(seen)
         })
     }
@@ -870,6 +896,56 @@ impl BrowserPane {
             })
         })
     }
+}
+
+/// The native moves that take a Chromium pane down (t-175865); the tests
+/// stand a fake here to pin their order ([`take_down`]).
+trait TakeDown {
+    /// Give the keyboard back to the window, if the pane's view holds it.
+    fn hand_keys_back(&mut self);
+    /// Hide the pane's view.
+    fn hide(&mut self) -> Result<(), String>;
+    /// Ask Chromium to close the browser.
+    fn close(&mut self) -> Result<(), String>;
+}
+
+/// A pane's browser on its way down, and the app whose window takes the keys
+/// back.
+struct Going<'a> {
+    app: &'a AppHandle,
+    browser: &'a Browser,
+}
+
+impl TakeDown for Going<'_> {
+    fn hand_keys_back(&mut self) {
+        return_keys(self.app, self.browser);
+    }
+
+    fn hide(&mut self) -> Result<(), String> {
+        set_browser_hidden(self.browser, true)
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.browser
+            .host()
+            .ok_or_else(|| "Chromium browser host is unavailable".to_string())?
+            .close_browser(1);
+        Ok(())
+    }
+}
+
+/// Hides a pane, then asks Chromium to close it (t-175865). Chromium can
+/// take minutes over the close of a pane whose birth failed — on 2026-12-12
+/// one closed at its document's timeout heard its close 8 min 41 s later —
+/// and until the close comes (`do_close` takes the view away) the view stands
+/// where it was born, white, over whatever the window shows there. A view
+/// that is already gone does not hold the close back. A view that holds the
+/// keyboard gives it back to the window before it goes out of sight, as
+/// `BrowserPane::hide` asks before it hides (t-176431).
+fn take_down(pane: &mut impl TakeDown) -> Result<(), String> {
+    pane.hand_keys_back();
+    let _ = pane.hide();
+    pane.close()
 }
 
 fn zoom_level(factor: f64) -> Result<f64, String> {
@@ -1323,24 +1399,45 @@ impl NativePane {
     }
 
     fn set_hidden(&self, hidden: bool) -> Result<(), String> {
-        let view = self.native_view()?;
-        unsafe {
-            let _: () = objc2::msg_send![view, setHidden: hidden];
-        }
-        Ok(())
+        set_browser_hidden(&self.browser, hidden)
     }
 
     fn native_view(&self) -> Result<*mut objc2::runtime::AnyObject, String> {
-        let handle = self
-            .browser
-            .host()
-            .ok_or_else(|| "Chromium browser host is unavailable".to_string())?
-            .window_handle();
-        if handle.is_null() {
-            Err("Chromium NSView is unavailable".to_string())
-        } else {
-            Ok(handle.cast())
-        }
+        browser_view(&self.browser)
+    }
+}
+
+/// A browser's NSView, while Chromium has one.
+fn browser_view(browser: &Browser) -> Result<*mut objc2::runtime::AnyObject, String> {
+    let handle = browser
+        .host()
+        .ok_or_else(|| "Chromium browser host is unavailable".to_string())?
+        .window_handle();
+    if handle.is_null() {
+        Err("Chromium NSView is unavailable".to_string())
+    } else {
+        Ok(handle.cast())
+    }
+}
+
+fn set_browser_hidden(browser: &Browser, hidden: bool) -> Result<(), String> {
+    let view = browser_view(browser)?;
+    // SAFETY: CEF calls and runs pane operations on its UI thread, which is
+    // the main thread, and a live browser's view is live.
+    unsafe {
+        let _: () = objc2::msg_send![view, setHidden: hidden];
+    }
+    Ok(())
+}
+
+/// Gives the keyboard back to the window when the browser's view holds it:
+/// keys left with a view that goes reach nothing until the next click.
+fn return_keys(app: &AppHandle, browser: &Browser) {
+    let owned = browser_view(browser).is_ok_and(|view| unsafe {
+        crate::browser_runtime::browser_view_owns_first_responder(view)
+    });
+    if owned && let Some(main) = app.get_webview("main") {
+        let _ = main.set_focus();
     }
 }
 
@@ -1777,6 +1874,26 @@ struct PendingPaneCreation {
     options: CreatePane,
     ready: std::sync::mpsc::Sender<Result<Option<Sight>, String>>,
     created: std::sync::mpsc::Sender<Result<BrowserPane, String>>,
+    birth: Birth,
+}
+
+/// One pane birth CEF was asked for, counted in [`BIRTHS`] while it lasts
+/// (t-176431). Its `PendingPaneCreation` holds it: `on_after_created` lets it
+/// go once the browser is counted open, and it goes with the client when CEF
+/// refuses the birth or lets the client go without `on_after_created`.
+struct Birth;
+
+impl Birth {
+    fn begin() -> Self {
+        BIRTHS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Birth {
+    fn drop(&mut self) {
+        BIRTHS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Starts a pane's birth, and says what Chromium will see of the pane as it is
@@ -1838,6 +1955,7 @@ fn begin_create_pane(
             options,
             ready,
             created,
+            birth: Birth::begin(),
         }))),
         popup_birth: Rc::new(RefCell::new(None)),
         popups: Rc::new(RefCell::new(HashMap::new())),
@@ -2433,15 +2551,15 @@ wrap_life_span_handler! {
                 if let Some(host) = browser.host() { host.close_browser(1); }
                 return;
             };
+            // Counted open above, so the birth goes only now (`pumps_unasked`).
+            drop(pending.birth);
             let result = if EXIT_PENDING.load(Ordering::Acquire) {
                 Err("Chromium is shutting down".to_string())
             } else {
                 finish_create_pane(pending.options, pending.ready, browser.clone())
             };
-            if result.is_err()
-                && let Some(host) = browser.host()
-            {
-                host.close_browser(1);
+            if result.is_err() {
+                let _ = take_down(&mut Going { app: &self.inner.app, browser });
             }
             if let Err(std::sync::mpsc::SendError(Ok(pane))) = pending.created.send(result) {
                 let _ = pane.close();
@@ -2465,12 +2583,7 @@ wrap_life_span_handler! {
                 pane.fail_pending("Chromium pane was closed by its page");
                 // As the window's own close does through `hide`: the keys go back
                 // to the window, or they reach nothing until the next click.
-                let owned = pane.native_view().is_ok_and(|view| unsafe {
-                    crate::browser_runtime::browser_view_owns_first_responder(view)
-                });
-                if owned && let Some(main) = self.inner.app.get_webview("main") {
-                    let _ = main.set_focus();
-                }
+                return_keys(&self.inner.app, &pane.browser);
                 crate::cmd::browser::pane_closed_by_its_page(&self.inner.app, &self.inner.label);
             }
             // Detaching destroys the CEF host view; do it after DoClose unwinds.
@@ -2926,6 +3039,130 @@ mod tests {
                 && words.get(12..) == Some(&["MB"][..]),
             "the swap is not whole MB: {line}"
         );
+    }
+
+    /// A fake engine that writes down each native move a take-down makes.
+    #[derive(Default)]
+    struct Down {
+        moves: Vec<&'static str>,
+        no_view: bool,
+        holds_keys: bool,
+    }
+
+    impl TakeDown for Down {
+        fn hand_keys_back(&mut self) {
+            if self.holds_keys {
+                self.moves.push("keys");
+            }
+        }
+
+        fn hide(&mut self) -> Result<(), String> {
+            self.moves.push("hide");
+            if self.no_view {
+                return Err("Chromium NSView is unavailable".to_string());
+            }
+            Ok(())
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.moves.push("close");
+            Ok(())
+        }
+    }
+
+    /// A pane goes out of sight before Chromium is asked to close it
+    /// (t-175865). A failed birth — its document's answers never came, or it
+    /// came after its profile ran out of time — is closed at once, but on
+    /// 2026-12-12 a pane closed at its document's timeout heard its close
+    /// 8 min 41 s later, and its view stood where it was born until then: a
+    /// white square over the person's terminal. A view already gone does not
+    /// hold the close back.
+    #[test]
+    fn a_pane_goes_out_of_sight_before_chromium_is_asked_to_close_it() {
+        let mut pane = Down::default();
+        take_down(&mut pane).unwrap();
+        assert_eq!(pane.moves, ["hide", "close"]);
+
+        let mut gone = Down {
+            no_view: true,
+            ..Down::default()
+        };
+        take_down(&mut gone).unwrap();
+        assert_eq!(gone.moves, ["hide", "close"]);
+    }
+
+    /// A pane taken down while its view holds the keyboard gives it back to
+    /// the window before the view goes out of sight (t-176431), as the
+    /// window's own hide and a page's close do. Without it a visible pane
+    /// whose birth failed while it held the keys took them out of sight with
+    /// it, and they reached nothing until the next click. A pane without the
+    /// keys leaves them where they are (the test above).
+    #[test]
+    fn a_pane_taken_down_with_the_keys_gives_them_back_before_it_goes_out_of_sight() {
+        let mut pane = Down {
+            holds_keys: true,
+            ..Down::default()
+        };
+        take_down(&mut pane).unwrap();
+        assert_eq!(pane.moves, ["keys", "hide", "close"]);
+    }
+
+    /// The pump runs on its own while a pane is being born, not only while a
+    /// browser is open (t-175865). With no browser open it slept until CEF
+    /// asked for work, and CEF's own pump ends a turn after 10 ms whatever
+    /// work is left (libcef `MessagePumpExternal`) without asking again. On
+    /// 2026-12-12 two panes heard their close in the very second the next
+    /// pane's birth woke the pump (00:59:17 · 01:03:02), and that birth then
+    /// timed out itself.
+    #[test]
+    fn a_birth_under_way_keeps_the_pump_running_with_no_browser_open() {
+        assert!(pumps_unasked(|| 0, || 1, || false));
+        assert!(pumps_unasked(|| 1, || 0, || false));
+        assert!(pumps_unasked(|| 0, || 0, || true));
+        assert!(!pumps_unasked(|| 0, || 0, || false));
+    }
+
+    /// A birth stops counting when it goes, whichever way it goes
+    /// (t-176431): let go in `on_after_created`, or with its client when CEF
+    /// refuses the birth or lets the client go without `on_after_created`.
+    /// Counted down by hand at the first two only, such a client left the
+    /// count at 1 and the pump turning every 15 ms with nothing open.
+    #[test]
+    fn a_birth_stops_counting_when_it_goes() {
+        let before = BIRTHS.load(Ordering::Acquire);
+        let birth = Birth::begin();
+        assert_eq!(BIRTHS.load(Ordering::Acquire), before + 1);
+        drop(birth);
+        assert_eq!(BIRTHS.load(Ordering::Acquire), before);
+    }
+
+    /// A birth handed over to the open browsers between the pump's reads
+    /// keeps the pump running (t-176431). `on_after_created` raises the open
+    /// count and only then lowers the birth count; a pump that read the open
+    /// count before the raise and the birth count after the fall read 0 and
+    /// 0, and slept with a browser open until the pane's 10 s timeout. Two
+    /// threads cannot be made to meet there on call, so this lays the
+    /// handover before each read in turn.
+    #[test]
+    fn a_birth_handed_over_between_the_pumps_reads_keeps_it_running() {
+        for at in 0..3 {
+            let (open, births, reads) = (
+                std::cell::Cell::new(0),
+                std::cell::Cell::new(1),
+                std::cell::Cell::new(0),
+            );
+            let read = |count: &std::cell::Cell<usize>| {
+                if reads.replace(reads.get() + 1) == at {
+                    open.set(1);
+                    births.set(0);
+                }
+                count.get()
+            };
+            assert!(
+                pumps_unasked(|| read(&open), || read(&births), || false),
+                "the handover fell before read {at}"
+            );
+        }
     }
 
     /// A birth that stood but took longer than two seconds writes one line on
