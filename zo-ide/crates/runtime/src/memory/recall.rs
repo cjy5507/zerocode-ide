@@ -7,6 +7,10 @@ use std::time::SystemTime;
 
 use core_types::text::truncate_on_char_boundary;
 use core_types::{MemoryEntry, MemoryHit, MemoryRetriever};
+use zerocode_core::second_brain_related::{
+    PROJECT_MATCH_BOOST_DEN, PROJECT_MATCH_BOOST_NUM, active_project_from_cwd,
+    normalized_project_name, project_allowed_for_active,
+};
 use zerocode_core::second_brain_search::NEIGHBOR_RULE;
 
 use crate::memory::MemoryModelTag;
@@ -445,10 +449,8 @@ impl IndexedCorpusPage {
 
     /// The same page, carrying the project it belongs to.
     #[must_use]
-    pub fn project(mut self, project: Option<String>) -> Self {
-        self.project = project
-            .map(|value| value.trim().to_lowercase())
-            .filter(|value| !value.is_empty());
+    pub fn project(mut self, project: Option<&str>) -> Self {
+        self.project = project.and_then(normalized_project_name);
         self
     }
 
@@ -574,9 +576,7 @@ impl LexicalMemoryRetriever {
     /// its pages and suppresses unsolicited foreign-project pages.
     #[must_use]
     pub fn with_active_project(mut self, active_project: Option<&str>) -> Self {
-        self.active_project = active_project
-            .map(|value| value.trim().to_lowercase())
-            .filter(|value| !value.is_empty());
+        self.active_project = active_project.and_then(normalized_project_name);
         self
     }
 
@@ -658,7 +658,11 @@ impl LexicalMemoryRetriever {
 
     fn corpus_slug_allowed(&self, slug: &str, query_lower: &str) -> bool {
         self.corpus_page(slug).is_none_or(|page| {
-            page_allowed_for_active_project(page, self.active_project.as_deref(), query_lower)
+            project_allowed_for_active(
+                page.page_project(),
+                self.active_project.as_deref(),
+                query_lower,
+            )
         })
     }
 
@@ -1323,7 +1327,8 @@ impl LexicalMemoryRetriever {
             return lexical;
         };
         if active == page_project {
-            lexical.saturating_mul(PROJECT_MATCH_BOOST_NUM) / PROJECT_MATCH_BOOST_DEN
+            lexical.saturating_mul(i64::from(PROJECT_MATCH_BOOST_NUM))
+                / i64::from(PROJECT_MATCH_BOOST_DEN)
         } else {
             lexical
         }
@@ -1334,7 +1339,11 @@ impl LexicalMemoryRetriever {
             .iter()
             .map(Arc::as_ref)
             .filter(|page| {
-                page_allowed_for_active_project(page, self.active_project.as_deref(), query_lower)
+                project_allowed_for_active(
+                    page.page_project(),
+                    self.active_project.as_deref(),
+                    query_lower,
+                )
             })
             .collect()
     }
@@ -1567,62 +1576,6 @@ impl<'a> QueryRarity<'a> {
         // what the graph admits at a fraction of a seed.
         Some(milli_points(score).max(GRAPH_SCORE_SCALE))
     }
-}
-
-/// Small 1.15x active-project lexical tie-breaker so active-project pages
-/// outrank equally relevant untagged pages without overriding stronger
-/// lexical matches (not benchmark-tuned).
-const PROJECT_MATCH_BOOST_NUM: i64 = 115;
-const PROJECT_MATCH_BOOST_DEN: i64 = 100;
-
-/// Generic scratch directory names excluded from vault project scoping
-/// even if someone initializes a throwaway git repository inside them.
-const IGNORED_PROJECT_DIR_NAMES: &[&str] = &["tmp", "temp"];
-
-fn active_project_from_cwd(cwd: &Path) -> Option<String> {
-    let checkout = zerocode_core::git_dir::owning_checkout_of(cwd)?;
-    let name = checkout.file_name()?.to_str()?.trim().to_lowercase();
-    (!name.is_empty() && !IGNORED_PROJECT_DIR_NAMES.contains(&name.as_str())).then_some(name)
-}
-
-fn page_allowed_for_active_project(
-    page: &IndexedCorpusPage,
-    active_project: Option<&str>,
-    query_lower: &str,
-) -> bool {
-    let (Some(active), Some(page_project)) = (active_project, page.page_project()) else {
-        return true;
-    };
-    page_project == active || query_mentions_project(query_lower, page_project)
-}
-
-fn is_ascii_ident(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'
-}
-
-fn query_mentions_project(query_lower: &str, project: &str) -> bool {
-    if project.is_empty() {
-        return false;
-    }
-    let first_cjk = project.chars().next().is_some_and(is_cjk);
-    let last_cjk = project.chars().next_back().is_some_and(is_cjk);
-    query_lower.match_indices(project).any(|(start, _)| {
-        let left = query_lower[..start].chars().next_back();
-        let right = query_lower[start + project.len()..].chars().next();
-        let left_ok = left.is_none_or(|ch| {
-            if first_cjk {
-                !is_cjk(ch)
-            } else {
-                !is_ascii_ident(ch) && (!ch.is_alphanumeric() || is_cjk(ch))
-            }
-        });
-        let right_ok = if last_cjk {
-            true
-        } else {
-            right.is_none_or(|ch| !is_ascii_ident(ch) && (!ch.is_alphanumeric() || is_cjk(ch)))
-        };
-        left_ok && right_ok
-    })
 }
 
 fn length_of(entry: &IndexedMemoryEntry) -> f64 {
@@ -5063,7 +5016,7 @@ mod tests {
                             })
                             .collect(),
                     )
-                    .project(page.project.map(ToOwned::to_owned)),
+                    .project(page.project),
                 )
             })
             .collect();

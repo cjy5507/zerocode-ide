@@ -228,6 +228,10 @@ pub struct GraphNode {
     pub in_links: u32,
     /// The `source:` frontmatter value, verbatim, when a page carries one.
     pub source: Option<String>,
+    /// Normalized `project:` frontmatter value, when a page belongs to one
+    /// repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// First readable body paragraph, with Markdown decoration removed.
     pub excerpt: String,
     /// First directory below `wiki/`, or empty for a page at its root.
@@ -311,6 +315,7 @@ pub(crate) struct PageFacts {
     pub(crate) title: String,
     pub(crate) tags: Vec<String>,
     source: Option<String>,
+    pub(crate) project: Option<String>,
     /// The `ingested_at:` frontmatter value is there. The value itself is not
     /// a fact the picture uses; whether the protocol's key was written is.
     ingested_at: bool,
@@ -670,6 +675,9 @@ pub(crate) fn parse_page(text: &str, stem: &str, link_bound: usize) -> PageFacts
         .map(|held| unquote(held.trim()))
         .filter(|held| !held.is_empty())
         .map(str::to_string);
+    let project = fields
+        .get(crate::second_brain_related::PROJECT_FIELD)
+        .and_then(|held| crate::second_brain_related::normalized_project(held));
     let ingested_at = fields
         .get("ingested_at")
         .is_some_and(|held| !unquote(held.trim()).trim().is_empty());
@@ -717,6 +725,7 @@ pub(crate) fn parse_page(text: &str, stem: &str, link_bound: usize) -> PageFacts
         title,
         tags,
         source,
+        project,
         ingested_at,
         page_type,
         raw_mentions,
@@ -1122,6 +1131,7 @@ fn assemble(found: &[FoundPage], cache: &HashMap<String, CacheEntry>, sources: b
             out_links: 0,
             in_links: 0,
             source: facts.and_then(|held| held.source.clone()),
+            project: facts.and_then(|held| held.project.clone()),
             excerpt: facts.map(|held| held.excerpt.clone()).unwrap_or_default(),
             folder: page_folder(&page.id),
         });
@@ -1180,6 +1190,7 @@ fn assemble(found: &[FoundPage], cache: &HashMap<String, CacheEntry>, sources: b
             out_links: 0,
             in_links: 0,
             source: None,
+            project: None,
             excerpt: String::new(),
             folder: String::new(),
         });
@@ -1201,6 +1212,7 @@ fn assemble(found: &[FoundPage], cache: &HashMap<String, CacheEntry>, sources: b
             out_links: 0,
             in_links: 0,
             source: Some(source.clone()),
+            project: None,
             excerpt: String::new(),
             folder: String::new(),
         });
@@ -2212,5 +2224,34 @@ mod tests {
         assert_eq!(typed["page_type"], "concept");
         let plain = serde_json::to_value(node(&graph, "wiki/plain.md")).unwrap();
         assert!(plain.get("page_type").is_none(), "{plain}");
+    }
+
+    #[test]
+    fn a_page_s_project_key_is_normalized_and_preserved_across_cache_reuse() {
+        let root = vault(&[
+            ("scoped.md", "---\nproject: \" Alpha-App \"\n---\nScoped.\n"),
+            ("empty.md", "---\nproject: \"\"\n---\nBlank.\n"),
+            ("plain.md", "Cross-project note.\n"),
+        ]);
+        let mut cache = GraphCache::new();
+        let first = cache.scan(root.path(), false);
+        assert_eq!(
+            node(&first, "wiki/scoped.md").project.as_deref(),
+            Some("alpha-app")
+        );
+        assert_eq!(node(&first, "wiki/empty.md").project, None);
+        assert_eq!(node(&first, "wiki/plain.md").project, None);
+
+        let scoped_wire = serde_json::to_value(node(&first, "wiki/scoped.md")).unwrap();
+        assert_eq!(scoped_wire["project"], "alpha-app");
+        let plain_wire = serde_json::to_value(node(&first, "wiki/plain.md")).unwrap();
+        assert!(plain_wire.get("project").is_none(), "{plain_wire}");
+
+        let second = cache.scan(root.path(), false);
+        assert_eq!(second.reparsed, 0);
+        assert_eq!(
+            node(&second, "wiki/scoped.md").project.as_deref(),
+            Some("alpha-app")
+        );
     }
 }

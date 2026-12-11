@@ -37,6 +37,10 @@ For each source not already represented in `wiki/log.md` or a page's
    - `overview` — the vault's one-page map, `wiki/overview.md` and no other;
    - `synthesis` — an answer drawn from two or more pages.
 
+   Add optional `project: <repo-folder-name>` when a page belongs only to one
+   repository so other workspaces do not pull it in unsolicited; omit
+   `project` for cross-project general knowledge.
+
    State a real relation as a frontmatter key whose value is one or more
    wikilinks — for example `implements: [[wiki/adr/003]]`:
    - `related` — same topic, no stronger claim;

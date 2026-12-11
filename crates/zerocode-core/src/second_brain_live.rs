@@ -963,6 +963,7 @@ mod tests {
             out_links: 0,
             in_links: 0,
             source: None,
+            project: None,
             excerpt: String::new(),
             folder: id
                 .strip_prefix("wiki/")

@@ -626,6 +626,19 @@ pub trait PromptKnowledge: Send + Sync {
     /// did not know one — the recall trace names it so the graph can say which
     /// pane a page was shown to.
     fn related_block(&self, session_key: &str, pane_key: &str, prompt: &str) -> Option<String>;
+
+    /// Project-scoped variant of [`Self::related_block`] carrying the pane's
+    /// actual working directory (`cwd`), when known.
+    fn related_block_in(
+        &self,
+        session_key: &str,
+        pane_key: &str,
+        prompt: &str,
+        cwd: Option<&Path>,
+    ) -> Option<String> {
+        let _ = cwd;
+        self.related_block(session_key, pane_key, prompt)
+    }
 }
 
 /// The most a hook script waits for this bridge's reply: its `curl
@@ -1895,8 +1908,9 @@ async fn answer_hook(
             (Some(source), Some(submission)) => {
                 let words = submission.recall_words?;
                 let pane = pane_key.clone();
+                let cwd = submission.cwd;
                 tokio::task::spawn_blocking(move || {
-                    source.related_block(&submission.session_key, &pane, &words)
+                    source.related_block_in(&submission.session_key, &pane, &words, cwd.as_deref())
                 })
                 .await
                 .ok()
