@@ -1,9 +1,5 @@
 #[cfg(target_os = "macos")]
-use std::env;
-#[cfg(target_os = "macos")]
 use std::fs;
-#[cfg(target_os = "macos")]
-use std::os::unix::fs::PermissionsExt;
 #[cfg(any(target_os = "macos", not(unix)))]
 use std::path::Path;
 #[cfg(target_os = "macos")]
@@ -11,59 +7,26 @@ use std::path::PathBuf;
 #[cfg(any(target_os = "macos", not(unix)))]
 use std::process::Command;
 
+/// The fixture needs Python 3.11+ (`hashlib.file_digest`) started by an
+/// absolute path, so that `sys.orig_argv[0]` names the image it runs.
 #[cfg(target_os = "macos")]
 fn resolve_python3() -> PathBuf {
-    const PROBE: &str = concat!(
-        "import hashlib, pathlib, sys; ",
-        "orig = getattr(sys, 'orig_argv', None); ",
-        "assert isinstance(orig, list) and orig and isinstance(orig[0], str) ",
-        "and pathlib.Path(orig[0]).is_absolute() and hasattr(hashlib, 'file_digest')",
-    );
-
-    let mut candidates = Vec::new();
-    let cwd = env::current_dir().ok();
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            let candidate = if dir.is_absolute() {
-                dir.join("python3")
-            } else if let Some(base) = cwd.as_ref() {
-                base.join(dir).join("python3")
-            } else {
-                continue;
-            };
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
-            }
-        }
-    }
-    for fallback in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"] {
-        let candidate = PathBuf::from(fallback);
-        if !candidates.contains(&candidate) {
-            candidates.push(candidate);
-        }
-    }
-
-    let mut tried = Vec::new();
-    for candidate in candidates {
-        let is_executable = fs::metadata(&candidate)
-            .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
-            .unwrap_or(false);
-        if !is_executable {
-            continue;
-        }
-        let probe = Command::new(&candidate)
-            .args(["-I", "-S", "-B", "-c", PROBE])
-            .output();
-        if matches!(probe, Ok(output) if output.status.success()) {
-            return candidate;
-        }
-        tried.push(candidate.display().to_string());
-    }
-
-    panic!(
-        "no Python 3.11+ interpreter with an absolute orig_argv[0] found on PATH (tried: {})",
-        tried.join(", ")
-    );
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("python3"))
+        .filter(|path| path.is_absolute() && path.is_file())
+        .find(|path| {
+            Command::new(path)
+                .args([
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    "import sys; sys.exit(sys.version_info < (3, 11))",
+                ])
+                .output()
+                .is_ok_and(|output| output.status.success())
+        })
+        .expect("no python3 of 3.11 or later on PATH")
 }
 
 #[cfg(any(target_os = "macos", not(unix)))]
@@ -95,11 +58,6 @@ fn invoke(options: &[String], root: &Path) -> std::process::Output {
 #[cfg(target_os = "macos")]
 fn real_python_uses_retained_launcher_bytes_and_declared_standard_library() {
     let python3 = resolve_python3();
-    assert!(
-        python3.is_absolute(),
-        "resolved python3 must be an absolute path: {}",
-        python3.display()
-    );
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let launcher = root.join("launcher.py");
