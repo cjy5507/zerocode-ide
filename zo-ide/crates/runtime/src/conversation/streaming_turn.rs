@@ -684,18 +684,17 @@ where
                 EMPTY_STREAM_RETRY_REMINDER_PREFIX,
                 Some(reminder),
             );
-            let immediate_stepdown = stop_reason.is_some_and(|r| {
-                is_truncation_stop_reason(r) || is_malformed_tool_call_stop_reason(r)
-            });
-            if *empty_recovery_attempted {
-                self.empty_retry_effort_cap = Some(::api::EffortLevel::Low);
-            } else if immediate_stepdown {
-                self.empty_retry_effort_cap = Some(if *empty_retries == 1 {
-                    ::api::EffortLevel::Medium
-                } else {
-                    ::api::EffortLevel::Low
+            // Two-tier Gemini models (low/high only, e.g. gemini-4-neon) map Medium
+            // back to thinkingLevel="high"; premature EOF (stop_reason == None),
+            // truncation, and malformed tool calls therefore drop straight to Low on
+            // the first retry, and other empty answers reach Low by attempt 3.
+            let immediate_low = stop_reason.is_none()
+                || stop_reason.is_some_and(|r| {
+                    is_truncation_stop_reason(r) || is_malformed_tool_call_stop_reason(r)
                 });
-            } else if *empty_retries >= 2 {
+            if *empty_recovery_attempted || immediate_low || *empty_retries >= 2 {
+                self.empty_retry_effort_cap = Some(::api::EffortLevel::Low);
+            } else {
                 self.empty_retry_effort_cap = Some(::api::EffortLevel::Medium);
             }
             return EmptyAssistantAction::Retry;

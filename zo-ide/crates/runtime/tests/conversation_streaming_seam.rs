@@ -2370,8 +2370,8 @@ async fn malformed_function_call_empty_turn_surfaces_reason_and_steps_down_effor
     assert_eq!(
         requests[1].effort_step,
         Some(runtime::EffortStep {
-            effort: api::EffortLevel::Medium,
-            band_ceiling: Some(api::EffortLevel::Medium),
+            effort: api::EffortLevel::Low,
+            band_ceiling: Some(api::EffortLevel::Low),
         })
     );
     assert!(last_message_is_repair_reminder(&requests[1]));
@@ -2470,12 +2470,18 @@ async fn thought_only_empty_turn_steps_down_effort_from_third_attempt() {
     let requests = client.requests.lock().expect("requests");
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0].effort_step, None);
-    assert_eq!(requests[1].effort_step, None);
     assert_eq!(
-        requests[2].effort_step,
+        requests[1].effort_step,
         Some(runtime::EffortStep {
             effort: api::EffortLevel::Medium,
             band_ceiling: Some(api::EffortLevel::Medium),
+        })
+    );
+    assert_eq!(
+        requests[2].effort_step,
+        Some(runtime::EffortStep {
+            effort: api::EffortLevel::Low,
+            band_ceiling: Some(api::EffortLevel::Low),
         })
     );
     assert_eq!(
