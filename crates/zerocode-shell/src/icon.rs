@@ -47,6 +47,8 @@ const ICON_PIXELS: u32 = 64;
 const MAX_ICON_BYTES: usize = 256 * 1024;
 const MAX_MEMORY_ENTRIES: usize = 64;
 pub(crate) const CACHE_DIR_NAME: &str = "agent-icons";
+/// Kept as `.png` so existing `<domain>.png` cache files remain valid.
+/// The actual format is always detected from leading magic bytes on read.
 const ICON_FILE_EXTENSION: &str = "png";
 
 /// A domain we will put in a URL and in a filename.
@@ -84,17 +86,31 @@ fn cache_file(cache_root: &Path, domain: &str) -> PathBuf {
 
 /// The bytes as a `data:` URL, which is what the CSP already admits for the
 /// image viewer.
-fn as_data_uri(bytes: &[u8]) -> String {
+fn as_data_uri(bytes: &[u8], mime: &str) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    format!("data:image/png;base64,{encoded}")
+    format!("data:{mime};base64,{encoded}")
 }
 
-/// Is this actually a PNG? The service answers 200 with an HTML error page
-/// when it is unhappy, and a cache full of error pages is a cache that never
-/// heals — every later read would find a file and hand the webview a broken
-/// image instead of the letter tile that at least says which agent it is.
-fn looks_like_png(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
+/// Detect the image MIME type from leading magic bytes.
+///
+/// The service answers 200 with an HTML error page when it is unhappy, and a
+/// cache full of error pages is a cache that never heals — every later read
+/// would find a file and hand the webview a broken image instead of the letter
+/// tile that at least says which agent it is.
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        Some("image/x-icon")
+    } else {
+        None
+    }
 }
 
 /// Ask the vendor's favicon for a mark, following redirects.
@@ -114,14 +130,14 @@ fn fetch(domain: &str) -> Option<Vec<u8>> {
         .ok()?;
     if !output.status.success()
         || output.stdout.len() > MAX_ICON_BYTES
-        || !looks_like_png(&output.stdout)
+        || image_mime(&output.stdout).is_none()
     {
         return None;
     }
     Some(output.stdout)
 }
 
-fn cached_png(path: &Path) -> Option<Vec<u8>> {
+fn cached_icon(path: &Path) -> Option<(Vec<u8>, &'static str)> {
     let file = std::fs::File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     if size > MAX_ICON_BYTES as u64 {
@@ -132,7 +148,36 @@ fn cached_png(path: &Path) -> Option<Vec<u8>> {
     file.take(MAX_ICON_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    (bytes.len() <= MAX_ICON_BYTES && looks_like_png(&bytes)).then_some(bytes)
+    if bytes.len() > MAX_ICON_BYTES {
+        return None;
+    }
+    let mime = image_mime(&bytes)?;
+    Some((bytes, mime))
+}
+
+fn agent_icon_with_fetch(
+    cache_root: &Path,
+    domain: &str,
+    fetch_icon: impl FnOnce(&str) -> Option<Vec<u8>>,
+) -> Option<String> {
+    let domain = tidy_domain(domain)?;
+    let file = cache_file(cache_root, &domain);
+    if let Some((held, mime)) = cached_icon(&file) {
+        return Some(as_data_uri(&held, mime));
+    }
+    let fetched = fetch_icon(&domain)?;
+    if fetched.len() > MAX_ICON_BYTES {
+        return None;
+    }
+    let mime = image_mime(&fetched)?;
+    // Written after the answer is known good, and a write that fails does not
+    // fail the call: the mark is already in hand, and the next window will try
+    // the network again.
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&file, &fetched);
+    Some(as_data_uri(&fetched, mime))
 }
 
 /// One agent's mark as a `data:` URL, from the cache or from the vendor.
@@ -142,20 +187,7 @@ fn cached_png(path: &Path) -> Option<Vec<u8>> {
 /// agent has no mark to show, and a letter naming the agent beats a broken
 /// image icon.
 pub fn agent_icon(cache_root: &Path, domain: &str) -> Option<String> {
-    let domain = tidy_domain(domain)?;
-    let file = cache_file(cache_root, &domain);
-    if let Some(held) = cached_png(&file) {
-        return Some(as_data_uri(&held));
-    }
-    let fetched = fetch(&domain)?;
-    // Written after the answer is known good, and a write that fails does not
-    // fail the call: the mark is already in hand, and the next window will try
-    // the network again.
-    if let Some(parent) = file.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&file, &fetched);
-    Some(as_data_uri(&fetched))
+    agent_icon_with_fetch(cache_root, domain, fetch)
 }
 
 #[derive(Default)]
@@ -253,25 +285,44 @@ mod tests {
     }
 
     #[test]
-    fn only_a_png_is_trusted_or_cached() {
+    fn only_supported_image_formats_are_trusted_or_cached() {
         // The service answers 200 with HTML when it is unhappy; caching that
         // would hand the window a broken image forever.
-        assert!(looks_like_png(&[
-            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00
-        ]));
-        assert!(!looks_like_png(b"<html><body>error"));
-        assert!(!looks_like_png(b""));
-        assert!(!looks_like_png(&[0x89, b'P', b'N']));
+        assert_eq!(
+            image_mime(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00]),
+            Some("image/png")
+        );
+        assert_eq!(image_mime(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
+        assert_eq!(image_mime(b"GIF87a\x01\x00"), Some("image/gif"));
+        assert_eq!(image_mime(b"GIF89a\x01\x00"), Some("image/gif"));
+        assert_eq!(image_mime(b"RIFF\x10\x00\x00\x00WEBP"), Some("image/webp"));
+        assert_eq!(
+            image_mime(&[0x00, 0x00, 0x01, 0x00, 0x01, 0x00]),
+            Some("image/x-icon")
+        );
+        assert_eq!(image_mime(b"<html><body>error"), None);
+        assert_eq!(
+            image_mime(b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
+            None
+        );
+        assert_eq!(image_mime(b""), None);
+        assert_eq!(image_mime(&[0x89, b'P', b'N']), None);
+        assert_eq!(image_mime(&[0xff, 0xd8]), None);
+        assert_eq!(image_mime(b"RIFF\x10\x00\x00\x00AVI "), None);
+        assert_eq!(image_mime(&[0x00, 0x00, 0x02, 0x00]), None);
     }
 
     #[test]
     fn the_uri_is_the_one_the_policy_already_admits() {
-        let uri = as_data_uri(&[0x89, b'P', b'N', b'G']);
+        let png_uri = as_data_uri(&[0x89, b'P', b'N', b'G'], "image/png");
         assert!(
-            uri.starts_with("data:image/png;base64,"),
-            "the mark stopped travelling as the data URL the CSP allows: {uri}"
+            png_uri.starts_with("data:image/png;base64,"),
+            "the mark stopped travelling as the data URL the CSP allows: {png_uri}"
         );
-        assert_eq!(uri, "data:image/png;base64,iVBORw==");
+        assert_eq!(png_uri, "data:image/png;base64,iVBORw==");
+
+        let jpeg_uri = as_data_uri(&[0xff, 0xd8, 0xff], "image/jpeg");
+        assert_eq!(jpeg_uri, "data:image/jpeg;base64,/9j/");
     }
 
     #[test]
@@ -295,7 +346,7 @@ mod tests {
         std::fs::write(&one, png).expect("write cached icon");
         assert_eq!(
             agent_icon(cache.path(), "Claude.AI"),
-            Some(as_data_uri(&png)),
+            Some(as_data_uri(&png, "image/png")),
             "a cached icon under the injected root was not used"
         );
     }
@@ -376,6 +427,157 @@ mod tests {
         let mut huge = vec![0u8; MAX_ICON_BYTES + 16];
         huge[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
         std::fs::write(&file, huge).expect("write oversized file");
-        assert_eq!(cached_png(&file), None);
+        assert_eq!(cached_icon(&file), None);
+    }
+
+    #[test]
+    fn jpeg_fetch_returns_jpeg_data_uri_and_rereads_from_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = tempfile::tempdir().expect("no cache dir");
+        let jpeg = [
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00,
+        ];
+        let expected = format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(jpeg)
+        );
+        let fetches = AtomicUsize::new(0);
+        let first = agent_icon_with_fetch(cache.path(), "jpeg-agent.test", |_| {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Some(jpeg.to_vec())
+        });
+        assert_eq!(first.as_deref(), Some(expected.as_str()));
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        let cached_path = cache_file(cache.path(), "jpeg-agent.test");
+        assert_eq!(std::fs::read(&cached_path).expect("cached jpeg"), jpeg);
+
+        let second = agent_icon_with_fetch(cache.path(), "jpeg-agent.test", |_| {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        assert_eq!(second, first);
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn gif_webp_and_ico_fetches_return_matching_mime_and_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = tempfile::tempdir().expect("no cache dir");
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("gif87.test", b"GIF87a\x01\x00\x01\x00", "image/gif"),
+            ("gif89.test", b"GIF89a\x01\x00\x01\x00", "image/gif"),
+            ("webp.test", b"RIFF\x10\x00\x00\x00WEBPVP8 ", "image/webp"),
+            (
+                "ico.test",
+                &[0x00, 0x00, 0x01, 0x00, 0x01, 0x00],
+                "image/x-icon",
+            ),
+        ];
+        for &(domain, bytes, mime) in cases {
+            let expected = format!(
+                "data:{mime};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            );
+            let fetches = AtomicUsize::new(0);
+            let first = agent_icon_with_fetch(cache.path(), domain, |_| {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Some(bytes.to_vec())
+            });
+            assert_eq!(
+                first.as_deref(),
+                Some(expected.as_str()),
+                "{domain} did not return {mime}"
+            );
+            assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+            let second = agent_icon_with_fetch(cache.path(), domain, |_| {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                None
+            });
+            assert_eq!(second, first, "{domain} was not served from cache");
+            assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn html_and_empty_fetches_are_rejected_without_creating_cache_file() {
+        let cache = tempfile::tempdir().expect("no cache dir");
+        let cases: &[(&str, &[u8])] = &[
+            ("html-error.test", b"<html><body>error</body></html>"),
+            ("doctype.test", b"<!doctype html><title>404</title>"),
+            ("empty.test", b""),
+            ("short-jpeg.test", &[0xff, 0xd8]),
+            ("short-png.test", &[0x89, b'P', b'N']),
+            ("riff-avi.test", b"RIFF\x04\x00\x00\x00AVI "),
+            ("cursor.test", &[0x00, 0x00, 0x02, 0x00, 0x01, 0x00]),
+        ];
+        for &(domain, bytes) in cases {
+            let got = agent_icon_with_fetch(cache.path(), domain, |_| Some(bytes.to_vec()));
+            assert_eq!(got, None, "{domain} should be rejected");
+            assert!(
+                !cache_file(cache.path(), domain).exists(),
+                "{domain} created a cache file for non-image bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_png_cache_file_is_still_read_as_png_and_jpeg_in_png_path_as_jpeg() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = tempfile::tempdir().expect("no cache dir");
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00];
+        let png_path = cache_file(cache.path(), "legacy-png.test");
+        std::fs::create_dir_all(png_path.parent().expect("cache dir")).expect("make cache");
+        std::fs::write(&png_path, png).expect("write legacy png");
+
+        let fetches = AtomicUsize::new(0);
+        let got_png = agent_icon_with_fetch(cache.path(), "legacy-png.test", |_| {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        assert_eq!(
+            got_png.as_deref(),
+            Some(
+                format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(png)
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(fetches.load(Ordering::SeqCst), 0);
+
+        let jpeg = [0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43];
+        let jpeg_path = cache_file(cache.path(), "legacy-jpeg.test");
+        std::fs::write(&jpeg_path, jpeg).expect("write jpeg at .png path");
+        let got_jpeg = agent_icon_with_fetch(cache.path(), "legacy-jpeg.test", |_| {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        assert_eq!(
+            got_jpeg.as_deref(),
+            Some(
+                format!(
+                    "data:image/jpeg;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(jpeg)
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(fetches.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn oversized_jpeg_fetch_is_rejected_without_caching() {
+        let cache = tempfile::tempdir().expect("no cache dir");
+        let mut huge = vec![0u8; MAX_ICON_BYTES + 16];
+        huge[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
+        let got = agent_icon_with_fetch(cache.path(), "huge-jpeg.test", |_| Some(huge));
+        assert_eq!(got, None);
+        assert!(!cache_file(cache.path(), "huge-jpeg.test").exists());
     }
 }

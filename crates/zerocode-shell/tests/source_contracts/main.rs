@@ -24469,12 +24469,15 @@ mod tests {
         );
 
         let source = include_str!("../../src/icon.rs");
-        let backend = block_after(source, "pub fn agent_icon(");
+        let entry = block_after(source, "pub fn agent_icon(");
+        let backend = block_after(source, "fn agent_icon_with_fetch(");
         assert!(
-            backend.contains("tidy_domain(domain)?")
-                && backend.contains("cached_png(")
-                && block_after(source, "fn cached_png(").contains("looks_like_png(")
-                && block_after(source, "fn fetch(").contains("looks_like_png("),
+            entry.contains("agent_icon_with_fetch(")
+                && backend.contains("tidy_domain(domain)?")
+                && backend.contains("cached_icon(")
+                && backend.contains("image_mime(")
+                && block_after(source, "fn cached_icon(").contains("image_mime(")
+                && block_after(source, "fn fetch(").contains("image_mime("),
             "the fetch stopped checking the domain it is handed or the bytes \
              it got back:\n{backend}"
         );
