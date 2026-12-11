@@ -736,12 +736,21 @@ pub fn select_rebuttal_speakers(
     if wave1_spoken.len() < 2 || max_rebuttals == 0 {
         return Vec::new();
     }
+    let wave1_mentions: Vec<(&str, Vec<String>)> = wave1_spoken
+        .iter()
+        .map(|(speaker_id, reply_text)| {
+            (
+                speaker_id.as_str(),
+                parse_mentioned_bot_ids(reply_text, bots, speaker_id),
+            )
+        })
+        .collect();
     let mut selected: Vec<String> = Vec::new();
 
     for member in members.iter().skip(1) {
-        let mentioned = wave1_spoken.iter().any(|(speaker_id, reply_text)| {
+        let mentioned = wave1_mentions.iter().any(|(speaker_id, mentioned_ids)| {
             !speaker_id.eq_ignore_ascii_case(member)
-                && parse_mentioned_bot_ids(reply_text, bots, speaker_id)
+                && mentioned_ids
                     .iter()
                     .any(|id| id.eq_ignore_ascii_case(member))
         });

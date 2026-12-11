@@ -2777,7 +2777,7 @@ h3.bots-md-h {
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-1);
-  flex: none;
+  margin-top: 2px;
 }
 
 .bots-msg-metrics {

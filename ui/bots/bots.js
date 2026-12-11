@@ -957,19 +957,20 @@
     }
     bubble.appendChild(words);
     row.appendChild(bubble);
+    if (facts.last && !msg._live) {
+      const time = document.createElement("time");
+      time.className = "bots-msg-time";
+      const at = new Date(msg.created_at_ms);
+      if (!Number.isNaN(at.getTime())) time.dateTime = at.toISOString();
+      time.textContent = formatTime("clock", msg.created_at_ms);
+      row.appendChild(time);
+    }
+    col.appendChild(row);
     const hasMetrics = !msg._live && !mine && msg.metrics && (msg.metrics.duration_ms != null || msg.metrics.model);
     const canRegen = !msg._live && msg.kind === "bot" && msg.reply_to_seq != null;
-    if ((facts.last && !msg._live) || hasMetrics || canRegen) {
+    if (hasMetrics || canRegen) {
       const meta = document.createElement("div");
       meta.className = "bots-msg-meta";
-      if (facts.last && !msg._live) {
-        const time = document.createElement("time");
-        time.className = "bots-msg-time";
-        const at = new Date(msg.created_at_ms);
-        if (!Number.isNaN(at.getTime())) time.dateTime = at.toISOString();
-        time.textContent = formatTime("clock", msg.created_at_ms);
-        meta.appendChild(time);
-      }
       if (hasMetrics) {
         const metrics = document.createElement("span");
         metrics.className = "bots-msg-metrics";
@@ -1010,9 +1011,8 @@
         }, ev));
         meta.appendChild(regen);
       }
-      row.appendChild(meta);
+      col.appendChild(meta);
     }
-    col.appendChild(row);
   }
 
   /* The chair's closing turn is written as labelled lines (`CONCLUSION:`, an optional `DISSENT:`, `NEXT:`), in the
@@ -1035,6 +1035,9 @@
     return parts;
   }
 
+  // chosen, not measured: caps one-click memory saves to a single conclusion card's concise bullets
+  const MAX_MEMORY_PROPOSAL_ITEMS = 6;
+
   function extractMemoryItems(...blocks) {
     const items = [];
     const seen = new Set();
@@ -1046,7 +1049,7 @@
         if (seen.has(cleaned)) continue;
         seen.add(cleaned);
         items.push(cleaned);
-        if (items.length >= 6) return items;
+        if (items.length >= MAX_MEMORY_PROPOSAL_ITEMS) return items;
       }
     }
     return items;
@@ -3426,8 +3429,17 @@
     return state.maxComposerAttachments;
   }
 
+  function paintAttachFilesTitle() {
+    if (!dom.btnAttachFiles) return;
+    const limit = composerAttachmentLimit();
+    dom.btnAttachFiles.title = limit !== null
+      ? t("bots.attachFilesTitle", "작업 공간 파일을 맥락으로 첨부합니다 (최대 {{max}}개)", { max: limit })
+      : t("bots.attachFilesTitleNoCap", "작업 공간 파일을 맥락으로 첨부합니다");
+  }
+
   function renderComposerAttachments() {
     if (!dom.composerAttachments) return;
+    paintAttachFilesTitle();
     const list = state.composerAttachments;
     const limit = composerAttachmentLimit();
     dom.composerAttachments.hidden = list.length === 0;
@@ -5521,6 +5533,7 @@
   /* The words drawn from data rather than markup, again in the language now in force. */
   function repaintWords() {
     applyDom();
+    paintAttachFilesTitle();
     if (!dom.roomClearPanel.hidden && pendingClearRoomId) paintClearRoomTitle();
     renderQueueLoadWarning();
     syncSendButtonState();
@@ -5596,9 +5609,8 @@
     ]);
     applyDom();
     deletedChannelIds.clear();
-    state.maxComposerAttachments = Number.isInteger(snap.max_composer_attachments) && snap.max_composer_attachments > 0
-      ? snap.max_composer_attachments
-      : null;
+    state.maxComposerAttachments = positiveIntOrNull(snap.max_composer_attachments);
+    paintAttachFilesTitle();
     state.registry = snap.registry || { schema_version: 1, bots: [] };
     applySharedContext(snap);
     state.activeChannelId = snap.active_channel_id || "ch-main";

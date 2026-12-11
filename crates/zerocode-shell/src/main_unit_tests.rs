@@ -43481,6 +43481,10 @@ mod bots_providers {
             );
         }
 
+        assert!(
+            !any_cancelled.load(std::sync::atomic::Ordering::Acquire),
+            "SlotTimedOut must not mark the discussion cancelled after Wave 1"
+        );
         let w1_ordered = wave1_spoken
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -43526,6 +43530,15 @@ mod bots_providers {
                 },
             );
         }
+
+        assert!(
+            !any_cancelled.load(std::sync::atomic::Ordering::Acquire),
+            "SlotTimedOut must not mark the discussion cancelled after Wave 2"
+        );
+        assert!(
+            !disc_cancel.is_cancelled(),
+            "SlotTimedOut must not cancel the room discussion token"
+        );
 
         // Wave 3: Chair Conclusion still reserves and persists after bot-b's SlotTimedOut.
         assert!(

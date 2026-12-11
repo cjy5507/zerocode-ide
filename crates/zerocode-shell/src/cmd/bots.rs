@@ -2070,6 +2070,31 @@ pub(crate) fn bots_channel_page(
     )
 }
 
+fn complete_bot_turn_and_notify(
+    app: &AppHandle,
+    state: &AppState,
+    channel_id: &str,
+    bot_id: &str,
+    final_mood: BotMood,
+) {
+    let queue_changed = state.bots().finish_turn(bot_id, final_mood);
+    emit_bots_delta(
+        app,
+        state,
+        BotDeltaEvent {
+            kind: "bot_mood",
+            bot_id: Some(bot_id.to_string()),
+            channel_id: Some(channel_id.to_string()),
+            mood: Some(final_mood),
+            ..BotDeltaEvent::new("bot_mood", state.bots().budget_snapshot())
+        },
+        true,
+    );
+    if queue_changed {
+        emit_queue_updated(app, state, Some(bot_id));
+    }
+}
+
 struct TurnFinishGuard<'a> {
     app: &'a AppHandle,
     state: &'a AppState,
@@ -2081,22 +2106,13 @@ struct TurnFinishGuard<'a> {
 
 impl Drop for TurnFinishGuard<'_> {
     fn drop(&mut self) {
-        let queue_changed = self.state.bots().finish_turn(&self.bot_id, self.final_mood);
-        emit_bots_delta(
+        complete_bot_turn_and_notify(
             self.app,
             self.state,
-            BotDeltaEvent {
-                kind: "bot_mood",
-                bot_id: Some(self.bot_id.clone()),
-                channel_id: Some(self.channel_id.to_string()),
-                mood: Some(self.final_mood),
-                ..BotDeltaEvent::new("bot_mood", self.state.bots().budget_snapshot())
-            },
-            true,
+            self.channel_id,
+            &self.bot_id,
+            self.final_mood,
         );
-        if queue_changed {
-            emit_queue_updated(self.app, self.state, Some(&self.bot_id));
-        }
         if self.final_mood == BotMood::Failed
             && let Some(generation) = self.primary_relay_generation
         {
@@ -2759,9 +2775,20 @@ fn execute_antigravity_turn(
         .and_then(|program| zerocode_core::agent::resolve_on_path(path.as_deref(), &program))
         .ok_or_else(|| "the Antigravity CLI was not found on PATH".to_string())?;
     let cwd = bot_cwd(state.config_root(), bot)?;
+    // chosen, not measured: single Antigravity CLI turn timeout; the outer process guard adds 5s
+    // grace so clean CLI timeouts finish before hard tree kill
+    const ANTIGRAVITY_PRINT_TIMEOUT_SECS: u64 = 120;
+    const ANTIGRAVITY_TURN_TIMEOUT: Duration =
+        Duration::from_secs(ANTIGRAVITY_PRINT_TIMEOUT_SECS + 5);
+    let print_timeout_arg = format!("{ANTIGRAVITY_PRINT_TIMEOUT_SECS}s");
     let mut command = crate::proc::quiet_command_on_path(&binary, path);
     command
-        .args(["--output-format", "stream-json", "--print-timeout", "120s"])
+        .args([
+            "--output-format",
+            "stream-json",
+            "--print-timeout",
+            print_timeout_arg.as_str(),
+        ])
         .current_dir(&cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -2818,8 +2845,6 @@ fn execute_antigravity_turn(
             }
         }
     });
-    // chosen, not measured: 5s grace above agy's 120s --print-timeout so clean CLI timeouts finish before hard tree kill
-    const ANTIGRAVITY_TURN_TIMEOUT: Duration = Duration::from_secs(125);
     // chosen, not measured: responsive cancel latency (~25 Hz) with negligible idle thread overhead
     const ANTIGRAVITY_POLL_INTERVAL: Duration = Duration::from_millis(40);
     // chosen, not measured: bounds agy stderr capture to prevent unbounded error output from exhausting memory
@@ -4496,8 +4521,6 @@ fn emit_discussion_progress(
 const PARALLEL_SLOT_WAIT_LIMIT: Duration = Duration::from_secs(60);
 // chosen, not measured: fast wakeup when a sibling finishes without spinning CPU
 const PARALLEL_SLOT_POLL_INTERVAL: Duration = Duration::from_millis(50);
-// chosen, not measured: caps concurrent discussion workers to protect host CPU and API rate limits
-const MAX_PARALLEL_DISCUSSION_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MemberSlotWaitError {
@@ -4873,22 +4896,7 @@ fn run_parallel_discussion_wave_turn(
         emit_bots_delta(app, state, delta, force);
     };
     let finish_turn = |bot_id: &str, final_mood: BotMood| {
-        let queue_changed = state.bots().finish_turn(bot_id, final_mood);
-        emit_bots_delta(
-            app,
-            state,
-            BotDeltaEvent {
-                kind: "bot_mood",
-                bot_id: Some(bot_id.to_string()),
-                channel_id: Some(ctx.channel_id.to_string()),
-                mood: Some(final_mood),
-                ..BotDeltaEvent::new("bot_mood", state.bots().budget_snapshot())
-            },
-            true,
-        );
-        if queue_changed {
-            emit_queue_updated(app, state, Some(bot_id));
-        }
+        complete_bot_turn_and_notify(app, state, ctx.channel_id, bot_id, final_mood);
     };
     let host = ParallelWaveHost {
         config_root: state.config_root(),
@@ -4950,8 +4958,7 @@ fn run_parallel_discussion_after_chair(
     ) {
         return Err(TurnError::cancelled());
     }
-    let budget_cap =
-        crate::bots_runtime::worker_process_budget().clamp(1, MAX_PARALLEL_DISCUSSION_CONCURRENCY);
+    let budget_cap = crate::bots_runtime::worker_process_budget();
     let gate = ConcurrencyGate::new(budget_cap);
     let total_w1 = run.members.len();
     let remaining_members = &run.members[1..];

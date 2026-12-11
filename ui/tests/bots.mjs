@@ -1354,6 +1354,10 @@ async function catalogWords(locale) {
   return words;
 }
 
+function formatCatalog(catalog, key, args = {}) {
+  return Object.entries(args).reduce((out, [name, value]) => out.replace(`{{${name}}}`, value), catalog[key]);
+}
+
 async function checkLinksAndFieldRefusals(page, baseUrl) {
   const modal = page.locator("#bot-modal");
   const composer = page.locator("#composer-input");
@@ -2607,20 +2611,19 @@ async function checkDiscussion(page, baseUrl) {
     for (const locale of ["en", "es", "ja", "zh", "ko"]) {
       await setLocale(locale);
       const words = locale === "ko" ? null : await catalogWords(locale);
-      const want = (key, args = {}) => Object.entries(args).reduce((out, [name, value]) => out.replace(`{{${name}}}`, value), words[key]);
       if (locale === "ko") {
         expect((await cost.textContent()).trim() === "진행자(기획봇)가 받아 인사면 바로 답하고, 주제면 토론(최대 6턴)·업무면 분담(최대 5턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그", "discussion: the cost line in Korean");
         continue;
       }
       const shown = (await cost.textContent()).trim();
-      expect(shown === want("bots.costDiscussionHint", { chair: "기획봇", turns: 6, delegateTurns: 5, accounts: "예제 구독 계정, 예제 API 계정" }), `discussion: the cost line in ${locale}: ${shown}`);
+      expect(shown === formatCatalog(words, "bots.costDiscussionHint", { chair: "기획봇", turns: 6, delegateTurns: 5, accounts: "예제 구독 계정, 예제 API 계정" }), `discussion: the cost line in ${locale}: ${shown}`);
       expect((await page.locator("#btn-discuss").textContent()).trim() === words["bots.startDiscussion"], `discussion: #btn-discuss in ${locale}`);
-      expect((await more.textContent()).trim() === want("bots.moreRound", { turns: 4 }), `discussion: +1 round in ${locale}`);
+      expect((await more.textContent()).trim() === formatCatalog(words, "bots.moreRound", { turns: 4 }), `discussion: +1 round in ${locale}`);
       expect((await page.locator(".bots-conclusion-title").first().textContent()) === words["bots.conclusionLabel"], `discussion: the card's first cell in ${locale}`);
       expect((await page.locator("#btn-room-settings").textContent()).trim() === words["bots.roomSettings"], `discussion: the settings button in ${locale}`);
       await composer.fill("@문서봇 ");
       await frames();
-      expect((await cost.textContent()).trim() === want("bots.costTagged", { name: "문서봇" }), `discussion: a tag's cost line in ${locale}`);
+      expect((await cost.textContent()).trim() === formatCatalog(words, "bots.costTagged", { name: "문서봇" }), `discussion: a tag's cost line in ${locale}`);
       await composer.fill("");
     }
   }, scene);
@@ -2634,9 +2637,8 @@ async function checkDiscussion(page, baseUrl) {
     expect((await more.textContent()).trim() === "+1바퀴 더", `discussion: omitted turn cap omits turn number in +1 round: ${await more.textContent()}`);
     await setLocale("en");
     const words = await catalogWords("en");
-    const want = (key, args = {}) => Object.entries(args).reduce((out, [name, value]) => out.replace(`{{${name}}}`, value), words[key]);
     expect(
-      (await cost.textContent()).trim() === want("bots.costDiscussionHintNoCaps", { chair: "기획봇", accounts: "예제 구독 계정, 예제 API 계정" }),
+      (await cost.textContent()).trim() === formatCatalog(words, "bots.costDiscussionHintNoCaps", { chair: "기획봇", accounts: "예제 구독 계정, 예제 API 계정" }),
       `discussion: omitted turn caps in en: ${await cost.textContent()}`,
     );
     expect((await more.textContent()).trim() === words["bots.moreRoundNoCap"], `discussion: omitted turn cap in en: ${await more.textContent()}`);
@@ -2989,17 +2991,16 @@ async function checkDelegation(page, baseUrl) {
         continue;
       }
       const catalog = await catalogWords(locale);
-      const want = (key, args = {}) => Object.entries(args).reduce((out, [name, value]) => out.replace(`{{${name}}}`, value), catalog[key]);
       expect(live?.title === catalog["bots.delegationTitle"] && live.list === catalog["bots.delegationListLabel"], `delegation: the card's title in ${locale}: ${live?.title}`);
-      expect(live.caption === want("bots.delegationProgress", { total: 3, done: 1 }) && closedCard.caption === want("bots.delegationProgressDone", { total: 2, done: 2 }), `delegation: the bar's words in ${locale}: ${live.caption} / ${closedCard.caption}`);
+      expect(live.caption === formatCatalog(catalog, "bots.delegationProgress", { total: 3, done: 1 }) && closedCard.caption === formatCatalog(catalog, "bots.delegationProgressDone", { total: 2, done: 2 }), `delegation: the bar's words in ${locale}: ${live.caption} / ${closedCard.caption}`);
       expect(live.rows.map((row) => row.word).join("|") === [catalog["bots.delegationDone"], catalog["bots.delegationWorking"], catalog["bots.delegationWaitingPerson"], catalog["bots.delegationSkipped"]].join("|"), `delegation: the four standings in ${locale}: ${live.rows.map((row) => row.word)}`);
       expect(done?.titles.join("|") === [catalog["bots.resultCellResult"], catalog["bots.resultCellWho"], catalog["bots.resultCellRemaining"], catalog["bots.conclusionNext"]].join("|"), `delegation: the result card's cells in ${locale}: ${done?.titles}`);
       expect((await page.locator("#room-modal-share-note").textContent()).trim() === catalog["bots.roomShareNote"].trim(), `delegation: what the chair is told, said in ${locale}`);
-      expect((await page.locator("#discussion-cost").textContent()).trim() === want("bots.costDiscussionHint", { chair: "기획봇", turns: 8, delegateTurns: 7, accounts: "예제 구독 계정, 예제 API 계정, 예제 구독 프로필" }), `delegation: the cost line in ${locale}: ${await page.locator("#discussion-cost").textContent()}`);
+      expect((await page.locator("#discussion-cost").textContent()).trim() === formatCatalog(catalog, "bots.costDiscussionHint", { chair: "기획봇", turns: 8, delegateTurns: 7, accounts: "예제 구독 계정, 예제 API 계정, 예제 구독 프로필" }), `delegation: the cost line in ${locale}: ${await page.locator("#discussion-cost").textContent()}`);
       expect((await stop.getAttribute("aria-label")) === catalog["bots.stopDelegation"], `delegation: Stop in ${locale}: ${await stop.getAttribute("aria-label")}`);
       await composer.fill("@문서봇 ");
       await frames();
-      expect((await page.locator("#discussion-cost").textContent()).trim() === want("bots.costTagged", { name: "문서봇" }), `delegation: a tag's cost line in ${locale}`);
+      expect((await page.locator("#discussion-cost").textContent()).trim() === formatCatalog(catalog, "bots.costTagged", { name: "문서봇" }), `delegation: a tag's cost line in ${locale}`);
       await composer.fill("");
     }
   }, scene);

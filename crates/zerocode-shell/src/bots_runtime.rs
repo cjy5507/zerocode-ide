@@ -2569,15 +2569,7 @@ pub(crate) fn delegation_hops(
     hops
 }
 
-/// Resolves `@id` and `@display name` in first-mention order, omitting the speaker.
-#[must_use]
-pub(crate) fn parse_mentioned_bot_ids(
-    text: &str,
-    bots: &[BotSpec],
-    exclude_bot_id: &str,
-) -> Vec<String> {
-    zerocode_core::bots::parse_mentioned_bot_ids(text, bots, exclude_bot_id)
-}
+pub(crate) use zerocode_core::bots::parse_mentioned_bot_ids;
 
 /// Clamps logical `(x, y, width, height)` inside `primary` monitor bounds after display unplugging.
 #[must_use]
