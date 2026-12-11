@@ -18277,7 +18277,7 @@ fn a_session_is_shown_a_vault_page_once_and_another_session_is_shown_it_again() 
     let knowledge = crate::cmd::second_brain::VaultKnowledge::default();
     let prompt = "how does the hook bridge work";
     let block = knowledge
-        .block_for(vault.path(), "claude:session:a", "term-7", prompt)
+        .block_for_in(vault.path(), "claude:session:a", "term-7", prompt, None)
         .expect("the vault has a page for the prompt");
     assert!(block.contains("[[wiki/hook-bridge]]"), "{block}");
     assert!(block.starts_with(zerocode_core::second_brain_related::RELATED_HEADING));
@@ -18286,7 +18286,7 @@ fn a_session_is_shown_a_vault_page_once_and_another_session_is_shown_it_again() 
         "an unrelated page is not named: {block}"
     );
 
-    let again = knowledge.block_for(vault.path(), "claude:session:a", "term-7", prompt);
+    let again = knowledge.block_for_in(vault.path(), "claude:session:a", "term-7", prompt, None);
     assert!(
         again
             .as_deref()
@@ -18294,7 +18294,7 @@ fn a_session_is_shown_a_vault_page_once_and_another_session_is_shown_it_again() 
         "the same session is not shown the page twice: {again:?}"
     );
     let other = knowledge
-        .block_for(vault.path(), "codex:session:b", "", prompt)
+        .block_for_in(vault.path(), "codex:session:b", "", prompt, None)
         .expect("another session is shown it afresh");
     assert!(other.contains("[[wiki/hook-bridge]]"));
     // Every injection left one line in the vault's recall trace (t-2931):
