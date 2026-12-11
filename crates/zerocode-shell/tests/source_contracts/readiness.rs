@@ -167,7 +167,12 @@ fn every_verb_that_moves_a_login_invalidates_the_snapshot() {
         ),
         ("fn add_codex_account(", "login_moved(Provider::OpenAi)"),
         ("fn relogin_codex_account(", "login_moved(Provider::OpenAi)"),
-        ("fn select_codex_account(", "login_moved(Provider::OpenAi)"),
+        // A Codex switch — the person's pick, an accepted proposal or the
+        // gauge's own move — walks one road; it invalidates the snapshot,
+        // checked below.
+        ("fn select_codex_account(", "codex_account_switched("),
+        ("fn apply_codex_account_switch(", "codex_account_switched("),
+        ("fn codex_usage(", "codex_account_switched("),
         ("fn remove_codex_account(", "login_moved(Provider::OpenAi)"),
         ("fn relogin_codex_login(", "login_moved(Provider::OpenAi)"),
         ("fn logout_codex_login(", "login_moved(Provider::OpenAi)"),
@@ -188,6 +193,11 @@ fn every_verb_that_moves_a_login_invalidates_the_snapshot() {
     assert!(
         road.contains("switch_by_person("),
         "the person's pick no longer walks the switch road:\n{road}"
+    );
+    let codex = block_after(usage, "fn codex_account_switched(");
+    assert!(
+        codex.contains("login_moved(Provider::OpenAi)"),
+        "the Codex switch road selects a login without invalidating the snapshot:\n{codex}"
     );
     let github = backend_part("cmd/integration_prefs.rs");
     for verb in ["fn github_select_account(", "fn github_disconnect("] {

@@ -115,6 +115,8 @@ pub(super) mod setting_key {
     pub const ANTIGRAVITY_USAGE_ENABLED: &str = "antigravity_usage_enabled";
     /// Whether the window may swap Antigravity (`agy`) profiles on limit.
     pub const ANTIGRAVITY_AUTOSWITCH_MODE: &str = "antigravity_autoswitch_mode";
+    /// Whether the window may switch Codex accounts on limit.
+    pub const CODEX_AUTOSWITCH_MODE: &str = "codex_autoswitch_mode";
     /// The continue gate's mode and budgets and the launch ceilings (t-26583).
     pub const HARNESS: &str = "harness";
     pub const HIDDEN_SHORTCUTS: &str = "hidden_shortcuts";
@@ -2556,6 +2558,9 @@ pub(super) struct SettingsDocument {
     /// Auto-switch mode for Antigravity (`agy`) multi-profile swap.
     #[serde(default)]
     pub(super) antigravity_autoswitch_mode: zerocode_core::account_autoswitch::AutoSwitchMode,
+    /// Auto-switch mode for Codex multi-account switching.
+    #[serde(default)]
+    pub(super) codex_autoswitch_mode: zerocode_core::account_autoswitch::AutoSwitchMode,
     /// How the continue gate may act and what a task and a day may cost, and how
     /// many background launches of an agent's CLI may run at once, in an hour and
     /// in a day (t-26583). The defaults tell and end nobody.
@@ -2812,6 +2817,7 @@ impl Default for SettingsDocument {
             antigravity_usage_enabled: false,
             antigravity_autoswitch_mode: zerocode_core::account_autoswitch::AutoSwitchMode::default(
             ),
+            codex_autoswitch_mode: zerocode_core::account_autoswitch::AutoSwitchMode::default(),
             harness: crate::harness_settings::HarnessSettings::default(),
             worktree_prefs: WorktreePrefs::default(),
             notifications: NotificationPrefs::default(),

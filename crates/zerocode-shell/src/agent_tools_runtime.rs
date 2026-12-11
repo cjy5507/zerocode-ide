@@ -2525,7 +2525,7 @@ impl agent_teams::Host for TeamWindow {
     }
 
     fn ask_usage(&self, gauge: &str) {
-        crate::cmd::usage::ask_usage(self.app.state::<AppState>(), gauge);
+        crate::cmd::usage::ask_usage(&self.app, gauge);
     }
 
     fn quota_wall_marker(
