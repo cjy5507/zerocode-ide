@@ -400,10 +400,9 @@ pub fn recall_words(prompt: &str) -> Option<String> {
 /// independent surprise weight.
 ///
 /// Adjacent CJK bigrams share one of two characters, so the second carries
-/// conditional information rather than an independent draw. Calibrated across
-/// 0.50–0.75 on a 3,737-page vault's 136-question and 120-silent suite, where
-/// `0.60` cut silent false positives from 21/120 to 12/120 while preserving
-/// 2-word Korean technical recall and improving 136-question hits from 93 to 94.
+/// conditional information rather than an independent draw. Discounting by
+/// `0.60` suppresses single-word overlapping-window inflation below
+/// `chance_bar` while keeping multi-word Korean technical queries above it.
 pub const OVERLAPPING_BIGRAM_SURPRISE_WEIGHT: f64 = 0.60;
 
 /// One normalized run of a prompt for surprise scoring.

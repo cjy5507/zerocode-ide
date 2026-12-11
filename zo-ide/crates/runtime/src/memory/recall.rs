@@ -1569,9 +1569,9 @@ impl<'a> QueryRarity<'a> {
     }
 }
 
-/// 1.15x active-project lexical tie-breaker (matching `OpenClaw`
-/// `projectScoreMultiplier = 1.15`) so active-project pages outrank equally
-/// relevant untagged pages without overriding stronger lexical matches.
+/// Small 1.15x active-project lexical tie-breaker so active-project pages
+/// outrank equally relevant untagged pages without overriding stronger
+/// lexical matches (not benchmark-tuned).
 const PROJECT_MATCH_BOOST_NUM: i64 = 115;
 const PROJECT_MATCH_BOOST_DEN: i64 = 100;
 

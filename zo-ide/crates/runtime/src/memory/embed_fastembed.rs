@@ -3,7 +3,7 @@
 //! compiles this module and stays lexical-only.
 //!
 //! [`DenseMemoryRetriever`] embeds each memory entry once with
-//! MultilingualE5Small (384-d, `passage:`/`query:` prefixes) and ranks entries
+//! `MultilingualE5Small` (384-d, `passage:`/`query:` prefixes) and ranks entries
 //! by cosine similarity to the query. Entry embeddings are cached on disk
 //! (`<global-project-memory>/.embcache.bin`) keyed by model id + a content signature, so
 //! an unchanged index is never re-embedded.
@@ -54,14 +54,14 @@ impl DenseMemoryRetriever {
 
         let signature = content_signature(&entries);
         let cache_path = memory_dir.join(EMBCACHE_FILE);
-        let entry_embeddings = match load_cache(&cache_path, &signature, &entries) {
-            Some(cached) => cached,
-            None => {
+        let entry_embeddings =
+            if let Some(cached) = load_cache(&cache_path, &signature, &entries) {
+                cached
+            } else {
                 let embeddings = embed_passages(&mut model, &entries)?;
                 store_cache(&cache_path, &signature, &entries, &embeddings);
                 embeddings
-            }
-        };
+            };
 
         Ok(Self {
             entries,
@@ -105,9 +105,8 @@ impl DenseMemoryRetriever {
 /// Minimum cosine similarity for a dense embedding hit.
 ///
 /// Acts as a conservative positive floor that filters non-finite, opposite,
-/// orthogonal, and near-zero vectors before RRF rank-only promotion without
-/// risking rejection of cross-lingual or synonym matches across embedding
-/// models (mirrors `OpenClaw` `minScore` / Mem0 `threshold`).
+/// orthogonal, and near-zero vectors before RRF rank-only promotion; not
+/// empirically tuned to a single embedding model's score distribution.
 pub(crate) const MIN_DENSE_COSINE_SIMILARITY: f32 = 0.25;
 
 impl MemoryRetriever for DenseMemoryRetriever {
