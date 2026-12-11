@@ -4,9 +4,11 @@
 //! 그 오버레이는 질문 여러 개를 한 번에 물어보고(`Question 1/2`), 보기마다
 //! 메모를 달 수 있고(`tab to add notes`), 시간이 지나면 스스로 답을 낸다
 //! (`auto-resolves in 1m 00s`). zo 의 `AskUserQuestion` 은 Claude Code 의
-//! 모양대로 질문 1~4개를 받아(t-95970) **차례로** 묻는다: 질문마다 한 장의
-//! 오버레이가 서고, 위에 질문마다 탭이 서며, 여럿이면 마지막 답 뒤에 답을
-//! 모아 보인 화면에서 Enter 로 보낸다. 메모도 자동 해소도 없다.
+//! 모양대로 질문 1~4개를 받아(t-95970) 질문마다 한 장의 오버레이로 묻는다.
+//! 여럿이면 위에 질문마다 탭과 끝의 `Submit` 탭이 서고, Claude Code 2.1.345
+//! 처럼 ←/→ · Tab 으로 오가며 답을 바꿀 수 있다(t-174220, 잰 명세는 보고서
+//! 폴더의 `CC-QUESTION-SPEC.md`). `Submit` 탭의 Enter 가 보낸다. 메모도 자동
+//! 해소도 없다.
 //!
 //! 옮겨 온 것과 그 출처:
 //!
@@ -32,7 +34,7 @@
 
 use runtime::message_stream::{QuestionOption, QuestionStep, UserQuestionPrompt};
 
-use super::view::{PickerRow, Question, QuestionCall, QuestionTab, TabState, Tip};
+use super::view::{PickerRow, Question, QuestionCall, QuestionTab, Tip};
 
 const OTHER_OPTION_LABEL: &str = "None of the above";
 const OTHER_OPTION_DESCRIPTION: &str = "Type your own answer.";
@@ -65,9 +67,9 @@ pub fn label(header: Option<&str>, question: &str) -> String {
     crate::util::ansi::sanitize_inline(chip.unwrap_or_else(|| question.lines().next().unwrap_or_default().trim()))
 }
 
-/// The earlier answers of `step` with each question's label.
+/// Every question of `step` with its label and its answer as it stands.
 #[must_use]
-pub fn answered(step: &QuestionStep) -> Vec<(String, Vec<String>)> {
+pub fn answered(step: &QuestionStep) -> Vec<(String, Option<Vec<String>>)> {
     step.answered
         .iter()
         .enumerate()
@@ -94,11 +96,7 @@ fn tabs(step: &QuestionStep, question: &str) -> Vec<QuestionTab> {
             } else {
                 label_at(step, index)
             },
-            state: match index.cmp(&step.index) {
-                std::cmp::Ordering::Less => TabState::Answered,
-                std::cmp::Ordering::Equal => TabState::Current,
-                std::cmp::Ordering::Greater => TabState::Ahead,
-            },
+            answered: step.answered.get(index).is_some_and(|(_, answer)| answer.is_some()),
         })
         .collect()
 }
@@ -131,32 +129,32 @@ pub fn rows(options: &[QuestionOption]) -> Vec<PickerRow> {
 }
 
 /// 푸터 힌트. 문법은 codex `footer_tips()` — 지금 눌러야 할 키 하나만
-/// 강조하고(`FooterTip::highlighted`) 나머지는 dim 이다. 우리에게 없는
-/// 힌트(`tab to add notes`·`←/→ to navigate questions`)는 짓지 않는다.
+/// 강조하고(`FooterTip::highlighted`) 나머지는 dim 이다. 글은 Claude Code
+/// 의 것이다(t-174220 명세 H9).
 #[must_use]
 pub fn tips(has_options: bool, multi_select: bool) -> Vec<Tip> {
-    step_tips(has_options, multi_select, None)
+    step_tips(has_options, multi_select, false)
 }
 
-/// [`tips`] for a question of a call: Enter moves on to the next question, or
-/// — on the last of several — to the gathering screen.
+/// [`tips`] for a question of a call; `switch` when ←/→ move between its
+/// questions.
 #[must_use]
-pub fn step_tips(has_options: bool, multi_select: bool, step: Option<&QuestionStep>) -> Vec<Tip> {
-    let mut out = Vec::new();
-    if has_options && multi_select {
-        // codex `multi_select_picker` 의 기본 안내는 "Press space to toggle".
-        out.push(Tip::new("space to toggle"));
+pub fn step_tips(has_options: bool, multi_select: bool, switch: bool) -> Vec<Tip> {
+    if !has_options {
+        return vec![Tip::highlighted("enter to submit"), Tip::new("esc to cancel")];
     }
-    out.push(Tip::highlighted(match step {
-        None => "enter to submit answer",
-        Some(step) if step.is_last() => "enter to review answers",
-        Some(_) => "enter for the next question",
-    }));
-    out.push(Tip::new("esc to interrupt"));
+    let mut out = vec![Tip::new("↑/↓ to navigate")];
+    if switch {
+        out.push(Tip::new("←/→ to switch"));
+    }
+    out.push(Tip::highlighted(if multi_select { "space to toggle" } else { "enter to select" }));
+    out.push(Tip::new("esc to cancel"));
     out
 }
 
-/// 파킹할 질문의 화면.
+/// 파킹할 질문의 화면 — 전에 준 답이 있으면 그 답이 고른 채로 선다(명세
+/// T3 · T4 · T5): 한 개 고르기는 고른 보기에 커서가, 여러 개 고르기는 켠
+/// 상자가, 자유 답은 그 행의 글이.
 #[must_use]
 pub fn view(prompt: &UserQuestionPrompt) -> Question {
     let rows = rows(&prompt.options);
@@ -164,6 +162,26 @@ pub fn view(prompt: &UserQuestionPrompt) -> Question {
     let multi_select = has_options && prompt.multi_select;
     let step = prompt.step.as_ref();
     let any_preview = prompt.options.iter().any(|option| option.preview.is_some());
+    let moves = step.is_some() && prompt.moves.is_some();
+    let answer = step.and_then(|step| step.answered.get(step.index)).and_then(|(_, answer)| answer.clone());
+    let label_of = |text: &str| prompt.options.iter().position(|option| option.label == text);
+    let typed = answer
+        .iter()
+        .flatten()
+        .find(|text| label_of(text.as_str()).is_none())
+        .cloned()
+        .unwrap_or_default();
+    let draft = step
+        .and_then(|step| step.drafts.get(step.index))
+        .filter(|draft| !draft.trim().is_empty())
+        .cloned()
+        .unwrap_or(typed);
+    let selected = answer
+        .as_ref()
+        .filter(|_| !multi_select)
+        .and_then(|answer| answer.first())
+        .and_then(|first| label_of(first.as_str()))
+        .unwrap_or(0);
     Question {
         progress: step.map_or_else(
             || progress(prompt.header.as_deref()),
@@ -179,24 +197,34 @@ pub fn view(prompt: &UserQuestionPrompt) -> Question {
             .collect::<Vec<_>>()
             .join("\n"),
         checked: if multi_select {
-            vec![false; prompt.options.len()]
+            prompt
+                .options
+                .iter()
+                .map(|option| answer.iter().flatten().any(|picked| *picked == option.label))
+                .collect()
         } else {
             Vec::new()
         },
         other_index: has_options.then_some(prompt.options.len()),
         other_input: false,
+        draft,
+        next_row: multi_select.then_some(if step.is_some() { "Next" } else { "Submit" }),
         rows,
-        selected: 0,
-        tips: step_tips(has_options, multi_select, step),
+        selected,
+        tips: step_tips(has_options, multi_select, moves),
         call: QuestionCall {
             tabs: step.map(|step| tabs(step, &prompt.question)).unwrap_or_default(),
+            index: step.map_or(0, |step| step.index),
             previews: if any_preview && !multi_select {
                 prompt.options.iter().map(|option| option.preview.clone()).collect()
             } else {
                 Vec::new()
             },
             answered: step.map(answered).unwrap_or_default(),
+            drafts: step.map(|step| step.drafts.clone()).unwrap_or_default(),
             label: label(prompt.header.as_deref(), &prompt.question),
+            answer,
+            moves,
             review: None,
         },
     }
@@ -216,6 +244,7 @@ mod tests {
             options,
             multi_select: multi,
             step: None,
+            moves: None,
             responder,
         }
     }
@@ -262,20 +291,19 @@ mod tests {
         );
     }
 
-    /// 없는 힌트를 짓지 않는다 — 우리에게 메모도 다음 질문도 없다.
+    /// Claude Code's words under the list (t-174220 명세 H9); ←/→ only
+    /// where they move between questions.
     #[test]
-    fn the_tips_say_only_what_zo_can_do() {
-        let single_tips = tips(true, false);
-        let single: Vec<&str> = single_tips.iter().map(|tip| tip.text.as_str()).collect();
-        assert_eq!(single, vec!["enter to submit answer", "esc to interrupt"]);
-        let multi_tips = tips(true, true);
-        let multi: Vec<&str> = multi_tips.iter().map(|tip| tip.text.as_str()).collect();
+    fn the_tips_are_claude_codes() {
+        let words = |tips: Vec<super::Tip>| tips.into_iter().map(|tip| tip.text).collect::<Vec<_>>();
+        assert_eq!(words(tips(true, false)), ["↑/↓ to navigate", "enter to select", "esc to cancel"]);
+        assert_eq!(words(tips(true, true)), ["↑/↓ to navigate", "space to toggle", "esc to cancel"]);
         assert_eq!(
-            multi,
-            vec!["space to toggle", "enter to submit answer", "esc to interrupt"]
+            words(super::step_tips(true, false, true)),
+            ["↑/↓ to navigate", "←/→ to switch", "enter to select", "esc to cancel"]
         );
-        assert!(tips(true, false)[0].highlight, "the submit key is the lit one");
-        assert!(!tips(true, false)[1].highlight);
+        assert!(tips(true, false)[1].highlight, "the select key is the lit one");
+        assert!(!tips(true, false)[0].highlight);
     }
 
     #[test]
@@ -286,7 +314,7 @@ mod tests {
         ));
         assert!(view.is_multi());
         assert_eq!(view.checked, vec![false, false]);
-        assert_eq!(view.answers(), vec!["a".to_string()], "커서 줄이 기본 답");
+        assert_eq!(view.standing_answer(""), None, "켠 상자가 없으면 답도 없다");
     }
 
     #[test]
@@ -296,7 +324,7 @@ mod tests {
         assert!(!view.is_multi());
         assert_eq!(
             view.tips.iter().map(|tip| tip.text.as_str()).collect::<Vec<_>>(),
-            vec!["enter to submit answer", "esc to interrupt"]
+            vec!["enter to submit", "esc to cancel"]
         );
     }
 

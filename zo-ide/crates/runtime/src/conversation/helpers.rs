@@ -273,37 +273,29 @@ pub(super) async fn ask_user_question_async(
     render_tx: &mpsc::Sender<RenderBlock>,
     id_gen: &BlockIdGen,
 ) -> Result<String, String> {
-    use crate::message_stream::questions::{answered_payload, parse_questions, resolve_choice};
-    use crate::message_stream::QuestionStep;
+    use crate::message_stream::questions::{parse_questions, QuestionRound};
 
     let input: serde_json::Value = serde_json::from_str(input_json)
         .map_err(|e| format!("Failed to parse AskUserQuestion input: {e}"))?;
     let questions =
         parse_questions(&input).map_err(|e| format!("Failed to parse AskUserQuestion input: {e}"))?;
-    let headers: Vec<String> = questions
-        .iter()
-        .map(|question| question.header.clone().unwrap_or_default())
-        .collect();
-    let mut answers: Vec<Vec<String>> = Vec::with_capacity(questions.len());
-    // One prompt per question, in turn: the screen and the window each answer
-    // a one-question prompt, and the step tells the screen where it stands.
-    for (index, question) in questions.iter().enumerate() {
-        let step = (questions.len() > 1).then(|| QuestionStep {
-            index,
-            headers: headers.clone(),
-            answered: questions
-                .iter()
-                .map(|asked| asked.question.clone())
-                .zip(answers.iter().cloned())
-                .collect(),
-        });
+    // One prompt per question: the screen and the window each answer a
+    // one-question prompt, and the step tells the screen where it stands.
+    // The screen may instead move to another question of the call, or send
+    // it as it stands (t-174220) — then the round asks that question again.
+    let mut round = QuestionRound::new(&questions);
+    loop {
+        let question = round.question();
+        let step = round.step();
         let (responder, response) = tokio::sync::oneshot::channel();
+        let (moves, mut move_back) = tokio::sync::oneshot::channel();
         let prompt = UserQuestionPrompt {
             id: id_gen.next(),
             question: question.question.clone(),
             header: question.header.clone(),
             options: question.options.clone(),
             multi_select: question.is_multi(),
+            moves: step.is_some().then_some(moves),
             step,
             responder,
         };
@@ -311,16 +303,23 @@ pub(super) async fn ask_user_question_async(
             .send(RenderBlock::UserQuestionPrompt(prompt))
             .await
             .map_err(|_| "TUI question channel closed".to_string())?;
-        let raw = response
-            .await
-            .map_err(|_| "User question dismissed without answer".to_string())?;
-        // Numeric picks become their labels — a no-op for the TUI, which
-        // already returns labels.
-        answers.push(raw.iter().map(|answer| resolve_choice(answer, &question.options)).collect());
+        let done = match response.await {
+            // Numeric picks become their labels — a no-op for the TUI, which
+            // already returns labels.
+            Ok(raw) => round.answer(&raw),
+            // The screen moves by sending the move, then dropping the prompt:
+            // the move is in by the time the answer is gone.
+            Err(_) => match move_back.try_recv() {
+                Ok(step) => round.moved(step),
+                Err(_) => return Err("User question dismissed without answer".to_string()),
+            },
+        };
+        if done {
+            break;
+        }
     }
 
-    serde_json::to_string_pretty(&answered_payload(&questions, &answers))
-        .map_err(|e| format!("Failed to format response: {e}"))
+    serde_json::to_string_pretty(&round.payload()).map_err(|e| format!("Failed to format response: {e}"))
 }
 
 pub(super) fn format_hook_message(result: &HookRunResult, fallback: &str) -> String {

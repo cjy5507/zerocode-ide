@@ -868,6 +868,11 @@ pub struct UserQuestionPrompt {
     /// question. The window's frame does not carry it — every question is a
     /// one-question prompt there, asked in turn.
     pub step: Option<super::questions::QuestionStep>,
+    /// Where a screen that moves between the questions of a call sends the
+    /// move instead of an answer, then drops [`Self::responder`]: to another
+    /// question, or to send the call as it stands (t-174220). `None` where
+    /// the asker cannot move — a call of one, or the tools' dispatch road.
+    pub moves: Option<oneshot::Sender<super::questions::QuestionMove>>,
     /// Used by the TUI to resolve the user's answer(s). One element for a
     /// single-select prompt; one per checked option (plus any free-form text)
     /// for a multi-select prompt.

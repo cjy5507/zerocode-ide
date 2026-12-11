@@ -93,6 +93,7 @@ impl TuiUserQuestionChannel {
             options: options.to_vec(),
             multi_select,
             step,
+            moves: None,
             responder,
         };
 

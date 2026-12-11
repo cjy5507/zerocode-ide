@@ -744,6 +744,7 @@ fn a_question_prompt_is_parked_not_answered() {
             ],
             multi_select: false,
             step: None,
+            moves: None,
             responder,
         }))
     };
@@ -779,6 +780,7 @@ fn a_multi_select_prompt_offers_the_comma_list() {
             ],
             multi_select: true,
             step: None,
+            moves: None,
             responder,
         }))
     };

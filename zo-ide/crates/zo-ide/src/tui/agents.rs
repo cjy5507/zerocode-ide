@@ -904,6 +904,8 @@ fn message_question(label: &str) -> Question {
         checked: Vec::new(),
         other_index: None,
         other_input: false,
+        draft: String::new(),
+        next_row: None,
         tips: vec![
             Tip::highlighted("enter to send"),
             Tip::new("esc to return"),

@@ -585,19 +585,21 @@ pub fn plan_update_cell(items: &[TodoResultItem], width: usize) -> Vec<Line> {
 ///   · Checks → Unit, e2e
 /// ```
 ///
-/// 끊겼으면 머리에 `(interrupted)`(시안)가 붙고 답 없는 질문 뒤에
-/// `(unanswered)`(dim), 마지막에 `  ↳ interrupted with N unanswered` 가 선다.
-/// `rows` 는 `(label, answers)` — 답이 없으면 `None`.
+/// 답 없는 질문 뒤에는 `(unanswered)`(dim)가 선다. 끊겼으면(`interrupted`)
+/// 머리에 `(interrupted)`(시안)가 붙고 마지막에 `  ↳ interrupted with N
+/// unanswered` 가 선다 — 건너뛴 질문을 두고 보낸 것은 끊긴 것이 아니다
+/// (t-174220). `rows` 는 `(label, answers)` — 답이 없으면 `None`.
 #[must_use]
-pub fn question_cell(rows: &[(String, Option<Vec<String>>)], width: usize) -> Vec<Line> {
+pub fn question_cell(rows: &[(String, Option<Vec<String>>)], interrupted: bool, width: usize) -> Vec<Line> {
     let total = rows.len();
     let answered = rows.iter().filter(|(_, answers)| answers.is_some()).count();
+    let interrupted = interrupted && answered < total;
     let mut header = vec![
         Span::dim("• "),
         Span::bold("Questions"),
         Span::dim(format!(" {answered}/{total} answered")),
     ];
-    if answered < total {
+    if interrupted {
         header.push(Span::new(
             " (interrupted)",
             Style::new().fg(palette::COMMAND_TOKEN),
@@ -618,7 +620,7 @@ pub fn question_cell(rows: &[(String, Option<Vec<String>>)], width: usize) -> Ve
         };
         out.extend(text_rows(label, Style::new(), (Span::raw("  · "), Span::raw("    ")), tail, width));
     }
-    if answered < total {
+    if interrupted {
         let line = Line::new(vec![
             Span::new("  ↳ ", Style::new().fg(palette::COMMAND_TOKEN).dim()),
             Span::new(
@@ -3431,7 +3433,7 @@ mod question_cell_line_tests {
     #[test]
     fn no_row_carries_a_line_break_and_every_later_row_keeps_the_indent() {
         for width in [80, 24] {
-            let rows = plain(&question_cell(&[(QUESTION.to_string(), Some(vec!["keep the cache\nand log it".to_string()]))], width));
+            let rows = plain(&question_cell(&[(QUESTION.to_string(), Some(vec!["keep the cache\nand log it".to_string()]))], false, width));
             assert!(rows.iter().all(|row| !row.contains('\n') && !row.contains('\r')), "width {width}: {rows:#?}");
             let asked = rows.iter().position(|row| row.starts_with("  · ")).expect("the question row");
             assert!(rows.len() > asked + 2, "width {width}: the question has more than one row: {rows:#?}");
@@ -3453,6 +3455,7 @@ mod question_cell_line_tests {
                 ("Checks".to_string(), None),
                 ("Scope".to_string(), None),
             ],
+            true,
             80,
         ));
         assert_eq!(
@@ -3464,6 +3467,26 @@ mod question_cell_line_tests {
                 "  · Checks (unanswered)".to_string(),
                 "  · Scope (unanswered)".to_string(),
                 "  ↳ interrupted with 2 unanswered".to_string(),
+            ]
+        );
+    }
+
+    /// Sent with a question passed over: that one is unanswered, and the
+    /// call is not interrupted (t-174220 명세 T6).
+    #[test]
+    fn a_call_sent_with_a_question_passed_over_is_not_interrupted() {
+        let rows = plain(&question_cell(
+            &[("Cache".to_string(), None), ("Checks".to_string(), Some(vec!["Unit".to_string()]))],
+            false,
+            80,
+        ));
+        assert_eq!(
+            rows,
+            vec![
+                String::new(),
+                "• Questions 1/2 answered".to_string(),
+                "  · Cache (unanswered)".to_string(),
+                "  · Checks → Unit".to_string(),
             ]
         );
     }

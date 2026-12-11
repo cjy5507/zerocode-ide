@@ -3986,6 +3986,9 @@ fn two_questions_are_asked_in_turn_and_answered_per_question() {
     assert_eq!(steps.len(), 2);
     assert_eq!(steps[0].index, 0);
     assert_eq!(steps[0].headers, vec!["Cache".to_string(), "Checks".to_string()]);
-    assert!(steps[0].answered.is_empty());
-    assert_eq!(steps[1].answered, vec![("Which store?".to_string(), vec!["Redis".to_string()])]);
+    assert_eq!(steps[0].answered, vec![("Which store?".to_string(), None), ("Which checks?".to_string(), None)]);
+    assert_eq!(
+        steps[1].answered,
+        vec![("Which store?".to_string(), Some(vec!["Redis".to_string()])), ("Which checks?".to_string(), None)]
+    );
 }

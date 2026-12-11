@@ -209,6 +209,7 @@ mod tests {
             ],
             multi_select: multi,
             step: None,
+            moves: None,
             responder: tx,
         }
     }
