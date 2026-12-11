@@ -107,7 +107,7 @@ impl DenseMemoryRetriever {
 /// Acts as a conservative positive floor that filters non-finite, opposite,
 /// orthogonal, and near-zero vectors before RRF rank-only promotion without
 /// risking rejection of cross-lingual or synonym matches across embedding
-/// models (mirrors OpenClaw `minScore` / Mem0 `threshold`).
+/// models (mirrors `OpenClaw` `minScore` / Mem0 `threshold`).
 pub(crate) const MIN_DENSE_COSINE_SIMILARITY: f32 = 0.25;
 
 impl MemoryRetriever for DenseMemoryRetriever {
