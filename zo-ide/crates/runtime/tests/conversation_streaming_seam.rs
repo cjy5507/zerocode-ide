@@ -2486,3 +2486,119 @@ async fn thought_only_empty_turn_steps_down_effort_from_third_attempt() {
         })
     );
 }
+
+#[tokio::test]
+async fn cancelled_empty_recovery_turn_clears_continuation_reminder_and_effort_cap() {
+    crate::trace_root::isolate();
+    let _env = hermetic_env();
+
+    struct ContinueOnceThenAbortApi {
+        calls: AtomicUsize,
+        requests: std::sync::Mutex<Vec<ApiRequest>>,
+        abort: runtime::HookAbortSignal,
+    }
+
+    impl AsyncApiClient for ContinueOnceThenAbortApi {
+        fn stream_async<'a>(
+            &'a self,
+            request: ApiRequest,
+            render_tx: mpsc::Sender<RenderBlock>,
+            text_block_id: BlockId,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.requests.lock().expect("requests").push(request);
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call < 3 {
+                    return Ok(vec![
+                        AssistantEvent::StopReason("end_turn".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                if call == 3 {
+                    self.abort.abort();
+                    return Err(RuntimeError::new("aborted during continuation recovery"));
+                }
+                let text = "fresh turn answer".to_string();
+                render_tx
+                    .send(RenderBlock::TextDelta {
+                        id: text_block_id,
+                        text: text.clone(),
+                        done: true,
+                    })
+                    .await
+                    .map_err(|_| RuntimeError::new("channel closed"))?;
+                Ok(vec![
+                    AssistantEvent::TextDelta(text),
+                    AssistantEvent::StopReason("end_turn".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            })
+        }
+    }
+
+    let abort = runtime::HookAbortSignal::new();
+    let client = Arc::new(ContinueOnceThenAbortApi {
+        calls: AtomicUsize::new(0),
+        requests: std::sync::Mutex::new(Vec::new()),
+        abort: abort.clone(),
+    });
+    let mut runtime = runtime_on(client.clone(), "gemini-4-neon");
+    runtime.set_hook_abort_signal(abort);
+
+    let (tx, rx) = mpsc::channel(DEFAULT_STREAMING_CHANNEL_CAPACITY);
+    let drain = drain_task(rx);
+    let prompter: Arc<dyn PermissionPrompter> = Arc::new(DenyPrompter);
+    let cancelled = runtime
+        .run_turn_streaming("turn one", tx, prompter)
+        .await;
+    let _ = drain.await.expect("drain");
+    assert!(
+        matches!(cancelled, Err(runtime::StreamingTurnError::Cancelled)),
+        "expected cancelled turn, got {cancelled:?}"
+    );
+    assert!(
+        runtime.transient_reminders().iter().all(|reminder| {
+            !reminder.contains("[zo:empty-response-continuation]")
+                && !reminder.contains("[zo:empty-response-retry]")
+        }),
+        "cancellation must clear empty-stream reminders: {:?}",
+        runtime.transient_reminders()
+    );
+
+    runtime.set_hook_abort_signal(runtime::HookAbortSignal::new());
+    let (fresh_result, _) = run_turn_reporting(&mut runtime, "fresh turn").await;
+    assert_eq!(fresh_result, Ok(1));
+
+    let requests = client.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 5);
+    assert_eq!(
+        requests[3].effort_step,
+        Some(runtime::EffortStep {
+            effort: api::EffortLevel::Low,
+            band_ceiling: Some(api::EffortLevel::Low),
+        })
+    );
+    let fresh = &requests[4];
+    assert!(
+        fresh.wire_reminders.iter().all(|reminder| {
+            !reminder.contains("[zo:empty-response-continuation]")
+                && !reminder.contains("[zo:empty-response-retry]")
+        }),
+        "fresh request wire_reminders must be clean: {:?}",
+        fresh.wire_reminders
+    );
+    assert!(
+        fresh.system_prompt.iter().all(|section| {
+            !section.contains("[zo:empty-response-continuation]")
+                && !section.contains("[zo:empty-response-retry]")
+        }),
+        "fresh request system_prompt must be clean: {:?}",
+        fresh.system_prompt
+    );
+    assert_eq!(
+        fresh.effort_step,
+        None,
+        "effort cap must clear when continuation recovery is cancelled"
+    );
+}

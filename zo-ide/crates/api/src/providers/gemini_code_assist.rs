@@ -1419,6 +1419,9 @@ impl GeminiStreamState {
             events.push(self.message_start());
             self.message_start = GeminiMessageStartState::Started;
         }
+        if response.get("usageMetadata").is_some() {
+            self.usage = usage_from_response(response);
+        }
         let Some(candidate) = response
             .get("candidates")
             .and_then(Value::as_array)
@@ -1497,9 +1500,6 @@ impl GeminiStreamState {
         }
         if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
             self.stop_reason = Some(normalize_finish_reason(reason));
-        }
-        if response.get("usageMetadata").is_some() {
-            self.usage = usage_from_response(response);
         }
         events
     }

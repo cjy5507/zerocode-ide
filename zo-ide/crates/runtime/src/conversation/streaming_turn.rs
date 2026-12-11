@@ -632,6 +632,15 @@ where
         }
     }
 
+    fn clear_empty_stream_transient_state(&mut self) {
+        self.empty_retry_effort_cap = None;
+        self.replace_transient_system_reminder_by_prefix(EMPTY_STREAM_RETRY_REMINDER_PREFIX, None);
+        self.replace_transient_system_reminder_by_prefix(
+            EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
+            None,
+        );
+    }
+
     pub(super) fn accept_assistant_content_turn(
         &mut self,
         empty_retries: &mut usize,
@@ -646,14 +655,9 @@ where
         Vec<PromptCacheEvent>,
         Option<String>,
     ) {
-        self.clear_empty_retry_reminder(*empty_retries);
-        self.replace_transient_system_reminder_by_prefix(
-            EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
-            None,
-        );
+        self.clear_empty_stream_transient_state();
         *empty_retries = 0;
         *empty_recovery_attempted = false;
-        self.empty_retry_effort_cap = None;
         (message, usage, prompt_cache_events, stop_reason)
     }
 
@@ -830,6 +834,7 @@ where
     ) -> StreamingTurnError {
         let error = self.cancel_turn(iteration, reason);
         self.rollback_session_messages(message_count_before);
+        self.clear_empty_stream_transient_state();
         error
     }
 
@@ -866,6 +871,7 @@ where
             }
             self.hook_abort_signal.mark_handled();
         }
+        self.clear_empty_stream_transient_state();
         StreamingTurnError::Cancelled
     }
 

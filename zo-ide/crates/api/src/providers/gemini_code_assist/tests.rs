@@ -3899,3 +3899,37 @@ fn finish_without_finish_reason_reports_none_and_malformed_passes_through() {
         "MALFORMED_FUNCTION_CALL finishReason must pass through unchanged"
     );
 }
+
+#[test]
+fn usage_metadata_only_final_chunk_without_candidates_is_recorded() {
+    let mut state = GeminiStreamState::new("gemini-3.5-flash".to_string());
+    let _ = state.ingest(&json!({
+        "response": {
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": { "parts": [{ "text": "hello" }] }
+            }]
+        }
+    }));
+    let _ = state.ingest(&json!({
+        "response": {
+            "usageMetadata": {
+                "promptTokenCount": 120,
+                "cachedContentTokenCount": 40,
+                "candidatesTokenCount": 15,
+                "thoughtsTokenCount": 10
+            }
+        }
+    }));
+    let finish_events = state.finish();
+    let usage = finish_events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::MessageDelta(delta) => Some(delta.usage),
+            _ => None,
+        })
+        .expect("finish must emit MessageDelta");
+    assert_eq!(usage.input_tokens, 80);
+    assert_eq!(usage.cache_read_input_tokens, 40);
+    assert_eq!(usage.output_tokens, 25);
+}
