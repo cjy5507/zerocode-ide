@@ -173,7 +173,10 @@ process.on("uncaughtException", (error) => {
 
 /* 2D 판은 러너가 WebGL2를 주든 말든 SVG 손으로 잰다. WebGL2가 서는 러너(SwiftShader로 그리는 판)에서는
  * 페인터 표가 GL을 고르고, 그러면 아래의 SVG 계약이 GL이 판에 숨겨 둔 견본(0×0 그림 넷, 점 77개)을 세게 된다. */
-const twoDHand = await page.evaluate(() => ({ hand: knowledgePainterChoice(), webgl2: knowledgeGlSupported() }));
+const twoDHand = await page.evaluate(async () => {
+  await ensureKnowledge3d();
+  return { hand: knowledgePainterChoice(), webgl2: knowledgeGlSupported() };
+});
 ok("the 2D page paints with the SVG hand whether or not the host offers WebGL2",
   () => twoDHand.hand === "svg", JSON.stringify(twoDHand));
 

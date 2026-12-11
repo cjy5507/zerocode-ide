@@ -568,6 +568,49 @@ function ensureVendorThree() {
   });
 }
 
+const shellLoads = new Map();
+
+function loadShellScript(src, isReady) {
+  if (isReady()) return Promise.resolve();
+  let pending = shellLoads.get(src);
+  if (pending) return pending;
+  pending = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = src;
+    script.onload = () => {
+      if (isReady()) {
+        resolve();
+      } else {
+        shellLoads.delete(src);
+        reject(new Error(`${src} loaded without expected readiness`));
+      }
+    };
+    script.onerror = () => {
+      shellLoads.delete(src);
+      reject(new Error(`failed to load ${src}`));
+    };
+    document.head.appendChild(script);
+  });
+  shellLoads.set(src, pending);
+  return pending;
+}
+
+function ensureKnowledge3d() {
+  return loadShellScript("./shell-knowledge-3d.js", () => typeof makeKnowledgeGlPainter === "function");
+}
+
+function ensureKnowledgeSupply() {
+  return loadShellScript("./shell-knowledge-supply.js", () => typeof knowledgeSupplyView === "function");
+}
+
+function ensureKnowledgeUniverse() {
+  return loadShellScript("./shell-knowledge-universe.js", () => typeof paintKnowledgeUniverse === "function");
+}
+
+function ensureBoardOrbit() {
+  return loadShellScript("./shell-board-orbit.js", () => typeof paintAgentOrbit === "function");
+}
+
 const tabstrip = el("tabstrip");
 const stage = el("stage");
 const placeholder = el("placeholder");

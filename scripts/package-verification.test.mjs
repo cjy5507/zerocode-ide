@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { parse } from "yaml";
+import {
+  EAGER_SCRIPT_BUDGET_BYTES,
+  EAGER_TOTAL_BUDGET_BYTES,
+  assertBootPayloadBudget,
+  formatBootPayloadSummary,
+  measureBootPayload,
+} from "./build-ui-dist.mjs";
 import { laneMaxSoloJudged, requirePackageVerification, requireSoloJudgedWithinBound } from "./package-verification.mjs";
 
 // A public source snapshot leaves the workflow out, and lists the folders it left out, one a line, in .public-snapshot
@@ -286,4 +293,25 @@ test("a red verify step passes only through a solo judgment that ran and passed"
     delete unseen.jobs[name].outputs[Object.keys(unseen.jobs[name].outputs).at(-1)];
     assert.notDeepEqual(soloJudgeProblems(unseen), [], `${name}: a leg with no output must be refused`);
   }
+});
+
+test("boot payload budget guard passes on the repository ui tree and rejects over-budget payloads", async () => {
+  const payload = await measureBootPayload();
+  assert.doesNotThrow(() => assertBootPayloadBudget(payload));
+  assert(payload.eagerScriptsBytes > 0 && payload.eagerScriptsBytes <= EAGER_SCRIPT_BUDGET_BYTES);
+  assert(payload.eagerTotalBytes > payload.eagerScriptsBytes && payload.eagerTotalBytes <= EAGER_TOTAL_BUDGET_BYTES);
+  assert(payload.lazyScripts.includes("shell-knowledge-3d.js"));
+  assert(payload.lazyScripts.includes("shell-knowledge-supply.js"));
+  assert(payload.lazyScripts.includes("shell-knowledge-universe.js"));
+  assert(payload.lazyScripts.includes("shell-board-orbit.js"));
+  assert.match(formatBootPayloadSummary(payload), /^boot payload: eager scripts \d+ -> \d+ B/);
+
+  assert.throws(
+    () => assertBootPayloadBudget({ ...payload, eagerScriptsBytes: EAGER_SCRIPT_BUDGET_BYTES + 1 }),
+    /eager scripts \d+ B exceed budget/,
+  );
+  assert.throws(
+    () => assertBootPayloadBudget({ ...payload, eagerTotalBytes: EAGER_TOTAL_BUDGET_BYTES + 1 }),
+    /eager total \d+ B exceed budget/,
+  );
 });

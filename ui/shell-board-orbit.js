@@ -322,40 +322,11 @@ const ORBIT = Object.freeze({
 
 /* ---- 고른 보기 ------------------------------------------------------------- */
 
-/* 움직임을 줄이라는 판인가 — 한 번 묻고 바뀔 때 듣는다. */
-const agentOrbitMotion = typeof window.matchMedia === "function" ? window.matchMedia(ORBIT.reduced) : null;
-
-function agentOrbitReduced() {
-  return agentOrbitMotion?.matches === true;
-}
-
-/* 사람이 고른 보기. `null`은 아직 저장소를 읽지 않았다는 뜻이다 — 보드를 처음 그릴
- * 때 한 번 읽는다. */
-let agentOrbitHeld = null;
-
 /* 입체를 그릴 수 없는 까닭 — `null`(그릴 수 있다), `unsupported`(WebGL2나 three.js가 없는
  * 창), `lost`(그래픽 장치가 컨텍스트를 놓았다). 까닭이 서 있는 동안 판은 카드로 서고, 토글이
  * 그 까닭을 말한다. 고른 보기(저장된 선택)는 그대로다 — 돌아오면 다시 입체로 선다. */
 let agentOrbitBroken = null;
 let agentOrbitProbed = false;
-
-/* 고른 적이 없는 사람의 보기: 입체. 움직임을 줄이라는 판에서는 카드 — 움직이는 그림이
- * 기본으로 서면 그 사람이 처음 보는 것이 그 사람이 끄라고 한 움직임이다. */
-function agentOrbitDefaultChoice() {
-  return agentOrbitReduced() ? ORBIT.cards : ORBIT.orbit;
-}
-
-function agentOrbitChoice() {
-  if (agentOrbitHeld !== null) return agentOrbitHeld;
-  let kept = null;
-  try {
-    kept = localStorage.getItem(ORBIT.store);
-  } catch {
-    // 저장소를 못 읽는 판은 고른 적 없는 판이다.
-  }
-  agentOrbitHeld = kept === ORBIT.orbit || kept === ORBIT.cards ? kept : agentOrbitDefaultChoice();
-  return agentOrbitHeld;
-}
 
 /* 이 창이 입체를 그릴 수 있는가. 처음 한 번 버리는 캔버스로 WebGL2를 물어보고(그 컨텍스트는
  * 곧바로 놓는다), 답을 든다. 유실은 판의 캔버스가 알려 온다(`agentOrbitLost`). */
@@ -372,29 +343,6 @@ function agentOrbitCapable() {
     else agentOrbitBroken = "unsupported";
   }
   return agentOrbitBroken === null;
-}
-
-/* 토글의 손. 고른 것을 한 키에 적고 관계 그림을 다시 그린다 — 그림이 둘 중 무엇을
- * 세울지는 `dressAgentOrbitMode`가 정한다. 입체로 돌아오는 판은, 사람이 배율을 쥔
- * 적이 없으면 배율을 1로 둔다: 카드 그림의 맞춤이 내린 배율은 카드의 것이다. */
-function setAgentOrbitChoice(view, choice) {
-  if (choice !== ORBIT.orbit && choice !== ORBIT.cards) return;
-  if (choice === ORBIT.orbit && !agentOrbitCapable()) return;
-  if (agentOrbitChoice() === choice) return;
-  agentOrbitHeld = choice;
-  try {
-    localStorage.setItem(ORBIT.store, choice);
-  } catch {
-    // 저장하지 못해도 이 창은 고른 보기로 선다 — 다음 시작만 기본으로 돌아간다.
-  }
-  if (choice === ORBIT.orbit && !agentGraphZoomTaken) setAgentGraphZoom(view, 1);
-  agentOrbitRepaint(view);
-}
-
-function agentOrbitRepaint(view) {
-  const model = agentGraphFullModel(view);
-  if (model) paintAgentGraph(view, model);
-  else wireAgentOrbitToggle(view);
 }
 
 /* 입체를 그릴 수 없는 까닭의 말. */

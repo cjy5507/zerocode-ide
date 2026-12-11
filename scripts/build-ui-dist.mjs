@@ -15,6 +15,13 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SOURCE = join(ROOT, "ui");
 const DIST = join(SOURCE, "dist");
 
+const BASELINE_EAGER_SCRIPTS_BYTES = 8714806;
+const BASELINE_LAZY_SCRIPTS_BYTES = 4489667;
+const BASELINE_EAGER_TOTAL_BYTES = 11594565;
+const BOOT_BUDGET_HEADROOM_BYTES = 64 * 1024;
+export const EAGER_SCRIPT_BUDGET_BYTES = 8230109 + BOOT_BUDGET_HEADROOM_BYTES;
+export const EAGER_TOTAL_BUDGET_BYTES = 11109627 + BOOT_BUDGET_HEADROOM_BYTES;
+
 // Production web assets, and only production web assets. Keep this list
 // explicit: copying ui/ recursively also ships browser fixtures,
 // build scripts and local filesystem debris inside the desktop binary.
@@ -99,39 +106,114 @@ const FILES = Object.freeze([
 
 // The HTML is the consumer of this allowlist. Matching two producer lists
 // cannot detect a newly loaded script omitted by both of them.
-for (const htmlFile of ["index.html", "bots/index.html"]) {
-  const markup = await readFile(join(SOURCE, htmlFile), "utf8");
-  const baseDir = dirname(htmlFile) === "." ? "" : dirname(htmlFile);
-  for (const [tag] of markup.matchAll(/<(?:script|link)\b[^>]*>/gi)) {
-    const reference = tag.match(/\b(?:src|href)\s*=\s*["']([^"']+)["']/i)?.[1];
-    if (!reference || /^(?:[a-z]+:|\/\/|#)/i.test(reference)) continue;
-    const cleanRef = reference.split(/[?#]/)[0];
-    const name = join(baseDir, cleanRef).split(sep).join("/");
-    if (!FILES.includes(name)) throw new Error(`${htmlFile} references an unshipped UI asset: ${name}`);
+async function validateAssets(sourceDir = SOURCE) {
+  for (const htmlFile of ["index.html", "bots/index.html"]) {
+    const markup = await readFile(join(sourceDir, htmlFile), "utf8");
+    const baseDir = dirname(htmlFile) === "." ? "" : dirname(htmlFile);
+    for (const [tag] of markup.matchAll(/<(?:script|link)\b[^>]*>/gi)) {
+      const reference = tag.match(/\b(?:src|href)\s*=\s*["']([^"']+)["']/i)?.[1];
+      if (!reference || /^(?:[a-z]+:|\/\/|#)/i.test(reference)) continue;
+      const cleanRef = reference.split(/[?#]/)[0];
+      const name = join(baseDir, cleanRef).split(sep).join("/");
+      if (!FILES.includes(name)) throw new Error(`${htmlFile} references an unshipped UI asset: ${name}`);
+    }
   }
-}
-// The stylesheets are consumers too: a font named by `url()` and left off the
-// list would ship a window drawing the fallback face with no error anywhere.
-for (const sheet of FILES.filter((name) => name.endsWith(".css"))) {
-  const css = await readFile(join(SOURCE, sheet), "utf8");
-  for (const [, quoted, bare] of css.matchAll(/url\(\s*(?:["']([^"']+)["']|([^)\s]+))\s*\)/gi)) {
-    const reference = quoted ?? bare;
-    if (/^(?:[a-z]+:|\/\/|#)/i.test(reference)) continue;
-    const name = join(dirname(sheet), reference).split(sep).join("/").split(/[?#]/)[0];
-    if (!FILES.includes(name)) throw new Error(`${sheet} references an unshipped UI asset: ${name}`);
+  // The stylesheets are consumers too: a font named by `url()` and left off the
+  // list would ship a window drawing the fallback face with no error anywhere.
+  for (const sheet of FILES.filter((name) => name.endsWith(".css"))) {
+    const css = await readFile(join(sourceDir, sheet), "utf8");
+    for (const [, quoted, bare] of css.matchAll(/url\(\s*(?:["']([^"']+)["']|([^)\s]+))\s*\)/gi)) {
+      const reference = quoted ?? bare;
+      if (/^(?:[a-z]+:|\/\/|#)/i.test(reference)) continue;
+      const name = join(dirname(sheet), reference).split(sep).join("/").split(/[?#]/)[0];
+      if (!FILES.includes(name)) throw new Error(`${sheet} references an unshipped UI asset: ${name}`);
+    }
+  }
+
+  // The scripts are consumers as well: the agent marks are named by a string in
+  // shell-settings.js, and v1.1.124 shipped a window without them because only
+  // the HTML and the stylesheets were read here. A quoted path under one of the
+  // asset folders must be on the list.
+  for (const script of FILES.filter((name) => name.endsWith(".js") && !name.startsWith("vendor/"))) {
+    const source = await readFile(join(sourceDir, script), "utf8");
+    for (const [, name] of source.matchAll(/["'`]((?:marks|fonts)\/[\w./-]+)["'`]/g)) {
+      if (!FILES.includes(name)) throw new Error(`${script} references an unshipped UI asset: ${name}`);
+    }
   }
 }
 
-// The scripts are consumers as well: the agent marks are named by a string in
-// shell-settings.js, and v1.1.124 shipped a window without them because only
-// the HTML and the stylesheets were read here. A quoted path under one of the
-// asset folders must be on the list.
-for (const script of FILES.filter((name) => name.endsWith(".js") && !name.startsWith("vendor/"))) {
-  const source = await readFile(join(SOURCE, script), "utf8");
-  for (const [, name] of source.matchAll(/["'`]((?:marks|fonts)\/[\w./-]+)["'`]/g)) {
-    if (!FILES.includes(name)) throw new Error(`${script} references an unshipped UI asset: ${name}`);
+export async function measureBootPayload(sourceDir = SOURCE, files = FILES) {
+  const markup = await readFile(join(sourceDir, "index.html"), "utf8");
+  const indexHtmlBytes = Buffer.byteLength(markup, "utf8");
+  const live = markup.replace(/<!--[\s\S]*?-->/g, "");
+  const eagerScripts = [];
+  const eagerCss = [];
+  for (const [tag] of live.matchAll(/<(script|link)\b[^>]*>/gi)) {
+    const kind = tag.slice(1, tag.search(/[\s>]/));
+    if (/^script$/i.test(kind)) {
+      const src = tag.match(/\bsrc\s*=\s*["']([^"']+)["']/i)?.[1];
+      if (!src || /^(?:[a-z]+:|\/\/|#)/i.test(src)) continue;
+      const name = src.split(/[?#]/)[0].replace(/^\.\//, "");
+      if (!eagerScripts.includes(name)) eagerScripts.push(name);
+    } else if (/\brel\s*=\s*["'][^"']*\bstylesheet\b[^"']*["']/i.test(tag)) {
+      const href = tag.match(/\bhref\s*=\s*["']([^"']+)["']/i)?.[1];
+      if (!href || /^(?:[a-z]+:|\/\/|#)/i.test(href)) continue;
+      const name = href.split(/[?#]/)[0].replace(/^\.\//, "");
+      if (!eagerCss.includes(name)) eagerCss.push(name);
+    }
+  }
+
+  let eagerScriptsBytes = 0;
+  for (const name of eagerScripts) {
+    eagerScriptsBytes += (await stat(join(sourceDir, name))).size;
+  }
+  let eagerCssBytes = 0;
+  for (const name of eagerCss) {
+    eagerCssBytes += (await stat(join(sourceDir, name))).size;
+  }
+  const eagerSet = new Set(eagerScripts);
+  const lazyScripts = files.filter((name) => /^(?:shell-.*\.js|vendor\/.*\.js)$/.test(name) && !eagerSet.has(name));
+  let lazyScriptsBytes = 0;
+  for (const name of lazyScripts) {
+    lazyScriptsBytes += (await stat(join(sourceDir, name))).size;
+  }
+  const eagerTotalBytes = eagerScriptsBytes + eagerCssBytes + indexHtmlBytes;
+  return {
+    eagerScripts,
+    eagerScriptsBytes,
+    lazyScripts,
+    lazyScriptsBytes,
+    eagerCss,
+    eagerCssBytes,
+    indexHtmlBytes,
+    eagerTotalBytes,
+  };
+}
+
+export function assertBootPayloadBudget(
+  payload,
+  {
+    maxEagerScriptBytes = EAGER_SCRIPT_BUDGET_BYTES,
+    maxEagerTotalBytes = EAGER_TOTAL_BUDGET_BYTES,
+  } = {},
+) {
+  if (payload.eagerScriptsBytes > maxEagerScriptBytes) {
+    throw new Error(
+      `boot payload guard: eager scripts ${payload.eagerScriptsBytes} B exceed budget ${maxEagerScriptBytes} B (+${payload.eagerScriptsBytes - maxEagerScriptBytes} B)`,
+    );
+  }
+  if (payload.eagerTotalBytes > maxEagerTotalBytes) {
+    throw new Error(
+      `boot payload guard: eager total ${payload.eagerTotalBytes} B exceed budget ${maxEagerTotalBytes} B (+${payload.eagerTotalBytes - maxEagerTotalBytes} B)`,
+    );
   }
 }
+
+export function formatBootPayloadSummary(payload) {
+  return `boot payload: eager scripts ${BASELINE_EAGER_SCRIPTS_BYTES} -> ${payload.eagerScriptsBytes} B (${payload.eagerScripts.length} files, budget ${EAGER_SCRIPT_BUDGET_BYTES} B), lazy ${BASELINE_LAZY_SCRIPTS_BYTES} -> ${payload.lazyScriptsBytes} B (${payload.lazyScripts.length} files), eager total ${BASELINE_EAGER_TOTAL_BYTES} -> ${payload.eagerTotalBytes} B (budget ${EAGER_TOTAL_BUDGET_BYTES} B)`;
+}
+
+export { FILES };
 
 const portable = (path) => path.split(sep).join("/");
 
@@ -192,6 +274,12 @@ async function build() {
   }
 }
 
-const checkOnly = process.argv.slice(2).includes("--check");
-const digest = checkOnly ? await assertExact(DIST) : await build();
-console.log(`${checkOnly ? "checked" : "built"} ui/dist (${FILES.length} files, sha256 ${digest})`);
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await validateAssets();
+  const payload = await measureBootPayload();
+  assertBootPayloadBudget(payload);
+  const checkOnly = process.argv.slice(2).includes("--check");
+  const digest = checkOnly ? await assertExact(DIST) : await build();
+  console.log(`${checkOnly ? "checked" : "built"} ui/dist (${FILES.length} files, sha256 ${digest})`);
+  console.log(formatBootPayloadSummary(payload));
+}

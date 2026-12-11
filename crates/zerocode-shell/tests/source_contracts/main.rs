@@ -7416,13 +7416,22 @@ mod tests {
             .into_iter()
             .filter(|name| name != MARKDOWN_READER)
             .collect();
+        let boot = include_str!("../../../../ui/shell-boot.js");
         let expected: Vec<String> = crate::ui_source::WINDOW_PARTS
             .iter()
             .map(|(name, _)| format!("./{name}"))
+            .filter(|src| {
+                let lazy = boot.contains(&format!("loadShellScript(\"{src}\""));
+                assert!(
+                    !(lazy && sources.contains(src)),
+                    "ui/index.html loads {src} eagerly even though shell-boot.js lazy-loads it"
+                );
+                !lazy
+            })
             .collect();
         assert_eq!(
             sources, expected,
-            "ui/index.html loads something other than this window's own files, \
+            "ui/index.html loads something other than this window's own eager files, \
              or loads them in the wrong order"
         );
         // The reader travels with its licences and the recipe that rebuilds
@@ -7564,8 +7573,16 @@ mod tests {
             "scripts/build-ui-dist.mjs does not ship vendor/three.js"
         );
         assert!(
-            markup.contains("./shell-board-orbit.js"),
-            "ui/index.html does not load the 3D view"
+            !markup.contains("./shell-board-orbit.js"),
+            "ui/index.html loads shell-board-orbit.js eagerly at boot instead of on demand"
+        );
+        assert!(
+            boot.contains("loadShellScript(\"./shell-board-orbit.js\""),
+            "ui/shell-boot.js does not lazy-load shell-board-orbit.js on demand"
+        );
+        assert!(
+            dist.contains("\"shell-board-orbit.js\""),
+            "scripts/build-ui-dist.mjs does not ship shell-board-orbit.js"
         );
 
         // The CSP admits no worker and no `blob:`, and the window's console

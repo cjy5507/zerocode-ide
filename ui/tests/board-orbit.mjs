@@ -2015,7 +2015,7 @@ async function openMainNameOrbit(page, fixture) {
   await installHarnessWaits(page);
   const opened = await page.evaluate(mainNameFixture, fixture);
   await page.evaluate(({ term, timeout }) => window.__UNTIL__(
-    () => agentOrbitFrames > 0
+    () => typeof agentOrbitFrames === "number" && agentOrbitFrames > 0
       && document.querySelector(`#board-view:not([hidden]) [data-orbit-key="agent:term:${term}"]`)
       && document.querySelector(`.wt-agent[data-term="${term}"] .wt-agent-name`),
     "the first 3D frame, visible board agent label, and sidebar agent name",
