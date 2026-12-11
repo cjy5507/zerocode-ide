@@ -533,7 +533,7 @@ fn resolve(pending: Vec<PendingPage>, capped: bool) -> (CorpusScan, BTreeMap<Pat
                 Arc::new(
                     IndexedCorpusPage::new(entry, &body, relations)
                         .ingested(page.ingested_at.clone())
-                        .project(page.project.clone()),
+                        .project(page.project.as_deref()),
                 )
             }
             // The `Arc` is shared with every retriever built from an earlier

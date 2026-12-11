@@ -449,8 +449,8 @@ impl IndexedCorpusPage {
 
     /// The same page, carrying the project it belongs to.
     #[must_use]
-    pub fn project(mut self, project: Option<String>) -> Self {
-        self.project = project.as_deref().and_then(normalized_project_name);
+    pub fn project(mut self, project: Option<&str>) -> Self {
+        self.project = project.and_then(normalized_project_name);
         self
     }
 
@@ -5016,7 +5016,7 @@ mod tests {
                             })
                             .collect(),
                     )
-                    .project(page.project.map(ToOwned::to_owned)),
+                    .project(page.project),
                 )
             })
             .collect();
