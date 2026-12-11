@@ -211,10 +211,20 @@ fn bots_turn_finish_guard_always_emits_a_nonworking_mood() {
     let code = shipped_bots_cmd();
     let guard = block_after(&code, "impl Drop for TurnFinishGuard<'_>");
     assert!(
-        guard.contains("kind: \"bot_mood\""),
+        guard.contains("complete_bot_turn_and_notify(") && guard.contains("self.final_mood"),
+        "TurnFinishGuard::drop must delegate turn completion through complete_bot_turn_and_notify"
+    );
+    let wave_turn = block_after(&code, "fn run_parallel_discussion_wave_turn(");
+    assert!(
+        wave_turn.contains("complete_bot_turn_and_notify("),
+        "run_parallel_discussion_wave_turn must share complete_bot_turn_and_notify"
+    );
+    let helper = block_after(&code, "fn complete_bot_turn_and_notify(");
+    assert!(
+        helper.contains("kind: \"bot_mood\""),
         "turn completion must emit mood even when there is no reply or queue change"
     );
-    assert!(guard.contains("mood: Some(self.final_mood)"));
+    assert!(helper.contains("mood: Some(final_mood)"));
 }
 
 #[test]
