@@ -4630,7 +4630,7 @@ mod card_tests {
 /// an amber `▲ Full Access` first, and the composer's own `◆` beside `smart`.
 #[cfg(test)]
 mod footer_mark_tests {
-    use super::{footer, rainbow_effort_spans};
+    use super::{footer, format_smart_active_effort, rainbow_effort_spans};
     use crate::tui::composer::EffortTier;
     use crate::tui::palette;
 
