@@ -676,9 +676,8 @@ pub(crate) fn parse_page(text: &str, stem: &str, link_bound: usize) -> PageFacts
         .filter(|held| !held.is_empty())
         .map(str::to_string);
     let project = fields
-        .get("project")
-        .map(|held| unquote(held.trim()).trim().to_lowercase())
-        .filter(|held| !held.is_empty());
+        .get(crate::second_brain_related::PROJECT_FIELD)
+        .and_then(|held| crate::second_brain_related::normalized_project(held));
     let ingested_at = fields
         .get("ingested_at")
         .is_some_and(|held| !unquote(held.trim()).trim().is_empty());

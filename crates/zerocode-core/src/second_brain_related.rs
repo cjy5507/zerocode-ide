@@ -560,11 +560,34 @@ fn ranked(graph: &VaultGraph, left: &Found, right: &Found) -> Ordering {
         .then(left.at.cmp(&right.at))
 }
 
-/// Small 1.15x active-project lexical tie-breaker so active-project pages
-/// outrank equally relevant untagged pages without overriding stronger
-/// lexical matches (not benchmark-tuned).
-pub const PROJECT_MATCH_BOOST_NUM: i64 = 115;
-pub const PROJECT_MATCH_BOOST_DEN: i64 = 100;
+/// Active-project lexical boost numerator paired with [`PROJECT_MATCH_BOOST_DEN`]
+/// so active-project pages outrank untagged pages whose lexical score is within
+/// ~13% (not benchmark-tuned).
+pub const PROJECT_MATCH_BOOST_NUM: u32 = 115;
+/// Denominator for [`PROJECT_MATCH_BOOST_NUM`].
+pub const PROJECT_MATCH_BOOST_DEN: u32 = 100;
+
+/// Frontmatter key tagging a vault page to a specific project or workspace name.
+pub const PROJECT_FIELD: &str = "project";
+
+/// Normalize a frontmatter or workspace `project` key: trim whitespace,
+/// strip one pair of matching surrounding single or double quotes, trim
+/// again, lowercase, and drop empty values.
+#[must_use]
+pub fn normalized_project(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed);
+    let normalized = unquoted.trim().to_lowercase();
+    (!normalized.is_empty()).then_some(normalized)
+}
 
 /// Generic scratch directory names excluded from vault project scoping even if
 /// someone initializes a throwaway `git` repository inside them.
@@ -645,7 +668,8 @@ pub fn related_block(
 
 /// Project-scoped variant of [`related_block`], excluding foreign-project
 /// pages unless `prompt` explicitly names their project and giving
-/// active-project pages a `1.15x` lexical tie-breaker boost.
+/// active-project pages a [`PROJECT_MATCH_BOOST_NUM`] / [`PROJECT_MATCH_BOOST_DEN`]
+/// lexical tie-breaker boost.
 #[must_use]
 pub fn related_block_for_project(
     graph: &VaultGraph,
@@ -779,8 +803,7 @@ fn page_scores(
     let average_name = (total_name_length / vault).max(1.0);
     let average_excerpt = (total_excerpt_length / vault).max(1.0);
     let bar = chance_bar(pages);
-    let project_boost = f64::from(u32::try_from(PROJECT_MATCH_BOOST_NUM).unwrap_or(115))
-        / f64::from(u32::try_from(PROJECT_MATCH_BOOST_DEN).unwrap_or(100));
+    let project_boost = f64::from(PROJECT_MATCH_BOOST_NUM) / f64::from(PROJECT_MATCH_BOOST_DEN);
     for holding in holdings {
         let surprise = discounted_surprise(runs, |token| {
             let word = asked.binary_search(&token).ok()?;
@@ -2160,5 +2183,21 @@ mod tests {
         let block =
             related_block_for_project(&general_only, "quasar", &nothing(), Some("my-app")).unwrap();
         assert_eq!(block.slugs, vec!["wiki/General"]);
+    }
+
+    #[test]
+    fn normalized_project_trims_unquotes_lowercases_and_drops_empty_values() {
+        assert_eq!(normalized_project("my-app").as_deref(), Some("my-app"));
+        assert_eq!(normalized_project("'my-app'").as_deref(), Some("my-app"));
+        assert_eq!(normalized_project("\"my-app\"").as_deref(), Some("my-app"));
+        assert_eq!(
+            normalized_project("  \" My-App \"  ").as_deref(),
+            Some("my-app")
+        );
+        assert_eq!(normalized_project("My-App").as_deref(), Some("my-app"));
+        assert_eq!(normalized_project("   \t\n  "), None);
+        assert_eq!(normalized_project("\"\""), None);
+        assert_eq!(normalized_project("''"), None);
+        assert_eq!(normalized_project(" \"   \" "), None);
     }
 }

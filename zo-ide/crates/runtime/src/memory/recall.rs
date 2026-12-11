@@ -9,7 +9,7 @@ use core_types::text::truncate_on_char_boundary;
 use core_types::{MemoryEntry, MemoryHit, MemoryRetriever};
 use zerocode_core::second_brain_related::{
     PROJECT_MATCH_BOOST_DEN, PROJECT_MATCH_BOOST_NUM, active_project_from_cwd,
-    project_allowed_for_active,
+    normalized_project, project_allowed_for_active,
 };
 use zerocode_core::second_brain_search::NEIGHBOR_RULE;
 
@@ -450,9 +450,7 @@ impl IndexedCorpusPage {
     /// The same page, carrying the project it belongs to.
     #[must_use]
     pub fn project(mut self, project: Option<String>) -> Self {
-        self.project = project
-            .map(|value| value.trim().to_lowercase())
-            .filter(|value| !value.is_empty());
+        self.project = project.as_deref().and_then(normalized_project);
         self
     }
 
@@ -578,9 +576,7 @@ impl LexicalMemoryRetriever {
     /// its pages and suppresses unsolicited foreign-project pages.
     #[must_use]
     pub fn with_active_project(mut self, active_project: Option<&str>) -> Self {
-        self.active_project = active_project
-            .map(|value| value.trim().to_lowercase())
-            .filter(|value| !value.is_empty());
+        self.active_project = active_project.and_then(normalized_project);
         self
     }
 
@@ -1331,7 +1327,8 @@ impl LexicalMemoryRetriever {
             return lexical;
         };
         if active == page_project {
-            lexical.saturating_mul(PROJECT_MATCH_BOOST_NUM) / PROJECT_MATCH_BOOST_DEN
+            lexical.saturating_mul(i64::from(PROJECT_MATCH_BOOST_NUM))
+                / i64::from(PROJECT_MATCH_BOOST_DEN)
         } else {
             lexical
         }

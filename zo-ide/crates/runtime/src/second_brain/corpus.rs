@@ -82,8 +82,7 @@ const MAX_SUMMARY_RELATIONS: usize = 3;
 /// the two is the later word.
 pub const INGESTED_AT_FIELD: &str = "ingested_at";
 
-/// Frontmatter key tagging a page to a specific project/workspace name.
-pub const PROJECT_FIELD: &str = "project";
+pub use zerocode_core::second_brain_related::PROJECT_FIELD;
 
 /// `ingested_at` as seconds since the Unix epoch, or nothing when it is not a
 /// date this can be sure of.
@@ -421,8 +420,7 @@ fn index_page(
         .map(|value| unquote(value.trim()).trim().to_string())
         .filter(|value| !value.is_empty());
     let project = frontmatter_field(frontmatter, PROJECT_FIELD)
-        .map(|value| unquote(value.trim()).trim().to_lowercase())
-        .filter(|value| !value.is_empty());
+        .and_then(zerocode_core::second_brain_related::normalized_project);
     let entry = MemoryEntry {
         summary: base_summary.clone(),
         path: path.display().to_string(),
