@@ -116,6 +116,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "phone_link_new_code",
     "phone_link_revoke",
     "phone_link_test_push",
+    "phone_link_set_device_can_answer",
     "save_remote_workspace",
     "remove_remote_workspace",
     "set_opencode_cookie",

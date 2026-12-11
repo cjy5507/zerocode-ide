@@ -1012,6 +1012,59 @@ impl Window for AppWindow {
             },
         );
     }
+
+    fn answer_question(
+        &self,
+        pane_id: &str,
+        question_id: &str,
+        selections: Vec<zerocode_core::ask::AskSelection>,
+    ) -> server::AnswerOutcome {
+        let Some(term) = pane_id
+            .strip_prefix("term-")
+            .and_then(|digits| digits.parse::<u32>().ok())
+        else {
+            return server::AnswerOutcome::NotFound;
+        };
+        let agents = crate::cmd::board::pane_agents(self.app.state::<AppState>());
+        let Some(agent) = agents.into_iter().find(|row| row.term == term) else {
+            return server::AnswerOutcome::NotFound;
+        };
+        if agent.approval.is_some() {
+            return server::AnswerOutcome::PermissionExcluded;
+        }
+        if zerocode_core::board::Bucket::of_word(&agent.state)
+            != zerocode_core::board::Bucket::Attention
+        {
+            return server::AnswerOutcome::QuestionChanged;
+        }
+        let Some(prompt) = agent.ask_prompt else {
+            return server::AnswerOutcome::QuestionChanged;
+        };
+        if prompt.questions.is_empty()
+            || view::question_id(term, agent.agent, &prompt) != question_id
+        {
+            return server::AnswerOutcome::QuestionChanged;
+        }
+        if !zerocode_core::ask::has_answer(&prompt, &selections) {
+            return server::AnswerOutcome::InvalidAnswer;
+        }
+        match crate::cmd::terminal::answer_ask(
+            self.app.clone(),
+            term,
+            agent.agent.to_string(),
+            prompt,
+            selections,
+        ) {
+            Ok(()) => server::AnswerOutcome::Answered,
+            Err(error) if crate::cmd::terminal::refused_as_passed(&error) => {
+                server::AnswerOutcome::QuestionChanged
+            }
+            Err(error) if crate::cmd::terminal::refused_in_flight(&error) => {
+                server::AnswerOutcome::InFlight
+            }
+            Err(error) => server::AnswerOutcome::Failed(error),
+        }
+    }
 }
 
 /// What the window hears when a phone pairs (`ui/shell-remote.js`).
@@ -1053,6 +1106,7 @@ fn panes_of(app: &AppHandle) -> Vec<PaneView> {
                 worktree: worktree.as_deref(),
                 task_id: task.as_deref(),
                 approval: agent.approval.is_some(),
+                ask: agent.ask_prompt.as_ref(),
             })
         })
         .collect()
@@ -1130,6 +1184,7 @@ pub(crate) fn ring(app: &AppHandle, term: Option<u32>, ring: Ring) {
             group: "attention",
             waiting: Some("question"),
             since_ms: 0,
+            question: None,
         };
         let notice = Notice::for_pane(pane.as_ref().unwrap_or(&fallback), more);
         let _ = link.deliver(&notice).await;
@@ -1226,6 +1281,22 @@ pub(crate) async fn phone_link_revoke(id: String) -> Result<LinkStatus, String> 
         let link = the_link()?;
         link.write_book(|book| {
             book.revoke(&id);
+        });
+        Ok(link.status())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn phone_link_set_device_can_answer(
+    id: String,
+    can_answer: bool,
+) -> Result<LinkStatus, String> {
+    let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_answer");
+    blocking(move || {
+        let link = the_link()?;
+        link.write_book(|book| {
+            book.set_can_answer(&id, can_answer);
         });
         Ok(link.status())
     })

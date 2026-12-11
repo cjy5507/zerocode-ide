@@ -8,9 +8,51 @@
 use std::collections::HashMap;
 
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use zerocode_core::ask::AskPrompt;
 use zerocode_core::board::Bucket;
 
 use super::server::PaneView;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QuestionView {
+    pub(crate) question_id: String,
+    pub(crate) questions: Vec<QuestionItemView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QuestionItemView {
+    pub(crate) question: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) header: Option<String>,
+    pub(crate) multi_select: bool,
+    pub(crate) options: Vec<QuestionOptionView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QuestionOptionView {
+    pub(crate) label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) description: Option<String>,
+}
+
+pub(crate) fn question_id(term: u32, agent: &str, prompt: &AskPrompt) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(term.to_le_bytes());
+    hasher.update([0]);
+    hasher.update(agent.as_bytes());
+    hasher.update([0]);
+    hasher.update(serde_json::to_string(prompt).unwrap_or_default().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
 
 /// Everything the window hands over about one pane; most of it stays here.
 #[derive(Debug, Clone, Default)]
@@ -23,6 +65,7 @@ pub(crate) struct RawPane<'a> {
     pub(crate) worktree: Option<&'a str>,
     pub(crate) task_id: Option<&'a str>,
     pub(crate) approval: bool,
+    pub(crate) ask: Option<&'a AskPrompt>,
 }
 
 /// The last segment of a checkout path — the word a window notice already
@@ -59,6 +102,32 @@ pub(crate) fn project(raw: &RawPane<'_>) -> Option<PaneView> {
     } else {
         name
     };
+    let question = if bucket == Bucket::Attention && !raw.approval {
+        raw.ask
+            .filter(|prompt| !prompt.questions.is_empty())
+            .map(|prompt| QuestionView {
+                question_id: question_id(raw.term, raw.agent, prompt),
+                questions: prompt
+                    .questions
+                    .iter()
+                    .map(|item| QuestionItemView {
+                        question: item.question.clone(),
+                        header: item.header.clone(),
+                        multi_select: item.multi_select,
+                        options: item
+                            .options
+                            .iter()
+                            .map(|opt| QuestionOptionView {
+                                label: opt.label.clone(),
+                                description: opt.description.clone(),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+    } else {
+        None
+    };
     Some(PaneView {
         id: format!("term-{}", raw.term),
         agent: raw.agent.to_string(),
@@ -75,6 +144,7 @@ pub(crate) fn project(raw: &RawPane<'_>) -> Option<PaneView> {
         } else {
             raw.at
         },
+        question,
     })
 }
 
@@ -189,6 +259,7 @@ mod tests {
             worktree: Some("/srv/fixture/secret-client/checkout-a"),
             task_id: Some("t-123"),
             approval: false,
+            ask: None,
         }
     }
 
@@ -271,5 +342,62 @@ mod tests {
         assert_eq!(notice.topic(), "zerocode-term-7");
         assert!(notice.topic().len() <= 32);
         assert_eq!(Notice::test().kind, "test");
+    }
+
+    #[test]
+    fn question_projects_only_for_non_approval_attention_with_questions() {
+        use zerocode_core::ask::{AskOption, AskQuestion};
+
+        let prompt = AskPrompt {
+            questions: vec![AskQuestion {
+                question: "Pick one?".into(),
+                header: Some("Choice".into()),
+                multi_select: false,
+                options: vec![AskOption {
+                    label: "Alpha".into(),
+                    description: Some("First".into()),
+                }],
+            }],
+        };
+
+        let mut pane = raw("waiting");
+        pane.ask = Some(&prompt);
+        let view = project(&pane).expect("attention");
+        let q = view.question.expect("question projected");
+        assert_eq!(q.question_id, question_id(7, "claude", &prompt));
+        assert_eq!(q.question_id.len(), 16);
+        assert!(
+            q.question_id
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert_eq!(q.questions.len(), 1);
+        assert_eq!(q.questions[0].question, "Pick one?");
+        assert_eq!(q.questions[0].options[0].label, "Alpha");
+
+        let mut permission = raw("waiting");
+        permission.approval = true;
+        permission.ask = Some(&prompt);
+        assert!(project(&permission).unwrap().question.is_none());
+
+        let mut working = raw("working");
+        working.ask = Some(&prompt);
+        assert!(project(&working).unwrap().question.is_none());
+
+        let empty_prompt = AskPrompt {
+            questions: Vec::new(),
+        };
+        let mut empty = raw("waiting");
+        empty.ask = Some(&empty_prompt);
+        assert!(project(&empty).unwrap().question.is_none());
+
+        assert_ne!(
+            question_id(7, "claude", &prompt),
+            question_id(8, "claude", &prompt)
+        );
+        assert_ne!(
+            question_id(7, "claude", &prompt),
+            question_id(7, "codex", &prompt)
+        );
     }
 }
