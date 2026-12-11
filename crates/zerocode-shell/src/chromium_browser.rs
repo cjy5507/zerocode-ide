@@ -939,8 +939,11 @@ impl TakeDown for Going<'_> {
 /// one closed at its document's timeout heard its close 8 min 41 s later —
 /// and until the close comes (`do_close` takes the view away) the view stands
 /// where it was born, white, over whatever the window shows there. A view
-/// that is already gone does not hold the close back.
+/// that is already gone does not hold the close back. A view that holds the
+/// keyboard gives it back to the window before it goes out of sight, as
+/// `BrowserPane::hide` asks before it hides (t-176431).
 fn take_down(pane: &mut impl TakeDown) -> Result<(), String> {
+    pane.hand_keys_back();
     let _ = pane.hide();
     pane.close()
 }
