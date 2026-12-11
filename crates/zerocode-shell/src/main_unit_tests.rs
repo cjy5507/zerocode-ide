@@ -6488,57 +6488,27 @@ mod browser_dispatch_outcome_tests {
         );
     }
 
-    fn owned_fill_tabs() -> Workspaces {
-        let workspaces = Workspaces::default();
-        for label in ["browser-4", "browser-5"] {
-            workspaces.register(label, Some("term-1"), false).unwrap();
-            let revision = workspaces.snapshot(label).unwrap().unwrap().revision;
-            workspaces
-                .begin_at(label, Some("term-1"), "read", Some(revision))
-                .unwrap()
-                .unwrap()
-                .finish_observation()
-                .unwrap();
-        }
-        workspaces
-    }
-
-    fn settle_fill_command(
+    fn settled_change(
         workspaces: &Workspaces,
+        verb: &str,
         label: &str,
         answer: impl FnOnce(&mut Dispatch) -> zerocode_hookd::TeamAnswer,
-    ) -> (zerocode_hookd::TeamAnswer, Dispatch, Option<u64>) {
-        let revision = workspaces
-            .snapshot(label)
-            .unwrap()
-            .map(|snapshot| snapshot.revision);
-        let operation = workspaces
-            .begin_at(label, Some("term-1"), "fill", revision)
-            .unwrap();
-        let actor = workspaces
-            .begin_actor_target(Some("term-1"), "fill", Some(label))
-            .unwrap()
-            .unwrap();
-        let mut dispatched = Dispatch::Uncertain;
-        let mut answer = answer(&mut dispatched);
-        if answer.exit_code == 0 {
-            dispatched = Dispatch::Completed;
-        }
-        let settled_revision = operation.and_then(|operation| operation.settle(dispatched));
-        if let Some(revision) = settled_revision
-            && answer.exit_code == 0
+    ) -> (zerocode_hookd::TeamAnswer, Dispatch) {
+        let (mut answer, dispatched) = settled(workspaces, verb, label, answer);
+        if answer.exit_code == 0
+            && dispatched == Dispatch::Completed
+            && let Some(snapshot) = workspaces.snapshot(label).unwrap()
         {
-            stamp_browser_change(&mut answer, revision);
+            stamp_browser_change(&mut answer, snapshot.revision);
         }
-        actor.settle(dispatched);
-        (answer, dispatched, settled_revision)
+        (answer, dispatched)
     }
 
     #[test]
     fn a_partial_fill_failure_reports_every_field_and_keeps_every_owned_tab() {
         use zerocode_core::browser_form::{FillReport, FillResult, FillStatus, FormValue};
-        let workspaces = owned_fill_tabs();
-        let before = workspaces.snapshot("browser-4").unwrap().unwrap();
+        let workspaces = owned_tabs();
+        let before = workspaces.snapshot("browser-1").unwrap().unwrap();
         let report = FillReport {
             results: vec![
                 FillResult {
@@ -6562,10 +6532,9 @@ mod browser_dispatch_outcome_tests {
             passes: 2,
             ..FillReport::default()
         };
-        let (answer, dispatched, settled_revision) =
-            settle_fill_command(&workspaces, "browser-4", |dispatched| {
-                fill_answer(dispatched, "browser-4", &report)
-            });
+        let (answer, dispatched) = settled_change(&workspaces, "fill", "browser-1", |dispatched| {
+            fill_answer(dispatched, "browser-1", &report)
+        });
         assert_eq!(answer.exit_code, 1);
         assert!(
             answer.stdout.is_empty(),
@@ -6587,45 +6556,36 @@ mod browser_dispatch_outcome_tests {
         assert!(answer.stderr.contains("✗ #code Code"), "{}", answer.stderr);
         assert!(answer.stderr.contains("invalid code"), "{}", answer.stderr);
         assert_eq!(dispatched, Dispatch::Completed);
-        assert_eq!(settled_revision, Some(before.revision));
-        let target = workspaces.snapshot("browser-4").unwrap().unwrap();
-        let sibling = workspaces.snapshot("browser-5").unwrap().unwrap();
-        assert_eq!(target.mode, Mode::Agent);
-        assert_eq!(sibling.mode, Mode::Agent);
+        let target = workspaces.snapshot("browser-1").unwrap().unwrap();
+        assert_eq!(target.revision, before.revision);
+        assert_eq!(modes(&workspaces), [Mode::Agent; 2]);
         assert!(!target.needs_observation);
 
         // Subsequent fields observation and retry fill proceed without a person regrant.
         let after_fields = workspaces
-            .begin_at("browser-4", Some("term-1"), "fields", Some(target.revision))
+            .begin_at("browser-1", Some("term-1"), "fields", Some(target.revision))
             .unwrap()
             .unwrap()
             .finish_observation()
             .unwrap();
         let retry = workspaces
-            .begin_at("browser-4", Some("term-1"), "fill", Some(after_fields))
+            .begin_at("browser-1", Some("term-1"), "fill", Some(after_fields))
             .unwrap()
             .unwrap();
         let retry_actor = workspaces
-            .begin_actor_target(Some("term-1"), "fill", Some("browser-4"))
+            .begin_actor_target(Some("term-1"), "fill", Some("browser-1"))
             .unwrap()
             .unwrap();
         assert_eq!(retry.settle(Dispatch::Completed), Some(after_fields));
         retry_actor.settle(Dispatch::Completed);
-        assert_eq!(
-            workspaces.snapshot("browser-4").unwrap().unwrap().mode,
-            Mode::Agent
-        );
-        assert_eq!(
-            workspaces.snapshot("browser-5").unwrap().unwrap().mode,
-            Mode::Agent
-        );
+        assert_eq!(modes(&workspaces), [Mode::Agent; 2]);
     }
 
     #[test]
     fn a_fill_where_all_fields_took_succeeds_and_stamps_the_workspace_revision() {
         use zerocode_core::browser_form::{FillReport, FillResult, FillStatus, FormValue};
-        let workspaces = owned_fill_tabs();
-        let before = workspaces.snapshot("browser-4").unwrap().unwrap();
+        let workspaces = owned_tabs();
+        let before = workspaces.snapshot("browser-1").unwrap().unwrap();
         let report = FillReport {
             results: vec![
                 FillResult {
@@ -6649,10 +6609,9 @@ mod browser_dispatch_outcome_tests {
             ..FillReport::default()
         };
         assert!(report.all_took());
-        let (answer, dispatched, settled_revision) =
-            settle_fill_command(&workspaces, "browser-4", |dispatched| {
-                fill_answer(dispatched, "browser-4", &report)
-            });
+        let (answer, dispatched) = settled_change(&workspaces, "fill", "browser-1", |dispatched| {
+            fill_answer(dispatched, "browser-1", &report)
+        });
         assert_eq!(answer.exit_code, 0);
         assert!(answer.stderr.is_empty(), "{}", answer.stderr);
         assert!(
@@ -6661,41 +6620,48 @@ mod browser_dispatch_outcome_tests {
             answer.stdout
         );
         assert_eq!(dispatched, Dispatch::Completed);
-        assert_eq!(settled_revision, Some(before.revision));
         assert_eq!(
             zerocode_core::agent_browser::observation_revision(&answer.stdout),
             Some(before.revision)
         );
-        assert_eq!(
-            workspaces.snapshot("browser-4").unwrap().unwrap().mode,
-            Mode::Agent
-        );
-        assert_eq!(
-            workspaces.snapshot("browser-5").unwrap().unwrap().mode,
-            Mode::Agent
-        );
+        assert_eq!(modes(&workspaces), [Mode::Agent; 2]);
     }
 
     #[test]
-    fn a_fill_refusal_after_first_send_stays_uncertain_and_pauses_every_owned_tab() {
-        let workspaces = owned_fill_tabs();
-        let refusal = cmd::browser::BrowserRefusal::Sent(cmd::browser::PAGE_TIMED_OUT.to_string());
-        let (answer, dispatched, settled_revision) =
-            settle_fill_command(&workspaces, "browser-4", |dispatched| {
-                executor_refused(dispatched, refusal)
-            });
-        assert_eq!(answer.exit_code, 1);
-        assert!(answer.stdout.is_empty());
-        assert_eq!(dispatched, Dispatch::Uncertain);
-        assert_eq!(settled_revision, None);
-        assert_eq!(
-            workspaces.snapshot("browser-4").unwrap().unwrap().mode,
-            Mode::Paused
-        );
-        assert_eq!(
-            workspaces.snapshot("browser-5").unwrap().unwrap().mode,
-            Mode::Paused
-        );
+    fn a_fill_with_replaced_or_unread_field_stays_uncertain_and_pauses_owned_tabs() {
+        use zerocode_core::browser_form::{FillReport, FillResult, FillStatus, FormValue};
+        for status in [FillStatus::Replaced, FillStatus::Unread] {
+            let workspaces = owned_tabs();
+            let report = FillReport {
+                results: vec![
+                    FillResult {
+                        handle: "#email".to_string(),
+                        status: FillStatus::Set,
+                        kind: "email".to_string(),
+                        label: "Email".to_string(),
+                        now: FormValue::Text("user@example.com".to_string()),
+                        ..FillResult::default()
+                    },
+                    FillResult {
+                        handle: "#code".to_string(),
+                        status,
+                        kind: "text".to_string(),
+                        label: "Code".to_string(),
+                        ..FillResult::default()
+                    },
+                ],
+                passes: 1,
+                ..FillReport::default()
+            };
+            let (answer, dispatched) =
+                settled_change(&workspaces, "fill", "browser-1", |dispatched| {
+                    fill_answer(dispatched, "browser-1", &report)
+                });
+            assert_eq!(answer.exit_code, 1, "{status:?}");
+            assert!(answer.stdout.is_empty(), "{status:?}");
+            assert_eq!(dispatched, Dispatch::Uncertain, "{status:?}");
+            assert_eq!(modes(&workspaces), [Mode::Paused; 2], "{status:?}");
+        }
     }
 }
 

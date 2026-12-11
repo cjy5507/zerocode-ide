@@ -562,10 +562,14 @@ fn only_a_refusal_before_dispatch_is_known_to_have_no_effect() {
     let fill = arm(dispatch, "(\"fill\", _) =>", "(\"screenshot\", _) =>");
     assert!(fill.contains("fill_answer(dispatched, &label, &report)"));
     let fill_answer = block_after(RUNTIME, "fn fill_answer(");
-    assert!(fill_answer.contains("Dispatch::Completed"));
+    let replaced = fill_answer.find("FillStatus::Replaced").unwrap();
+    let unread = fill_answer.find("FillStatus::Unread").unwrap();
+    let completed = fill_answer.find("Dispatch::Completed").unwrap();
+    assert!(replaced < completed && unread < completed);
     assert!(fill_answer.contains("page_refused(label, words)"));
     // A form other than the one read is the executor's own refusal, unsent
     // (t-66200): the arm infers nothing from the report.
+    assert!(!fill.contains("report.stale"));
     assert!(!fill_answer.contains("report.stale"));
     let usage = &dispatch[dispatch.rfind("_ => ").unwrap()..];
     assert!(usage.starts_with("_ => refused_unsent("));
@@ -1163,6 +1167,9 @@ fn the_agent_goes_on_by_its_own_look_and_hears_who_holds_its_tab() {
         .find("stamp_browser_change(&mut answer, revision)")
         .unwrap();
     assert!(settled < stamped);
+    let _guard = answer[settled..stamped]
+        .find("if answer.exit_code == 0 {")
+        .expect("only successful changes carry a stdout revision trailer");
     assert!(answer.contains(".after_failed_look("));
     let dispatch = block_after(RUNTIME, "async fn dispatch_browser_command(");
     let listing = block_after(dispatch, "(\"tabs\", 1) => {");

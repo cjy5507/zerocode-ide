@@ -10133,8 +10133,8 @@ pub(super) async fn answer_browser_command(
                 }
             }
         } else if let Some(revision) = operation.settle(dispatched) {
-            // A change that left the tab in the agent's hands says the
-            // revision its next change goes on at (t-67064).
+            // Only successful (`exit_code == 0`) changes carry a stdout revision
+            // trailer; a completed partial-fill refusal reports on stderr and keeps its revision.
             if answer.exit_code == 0 {
                 stamp_browser_change(&mut answer, revision);
             }
@@ -10889,7 +10889,18 @@ pub(super) fn fill_answer(
     label: &str,
     report: &zerocode_core::browser_form::FillReport,
 ) -> zerocode_hookd::TeamAnswer {
-    *dispatched = crate::browser_workspace::Dispatch::Completed;
+    // All read-back fields leave a known outcome (`Completed`, even when some failed and
+    // `page_refused` exits 1); `Replaced` or `Unread` leaves the outcome unknown (`Uncertain`).
+    let all_read_back = !report.results.iter().any(|result| {
+        matches!(
+            result.status,
+            zerocode_core::browser_form::FillStatus::Replaced
+                | zerocode_core::browser_form::FillStatus::Unread
+        )
+    });
+    if all_read_back {
+        *dispatched = crate::browser_workspace::Dispatch::Completed;
+    }
     let words = zerocode_core::browser_form::fill_lines(report);
     if report.all_took() {
         page_said(label, words)
