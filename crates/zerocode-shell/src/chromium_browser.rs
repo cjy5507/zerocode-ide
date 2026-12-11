@@ -94,6 +94,9 @@ static EXIT_PENDING: AtomicBool = AtomicBool::new(false);
 static LOADED: AtomicBool = AtomicBool::new(false);
 static NEXT_DEVTOOLS_ID: AtomicI32 = AtomicI32::new(1);
 static OPEN_BROWSERS: AtomicUsize = AtomicUsize::new(0);
+/// Pane births CEF was asked for and has not handed over yet
+/// (`on_after_created`), t-175865.
+static BIRTHS: AtomicUsize = AtomicUsize::new(0);
 static PUMP: OnceLock<Arc<PumpScheduler>> = OnceLock::new();
 static LIVE_PANES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -242,10 +245,7 @@ impl PumpScheduler {
         loop {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             while !state.stopped && state.deadline.is_none() {
-                if !INITIALIZED.load(Ordering::Acquire)
-                    || (OPEN_BROWSERS.load(Ordering::Acquire) == 0
-                        && !EXIT_PENDING.load(Ordering::Acquire))
-                {
+                if !INITIALIZED.load(Ordering::Acquire) || !keeps_pumping() {
                     state = self
                         .wake
                         .wait(state)
@@ -259,8 +259,7 @@ impl PumpScheduler {
                 state = next;
                 if state.deadline.is_none()
                     && INITIALIZED.load(Ordering::Acquire)
-                    && (OPEN_BROWSERS.load(Ordering::Acquire) > 0
-                        || EXIT_PENDING.load(Ordering::Acquire))
+                    && keeps_pumping()
                 {
                     break;
                 }
@@ -313,6 +312,21 @@ impl PumpScheduler {
         state.deadline = None;
         self.wake.notify_all();
     }
+}
+
+/// Whether the pump runs every 15 ms on its own, or sleeps until CEF asks
+/// for work.
+fn keeps_pumping() -> bool {
+    pumps_unasked(
+        OPEN_BROWSERS.load(Ordering::Acquire),
+        BIRTHS.load(Ordering::Acquire),
+        EXIT_PENDING.load(Ordering::Acquire),
+    )
+}
+
+/// [`keeps_pumping`] on its three counts.
+fn pumps_unasked(open_browsers: usize, _births: usize, exit_pending: bool) -> bool {
+    open_browsers > 0 || exit_pending
 }
 
 wrap_browser_process_handler! {
@@ -1887,6 +1901,7 @@ fn begin_create_pane(
         first_document: Rc::new(RefCell::new(None)),
     };
     let mut client = BrowserClient::new(handler);
+    BIRTHS.fetch_add(1, Ordering::AcqRel);
     // CEF waits for the persistent profile before invoking on_after_created.
     if browser_host_create_browser(
         Some(&window),
@@ -1897,6 +1912,9 @@ fn begin_create_pane(
         Some(&mut request_context),
     ) != 1
     {
+        let _ = BIRTHS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            count.checked_sub(1)
+        });
         return Err("Chromium child browser creation was rejected".to_string());
     }
     if let Some(pump) = PUMP.get() {
@@ -2475,6 +2493,7 @@ wrap_life_span_handler! {
                 if let Some(host) = browser.host() { host.close_browser(1); }
                 return;
             };
+            let _ = BIRTHS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| count.checked_sub(1));
             let result = if EXIT_PENDING.load(Ordering::Acquire) {
                 Err("Chromium is shutting down".to_string())
             } else {
@@ -3009,6 +3028,21 @@ mod tests {
         };
         take_down(&mut gone).unwrap();
         assert_eq!(gone.moves, ["hide", "close"]);
+    }
+
+    /// The pump runs on its own while a pane is being born, not only while a
+    /// browser is open (t-175865). With no browser open it slept until CEF
+    /// asked for work, and CEF's own pump ends a turn after 10 ms whatever
+    /// work is left (libcef `MessagePumpExternal`) without asking again. On
+    /// 2026-12-12 two panes heard their close in the very second the next
+    /// pane's birth woke the pump (00:59:17 · 01:03:02), and that birth then
+    /// timed out itself.
+    #[test]
+    fn a_birth_under_way_keeps_the_pump_running_with_no_browser_open() {
+        assert!(pumps_unasked(0, 1, false));
+        assert!(pumps_unasked(1, 0, false));
+        assert!(pumps_unasked(0, 0, true));
+        assert!(!pumps_unasked(0, 0, false));
     }
 
     /// A birth that stood but took longer than two seconds writes one line on
