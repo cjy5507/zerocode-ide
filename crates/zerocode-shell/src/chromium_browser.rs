@@ -843,10 +843,7 @@ impl BrowserPane {
             };
             let seen = look(&pane);
             pane.fail_pending("Chromium pane was closed");
-            pane.browser
-                .host()
-                .ok_or_else(|| "Chromium browser host is unavailable".to_string())?
-                .close_browser(1);
+            take_down(&mut pane.browser)?;
             Ok(seen)
         })
     }
@@ -870,6 +867,45 @@ impl BrowserPane {
             })
         })
     }
+}
+
+/// The two native moves that take a Chromium pane down (t-175865); the tests
+/// stand a fake here to pin their order ([`take_down`]).
+trait TakeDown {
+    /// Hide the pane's view.
+    fn hide(&mut self) -> Result<(), String>;
+    /// Ask Chromium to close the browser.
+    fn close(&mut self) -> Result<(), String>;
+}
+
+impl TakeDown for Browser {
+    fn hide(&mut self) -> Result<(), String> {
+        let view = self
+            .host()
+            .ok_or_else(|| "Chromium browser host is unavailable".to_string())?
+            .window_handle();
+        if view.is_null() {
+            return Err("Chromium NSView is unavailable".to_string());
+        }
+        // SAFETY: CEF calls and runs pane operations on its UI thread, which
+        // is the main thread, and a live browser's view is live.
+        unsafe {
+            let _: () = objc2::msg_send![view.cast::<objc2::runtime::AnyObject>(), setHidden: true];
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.host()
+            .ok_or_else(|| "Chromium browser host is unavailable".to_string())?
+            .close_browser(1);
+        Ok(())
+    }
+}
+
+/// Asks Chromium to close a pane.
+fn take_down(pane: &mut impl TakeDown) -> Result<(), String> {
+    pane.close()
 }
 
 fn zoom_level(factor: f64) -> Result<f64, String> {
@@ -2438,10 +2474,8 @@ wrap_life_span_handler! {
             } else {
                 finish_create_pane(pending.options, pending.ready, browser.clone())
             };
-            if result.is_err()
-                && let Some(host) = browser.host()
-            {
-                host.close_browser(1);
+            if result.is_err() {
+                let _ = take_down(browser);
             }
             if let Err(std::sync::mpsc::SendError(Ok(pane))) = pending.created.send(result) {
                 let _ = pane.close();
@@ -2926,6 +2960,49 @@ mod tests {
                 && words.get(12..) == Some(&["MB"][..]),
             "the swap is not whole MB: {line}"
         );
+    }
+
+    /// A fake engine that writes down each native move a take-down makes.
+    #[derive(Default)]
+    struct Down {
+        moves: Vec<&'static str>,
+        no_view: bool,
+    }
+
+    impl TakeDown for Down {
+        fn hide(&mut self) -> Result<(), String> {
+            self.moves.push("hide");
+            if self.no_view {
+                return Err("Chromium NSView is unavailable".to_string());
+            }
+            Ok(())
+        }
+
+        fn close(&mut self) -> Result<(), String> {
+            self.moves.push("close");
+            Ok(())
+        }
+    }
+
+    /// A pane goes out of sight before Chromium is asked to close it
+    /// (t-175865). A failed birth — its document's answers never came, or it
+    /// came after its profile ran out of time — is closed at once, but on
+    /// 2026-12-12 a pane closed at its document's timeout heard its close
+    /// 8 min 41 s later, and its view stood where it was born until then: a
+    /// white square over the person's terminal. A view already gone does not
+    /// hold the close back.
+    #[test]
+    fn a_pane_goes_out_of_sight_before_chromium_is_asked_to_close_it() {
+        let mut pane = Down::default();
+        take_down(&mut pane).unwrap();
+        assert_eq!(pane.moves, ["hide", "close"]);
+
+        let mut gone = Down {
+            no_view: true,
+            ..Down::default()
+        };
+        take_down(&mut gone).unwrap();
+        assert_eq!(gone.moves, ["hide", "close"]);
     }
 
     /// A birth that stood but took longer than two seconds writes one line on
