@@ -1095,8 +1095,11 @@ impl GeminiCodeAssistStream {
                     self.pending.extend(self.state.ingest(&value));
                 }
             } else {
-                // End of the SSE body: flush any open text block, the closing
-                // delta (stop reason + signature), and the stop event.
+                // End of the SSE body: flush any trailing frame without a blank
+                // line, open/close blocks, and emit the closing delta + stop.
+                if let Some(value) = self.parser.flush() {
+                    self.pending.extend(self.state.ingest(&value));
+                }
                 self.pending.extend(self.state.finish());
                 self.done = true;
             }
@@ -1523,10 +1526,7 @@ impl GeminiStreamState {
         }
         events.push(StreamEvent::MessageDelta(MessageDeltaEvent {
             delta: MessageDelta {
-                stop_reason: self
-                    .stop_reason
-                    .clone()
-                    .or_else(|| Some("end_turn".to_string())),
+                stop_reason: self.stop_reason.clone(),
                 stop_sequence: None,
                 stop_details: None,
                 thought_signature: encode_thought_signatures(&self.fc_signatures),

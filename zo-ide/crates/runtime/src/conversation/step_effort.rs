@@ -800,6 +800,26 @@ where
             .and_then(|state| state.next)
     }
 
+    pub(super) fn effective_effort_step(&self) -> Option<EffortStep> {
+        let step = self.step_effort_for_request();
+        let Some(cap) = self.empty_retry_effort_cap else {
+            return step;
+        };
+        match step {
+            Some(s) if s.effort.rung() <= cap.rung() => Some(EffortStep {
+                effort: s.effort,
+                band_ceiling: Some(match s.band_ceiling {
+                    Some(c) if c.rung() < cap.rung() => c,
+                    _ => cap,
+                }),
+            }),
+            _ => Some(EffortStep {
+                effort: cap,
+                band_ceiling: Some(cap),
+            }),
+        }
+    }
+
     /// Start a turn: the counters are the turn's own, and the first request
     /// goes out on the turn's effort — there is no batch to read yet. An
     /// internal subturn is a leg of the same turn (a deep-gate PLAN or

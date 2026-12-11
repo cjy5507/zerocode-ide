@@ -773,10 +773,14 @@ where
             tool_choice,
             // Effort floor for this turn (deep-gate escalation); `None` on an
             // ordinary turn leaves the client's configured effort unchanged.
-            effort_override: self.effort_override,
+            effort_override: if self.empty_retry_effort_cap.is_some() {
+                None
+            } else {
+                self.effort_override
+            },
             // The step governor's effort for this request, when one is
             // installed and applies; `None` leaves the client's own effort.
-            effort_step: self.step_effort_for_request(),
+            effort_step: self.effective_effort_step(),
             // Per-turn wire-model override: the refusal fallback wins over a
             // confidence-cascade escalation (a refusal on the escalated model
             // must still swap to the safe fallback); `None` on an ordinary

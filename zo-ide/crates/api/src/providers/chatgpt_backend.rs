@@ -1025,6 +1025,16 @@ impl ResponsesSseParser {
         self.scanned = 0;
         Some(frame)
     }
+
+    pub(crate) fn flush(&mut self) -> Option<Value> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        let frame = String::from_utf8_lossy(&self.buffer).into_owned();
+        self.buffer.clear();
+        self.scanned = 0;
+        parse_data_frame(&frame)
+    }
 }
 
 fn parse_data_frame(frame: &str) -> Option<Value> {

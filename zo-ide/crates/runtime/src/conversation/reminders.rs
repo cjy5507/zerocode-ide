@@ -664,6 +664,7 @@ where
         // A judgment the last turn's requests never saw land belongs to that
         // turn: dropping its handle lets it finish and write its row unread.
         self.drop_pending_turn_notes();
+        self.empty_retry_effort_cap = None;
         self.replace_transient_system_reminder_by_prefix(EMPTY_STREAM_RETRY_REMINDER_PREFIX, None);
         // Start each turn without stale plan/state/hook reminders; they are
         // refreshed later from durable state / threshold checks when relevant.

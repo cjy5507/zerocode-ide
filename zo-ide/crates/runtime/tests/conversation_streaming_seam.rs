@@ -2299,3 +2299,190 @@ async fn a_request_stopped_for_no_progress_on_the_bottom_rung_ends_the_turn_in_i
     assert_eq!(main.overrides(), vec![None], "no second request");
     assert!(warn_texts(&blocks).is_empty(), "{blocks:?}");
 }
+
+#[tokio::test]
+async fn malformed_function_call_empty_turn_surfaces_reason_and_steps_down_effort() {
+    crate::trace_root::isolate();
+    let _env = hermetic_env();
+
+    struct MalformedTwiceThenTextApi {
+        calls: AtomicUsize,
+        requests: std::sync::Mutex<Vec<ApiRequest>>,
+    }
+
+    impl AsyncApiClient for MalformedTwiceThenTextApi {
+        fn stream_async<'a>(
+            &'a self,
+            request: ApiRequest,
+            render_tx: mpsc::Sender<RenderBlock>,
+            text_block_id: BlockId,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.requests.lock().expect("requests").push(request);
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call < 2 {
+                    return Ok(vec![
+                        AssistantEvent::StopReason("MALFORMED_FUNCTION_CALL".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                let text = format!("recovered on call {call}");
+                render_tx
+                    .send(RenderBlock::TextDelta {
+                        id: text_block_id,
+                        text: text.clone(),
+                        done: true,
+                    })
+                    .await
+                    .map_err(|_| RuntimeError::new("channel closed"))?;
+                Ok(vec![
+                    AssistantEvent::TextDelta(text),
+                    AssistantEvent::StopReason("end_turn".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            })
+        }
+    }
+
+    let client = Arc::new(MalformedTwiceThenTextApi {
+        calls: AtomicUsize::new(0),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut runtime = runtime_on(client.clone(), "gemini-4-neon");
+
+    let (result, blocks) = run_turn_reporting(&mut runtime, "turn one").await;
+    assert_eq!(result, Ok(3));
+    assert_eq!(
+        warn_texts(&blocks),
+        vec![
+            "empty answer; retrying (attempt 2 of 6) — gemini-4-neon sent no text and no tool call (MALFORMED_FUNCTION_CALL)".to_string(),
+            "empty answer; retrying (attempt 3 of 6) — gemini-4-neon sent no text and no tool call (MALFORMED_FUNCTION_CALL)".to_string(),
+        ]
+    );
+
+    let (next_result, _) = run_turn_reporting(&mut runtime, "turn two").await;
+    assert_eq!(next_result, Ok(1));
+
+    let requests = client.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].effort_step, None);
+    assert_eq!(
+        requests[1].effort_step,
+        Some(runtime::EffortStep {
+            effort: api::EffortLevel::Medium,
+            band_ceiling: Some(api::EffortLevel::Medium),
+        })
+    );
+    assert!(last_message_is_repair_reminder(&requests[1]));
+    let reminder_text = requests[1]
+        .messages
+        .last()
+        .expect("retry reminder")
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            runtime::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        reminder_text.contains("rejected by the provider as malformed"),
+        "{reminder_text}"
+    );
+    assert_eq!(
+        requests[2].effort_step,
+        Some(runtime::EffortStep {
+            effort: api::EffortLevel::Low,
+            band_ceiling: Some(api::EffortLevel::Low),
+        })
+    );
+    assert_eq!(
+        requests[3].effort_step,
+        None,
+        "effort cap must clear on the subsequent turn after recovery"
+    );
+}
+
+#[tokio::test]
+async fn thought_only_empty_turn_steps_down_effort_from_third_attempt() {
+    crate::trace_root::isolate();
+    let _env = hermetic_env();
+
+    struct EndTurnEmptyThreeTimesApi {
+        calls: AtomicUsize,
+        requests: std::sync::Mutex<Vec<ApiRequest>>,
+    }
+
+    impl AsyncApiClient for EndTurnEmptyThreeTimesApi {
+        fn stream_async<'a>(
+            &'a self,
+            request: ApiRequest,
+            render_tx: mpsc::Sender<RenderBlock>,
+            text_block_id: BlockId,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.requests.lock().expect("requests").push(request);
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call < 3 {
+                    return Ok(vec![
+                        AssistantEvent::StopReason("end_turn".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                let text = "recovered on fourth attempt".to_string();
+                render_tx
+                    .send(RenderBlock::TextDelta {
+                        id: text_block_id,
+                        text: text.clone(),
+                        done: true,
+                    })
+                    .await
+                    .map_err(|_| RuntimeError::new("channel closed"))?;
+                Ok(vec![
+                    AssistantEvent::TextDelta(text),
+                    AssistantEvent::StopReason("end_turn".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            })
+        }
+    }
+
+    let client = Arc::new(EndTurnEmptyThreeTimesApi {
+        calls: AtomicUsize::new(0),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut runtime = runtime_on(client.clone(), "gemini-4-neon");
+
+    let (result, blocks) = run_turn_reporting(&mut runtime, "turn one").await;
+    assert_eq!(result, Ok(4));
+    assert_eq!(
+        warn_texts(&blocks),
+        vec![
+            "empty answer; retrying (attempt 2 of 6) — gemini-4-neon sent no text and no tool call (end_turn)".to_string(),
+            "empty answer; retrying (attempt 3 of 6) — gemini-4-neon sent no text and no tool call (end_turn)".to_string(),
+            "empty answer; retrying (attempt 4 of 6) — gemini-4-neon sent no text and no tool call (end_turn)".to_string(),
+        ]
+    );
+
+    let requests = client.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].effort_step, None);
+    assert_eq!(requests[1].effort_step, None);
+    assert_eq!(
+        requests[2].effort_step,
+        Some(runtime::EffortStep {
+            effort: api::EffortLevel::Medium,
+            band_ceiling: Some(api::EffortLevel::Medium),
+        })
+    );
+    assert_eq!(
+        requests[3].effort_step,
+        Some(runtime::EffortStep {
+            effort: api::EffortLevel::Low,
+            band_ceiling: Some(api::EffortLevel::Low),
+        })
+    );
+}

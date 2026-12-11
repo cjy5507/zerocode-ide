@@ -235,6 +235,7 @@ const EMPTY_STREAM_RETRY_REMINDER: &str = "[zo:empty-response-retry] <system-rem
 /// model to spend far less on reasoning and act directly. Shares the empty-retry
 /// prefix so the existing cleanup clears it. See [`is_truncation_stop_reason`].
 const EMPTY_STREAM_TRUNCATION_RETRY_REMINDER: &str = "[zo:empty-response-retry] <system-reminder>Your previous response was cut off at the output-token limit while reasoning, before producing any text or tool call — your reasoning needs more room than the budget allows. Retry with MINIMAL reasoning: go straight to the answer or the next tool call now.</system-reminder>";
+const EMPTY_STREAM_MALFORMED_TOOL_CALL_RETRY_REMINDER: &str = "[zo:empty-response-retry] <system-reminder>Your previous tool call was rejected by the provider as malformed before execution. Retry now with a simpler, strictly valid tool call (matching the declared JSON schema) or provide a concise text answer.</system-reminder>";
 const EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX: &str = "[zo:empty-response-continuation]";
 const EMPTY_STREAM_CONTINUATION_REMINDER: &str = "[zo:empty-response-continuation] <system-reminder>The previous turn ended because the upstream model returned no assistant text or tool call after retries. The session state is intact: the latest user request, assistant tool calls, and tool results remain valid context. Provide the missing final answer or the next necessary tool call; do not repeat the fallback notice.</system-reminder>";
 const EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT: &str = "The model returned no assistant content after retries. The session and any tool work from this turn were preserved for the next turn.";
@@ -246,11 +247,21 @@ const EMPTY_STREAM_ATTEMPTS: usize = 2 * (MAX_EMPTY_STREAM_RETRIES + 1);
 /// six empty answers with nothing on the screen (t-165465); the row names the
 /// wait the way a provider retry's row does. A row, not a reminder: the model
 /// is told what it was told before, and nothing more.
-fn empty_stream_retry_notice(attempt: usize, model: Option<&str>) -> String {
-    format!(
-        "empty answer; retrying (attempt {attempt} of {EMPTY_STREAM_ATTEMPTS}) — {} sent no text and no tool call",
-        model.unwrap_or("the model")
-    )
+fn empty_stream_retry_notice(
+    attempt: usize,
+    model: Option<&str>,
+    stop_reason: Option<&str>,
+) -> String {
+    match stop_reason.filter(|r| !r.is_empty()) {
+        Some(reason) => format!(
+            "empty answer; retrying (attempt {attempt} of {EMPTY_STREAM_ATTEMPTS}) — {} sent no text and no tool call ({reason})",
+            model.unwrap_or("the model")
+        ),
+        None => format!(
+            "empty answer; retrying (attempt {attempt} of {EMPTY_STREAM_ATTEMPTS}) — {} sent no text and no tool call",
+            model.unwrap_or("the model")
+        ),
+    }
 }
 
 /// The screen row when the last attempt came back empty too: what the person
@@ -279,6 +290,13 @@ const TRUNCATION_CONTINUATION_REMINDER: &str = "[zo:truncation-continuation] <sy
 /// incomplete and should be continued, not treated as completion.
 fn is_truncation_stop_reason(reason: &str) -> bool {
     matches!(reason, "max_tokens" | "length")
+}
+
+fn is_malformed_tool_call_stop_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "MALFORMED_RESPONSE"
+    )
 }
 
 
@@ -1469,6 +1487,7 @@ pub struct ConversationRuntime<C, T> {
     /// (`conversation/step_effort.rs`). `None` — every host that never asked,
     /// sub-agents included — leaves the client's own effort on every request.
     step_effort: Option<step_effort::StepEffortState>,
+    empty_retry_effort_cap: Option<::api::EffortLevel>,
     /// Per-turn routing band used to choose proportional deep-gate VERIFY
     /// depth. `None` is deliberately full verification for hosts that do not
     /// install routing metadata.
@@ -2167,6 +2186,7 @@ where
             exec_native_leg_active: false,
             reserved_edit_gate: false,
             step_effort: None,
+            empty_retry_effort_cap: None,
             verify_band: None,
             verify_intent: RouteTaskIntent::Other,
         }
