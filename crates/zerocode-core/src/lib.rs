@@ -97,6 +97,7 @@ pub mod login_renewal;
 pub mod loop_verdict;
 pub mod mcp_first_call;
 pub mod mermaid;
+pub mod multi_repo;
 pub mod notify;
 pub mod notify_call;
 pub mod onboarding;

@@ -44635,3 +44635,133 @@ mod scm_git_blame_tests {
         );
     }
 }
+
+mod multi_repo_tests {
+    use super::*;
+
+    #[test]
+    fn aggregates_multi_repo_workspace_status_with_worktree_and_per_repo_error() {
+        let temp = tempfile::tempdir().expect("temp multi-repo workspace");
+        let root = temp.path();
+
+        test_git(root, &["init", "-q", "-b", "main"]);
+        test_git(root, &["config", "user.name", "ZeroCode Test"]);
+        test_git(root, &["config", "user.email", "zerocode@example.invalid"]);
+        std::fs::write(root.join("README.md"), "# workspace\n").expect("readme");
+        test_git(root, &["add", "README.md"]);
+        test_git(root, &["commit", "-q", "-m", "initial"]);
+
+        let worktree_dir = root.join("worktrees/feature-wt");
+        std::fs::create_dir_all(root.join("worktrees")).expect("worktrees dir");
+        test_git(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature/wt",
+                worktree_dir.to_str().expect("utf8 worktree path"),
+            ],
+        );
+
+        let api = root.join("services/api");
+        std::fs::create_dir_all(&api).expect("api dir");
+        test_git(&api, &["init", "-q", "-b", "develop"]);
+        test_git(&api, &["config", "user.name", "ZeroCode Test"]);
+        test_git(&api, &["config", "user.email", "zerocode@example.invalid"]);
+        std::fs::write(api.join("lib.rs"), "pub fn a() {}\n").expect("lib.rs");
+        test_git(&api, &["add", "lib.rs"]);
+        test_git(&api, &["commit", "-q", "-m", "init api"]);
+        std::fs::write(api.join("lib.rs"), "pub fn a() { let _ = 1; }\n").expect("modify lib.rs");
+        std::fs::write(api.join("staged.rs"), "pub fn b() {}\n").expect("staged.rs");
+        test_git(&api, &["add", "staged.rs"]);
+        std::fs::write(api.join("notes.txt"), "untracked\n").expect("notes.txt");
+
+        let broken = root.join("broken/repo");
+        std::fs::create_dir_all(&broken).expect("broken dir");
+        std::fs::write(broken.join(".git"), "gitdir: ./missing-gitdir\n").expect("broken pointer");
+
+        let ignored = root.join("node_modules/ignored-pkg");
+        std::fs::create_dir_all(&ignored).expect("ignored dir");
+        test_git(&ignored, &["init", "-q", "-b", "main"]);
+
+        let report = crate::cmd::multi_repo::collect_multi_repo_status(root, Some(3));
+        assert_eq!(report.limit_hit, None);
+        assert_eq!(report.dirty_repos, 1);
+        assert_eq!(
+            report
+                .repos
+                .iter()
+                .map(|entry| entry.rel_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["", "broken/repo", "services/api", "worktrees/feature-wt"]
+        );
+
+        let root_entry = &report.repos[0];
+        assert!(root_entry.is_root);
+        assert!(!root_entry.is_worktree);
+        assert_eq!(root_entry.error, None);
+        let root_status = root_entry.status.as_ref().expect("root status");
+        assert_eq!(root_status.branch.as_deref(), Some("main"));
+        assert!(root_status.clean);
+
+        let broken_entry = &report.repos[1];
+        assert!(!broken_entry.is_root);
+        assert!(broken_entry.is_worktree);
+        assert_eq!(broken_entry.status, None);
+        assert!(broken_entry.error.is_some());
+
+        let api_entry = &report.repos[2];
+        assert!(!api_entry.is_root);
+        assert!(!api_entry.is_worktree);
+        assert_eq!(api_entry.error, None);
+        let api_status = api_entry.status.as_ref().expect("api status");
+        assert_eq!(api_status.branch.as_deref(), Some("develop"));
+        assert_eq!(api_status.staged, 1);
+        assert_eq!(api_status.unstaged, 1);
+        assert_eq!(api_status.untracked, 1);
+        assert_eq!(api_status.conflicted, 0);
+        assert!(!api_status.clean);
+
+        let wt_entry = &report.repos[3];
+        assert!(!wt_entry.is_root);
+        assert!(wt_entry.is_worktree);
+        assert_eq!(wt_entry.error, None);
+        let wt_status = wt_entry.status.as_ref().expect("worktree status");
+        assert_eq!(wt_status.branch.as_deref(), Some("feature/wt"));
+        assert!(wt_status.clean);
+    }
+
+    #[test]
+    fn multi_repo_workspace_without_root_git_discovers_nested_repos() {
+        let temp = tempfile::tempdir().expect("temp parent workspace");
+        let root = temp.path();
+
+        let repo_a = root.join("repo-a");
+        std::fs::create_dir_all(&repo_a).expect("repo-a");
+        test_git(&repo_a, &["init", "-q", "-b", "main"]);
+        test_git(&repo_a, &["config", "user.name", "ZeroCode Test"]);
+        test_git(
+            &repo_a,
+            &["config", "user.email", "zerocode@example.invalid"],
+        );
+        std::fs::write(repo_a.join("a.txt"), "ok\n").expect("a.txt");
+        test_git(&repo_a, &["add", "a.txt"]);
+        test_git(&repo_a, &["commit", "-q", "-m", "init a"]);
+
+        let repo_b = root.join("repo-b");
+        std::fs::create_dir_all(&repo_b).expect("repo-b");
+        test_git(&repo_b, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo_b.join("untracked.txt"), "dirty\n").expect("untracked.txt");
+
+        let report = crate::cmd::multi_repo::collect_multi_repo_status(root, None);
+        assert_eq!(report.repos.len(), 2);
+        assert_eq!(report.dirty_repos, 1);
+        assert!(report.repos.iter().all(|entry| !entry.is_root));
+        assert_eq!(report.repos[0].rel_path, "repo-a");
+        assert!(report.repos[0].status.as_ref().expect("repo-a").clean);
+        assert_eq!(report.repos[1].rel_path, "repo-b");
+        assert!(!report.repos[1].status.as_ref().expect("repo-b").clean);
+    }
+}
