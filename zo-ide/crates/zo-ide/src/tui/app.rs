@@ -4357,7 +4357,7 @@ impl Ui {
             Some(level)
                 if self.turn_running() && self.effort == Effort::Smart.canonical() =>
             {
-                format!("{} → {}", self.effort, level.label())
+                view::format_smart_active_effort(&self.effort, level.label())
             }
             _ => self.effort.clone(),
         };
