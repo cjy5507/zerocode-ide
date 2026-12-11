@@ -560,9 +560,9 @@ fn ranked(graph: &VaultGraph, left: &Found, right: &Found) -> Ordering {
         .then(left.at.cmp(&right.at))
 }
 
-/// 1.15x active-project lexical tie-breaker (matching `OpenClaw`
-/// `projectScoreMultiplier = 1.15`) so active-project pages outrank equally
-/// relevant untagged pages without overriding stronger lexical matches.
+/// Small 1.15x active-project lexical tie-breaker so active-project pages
+/// outrank equally relevant untagged pages without overriding stronger
+/// lexical matches (not benchmark-tuned).
 pub const PROJECT_MATCH_BOOST_NUM: i64 = 115;
 pub const PROJECT_MATCH_BOOST_DEN: i64 = 100;
 
