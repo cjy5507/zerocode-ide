@@ -1047,6 +1047,7 @@ impl VaultKnowledge {
     /// written to the vault's recall trace so the graph can show them
     /// (t-2931). The trace is best effort: a vault on a read-only disk still
     /// gets its block.
+    #[cfg(test)]
     pub(crate) fn block_for(
         &self,
         root: &Path,
