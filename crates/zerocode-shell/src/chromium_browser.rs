@@ -1845,6 +1845,20 @@ struct PendingPaneCreation {
     options: CreatePane,
     ready: std::sync::mpsc::Sender<Result<Option<Sight>, String>>,
     created: std::sync::mpsc::Sender<Result<BrowserPane, String>>,
+    birth: Birth,
+}
+
+/// One pane birth CEF was asked for, counted in [`BIRTHS`] while it lasts
+/// (t-176431). Its `PendingPaneCreation` holds it: `on_after_created` lets it
+/// go once the browser is counted open, and it goes with the client when CEF
+/// refuses the birth or lets the client go without `on_after_created`.
+struct Birth;
+
+impl Birth {
+    fn begin() -> Self {
+        BIRTHS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
 }
 
 /// Starts a pane's birth, and says what Chromium will see of the pane as it is
@@ -1906,6 +1920,7 @@ fn begin_create_pane(
             options,
             ready,
             created,
+            birth: Birth::begin(),
         }))),
         popup_birth: Rc::new(RefCell::new(None)),
         popups: Rc::new(RefCell::new(HashMap::new())),
@@ -1913,7 +1928,6 @@ fn begin_create_pane(
         first_document: Rc::new(RefCell::new(None)),
     };
     let mut client = BrowserClient::new(handler);
-    BIRTHS.fetch_add(1, Ordering::AcqRel);
     // CEF waits for the persistent profile before invoking on_after_created.
     if browser_host_create_browser(
         Some(&window),
@@ -3055,6 +3069,20 @@ mod tests {
         assert!(pumps_unasked(|| 1, || 0, || false));
         assert!(pumps_unasked(|| 0, || 0, || true));
         assert!(!pumps_unasked(|| 0, || 0, || false));
+    }
+
+    /// A birth stops counting when it goes, whichever way it goes
+    /// (t-176431): let go in `on_after_created`, or with its client when CEF
+    /// refuses the birth or lets the client go without `on_after_created`.
+    /// Counted down by hand at the first two only, such a client left the
+    /// count at 1 and the pump turning every 15 ms with nothing open.
+    #[test]
+    fn a_birth_stops_counting_when_it_goes() {
+        let before = BIRTHS.load(Ordering::Acquire);
+        let birth = Birth::begin();
+        assert_eq!(BIRTHS.load(Ordering::Acquire), before + 1);
+        drop(birth);
+        assert_eq!(BIRTHS.load(Ordering::Acquire), before);
     }
 
     /// A birth handed over to the open browsers between the pump's reads
