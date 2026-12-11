@@ -91,6 +91,7 @@
     cancelledStreams: new Set(),
     channelClearGen: new Map(),
     discussionProgressByChannel: new Map(),
+    activeDiscussionChannels: new Set(),
     workspaceContext: null,
     savedMemorySeqs: new Set(),
     savingMemorySeqs: new Set(),
@@ -139,6 +140,7 @@
   let sharedContextLoading = false;
   let sharedContextQueued = false;
   let sharedContextDirtyWhileHidden = false;
+  let lastLockedForRows = false;
 
   const modalCtrl = {
     active: null,
@@ -664,7 +666,7 @@
       case "antigravity": return "Antigravity";
       case "zo_endpoint": return t("bots.providerEndpoint", "API 연결");
       case "acp": return "ACP";
-      default: return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : "Bot";
+      default: return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : t("bots.providerFallback", "봇");
     }
   }
 
@@ -755,7 +757,9 @@
       ? `${state.savedMemorySeqs.has(msg.seq) ? 1 : 0}:${state.savingMemorySeqs.has(msg.seq) ? 1 : 0}`
       : "";
     const metricsSig = msg.metrics ? `${msg.metrics.duration_ms ?? ""}:${msg.metrics.model ?? ""}:${msg.metrics.warm ? 1 : 0}` : "";
-    const errSig = msg.kind === "turn_failed" ? `${msg.error_kind ?? ""}:${msg.trigger_seq ?? ""}` : "";
+    const errSig = msg.kind === "turn_failed"
+      ? `${msg.error_kind ?? ""}:${msg.trigger_seq ?? ""}:${isChannelLocked(msg.channel_id || state.activeChannelId) ? "1" : "0"}`
+      : "";
     return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood, standing, memorySaved, metricsSig, errSig].join("|");
   }
 
@@ -2133,7 +2137,36 @@
     if (!room?.id) return;
     if (!state.channels.includes(room.id)) state.channels.push(room.id);
     if (room.display_name) state.channelNames.set(room.id, room.display_name);
-    state.rooms.set(room.id, { topic: room.topic ?? "", member_bot_ids: room.member_bot_ids ?? [] });
+    state.rooms.set(room.id, {
+      topic: room.topic ?? "",
+      member_bot_ids: room.member_bot_ids ?? [],
+      discussion_max_turns: room.discussion_max_turns ?? null,
+      extra_round_max_turns: room.extra_round_max_turns ?? null,
+      delegation_max_turns: room.delegation_max_turns ?? null,
+    });
+  }
+
+  function activeChannelInfo(channelId = state.activeChannelId) {
+    return state.rooms.get(channelId) ?? null;
+  }
+
+  function roomTurnCaps(info, memberCount = roomMembers().length) {
+    const count = Math.max(0, memberCount);
+    return {
+      discussionMaxTurns: Number.isFinite(info?.discussion_max_turns)
+        ? info.discussion_max_turns
+        : (count < 2 ? 1 : count + Math.min(count - 1, 2) + 1),
+      extraRoundMaxTurns: Number.isFinite(info?.extra_round_max_turns)
+        ? info.extra_round_max_turns
+        : count + 1,
+      delegationMaxTurns: Number.isFinite(info?.delegation_max_turns)
+        ? info.delegation_max_turns
+        : count + 2,
+    };
+  }
+
+  function roomAccountSummary(members) {
+    return [...new Set(members.map((bot) => botAccountDisplay(bot)).filter(Boolean))].join(", ");
   }
 
   /* The bots that talk in a room, in its order — the first is the chair — as the bots that still exist. */
@@ -2155,17 +2188,20 @@
   }
 
   /* What a send costs and who receives it before sending: a tag runs one bot alone; otherwise the chair receives
-   * untagged messages (direct answer, topic discussion up to N + 1 turns, or task split). */
+   * untagged messages (direct answer, topic discussion or task split up to server-computed turn caps) on all
+   * participating room accounts. */
   function renderDiscussionCost() {
     const members = roomMembers();
     const chair = members[0];
     const tagged = members.length >= 2 ? mentionedBots(dom.composerInput.value)[0] : null;
+    const caps = roomTurnCaps(activeChannelInfo(), members.length);
     const words = members.length < 2 ? ""
       : tagged ? t("bots.costTagged", "@{{name}} 단독 1턴 (분담·토론 없음)", { name: tagged.name })
-        : t("bots.costDiscussionHint", "진행자 {{chair}}({{account}})가 받음 · 인사면 바로 답, 주제면 토론(최대 {{turns}}턴)·업무면 분담 · 특정 봇만 부르려면 @태그", {
+        : t("bots.costDiscussionHint", "진행자 {{chair}}가 받아 인사면 바로 답하고, 주제면 토론(최대 {{turns}}턴)·업무면 분담(최대 {{delegateTurns}}턴)합니다 · 사용 계정: {{accounts}} · 한 봇만 부르려면 @태그", {
           chair: chair.name,
-          account: botAccountDisplay(chair),
-          turns: members.length + 1,
+          turns: caps.discussionMaxTurns,
+          delegateTurns: caps.delegationMaxTurns,
+          accounts: roomAccountSummary(members),
         });
     dom.discussionCost.hidden = !words;
     if (dom.discussionCost.textContent !== words) dom.discussionCost.textContent = words;
@@ -2187,10 +2223,11 @@
     const shown = members.length >= 2 && lastNonSkip?.kind === "discussion_conclusion";
     dom.btnMoreRound.hidden = !shown;
     if (!shown) return;
+    const caps = roomTurnCaps(activeChannelInfo(), members.length);
     const running = state.roundActions.has(state.activeChannelId);
     dom.btnMoreRound.textContent = running
       ? t("bots.moreRoundRunning", "토론 중…")
-      : t("bots.moreRound", "+1바퀴 더 (최대 {{turns}}턴)", { turns: members.length + 1 });
+      : t("bots.moreRound", "+1바퀴 더 (최대 {{turns}}턴)", { turns: caps.extraRoundMaxTurns });
     dom.btnMoreRound.disabled = isChannelLocked(state.activeChannelId);
     dom.btnMoreRound.setAttribute("aria-busy", String(running));
   }
@@ -2570,6 +2607,7 @@
     state.pendingRelays.delete(channelId);
     state.discardedRelays.delete(channelId);
     state.discussionProgressByChannel.delete(channelId);
+    state.activeDiscussionChannels.delete(channelId);
     state.failedTurnsByChannel.delete(channelId);
     clearChannelStream(channelId);
     if (channelId === pendingClearRoomId) {
@@ -3109,11 +3147,30 @@
     renderRelayCard();
     renderFailedTurnStrip();
     syncStopButton();
+    const channelLocked = isChannelLocked(state.activeChannelId);
+    if (channelLocked !== lastLockedForRows) {
+      lastLockedForRows = channelLocked;
+      if (!document.hidden && state.messages.some((m) => m?.kind === "turn_failed")) {
+        vlist.refreshNow();
+      }
+    }
   }
 
   /* A turn is on while its bot thinks, works or waits on the person for a card. */
   function isTurnMood(mood) {
     return isBusyMood(mood) || mood === "waiting";
+  }
+
+  function activeTurnBotsInChannel(channelId) {
+    return state.registry.bots.filter((candidate) =>
+      isTurnMood(botMood(candidate)) && (state.turnChannels.get(candidate.id) ?? channelId) === channelId);
+  }
+
+  function isActiveRoomDiscussion(channelId) {
+    return state.activeDiscussionChannels.has(channelId)
+      || state.discussionProgressByChannel.has(channelId)
+      || state.roundActions.has(channelId)
+      || (isDiscussionRoom(channelId) && activeTurnBotsInChannel(channelId).length > 1);
   }
 
   /* The turn the Stop button ends: the active bot's when it runs in this room, else another bot's turn running here.
@@ -3145,12 +3202,20 @@
     dom.btnStopTurn.setAttribute("aria-busy", String(stopping));
     // In a delegation the one Stop ends all of it, whichever bot is at work, and its words say so.
     const delegating = Boolean(openDelegationPlan());
+    const discussing = !delegating && isActiveRoomDiscussion(turn.channelId);
+    dom.btnStopTurn.textContent = discussing
+      ? t("bots.stopDiscussion", "토론 중지")
+      : t("bots.stopTurn", "중지");
     dom.btnStopTurn.setAttribute("aria-label", delegating
       ? t("bots.stopDelegation", "분담 전체 중지")
-      : t("bots.stopTurnNamed", "{{bot}}의 응답 중지", { bot: turn.bot.name }));
+      : discussing
+        ? t("bots.stopDiscussion", "토론 중지")
+        : t("bots.stopTurnNamed", "{{bot}}의 응답 중지", { bot: turn.bot.name }));
     dom.btnStopTurn.title = delegating
       ? t("bots.stopDelegationHelp", "분담 전체를 지금 멈춥니다. 남은 봇과 결과 카드는 실행하지 않고, 하던 말은 남기지 않습니다")
-      : t("bots.stopTurnHelp", "이 봇의 응답을 지금 멈춥니다. 하던 말은 남기지 않습니다");
+      : discussing
+        ? t("bots.stopDiscussionHelp", "이 방의 진행 중인 토론을 멈춥니다")
+        : t("bots.stopTurnHelp", "이 봇의 응답을 지금 멈춥니다. 하던 말은 남기지 않습니다");
   }
 
   /* The person's Stop. What the bot had said so far is not kept: its stream leaves the page, the bot rests, and the
@@ -3482,8 +3547,7 @@
         renderFailedTurnStrip();
       }
     } finally {
-      if (retryCancelled) endBotStream(targetChannelId, botId);
-      else endChannelStream(targetChannelId);
+      endBotStream(targetChannelId, botId);
       if (state.composerMoodOwners.get(botId) === turn) state.composerMoodOwners.delete(botId);
       state.sendingTurns.delete(targetChannelId);
       syncSendButtonState();
@@ -4418,6 +4482,10 @@
     live.hidden = false;
   }
 
+  function isFreshStreamStart(ev) {
+    return !ev.live_text && (!ev.activity || ev.activity === "thinking");
+  }
+
   let pendingDeltaRaf = false;
   const queuedDeltas = [];
   const afterDraws = [];
@@ -4432,7 +4500,7 @@
     if (delta.kind === "turn_streaming" && delta.bot_id && delta.channel_id) {
       const key = streamKey(delta.channel_id, delta.bot_id);
       if (state.cancelledStreams.has(key)) {
-        if (delta.live_text) return;
+        if (!isFreshStreamStart(delta)) return;
         state.cancelledStreams.delete(key);
       }
     }
@@ -4485,7 +4553,7 @@
         if (ev.kind === "turn_streaming" && ev.bot_id && ev.channel_id) {
           const key = streamKey(ev.channel_id, ev.bot_id);
           if (state.cancelledStreams.has(key)) {
-            if (ev.live_text) continue;
+            if (!isFreshStreamStart(ev)) continue;
             state.cancelledStreams.delete(key);
           }
         }
@@ -4523,6 +4591,7 @@
         if (ev.kind === "discussion_progress" && ev.channel_id) {
           if (ev.discussion_phase === "done" || ev.discussion_phase === "stopped") {
             state.discussionProgressByChannel.delete(ev.channel_id);
+            state.activeDiscussionChannels.delete(ev.channel_id);
           } else if (ev.discussion_phase) {
             state.discussionProgressByChannel.set(ev.channel_id, {
               phase: ev.discussion_phase,
@@ -4848,6 +4917,7 @@
       state.failedTurnsByChannel.delete(targetChannelId);
       if (discuss) {
         clearCancelledStreamsForChannel(targetChannelId);
+        state.activeDiscussionChannels.add(targetChannelId);
       } else {
         state.cancelledStreams.delete(streamKey(targetChannelId, bot.id));
         for (const peer of mentionedBots(text, bot.id)) {
@@ -4860,7 +4930,8 @@
       const turn = { botId: bot.id, ended: false };
       state.sendingTurns.set(targetChannelId, turn);
       if (bot.id !== state.activeBotId) void selectBot(bot.id);
-      const pickedAttachments = state.composerAttachments.slice(0, 3);
+      const savedAttachments = [...state.composerAttachments];
+      const pickedAttachments = savedAttachments.slice(0, 3);
       const attachmentsArg = pickedAttachments.map((att) => ({
         path: att.path,
         ...(att.line_start != null ? { line_start: att.line_start } : {}),
@@ -4896,7 +4967,6 @@
         vlist.followEnd();
       }
       syncSendButtonState();
-      let sendCancelled = false;
       try {
         const out = await invokePerson(
           "bots_send_message",
@@ -4927,7 +4997,6 @@
           handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: bot.id, mood: "idle" });
         }
         if (isTurnCancelled(err)) {
-          sendCancelled = true;
           state.cancelledStreams.add(streamKey(targetChannelId, bot.id));
           dom.compileInfo.textContent = turnStoppedNote(bot);
           clearBotStream(targetChannelId, bot.id, turnStoppedNote(bot));
@@ -4948,11 +5017,17 @@
             triggerSeq: null,
           });
           if (state.activeChannelId === targetChannelId) renderFailedTurnStrip();
-          if (isActiveTarget()) restoreFailedDraft();
+          if (isActiveTarget()) {
+            if (dom.composerInput.value === "" && savedAttachments.length && !state.composerAttachments.length) {
+              state.composerAttachments = savedAttachments;
+              renderComposerAttachments();
+            }
+            restoreFailedDraft();
+          }
         }
       } finally {
-        if (sendCancelled) endBotStream(targetChannelId, bot.id);
-        else endChannelStream(targetChannelId);
+        endBotStream(targetChannelId, bot.id);
+        if (discuss) state.activeDiscussionChannels.delete(targetChannelId);
         if (state.composerMoodOwners.get(bot.id) === turn) state.composerMoodOwners.delete(bot.id);
         state.sendingTurns.delete(targetChannelId);
         syncSendButtonState();
@@ -5240,7 +5315,9 @@
         applyChannelCleared(targetId);
       } catch (err) {
         closeClearRoomPanel();
-        dom.compileInfo.textContent = plainError(err);
+        dom.compileInfo.textContent = /^channel_busy$/i.test(errorWords(err).trim())
+          ? t("bots.clearRoomBusy", "진행 중인 차례나 승인이 끝난 뒤에 대화를 비울 수 있습니다.")
+          : plainError(err);
       } finally {
         dom.btnConfirmClearRoom.disabled = false;
         dom.btnConfirmClearRoom.setAttribute("aria-busy", "false");
@@ -5513,9 +5590,11 @@
     applySharedContext(snap);
     state.activeChannelId = snap.active_channel_id || "ch-main";
     state.channels = Array.isArray(snap.channels) && snap.channels.length ? snap.channels : [state.activeChannelId];
-    state.channelNames = new Map((snap.channel_infos ?? []).filter((room) => room?.id && room.display_name).map((room) => [room.id, room.display_name]));
-    state.rooms = new Map((snap.channel_infos ?? []).filter((room) => room?.id)
-      .map((room) => [room.id, { topic: room.topic ?? "", member_bot_ids: room.member_bot_ids ?? [] }]));
+    state.channelNames = new Map();
+    state.rooms = new Map();
+    for (const room of snap.channel_infos ?? []) {
+      if (room?.id) rememberChannel(room);
+    }
     state.moods = snap.moods || {};
     state.approvals = snap.approvals || [];
     for (const pending of snap.pending_relays ?? []) setPendingRelay(pending.channel_id, pending);

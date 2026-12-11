@@ -2012,6 +2012,31 @@ async function checkSliceOneReview(page, baseUrl) {
   const doneOf = (name) => `${name}의 응답이 도착했습니다`;
   const stoppedOf = (name) => `${name}의 응답을 중지했습니다`;
 
+  await stageB2Case(page, baseUrl, "Stop on the next bot's reply ends it without a red failure", async () => {
+    await page.evaluate(() => {
+      window.__TEST_STATE__.holdPeerReply = true;
+      window.__TEST_STATE__.deltaListener({
+        kind: "relay_paused",
+        channel_id: "ch-main",
+        pending_relay: { channel_id: "ch-main", waiting_peer_ids: ["bot-reviewer"], total_replies_used: 2, max_replies: 2 },
+      });
+    });
+    await page.locator("#btn-continue-relay").click();
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingPeer));
+    await tell(writing("이어서 쓰는 중", "bot-reviewer"));
+    await stop.waitFor();
+    await stop.click();
+    await info.filter({ hasText: "응답을 중지했습니다" }).waitFor();
+    expect(/디자이너의 응답을 중지했습니다/.test(await info.textContent()) && !(await info.textContent()).includes(GENERIC_FAILURE),
+      `slice-1 review 3: the stop is said as a stop: ${JSON.stringify(await info.textContent())}`);
+    const calls = await page.evaluate(() => window.__TEST_STATE__.cancelCalls ?? []);
+    expect(calls.length === 1 && calls[0].bot_id === "bot-reviewer" && calls[0].channel_id === "ch-main" && calls[0].hand === "person",
+      `slice-1 review 3: one person-only stop naming the peer: ${JSON.stringify(calls)}`);
+    await stop.waitFor({ state: "hidden" });
+    expect(await stop.isHidden(), "slice-1 review 3: the stop button leaves with the turn");
+    expect(await streamIsGone(live), "slice-1 review 3: the stopped peer's bubble is gone");
+  });
+
   await stageB2Case(page, baseUrl, "a turn refused for a wide allow says why, in every language", async () => {
     for (const locale of ["ko", "en", "es", "ja", "zh"]) {
       await setLocale(locale);
@@ -2310,7 +2335,7 @@ async function checkDiscussion(page, baseUrl) {
     const labels = await chips.evaluateAll((nodes) => nodes.map((node) => ({ text: node.textContent, chair: node.classList.contains("is-chair"), pressed: node.getAttribute("aria-pressed") })));
     expect(labels.length === 3 && labels[0].chair && labels[0].text.includes("기획봇") && labels[0].text.includes("진행자 · 맺는 이") && labels[0].pressed === "true" && !labels[1].chair && !labels[2].text.includes("진행자"), `discussion: three chips, the first the chair: ${JSON.stringify(labels)}`);
 
-    const expectedChairHint = "진행자 기획봇(예제 구독 계정)가 받음 · 인사면 바로 답, 주제면 토론(최대 4턴)·업무면 분담 · 특정 봇만 부르려면 @태그";
+    const expectedChairHint = "진행자 기획봇가 받아 인사면 바로 답하고, 주제면 토론(최대 6턴)·업무면 분담(최대 5턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그";
     const line = (await cost.textContent()).trim();
     expect(line === expectedChairHint, `discussion: the cost is said before the send: ${line}`);
     const discussBtn = page.locator("#btn-discuss");
@@ -2326,14 +2351,14 @@ async function checkDiscussion(page, baseUrl) {
     // The extra round sits under the conclusion and says its cost first; a newer line takes it away.
     expect((await more.textContent()).trim() === "+1바퀴 더 (최대 4턴)" && await more.isVisible(), `discussion: +1 round says its cost: ${JSON.stringify(await more.textContent())} visible=${await more.isVisible()}`);
 
-    // Fix #4: Even when a non-chair bot (디자이너) is selected in the sidebar, pre-send hint explicitly shows the receiving chair (기획봇 + account),
+    // Fix #4: Even when a non-chair bot (디자이너) is selected in the sidebar, pre-send hint explicitly shows the receiving chair (기획봇) and ALL participating accounts,
     // and both normal #btn-send (discuss: false) and #btn-discuss (discuss: true) route untagged sends to the chair.
     await page.getByRole("option", { name: /^디자이너/ }).click();
     await frames();
     const hintWithNonChairSelected = (await cost.textContent()).trim();
     expect(
-      hintWithNonChairSelected === expectedChairHint && hintWithNonChairSelected.includes("기획봇") && hintWithNonChairSelected.includes("예제 구독 계정"),
-      `discussion: selecting non-chair bot must still show chair + account in pre-send hint: ${hintWithNonChairSelected}`,
+      hintWithNonChairSelected === expectedChairHint && hintWithNonChairSelected.includes("기획봇") && hintWithNonChairSelected.includes("예제 구독 계정") && hintWithNonChairSelected.includes("예제 API 계정"),
+      `discussion: selecting non-chair bot must still show chair + all participating accounts in pre-send hint: ${hintWithNonChairSelected}`,
     );
     await enter(composer, "출시 순서를 정해 주세요");
     await page.locator("#btn-send").click();
@@ -2378,10 +2403,11 @@ async function checkDiscussion(page, baseUrl) {
     const press = await page.evaluate(() => window.__TEST_STATE__.roundCalls[0]);
     expect(press.hand === "person" && press.channel_id === "ch-main", `discussion: +1 round is the person's press: ${JSON.stringify(press)}`);
     expect(await more.isDisabled() && await page.locator("#btn-send").isDisabled(), "discussion: the room is held while the round runs");
-    // A turn of the round is on: Stop is there to press, and the bot shows as working.
+    // A turn of the round is on: Stop is there to press, labeled for the active discussion.
     await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working" }));
     await frames();
     expect(await page.locator("#btn-stop-turn").isVisible(), "discussion: Stop is offered during any turn of the round");
+    expect((await page.locator("#btn-stop-turn").textContent()).trim() === "토론 중지" && (await page.locator("#btn-stop-turn").getAttribute("title")).includes("진행 중인 토론"), "discussion: Stop button uses discussion wording during active room discussion");
     await page.evaluate(() => window.__TEST_STATE__.releaseRound());
     await page.locator('#transcript-items .bots-msg-note:has-text("덧붙일 말이 없어 넘어갔어요")').first().waitFor();
     const skips = await page.locator('#transcript-items .bots-msg-note').count();
@@ -2429,7 +2455,7 @@ async function checkDiscussion(page, baseUrl) {
     expect(saved.hand === "person" && saved.topic === "  출시   일정  " && saved.member_bot_ids.join() === "bot-writer,bot-research", `discussion: the settings are the person's press: ${JSON.stringify(saved)}`);
     await page.locator("#room-modal").waitFor({ state: "hidden" });
     expect((await page.locator("#room-topic").textContent()) === "출시 일정", "discussion: the saved topic is the one the backend kept");
-    expect((await cost.textContent()).trim() === "진행자 문서봇(예제 API 계정)가 받음 · 인사면 바로 답, 주제면 토론(최대 3턴)·업무면 분담 · 특정 봇만 부르려면 @태그", `discussion: the cost follows the members: ${await cost.textContent()}`);
+    expect((await cost.textContent()).trim() === "진행자 문서봇가 받아 인사면 바로 답하고, 주제면 토론(최대 4턴)·업무면 분담(최대 4턴)합니다 · 사용 계정: 예제 API 계정, 예제 구독 계정 · 한 봇만 부르려면 @태그", `discussion: the cost follows the members: ${await cost.textContent()}`);
 
     // A refusal is told in words, and a room of one bot discusses nothing.
     await page.locator("#btn-room-settings").click();
@@ -2583,11 +2609,11 @@ async function checkDiscussion(page, baseUrl) {
       const words = locale === "ko" ? null : await catalogWords(locale);
       const want = (key, args = {}) => Object.entries(args).reduce((out, [name, value]) => out.replace(`{{${name}}}`, value), words[key]);
       if (locale === "ko") {
-        expect((await cost.textContent()).trim() === "진행자 기획봇(예제 구독 계정)가 받음 · 인사면 바로 답, 주제면 토론(최대 4턴)·업무면 분담 · 특정 봇만 부르려면 @태그", "discussion: the cost line in Korean");
+        expect((await cost.textContent()).trim() === "진행자 기획봇가 받아 인사면 바로 답하고, 주제면 토론(최대 6턴)·업무면 분담(최대 5턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그", "discussion: the cost line in Korean");
         continue;
       }
       const shown = (await cost.textContent()).trim();
-      expect(shown === want("bots.costDiscussionHint", { chair: "기획봇", account: "예제 구독 계정", turns: 4 }), `discussion: the cost line in ${locale}: ${shown}`);
+      expect(shown === want("bots.costDiscussionHint", { chair: "기획봇", turns: 6, delegateTurns: 5, accounts: "예제 구독 계정, 예제 API 계정" }), `discussion: the cost line in ${locale}: ${shown}`);
       expect((await page.locator("#btn-discuss").textContent()).trim() === words["bots.startDiscussion"], `discussion: #btn-discuss in ${locale}`);
       expect((await more.textContent()).trim() === want("bots.moreRound", { turns: 4 }), `discussion: +1 round in ${locale}`);
       expect((await page.locator(".bots-conclusion-title").first().textContent()) === words["bots.conclusionLabel"], `discussion: the card's first cell in ${locale}`);
@@ -2777,7 +2803,7 @@ async function checkDelegation(page, baseUrl) {
     await page.evaluate(() => { window.__TEST_STATE__.sendStreamOnly = true; });
     await composer.fill("베타 공개 준비도 나눠서 진행해 주세요.");
     await frames();
-    expect((await cost.textContent()).trim() === "진행자 기획봇(예제 구독 계정)가 받음 · 인사면 바로 답, 주제면 토론(최대 6턴)·업무면 분담 · 특정 봇만 부르려면 @태그", `delegation: the cost is said before the send: ${await cost.textContent()}`);
+    expect((await cost.textContent()).trim() === "진행자 기획봇가 받아 인사면 바로 답하고, 주제면 토론(최대 8턴)·업무면 분담(최대 7턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정, 예제 구독 프로필 · 한 봇만 부르려면 @태그", `delegation: the cost is said before the send: ${await cost.textContent()}`);
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-research", "delegation: an untagged send goes to the chair, who splits");
@@ -2952,7 +2978,7 @@ async function checkDelegation(page, baseUrl) {
       expect(live.rows.map((row) => row.word).join("|") === [catalog["bots.delegationDone"], catalog["bots.delegationWorking"], catalog["bots.delegationWaitingPerson"], catalog["bots.delegationSkipped"]].join("|"), `delegation: the four standings in ${locale}: ${live.rows.map((row) => row.word)}`);
       expect(done?.titles.join("|") === [catalog["bots.resultCellResult"], catalog["bots.resultCellWho"], catalog["bots.resultCellRemaining"], catalog["bots.conclusionNext"]].join("|"), `delegation: the result card's cells in ${locale}: ${done?.titles}`);
       expect((await page.locator("#room-modal-share-note").textContent()).trim() === catalog["bots.roomShareNote"].trim(), `delegation: what the chair is told, said in ${locale}`);
-      expect((await page.locator("#discussion-cost").textContent()).trim() === want("bots.costDiscussionHint", { chair: "기획봇", account: "예제 구독 계정", turns: 6 }), `delegation: the cost line in ${locale}: ${await page.locator("#discussion-cost").textContent()}`);
+      expect((await page.locator("#discussion-cost").textContent()).trim() === want("bots.costDiscussionHint", { chair: "기획봇", turns: 8, delegateTurns: 7, accounts: "예제 구독 계정, 예제 API 계정, 예제 구독 프로필" }), `delegation: the cost line in ${locale}: ${await page.locator("#discussion-cost").textContent()}`);
       expect((await stop.getAttribute("aria-label")) === catalog["bots.stopDelegation"], `delegation: Stop in ${locale}: ${await stop.getAttribute("aria-label")}`);
       await composer.fill("@문서봇 ");
       await frames();
@@ -4283,6 +4309,15 @@ async function checkBotsEfficiencySlice2(page, baseUrl) {
       window.__TEST_STATE__.deltaListener({ kind: "channel_cleared", bot_id: null, channel_id: "ch-main" });
     });
     await page.locator('.bots-channel-btn[data-channel-id="ch-main"] .bots-unread').waitFor({ state: "detached" });
+
+    // Clearing a busy room shows clear-specific notice instead of room-delete wording
+    await page.evaluate(() => { window.__TEST_STATE__.clearChannelError = "channel_busy"; });
+    await page.click("#btn-clear-room");
+    await page.locator("#room-clear-panel").waitFor();
+    await page.click("#btn-confirm-clear-room");
+    await page.locator("#last-compile-info").filter({ hasText: "대화를 비울 수 있습니다" }).waitFor();
+    const busyMsg = (await page.locator("#last-compile-info").textContent()).trim();
+    expect(busyMsg.includes("대화를 비울 수 있습니다") && !busyMsg.includes("방을 삭제할 수 있습니다"), `clear-room channel_busy must use clear-specific wording: ${busyMsg}`);
   });
 
   await stageB2Case(page, baseUrl, "slice 2: optimistic human render, #btn-discuss + Ctrl+Shift+Enter, and 5 locales", async () => {
@@ -4459,6 +4494,7 @@ async function checkBotsEfficiencySlice2(page, baseUrl) {
 }
 
 async function checkBotsV2Slice3(page, baseUrl) {
+  const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await stageB2Case(page, baseUrl, "slice 3 multi-stream, progress, workspace, memory, retry, attachments", async () => {
     // 1. Concurrent multi-bot streaming + sibling preservation + all 7 BotActivityKind labels
     await page.evaluate(() => {
@@ -4703,6 +4739,21 @@ async function checkBotsV2Slice3(page, baseUrl) {
     await page.locator(".bots-msg-retry-btn").first().click({ force: true });
     await page.waitForFunction(() => (window.__TEST_STATE__.retryCalls?.length || 0) === 2);
 
+    // Failed-turn row's "다시 시도" button disables while channel is locked and re-enables when unlocked
+    const failedRowRetry = page.locator('#transcript-items .bots-msg[data-seq="9201"] button:has-text("다시 시도")');
+    await failedRowRetry.waitFor();
+    expect(await failedRowRetry.isEnabled(), "failed row retry starts enabled when channel is idle");
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+    await page.fill("#composer-input", "잠금 중 실패 줄 다시 시도 버튼 확인");
+    await page.click("#btn-send");
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
+    await frames();
+    expect(await failedRowRetry.isDisabled(), "failed row retry disables while channel is locked");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
+    await frames();
+    expect(await failedRowRetry.isEnabled(), "failed row retry re-enables automatically once channel unlocks");
+
     // Composer file attachments
     await page.evaluate(() => {
       window.__TEST_STATE__.pickedFiles = [
@@ -4714,6 +4765,15 @@ async function checkBotsV2Slice3(page, baseUrl) {
     await page.waitForFunction(() => document.querySelectorAll("#composer-attachments .bots-attachment-chip").length === 2);
     await page.locator("#composer-attachments .bots-attachment-chip").nth(1).locator(".bots-attachment-remove").click();
     await page.waitForFunction(() => document.querySelectorAll("#composer-attachments .bots-attachment-chip").length === 1);
+
+    // Failed send restores composerAttachments alongside the draft text
+    await page.evaluate(() => { window.__TEST_STATE__.nextSendError = "send_failed_fixture"; });
+    await page.fill("#composer-input", "실패 시 첨부 복원 확인");
+    await page.click("#btn-send");
+    await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
+    await frames();
+    expect((await page.inputValue("#composer-input")) === "실패 시 첨부 복원 확인", "failed send must restore draft text");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "failed send must restore composerAttachments");
 
     await page.fill("#composer-input", "첨부 파일 확인");
     await page.click("#btn-send");
@@ -4778,7 +4838,6 @@ async function checkBotsV2Slice3(page, baseUrl) {
   }, "&discussion");
 
   // 5. Codex review fixes #1, #5-UI, #6, #9, #10 + Korean title attributes + localized Endpoint badge
-  const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await stageB2Case(page, baseUrl, "codex review #1 clear room pinned to target room & Korean titles", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     const titles = await page.evaluate(() => ({
@@ -4883,7 +4942,19 @@ async function checkBotsV2Slice3(page, baseUrl) {
     }));
     expect(afterLate.count === 1 && !afterLate.text.includes("취소 뒤 늦게 도착한 토큰"), `Fix #9: late turn_streaming after stop must NOT reopen closed bubble: ${JSON.stringify(afterLate)}`);
 
-    // Fresh turn start (empty live_text) clears cancelled guard and opens Bot A's stream again
+    // Late activity-only delta (no live_text) must ALSO be dropped and must NOT clear cancelledStreams
+    await page.evaluate(() => {
+      window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-research", mood: "working", activity: "reading_file", activity_target: "src/main.rs" });
+    });
+    await frames();
+    expect(await page.locator("#live-stream-banner .bots-msg-live").count() === 1, "Bonus #3: late activity-only turn_streaming after stop must NOT reopen closed bubble");
+    await page.evaluate(() => {
+      window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-research", mood: "working", live_text: "활동 뒤 늦은 토큰" });
+    });
+    await frames();
+    expect(await page.locator("#live-stream-banner .bots-msg-live").count() === 1, "Bonus #3: late activity-only delta must keep cancelledStreams active");
+
+    // Fresh turn start (empty live_text, no non-thinking activity) clears cancelled guard and opens Bot A's stream again
     await page.evaluate(() => {
       window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-research", mood: "working", live_text: "" });
     });
@@ -4908,7 +4979,7 @@ async function checkBotsV2Slice3(page, baseUrl) {
       window.__TEST_STATE__.deltaListener({ kind: "turn_cancelled", channel_id: "ch-main", bot_id: "bot-local", mood: "idle" });
     });
 
-    // Part A: Initial load race against channel_cleared
+    // Part A: Initial load race against channel_cleared (channel_cleared paints first via 2 rAFs, THEN stale page resolves)
     await page.evaluate(() => {
       window.__TEST_STATE__.channelPageGate ??= {};
       window.__TEST_STATE__.channelPageGate["ch-design"] = () => new Promise((resolve) => {
@@ -4916,14 +4987,18 @@ async function checkBotsV2Slice3(page, baseUrl) {
       });
     });
     await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.releaseDesignInitial));
     await page.evaluate(() => {
       window.__TEST_STATE__.deltaListener({ kind: "channel_cleared", channel_id: "ch-design", bot_id: null });
+    });
+    await frames();
+    await page.evaluate(() => {
       window.__TEST_STATE__.releaseDesignInitial?.();
     });
     await frames();
     expect(await page.locator("#transcript-items .bots-msg").count() === 0, "Fix #10A: stale initial bots_channel_page must not resurrect cleared messages");
 
-    // Part B: Infinite scroll (onReachTop) race against channel_cleared
+    // Part B: Infinite scroll (onReachTop) race against channel_cleared (channel_cleared paints first via 2 rAFs, THEN stale page resolves)
     await page.evaluate(() => {
       window.__TEST_STATE__.channelPageOverrides ??= {};
       const msgs = Array.from({ length: 24 }, (_, idx) => ({
@@ -4959,6 +5034,9 @@ async function checkBotsV2Slice3(page, baseUrl) {
     await page.waitForFunction(() => Boolean(window.__TEST_STATE__.releaseReachTop));
     await page.evaluate(() => {
       window.__TEST_STATE__.deltaListener({ kind: "channel_cleared", channel_id: "ch-3f9a7c10", bot_id: null });
+    });
+    await frames();
+    await page.evaluate(() => {
       window.__TEST_STATE__.releaseReachTop();
     });
     await frames();
@@ -5319,6 +5397,21 @@ async function main() {
       ...(state.extraReservedBotIds ?? []),
     ])].sort();
     // What the backend says about keys: whether one is kept for each endpoint bot, never the key.
+    const channelTurnCaps = (memberIds = []) => {
+      const n = Array.isArray(memberIds) ? memberIds.length : 0;
+      return {
+        discussion_max_turns: n < 2 ? 1 : n + Math.min(n - 1, 2) + 1,
+        extra_round_max_turns: n + 1,
+        delegation_max_turns: n + 2,
+      };
+    };
+    const makeChannelInfo = (info) => ({
+      display_name: null,
+      topic: null,
+      member_bot_ids: [],
+      ...info,
+      ...channelTurnCaps(info?.member_bot_ids),
+    });
     const endpointKeyPresent = () => Object.fromEntries(
       state.bootstrap.registry.bots
         .filter((bot) => bot.binding.provider === "zo_endpoint")
@@ -5342,8 +5435,13 @@ async function main() {
           if (hand !== "person") throw { code: "human_hand_required" };
         }
         switch (cmd) {
-          case "bots_bootstrap":
-            return structuredClone({ ...state.bootstrap, reserved_bot_ids: reservedBotIds(), endpoint_key_present: endpointKeyPresent() });
+          case "bots_bootstrap": {
+            const snap = { ...state.bootstrap, reserved_bot_ids: reservedBotIds(), endpoint_key_present: endpointKeyPresent() };
+            if (Array.isArray(snap.channel_infos)) {
+              snap.channel_infos = snap.channel_infos.map(makeChannelInfo);
+            }
+            return structuredClone(snap);
+          }
           case "bots_refresh_context": {
             if (state.contextRefreshGate) await state.contextRefreshGate;
             const { accounts, providers, oauth_connections, lineup, external_providers, saved_api_connections } = state.context ?? state.bootstrap;
@@ -5592,6 +5690,18 @@ async function main() {
           }
           case "bots_continue_relay": {
             state.lastContinueArgs = args;
+            if (state.holdPeerReply) {
+              state.holdPeerReply = false;
+              let cancelled = false;
+              try {
+                await new Promise((resolve, reject) => { state.pendingPeer = { resolve, reject }; });
+              } catch {
+                cancelled = true;
+              } finally {
+                state.pendingPeer = null;
+              }
+              if (cancelled) return { peer_replies: [], pending_relay: null, discarded_relay_peers: [] };
+            }
             const now = Date.now();
             const peer_replies = [
               ["bot-reviewer", "디자이너의 릴레이 답변"], ["studio", "스튜디오의 릴레이 답변"],
@@ -5663,7 +5773,7 @@ async function main() {
               : `ch-${(names.size + retired.size + 1).toString(16).padStart(8, "0")}`;
             names.set(id, name);
             if (!channels.includes(id)) channels.push(id);
-            const info = { id, display_name: name, topic, member_bot_ids: members };
+            const info = makeChannelInfo({ id, display_name: name, topic, member_bot_ids: members });
             infos.push(info);
             return structuredClone(info);
           }
@@ -5694,6 +5804,11 @@ async function main() {
           case "bots_clear_channel": {
             (state.clearChannelCalls ??= []).push({ ...args, hand });
             if (hand !== "person") throw "human_hand_required";
+            if (state.clearChannelError) {
+              const failure = state.clearChannelError;
+              state.clearChannelError = null;
+              throw failure;
+            }
             if (args.channel_id === "busy-room") throw "channel_busy";
             if (args.channel_id === "queue-err-room") throw "queue_unavailable";
             if (args.channel_id === "ch-main") {
@@ -5738,6 +5853,7 @@ async function main() {
             if (args.display_name) room.display_name = args.display_name.trim().replace(/\s+/g, " ");
             room.topic = args.topic.trim().replace(/\s+/g, " ") || null;
             room.member_bot_ids = ids;
+            Object.assign(room, channelTurnCaps(ids));
             return structuredClone(room);
           }
           // The person's `+1 round`: every member once more (each may stand aside), then the chair concludes again.
@@ -6562,7 +6678,28 @@ async function main() {
   await liveBanner.waitFor({ timeout: slow(3000) });
   await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
   await waitForSendEnabled();
-  expect(await streamIsCleared(), "A4 #1: finishing a send must clear a remaining peer stream in that room");
+  expect(
+    await liveBanner.isVisible() && (await liveBanner.textContent()).includes("Reviewer partial without a completion event"),
+    "Bonus #2: finishing one bot's send must preserve another bot's concurrent live stream",
+  );
+  await page.evaluate(async () => {
+    window.__TEST_STATE__.deltaListener({
+      kind: "turn_completed",
+      bot_id: "bot-reviewer",
+      channel_id: "ch-main",
+      mood: "responded",
+      message: {
+        seq: Date.now(),
+        channel_id: "ch-main",
+        sender_id: "bot-reviewer",
+        kind: "bot",
+        text: "Reviewer finished concurrently",
+        created_at_ms: Date.now(),
+      },
+    });
+    await new Promise(requestAnimationFrame);
+  });
+  expect(await streamIsCleared(), "A4 #1: turn_completed clears its own bot's live stream");
 
   // A rejection in another room must show the failure without replacing the visible draft or stream.
   await holdResearch();

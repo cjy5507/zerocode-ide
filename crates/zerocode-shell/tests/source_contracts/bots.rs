@@ -675,8 +675,10 @@ fn only_the_bots_own_words_stream_and_none_are_lost_or_leaked() {
     );
     let agy = squash(block_after(&code, "fn execute_antigravity_turn("));
     assert!(
-        agy.contains("cancel.is_cancelled()") && agy.contains("kill_child_process_tree("),
-        "execute_antigravity_turn must poll cancel and kill the child process tree"
+        agy.contains("cancel.is_cancelled()")
+            && agy.contains("lead_own_tree(")
+            && agy.contains("end_tree("),
+        "execute_antigravity_turn must poll cancel and manage child process trees via process_tree"
     );
 }
 
@@ -1799,8 +1801,10 @@ fn a_rooms_delegation_runs_on_the_one_guard_and_hands_each_member_data_not_a_gra
             "chair triage passes a compact 1.5KB roster rather than a 12KB dump",
         ),
         ("chair_triage_input(", "single-turn 3-way chair triage"),
-        ("strip_solo_marker(", "solo fast-path detection"),
-        ("parse_delegation_plan(", "delegation plan detection"),
+        (
+            "classify_chair_triage_reply(",
+            "chair 3-way triage classification (SOLO / DELEGATE / Discuss)",
+        ),
         ("delegation_hops(", "delegation hop construction"),
         (
             "start_delegation_after_turn(",
@@ -1852,10 +1856,12 @@ fn a_rooms_delegation_runs_on_the_one_guard_and_hands_each_member_data_not_a_gra
         hops.contains("!grant.admitted"),
         "a share that could not begin leaves a line in the room"
     );
-    assert_eq!(
-        shipped_source(BOTS_STORE).matches("delegation").count(),
-        0,
-        "the store keeps no plan of a delegation"
+    let store = shipped_source(BOTS_STORE);
+    assert!(
+        !store.contains("DelegationPlan")
+            && !store.contains("delegation_plan")
+            && !store.contains("save_delegation"),
+        "the store keeps no plan of a delegation (only server-computed turn-cap metadata)"
     );
 }
 
@@ -1957,6 +1963,12 @@ fn a_rooms_discussion_widens_the_one_relay_guard_and_starts_nothing_on_its_own()
         human.contains("run_parallel_discussion_after_chair(")
             && human.contains("start_relay_after_turn("),
         "the chair's first turn opens the discussion's window, or the relay's when a bot was tagged"
+    );
+    let parallel = block_after(&code, "fn run_parallel_discussion_after_chair(");
+    assert!(
+        parallel.contains("start_parallel_discussion_guard(")
+            && parallel.contains("reserve_parallel_discussion_turn("),
+        "parallel discussion must arm and reserve turns through the one relay guard"
     );
     assert!(
         human.contains("peer_hops_after_reply(") && !human.contains("relay_hops_from_mentions("),

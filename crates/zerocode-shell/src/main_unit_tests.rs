@@ -43011,6 +43011,13 @@ mod bots_providers {
             raw_acc.finish_reply().expect("fallback"),
             "Plain text line 1\nPlain text line 2"
         );
+
+        let mut capped_acc = AgyStreamAccumulator::default();
+        let huge_delta = "A".repeat(600 * 1024);
+        capped_acc.ingest_line(&format!(
+            r#"{{"event":"step_update","step_type":"text","delta":"{huge_delta}"}}"#
+        ));
+        assert_eq!(capped_acc.live_text.len(), 512 * 1024);
     }
 
     #[test]
@@ -43142,5 +43149,160 @@ mod bots_providers {
         assert_eq!(brief.untracked_count, 1);
         assert_eq!(brief.hot_files, vec!["src/lib.rs", "notes.txt"]);
         let _ = load_registry(dir.path()).expect("registry");
+    }
+
+    #[test]
+    fn chair_triage_normalizes_markdown_solo_and_blocks_peer_turns() {
+        use zerocode_core::bots::{ChairTriageOutcome, classify_chair_triage_reply};
+
+        let members = vec![
+            "bot-a".to_string(),
+            "bot-b".to_string(),
+            "bot-c".to_string(),
+        ];
+        assert_eq!(
+            classify_chair_triage_reply("**SOLO:** 안녕하세요", &members, false),
+            ChairTriageOutcome::Solo("안녕하세요".to_string())
+        );
+        assert_eq!(
+            classify_chair_triage_reply("> SOLO：하이", &members, false),
+            ChairTriageOutcome::Solo("하이".to_string())
+        );
+        assert_eq!(
+            classify_chair_triage_reply("# SOLO: ok", &members, false),
+            ChairTriageOutcome::Solo("ok".to_string())
+        );
+        assert!(matches!(
+            classify_chair_triage_reply("**DELEGATE:**\nbot-b: check ui", &members, false),
+            ChairTriageOutcome::Delegate(_)
+        ));
+        assert_eq!(
+            classify_chair_triage_reply("Let us weigh both options carefully.", &members, false),
+            ChairTriageOutcome::Discuss
+        );
+    }
+
+    #[test]
+    fn slot_wait_timeout_is_distinct_from_cancelled_and_does_not_abort_discussion() {
+        use crate::cmd::bots::{MemberSlotWaitError, discussion_slot_wait_aborts_round};
+
+        assert!(!discussion_slot_wait_aborts_round(
+            &MemberSlotWaitError::SlotTimedOut
+        ));
+        assert!(!discussion_slot_wait_aborts_round(
+            &MemberSlotWaitError::Busy("resource lock table full".to_string())
+        ));
+        assert!(discussion_slot_wait_aborts_round(
+            &MemberSlotWaitError::Cancelled
+        ));
+    }
+
+    #[test]
+    fn resolve_retry_prompt_never_feeds_bot_message_as_human_instruction() {
+        use crate::cmd::bots::resolve_retry_prompt;
+        use zerocode_core::bots::{ChannelMessage, ChannelMessageKind};
+
+        let members = vec!["bot-a".to_string(), "bot-b".to_string()];
+        let msg =
+            |seq: u64, sender_id: &str, kind: ChannelMessageKind, text: &str, reply_to_seq| {
+                ChannelMessage {
+                    seq,
+                    channel_id: "ch-room".to_string(),
+                    sender_id: sender_id.to_string(),
+                    kind,
+                    text: text.to_string(),
+                    reply_to_seq,
+                    created_at_ms: 1_000,
+                    metrics: None,
+                    attachments: None,
+                }
+            };
+
+        let messages = vec![
+            msg(
+                10,
+                "person",
+                ChannelMessageKind::Human,
+                "Audit the lock ordering",
+                None,
+            ),
+            msg(
+                11,
+                "bot-a",
+                ChannelMessageKind::DelegationPlan,
+                "DELEGATE:\nbot-b: inspect src/bots_runtime.rs",
+                Some(10),
+            ),
+            msg(
+                12,
+                "bot-b",
+                ChannelMessageKind::PeerRelay,
+                "I checked bots_runtime.rs and found X",
+                Some(11),
+            ),
+            msg(
+                13,
+                "bot-b",
+                ChannelMessageKind::Bot,
+                "Orphan bot message without human ancestor",
+                None,
+            ),
+        ];
+
+        // (a) Direct Human message trigger
+        assert_eq!(
+            resolve_retry_prompt(&messages, &members, Some("Room"), "bot-b", Some(10)).unwrap(),
+            (10, "Audit the lock ordering".to_string(), false)
+        );
+
+        // (b) DelegationPlan trigger reconstructs bot-b's share + original human prompt
+        let (seq_b, prompt_b, is_disc_b) =
+            resolve_retry_prompt(&messages, &members, Some("Room"), "bot-b", Some(11)).unwrap();
+        assert_eq!(seq_b, 10);
+        assert!(is_disc_b);
+        assert!(prompt_b.contains("inspect src/bots_runtime.rs"));
+        assert!(prompt_b.contains("Audit the lock ordering"));
+        assert!(!prompt_b.contains("DELEGATE:"));
+
+        // (c) PeerRelay trigger walks back through DelegationPlan to original Human message
+        let (seq_c, prompt_c, is_disc_c) =
+            resolve_retry_prompt(&messages, &members, Some("Room"), "bot-b", Some(12)).unwrap();
+        assert_eq!(seq_c, 10);
+        assert!(!is_disc_c);
+        assert_eq!(prompt_c, "Audit the lock ordering");
+
+        // (d) Orphan bot message fails with retry_requires_human_trigger
+        assert_eq!(
+            resolve_retry_prompt(&messages, &members, Some("Room"), "bot-b", Some(13)).unwrap_err(),
+            "retry_requires_human_trigger"
+        );
+    }
+
+    #[test]
+    fn channel_info_exposes_server_computed_turn_caps() {
+        use crate::bots_store::create_room;
+        use zerocode_core::bots::{
+            TurnHand, delegation_turns, extra_round_max_turns, parallel_discussion_max_turns,
+        };
+
+        let dir = tempfile::tempdir().expect("config");
+        let known = vec![
+            "bot-a".to_string(),
+            "bot-b".to_string(),
+            "bot-c".to_string(),
+        ];
+        let info = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "Cap Room",
+            "",
+            &known,
+            &known,
+            1_000,
+        )
+        .expect("create room");
+        assert_eq!(info.discussion_max_turns, parallel_discussion_max_turns(3));
+        assert_eq!(info.extra_round_max_turns, extra_round_max_turns(3));
+        assert_eq!(info.delegation_max_turns, usize::from(delegation_turns(3)));
     }
 }

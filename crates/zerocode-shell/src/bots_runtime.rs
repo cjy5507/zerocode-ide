@@ -312,6 +312,9 @@ pub(crate) struct PendingRelayHop {
     /// The share of the person's request the chair's plan handed this member
     /// (`DiscussionRole::Assigned`); `None` for every other hop.
     pub(crate) share: Option<String>,
+    /// `true` when `source_text` is the person's own instruction (never truncated
+    /// to `MAX_PEER_REPLY_CHARS`).
+    pub(crate) source_is_person: bool,
 }
 
 /// How a turn of a room's chain asks the guard for its slot.
@@ -828,6 +831,63 @@ impl BotsRuntime {
             .contains_key(channel_id)
     }
 
+    pub(crate) fn start_parallel_discussion_guard(
+        &self,
+        channel_id: &str,
+        generation: u64,
+        now_ms: i64,
+        members: usize,
+    ) -> bool {
+        let mut state = self.lock_state();
+        if !state.active_discussions.contains_key(channel_id) {
+            return false;
+        }
+        let Some(relay) = state.relays.get_mut(channel_id) else {
+            return false;
+        };
+        if relay.generation != generation {
+            return false;
+        }
+        relay.start_parallel_discussion_chain(
+            now_ms,
+            DEFAULT_CHAIN_BUDGET_MS,
+            DEFAULT_CHAIN_BUDGET_MS,
+            members,
+        )
+    }
+
+    pub(crate) fn reserve_parallel_discussion_turn(
+        &self,
+        channel_id: &str,
+        generation: u64,
+        speaker_bot_id: &str,
+        now_ms: i64,
+    ) -> Option<RelayGrant<'static>> {
+        let mut state = self.lock_state();
+        if !state.active_discussions.contains_key(channel_id)
+            || state.running_relays.get(channel_id) != Some(&generation)
+        {
+            return None;
+        }
+        let relay = state.relays.get_mut(channel_id)?;
+        if relay.generation != generation {
+            return None;
+        }
+        relay.start_turn_clock(now_ms);
+        match relay.reserve_parallel_discussion_turn(speaker_bot_id, now_ms) {
+            RelayDecision::Allow {
+                system_hint,
+                deadline_ms,
+                ..
+            } => Some(RelayGrant {
+                system_hint,
+                deadline_ms,
+                admitted: true,
+            }),
+            RelayDecision::Deny(_) => None,
+        }
+    }
+
     pub(crate) fn begin_discussion_member_turn(
         &self,
         channel_id: &str,
@@ -955,6 +1015,9 @@ impl BotsRuntime {
             return Err(BotsError::HumanHandRequired.to_string());
         }
         let mut state = self.lock_state();
+        if state.active_discussions.contains_key(channel_id) {
+            return Err("channel_busy".to_string());
+        }
         begin_system_turn_locked(&mut state, channel_id, bot, now_ms).map_err(|busy| busy.0)?;
         Ok(reserve_human_relay(&mut state, channel_id, &bot.id))
     }
@@ -1195,7 +1258,7 @@ impl BotsRuntime {
                 hop.role,
                 Some(DiscussionRole::Conclude { .. } | DiscussionRole::Report)
             );
-            let unbounded_source = hop.role.is_some();
+            let unbounded_source = hop.role.is_some() || hop.source_is_person;
             let decision = self.try_relay_reply(
                 channel_id,
                 &hop.bot_id,
@@ -2013,7 +2076,8 @@ impl BotsRuntime {
                 .filter(|card| card.channel_id == channel_id && card.status == "pending")
                 .count(),
             relay_active: state.running_relays.contains_key(channel_id)
-                || state.pending_relays.contains_key(channel_id),
+                || state.pending_relays.contains_key(channel_id)
+                || state.active_discussions.contains_key(channel_id),
             queued_count: state.human_queue.as_ref().map_or(0, |queue| {
                 queue
                     .entries
@@ -2354,28 +2418,22 @@ pub(crate) fn format_channel_history(
     out
 }
 
-fn bounded_relay_text(text: &str) -> &str {
-    text.char_indices()
-        .nth(MAX_PEER_REPLY_CHARS)
-        .map_or(text, |(end, _)| &text[..end])
-}
-
 pub(crate) fn relay_hops_from_mentions(
     text: &str,
     bots: &[BotSpec],
     speaker_id: &str,
     reply_to_seq: u64,
 ) -> VecDeque<PendingRelayHop> {
-    let source = bounded_relay_text(text);
     parse_mentioned_bot_ids(text, bots, speaker_id)
         .into_iter()
         .map(|bot_id| PendingRelayHop {
             bot_id,
             triggered_by_bot_id: speaker_id.to_string(),
-            source_text: source.to_string(),
+            source_text: text.to_string(),
             reply_to_seq,
             role: None,
             share: None,
+            source_is_person: true,
         })
         .collect()
 }
@@ -2433,6 +2491,7 @@ pub(crate) fn discussion_hops(
         reply_to_seq,
         role: Some(role),
         share: None,
+        source_is_person: true,
     };
     let mut hops = VecDeque::new();
     let mut previous = if extra_round {
@@ -2474,6 +2533,7 @@ pub(crate) fn delegation_hops(
         reply_to_seq,
         role: Some(role),
         share: share.map(str::to_string),
+        source_is_person: true,
     };
     let mut hops: VecDeque<PendingRelayHop> = plan
         .assigned()
@@ -3198,8 +3258,8 @@ mod tests {
     fn bots_relay_forwards_only_a_bounded_excerpt_but_finds_tags_in_the_full_reply() {
         let rt = BotsRuntime::default();
         let registry = relay_registry();
-        let seed = format!("@bot-b {} @bot-c", "é".repeat(2_600));
-        let expected_excerpt = format!("@bot-b {}", "é".repeat(1_993));
+        let tail_condition = "TAIL_CONDITION: keep error handling strict";
+        let seed = format!("@bot-b {} @bot-c {tail_condition}", "é".repeat(2_600));
         let window = first_relay_window(&rt, &registry, &seed);
         let mut ran = Vec::new();
         rt.run_relay_window(
@@ -3209,7 +3269,8 @@ mod tests {
             |_, bot, hop, _| {
                 ran.push(bot.id.clone());
                 rt.finish_turn(&bot.id, BotMood::Responded);
-                assert_eq!(hop.source_text, expected_excerpt);
+                assert_eq!(hop.source_text, seed);
+                assert!(hop.source_text.ends_with(tail_condition));
                 if bot.id == "bot-b" {
                     Some(ChannelMessage {
                         seq: 2,
@@ -3609,8 +3670,8 @@ mod tests {
     fn an_endpoint_peers_long_reply_goes_on_as_a_bounded_excerpt_and_stays_whole_in_the_room() {
         let rt = BotsRuntime::default();
         let registry = mixed_registry(&["bot-b", "bot-c"]);
-        let seed = format!("@bot-b {} @bot-c", "é".repeat(2_600));
-        let expected_excerpt = format!("@bot-b {}", "é".repeat(1_993));
+        let tail_condition = "TAIL_CONDITION: verify windows build";
+        let seed = format!("@bot-b {} @bot-c {tail_condition}", "é".repeat(2_600));
         let window = first_relay_window(&rt, &registry, &seed);
         let generation = window.generation;
         let reply = format!("{} @bot-d", "é".repeat(2_600));
@@ -3622,7 +3683,8 @@ mod tests {
             |_, bot, hop, _| {
                 ran.push(bot.id.clone());
                 rt.finish_turn(&bot.id, BotMood::Responded);
-                assert_eq!(hop.source_text, expected_excerpt);
+                assert_eq!(hop.source_text, seed);
+                assert!(hop.source_text.ends_with(tail_condition));
                 if bot.id == "bot-b" {
                     Some(ChannelMessage {
                         seq: 2,
@@ -7096,5 +7158,85 @@ mod tests {
         rt.finish_turn(&bot_b.id, BotMood::Idle);
         rt.finish_discussion("ch-disc");
         assert!(!rt.has_active_discussion("ch-disc"));
+    }
+
+    #[test]
+    fn parallel_discussion_guard_enforces_max_turns_keeps_round1_conclusion_and_blocks_concurrent_human_turns()
+     {
+        use zerocode_core::bots::{
+            parallel_discussion_max_turns, parallel_opening_input, rebuttal_input,
+        };
+
+        let rt = BotsRuntime::default();
+        let chair = make_bot("bot-a", BotProvider::Claude, "acc-a");
+        let mut bot_b = make_bot("bot-b", BotProvider::Codex, "acc-b");
+        bot_b.workspace_path = Some("/Users/dev/acme-b".to_string());
+        let mut bot_c = make_bot("bot-c", BotProvider::Codex, "acc-c");
+        bot_c.workspace_path = Some("/Users/dev/acme-c".to_string());
+
+        // Chair opening turn (1 of parallel_discussion_max_turns(3) == 6).
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, "ch-par", &chair, 1_000)
+            .expect("chair turn");
+        rt.finish_turn(&chair.id, BotMood::Responded);
+
+        let disc_cancel = rt
+            .begin_discussion_if_generation("ch-par", admission.generation)
+            .expect("discussion begins on active generation");
+        assert!(rt.start_parallel_discussion_guard("ch-par", admission.generation, 1_100, 3));
+
+        // Concurrent human turn in the same room must be refused with channel_busy while discussion runs.
+        assert_eq!(
+            rt.begin_human_turn(TurnHand::Person, "ch-par", &bot_b, 1_150)
+                .unwrap_err(),
+            "channel_busy"
+        );
+
+        // Wave-1 peers pass (no Wave-2 rebuttals), yet Round-1 chair conclusion still gets a slot.
+        let cap_after_chair = parallel_discussion_max_turns(3) - 1;
+        assert_eq!(cap_after_chair, 5);
+        assert!(
+            rt.reserve_parallel_discussion_turn("ch-par", admission.generation, "bot-b", 1_200)
+                .is_some()
+        );
+        assert!(
+            rt.reserve_parallel_discussion_turn("ch-par", admission.generation, "bot-c", 1_300)
+                .is_some()
+        );
+        assert!(
+            rt.reserve_parallel_discussion_turn("ch-par", admission.generation, "bot-a", 1_400)
+                .is_some(),
+            "Round-1 conclusion must still run when peers pass"
+        );
+        // Two remaining rebuttal slots bring total post-chair turns to 5; 6th post-chair turn is denied.
+        assert!(
+            rt.reserve_parallel_discussion_turn("ch-par", admission.generation, "bot-b", 1_500)
+                .is_some()
+        );
+        assert!(
+            rt.reserve_parallel_discussion_turn("ch-par", admission.generation, "bot-c", 1_600)
+                .is_some()
+        );
+        assert!(
+            rt.reserve_parallel_discussion_turn("ch-par", admission.generation, "bot-b", 1_700)
+                .is_none(),
+            "parallel discussion guard must cap total turns at parallel_discussion_max_turns(3)"
+        );
+
+        // Long >2,400-char instruction stays intact in parallel_opening_input and rebuttal_input.
+        let tail = "TAIL_CONDITION: keep all tests passing";
+        let long_instruction = format!("{} {tail}", "x".repeat(2_500));
+        let open = parallel_opening_input(Some("Topic"), &long_instruction, "Bot B", false);
+        assert!(open.ends_with(&long_instruction) && open.contains(tail));
+        let reb = rebuttal_input(
+            Some("Topic"),
+            &long_instruction,
+            &[("Bot A".to_string(), "Initial view".to_string())],
+        );
+        assert!(reb.ends_with(&long_instruction) && reb.contains(tail));
+
+        drop(disc_cancel);
+        rt.finish_discussion("ch-par");
+        rt.finish_relay_window("ch-par", admission.generation);
     }
 }

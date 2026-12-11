@@ -1280,7 +1280,7 @@ body {
 
 [data-provider="codex"] .bots-typing-dot,
 [data-provider="codex"] .bots-live-dot {
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   background: var(--agent-accent-codex);
   animation: bots-dot-codex 0.95s ease-in-out infinite;
 }
@@ -2297,7 +2297,7 @@ h3.bots-md-h {
   flex-wrap: wrap;
   padding: var(--space-2) var(--space-4);
   background: var(--surface-deck);
-  border-bottom: 1px solid var(--signal-halt);
+  border-bottom: var(--rule-width) solid var(--signal-halt);
 }
 
 .bots-room-clear-panel[hidden] {

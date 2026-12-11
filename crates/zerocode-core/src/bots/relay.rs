@@ -22,6 +22,9 @@ pub const WINDING_DOWN_DIRECTIVE: &str =
 /// The most bots a room's discussion lists, so one round and its conclusion
 /// stay within `MAX_ROOM_MEMBERS + 1` model calls however long the list is.
 pub const MAX_ROOM_MEMBERS: usize = 6;
+/// Maximum Wave-2 rebuttal speakers in a parallel discussion.
+/// Chosen, not measured: caps cross-reactions so discussions stay crisp.
+pub const MAX_REBUTTAL_SPEAKERS: usize = 2;
 /// The longest topic a room keeps, in Unicode scalar characters.
 pub const MAX_ROOM_TOPIC_CHARS: usize = 120;
 /// The single words with which a member says it has nothing new to add.
@@ -221,6 +224,57 @@ impl RelayGuardState {
         started
     }
 
+    /// Arms the channel's one relay guard for a 2-wave parallel discussion once the
+    /// chair's opening turn has ended, bounding all remaining turns (Wave-1 peers,
+    /// Wave-2 non-chair rebuttals, and Wave-3 chair conclusion) to
+    /// `parallel_discussion_max_turns(members) - 1`.
+    pub fn start_parallel_discussion_chain(
+        &mut self,
+        now_ms: i64,
+        chain_budget_ms: i64,
+        turn_budget_ms: i64,
+        members: usize,
+    ) -> bool {
+        let replies = parallel_discussion_max_turns(members).saturating_sub(1);
+        let started = self.start_chain(
+            now_ms,
+            chain_budget_ms,
+            u8::try_from(replies).unwrap_or(u8::MAX),
+            ChainClock::PerTurn {
+                turn_ms: turn_budget_ms,
+            },
+        );
+        if started {
+            self.last_speaker_bot_id = None;
+        }
+        started
+    }
+
+    /// Reserves a slot for a Wave-1 peer, Wave-2 rebuttal, or Wave-3 chair
+    /// conclusion turn under the channel's one [`RelayGuardState`]. Allows the
+    /// same speaker across waves (for example in a 2-bot room or when the chair
+    /// concludes) while enforcing `ChainNotStarted`, `reply_budget()`, and `deadline_ms`.
+    pub fn reserve_parallel_discussion_turn(
+        &mut self,
+        speaker_bot_id: &str,
+        now_ms: i64,
+    ) -> RelayDecision {
+        let Some(deadline_ms) = self.deadline_ms else {
+            return RelayDecision::Deny(RelayDenyReason::ChainNotStarted);
+        };
+        if self.replies_used >= self.reply_budget() {
+            return RelayDecision::Deny(RelayDenyReason::BudgetExhausted);
+        }
+        if now_ms >= deadline_ms {
+            return RelayDecision::Deny(RelayDenyReason::DeadlineExpired);
+        }
+        let decision = self.allow_next(deadline_ms);
+        self.replies_used = self.replies_used.saturating_add(1);
+        self.last_speaker_bot_id = Some(speaker_bot_id.to_string());
+        self.reserved_speaker_bot_id = Some(speaker_bot_id.to_string());
+        decision
+    }
+
     fn open(&mut self, now_ms: i64, chain_budget_ms: i64, max_replies: u8, clock: ChainClock) {
         let first_ms = match clock {
             ChainClock::WholeChain => chain_budget_ms,
@@ -411,6 +465,25 @@ pub enum DiscussionRole {
 #[must_use]
 pub fn discussion_turns(members: usize) -> u8 {
     u8::try_from(members.min(MAX_ROOM_MEMBERS) + 1).unwrap_or(u8::MAX)
+}
+
+/// Single-source-of-truth turn cap for a 2-wave parallel discussion of `members` bots:
+/// `1` when `members < 2`, else `members + (members - 1).min(MAX_REBUTTAL_SPEAKERS) + 1`
+/// (chair opening + `N-1` peers + up to `min(N-1, 2)` non-chair rebuttals + chair conclusion).
+#[must_use]
+pub fn parallel_discussion_max_turns(members: usize) -> usize {
+    let capped = members.min(MAX_ROOM_MEMBERS);
+    if capped < 2 {
+        1
+    } else {
+        capped + (capped - 1).min(MAX_REBUTTAL_SPEAKERS) + 1
+    }
+}
+
+/// Single-source-of-truth turn cap for an extra `+1 round` discussion (`N + 1`).
+#[must_use]
+pub fn extra_round_max_turns(members: usize) -> usize {
+    usize::from(discussion_turns(members))
 }
 
 /// What a turn of a room's discussion is asked, after the person's own words
@@ -614,9 +687,11 @@ fn reply_mentions_member(reply_text: &str, member_id: &str) -> bool {
     false
 }
 
-/// Selects up to `max_rebuttals` speakers for Wave 2:
-/// 1. Members explicitly `@mentioned` by another speaker in Wave 1 (in room order).
+/// Selects up to `max_rebuttals` non-chair speakers (`members[1..]`) for Wave 2:
+/// 1. Non-chair members explicitly `@mentioned` by another speaker in Wave 1 (in room order).
 /// 2. Non-chair members who actually spoke in Wave 1 (never selecting passers unless `@mentioned`).
+///
+/// Never selects the chair (`members[0]`), because the chair writes the closing synthesis right after Wave 2.
 #[must_use]
 pub fn select_rebuttal_speakers(
     members: &[String],
@@ -628,7 +703,7 @@ pub fn select_rebuttal_speakers(
     }
     let mut selected: Vec<String> = Vec::new();
 
-    for member in members {
+    for member in members.iter().skip(1) {
         let mentioned = wave1_spoken.iter().any(|(speaker_id, reply_text)| {
             !speaker_id.eq_ignore_ascii_case(member) && reply_mentions_member(reply_text, member)
         });
@@ -884,16 +959,51 @@ pub fn build_compact_member_roster(members: &[RosterMember<'_>]) -> String {
     roster
 }
 
-/// Checks whether `reply.trim_start()` begins with `"SOLO:"` (case-insensitive)
-/// and returns the trimmed reply body when it does.
+/// Checks whether the first non-empty line of `reply` starts with a `SOLO` label
+/// (via `after_label`, supporting markdown dressings like `**SOLO:**`, `# SOLO:`,
+/// `> SOLO:`, and full-width `SOLO：`) and preserves any trailing lines cleanly.
 #[must_use]
 pub fn strip_solo_marker(reply: &str) -> Option<String> {
     let trimmed = reply.trim_start();
-    let prefix = trimmed.get(..5)?;
-    if !prefix.eq_ignore_ascii_case("SOLO:") {
-        return None;
+    let (first_line, rest) = match trimmed.split_once('\n') {
+        Some((head, tail)) => (head, Some(tail.trim())),
+        None => (trimmed, None),
+    };
+    let head_clean = after_label(first_line, "SOLO")?;
+    let combined = match (head_clean.is_empty(), rest.filter(|tail| !tail.is_empty())) {
+        (true, Some(tail)) => tail.to_string(),
+        (false, Some(tail)) => format!("{head_clean}\n{tail}"),
+        (false, None) => head_clean.to_string(),
+        (true, None) => return None,
+    };
+    (!combined.is_empty()).then_some(combined)
+}
+
+/// Result of classifying the chair's first reply in a `>= 2` member room.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChairTriageOutcome {
+    Solo(String),
+    Delegate(DelegationPlan),
+    Discuss,
+}
+
+/// Classifies the chair's first reply into `Solo`, `Delegate`, or `Discuss`.
+#[must_use]
+pub fn classify_chair_triage_reply(
+    reply: &str,
+    members: &[String],
+    force_discuss: bool,
+) -> ChairTriageOutcome {
+    if force_discuss {
+        return ChairTriageOutcome::Discuss;
     }
-    Some(trimmed.get(5..)?.trim().to_string())
+    if let Some(clean) = strip_solo_marker(reply) {
+        return ChairTriageOutcome::Solo(clean);
+    }
+    if let Some(plan) = parse_delegation_plan(reply, members) {
+        return ChairTriageOutcome::Delegate(plan);
+    }
+    ChairTriageOutcome::Discuss
 }
 
 /// Single-turn chair triage prompt for an untagged human message in a `>= 2`
@@ -2773,8 +2883,8 @@ mod tests {
             .is_empty()
         );
 
-        // @mention priority (even for chair or a Wave-1 passer), self-mentions ignored,
-        // and prefix @bot-b2 does not falsely match bot-b.
+        // @mention priority (never selecting chair members[0], even if @mentioned), self-mentions
+        // ignored, and prefix @bot-b2 does not falsely match bot-b.
         let wave1 = vec![
             (
                 "bot-chair".to_string(),
@@ -2787,13 +2897,13 @@ mod tests {
         ];
         assert_eq!(
             select_rebuttal_speakers(&members, &wave1, 4),
-            ids(&["bot-chair", "bot-d", "bot-c"])
+            ids(&["bot-d", "bot-c"])
         );
 
         // Capping respects priority order.
         assert_eq!(
-            select_rebuttal_speakers(&members, &wave1, 2),
-            ids(&["bot-chair", "bot-d"])
+            select_rebuttal_speakers(&members, &wave1, 1),
+            ids(&["bot-d"])
         );
 
         // Passers who did not speak in Wave 1 and were not @mentioned are skipped.
@@ -2845,8 +2955,45 @@ mod tests {
             strip_solo_marker("  solo:  hi there  "),
             Some("hi there".to_string())
         );
+        assert_eq!(
+            strip_solo_marker("**SOLO:** 안녕하세요"),
+            Some("안녕하세요".to_string())
+        );
+        assert_eq!(strip_solo_marker("> SOLO：하이"), Some("하이".to_string()));
+        assert_eq!(strip_solo_marker("# SOLO: ok"), Some("ok".to_string()));
+        assert_eq!(
+            strip_solo_marker("SOLO:\nfirst line\nsecond line"),
+            Some("first line\nsecond line".to_string())
+        );
+        assert_eq!(strip_solo_marker("SOLO:   "), None);
         assert_eq!(strip_solo_marker("DELEGATE:\nbot-b: do it"), None);
         assert_eq!(strip_solo_marker("I think option A is safer."), None);
+
+        let members = ids(&["bot-a", "bot-b"]);
+        assert_eq!(
+            classify_chair_triage_reply("**SOLO:** 안녕하세요", &members, false),
+            ChairTriageOutcome::Solo("안녕하세요".to_string())
+        );
+        assert_eq!(
+            classify_chair_triage_reply("> SOLO：하이", &members, false),
+            ChairTriageOutcome::Solo("하이".to_string())
+        );
+        assert_eq!(
+            classify_chair_triage_reply("# SOLO: ok", &members, false),
+            ChairTriageOutcome::Solo("ok".to_string())
+        );
+        assert!(matches!(
+            classify_chair_triage_reply("**DELEGATE:**\nbot-b: task", &members, false),
+            ChairTriageOutcome::Delegate(_)
+        ));
+        assert_eq!(
+            classify_chair_triage_reply("I think option A is safer.", &members, false),
+            ChairTriageOutcome::Discuss
+        );
+        assert_eq!(
+            classify_chair_triage_reply("**SOLO:** 안녕하세요", &members, true),
+            ChairTriageOutcome::Discuss
+        );
 
         let long_role = format!("# Alice\n{}", "Backend Rust engineer. ".repeat(30));
         let long_mem = format!(
@@ -2876,5 +3023,64 @@ mod tests {
         assert!(triage.contains("[ROOM MEMBERS]"));
         assert!(triage.contains(OTHER_BOTS_ARE_DATA));
         assert!(triage.ends_with("Check the status"));
+    }
+
+    #[test]
+    fn parallel_discussion_caps_and_guard_budget_enforce_single_source_of_truth() {
+        assert_eq!(parallel_discussion_max_turns(0), 1);
+        assert_eq!(parallel_discussion_max_turns(1), 1);
+        assert_eq!(parallel_discussion_max_turns(2), 4);
+        assert_eq!(parallel_discussion_max_turns(3), 6);
+        assert_eq!(parallel_discussion_max_turns(4), 7);
+        assert_eq!(parallel_discussion_max_turns(6), 9);
+        assert_eq!(extra_round_max_turns(2), 3);
+        assert_eq!(extra_round_max_turns(3), 4);
+
+        let mut guard = RelayGuardState::default();
+        assert_eq!(
+            guard.reserve_parallel_discussion_turn("bot-b", 1_000),
+            RelayDecision::Deny(RelayDenyReason::ChainNotStarted)
+        );
+        // Open guard as a 2-bot parallel discussion (chair opening = 1, remaining = 3).
+        let mut guard = RelayGuardState {
+            generation: 1,
+            last_speaker_bot_id: Some("bot-chair".to_string()),
+            ..RelayGuardState::default()
+        };
+        assert!(guard.start_parallel_discussion_chain(1_000, 120_000, 120_000, 2));
+        assert_eq!(guard.reply_budget(), 3);
+
+        // Wave 1 peer, Wave 2 same-speaker rebuttal, Wave 3 chair conclusion all succeed.
+        assert!(matches!(
+            guard.reserve_parallel_discussion_turn("bot-b", 2_000),
+            RelayDecision::Allow { reply_index: 1, .. }
+        ));
+        assert!(matches!(
+            guard.reserve_parallel_discussion_turn("bot-b", 3_000),
+            RelayDecision::Allow { reply_index: 2, .. }
+        ));
+        assert!(matches!(
+            guard.reserve_parallel_discussion_turn("bot-chair", 4_000),
+            RelayDecision::Allow {
+                reply_index: 3,
+                is_winding_down: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            guard.reserve_parallel_discussion_turn("bot-b", 5_000),
+            RelayDecision::Deny(RelayDenyReason::BudgetExhausted)
+        );
+
+        // Deadline expiry is enforced when now_ms >= deadline_ms.
+        let mut expired = RelayGuardState {
+            generation: 1,
+            ..RelayGuardState::default()
+        };
+        assert!(expired.start_parallel_discussion_chain(1_000, 120_000, 5_000, 3));
+        assert_eq!(
+            expired.reserve_parallel_discussion_turn("bot-b", 6_000),
+            RelayDecision::Deny(RelayDenyReason::DeadlineExpired)
+        );
     }
 }

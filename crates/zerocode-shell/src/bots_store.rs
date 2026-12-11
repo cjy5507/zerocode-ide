@@ -20,7 +20,8 @@ use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
     BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MAX_ROOM_MEMBERS, MAX_ROOM_TOPIC_CHARS,
     MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoutineScheduler,
-    TurnContextCursor, TurnHand,
+    TurnContextCursor, TurnHand, delegation_turns, extra_round_max_turns,
+    parallel_discussion_max_turns,
 };
 #[cfg(test)]
 use zerocode_core::bots::{RosterMember, build_member_roster};
@@ -420,16 +421,23 @@ pub(crate) struct BotChannelInfo {
     pub(crate) display_name: Option<String>,
     pub(crate) topic: Option<String>,
     pub(crate) member_bot_ids: Vec<String>,
+    pub(crate) discussion_max_turns: usize,
+    pub(crate) extra_round_max_turns: usize,
+    pub(crate) delegation_max_turns: usize,
 }
 
 impl BotChannelInfo {
     fn of(id: String, meta: Option<ChannelMeta>) -> Self {
         let meta = meta.unwrap_or_default();
+        let member_count = meta.member_bot_ids.len();
         Self {
             id,
             display_name: meta.display_name,
             topic: meta.topic,
             member_bot_ids: meta.member_bot_ids,
+            discussion_max_turns: parallel_discussion_max_turns(member_count),
+            extra_round_max_turns: extra_round_max_turns(member_count),
+            delegation_max_turns: usize::from(delegation_turns(member_count)),
         }
     }
 }
@@ -1177,6 +1185,7 @@ pub(crate) fn read_channel_messages_since_seq(
 }
 
 /// Scans recent channel pages (up to 500 messages) to locate a specific message by `seq`.
+#[cfg(test)]
 pub(crate) fn find_channel_message_by_seq(
     config_root: &Path,
     channel_id: &str,
