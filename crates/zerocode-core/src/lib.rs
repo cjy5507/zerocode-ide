@@ -66,6 +66,7 @@ pub mod explain;
 pub mod explain_desk;
 pub mod file_find;
 pub mod file_stamp;
+pub mod git_blame;
 pub mod git_config;
 pub mod git_dir;
 pub mod git_graph;

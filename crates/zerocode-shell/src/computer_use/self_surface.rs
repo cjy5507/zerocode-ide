@@ -83,6 +83,8 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "desk_question_close",
     "merge_and_remove_worktree",
     "github_merge_pr",
+    "github_set_pr_auto_merge",
+    "github_submit_pr_review",
     "gitlab_merge_mr",
     "update_download",
     "update_install",
