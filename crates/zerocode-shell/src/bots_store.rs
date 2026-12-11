@@ -604,13 +604,18 @@ pub(crate) fn list_channels(config_root: &Path) -> Vec<String> {
     list_channels_locked(config_root, &file.channels, &file.retired_ids)
 }
 
+fn registry_bot_ids(registry: &BotRegistry) -> Vec<String> {
+    registry.bots.iter().map(|bot| bot.id.clone()).collect()
+}
+
 /// Every room with the name its person gave it, defaulting `ch-main` to all
 /// registered bots when `channels_meta.json` has no entry for `ch-main` and
 /// at least two bots are registered.
 pub(crate) fn list_channel_infos_for_registry(
     config_root: &Path,
-    registry_bot_ids: &[String],
+    registry: &BotRegistry,
 ) -> Vec<BotChannelInfo> {
+    let ids = registry_bot_ids(registry);
     let _reader = CHANNELS_META_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -619,7 +624,7 @@ pub(crate) fn list_channel_infos_for_registry(
         .into_iter()
         .map(|id| {
             let (topic, member_bot_ids) =
-                resolve_effective_channel_members(&file.channels, &id, registry_bot_ids);
+                resolve_effective_channel_members(&file.channels, &id, &ids);
             let meta = file.channels.get(&id);
             BotChannelInfo::of(
                 id,
@@ -636,7 +641,7 @@ pub(crate) fn list_channel_infos_for_registry(
 
 /// Every room with the name its person gave it.
 pub(crate) fn list_channel_infos(config_root: &Path) -> Vec<BotChannelInfo> {
-    list_channel_infos_for_registry(config_root, &[])
+    list_channel_infos_for_registry(config_root, &BotRegistry::default())
 }
 
 fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
@@ -920,15 +925,16 @@ fn resolve_effective_channel_members(
 
 /// Effective topic and member bots for `channel_id`: returns any explicit
 /// `channels_meta.json` entry (even if the user cleared its members), and
-/// otherwise defaults `ch-main` to all `registry_bot_ids` when at least two
+/// otherwise defaults `ch-main` to all bots in `registry` when at least two
 /// bots are registered.
 pub(crate) fn effective_channel_members(
     config_root: &Path,
     channel_id: &str,
-    registry_bot_ids: &[String],
+    registry: &BotRegistry,
 ) -> (Option<String>, Vec<String>) {
+    let ids = registry_bot_ids(registry);
     let channels = load_channels_meta_strict(config_root).unwrap_or_default();
-    resolve_effective_channel_members(&channels, channel_id, registry_bot_ids)
+    resolve_effective_channel_members(&channels, channel_id, &ids)
 }
 
 /// What a room carries beyond its id, as the discussion reads it: its topic and
@@ -937,7 +943,7 @@ pub(crate) fn room_discussion(
     config_root: &Path,
     channel_id: &str,
 ) -> (Option<String>, Vec<String>) {
-    effective_channel_members(config_root, channel_id, &[])
+    effective_channel_members(config_root, channel_id, &BotRegistry::default())
 }
 
 /// The roster the chair of a room splits work by: the soul (`ROLE.md`) and the

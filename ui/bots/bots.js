@@ -1527,10 +1527,6 @@
       : plainError(err);
   }
 
-  function plainRoomDeleteError(err) {
-    return errorWords(err) || "channel_busy";
-  }
-
   function providerMeta(provider) {
     return state.providers?.find((meta) => meta.provider === provider);
   }
@@ -2603,13 +2599,16 @@
     state.channelClearGen.set(channelId, (state.channelClearGen.get(channelId) || 0) + 1);
   }
 
+  function clearRoomClearError() {
+    if (!dom.roomClearError) return;
+    dom.roomClearError.textContent = "";
+    dom.roomClearError.hidden = true;
+  }
+
   function closeClearRoomPanel() {
     pendingClearRoomId = null;
     pendingClearRoomName = "";
-    if (dom.roomClearError) {
-      dom.roomClearError.textContent = "";
-      dom.roomClearError.hidden = true;
-    }
+    clearRoomClearError();
     dom.roomClearPanel.hidden = true;
   }
 
@@ -2624,10 +2623,7 @@
     if (!targetId || targetId !== state.activeChannelId) return;
     pendingClearRoomId = targetId;
     pendingClearRoomName = channelLabel(targetId);
-    if (dom.roomClearError) {
-      dom.roomClearError.textContent = "";
-      dom.roomClearError.hidden = true;
-    }
+    clearRoomClearError();
     paintClearRoomTitle();
     dom.roomClearPanel.hidden = false;
     dom.btnCancelClearRoom.focus();
@@ -5059,7 +5055,6 @@
         if (state.activeChannelId === targetChannelId) {
           if (out?.human_message) appendMessageIfNew(out.human_message);
           if (out?.bot_message) appendMessageIfNew(out.bot_message);
-          for (const msg of out?.peer_replies ?? []) appendMessageIfNew(msg);
         }
         if (isActiveTarget()) {
           dom.compileInfo.textContent = "";
@@ -5384,10 +5379,7 @@
         closeClearRoomPanel();
         return;
       }
-      if (dom.roomClearError) {
-        dom.roomClearError.textContent = "";
-        dom.roomClearError.hidden = true;
-      }
+      clearRoomClearError();
       dom.btnConfirmClearRoom.disabled = true;
       dom.btnConfirmClearRoom.setAttribute("aria-busy", "true");
       try {
@@ -5457,7 +5449,7 @@
           await loadChannelTranscript(state.activeChannelId);
         }
       } catch (err) {
-        showRoomHint(plainRoomDeleteError(err));
+        showRoomHint(errorWords(err) || "channel_busy");
         dom.roomModalHint?.scrollIntoView({ block: "nearest" });
       }
     });

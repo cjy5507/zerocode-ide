@@ -513,8 +513,7 @@ body {
 .bots-rail-row:focus-within .bots-row-delete,
 .bots-rail-row:has(.bots-channel-btn[aria-selected="true"]) .bots-row-delete,
 .bots-row-delete:hover,
-.bots-row-delete:focus-visible,
-.bots-row-delete.is-active {
+.bots-row-delete:focus-visible {
   opacity: 1;
 }
 

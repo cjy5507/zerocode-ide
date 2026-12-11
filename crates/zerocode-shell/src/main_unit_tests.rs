@@ -43927,12 +43927,19 @@ mod bots_208_fixes {
 
         // Cross-platform active wire tracking sanity check.
         let rt_cross = BotsRuntime::default();
-        rt_cross.register_active_wire("bot-1", 99);
-        assert_eq!(rt_cross.stop_session_ids_for_bot("bot-1"), vec![99]);
-        assert!(rt_cross.stop_session_ids_for_bot("bot-1").is_empty());
+        rt_cross.register_active_wire("ch-main", "bot-1", 99);
+        assert_eq!(
+            rt_cross.stop_session_ids_for_bot_in_channel("ch-main", "bot-1"),
+            vec![99]
+        );
+        assert!(
+            rt_cross
+                .stop_session_ids_for_bot_in_channel("ch-main", "bot-1")
+                .is_empty()
+        );
 
         // (b) Real refusing subprocess: interrupt_within finishes quickly (< 10s, not 30s)
-        // and stop_session_ids_for_bot + wires.stop kills the leased process immediately.
+        // and stop_session_ids_for_bot_in_channel + wires.stop kills the leased process immediately.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -44005,13 +44012,14 @@ mod bots_208_fixes {
             let (parked, _) =
                 rt.register_cold_warm_session(key, Arc::clone(&session), fp, Instant::now());
             assert!(parked);
-            rt.register_active_wire(&b1.id, u64::from(session.id));
+            rt.register_active_wire("ch-main", &b1.id, u64::from(session.id));
 
             assert!(
-                rt.evict_warm_for_bot(&b1.id).is_empty(),
-                "evict_warm_for_bot must not return an actively leased slot"
+                rt.evict_warm_for_bot_in_channel("ch-main", &b1.id)
+                    .is_empty(),
+                "evict_warm_for_bot_in_channel must not return an actively leased slot"
             );
-            let stop_ids = rt.stop_session_ids_for_bot(&b1.id);
+            let stop_ids = rt.stop_session_ids_for_bot_in_channel("ch-main", &b1.id);
             assert_eq!(stop_ids, vec![u64::from(session.id)]);
 
             let stopped = rt
@@ -44114,10 +44122,10 @@ mod bots_208_fixes {
 
         // With no channels_meta.json, ch-main defaults to all registered bots.
         assert_eq!(
-            effective_channel_members(root, "ch-main", &ids),
+            effective_channel_members(root, "ch-main", &registry),
             (None, ids.clone())
         );
-        let infos = list_channel_infos_for_registry(root, &ids);
+        let infos = list_channel_infos_for_registry(root, &registry);
         let main_info = infos
             .iter()
             .find(|info| info.id == "ch-main")
@@ -44166,10 +44174,10 @@ mod bots_208_fixes {
         update_channel_meta(root, TurnHand::Person, "ch-main", None, "", &[], &ids)
             .expect("save empty ch-main members");
         assert_eq!(
-            effective_channel_members(root, "ch-main", &ids),
+            effective_channel_members(root, "ch-main", &registry),
             (None, Vec::new())
         );
-        let after_clear = list_channel_infos_for_registry(root, &ids);
+        let after_clear = list_channel_infos_for_registry(root, &registry);
         let main_after = after_clear
             .iter()
             .find(|info| info.id == "ch-main")
@@ -44198,12 +44206,61 @@ mod bots_208_fixes {
             .expect("start relay");
         let resp =
             rt.run_relay_window(window, || 3_200, || Ok(registry.clone()), |_, _, _, _| None);
-        assert_eq!(resp.skipped_mentions.len(), 1);
-        assert_eq!(resp.skipped_mentions[0].0, "bot-2");
+        assert_eq!(resp.skipped_mentions, vec![("bot-2".to_string(), 2)]);
 
         rt.finish_turn("bot-1", BotMood::Idle);
         rt.finish_turn("bot-2", BotMood::Idle);
         rt.finish_relay_window("ch-main", adm1.generation);
         assert!(rt.turn_channels_snapshot().is_empty());
+    }
+
+    #[test]
+    fn bots_stop_session_ids_are_scoped_to_channel_and_bot() {
+        let rt = BotsRuntime::default();
+        rt.register_active_wire("ch-main", "bot-chair", 101);
+        rt.register_active_wire("ch-other", "bot-chair", 202);
+
+        assert_eq!(
+            rt.stop_session_ids_for_bot_in_channel("ch-main", "bot-chair"),
+            vec![101]
+        );
+        assert_eq!(
+            rt.take_active_wires_for_bot_in_channel("ch-other", "bot-chair"),
+            vec![202]
+        );
+    }
+
+    #[test]
+    fn bots_relay_chain_not_started_after_cancel_breaks_without_skipped_mentions() {
+        let mut registry = BotRegistry::default();
+        for id in ["bot-a", "bot-b", "bot-c"] {
+            registry
+                .add_bot(test_bot(id, BotProvider::Codex))
+                .expect("add bot");
+        }
+        let rt = BotsRuntime::default();
+        let adm = rt
+            .begin_human_turn(TurnHand::Person, "ch-main", &registry.bots[0], 1_000)
+            .expect("begin primary turn");
+        rt.finish_turn("bot-a", BotMood::Responded);
+
+        let hops =
+            peer_hops_after_reply(false, "@bot-b @bot-c check", "", &registry.bots, "bot-a", 1);
+        assert_eq!(hops.len(), 2);
+        let window = rt
+            .start_relay_after_turn("ch-main", adm.generation, 1_100, hops)
+            .expect("start relay");
+
+        let stopped = rt
+            .cancel_turn(TurnHand::Person, "ch-main", "bot-a")
+            .expect("cancel turn");
+        assert!(stopped.is_some());
+
+        let response =
+            rt.run_relay_window(window, || 1_200, || Ok(registry.clone()), |_, _, _, _| None);
+        assert!(response.skipped_mentions.is_empty());
+        assert!(response.peer_replies.is_empty());
+
+        rt.finish_relay_window("ch-main", adm.generation);
     }
 }

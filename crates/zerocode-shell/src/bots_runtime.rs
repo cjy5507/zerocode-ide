@@ -397,7 +397,7 @@ pub(crate) struct BotsRelayContinueResponse {
     pub(crate) pending_relay: Option<PendingRelaySummary>,
     pub(crate) discarded_relay_peers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) skipped_mentions: Vec<(String, String)>,
+    pub(crate) skipped_mentions: Vec<(String, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -589,8 +589,8 @@ struct BotsRuntimeState {
     approval_waiters: HashMap<String, mpsc::Sender<ApprovalReply>>,
     /// The stop signal of every turn that is running, by room and bot.
     turn_cancels: HashMap<(String, String), TurnCancel>,
-    /// Active (running) wire session IDs per bot, so user Stop can terminate a live CLI immediately.
-    active_wire_sessions: HashMap<String, Vec<u64>>,
+    /// Active (running) wire session IDs by `(channel_id, bot_id)`, so user Stop can terminate a live CLI immediately.
+    active_wire_sessions: HashMap<(String, String), Vec<u64>>,
     /// Active 2-wave parallel discussions by `channel_id`, and their shared stop signal.
     active_discussions: HashMap<String, TurnCancel>,
     last_emit_ms: HashMap<(String, String), i64>,
@@ -789,37 +789,51 @@ impl BotsRuntime {
         self.lock_warm_pool().evict_where(|k| k.bot_id == bot_id)
     }
 
-    pub(crate) fn register_active_wire(&self, bot_id: &str, session_id: u64) {
+    pub(crate) fn evict_warm_for_bot_in_channel(&self, channel_id: &str, bot_id: &str) -> Vec<u64> {
+        self.lock_warm_pool()
+            .evict_where(|k| k.channel_id == channel_id && k.bot_id == bot_id)
+    }
+
+    pub(crate) fn register_active_wire(&self, channel_id: &str, bot_id: &str, session_id: u64) {
         let mut state = self.lock_state();
         let list = state
             .active_wire_sessions
-            .entry(bot_id.to_string())
+            .entry((channel_id.to_string(), bot_id.to_string()))
             .or_default();
         if !list.contains(&session_id) {
             list.push(session_id);
         }
     }
 
-    pub(crate) fn unregister_active_wire(&self, bot_id: &str, session_id: u64) {
+    pub(crate) fn unregister_active_wire(&self, channel_id: &str, bot_id: &str, session_id: u64) {
         let mut state = self.lock_state();
-        if let Some(list) = state.active_wire_sessions.get_mut(bot_id) {
+        let key = (channel_id.to_string(), bot_id.to_string());
+        if let Some(list) = state.active_wire_sessions.get_mut(&key) {
             list.retain(|id| *id != session_id);
             if list.is_empty() {
-                state.active_wire_sessions.remove(bot_id);
+                state.active_wire_sessions.remove(&key);
             }
         }
     }
 
-    pub(crate) fn take_active_wires_for_bot(&self, bot_id: &str) -> Vec<u64> {
+    pub(crate) fn take_active_wires_for_bot_in_channel(
+        &self,
+        channel_id: &str,
+        bot_id: &str,
+    ) -> Vec<u64> {
         self.lock_state()
             .active_wire_sessions
-            .remove(bot_id)
+            .remove(&(channel_id.to_string(), bot_id.to_string()))
             .unwrap_or_default()
     }
 
-    pub(crate) fn stop_session_ids_for_bot(&self, bot_id: &str) -> Vec<u64> {
-        let mut ids = self.evict_warm_for_bot(bot_id);
-        for id in self.take_active_wires_for_bot(bot_id) {
+    pub(crate) fn stop_session_ids_for_bot_in_channel(
+        &self,
+        channel_id: &str,
+        bot_id: &str,
+    ) -> Vec<u64> {
+        let mut ids = self.evict_warm_for_bot_in_channel(channel_id, bot_id);
+        for id in self.take_active_wires_for_bot_in_channel(channel_id, bot_id) {
             if !ids.contains(&id) {
                 ids.push(id);
             }
@@ -1393,33 +1407,13 @@ impl BotsRuntime {
                     break;
                 }
                 Ok(RelayDecision::Deny(RelayDenyReason::ChainNotStarted)) => {
-                    if hop.role.is_none() {
-                        response
-                            .skipped_mentions
-                            .push((hop.bot_id, "relay chain not active".to_string()));
-                    }
-                    while let Some(rest) = window.pending.hops.pop_front() {
-                        if rest.role.is_none() && rest.bot_id != rest.triggered_by_bot_id {
-                            response
-                                .skipped_mentions
-                                .push((rest.bot_id, "relay chain not active".to_string()));
-                        }
-                    }
                     break;
                 }
-                Ok(RelayDecision::Deny(reason)) => {
+                Ok(RelayDecision::Deny(_)) => {
                     if hop.role.is_none() {
-                        let detail = match reason {
-                            RelayDenyReason::SelfReply => "cannot reply to self",
-                            RelayDenyReason::MessageTooLong => "message exceeds peer relay limit",
-                            RelayDenyReason::NonBotSpeaker => "non-bot speaker",
-                            RelayDenyReason::BudgetExhausted => "relay budget exhausted",
-                            RelayDenyReason::DeadlineExpired => "relay deadline expired",
-                            RelayDenyReason::ChainNotStarted => "relay chain not active",
-                        };
                         response
                             .skipped_mentions
-                            .push((hop.bot_id.clone(), detail.to_string()));
+                            .push((hop.bot_id.clone(), hop.reply_to_seq));
                     }
                     // A share the plan handed a member that could not start is a failed share, and a result
                     // the chair could not begin is a failed result: each is said in the room, never lost from it.
@@ -1437,11 +1431,11 @@ impl BotsRuntime {
                         }
                     }
                 }
-                Err(err) => {
+                Err(_) => {
                     if hop.role.is_none() {
                         response
                             .skipped_mentions
-                            .push((hop.bot_id.clone(), err.into_message()));
+                            .push((hop.bot_id.clone(), hop.reply_to_seq));
                     }
                     // A share the plan handed a member that could not start is a failed share, and a result
                     // the chair could not begin is a failed result: each is said in the room, never lost from it.
