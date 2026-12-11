@@ -4991,39 +4991,60 @@ mod tests {
         let rt = BotsRuntime::default();
         let registry = mixed_registry(&[]);
         let reply = "Done. Ask @bot-b and @bot-d to check it too.";
-        for (what, person) in [
-            ("one tag", "@bot-c one word please"),
-            ("two tags", "@bot-c @bot-a both of you, one word"),
-        ] {
-            // The tagged bot's reply names two other bots; a room that discusses asks neither.
-            let hops = peer_hops_after_reply(true, person, reply, &registry.bots, "bot-c", 1);
-            assert!(hops.is_empty(), "{what}: a tag is answered alone");
-            let tagged = registry.get("bot-c").unwrap();
-            let admission = rt
-                .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, tagged, 1_000)
-                .unwrap();
-            rt.finish_turn("bot-c", BotMood::Responded);
-            let window = rt
-                .start_relay_after_turn(RELAY_CHANNEL, admission.generation, 1_500, hops)
-                .unwrap();
-            let mut turns = 0;
-            let response = rt.run_relay_window(
-                window,
-                || 2_000,
-                || Ok(registry.clone()),
-                |_, _, _, _| {
-                    turns += 1;
-                    None
-                },
-            );
-            rt.finish_relay_window(RELAY_CHANNEL, admission.generation);
-            assert_eq!(
-                turns, 0,
-                "{what}: no relay turn begins after the tagged one"
-            );
-            assert!(response.peer_replies.is_empty() && response.pending_relay.is_none());
-            assert_eq!(guard_of(&rt).replies_used, 0, "{what}");
-        }
+        // A single tag in a discussing room asks no peer even when the bot's reply mentions others.
+        let one_tag_hops = peer_hops_after_reply(
+            true,
+            "@bot-c one word please",
+            reply,
+            &registry.bots,
+            "bot-c",
+            1,
+        );
+        assert!(one_tag_hops.is_empty(), "one tag: answered alone");
+        let tagged = registry.get("bot-c").unwrap();
+        let admission = rt
+            .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, tagged, 1_000)
+            .unwrap();
+        rt.finish_turn("bot-c", BotMood::Responded);
+        let window = rt
+            .start_relay_after_turn(RELAY_CHANNEL, admission.generation, 1_500, one_tag_hops)
+            .unwrap();
+        let mut turns = 0;
+        let response = rt.run_relay_window(
+            window,
+            || 2_000,
+            || Ok(registry.clone()),
+            |_, _, _, _| {
+                turns += 1;
+                None
+            },
+        );
+        rt.finish_relay_window(RELAY_CHANNEL, admission.generation);
+        assert_eq!(
+            turns, 0,
+            "one tag: no relay turn begins after the tagged one"
+        );
+        assert!(response.peer_replies.is_empty() && response.pending_relay.is_none());
+        assert_eq!(guard_of(&rt).replies_used, 0, "one tag");
+
+        // Explicit two-bot person mentions (`@bot-c @bot-a ...`) relay only to the person-tagged peer
+        // (`bot-a`) and still ignore `@bot-b` and `@bot-d` mentioned inside the bot's reply.
+        let two_tag_hops = peer_hops_after_reply(
+            true,
+            "@bot-c @bot-a both of you, one word",
+            reply,
+            &registry.bots,
+            "bot-c",
+            1,
+        );
+        assert_eq!(
+            two_tag_hops
+                .iter()
+                .map(|h| h.bot_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bot-a"],
+            "two tags: honors explicit person mention only and ignores bot reply mentions"
+        );
 
         // Even when a room does not discuss, bot replies mentioning @other_bot
         // never spawn peer hops; only explicit mentions in the person's text do.
