@@ -447,7 +447,7 @@ impl IndexedCorpusPage {
     #[must_use]
     pub fn project(mut self, project: Option<String>) -> Self {
         self.project = project
-            .map(|value| value.trim().to_ascii_lowercase())
+            .map(|value| value.trim().to_lowercase())
             .filter(|value| !value.is_empty());
         self
     }
@@ -575,7 +575,7 @@ impl LexicalMemoryRetriever {
     #[must_use]
     pub fn with_active_project(mut self, active_project: Option<&str>) -> Self {
         self.active_project = active_project
-            .map(|value| value.trim().to_ascii_lowercase())
+            .map(|value| value.trim().to_lowercase())
             .filter(|value| !value.is_empty());
         self
     }
@@ -656,19 +656,9 @@ impl LexicalMemoryRetriever {
             .map(std::sync::Arc::as_ref)
     }
 
-    fn corpus_slug_allowed(
-        &self,
-        slug: &str,
-        query_lower: &str,
-        query_tokens: &BTreeSet<String>,
-    ) -> bool {
+    fn corpus_slug_allowed(&self, slug: &str, query_lower: &str) -> bool {
         self.corpus_page(slug).is_none_or(|page| {
-            page_allowed_for_active_project(
-                page,
-                self.active_project.as_deref(),
-                query_lower,
-                query_tokens,
-            )
+            page_allowed_for_active_project(page, self.active_project.as_deref(), query_lower)
         })
     }
 
@@ -730,7 +720,6 @@ impl LexicalMemoryRetriever {
         &'a self,
         demand: &RecallDemand,
         query_lower: &str,
-        query_tokens: &BTreeSet<String>,
         candidates: &mut Vec<Candidate<'a>>,
     ) {
         if self.corpus.is_empty() {
@@ -770,9 +759,7 @@ impl LexicalMemoryRetriever {
                 // Readers have answered about this page; the graph does not
                 // bring it back in on another page's words. Its own words
                 // still can, below.
-                if demand.unaddressed(neighbor)
-                    || !self.corpus_slug_allowed(neighbor, query_lower, query_tokens)
-                {
+                if demand.unaddressed(neighbor) || !self.corpus_slug_allowed(neighbor, query_lower) {
                     continue;
                 }
                 let Some(decay) = relation_decay(kind) else {
@@ -1342,6 +1329,16 @@ impl LexicalMemoryRetriever {
         }
     }
 
+    fn allowed_corpus_pages(&self, query_lower: &str) -> Vec<&IndexedCorpusPage> {
+        self.corpus
+            .iter()
+            .map(Arc::as_ref)
+            .filter(|page| {
+                page_allowed_for_active_project(page, self.active_project.as_deref(), query_lower)
+            })
+            .collect()
+    }
+
     fn recall_by_words(&self, query: &str, k: usize) -> Option<Vec<MemoryHit>> {
         self.refresh_if_stale();
         let index = self.read_index();
@@ -1352,11 +1349,12 @@ impl LexicalMemoryRetriever {
         // a source answering differently between the prior and the graph
         // would rank one recall on two demands.
         let demand = self.demand_now();
+        let allowed_corpus = self.allowed_corpus_pages(&query_lower);
         let rarity = QueryRarity::over(
             index
                 .entries
                 .iter()
-                .chain(self.corpus.iter().map(|page| &page.indexed)),
+                .chain(allowed_corpus.iter().map(|page| &page.indexed)),
             &query_tokens,
         );
         let mut candidates = index
@@ -1364,21 +1362,11 @@ impl LexicalMemoryRetriever {
             .iter()
             .map(|indexed| (indexed, None))
             .chain(
-                self.corpus
-                    .iter()
-                    .map(|page| (&page.indexed, Some(page.as_ref()))),
+                allowed_corpus
+                    .into_iter()
+                    .map(|page| (&page.indexed, Some(page))),
             )
             .filter_map(|(indexed, page)| {
-                if page.is_some_and(|page| {
-                    !page_allowed_for_active_project(
-                        page,
-                        self.active_project.as_deref(),
-                        &query_lower,
-                        &query_tokens,
-                    )
-                }) {
-                    return None;
-                }
                 let lexical = rarity.lexical(indexed, &query_tokens, &query_runs)?;
                 let lexical = self.apply_project_boost(lexical, page);
                 let points = query_tokens
@@ -1409,7 +1397,7 @@ impl LexicalMemoryRetriever {
         // Rank first, expand second: the seeds are defined by the ranking, so
         // the ranking has to exist before the graph reads it.
         sort_candidates(&mut candidates);
-        self.expand_graph_neighbors(&demand, &query_lower, &query_tokens, &mut candidates);
+        self.expand_graph_neighbors(&demand, &query_lower, &mut candidates);
         sort_candidates(&mut candidates);
         candidates.truncate(k);
         let superseders = self.superseders_among(&candidates);
@@ -1560,6 +1548,9 @@ impl<'a> QueryRarity<'a> {
             let (rarity, _) = self.tokens.get(token.as_str()).copied()?;
             weighted += f64::from(u32::try_from(weight).unwrap_or(u32::MAX)) * rarity;
         }
+        if weighted <= 0.0 {
+            return None;
+        }
         let surprise = zerocode_core::second_brain_related::discounted_surprise(runs, |token| {
             entry
                 .token_weights
@@ -1567,7 +1558,7 @@ impl<'a> QueryRarity<'a> {
                 .then(|| self.tokens.get(token).map(|(_, unlikely)| *unlikely))
                 .flatten()
         });
-        if weighted <= 0.0 || surprise < self.chance_bar {
+        if surprise < self.chance_bar {
             return None;
         }
         let stretch = 1.0 - BM25_B + BM25_B * length_of(entry) / self.average_length;
@@ -1582,24 +1573,98 @@ const PROJECT_MATCH_BOOST_NUM: i64 = 115;
 const PROJECT_MATCH_BOOST_DEN: i64 = 100;
 
 fn active_project_from_cwd(cwd: &Path) -> Option<String> {
-    let root = crate::memory::paths::memory_project_root(cwd);
-    let name = root.file_name()?.to_str()?.trim().to_ascii_lowercase();
+    let worktree_root = cwd.ancestors().find(|dir| dir.join(".git").exists())?;
+    let dot_git = worktree_root.join(".git");
+    let project_dir = if dot_git.is_dir() {
+        worktree_root.to_path_buf()
+    } else if dot_git.is_file() {
+        let common_git_dir = resolve_linked_git_common_dir(worktree_root, &dot_git)?;
+        common_git_dir.parent()?.to_path_buf()
+    } else {
+        return None;
+    };
+    let name = project_dir.file_name()?.to_str()?.trim().to_lowercase();
     (!name.is_empty() && !matches!(name.as_str(), "tmp" | "temp")).then_some(name)
+}
+
+fn resolve_linked_git_common_dir(worktree_root: &Path, dot_git: &Path) -> Option<PathBuf> {
+    let contents = fs::read_to_string(dot_git).ok()?;
+    let raw_gitdir = contents
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+    let gitdir_path = Path::new(raw_gitdir);
+    let joined_gitdir = if gitdir_path.is_absolute() {
+        gitdir_path.to_path_buf()
+    } else {
+        worktree_root.join(gitdir_path)
+    };
+    let gitdir = normalize_lexical_path(&joined_gitdir);
+    let commondir_file = gitdir.join("commondir");
+    if let Ok(raw_common) = fs::read_to_string(&commondir_file) {
+        let trimmed = raw_common.trim();
+        if !trimmed.is_empty() {
+            let common_path = Path::new(trimmed);
+            let joined_common = if common_path.is_absolute() {
+                common_path.to_path_buf()
+            } else {
+                gitdir.join(common_path)
+            };
+            let normalized = normalize_lexical_path(&joined_common);
+            return Some(if normalized.file_name().is_some() {
+                normalized
+            } else {
+                fs::canonicalize(&joined_common).ok()?
+            });
+        }
+    }
+    if gitdir.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("worktrees")) {
+        return gitdir.parent().and_then(Path::parent).map(Path::to_path_buf);
+    }
+    Some(gitdir)
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(
+                    out.components().next_back(),
+                    None | Some(
+                        std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                            | std::path::Component::ParentDir
+                    )
+                ) {
+                    out.push(component);
+                } else {
+                    out.pop();
+                }
+            }
+            _ => out.push(component),
+        }
+    }
+    out
 }
 
 fn page_allowed_for_active_project(
     page: &IndexedCorpusPage,
     active_project: Option<&str>,
     query_lower: &str,
-    query_tokens: &BTreeSet<String>,
 ) -> bool {
     let (Some(active), Some(page_project)) = (active_project, page.page_project()) else {
         return true;
     };
-    if page_project == active {
-        return true;
-    }
-    query_tokens.contains(page_project) || query_mentions_project(query_lower, page_project)
+    page_project == active || query_mentions_project(query_lower, page_project)
+}
+
+fn is_ascii_ident(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'
 }
 
 fn query_mentions_project(query_lower: &str, project: &str) -> bool {
@@ -1611,8 +1676,18 @@ fn query_mentions_project(query_lower: &str, project: &str) -> bool {
     query_lower.match_indices(project).any(|(start, _)| {
         let left = query_lower[..start].chars().next_back();
         let right = query_lower[start + project.len()..].chars().next();
-        let left_ok = left.is_none_or(|ch| !ch.is_alphanumeric() || (is_cjk(ch) != first_cjk));
-        let right_ok = right.is_none_or(|ch| !ch.is_alphanumeric() || (is_cjk(ch) != last_cjk));
+        let left_ok = left.is_none_or(|ch| {
+            if first_cjk {
+                !is_cjk(ch)
+            } else {
+                !is_ascii_ident(ch) && (!ch.is_alphanumeric() || is_cjk(ch))
+            }
+        });
+        let right_ok = if last_cjk {
+            true
+        } else {
+            right.is_none_or(|ch| !is_ascii_ident(ch) && (!ch.is_alphanumeric() || is_cjk(ch)))
+        };
         left_ok && right_ok
     })
 }
@@ -2599,7 +2674,7 @@ mod hybrid {
     pub(super) fn rrf_fuse(lists: &[Vec<MemoryHit>], k: usize) -> Vec<MemoryHit> {
         let mut fused: BTreeMap<String, (f32, MemoryEntry)> = BTreeMap::new();
         for list in lists {
-            for (rank, hit) in list.iter().filter(|hit| hit.score > 0).enumerate() {
+            for (rank, hit) in list.iter().enumerate() {
                 #[allow(clippy::cast_precision_loss)]
                 let contribution = 1.0 / (RRF_K + rank as f32);
                 fused
@@ -2664,14 +2739,14 @@ mod hybrid {
         }
 
         #[test]
-        fn rrf_ignores_zero_score_hits() {
+        fn rrf_preserves_zero_score_lexical_hits() {
             let _lock = crate::test_env_lock();
-            let lexical = vec![hit("lex-zero", 0), hit("lex-valid", 5)];
-            let dense = vec![hit("dense-zero", 0), hit("dense-valid", 7)];
+            let lexical = vec![hit("lex-valid", 5), hit("lex-neighbor", 0)];
+            let dense = vec![hit("dense-valid", 7)];
 
             let fused = rrf_fuse(&[lexical, dense], 5);
             let slugs: Vec<&str> = fused.iter().map(|h| h.entry.slug.as_str()).collect();
-            assert_eq!(slugs, vec!["dense-valid", "lex-valid"]);
+            assert_eq!(slugs, vec!["dense-valid", "lex-valid", "lex-neighbor"]);
         }
     }
 }
@@ -4991,38 +5066,62 @@ mod tests {
         assert_eq!(hits.first().map(|hit| hit.entry.slug.as_str()), Some("wiki/adr/zq-decision"), "{hits:?}");
     }
 
-    fn build_corpus_scan(
-        pages: Vec<(
-            String,
-            String,
-            Vec<(crate::second_brain::corpus::RelationKind, String)>,
-            Option<&str>,
-        )>,
-    ) -> crate::second_brain::corpus::CorpusScan {
+    struct ScopedFixturePage<'a> {
+        slug: String,
+        body: String,
+        relations: Vec<(crate::second_brain::corpus::RelationKind, String)>,
+        project: Option<&'a str>,
+    }
+
+    impl<'a> ScopedFixturePage<'a> {
+        fn new(slug: impl Into<String>, body: impl Into<String>) -> Self {
+            Self {
+                slug: slug.into(),
+                body: body.into(),
+                relations: Vec::new(),
+                project: None,
+            }
+        }
+
+        fn with_project(mut self, project: &'a str) -> Self {
+            self.project = Some(project);
+            self
+        }
+
+        fn with_relations(
+            mut self,
+            relations: Vec<(crate::second_brain::corpus::RelationKind, String)>,
+        ) -> Self {
+            self.relations = relations;
+            self
+        }
+    }
+
+    fn build_corpus_scan(pages: Vec<ScopedFixturePage<'_>>) -> crate::second_brain::corpus::CorpusScan {
         let mut incoming: std::collections::BTreeMap<
             String,
             Vec<(crate::second_brain::corpus::RelationKind, String)>,
         > = std::collections::BTreeMap::new();
-        for (slug, _, relations, _) in &pages {
-            for (kind, target) in relations {
+        for page in &pages {
+            for (kind, target) in &page.relations {
                 incoming
                     .entry(target.clone())
                     .or_default()
-                    .push((*kind, slug.clone()));
+                    .push((*kind, page.slug.clone()));
             }
         }
         let indexed = pages
             .into_iter()
-            .map(|(slug, body, relations, project)| {
+            .map(|page| {
                 std::sync::Arc::new(
                     super::IndexedCorpusPage::new(
                         MemoryEntry {
-                            slug: slug.clone(),
-                            path: format!("/vault/{slug}.md"),
-                            summary: format!("[[{slug}]] — {body}"),
+                            slug: page.slug.clone(),
+                            path: format!("/vault/{}.md", page.slug),
+                            summary: format!("[[{}]] — {}", page.slug, page.body),
                         },
-                        &body,
-                        relations
+                        &page.body,
+                        page.relations
                             .into_iter()
                             .map(|(kind, target)| crate::second_brain::corpus::Relation {
                                 kind,
@@ -5031,7 +5130,7 @@ mod tests {
                             })
                             .collect(),
                     )
-                    .project(project.map(ToOwned::to_owned)),
+                    .project(page.project.map(ToOwned::to_owned)),
                 )
             })
             .collect();
@@ -5045,18 +5144,11 @@ mod tests {
 
     #[test]
     fn repeated_korean_run_yields_identical_scores_above_chance_floor() {
-        let mut pages = vec![(
-            "wiki/target".to_string(),
-            "개선하면".to_string(),
-            Vec::new(),
-            None,
-        )];
+        let mut pages = vec![ScopedFixturePage::new("wiki/target", "개선하면")];
         for i in 0..63 {
-            pages.push((
+            pages.push(ScopedFixturePage::new(
                 format!("wiki/filler-{i:02}"),
-                "unrelated filler".to_string(),
-                Vec::new(),
-                None,
+                "unrelated filler",
             ));
         }
         let retriever = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n")
@@ -5073,37 +5165,15 @@ mod tests {
     fn single_overlapping_korean_run_blocked_while_two_word_phrase_passes() {
         let mut pages = Vec::new();
         for i in 0..6 {
-            pages.push((
-                format!("wiki/conv-{i:02}"),
-                "바꾸자".to_string(),
-                Vec::new(),
-                None,
-            ));
-            pages.push((
-                format!("wiki/tech-a-{i:02}"),
-                "권한".to_string(),
-                Vec::new(),
-                None,
-            ));
-            pages.push((
-                format!("wiki/tech-b-{i:02}"),
-                "검증".to_string(),
-                Vec::new(),
-                None,
-            ));
+            pages.push(ScopedFixturePage::new(format!("wiki/conv-{i:02}"), "바꾸자"));
+            pages.push(ScopedFixturePage::new(format!("wiki/tech-a-{i:02}"), "권한"));
+            pages.push(ScopedFixturePage::new(format!("wiki/tech-b-{i:02}"), "검증"));
         }
-        pages.push((
-            "wiki/tech-pair".to_string(),
-            "권한 검증".to_string(),
-            Vec::new(),
-            None,
-        ));
+        pages.push(ScopedFixturePage::new("wiki/tech-pair", "권한 검증"));
         for i in 0..45 {
-            pages.push((
+            pages.push(ScopedFixturePage::new(
                 format!("wiki/filler-{i:02}"),
-                "unrelated filler".to_string(),
-                Vec::new(),
-                None,
+                "unrelated filler",
             ));
         }
         assert_eq!(pages.len(), 64);
@@ -5119,18 +5189,9 @@ mod tests {
     #[test]
     fn foreign_project_page_excluded_unless_query_mentions_project() {
         let scan = build_corpus_scan(vec![
-            (
-                "wiki/other".to_string(),
-                "zebra routing".to_string(),
-                Vec::new(),
-                Some("other-app"),
-            ),
-            (
-                "wiki/short".to_string(),
-                "apple zebra".to_string(),
-                Vec::new(),
-                Some("app"),
-            ),
+            ScopedFixturePage::new("wiki/other", "zebra routing").with_project("other-app"),
+            ScopedFixturePage::new("wiki/short", "apple zebra").with_project("app"),
+            ScopedFixturePage::new("wiki/cjk", "회상 품질").with_project("제로코드"),
         ]);
         let retriever = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n")
             .with_corpus(scan)
@@ -5138,25 +5199,23 @@ mod tests {
 
         assert!(retriever.recall("zebra routing", 5).is_empty());
         assert!(retriever.recall("apple zebra", 5).is_empty());
+        assert!(retriever.recall("회상 품질", 5).is_empty());
+
         let mentioned = retriever.recall("other-app zebra routing", 5);
         assert_eq!(slugs_of(&mentioned), vec!["wiki/other"]);
+
+        let suffixed = retriever.recall("other-app에서 zebra routing", 5);
+        assert_eq!(slugs_of(&suffixed), vec!["wiki/other"]);
+
+        let cjk_mentioned = retriever.recall("제로코드에서 회상 품질", 5);
+        assert_eq!(slugs_of(&cjk_mentioned), vec!["wiki/cjk"]);
     }
 
     #[test]
     fn active_project_page_outranks_identical_untagged_page() {
         let scan = build_corpus_scan(vec![
-            (
-                "wiki/a-general".to_string(),
-                "zephyr calibration".to_string(),
-                Vec::new(),
-                None,
-            ),
-            (
-                "wiki/z-mine".to_string(),
-                "zephyr calibration".to_string(),
-                Vec::new(),
-                Some("my-app"),
-            ),
+            ScopedFixturePage::new("wiki/a-general", "zephyr calibration"),
+            ScopedFixturePage::new("wiki/z-mine", "zephyr calibration").with_project("my-app"),
         ]);
         let retriever = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n")
             .with_corpus(scan)
@@ -5168,11 +5227,9 @@ mod tests {
 
     #[test]
     fn untagged_general_page_always_recalled_regardless_of_active_project() {
-        let scan = build_corpus_scan(vec![(
-            "wiki/general".to_string(),
-            "quasar diagnostics".to_string(),
-            Vec::new(),
-            None,
+        let scan = build_corpus_scan(vec![ScopedFixturePage::new(
+            "wiki/general",
+            "quasar diagnostics",
         )]);
         let retriever = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n")
             .with_corpus(scan)
@@ -5186,27 +5243,12 @@ mod tests {
     fn foreign_project_neighbour_not_pulled_via_graph_expansion() {
         use crate::second_brain::corpus::RelationKind;
         let scan = build_corpus_scan(vec![
-            (
-                "wiki/seed".to_string(),
-                "vellichor".to_string(),
-                vec![
-                    (RelationKind::DependsOn, "wiki/foreign-dep".to_string()),
-                    (RelationKind::DependsOn, "wiki/general-dep".to_string()),
-                ],
-                None,
-            ),
-            (
-                "wiki/foreign-dep".to_string(),
-                "sonder".to_string(),
-                Vec::new(),
-                Some("other-app"),
-            ),
-            (
-                "wiki/general-dep".to_string(),
-                "sonder".to_string(),
-                Vec::new(),
-                None,
-            ),
+            ScopedFixturePage::new("wiki/seed", "vellichor").with_relations(vec![
+                (RelationKind::DependsOn, "wiki/foreign-dep".to_string()),
+                (RelationKind::DependsOn, "wiki/general-dep".to_string()),
+            ]),
+            ScopedFixturePage::new("wiki/foreign-dep", "sonder").with_project("other-app"),
+            ScopedFixturePage::new("wiki/general-dep", "sonder"),
         ]);
         let retriever = LexicalMemoryRetriever::from_index_markdown("# Zo memory\n")
             .with_corpus(scan)
@@ -5214,5 +5256,36 @@ mod tests {
 
         let hits = retriever.recall("vellichor", 5);
         assert_eq!(slugs_of(&hits), vec!["wiki/seed", "wiki/general-dep"]);
+    }
+
+    #[test]
+    fn active_project_from_cwd_resolves_linked_worktree_to_main_repo_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("alpha-repo");
+        let worktree_git = repo.join(".git").join("worktrees").join("feat-1");
+        fs::create_dir_all(&worktree_git).unwrap();
+        fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+
+        let wt_dir = temp.path().join("wt-dir");
+        let nested = wt_dir.join("crates").join("runtime");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", worktree_git.display()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            super::active_project_from_cwd(&nested).as_deref(),
+            Some("alpha-repo")
+        );
+    }
+
+    #[test]
+    fn active_project_from_cwd_returns_none_outside_git_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("plain-folder");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(super::active_project_from_cwd(&dir), None);
     }
 }

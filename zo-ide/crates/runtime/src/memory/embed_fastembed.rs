@@ -140,7 +140,7 @@ fn rank_dense_entries(
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let score = (cosine.min(1.0) * 10_000.0) as u32;
-            (score > 0).then(|| MemoryHit {
+            Some(MemoryHit {
                 entry: entry.clone(),
                 score,
             })

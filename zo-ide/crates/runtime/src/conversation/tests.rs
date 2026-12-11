@@ -9760,7 +9760,7 @@ fn recall_reminder_section_async_matches_sync_path() {
         StaticToolExecutor,
     >::recall_reminder_section(
         runtime.memory_retriever.clone(),
-        runtime.recall_query_text().map(std::borrow::Cow::into_owned),
+        runtime.recall_query().into_owned(),
         runtime.session_tracer.clone(),
         None,
         runtime.attempt().to_string(),
@@ -9801,12 +9801,69 @@ fn withheld_saved_preferences_expire_prior_context_on_both_recall_roads() {
     let synchronous = runtime.request_wire_reminders();
     let asynchronous = tokio::runtime::Runtime::new().unwrap().block_on(
         ConversationRuntime::<NoopApiClient, StaticToolExecutor>::recall_reminder_section(
-            None, None, None, None, "session@turn".into(), Some(source),
+            None,
+            super::turn_support::OwnedRecallQuery::Withheld,
+            None,
+            None,
+            "session@turn".into(),
+            Some(source),
         ),
     );
     assert_eq!(synchronous.as_ref(), asynchronous.as_slice());
     assert_eq!(synchronous.len(), 1);
     assert!(synchronous[0].contains("withheld for this request"));
+}
+
+#[test]
+fn non_asking_turn_skips_recall_without_withholding_saved_preferences_on_both_roads() {
+    use crate::memory::user_preferences::UserPreferenceSource;
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = Arc::new(UserPreferenceSource::at(directory.path(), directory.path()));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base prompt".into()],
+    );
+    runtime.set_memory_retriever(Some(Arc::new(
+        LexicalMemoryRetriever::from_index_markdown(
+            "# Zo memory\n\n- [parsers](parsers.md) — recall me about parser bugs\n",
+        ),
+    )));
+    runtime.set_user_preference_source(Some(source.clone()));
+    source.note_prior_context();
+    runtime
+        .session
+        .push_user_text("tell me about parser bugs")
+        .expect("prior user message");
+    runtime
+        .session
+        .push_user_text("고마워")
+        .expect("non-asking follow-up");
+
+    assert_eq!(
+        runtime.recall_query(),
+        super::turn_support::RecallQuery::SkipRecall
+    );
+    assert!(runtime.recall_query_text().is_none());
+
+    let synchronous = runtime.request_wire_reminders();
+    let asynchronous = tokio::runtime::Runtime::new().unwrap().block_on(
+        ConversationRuntime::<NoopApiClient, StaticToolExecutor>::recall_reminder_section(
+            runtime.memory_retriever.clone(),
+            runtime.recall_query().into_owned(),
+            runtime.session_tracer.clone(),
+            None,
+            runtime.attempt().to_string(),
+            Some(source),
+        ),
+    );
+    assert_eq!(synchronous.as_ref(), asynchronous.as_slice());
+    assert_eq!(synchronous.len(), 1);
+    assert!(synchronous[0].contains("saved user preference data"));
+    assert!(!synchronous[0].contains("withheld for this request"));
 }
 
 /// B4: a memory entry recalled twice in one session must persist in FULL only
@@ -10782,7 +10839,7 @@ fn recall_panic_degrades_and_reports_to_tracer() {
     let result = rt.block_on(
         ConversationRuntime::<NoopApiClient, StaticToolExecutor>::recall_reminder_section(
             Some(std::sync::Arc::new(PanicRetriever)),
-            Some("anything".to_string()),
+            super::turn_support::OwnedRecallQuery::Query("anything".to_string()),
             Some(tracer),
             None,
             "session@turn".to_string(),

@@ -1408,7 +1408,7 @@ where
             // (`SettledOnce`). `assemble_request` itself is pure (Arc clones only).
             let recall_section = Self::recall_reminder_section(
                 self.memory_retriever.clone(),
-                self.recall_query_text().map(std::borrow::Cow::into_owned),
+                self.recall_query().into_owned(),
                 self.session_tracer.clone(),
                 self.turn_recall_seat(),
                 self.attempt().to_string(),

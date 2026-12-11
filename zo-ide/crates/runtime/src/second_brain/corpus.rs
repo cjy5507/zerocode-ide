@@ -421,7 +421,7 @@ fn index_page(
         .map(|value| unquote(value.trim()).trim().to_string())
         .filter(|value| !value.is_empty());
     let project = frontmatter_field(frontmatter, PROJECT_FIELD)
-        .map(|value| unquote(value.trim()).trim().to_ascii_lowercase())
+        .map(|value| unquote(value.trim()).trim().to_lowercase())
         .filter(|value| !value.is_empty());
     let entry = MemoryEntry {
         summary: base_summary.clone(),
