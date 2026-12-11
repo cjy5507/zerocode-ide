@@ -6487,6 +6487,182 @@ mod browser_dispatch_outcome_tests {
              after the next one under the regrant (with the agent's looks), and after the person's stop"
         );
     }
+
+    fn settled_change(
+        workspaces: &Workspaces,
+        verb: &str,
+        label: &str,
+        answer: impl FnOnce(&mut Dispatch) -> zerocode_hookd::TeamAnswer,
+    ) -> (zerocode_hookd::TeamAnswer, Dispatch) {
+        let (mut answer, dispatched) = settled(workspaces, verb, label, answer);
+        if answer.exit_code == 0
+            && dispatched == Dispatch::Completed
+            && let Some(snapshot) = workspaces.snapshot(label).unwrap()
+        {
+            stamp_browser_change(&mut answer, snapshot.revision);
+        }
+        (answer, dispatched)
+    }
+
+    #[test]
+    fn a_partial_fill_failure_reports_every_field_and_keeps_every_owned_tab() {
+        use zerocode_core::browser_form::{FillReport, FillResult, FillStatus, FormValue};
+        let workspaces = owned_tabs();
+        let before = workspaces.snapshot("browser-1").unwrap().unwrap();
+        let report = FillReport {
+            results: vec![
+                FillResult {
+                    handle: "#email".to_string(),
+                    status: FillStatus::Set,
+                    kind: "email".to_string(),
+                    label: "Email".to_string(),
+                    now: FormValue::Text("user@example.com".to_string()),
+                    ..FillResult::default()
+                },
+                FillResult {
+                    handle: "#code".to_string(),
+                    status: FillStatus::Mismatch,
+                    kind: "text".to_string(),
+                    label: "Code".to_string(),
+                    now: FormValue::Text(String::new()),
+                    error: "invalid code".to_string(),
+                    ..FillResult::default()
+                },
+            ],
+            passes: 2,
+            ..FillReport::default()
+        };
+        let (answer, dispatched) = settled_change(&workspaces, "fill", "browser-1", |dispatched| {
+            fill_answer(dispatched, "browser-1", &report)
+        });
+        assert_eq!(answer.exit_code, 1);
+        assert!(
+            answer.stdout.is_empty(),
+            "a completed refusal must not stamp a revision trailer onto stdout: {}",
+            answer.stdout
+        );
+        assert!(
+            answer.stderr.contains("채움 1/2칸 (2회)"),
+            "{}",
+            answer.stderr
+        );
+        assert!(
+            answer
+                .stderr
+                .contains("✓ #email Email = \"user@example.com\""),
+            "{}",
+            answer.stderr
+        );
+        assert!(answer.stderr.contains("✗ #code Code"), "{}", answer.stderr);
+        assert!(answer.stderr.contains("invalid code"), "{}", answer.stderr);
+        assert_eq!(dispatched, Dispatch::Completed);
+        let target = workspaces.snapshot("browser-1").unwrap().unwrap();
+        assert_eq!(target.revision, before.revision);
+        assert_eq!(modes(&workspaces), [Mode::Agent; 2]);
+        assert!(!target.needs_observation);
+
+        // Subsequent fields observation and retry fill proceed without a person regrant.
+        let after_fields = workspaces
+            .begin_at("browser-1", Some("term-1"), "fields", Some(target.revision))
+            .unwrap()
+            .unwrap()
+            .finish_observation()
+            .unwrap();
+        let retry = workspaces
+            .begin_at("browser-1", Some("term-1"), "fill", Some(after_fields))
+            .unwrap()
+            .unwrap();
+        let retry_actor = workspaces
+            .begin_actor_target(Some("term-1"), "fill", Some("browser-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.settle(Dispatch::Completed), Some(after_fields));
+        retry_actor.settle(Dispatch::Completed);
+        assert_eq!(modes(&workspaces), [Mode::Agent; 2]);
+    }
+
+    #[test]
+    fn a_fill_where_all_fields_took_succeeds_and_stamps_the_workspace_revision() {
+        use zerocode_core::browser_form::{FillReport, FillResult, FillStatus, FormValue};
+        let workspaces = owned_tabs();
+        let before = workspaces.snapshot("browser-1").unwrap().unwrap();
+        let report = FillReport {
+            results: vec![
+                FillResult {
+                    handle: "#email".to_string(),
+                    status: FillStatus::Set,
+                    kind: "email".to_string(),
+                    label: "Email".to_string(),
+                    now: FormValue::Text("user@example.com".to_string()),
+                    ..FillResult::default()
+                },
+                FillResult {
+                    handle: "#country".to_string(),
+                    status: FillStatus::Same,
+                    kind: "select".to_string(),
+                    label: "Country".to_string(),
+                    now: FormValue::Text("KR".to_string()),
+                    ..FillResult::default()
+                },
+            ],
+            passes: 1,
+            ..FillReport::default()
+        };
+        assert!(report.all_took());
+        let (answer, dispatched) = settled_change(&workspaces, "fill", "browser-1", |dispatched| {
+            fill_answer(dispatched, "browser-1", &report)
+        });
+        assert_eq!(answer.exit_code, 0);
+        assert!(answer.stderr.is_empty(), "{}", answer.stderr);
+        assert!(
+            answer.stdout.contains("채움 2/2칸 (1회)"),
+            "{}",
+            answer.stdout
+        );
+        assert_eq!(dispatched, Dispatch::Completed);
+        assert_eq!(
+            zerocode_core::agent_browser::observation_revision(&answer.stdout),
+            Some(before.revision)
+        );
+        assert_eq!(modes(&workspaces), [Mode::Agent; 2]);
+    }
+
+    #[test]
+    fn a_fill_with_replaced_or_unread_field_stays_uncertain_and_pauses_owned_tabs() {
+        use zerocode_core::browser_form::{FillReport, FillResult, FillStatus, FormValue};
+        for status in [FillStatus::Gone, FillStatus::Replaced, FillStatus::Unread] {
+            let workspaces = owned_tabs();
+            let report = FillReport {
+                results: vec![
+                    FillResult {
+                        handle: "#email".to_string(),
+                        status: FillStatus::Set,
+                        kind: "email".to_string(),
+                        label: "Email".to_string(),
+                        now: FormValue::Text("user@example.com".to_string()),
+                        ..FillResult::default()
+                    },
+                    FillResult {
+                        handle: "#code".to_string(),
+                        status,
+                        kind: "text".to_string(),
+                        label: "Code".to_string(),
+                        ..FillResult::default()
+                    },
+                ],
+                passes: 1,
+                ..FillReport::default()
+            };
+            let (answer, dispatched) =
+                settled_change(&workspaces, "fill", "browser-1", |dispatched| {
+                    fill_answer(dispatched, "browser-1", &report)
+                });
+            assert_eq!(answer.exit_code, 1, "{status:?}");
+            assert!(answer.stdout.is_empty(), "{status:?}");
+            assert_eq!(dispatched, Dispatch::Uncertain, "{status:?}");
+            assert_eq!(modes(&workspaces), [Mode::Paused; 2], "{status:?}");
+        }
+    }
 }
 
 mod browser_observation_stamp_tests {

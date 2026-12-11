@@ -10133,9 +10133,11 @@ pub(super) async fn answer_browser_command(
                 }
             }
         } else if let Some(revision) = operation.settle(dispatched) {
-            // A change that left the tab in the agent's hands says the
-            // revision its next change goes on at (t-67064).
-            stamp_browser_change(&mut answer, revision);
+            // Only successful (`exit_code == 0`) changes carry a stdout revision
+            // trailer; a completed partial-fill refusal reports on stderr and keeps its revision.
+            if answer.exit_code == 0 {
+                stamp_browser_change(&mut answer, revision);
+            }
         } else if answered
             && zerocode_core::agent_browser::observes(verb)
             && let Some(label) = label
@@ -10836,14 +10838,7 @@ async fn dispatch_browser_command(
             };
             let label = command.label.clone();
             match cmd::browser::automate_fill(app, &state, &label, command.entries).await {
-                Ok(report) => {
-                    let words = zerocode_core::browser_form::fill_lines(&report);
-                    if report.all_took() {
-                        page_said(&label, words)
-                    } else {
-                        page_refused(&label, words)
-                    }
-                }
+                Ok(report) => fill_answer(dispatched, &label, &report),
                 Err(refusal) => executor_refused(dispatched, refusal),
             }
         }
@@ -10886,6 +10881,32 @@ async fn dispatch_browser_command(
             dispatched,
             format!("{}\n", zerocode_core::agent_browser::usage()),
         ),
+    }
+}
+
+pub(super) fn fill_answer(
+    dispatched: &mut crate::browser_workspace::Dispatch,
+    label: &str,
+    report: &zerocode_core::browser_form::FillReport,
+) -> zerocode_hookd::TeamAnswer {
+    // All read-back fields leave a known outcome (`Completed`, even when some failed and
+    // `page_refused` exits 1); `Gone`, `Replaced`, or `Unread` leaves the outcome unknown (`Uncertain`).
+    let all_read_back = !report.results.iter().any(|result| {
+        matches!(
+            result.status,
+            zerocode_core::browser_form::FillStatus::Gone
+                | zerocode_core::browser_form::FillStatus::Replaced
+                | zerocode_core::browser_form::FillStatus::Unread
+        )
+    });
+    if all_read_back {
+        *dispatched = crate::browser_workspace::Dispatch::Completed;
+    }
+    let words = zerocode_core::browser_form::fill_lines(report);
+    if report.all_took() {
+        page_said(label, words)
+    } else {
+        page_refused(label, words)
     }
 }
 
