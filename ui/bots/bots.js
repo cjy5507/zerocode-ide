@@ -1303,7 +1303,14 @@
         parts[at] = parts[at] || line.trim() ? `${parts[at]}\n${line}` : parts[at];
       }
     }
-    for (const key of Object.keys(parts)) parts[key] = parts[key].trim();
+    return trimCardSections(parts);
+  }
+
+  function trimCardSections(parts) {
+    // NEXT on its own line keeps the first step's indent. Inline steps start at the label's base.
+    for (const key of Object.keys(parts)) {
+      parts[key] = key === "next" ? parts[key].replace(/^(?:[^\S\n]*\n)+/, "").trimEnd() : parts[key].trim();
+    }
     return parts;
   }
 
@@ -1332,21 +1339,24 @@
   function extractHandoffItems(block) {
     if (!block) return [];
     const items = [];
+    const baseIndent = block.length - block.trimStart().length;
     let listed = false;
     for (const line of block.split("\n")) {
-      if (ITEM_MARKER.test(line)) {
+      const content = line.trimStart();
+      const indent = line.length - content.length;
+      if (indent === baseIndent && ITEM_MARKER.test(content)) {
         listed = true;
-        items.push(line.replace(ITEM_MARKER, ""));
-      } else if (items.length && (listed || !line || /^\s/.test(line))) {
+        items.push(content.replace(ITEM_MARKER, ""));
+      } else if (items.length && (listed || !content || indent > baseIndent)) {
         items[items.length - 1] += `\n${line}`;
       } else {
-        items.push(line);
+        items.push(content);
       }
     }
     return items.length === 1 && EMPTY_ITEM.test(items[0]) ? [] : items;
   }
 
-  // The status area also carries unrelated notices. Only remove our own text when leaving the room.
+  // Only remove our own text when leaving the room or starting another send.
   const ideHandoffNotice = document.createTextNode("");
   function showIdeHandoffNotice(channelId, text) {
     if (state.activeChannelId !== channelId) return;
@@ -1730,8 +1740,7 @@
         parts[at] = parts[at] || line.trim() ? `${parts[at]}\n${line}` : parts[at];
       }
     }
-    for (const key of Object.keys(parts)) parts[key] = parts[key].trim();
-    return parts;
+    return trimCardSections(parts);
   }
 
   /* The result card: four cells — what came of it, who did what, what is left (any member still waiting on the
@@ -6776,6 +6785,7 @@
         created_at_ms: Date.now(),
       };
       if (state.activeChannelId === targetChannelId) {
+        ideHandoffNotice.remove();
         state.messages.push(optimisticMsg);
         reindexMessages();
         renderTranscriptEmpty();
