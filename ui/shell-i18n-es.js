@@ -8943,7 +8943,7 @@ registerI18nCatalog("es", {
     "bots.handoffKeepDraft": "Mantener borrador",
     "bots.handoffDraftChanged": "El borrador cambió, así que no se aplicó este resultado. Puedes volver a enviarlo desde la conversación de Bots.",
     "bots.handedOffToIde": "Enviar borrador de nuevo",
-    "bots.handedOffToIdeNotice": "Borrador enviado al compositor del IDE: {{title}}",
+    "bots.handedOffToIdeNotice": "Se solicitó usar este borrador. Compruébalo en el IDE: {{title}}",
     "bots.attachVault": "Ref. bóveda",
     "bots.attachVaultTitle": "Referenciar notas de la bóveda",
     "bots.vaultPickerAria": "Buscar notas de la bóveda",

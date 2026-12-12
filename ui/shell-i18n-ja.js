@@ -8937,7 +8937,7 @@ registerI18nCatalog("ja", {
     "bots.handoffKeepDraft": "既存の下書きを残す",
     "bots.handoffDraftChanged": "下書きが変更されたため、今回の結果は反映しませんでした。ボットとの会話からもう一度送信できます。",
     "bots.handedOffToIde": "下書きをもう一度送る",
-    "bots.handedOffToIdeNotice": "IDE の作成入力欄に下書きを送りました: {{title}}",
+    "bots.handedOffToIdeNotice": "下書きの反映をリクエストしました。IDE で確認してください: {{title}}",
     "bots.attachVault": "Vault参照",
     "bots.attachVaultTitle": "Vault ノートを参照",
     "bots.vaultPickerAria": "Vault ノートを検索",

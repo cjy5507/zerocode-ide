@@ -8937,7 +8937,7 @@ registerI18nCatalog("en", {
     "bots.handoffKeepDraft": "Keep existing draft",
     "bots.handoffDraftChanged": "The draft changed, so this result was not applied. You can resend it from the Bots conversation.",
     "bots.handedOffToIde": "Send draft again",
-    "bots.handedOffToIdeNotice": "Sent draft to IDE composer: {{title}}",
+    "bots.handedOffToIdeNotice": "Sent a request to use this draft. Check the IDE: {{title}}",
     "bots.attachVault": "Vault ref",
     "bots.attachVaultTitle": "Reference vault notes",
     "bots.vaultPickerAria": "Search vault notes",

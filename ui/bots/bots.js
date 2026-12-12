@@ -1301,15 +1301,16 @@
 
   // chosen, not measured: caps one-click memory saves to a single conclusion card's concise bullets
   const MAX_MEMORY_PROPOSAL_ITEMS = 6;
+  const ITEM_MARKER = /^(?:[-*•]+|\d+[.)])\s+/;
+  const EMPTY_ITEM = /^(?:none|없음|nada|ninguno|ninguna|なし|无|無|-|—|–)\.?$/i;
 
   function extractMemoryItems(...blocks) {
     const items = [];
     const seen = new Set();
-    const emptyLine = /^(?:none|없음|nada|ninguno|ninguna|なし|无|無|-|—|–)\.?$/i;
     for (const block of blocks) {
       for (const raw of String(block ?? "").split("\n")) {
-        const cleaned = raw.trim().replace(/^(?:[-*•]+|\d+[.)])\s+/, "").trim();
-        if (!cleaned || emptyLine.test(cleaned)) continue;
+        const cleaned = raw.trim().replace(ITEM_MARKER, "").trim();
+        if (!cleaned || EMPTY_ITEM.test(cleaned)) continue;
         if (seen.has(cleaned)) continue;
         seen.add(cleaned);
         items.push(cleaned);
@@ -1317,6 +1318,32 @@
       }
     }
     return items;
+  }
+
+  // Each top-level step is a separate check, even when repeated. Keep wrapped lines and substeps with it.
+  function extractHandoffItems(block) {
+    if (!block) return [];
+    const items = [];
+    let listed = false;
+    for (const line of block.split("\n")) {
+      if (ITEM_MARKER.test(line)) {
+        listed = true;
+        items.push(line.replace(ITEM_MARKER, ""));
+      } else if (items.length && (listed || !line || /^\s/.test(line))) {
+        items[items.length - 1] += `\n${line}`;
+      } else {
+        items.push(line);
+      }
+    }
+    return items.length === 1 && EMPTY_ITEM.test(items[0]) ? [] : items;
+  }
+
+  // The status area also carries unrelated notices. Only remove our own text when leaving the room.
+  const ideHandoffNotice = document.createTextNode("");
+  function showIdeHandoffNotice(channelId, text) {
+    if (state.activeChannelId !== channelId) return;
+    ideHandoffNotice.data = text;
+    dom.compileInfo.replaceChildren(ideHandoffNotice);
   }
 
   function syncInspectorMemoryDocs(botId, docs) {
@@ -1457,11 +1484,11 @@
             vault_notes: collectChannelVaultRefs(msg),
           }, ev);
           state.handedOffIdeKeys.set(key, out?.mode ?? "ide_draft");
-          dom.compileInfo.textContent = t("bots.handedOffToIdeNotice", "IDE 작업 만들기 입력란으로 보냈습니다: {{title}}", {
+          showIdeHandoffNotice(channelId, t("bots.handedOffToIdeNotice", "초안 요청을 보냈습니다. IDE에서 확인하세요: {{title}}", {
             title: out?.title || handoffSpec.title,
-          });
+          }));
         } catch (err) {
-          dom.compileInfo.textContent = plainError(err);
+          showIdeHandoffNotice(channelId, plainError(err));
         } finally {
           state.handingOffIdeKeys.delete(key);
           vlist.refreshNow();
@@ -1501,8 +1528,8 @@
     const chId = typeof msg === "object" && msg ? (msg.channel_id || state.activeChannelId) : state.activeChannelId;
     const handoffSpec = typeof msg === "object" && msg ? {
       title: activeChannelInfo(chId)?.topic?.trim() || channelLabel(chId),
-      conclusion: parts.conclusion || parts.dissent || msg.text || "",
-      nextItems: extractMemoryItems(parts.next),
+      conclusion: [parts.conclusion, parts.dissent && `${t("bots.conclusionDissent", "남은 이견")}: ${parts.dissent}`].filter(Boolean).join("\n\n"),
+      nextItems: extractHandoffItems(parts.next),
     } : null;
     const proposalBar = typeof msg === "object" && msg ? buildMemoryProposalBar(msg, items, handoffSpec) : null;
     host.className = "bots-conclusion-cells";
@@ -1718,7 +1745,7 @@
    * vanishes from the card whatever the chair wrote. */
   function renderResultCells(host, msg) {
     const parts = parseResult(msg.text);
-    const nothingLeft = /^(?:none|없음|nada|ninguno|ninguna|なし|无|無|-|—|–)\.?$/i.test(parts.remaining);
+    const nothingLeft = EMPTY_ITEM.test(parts.remaining);
     const plan = state.messages[state.indexBySeq.get(msg.reply_to_seq)];
     const view = plan?.kind === "delegation_plan" ? delegationView(plan) : null;
     const open = (view?.members ?? []).filter((member) => member.state === "waiting_person" || member.state === "failed");
@@ -1757,10 +1784,18 @@
     const said = nothingLeft ? "" : parts.remaining;
     const items = extractMemoryItems(parts.result, parts.next);
     const chId = msg.channel_id || state.activeChannelId;
+    const remaining = [said, ...open.map((member) => {
+      const { word } = delegationWords(member.state);
+      return `- ${member.name} · ${word}${member.text ? `: ${member.text}` : ""}`;
+    })].filter(Boolean).join("\n");
     const proposalBar = buildMemoryProposalBar(msg, items, {
       title: activeChannelInfo(chId)?.topic?.trim() || channelLabel(chId),
-      conclusion: parts.result || msg.text || "",
-      nextItems: extractMemoryItems(parts.next),
+      conclusion: [
+        parts.result,
+        parts.who && `${t("bots.resultCellWho", "누가 무엇을 했나")}: ${parts.who}`,
+        remaining && `${t("bots.resultCellRemaining", "남은 것")}:\n${remaining}`,
+      ].filter(Boolean).join("\n\n"),
+      nextItems: extractHandoffItems(parts.next),
     });
     host.replaceChildren(...[
       cell(t("bots.resultCellResult", "결과"), parts.result),
@@ -4454,6 +4489,7 @@
   }
 
   function activateChannelDraft(channelId = state.activeChannelId) {
+    ideHandoffNotice.remove();
     setVaultPickerOpen(false);
     closeMentionPopup();
     restoreChannelDraft(channelId);

@@ -8936,7 +8936,7 @@ registerI18nCatalog("zh", {
     "bots.handoffKeepDraft": "保留现有草稿",
     "bots.handoffDraftChanged": "草稿已更改，因此未应用本次结果。你可以从机器人对话中重新发送。",
     "bots.handedOffToIde": "重新发送草稿",
-    "bots.handedOffToIdeNotice": "已将草稿发送到 IDE 输入框：{{title}}",
+    "bots.handedOffToIdeNotice": "已发送使用草稿的请求。请在 IDE 中确认：{{title}}",
     "bots.attachVault": "引用库笔记",
     "bots.attachVaultTitle": "引用知识库笔记",
     "bots.vaultPickerAria": "搜索知识库笔记",

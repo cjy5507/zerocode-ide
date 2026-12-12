@@ -2817,6 +2817,36 @@ async function checkDelegation(page, baseUrl) {
     expect(await card(11) === null && (await page.locator('#transcript-items .bots-msg[data-seq="11"] .bots-bubble').textContent()).includes("나누기 전에 먼저 이야기해 봐요."), "delegation: a plan with no lines to read is shown as the chair's words");
   }, scene);
 
+  await stageB2Case(page, baseUrl, "IDE handoff keeps the whole card, not just the memory proposal", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    const steps = ["시안 확인\n   첫 화면에서", "시안 확인\n   설정에서", "초안 저장", "검수 요청", "초안 저장", "승인 요청", "공개하기"];
+    const next = steps.map((step, i) => `${i + 1}. ${step}`).join("\n");
+    const send = async (message) => {
+      await tell({ kind: "peer_reply", bot_id: message.sender_id, channel_id: "ch-main", mood: "responded", message });
+      const row = page.locator(`#transcript-items .bots-msg[data-seq="${message.seq}"]`);
+      await row.locator(".bots-btn-ide-handoff").click();
+      await row.locator('.bots-btn-ide-handoff[data-handed-off="true"]').waitFor();
+      return page.evaluate(() => window.__TEST_STATE__.handoffCalls.at(-1));
+    };
+    const resultDraft = await send(bot(9, "bot-research", "delegation_result",
+      `RESULT: 초안 준비\nWHO: 문서봇이 작성\nREMAINING: 접근성 검사\n키보드로 확인\nNEXT:\n${next}`, 7));
+    expect(JSON.stringify(resultDraft.next_items) === JSON.stringify(steps), `IDE result steps lost order or context: ${JSON.stringify(resultDraft.next_items)}`);
+    for (const detail of ["초안 준비", "문서봇이 작성", "접근성 검사\n키보드로 확인", "디자이너 · 실패", "Studio Bot · 사람을 기다림", "시안 두 가지를 비교한다"]) {
+      expect(resultDraft.conclusion.includes(detail), `IDE result is missing ${detail}: ${resultDraft.conclusion}`);
+    }
+    const claimed = await send(bot(10, "bot-research", "delegation_result", "RESULT: 완료\nREMAINING: 없음\nNEXT: 없음", 7));
+    expect(claimed.next_items.length === 0 && claimed.conclusion.includes("디자이너 · 실패") && claimed.conclusion.includes("Studio Bot · 사람을 기다림"),
+      `IDE handoff must retain open owners even when the chair says none: ${JSON.stringify(claimed)}`);
+
+    const discussion = await send(bot(11, "bot-research", "discussion_conclusion", `CONCLUSION: 출시 결정\nDISSENT: 일정 재검토\nNEXT:\n${next}`, 6));
+    expect(discussion.conclusion.includes("출시 결정") && discussion.conclusion.includes("일정 재검토"), `IDE discussion lost context: ${discussion.conclusion}`);
+    expect(JSON.stringify(discussion.next_items) === JSON.stringify(steps), `IDE discussion steps lost order or context: ${JSON.stringify(discussion.next_items)}`);
+    await page.locator('#transcript-items .bots-msg[data-seq="11"] .bots-btn-memory-save').click();
+    await page.waitForFunction(() => window.__TEST_STATE__.appendMemoryCalls?.length === 1);
+    const memory = await page.evaluate(() => window.__TEST_STATE__.appendMemoryCalls[0].items);
+    expect(memory.length === 6 && new Set(memory).size === 6, `only memory should still take six distinct lines: ${JSON.stringify(memory)}`);
+  }, scene);
+
   await stageB2Case(page, baseUrl, "delegation: the card follows the chain by its deltas and ends with the result", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     await page.evaluate(() => { window.__TEST_STATE__.sendStreamOnly = true; });
@@ -5439,6 +5469,36 @@ async function checkBotsV3Phase1(page, baseUrl) {
 async function checkBotsV3Phase2(page, baseUrl) {
   const frames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
+  await stageB2Case(page, baseUrl, "IDE handoff reports refusal and keeps notices in their own room", async () => {
+    const send = page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-ide-handoff');
+    const notice = page.locator("#last-compile-info");
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.handoffGate = new Promise((_, reject) => { state.rejectHandoff = () => reject("handoff_emit_failed: window unavailable"); });
+    });
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.handoffCalls?.length === 1);
+    await page.evaluate(() => window.__TEST_STATE__.rejectHandoff());
+    await frames();
+    expect((await notice.textContent()) === GENERIC_FAILURE && await send.isEnabled() && !(await send.getAttribute("data-handed-off")),
+      "a failed IDE request must show a safe generic error and allow retry, not report a send");
+    await send.click();
+    await page.locator('.bots-btn-ide-handoff[data-handed-off="true"]').waitFor();
+    expect((await notice.textContent()).includes("IDE"), "a retry in the original room must show its request");
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.handoffGate = new Promise((resolve) => { state.releaseHandoff = resolve; });
+    });
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.handoffCalls?.length === 3);
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    expect(!(await notice.textContent()).includes("IDE"), "a completed handoff notice must not follow a room switch");
+    await page.evaluate(() => window.__TEST_STATE__.releaseHandoff());
+    await frames();
+    expect(!(await notice.textContent()).includes("IDE") && !(await send.getAttribute("data-handed-off")),
+      "a late handoff must not mark a different room's card with the same sequence or replace its notice");
+  }, "&v3-phase1");
+
   await stageB2Case(page, baseUrl, "v3 phase 2: #1 backup failover, #2 paste/drop/thumbs, #4 IDE handoff & vault picker, #6A/B snapshot rehydrate", async () => {
     await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
 
@@ -5558,8 +5618,9 @@ async function checkBotsV3Phase2(page, baseUrl) {
       return btn?.dataset.handedOff === "true" && btn.disabled === false;
     });
     assert((await handoffBtn.textContent()).trim() === "IDE 초안 다시 보내기", "IDE handoff button must switch to IDE 초안 다시 보내기");
-    assert(((await page.locator("#last-compile-info").textContent()) || "").includes("IDE 작업 만들기 입력란으로 보냈습니다"), "IDE handoff notice must say it was sent to IDE composer");
     const handoffCall = await page.evaluate(() => window.__TEST_STATE__.handoffCalls.at(-1));
+    assert((await page.locator("#last-compile-info").textContent()) === `초안 요청을 보냈습니다. IDE에서 확인하세요: ${handoffCall.title}`,
+      "Bots can only confirm sending the request, not whether the IDE accepted the draft");
     assert(
       handoffCall?.hand === "person" && handoffCall?.channel_id === "ch-main" && handoffCall?.source_seq === 5,
       `bots_handoff_to_ide args mismatch: ${JSON.stringify(handoffCall)}`,
@@ -9567,6 +9628,19 @@ async function main() {
       await resendNotice.isVisible(),
       "a stale handoff must explain that the draft changed and the result can be resent from Bots",
     );
+
+    // A resend can have the same room title. Declining a competing request must keep the entire accepted spec.
+    const resentSpec = "## Goal\n초안 준비\n\n남은 것: 접근성 검사\n- 디자이너 · 실패\n- Studio Bot · 사람을 기다림\n\n## Acceptance Criteria\n- [ ] 시안 확인\n   첫 화면에서\n- [ ] 공개하기";
+    await idePage.evaluate(({ title, spec }) => {
+      const event = "bots:handoff-task";
+      for (const body of [spec, "## Goal\n다른 작업"]) {
+        for (const listener of window.__LISTENERS__[event]) listener({ event, payload: { title, spec: body } });
+      }
+    }, { title: firstResult, spec: resentSpec });
+    await idePage.click("#ask-yes");
+    await idePage.click("#ask-no");
+    await idePage.locator("#ask-scrim").waitFor({ state: "hidden", timeout: slow(1500) });
+    expect((await idePage.inputValue("#wt-spec")) === `${firstResult}\n${resentSpec}`, "a declined queued request must leave the full resent draft intact");
 
     // Stale confirmation when #wt-spec changes while askConfirm is open must be ignored
     await idePage.evaluate(() => {
