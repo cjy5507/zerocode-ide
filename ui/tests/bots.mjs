@@ -10122,6 +10122,21 @@ async function main() {
       await resendNotice.isVisible(),
       "a stale handoff must explain that the draft changed and the result can be resent from Bots",
     );
+    const handoffControls = await idePage.locator(".toast:visible").evaluateAll((notes) => {
+      const notices = notes.map((note) => note.getBoundingClientRect());
+      const blocked = [".wt-more", "#wt-more", "#wt-create", "#wt-new-close", "#wt-spec"].filter((selector) => {
+        const control = document.querySelector(`#wt-new-scrim ${selector}`);
+        const r = control.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return !control.contains(hit) || notices.some((n) =>
+          n.left < r.right && n.right > r.left && n.top < r.bottom && n.bottom > r.top);
+      });
+      return { notices: notices.length, blocked };
+    });
+    expect(
+      handoffControls.notices >= 2 && handoffControls.blocked.length === 0,
+      `both handoff notices must leave the worktree controls reachable: ${JSON.stringify(handoffControls)}`,
+    );
 
     // A resend can have the same room title. Declining a competing request must keep the entire accepted spec.
     const resentSpec = "## Goal\n초안 준비\n\n남은 것: 접근성 검사\n- 디자이너 · 실패\n- Studio Bot · 사람을 기다림\n\n## Acceptance Criteria\n- [ ] 시안 확인\n   첫 화면에서\n- [ ] 공개하기";
