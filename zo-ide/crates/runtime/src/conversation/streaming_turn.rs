@@ -253,6 +253,91 @@ fn steering_pending(queue: &SteeringQueue) -> bool {
     queue.lock().map(|queue| !queue.is_empty()).unwrap_or(false)
 }
 
+struct TurnRollbackBoundary {
+    /// Index of this turn's initial user message while it is still owned
+    /// unmodified and no later turn output, steering fold, or acknowledged
+    /// notice has settled behind it.
+    owned_input_at: Option<usize>,
+    /// Index right after the latest settled message (or the owned initial user
+    /// message): everything from `settled_end..` is undispatched reminders
+    /// absorbed for unanswered requests of this turn.
+    settled_end: usize,
+}
+
+impl TurnRollbackBoundary {
+    fn new(message_count_before: usize, len_after_push: usize) -> Self {
+        let owned_input_at = (len_after_push == message_count_before + 1)
+            .then_some(message_count_before);
+        Self {
+            owned_input_at,
+            settled_end: len_after_push,
+        }
+    }
+
+    fn rebase_after_compaction(
+        &mut self,
+        len_before: usize,
+        messages_after: &[ConversationMessage],
+        removed_message_count: usize,
+    ) {
+        if removed_message_count == 0 {
+            return;
+        }
+        let len_after = messages_after.len();
+        self.owned_input_at = self.owned_input_at.and_then(|idx| {
+            let tail_len = len_before.checked_sub(idx).filter(|&len| len > 0)?;
+            let new_idx = len_after.checked_sub(tail_len).filter(|&new_idx| new_idx > 0)?;
+            messages_after
+                .get(new_idx)
+                .is_some_and(|msg| msg.role == crate::session::MessageRole::User)
+                .then_some(new_idx)
+        });
+        let reminder_tail = len_before.saturating_sub(self.settled_end);
+        self.settled_end = if len_after > reminder_tail {
+            len_after - reminder_tail
+        } else {
+            usize::from(!messages_after.is_empty())
+        };
+    }
+
+    fn rebase_after_pair_removed(
+        &mut self,
+        len_before: usize,
+        messages_after: &[ConversationMessage],
+    ) {
+        let len_after = messages_after.len();
+        if len_before.checked_sub(2) != Some(len_after) {
+            return;
+        }
+        self.owned_input_at = self.owned_input_at.and_then(|idx| {
+            let tail_len = len_before.checked_sub(idx).filter(|&len| len > 0)?;
+            let new_idx = len_after.checked_sub(tail_len)?;
+            messages_after
+                .get(new_idx)
+                .is_some_and(|msg| msg.role == crate::session::MessageRole::User)
+                .then_some(new_idx)
+        });
+        let reminder_tail = len_before.saturating_sub(self.settled_end);
+        self.settled_end = len_after.saturating_sub(reminder_tail);
+    }
+
+    fn mark_steering_folded(&mut self, len_before: usize, len_after: usize) {
+        self.owned_input_at = None;
+        if len_after > len_before {
+            self.settled_end = len_after;
+        }
+    }
+
+    fn mark_settled(&mut self, len_after: usize) {
+        self.owned_input_at = None;
+        self.settled_end = len_after;
+    }
+
+    fn rollback_index(&self) -> usize {
+        self.owned_input_at.unwrap_or(self.settled_end)
+    }
+}
+
 /// A `Sleep` tool call's wait: `delay`, or until the person has typed
 /// steering, whichever comes first (t-11354). The wait holds the turn for the
 /// model's sake, never against the person's words — they are what the model
@@ -1071,6 +1156,8 @@ where
         // lifecycle behavior: no TurnStart or UserPromptSubmit policy.
         let (turn_start_output_tokens, message_count_before) =
             self.begin_streaming_turn(user_input, images, internal_subturn)?;
+        let mut rollback_boundary =
+            TurnRollbackBoundary::new(message_count_before, self.session.messages.len());
         // Input-side baseline for the third cost breaker; captured here (after
         // `begin_streaming_turn`, which makes no provider call) so both token
         // baselines describe the same instant.
@@ -1381,7 +1468,8 @@ where
             // resumed or fast-growing session from jumping past the 85% trigger
             // before the runtime has a chance to shrink it.
             let compaction_began = std::time::Instant::now();
-            if iterations == 1 {
+            let len_before_compaction = self.session.messages.len();
+            let compacted = if iterations == 1 {
                 if let Some(event) = self
                     .maybe_microcompact_preflight_streaming(&render_tx, &id_gen)
                     .await
@@ -1393,10 +1481,12 @@ where
                     .await
                 {
                     auto_compaction.get_or_insert(event);
+                    Some(event)
                 } else {
                     self.maybe_state_distill_preflight();
                     self.maybe_precompaction_warn_streaming(&render_tx, &id_gen)
                         .await;
+                    None
                 }
             } else {
                 if let Some(event) = self.maybe_microcompact_streaming(&render_tx, &id_gen).await {
@@ -1404,11 +1494,20 @@ where
                 }
                 if let Some(event) = self.maybe_auto_compact_streaming(&render_tx, &id_gen).await {
                     auto_compaction.get_or_insert(event);
+                    Some(event)
                 } else {
                     self.maybe_state_distill();
                     self.maybe_precompaction_warn_streaming(&render_tx, &id_gen)
                         .await;
+                    None
                 }
+            };
+            if let Some(event) = compacted {
+                rollback_boundary.rebase_after_compaction(
+                    len_before_compaction,
+                    &self.session.messages,
+                    event.removed_message_count,
+                );
             }
             // The first request's checks are the turn's preflight, a wait in
             // front of the turn's first send that its timing row names.
@@ -1456,15 +1555,12 @@ where
             // request's tail bytes every iteration, re-billing the prior tool
             // batch as uncached input. Runs after the compaction preflights so
             // a freshly-persisted reminder is never immediately compacted away.
-            // Rollback target for a request that never reaches the provider, read
-            // AFTER the compaction preflight above and BEFORE the absorb below.
-            // `message_count_before` (turn start) cannot be used here: compaction
-            // swaps in a summarized, usually SHORTER session, so truncating to a
-            // turn-start index is a no-op on exactly the long sessions that
-            // overflow — leaving the undelivered user message in the transcript.
-            // The two stream-failure paths further down still use
-            // `message_count_before`; they are pre-existing behavior and are
-            // deliberately left alone by this repair.
+            //
+            // On a terminal failure before any answer, steering fold, notice
+            // acknowledgement, or compaction eviction, `rollback_boundary`
+            // withdraws this turn's initial user input along with any absorbed
+            // reminders; otherwise it preserves settled work and withdraws only
+            // trailing undispatched reminders.
             if steering_pending(&self.steering) {
                 let steers = self.drain_steering();
                 for steer in &steers {
@@ -1476,8 +1572,13 @@ where
                         })
                         .await;
                 }
+                let len_before_fold = self.session.messages.len();
                 self.fold_steering_into_settled_tail(&steers)
                     .map_err(StreamingTurnError::from)?;
+                if !steers.is_empty() {
+                    rollback_boundary
+                        .mark_steering_folded(len_before_fold, self.session.messages.len());
+                }
             }
             let undispatched_from = self.session.messages.len();
             self.absorb_wire_reminders_into_session(&wire_reminders);
@@ -1486,17 +1587,7 @@ where
             if let Err(error) = self.ensure_request_context_budget(notice_text.as_slice()) {
                 self.clear_empty_retry_reminder(empty_retries);
                 self.record_turn_failed(iterations, &error);
-                // Always drop the reminder message the absorb may have appended
-                // for this undispatched request — `clear_empty_retry_reminder`
-                // only touches the transient list, never the transcript. On the
-                // first iteration the orphaned user message goes with it; on a
-                // later one the tail is delivered work that must survive.
-                let rollback_to = if iterations == 1 {
-                    undispatched_from.saturating_sub(1)
-                } else {
-                    undispatched_from
-                };
-                self.withdraw_undispatched_reminders(rollback_to);
+                self.withdraw_undispatched_reminders(rollback_boundary.rollback_index());
                 return Err(StreamingTurnError::from(error));
             }
             let mut request = self.assemble_request(Arc::from(Vec::new()), wrap_up_choice);
@@ -1724,8 +1815,15 @@ where
                                     })
                                     .await;
                             }
+                            let len_before_fold = self.session.messages.len();
                             self.fold_steering_into_settled_tail(&steers)
                                 .map_err(StreamingTurnError::from)?;
+                            if !steers.is_empty() {
+                                rollback_boundary.mark_steering_folded(
+                                    len_before_fold,
+                                    self.session.messages.len(),
+                                );
+                            }
                             // Attested AFTER the fold, not at the race's
                             // decision: a firing has to mean the steer really
                             // reached the next request, and the fold is where
@@ -1793,12 +1891,18 @@ where
                                         ) {
                                             self.adopt_provider_context_ceiling(ceiling);
                                         }
+                                        let len_before_compaction = self.session.messages.len();
                                         if let Some(event) = self
                                             .recover_provider_context_overflow_streaming(
                                                 &render_tx, &id_gen,
                                             )
                                             .await
                                         {
+                                            rollback_boundary.rebase_after_compaction(
+                                                len_before_compaction,
+                                                &self.session.messages,
+                                                event.removed_message_count,
+                                            );
                                             auto_compaction.get_or_insert(event);
                                             continue 'outer;
                                         }
@@ -1887,9 +1991,7 @@ where
                             let error = self.explain_overflow(error);
                             self.clear_empty_retry_reminder(empty_retries);
                             self.record_turn_failed(iterations, &error);
-                            if iterations == 1 {
-                                self.rollback_session_messages(message_count_before);
-                            }
+                            self.withdraw_undispatched_reminders(rollback_boundary.rollback_index());
                             return Err(StreamingTurnError::from(error));
                         }
                     }
@@ -1935,12 +2037,18 @@ where
                                         ) {
                                             self.adopt_provider_context_ceiling(ceiling);
                                         }
+                                        let len_before_compaction = self.session.messages.len();
                                         if let Some(event) = self
                                             .recover_provider_context_overflow_streaming(
                                                 &render_tx, &id_gen,
                                             )
                                             .await
                                         {
+                                            rollback_boundary.rebase_after_compaction(
+                                                len_before_compaction,
+                                                &self.session.messages,
+                                                event.removed_message_count,
+                                            );
                                             auto_compaction.get_or_insert(event);
                                             continue 'outer;
                                         }
@@ -2028,9 +2136,7 @@ where
                             let error = self.explain_overflow(error);
                             self.clear_empty_retry_reminder(empty_retries);
                             self.record_turn_failed(iterations, &error);
-                            if iterations == 1 {
-                                self.rollback_session_messages(message_count_before);
-                            }
+                            self.withdraw_undispatched_reminders(rollback_boundary.rollback_index());
                             return Err(StreamingTurnError::from(error));
                         }
                     };
@@ -2083,6 +2189,7 @@ where
             if let (Some(sent), Some(message)) = (&notice, notice_message) {
                 self.session.push_message(message).map_err(|e| StreamingTurnError::runtime(e.to_string()))?;
                 self.window_notices.acknowledge(sent);
+                rollback_boundary.mark_settled(self.session.messages.len());
                 let _ = render_tx.send(RenderBlock::System {
                     id: id_gen.next(), level: SystemLevel::Info, text: format!("Window notice: {sent}"),
                 }).await;
@@ -2235,10 +2342,16 @@ where
                                     ),
                                 })
                                 .await;
+                            let len_before_compaction = self.session.messages.len();
                             if let Some(event) = self
                                 .apply_auto_compaction_streaming(config, &render_tx, &id_gen)
                                 .await
                             {
+                                rollback_boundary.rebase_after_compaction(
+                                    len_before_compaction,
+                                    &self.session.messages,
+                                    event.removed_message_count,
+                                );
                                 if let Some(usage) = refused_usage {
                                     self.usage_tracker.record(usage);
                                 }
@@ -2275,7 +2388,13 @@ where
                         ),
                     )),
                     RefusalDecision::RetryCleaned => {
-                        self.drop_last_declined_exchange();
+                        let len_before_clean = self.session.messages.len();
+                        if self.drop_last_declined_exchange() {
+                            rollback_boundary.rebase_after_pair_removed(
+                                len_before_clean,
+                                &self.session.messages,
+                            );
+                        }
                         Some((SystemLevel::Info, REFUSAL_CONTEXT_CLEANED_WARN.to_string()))
                     }
                     RefusalDecision::Surface
@@ -2356,6 +2475,7 @@ where
                         self.session
                             .push_message(assistant_message)
                             .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
+                        rollback_boundary.mark_settled(self.session.messages.len());
                         self.remember_surfaced_notice();
                         if let Some(msg) = self.session.messages.last().cloned() {
                             assistant_messages.push(msg);
@@ -2463,6 +2583,7 @@ where
                         self.session
                             .push_message(assistant_message)
                             .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
+                        rollback_boundary.mark_settled(self.session.messages.len());
                         if let Some(msg) = self.session.messages.last().cloned() {
                             assistant_messages.push(msg);
                         }
@@ -2542,6 +2663,7 @@ where
                 self.session
                     .push_message(assistant_message)
                     .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
+                rollback_boundary.mark_settled(self.session.messages.len());
                 if let Some(msg) = self.session.messages.last().cloned() {
                     assistant_messages.push(msg);
                 }
@@ -2590,6 +2712,7 @@ where
                         self.session
                             .push_user_text(super::turn_end_gate::turn_end_gate_reminder(issue))
                             .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
+                        rollback_boundary.mark_settled(self.session.messages.len());
                         continue;
                     }
                     // The receipt: this turn edited, then a check ran green
@@ -2625,6 +2748,7 @@ where
                 self.session
                     .push_user_text(continuation_text)
                     .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
+                rollback_boundary.mark_settled(self.session.messages.len());
                 // A fold boundary was reached, so the gen-abort cap resets: the
                 // next generation may again be abandoned for a *newer* steer.
                 steering_reissued = false;
@@ -2661,6 +2785,7 @@ where
             self.session
                 .push_message(assistant_message)
                 .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
+            rollback_boundary.mark_settled(self.session.messages.len());
             if let Some(msg) = self.session.messages.last().cloned() {
                 assistant_messages.push(msg);
             }
@@ -3243,6 +3368,7 @@ where
                 self.session
                     .push_message(result_message.clone())
                     .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
+                rollback_boundary.mark_settled(self.session.messages.len());
                 self.record_tool_finished(iterations, &result_message, p.effective_input.as_str());
                 self.note_progress_tool_result(&result_message);
                 tool_results.push(result_message);
