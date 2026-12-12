@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use super::args::{HeadlessLoop, HeadlessLoopTrigger, RenderFlags};
 #[cfg(test)]
 use super::events::{forward_subagent_frames, SubagentFrameSink};
-use super::input::{spawn_stdin_pump, InputEvent};
+use super::input::{spawn_stdin_pump, ContinueReading, InputEvent};
 use super::prompt::PendingPrompt;
 use super::reporter::{HookReporter, ToolCallFacts};
 use super::channel::state::Command;
@@ -370,7 +370,7 @@ async fn run_frontend(
     if let Some(prompt) = session.take_initial_prompt() {
         // A named prompt is one headless invocation. Stdin keeps its existing
         // line/paste behavior when no prompt was named.
-        input_tx.send(InputEvent::Submit(prompt)).await?;
+        input_tx.send(InputEvent::submit(prompt)).await?;
         input_tx.send(InputEvent::Eof).await?;
     } else {
         // Measured before the pump's first read can be pending: on Windows
@@ -415,9 +415,13 @@ async fn run_frontend(
         tokio::select! {
             biased;
             event = input_rx.recv(), if input_open => match event {
-                Some(InputEvent::Submit(line)) => {
+                Some(InputEvent::Submit {
+                    text: line,
+                    continue_reading,
+                }) => {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
+                        allow_continue(continue_reading);
                         // 빈 줄에도 마커는 다시 나와야 한다 — tty 에코가 앞
                         // 마커의 줄을 이미 닫았다.
                         renderer.idle_marker();
@@ -442,13 +446,19 @@ async fn run_frontend(
                             spec.config.max_runs,
                             spec.config.allow_writes,
                         )?);
+                        allow_continue(continue_reading);
                     } else if headless_loop.is_some() {
+                        allow_continue(continue_reading);
                         note(&mut renderer, "headless loop ignores stdin after its first prompt");
                     } else if let Some(command) = trimmed.strip_prefix('/').filter(|_| !literal_prompt) {
                         match handle_slash(&mut session, command, &mut renderer, reporter.as_ref()) {
-                            SlashOutcome::Continue => {}
-                            SlashOutcome::Exit => break ExitReason::UserExit,
+                            SlashOutcome::Continue => allow_continue(continue_reading),
+                            SlashOutcome::Exit => {
+                                drop(continue_reading);
+                                break ExitReason::UserExit;
+                            }
                             SlashOutcome::Turn(prompt) => {
+                                allow_continue(continue_reading);
                                 last_interrupt = None;
                                 let completion = run_one_turn(&mut session, &prompt, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
                                 if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
@@ -456,10 +466,12 @@ async fn run_frontend(
                                 }
                             }
                             SlashOutcome::Compact(focus) => {
+                                allow_continue(continue_reading);
                                 run_compaction(&mut session, focus, &mut renderer, &mut ctrl_c).await;
                             }
                         }
                     } else {
+                        allow_continue(continue_reading);
                         last_interrupt = None;
                         let completion = run_one_turn(&mut session, trimmed, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
                         if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
@@ -1064,6 +1076,49 @@ struct TurnCompletion {
     outcome: TurnOutcome,
 }
 
+fn allow_continue(continue_reading: Option<ContinueReading>) {
+    if let Some(gate) = continue_reading {
+        gate.allow_next();
+    }
+}
+
+/// 턴 진행 중 도착한 stdin 제출 하나를 처리하고, 턴 종료 뒤 세션을 끝내야
+/// 하면 `true` 를 돌려준다.
+fn handle_turn_submission<W: Write>(
+    line: String,
+    continue_reading: Option<ContinueReading>,
+    pending: &mut Option<PendingPrompt>,
+    pending_id: &mut Option<u64>,
+    renderer: &mut Renderer<W>,
+    steer: impl FnOnce(String) -> bool,
+) -> bool {
+    let trimmed = line.trim();
+    if let Some(prompt) = pending.take() {
+        match prompt.answer(&line) {
+            None => events::retire_prompt(pending_id.take(), ResolvedBy::Pane),
+            Some(prompt) => {
+                note(renderer, &prompt.hint());
+                *pending = Some(prompt);
+            }
+        }
+        allow_continue(continue_reading);
+        false
+    } else if Slash::Exit.is_bare_line(trimmed) {
+        drop(continue_reading);
+        true
+    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        allow_continue(continue_reading);
+        note(renderer, "턴이 끝난 뒤 실행하세요 (지금 입력은 무시)");
+        false
+    } else {
+        allow_continue(continue_reading);
+        if steer(line) {
+            note(renderer, "↳ steer queued");
+        }
+        false
+    }
+}
+
 /// 턴 하나: 권한 펌프·질문 채널을 렌더 채널에 물리고, 블록을 그리면서 stdin 도
 /// 계속 듣는다(파킹된 프롬프트의 답 / 스티어 / Ctrl-C 취소).
 #[allow(clippy::too_many_lines)] // 한 턴의 select! 상태기계 — 갈래마다 한 arm
@@ -1224,22 +1279,20 @@ async fn run_one_turn<W: Write>(
                 }
             },
             event = input_rx.recv(), if input_open => match event {
-                Some(InputEvent::Submit(line)) => {
-                    let trimmed = line.trim();
-                    if let Some(prompt) = pending.take() {
-                        match prompt.answer(&line) {
-                            None => events::retire_prompt(pending_id.take(), ResolvedBy::Pane),
-                            Some(prompt) => {
-                                note(renderer, &prompt.hint());
-                                pending = Some(prompt);
-                            }
-                        }
-                    } else if Slash::Exit.is_bare_line(trimmed) {
+                Some(InputEvent::Submit {
+                    text: line,
+                    continue_reading,
+                }) => {
+                    if handle_turn_submission(
+                        line,
+                        continue_reading,
+                        &mut pending,
+                        &mut pending_id,
+                        renderer,
+                        |steer| turn_scaffold.steer(steer),
+                    ) {
                         exit_after = true;
-                    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
-                        note(renderer, "턴이 끝난 뒤 실행하세요 (지금 입력은 무시)");
-                    } else if turn_scaffold.steer(line) {
-                        note(renderer, "↳ steer queued");
+                        input_open = false;
                     }
                 }
                 Some(InputEvent::Eof) | None => {
@@ -2300,5 +2353,135 @@ mod tests {
         let mut disabled = super::PasteModeGuard { enabled: false };
         disabled.exit_to(&mut json_out);
         assert!(json_out.is_empty());
+    }
+
+    #[test]
+    fn handle_turn_submission_keeps_reading_for_pending_prompt_answers() {
+        use runtime::message_stream::{
+            BlockId, PermissionChoice, PermissionDecision, PermissionPrompt, QuestionOption,
+            ToolCallId, UserQuestionPrompt,
+        };
+        use tokio::sync::oneshot;
+
+        let mut out = Vec::new();
+        let mut renderer = super::Renderer::new(&mut out, super::RenderOptions::default());
+        let mut pending_id = None;
+
+        let (answer_tx, mut answer_rx) = oneshot::channel();
+        let mut pending = Some(super::PendingPrompt::Question(UserQuestionPrompt {
+            id: BlockId(1),
+            question: "Which command?".to_string(),
+            header: None,
+            options: vec![QuestionOption {
+                label: "status".to_string(),
+                description: None,
+                preview: None,
+            }],
+            multi_select: false,
+            step: None,
+            moves: None,
+            responder: answer_tx,
+        }));
+        let (gate, mut continue_rx) = super::ContinueReading::pair();
+        assert!(!super::handle_turn_submission(
+            "/exit".to_string(),
+            Some(gate),
+            &mut pending,
+            &mut pending_id,
+            &mut renderer,
+            |_| unreachable!("question answer must not steer"),
+        ));
+        assert!(pending.is_none());
+        assert_eq!(answer_rx.try_recv(), Ok(vec!["/exit".to_string()]));
+        assert_eq!(continue_rx.try_recv(), Ok(()));
+
+        let (perm_tx, mut perm_rx) = oneshot::channel();
+        let mut pending = Some(super::PendingPrompt::Permission(PermissionPrompt {
+            id: BlockId(2),
+            tool_call_id: ToolCallId(String::new()),
+            file_target: None,
+            tool_name: "Bash".to_string(),
+            reasoning: "ls".to_string(),
+            audit_hint: None,
+            risk_level: None,
+            choices: vec![
+                PermissionChoice {
+                    key: 'y',
+                    label: "allow once".to_string(),
+                    decision: PermissionDecision::AllowOnce,
+                },
+                PermissionChoice {
+                    key: 'n',
+                    label: "deny".to_string(),
+                    decision: PermissionDecision::Deny,
+                },
+            ],
+            person_only: false,
+            question: None,
+            responder: perm_tx,
+        }));
+        let (gate, mut continue_rx) = super::ContinueReading::pair();
+        assert!(!super::handle_turn_submission(
+            "/exit".to_string(),
+            Some(gate),
+            &mut pending,
+            &mut pending_id,
+            &mut renderer,
+            |_| unreachable!("permission answer must not steer"),
+        ));
+        assert!(pending.is_some());
+        assert_eq!(perm_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(continue_rx.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn handle_turn_submission_only_stops_for_bare_exit_without_pending_prompt() {
+        use tokio::sync::oneshot;
+
+        let mut out = Vec::new();
+        let mut renderer = super::Renderer::new(&mut out, super::RenderOptions::default());
+        let mut pending = None;
+        let mut pending_id = None;
+
+        let (gate, mut continue_rx) = super::ContinueReading::pair();
+        assert!(!super::handle_turn_submission(
+            "/exit foo".to_string(),
+            Some(gate),
+            &mut pending,
+            &mut pending_id,
+            &mut renderer,
+            |_| unreachable!("ignored slash command must not steer"),
+        ));
+        assert_eq!(continue_rx.try_recv(), Ok(()));
+
+        for command in ["/exit", "  /quit  "] {
+            let (gate, mut continue_rx) = super::ContinueReading::pair();
+            assert!(super::handle_turn_submission(
+                command.to_string(),
+                Some(gate),
+                &mut pending,
+                &mut pending_id,
+                &mut renderer,
+                |_| unreachable!("bare exit must not steer"),
+            ));
+            assert_eq!(
+                continue_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
+        }
+
+        let mut steered = Vec::new();
+        assert!(!super::handle_turn_submission(
+            "//exit".to_string(),
+            None,
+            &mut pending,
+            &mut pending_id,
+            &mut renderer,
+            |text| {
+                steered.push(text);
+                true
+            },
+        ));
+        assert_eq!(steered, vec!["//exit".to_string()]);
     }
 }
