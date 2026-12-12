@@ -22424,6 +22424,7 @@ function seatStageDoor() {
   const door = document.createElement("button");
   door.type = "button";
   door.className = "stage-door";
+  door.dataset.keyboardOwner = "true";
   door.textContent = t("stage.openTerminal", "터미널 열기");
   // The paragraph is `pointer-events: none` so it cannot swallow clicks meant
   // for the terminal underneath; the door has to hand them back to itself.
