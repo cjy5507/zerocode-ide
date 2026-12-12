@@ -1056,7 +1056,9 @@ impl Window for AppWindow {
             .bots()
             .approvals_snapshot()
             .into_iter()
-            .filter(|card| card.status == "pending" && card.kind == "approval")
+            .filter(|card| {
+                card.status == "pending" && card.kind == crate::bots_runtime::APPROVAL_CARD
+            })
             .map(|mut card| {
                 card.tool = zerocode_core::private_data::mask(&card.tool).text;
                 card.summary = zerocode_core::private_data::mask(&card.summary).text;

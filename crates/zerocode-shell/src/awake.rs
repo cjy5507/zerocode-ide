@@ -32,7 +32,7 @@
 //! platforms it keeps the child's spawn/kill serialised without holding the
 //! state lock across a process launch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -101,7 +101,7 @@ struct Inner {
     next_hold_id: u64,
     /// Scoped active-turn holds keyed by unique hold token.
     /// Dropped immediately when all active turns finish.
-    bot_holds: HashMap<u64, Instant>,
+    bot_holds: HashSet<u64>,
     /// What the keeper is currently asserting, so status() answers what IS,
     /// not what was asked for.
     active: bool,
@@ -135,7 +135,7 @@ impl Default for AwakeService {
                 mode: ComputerAwakeMode::default(),
                 working_heard_at: HashMap::new(),
                 next_hold_id: 1,
-                bot_holds: HashMap::new(),
+                bot_holds: HashSet::new(),
                 active: false,
                 requested_revision: 0,
                 applied_revision: 0,
@@ -167,7 +167,7 @@ impl Drop for AwakeHoldGuard {
         let mut inner = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if inner.bot_holds.remove(&self.id).is_some() {
+        if inner.bot_holds.remove(&self.id) {
             inner.request_update();
             drop(inner);
             nudge.notify_all();
@@ -183,7 +183,7 @@ impl AwakeHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = inner.next_hold_id;
         inner.next_hold_id = inner.next_hold_id.wrapping_add(1);
-        inner.bot_holds.insert(id, Instant::now());
+        inner.bot_holds.insert(id);
         inner.request_update();
         drop(inner);
         nudge.notify_all();

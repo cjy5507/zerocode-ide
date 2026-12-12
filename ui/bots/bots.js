@@ -6916,19 +6916,23 @@
       await listener("bots:delta", (event) => handleDelta(event.payload || event));
       await listener("bots:accounts-changed", () => void refreshSharedContext());
       await listener("summon-lineup:read", () => void refreshSharedContext());
+      const botsDragTarget = { target: "bots" };
+      const isModalBlockingDrop = () =>
+        !dom.modal?.hidden || !dom.roomModal?.hidden || !dom.roomDeletePanel?.hidden || !dom.roomClearPanel?.hidden || !dom.roomRewindPanel?.hidden;
       await listener("tauri://drag-enter", () => {
-        dom.composerForm?.classList.add("is-dragover");
-      });
+        if (!isModalBlockingDrop()) dom.composerForm?.classList.add("is-dragover");
+      }, botsDragTarget);
       await listener("tauri://drag-leave", () => {
         dom.composerForm?.classList.remove("is-dragover");
-      });
+      }, botsDragTarget);
       await listener("tauri://drag-drop", (event) => {
         dom.composerForm?.classList.remove("is-dragover");
+        if (isModalBlockingDrop()) return;
         const paths = event?.payload?.paths;
         if (Array.isArray(paths) && paths.length && typeof state.stageDroppedFilePaths === "function") {
           void state.stageDroppedFilePaths(paths, null);
         }
-      });
+      }, botsDragTarget);
       await listener("settings:changed", (ev) => {
         void followPersonSettings().then((changed) => {
           if (changed) repaintWords();

@@ -1914,6 +1914,44 @@ fn help_choices(lines: &[String], flag: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn agy_event_body<'a>(
+    message: &'a serde_json::Value,
+    key: &str,
+) -> &'a serde_json::Value {
+    message.get(key).unwrap_or(message)
+}
+
+pub(crate) fn agy_step_tool_name(body: &serde_json::Value) -> &str {
+    body.get("tool_name")
+        .or_else(|| body.pointer("/tool_info/tool_name"))
+        .or_else(|| body.pointer("/tool_info/name"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+}
+
+pub(crate) fn agy_step_is_tool(step_type: &str, tool_name: &str) -> bool {
+    !tool_name.is_empty()
+        || (!step_type.is_empty()
+            && !matches!(
+                step_type,
+                "user_input" | "agent_response" | "text" | "assistant" | "response"
+            ))
+}
+
+pub(crate) fn agy_step_text_delta(body: &serde_json::Value) -> Option<&str> {
+    body.get("text_delta")
+        .or_else(|| body.get("delta"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn agy_user_message_payload(content: &str) -> serde_json::Value {
+    serde_json::json!({
+        "event": "user",
+        "message": { "role": "user", "content": content }
+    })
+}
+
 /// Antigravity CLI `--output-format stream-json` NDJSON event adapter.
 fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing> {
     let event = message
@@ -1922,7 +1960,7 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
         .and_then(serde_json::Value::as_str);
     match event {
         Some("init") => {
-            let body = message.get("init").unwrap_or(message);
+            let body = agy_event_body(message, "init");
             if let Some(session_id) = message
                 .get("session_id")
                 .or_else(|| message.get("conversation_id"))
@@ -1946,24 +1984,13 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
             state.becomes("working");
         }
         Some("step_update") => {
-            let body = message.get("step_update").unwrap_or(message);
+            let body = agy_event_body(message, "step_update");
             let step_type = body
                 .get("step_type")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            let tool_name = body
-                .get("tool_name")
-                .or_else(|| body.pointer("/tool_info/tool_name"))
-                .or_else(|| body.pointer("/tool_info/name"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            if !tool_name.is_empty()
-                || (!step_type.is_empty()
-                    && !matches!(
-                        step_type,
-                        "user_input" | "agent_response" | "text" | "assistant" | "response"
-                    ))
-            {
+            let tool_name = agy_step_tool_name(body);
+            if agy_step_is_tool(step_type, tool_name) {
                 let call_id = body
                     .get("step_id")
                     .or_else(|| body.get("tool_use_id"))
@@ -1996,12 +2023,7 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
                     state.call(&call_id, name, target, input, Vec::new());
                 }
             }
-            if let Some(delta) = body
-                .get("text_delta")
-                .or_else(|| body.get("delta"))
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(delta) = agy_step_text_delta(body) {
                 state.stream("assistant", delta);
             } else if let Some(resp) = body
                 .get("response")
@@ -2017,7 +2039,7 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
             }
         }
         Some("result") => {
-            let body = message.get("result").unwrap_or(message);
+            let body = agy_event_body(message, "result");
             if let Some(usage) = body.get("usage") {
                 let input_tokens = usage
                     .get("input_tokens")
@@ -2521,10 +2543,7 @@ impl WireSession {
                 state.live.clear();
                 drop(state);
                 self.settled();
-                self.write(&serde_json::json!({
-                    "event": "user",
-                    "message": { "role": "user", "content": content }
-                }))
+                self.write(&agy_user_message_payload(&content))
             }
         }
     }
@@ -5718,5 +5737,13 @@ mod tests {
         let acp_no = build_acp_prompt_blocks("describe", std::slice::from_ref(&img), false);
         assert_eq!(acp_no.as_array().unwrap().len(), 1);
         assert!(acp_no[0]["text"].as_str().unwrap().contains("shot.png"));
+    }
+
+    #[test]
+    fn agy_user_message_payload_uses_stream_json_event_envelope() {
+        let payload = agy_user_message_payload("hello warm agy");
+        assert_eq!(payload["event"], "user");
+        assert_eq!(payload["message"]["role"], "user");
+        assert_eq!(payload["message"]["content"], "hello warm agy");
     }
 }

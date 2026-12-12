@@ -2453,24 +2453,10 @@ impl AgyStreamAccumulator {
                 self.activity_target = None;
             }
             "step_update" => {
-                let body = value.get("step_update").unwrap_or(&value);
+                let body = wire_runtime::agy_event_body(&value, "step_update");
                 let step_type = body.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
-                let tool_name = body
-                    .get("tool_name")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| {
-                        body.pointer("/tool_info/tool_name")
-                            .or_else(|| body.pointer("/tool_info/name"))
-                            .and_then(|v| v.as_str())
-                    })
-                    .unwrap_or("");
-                if !tool_name.is_empty()
-                    || (!step_type.is_empty()
-                        && !matches!(
-                            step_type,
-                            "user_input" | "agent_response" | "text" | "assistant" | "response"
-                        ))
-                {
+                let tool_name = wire_runtime::agy_step_tool_name(body);
+                if wire_runtime::agy_step_is_tool(step_type, tool_name) {
                     self.activity = BotActivityKind::from_tool_signal(step_type, tool_name);
                     let raw_target = body
                         .pointer("/tool_info/parameters/path")
@@ -2481,12 +2467,7 @@ impl AgyStreamAccumulator {
                     self.activity_target = raw_target.and_then(sanitize_activity_target);
                 }
 
-                if let Some(delta) = body
-                    .get("text_delta")
-                    .or_else(|| body.get("delta"))
-                    .and_then(|v| v.as_str())
-                    && !delta.is_empty()
-                {
+                if let Some(delta) = wire_runtime::agy_step_text_delta(body) {
                     let remaining = AGY_STREAM_CAP_BYTES.saturating_sub(self.live_text.len());
                     if remaining > 0 {
                         let (capped, _) = truncate_utf8_to_bytes(delta, remaining);
@@ -2506,7 +2487,7 @@ impl AgyStreamAccumulator {
                 }
             }
             "result" => {
-                let body = value.get("result").unwrap_or(&value);
+                let body = wire_runtime::agy_event_body(&value, "result");
                 self.status = body
                     .get("status")
                     .and_then(|v| v.as_str())
@@ -3923,7 +3904,14 @@ struct LiveWire<'a> {
 
 impl WireTurnPort for LiveWire<'_> {
     fn log(&self) -> Result<wire_runtime::WireLog, String> {
-        wire_runtime::log_of(self.session, self.log_after)
+        let log = wire_runtime::log_of(self.session, self.log_after)?;
+        if log.turns.iter().any(|turn| {
+            turn.tool.is_some() || (turn.role == "assistant" && !turn.text.trim().is_empty())
+        }) {
+            self.emitted_output
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(log)
     }
 
     fn answer(
@@ -4328,8 +4316,24 @@ fn execute_bot_turn_for_spec(
                         effective_bot.binding.provider,
                         bound,
                     )
-                    .is_err()
+                    .is_ok()
                     {
+                        emit_bots_delta(
+                            app,
+                            state,
+                            BotDeltaEvent {
+                                bot_id: Some(effective_bot.id.clone()),
+                                channel_id: Some(channel_id.to_string()),
+                                from_account: Some(selected.clone()),
+                                to_account: Some(bound.clone()),
+                                ..BotDeltaEvent::new(
+                                    "account_failover",
+                                    state.bots().budget_snapshot(),
+                                )
+                            },
+                            true,
+                        );
+                    } else {
                         effective_bot.binding.account_id = Some(selected.clone());
                     }
                 }

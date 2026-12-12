@@ -5481,7 +5481,16 @@ async function checkBotsV3Phase2(page, baseUrl) {
     const pasteChipText = (await page.locator("#composer-attachments .bots-attachment-chip.is-image").first().textContent()) || "";
     assert(pasteChipText.includes("320×180"), `pasted image chip must show dimensions 320×180, got ${JSON.stringify(pasteChipText)}`);
 
-    // Native Tauri OS drag-drop (tauri://drag-enter / tauri://drag-drop) staging
+    // Native Tauri OS drag-drop (tauri://drag-enter / tauri://drag-drop) scoped strictly to the bots window
+    const dragTargets = await page.evaluate(() => ({
+      enter: window.__TEST_STATE__.dragEnterOpts?.target,
+      leave: window.__TEST_STATE__.dragLeaveOpts?.target,
+      drop: window.__TEST_STATE__.dragDropOpts?.target,
+    }));
+    expect(
+      dragTargets.enter === "bots" && dragTargets.leave === "bots" && dragTargets.drop === "bots",
+      `tauri drag-drop listeners must target "bots" window only, got ${JSON.stringify(dragTargets)}`,
+    );
     await page.evaluate(() => {
       window.__TEST_STATE__.dragEnterListener?.({ payload: { paths: ["/Users/dev/acme/notes.txt"] } });
     });
@@ -6134,14 +6143,23 @@ async function main() {
         .map((bot) => [bot.id, state.endpointKeys.has(bot.id)]),
     );
     window.__BOTS_BRIDGE__ = {
-      async listen(eventName, cb) {
+      async listen(eventName, cb, opts) {
         if (eventName === "bots:delta") state.deltaListener = cb;
         if (eventName === "settings:changed") state.settingsListener = cb;
         if (eventName === "bots:accounts-changed") state.accountsListener = cb;
         if (eventName === "summon-lineup:read") state.lineupListener = cb;
-        if (eventName === "tauri://drag-enter") state.dragEnterListener = cb;
-        if (eventName === "tauri://drag-leave") state.dragLeaveListener = cb;
-        if (eventName === "tauri://drag-drop") state.dragDropListener = cb;
+        if (eventName === "tauri://drag-enter") {
+          state.dragEnterListener = cb;
+          state.dragEnterOpts = opts;
+        }
+        if (eventName === "tauri://drag-leave") {
+          state.dragLeaveListener = cb;
+          state.dragLeaveOpts = opts;
+        }
+        if (eventName === "tauri://drag-drop") {
+          state.dragDropListener = cb;
+          state.dragDropOpts = opts;
+        }
         return () => {};
       },
       async invoke(cmd, args = {}, opts = {}) {

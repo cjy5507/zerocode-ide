@@ -538,7 +538,7 @@ listen("tauri://drag-drop", (event) => {
   const target = terminalDropTargetAt(x, y);
   if (!target) return;
   void dropPathsIntoTerminal(target, paths);
-});
+}, { target: WINDOW_LABEL });
 
 /* 붙여넣기는 창의 주 스레드에서 판을 읽지 않는다 (t-19409).
  *

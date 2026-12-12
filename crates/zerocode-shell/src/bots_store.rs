@@ -1065,12 +1065,17 @@ pub(crate) fn fork_channel(
         )
         && src_dir.is_dir()
     {
-        let _ = ensure_dir(&dst_dir);
+        ensure_dir(&dst_dir)?;
         for rel in &attachment_files_to_copy {
             let src_file = src_dir.join(rel);
             let dst_file = dst_dir.join(rel);
             if src_file.is_file() {
-                let _ = fs::copy(&src_file, &dst_file);
+                fs::copy(&src_file, &dst_file).map_err(|err| {
+                    format!(
+                        "failed copying forked attachment {}: {err}",
+                        src_file.display()
+                    )
+                })?;
             }
         }
     }
