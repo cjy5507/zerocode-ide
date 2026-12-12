@@ -705,6 +705,15 @@ class Syntax(LaneCase):
         just = (REPO / "justfile").read_text()
         self.assertIn('"createUpdaterArtifacts":false', just.split("package-macos:")[1].split("package-windows:")[0])
 
+    def test_installer_uses_updater_public_key(self):
+        expected = json.loads(
+            (REPO / "crates" / "zerocode-shell" / "tauri.conf.json").read_text(encoding="utf-8")
+        )["plugins"]["updater"]["pubkey"]
+        self.assertTrue(expected)
+        install = (RELEASE / "install.sh").read_text(encoding="utf-8")
+        matches = re.findall(r"^PUBKEY_B64='([^']*)'$", install, re.MULTILINE)
+        self.assertEqual(matches, [expected])
+
     def test_the_dmg_carries_a_sealed_app_or_the_lane_is_red(self):
         """The app the DMG and the updater archive carry is sealed the way the
         installed app is: without a distribution identity it is build-app's own
