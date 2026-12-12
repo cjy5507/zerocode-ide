@@ -43359,6 +43359,39 @@ mod bots_providers {
             r#"{{"event":"step_update","step_type":"text","delta":"{huge_delta}"}}"#
         ));
         assert_eq!(capped_acc.live_text.len(), 512 * 1024);
+
+        // Real agy 1.5.x nested stream-json envelope (`init.*`, `step_update.text_delta`,
+        // `step_update.step_type = user_input | agent_response`, `result.status = SUCCESS | ERROR`).
+        let mut nested = AgyStreamAccumulator::default();
+        nested.ingest_line(
+            r#"{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-4-neon"}}"#,
+        );
+        assert_eq!(nested.activity, BotActivityKind::Thinking);
+        nested.ingest_line(
+            r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+        );
+        assert_eq!(nested.activity, BotActivityKind::Thinking);
+        nested.ingest_line(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello "}}"#,
+        );
+        nested.ingest_line(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"world!"}}"#,
+        );
+        assert_eq!(nested.live_text, "Hello world!");
+        assert_eq!(nested.activity, BotActivityKind::WritingReply);
+        nested.ingest_line(
+            r#"{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"Hello world!\n","usage":{"input_tokens":13944,"output_tokens":36,"cache_read_tokens":1000}}}"#,
+        );
+        assert_eq!(nested.finish_reply().expect("nested reply"), "Hello world!");
+        assert_eq!(nested.input_tokens, Some(13944));
+        assert_eq!(nested.output_tokens, Some(36));
+        assert_eq!(nested.cached_tokens, Some(1000));
+
+        let mut nested_err = AgyStreamAccumulator::default();
+        nested_err.ingest_line(
+            r#"{"event":"result","result":{"status":"ERROR","response":"","error":"bad input"}}"#,
+        );
+        assert!(nested_err.finish_reply().is_err());
     }
 
     #[test]

@@ -1922,17 +1922,21 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
         .and_then(serde_json::Value::as_str);
     match event {
         Some("init") => {
+            let body = message.get("init").unwrap_or(message);
             if let Some(session_id) = message
                 .get("session_id")
                 .or_else(|| message.get("conversation_id"))
+                .or_else(|| body.get("session_id"))
+                .or_else(|| body.get("conversation_id"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
                 state.thread = Some(session_id.to_string());
             }
-            if let Some(model) = message
+            if let Some(model) = body
                 .get("model")
+                .or_else(|| message.get("model"))
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1942,24 +1946,28 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
             state.becomes("working");
         }
         Some("step_update") => {
-            let step_type = message
+            let body = message.get("step_update").unwrap_or(message);
+            let step_type = body
                 .get("step_type")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            let tool_name = message
+            let tool_name = body
                 .get("tool_name")
-                .or_else(|| message.pointer("/tool_info/tool_name"))
-                .or_else(|| message.pointer("/tool_info/name"))
+                .or_else(|| body.pointer("/tool_info/tool_name"))
+                .or_else(|| body.pointer("/tool_info/name"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
             if !tool_name.is_empty()
                 || (!step_type.is_empty()
-                    && !matches!(step_type, "text" | "assistant" | "response"))
+                    && !matches!(
+                        step_type,
+                        "user_input" | "agent_response" | "text" | "assistant" | "response"
+                    ))
             {
-                let call_id = message
+                let call_id = body
                     .get("step_id")
-                    .or_else(|| message.get("tool_use_id"))
-                    .or_else(|| message.get("call_id"))
+                    .or_else(|| body.get("tool_use_id"))
+                    .or_else(|| body.get("call_id"))
                     .and_then(serde_json::Value::as_str)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("agy-step")
@@ -1969,9 +1977,9 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
                 } else {
                     step_type
                 };
-                let params = message
+                let params = body
                     .pointer("/tool_info/parameters")
-                    .or_else(|| message.get("parameters"));
+                    .or_else(|| body.get("parameters"));
                 let target = params
                     .and_then(|p| {
                         p.get("path")
@@ -1988,13 +1996,14 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
                     state.call(&call_id, name, target, input, Vec::new());
                 }
             }
-            if let Some(delta) = message
-                .get("delta")
+            if let Some(delta) = body
+                .get("text_delta")
+                .or_else(|| body.get("delta"))
                 .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.is_empty())
             {
                 state.stream("assistant", delta);
-            } else if let Some(resp) = message
+            } else if let Some(resp) = body
                 .get("response")
                 .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.trim().is_empty())
@@ -2008,7 +2017,8 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
             }
         }
         Some("result") => {
-            if let Some(usage) = message.get("usage") {
+            let body = message.get("result").unwrap_or(message);
+            if let Some(usage) = body.get("usage") {
                 let input_tokens = usage
                     .get("input_tokens")
                     .and_then(serde_json::Value::as_u64);
@@ -2036,24 +2046,26 @@ fn agy_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoing>
                     }
                 }
             }
-            let finished_reason = message
+            let finished_reason = body
                 .get("finished_reason")
                 .and_then(serde_json::Value::as_str);
-            let status = message.get("status").and_then(serde_json::Value::as_str);
+            let status = body.get("status").and_then(serde_json::Value::as_str);
             let failed = finished_reason == Some("print_timeout")
-                || matches!(status, Some("error" | "failed"));
+                || status.is_some_and(|s| {
+                    s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
+                });
             if failed {
-                let err_msg = message
+                let err_msg = body
                     .get("error")
                     .and_then(serde_json::Value::as_str)
-                    .or_else(|| message.get("response").and_then(serde_json::Value::as_str))
+                    .or_else(|| body.get("response").and_then(serde_json::Value::as_str))
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| finished_reason.or(status).unwrap_or("agy turn failed"));
                 state.say("system", err_msg);
             } else {
                 let streamed = state.take_live("assistant");
-                let final_resp = message
+                let final_resp = body
                     .get("response")
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
@@ -2492,7 +2504,10 @@ impl WireSession {
                 state.live.clear();
                 drop(state);
                 self.settled();
-                self.write(&serde_json::json!({ "type": "user", "content": fallback }))
+                self.write(&serde_json::json!({
+                    "event": "user",
+                    "message": { "role": "user", "content": fallback }
+                }))
             }
         }
     }
@@ -2583,7 +2598,10 @@ impl WireSession {
                 state.live.clear();
                 drop(state);
                 self.settled();
-                self.write(&serde_json::json!({ "type": "user", "content": text }))
+                self.write(&serde_json::json!({
+                    "event": "user",
+                    "message": { "role": "user", "content": text }
+                }))
             }
         }
     }
@@ -5584,6 +5602,81 @@ mod tests {
         assert_eq!(state.status, "working");
         assert_eq!(state.thread.as_deref(), Some("agy-sess-1"));
         assert_eq!(state.model.as_deref(), Some("gemini-3-pro"));
+
+        // Also verify real agy 1.5.x nested envelopes (`init.*`, `step_update.text_delta`,
+        // `result.status = SUCCESS | ERROR`) without mistaking user_input/agent_response for tools.
+        let mut nested_state = WireState {
+            status: "idle",
+            ..WireState::default()
+        };
+        take(
+            Protocol::AgyStream,
+            &mut nested_state,
+            &serde_json::json!({
+                "event": "init",
+                "conversation_id": "conv-nested-1",
+                "init": { "model": "gemini-4-neon" }
+            }),
+        );
+        assert_eq!(nested_state.thread.as_deref(), Some("conv-nested-1"));
+        assert_eq!(nested_state.model.as_deref(), Some("gemini-4-neon"));
+        take(
+            Protocol::AgyStream,
+            &mut nested_state,
+            &serde_json::json!({
+                "event": "step_update",
+                "step_update": { "step_index": 0, "state": "DONE", "step_type": "user_input" }
+            }),
+        );
+        assert!(
+            nested_state.turns.is_empty(),
+            "user_input is not a tool call"
+        );
+        take(
+            Protocol::AgyStream,
+            &mut nested_state,
+            &serde_json::json!({
+                "event": "step_update",
+                "step_update": { "step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Hi " }
+            }),
+        );
+        take(
+            Protocol::AgyStream,
+            &mut nested_state,
+            &serde_json::json!({
+                "event": "step_update",
+                "step_update": { "step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "there" }
+            }),
+        );
+        assert_eq!(
+            nested_state.live.last().map(|l| l.text.as_str()),
+            Some("Hi there")
+        );
+        take(
+            Protocol::AgyStream,
+            &mut nested_state,
+            &serde_json::json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-nested-1",
+                    "status": "SUCCESS",
+                    "response": "Hi there\n",
+                    "usage": { "input_tokens": 1000, "output_tokens": 20, "cache_read_tokens": 200 }
+                }
+            }),
+        );
+        assert_eq!(nested_state.status, "idle");
+        assert_eq!(
+            nested_state.turns.last().map(|t| t.turn.text.as_str()),
+            Some("Hi there")
+        );
+        assert_eq!(
+            nested_state
+                .last_turn_usage
+                .as_ref()
+                .and_then(|u| u.output_tokens),
+            Some(20)
+        );
 
         take(
             Protocol::AgyStream,

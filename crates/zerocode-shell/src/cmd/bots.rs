@@ -2460,35 +2460,38 @@ impl AgyStreamAccumulator {
                 self.activity_target = None;
             }
             "step_update" => {
-                let step_type = value
-                    .get("step_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let tool_name = value
+                let body = value.get("step_update").unwrap_or(&value);
+                let step_type = body.get("step_type").and_then(|v| v.as_str()).unwrap_or("");
+                let tool_name = body
                     .get("tool_name")
                     .and_then(|v| v.as_str())
                     .or_else(|| {
-                        value
-                            .pointer("/tool_info/tool_name")
-                            .or_else(|| value.pointer("/tool_info/name"))
+                        body.pointer("/tool_info/tool_name")
+                            .or_else(|| body.pointer("/tool_info/name"))
                             .and_then(|v| v.as_str())
                     })
                     .unwrap_or("");
                 if !tool_name.is_empty()
                     || (!step_type.is_empty()
-                        && !matches!(step_type, "text" | "assistant" | "response"))
+                        && !matches!(
+                            step_type,
+                            "user_input" | "agent_response" | "text" | "assistant" | "response"
+                        ))
                 {
                     self.activity = BotActivityKind::from_tool_signal(step_type, tool_name);
-                    let raw_target = value
+                    let raw_target = body
                         .pointer("/tool_info/parameters/path")
-                        .or_else(|| value.pointer("/tool_info/parameters/file_path"))
-                        .or_else(|| value.pointer("/parameters/path"))
-                        .or_else(|| value.pointer("/parameters/file_path"))
+                        .or_else(|| body.pointer("/tool_info/parameters/file_path"))
+                        .or_else(|| body.pointer("/parameters/path"))
+                        .or_else(|| body.pointer("/parameters/file_path"))
                         .and_then(|v| v.as_str());
                     self.activity_target = raw_target.and_then(sanitize_activity_target);
                 }
 
-                if let Some(delta) = value.get("delta").and_then(|v| v.as_str())
+                if let Some(delta) = body
+                    .get("text_delta")
+                    .or_else(|| body.get("delta"))
+                    .and_then(|v| v.as_str())
                     && !delta.is_empty()
                 {
                     let remaining = AGY_STREAM_CAP_BYTES.saturating_sub(self.live_text.len());
@@ -2498,7 +2501,7 @@ impl AgyStreamAccumulator {
                     }
                     self.activity = BotActivityKind::WritingReply;
                     self.activity_target = None;
-                } else if let Some(resp) = value.get("response").and_then(|v| v.as_str())
+                } else if let Some(resp) = body.get("response").and_then(|v| v.as_str())
                     && !resp.trim().is_empty()
                 {
                     let (capped, _) = truncate_utf8_to_bytes(resp, AGY_STREAM_CAP_BYTES);
@@ -2510,20 +2513,21 @@ impl AgyStreamAccumulator {
                 }
             }
             "result" => {
-                self.status = value
+                let body = value.get("result").unwrap_or(&value);
+                self.status = body
                     .get("status")
                     .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                self.finished_reason = value
+                    .map(|s| s.to_ascii_lowercase());
+                self.finished_reason = body
                     .get("finished_reason")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                if let Some(resp) = value.get("response").and_then(|v| v.as_str())
+                if let Some(resp) = body.get("response").and_then(|v| v.as_str())
                     && !resp.trim().is_empty()
                 {
                     self.final_response = Some(resp.to_string());
                 }
-                if let Some(usage) = value.get("usage") {
+                if let Some(usage) = body.get("usage") {
                     self.input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64());
                     self.output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64());
                     self.cached_tokens = usage

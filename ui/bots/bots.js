@@ -5574,7 +5574,11 @@
     }
     if (delta.kind === "human_message") {
       const ch = delta.channel_id ?? delta.message?.channel_id;
-      if (ch) clearCancelledStreamsForChannel(ch);
+      if (ch) {
+        clearCancelledStreamsForChannel(ch);
+        const sending = state.sendingTurns.get(ch);
+        if (sending) sending.humanPersisted = true;
+      }
     }
     if (delta.kind === "turn_streaming" && delta.bot_id && delta.channel_id) {
       const key = streamKey(delta.channel_id, delta.bot_id);
@@ -6205,7 +6209,6 @@
             if (!document.hidden) vlist.setItems(state.messages);
           }
           dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? plainError(err)}`;
-          state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
           state.failedTurnsByChannel.set(targetChannelId, {
             channelId: targetChannelId,
             botId: bot.id,
@@ -6213,13 +6216,16 @@
             triggerSeq: null,
           });
           if (state.activeChannelId === targetChannelId) renderFailedTurnStrip();
-          if (isActiveTarget()) {
-            if (dom.composerInput.value === "" && ((savedAttachments.length && !state.composerAttachments.length) || (savedVaultNotes.length && !state.composerVaultNotes.length))) {
-              if (savedAttachments.length && !state.composerAttachments.length) state.composerAttachments = savedAttachments;
-              if (savedVaultNotes.length && !state.composerVaultNotes.length) state.composerVaultNotes = savedVaultNotes;
-              renderComposerAttachments();
+          if (!turn.humanPersisted) {
+            state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
+            if (isActiveTarget()) {
+              if (dom.composerInput.value === "" && ((savedAttachments.length && !state.composerAttachments.length) || (savedVaultNotes.length && !state.composerVaultNotes.length))) {
+                if (savedAttachments.length && !state.composerAttachments.length) state.composerAttachments = savedAttachments;
+                if (savedVaultNotes.length && !state.composerVaultNotes.length) state.composerVaultNotes = savedVaultNotes;
+                renderComposerAttachments();
+              }
+              restoreFailedDraft();
             }
-            restoreFailedDraft();
           }
         }
       } finally {
