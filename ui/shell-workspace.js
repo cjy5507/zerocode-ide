@@ -14246,17 +14246,17 @@ listen("bots:handoff-task", async (event) => {
       deny: t("bots.handoffKeepDraft", "기존 초안 유지"),
       cancel: false,
     });
+    if (generation !== worktreeFormGeneration || wtNewScrim.hidden || wtSpec.value !== existing) {
+      return;
+    }
     if (replace !== true) {
-      if (generation === worktreeFormGeneration && !wtNewScrim.hidden) {
-        wtSpec.focus();
-        if (typeof selStart === "number" && typeof selEnd === "number") {
-          wtSpec.setSelectionRange(selStart, selEnd);
-        }
+      wtSpec.focus();
+      if (typeof selStart === "number" && typeof selEnd === "number") {
+        wtSpec.setSelectionRange(selStart, selEnd);
       }
       return;
     }
-    if (generation !== worktreeFormGeneration || wtNewScrim.hidden) setWorktreeForm(true);
-    else setWorktreeTab("smart");
+    setWorktreeTab("smart");
   } else {
     setWorktreeForm(true);
   }

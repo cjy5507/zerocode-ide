@@ -108,7 +108,7 @@
     maxComposerAttachments: null,
     maxBackupAccounts: null,
     composerVaultNotes: [],
-    handedOffIdeKeys: new Set(),
+    handedOffIdeKeys: new Map(),
     handingOffIdeKeys: new Set(),
     backgroundActiveByChannel: new Map(),
   };
@@ -861,7 +861,7 @@
     for (const key of [...state.savingMemoryKeys]) {
       if (key.startsWith(prefix)) state.savingMemoryKeys.delete(key);
     }
-    for (const key of [...state.handedOffIdeKeys]) {
+    for (const key of [...state.handedOffIdeKeys.keys()]) {
       if (key.startsWith(prefix)) state.handedOffIdeKeys.delete(key);
     }
     for (const key of [...state.handingOffIdeKeys]) {
@@ -919,7 +919,7 @@
     const mood = facts.first ? state.moods[msg.sender_id] || sender?.appearance?.mood || "idle" : "";
     const standing = msg.kind === "delegation_plan" ? delegationSignature(msg) : "";
     const memorySaved = (msg.kind === "discussion_conclusion" || msg.kind === "delegation_result")
-      ? `${isMemorySeqSaved(ch, msg.seq) ? 1 : 0}:${state.savingMemoryKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}:${state.handedOffIdeKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}:${state.handingOffIdeKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}`
+      ? `${isMemorySeqSaved(ch, msg.seq) ? 1 : 0}:${state.savingMemoryKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}:${state.handedOffIdeKeys.get(memoryKey(ch, msg.seq)) ?? ""}:${state.handingOffIdeKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}`
       : "";
     const metricsSig = msg.metrics ? `${msg.metrics.duration_ms ?? ""}:${msg.metrics.model ?? ""}:${msg.metrics.warm ? 1 : 0}` : "";
     const errSig = msg.kind === "turn_failed"
@@ -1325,20 +1325,50 @@
     return [...new Set(Array.from(String(text || "").matchAll(/\[\[([^\]]+)\]\]/g), (m) => m[1].trim()).filter(Boolean))];
   }
 
-  function collectChannelVaultRefs(msg) {
-    const refs = new Set(extractVaultRefsFromText(msg?.text));
+  function walkReplyChainUntilHuman(startMsg, channelId = startMsg?.channel_id || state.activeChannelId, onMessage = null) {
+    if (!startMsg) return null;
     const visited = new Set();
-    let cur = msg;
-    while (cur?.reply_to_seq != null && !visited.has(cur.reply_to_seq)) {
+    if (startMsg.seq != null) visited.add(startMsg.seq);
+    let cur = startMsg;
+    while (cur) {
+      if (channelId && cur.channel_id && cur.channel_id !== channelId) break;
+      if (onMessage) onMessage(cur);
+      if (cur.kind === "human") return cur;
+      if (cur.reply_to_seq == null || visited.has(cur.reply_to_seq)) break;
       visited.add(cur.reply_to_seq);
       const parentIdx = state.indexBySeq.get(cur.reply_to_seq);
       if (parentIdx == null) break;
-      const parent = state.messages[parentIdx];
-      if (!parent) break;
-      for (const ref of extractVaultRefsFromText(parent.text)) refs.add(ref);
-      cur = parent;
+      cur = state.messages[parentIdx];
     }
+    return null;
+  }
+
+  function collectChannelVaultRefs(msg) {
+    const refs = new Set();
+    walkReplyChainUntilHuman(msg, msg?.channel_id || state.activeChannelId, (item) => {
+      for (const ref of extractVaultRefsFromText(item.text)) refs.add(ref);
+    });
     return [...refs];
+  }
+
+  function findHumanMessageTextForSeq(channelId, startSeq) {
+    if (!channelId || startSeq == null || state.activeChannelId !== channelId) return null;
+    const startIdx = state.indexBySeq.get(startSeq);
+    if (startIdx == null) return null;
+    const human = walkReplyChainUntilHuman(state.messages[startIdx], channelId);
+    return typeof human?.text === "string" && human.text !== "" ? human.text : null;
+  }
+
+  function resolveOriginalHumanText(channelId, triggerSeq) {
+    if (!channelId || triggerSeq == null) return null;
+    const indexed = findHumanMessageTextForSeq(channelId, triggerSeq);
+    if (indexed != null) return indexed;
+    const failure = state.failedTurnsByChannel.get(channelId);
+    if (failure && failure.channelId === channelId && failure.triggerSeq === triggerSeq
+      && typeof failure.originalText === "string" && failure.originalText !== "") {
+      return failure.originalText;
+    }
+    return null;
   }
 
   function buildMemoryProposalBar(msg, items, handoffSpec = null) {
@@ -1389,18 +1419,21 @@
       const handoffBtn = document.createElement("button");
       handoffBtn.type = "button";
       handoffBtn.className = "bots-btn bots-btn-secondary bots-btn-ide-handoff";
-      const handedOff = state.handedOffIdeKeys.has(key);
+      const handoffMode = state.handedOffIdeKeys.get(key) ?? null;
+      const handedOff = handoffMode !== null;
+      const canResend = handoffMode === "ide_draft";
       const handingOff = state.handingOffIdeKeys.has(key);
-      handoffBtn.disabled = handedOff || handingOff;
+      handoffBtn.disabled = handingOff || (handedOff && !canResend);
       if (handedOff) {
         handoffBtn.dataset.handedOff = "true";
-        handoffBtn.textContent = t("bots.handedOffToIde", "IDE로 보냄");
+        handoffBtn.textContent = t("bots.handedOffToIde", "IDE 초안 다시 보내기");
       } else {
         handoffBtn.textContent = t("bots.handoffToIde", "IDE 작업으로 보내기");
       }
       if (handingOff) handoffBtn.setAttribute("aria-busy", "true");
       handoffBtn.addEventListener("click", async (ev) => {
-        if (state.handedOffIdeKeys.has(key) || state.handingOffIdeKeys.has(key)) return;
+        const currentMode = state.handedOffIdeKeys.get(key);
+        if (state.handingOffIdeKeys.has(key) || (currentMode != null && currentMode !== "ide_draft")) return;
         state.handingOffIdeKeys.add(key);
         vlist.refreshNow();
         try {
@@ -1412,8 +1445,8 @@
             next_items: handoffSpec.nextItems,
             vault_notes: collectChannelVaultRefs(msg),
           }, ev);
-          state.handedOffIdeKeys.add(key);
-          dom.compileInfo.textContent = t("bots.handedOffToIdeNotice", "IDE 작업으로 보냈습니다: {{title}}", {
+          state.handedOffIdeKeys.set(key, out?.mode ?? "ide_draft");
+          dom.compileInfo.textContent = t("bots.handedOffToIdeNotice", "IDE 작업 만들기 입력란으로 보냈습니다: {{title}}", {
             title: out?.title || handoffSpec.title,
           });
         } catch (err) {
@@ -1836,8 +1869,8 @@
       [/^channel_not_found$/i, () => t("bots.errChannelNotFound", "이미 삭제되었거나 찾을 수 없는 대화방입니다.")],
       [/^queue_unavailable$/i, () => t("bots.errQueueUnavailable", "대기 줄 상태를 확인할 수 없어 지금은 처리할 수 없습니다.")],
       [/^routines_unavailable$/i, () => t("bots.roomDeleteBlockedRoutinesUnavailable", "루틴 상태를 확인할 수 없어 삭제할 수 없습니다")],
-      [/\battachment_too_large\b/i, () => t("bots.errAttachmentTooLarge", "첨부 파일이 너무 큽니다. 더 작은 파일로 바꾸거나 첨부를 뺀 뒤 다시 보내세요.")],
-      [/\battachment_retry_reselect\b/i, () => t("bots.errAttachmentRetryReselect", "저장된 첨부 파일을 찾거나 복구할 수 없습니다. 파일을 다시 첨부한 뒤 새 메시지로 보내세요.")],
+      [/\battachment_too_large\b/i, () => errorKindNote("attachment_too_large")],
+      [/\battachment_retry_reselect\b/i, () => errorKindNote("attachment_retry_reselect")],
       // What the form's own fields can be refused for (core `BotsError`): each says which field to fix and how.
       [/invalid bot endpoint.*too long/i, () => t("bots.errEndpointLong", "끝점 주소나 모델 이름이 너무 깁니다. 줄여서 다시 입력하세요.")],
       [/invalid bot endpoint.*model/i, () => t("bots.errEndpointModel", "끝점의 모델 이름을 확인하세요. 비워 둘 수 없고, 공백이나 주소(://)가 들어 있으면 안 됩니다.")],
@@ -2615,8 +2648,7 @@
       if (state.activeChannelId === channel_id) {
         for (const msg of out?.peer_replies ?? []) appendMessageIfNew(msg);
       }
-      const roundSeqs = (out?.peer_replies ?? []).map((m) => m?.seq).filter((seq) => typeof seq === "number");
-      refreshUsageForCompletionSeqs(channel_id, roundSeqs, roundSeqs.length === 0);
+      refreshUsageFromOutput(channel_id, out);
     } catch (err) {
       if (state.activeChannelId === channel_id) dom.compileInfo.textContent = plainError(err);
     } finally {
@@ -2890,23 +2922,27 @@
     void refreshChannelUsageRollup(channelId);
   }
 
+  function refreshUsageFromOutput(channelId, out) {
+    const messages = Array.isArray(out?.peer_replies)
+      ? out.peer_replies
+      : [out?.bot_message ?? out?.message ?? out];
+    refreshUsageForCompletionSeqs(channelId, messages.map((m) => m?.seq));
+  }
+
   async function refreshChannelUsageRollup(channelId = state.activeChannelId) {
     if (!channelId) return;
     const gen = state.channelClearGen.get(channelId) || 0;
+    let rollup = null;
     try {
-      const rollup = await invokeCmd("bots_channel_usage_rollup", { channel_id: channelId }).catch(() => null);
-      if (!rollup) state.seenUsageSeqsByChannel.delete(channelId);
-      if (state.activeChannelId !== channelId || (state.channelClearGen.get(channelId) || 0) !== gen) return;
-      if (rollup) state.usageRollupByChannel.set(channelId, rollup);
-      else state.usageRollupByChannel.delete(channelId);
-      renderRoomUsageRollup(channelId);
+      rollup = await invokeCmd("bots_channel_usage_rollup", { channel_id: channelId });
     } catch {
-      state.seenUsageSeqsByChannel.delete(channelId);
-      if (state.activeChannelId === channelId) {
-        state.usageRollupByChannel.delete(channelId);
-        renderRoomUsageRollup(channelId);
-      }
+      rollup = null;
     }
+    if (!rollup) state.seenUsageSeqsByChannel.delete(channelId);
+    if (state.activeChannelId !== channelId || (state.channelClearGen.get(channelId) || 0) !== gen) return;
+    if (rollup) state.usageRollupByChannel.set(channelId, rollup);
+    else state.usageRollupByChannel.delete(channelId);
+    renderRoomUsageRollup(channelId);
   }
 
   function renderRoomForkBadge() {
@@ -4288,6 +4324,22 @@
     return dom.composerInput.value !== "" || state.composerAttachments.length > 0 || state.composerVaultNotes.length > 0;
   }
 
+  function isComposerMatchingOriginal(originalText) {
+    return typeof originalText === "string"
+      && originalText !== ""
+      && dom.composerInput?.value === originalText
+      && state.composerAttachments.length === 0
+      && state.composerVaultNotes.length === 0;
+  }
+
+  function restoreReselectComposerText(channelId, originalText) {
+    if (state.activeChannelId !== channelId || composerHasDraftContent()) return false;
+    if (typeof originalText !== "string" || originalText === "") return false;
+    dom.composerInput.value = originalText;
+    syncSendButtonState();
+    return true;
+  }
+
   function saveChannelDraft(channelId = state.activeChannelId) {
     if (!channelId || !dom.composerInput) return;
     const text = dom.composerInput.value;
@@ -4350,12 +4402,13 @@
     return true;
   }
 
-  async function pickContextFilesForActiveRoom(ev) {
+  async function pickContextFilesForActiveRoom(ev, { beforeStage = null } = {}) {
     if (ev?.isTrusted === false && window.__ALLOW_SYNTHETIC_TESTS__ !== true) return false;
     const targetChannelId = state.activeChannelId;
     try {
       const picked = await invokePerson("bots_pick_context_files", { channel_id: targetChannelId }, ev);
       if (!Array.isArray(picked) || !picked.length || deletedChannelIds.has(targetChannelId)) return false;
+      if (beforeStage && !beforeStage(targetChannelId)) return false;
       let added = false;
       for (const file of picked) {
         if (addAttachmentToChannelDraft(targetChannelId, file)) added = true;
@@ -4603,21 +4656,48 @@
       reattachBtn.className = "bots-btn bots-btn-secondary";
       reattachBtn.textContent = t("bots.reattachFiles", "파일 다시 첨부");
       reattachBtn.disabled = isChannelLocked(state.activeChannelId);
+      const draftConflictNotice = () => t("bots.reattachDraftConflict", "작성 중인 다른 초안이 있어 이전 실패의 파일을 다시 첨부하지 않았습니다. 초안을 비운 뒤 다시 첨부하거나, 일반 첨부 버튼으로 새 초안에 파일을 추가하세요.");
       reattachBtn.addEventListener("click", (ev) => {
         const targetChannelId = failure.channelId || state.activeChannelId;
-        if (state.activeChannelId === targetChannelId
-          && !composerHasDraftContent()
-          && typeof failure.originalText === "string"
-          && failure.originalText !== "") {
-          dom.composerInput.value = failure.originalText;
-          syncSendButtonState();
+        if (state.activeChannelId !== targetChannelId) return;
+        const originalText = resolveOriginalHumanText(targetChannelId, failure.triggerSeq);
+        const hasKnownOriginal = typeof originalText === "string" && originalText !== "";
+        const isEmpty = !composerHasDraftContent();
+        const isOriginalDraft = hasKnownOriginal && isComposerMatchingOriginal(originalText);
+        if (!hasKnownOriginal) {
+          dom.compileInfo.textContent = isEmpty
+            ? t("bots.reattachOriginalMissing", "원래 질문 메시지를 찾을 수 없어 파일을 다시 첨부하지 않았습니다. 새 메시지에 일반 첨부 버튼으로 파일을 붙여 보내세요.")
+            : draftConflictNotice();
+          return;
         }
-        void pickContextFilesForActiveRoom(ev).then((added) => {
+        if (!isEmpty && !isOriginalDraft) {
+          dom.compileInfo.textContent = draftConflictNotice();
+          return;
+        }
+        if (isEmpty) restoreReselectComposerText(targetChannelId, originalText);
+        void pickContextFilesForActiveRoom(ev, {
+          beforeStage: (pickedChannelId) => {
+            const currentFailure = state.failedTurnsByChannel.get(pickedChannelId);
+            if (state.activeChannelId !== pickedChannelId
+              || !currentFailure
+              || currentFailure.triggerSeq !== failure.triggerSeq
+              || currentFailure.errorKind !== "attachment_retry_reselect"
+              || !isComposerMatchingOriginal(originalText)) {
+              if (state.activeChannelId === pickedChannelId
+                && composerHasDraftContent()
+                && !isComposerMatchingOriginal(originalText)) {
+                dom.compileInfo.textContent = draftConflictNotice();
+              }
+              return false;
+            }
+            return true;
+          },
+        }).then((added) => {
           if (added) {
             state.failedTurnsByChannel.delete(targetChannelId);
             if (state.activeChannelId === targetChannelId) renderFailedTurnStrip();
+            dom.composerInput?.focus();
           }
-          if (state.activeChannelId === targetChannelId) dom.composerInput?.focus();
         });
       });
       actions.appendChild(reattachBtn);
@@ -4649,11 +4729,7 @@
     const deltaVersion = relayDeltaVersion(targetChannelId);
     const turn = { botId, ended: false };
     state.sendingTurns.set(targetChannelId, turn);
-    const originalText = state.activeChannelId === targetChannelId
-      ? (state.failedTurnsByChannel.get(targetChannelId)?.originalText
-        ?? (state.indexBySeq.has(triggerSeq) ? state.messages[state.indexBySeq.get(triggerSeq)]?.text : null)
-        ?? null)
-      : (state.failedTurnsByChannel.get(targetChannelId)?.originalText ?? null);
+    const originalText = resolveOriginalHumanText(targetChannelId, triggerSeq);
     state.failedTurnsByChannel.delete(targetChannelId);
     renderFailedTurnStrip();
     syncSendButtonState();
@@ -4674,15 +4750,7 @@
         dom.compileInfo.textContent = "";
       }
       renderStageBanner();
-      if (state.activeChannelId === targetChannelId) {
-        const replyMsg = out?.bot_message ?? out?.message ?? (out?.seq != null ? out : null);
-        const replySeq = replyMsg?.seq;
-        refreshUsageForCompletionSeqs(
-          targetChannelId,
-          typeof replySeq === "number" ? [replySeq] : [],
-          typeof replySeq !== "number",
-        );
-      }
+      refreshUsageFromOutput(targetChannelId, out);
     } catch (err) {
       if (state.composerMoodOwners.get(botId) === turn) {
         handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: botId, mood: "idle" });
@@ -4700,15 +4768,11 @@
           channelId: targetChannelId,
           botId,
           errorKind,
-          triggerSeq: triggerSeq ?? null,
+          triggerSeq,
           originalText,
         });
-        if (errorKind === "attachment_retry_reselect"
-          && state.activeChannelId === targetChannelId
-          && !composerHasDraftContent()
-          && typeof originalText === "string"
-          && originalText !== "") {
-          dom.composerInput.value = originalText;
+        if (errorKind === "attachment_retry_reselect") {
+          restoreReselectComposerText(targetChannelId, originalText);
         }
         renderFailedTurnStrip();
       }
@@ -4742,10 +4806,7 @@
         for (const msg of out?.peer_replies ?? []) appendMessageIfNew(msg);
         showBusyPeers(busyPeers.filter((id) => !out?.peer_replies?.some((msg) => msg.sender_id === id)));
       }
-      if (continuing) {
-        const relaySeqs = (out?.peer_replies ?? []).map((m) => m?.seq).filter((seq) => typeof seq === "number");
-        refreshUsageForCompletionSeqs(channel_id, relaySeqs, relaySeqs.length === 0);
-      }
+      if (continuing) refreshUsageFromOutput(channel_id, out);
     } catch {
       if (state.activeChannelId === channel_id) {
         dom.compileInfo.textContent = t("bots.relayActionFailed", "릴레이 상태를 바꾸지 못했습니다. 다시 시도하세요.");
@@ -4885,10 +4946,9 @@
   function restoreFailedDraft() {
     if (!state.activeBotId || composerHasDraftContent()) return;
     const key = failedDraftKey(state.activeChannelId, state.activeBotId);
-    if (!state.failedDrafts.has(key)) return;
     const draft = state.failedDrafts.get(key);
-    state.failedDrafts.delete(key);
     if (!draft) return;
+    state.failedDrafts.delete(key);
     dom.composerInput.value = draft.text ?? "";
     if (Array.isArray(draft.attachments) && draft.attachments.length) {
       state.composerAttachments = [...draft.attachments];
@@ -6019,11 +6079,16 @@
         if (ev.kind === "turn_failed" && ev.channel_id) {
           const triggerSeq = ev.trigger_seq ?? ev.message?.reply_to_seq ?? null;
           if (triggerSeq != null) {
+            const prevFail = state.failedTurnsByChannel.get(ev.channel_id);
+            const cachedOriginal = prevFail && prevFail.channelId === ev.channel_id && prevFail.triggerSeq === triggerSeq
+              ? prevFail.originalText
+              : null;
             state.failedTurnsByChannel.set(ev.channel_id, {
               channelId: ev.channel_id,
               botId: ev.bot_id || ev.message?.sender_id || null,
               errorKind: ev.error_kind || ev.message?.error_kind || "execution_failed",
               triggerSeq,
+              originalText: findHumanMessageTextForSeq(ev.channel_id, triggerSeq) ?? cachedOriginal ?? null,
               message: ev.message || null,
             });
             if (ev.channel_id === state.activeChannelId) failedStripChanged = true;
@@ -6440,14 +6505,7 @@
           showBusyPeers(peers.filter((peer) => busyAtStart.has(peer) || isBotBusy(peer)).map((peer) => peer.id));
         }
         renderStageBanner();
-        if (state.activeChannelId === targetChannelId) {
-          const replySeq = out?.bot_message?.seq;
-          refreshUsageForCompletionSeqs(
-            targetChannelId,
-            typeof replySeq === "number" ? [replySeq] : [],
-            typeof replySeq !== "number",
-          );
-        }
+        refreshUsageFromOutput(targetChannelId, out);
       } catch (err) {
         if (state.composerMoodOwners.get(bot.id) === turn) {
           handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: bot.id, mood: "idle" });
@@ -6473,23 +6531,20 @@
               botId: bot.id,
               errorKind: turn.failedDelta?.errorKind ?? inferErrorKind(err),
               triggerSeq: persistedSeq,
-              originalText: fromOverride ? null : (rawDraft || null),
+              originalText: fromOverride ? null : (sendText || null),
             });
-            if (state.activeChannelId === targetChannelId) renderFailedTurnStrip();
-          } else {
-            if (state.activeChannelId === targetChannelId) renderFailedTurnStrip();
-            if (!fromOverride && !deletedChannelIds.has(targetChannelId)) {
-              state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), {
-                text: rawDraft,
-                attachments: [...savedAttachments],
-                vaultNotes: [...savedVaultNotes],
-              });
-              if (isActiveTarget() && !composerHasDraftContent()) {
-                restoreFailedDraft();
-                syncSendButtonState();
-              }
+          } else if (!fromOverride && !deletedChannelIds.has(targetChannelId)) {
+            state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), {
+              text: rawDraft,
+              attachments: [...savedAttachments],
+              vaultNotes: [...savedVaultNotes],
+            });
+            if (isActiveTarget() && !composerHasDraftContent()) {
+              restoreFailedDraft();
+              syncSendButtonState();
             }
           }
+          if (state.activeChannelId === targetChannelId) renderFailedTurnStrip();
         }
       } finally {
         endBotStream(targetChannelId, bot.id);
