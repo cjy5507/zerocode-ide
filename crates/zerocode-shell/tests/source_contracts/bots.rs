@@ -2160,13 +2160,15 @@ fn bots_v3_phase1_acp_agy_stream_and_usage_contracts() {
     );
 
     let agent_shipped = shipped_source(CORE_AGENT);
-    let allowlist = block_after(&agent_shipped, "pub fn acp_bot_wire_road(");
+    let allowlist = block_after(&agent_shipped, "const ACP_BOT_ALLOWLIST:");
+    let wire_road = block_after(&agent_shipped, "pub fn acp_bot_wire_road(");
     assert!(
         allowlist.contains("\"opencode\"")
             && allowlist.contains("\"goose\"")
             && allowlist.contains("\"gemini\"")
-            && !allowlist.contains("\"antigravity\""),
-        "acp_bot_wire_road must allowlist opencode, goose, gemini and exclude antigravity"
+            && !allowlist.contains("\"antigravity\"")
+            && wire_road.contains("ACP_BOT_ALLOWLIST"),
+        "acp_bot_wire_road must allowlist opencode, goose, gemini via ACP_BOT_ALLOWLIST and exclude antigravity"
     );
 
     let wire_shipped = shipped_source(WIRE_RUNTIME);

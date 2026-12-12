@@ -497,10 +497,10 @@ impl ResponsesDecoder {
     }
 
     /// Flush any trailing SSE frame buffered without a final blank line on EOF.
-    pub(super) fn finish(&mut self) -> Result<(Vec<StreamEvent>, Option<ApiError>), ApiError> {
+    pub(super) fn finish(&mut self) -> (Vec<StreamEvent>, Option<ApiError>) {
         match self.parser.flush() {
-            Some(value) => Ok(self.ingest_values(vec![value])),
-            None => Ok((Vec::new(), None)),
+            Some(value) => self.ingest_values(vec![value]),
+            None => (Vec::new(), None),
         }
     }
 }
@@ -516,12 +516,13 @@ mod tests {
             OpenAiCompatConfig::openai(),
             "https://api.openai.com/v1",
         );
-        let chunk = br#"data: {"type":"response.output_text.delta","delta":"tail"}"#;
+        let chunk =
+            br#"data: {"type":"response.output_text.delta","output_index":0,"delta":"tail"}"#;
         let (pushed, err) = decoder.push(chunk).expect("push");
         assert!(pushed.is_empty());
         assert!(err.is_none());
 
-        let (flushed, err) = decoder.finish().expect("finish");
+        let (flushed, err) = decoder.finish();
         assert!(err.is_none());
         assert!(
             flushed.iter().any(|ev| matches!(

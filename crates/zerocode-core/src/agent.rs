@@ -2719,7 +2719,7 @@ const ACP_BOT_ALLOWLIST: &[AcpBotAllowEntry] = &[
 ];
 
 /// Verified ACP stdio launch roads for allowlisted CLIs supported as Bots.
-/// Never accepts arbitrary shell commands outside [`ACP_BOT_ALLOWLIST`].
+/// Never accepts arbitrary shell commands outside `ACP_BOT_ALLOWLIST`.
 #[must_use]
 pub fn acp_bot_wire_road(agent_id: &str) -> Option<WireRoad> {
     ACP_BOT_ALLOWLIST

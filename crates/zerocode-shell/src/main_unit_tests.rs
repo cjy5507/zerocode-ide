@@ -42059,8 +42059,8 @@ mod bots_shared_context {
     #[test]
     fn providers_report_their_wire_capabilities() {
         let providers = collect_providers();
-        let [codex, claude, antigravity, endpoint] = providers.as_slice() else {
-            panic!("expected the four runnable providers")
+        let [codex, claude, antigravity, acp, endpoint] = providers.as_slice() else {
+            panic!("expected the five runnable providers")
         };
         assert_eq!(codex.provider, BotProvider::Codex);
         assert_eq!(codex.wire_kind, BotWireKind::AppServer);
@@ -42070,6 +42070,9 @@ mod bots_shared_context {
         assert!(claude.supports_effort && !claude.supports_multiplexing);
         assert_eq!(antigravity.provider, BotProvider::Antigravity);
         assert!(antigravity.supports_effort && antigravity.requires_slot_serialization);
+        assert_eq!(acp.provider, BotProvider::Acp);
+        assert_eq!(acp.wire_kind, BotWireKind::Acp);
+        assert!(!acp.supports_effort && !acp.reports_system_login);
         // An endpoint bot has no account, no login to report and no effort to
         // pick; each of its turns is a process of its own.
         assert_eq!(endpoint.provider, BotProvider::ZoEndpoint);
@@ -42129,8 +42132,11 @@ mod bots_shared_context {
                 .iter()
                 .filter(|row| row.provider == meta.provider)
                 .collect();
-            if meta.provider.uses_custom_endpoint() {
-                assert!(rows.is_empty(), "an endpoint bot has no account row");
+            if meta.provider.uses_custom_endpoint() || meta.provider == BotProvider::Acp {
+                assert!(
+                    rows.is_empty(),
+                    "an endpoint or ACP bot has no ZeroCode-managed account row"
+                );
                 assert!(!meta.reports_system_login);
                 continue;
             }
@@ -42740,7 +42746,12 @@ mod bots_providers {
                 (AgentKind::Grok.slug(), true)
             ]
         );
-        assert!(rows.iter().all(|row| !row.runnable_as_bot));
+        assert!(
+            rows.iter().all(|row| {
+                row.runnable_as_bot == zerocode_core::agent::acp_bot_wire_road(&row.id).is_some()
+            }),
+            "only allowlisted ACP CLIs report runnable_as_bot"
+        );
     }
 
     /// What the IDE saved: a key-signed connection with its key, a local server with none, one whose key is not
@@ -44808,7 +44819,7 @@ mod scm_git_blame_tests {
 
         let resolved =
             resolve_bot_approval_remote_in(&rt, "appr-remote-1", "allow_once").expect("allow_once");
-        assert_eq!(resolved.status, "allow");
+        assert_eq!(resolved.status, "allowed");
 
         let card2 = BotApproval {
             id: "appr-remote-2".to_string(),
@@ -44824,7 +44835,7 @@ mod scm_git_blame_tests {
         let _waiter2 = rt.register_approval_waiter(card2);
         let denied = resolve_bot_approval_remote_in(&rt, "appr-remote-2", "reject_once")
             .expect("reject_once");
-        assert_eq!(denied.status, "deny");
+        assert_eq!(denied.status, "denied");
     }
 
     #[test]

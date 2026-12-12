@@ -1301,7 +1301,7 @@ impl StreamDecoder {
         match self {
             Self::Chat(chat) => chat.state.finish(),
             Self::Responses(responses) => {
-                let (events, failure) = responses.finish()?;
+                let (events, failure) = responses.finish();
                 if let Some(error) = failure {
                     return Err(error);
                 }
