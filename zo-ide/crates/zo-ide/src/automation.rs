@@ -294,53 +294,38 @@ mod tests {
 
     #[test]
     fn invocation_budget_limits_still_block_after_exceeding_max() {
-        let mut turn_limited = Invocation {
-            max_turns: Some(2),
-            ..Default::default()
-        };
-        let over_turns = summary_with_budget(3, 10, None);
-        let turn_err = record_and_observe(&mut turn_limited, &over_turns)
-            .expect_err("exceeding max_turns fails");
-        assert_eq!(
-            turn_err,
-            TurnAborted::Failed("invocation turn budget exhausted".to_string())
-        );
-        assert_eq!(
-            turn_limited.failure.as_deref(),
-            Some("invocation turn budget exhausted")
-        );
-        assert_eq!(
-            turn_limited.blocked.as_deref(),
-            Some("invocation turn budget exhausted")
-        );
-        assert_eq!(
-            turn_limited.check_remaining(),
-            Err("invocation turn budget exhausted".to_string())
-        );
-
-        let mut token_limited = Invocation {
-            max_output_tokens: Some(10),
-            ..Default::default()
-        };
-        let over_tokens = summary_with_budget(1, 15, None);
-        let token_err = record_and_observe(&mut token_limited, &over_tokens)
-            .expect_err("exceeding max_output_tokens fails");
-        assert_eq!(
-            token_err,
-            TurnAborted::Failed("invocation output-token budget exhausted".to_string())
-        );
-        assert_eq!(
-            token_limited.failure.as_deref(),
-            Some("invocation output-token budget exhausted")
-        );
-        assert_eq!(
-            token_limited.blocked.as_deref(),
-            Some("invocation output-token budget exhausted")
-        );
-        assert_eq!(
-            token_limited.check_remaining(),
-            Err("invocation output-token budget exhausted".to_string())
-        );
+        let cases = [
+            (
+                "max_turns",
+                Invocation {
+                    max_turns: Some(2),
+                    ..Default::default()
+                },
+                summary_with_budget(3, 10, None),
+                "invocation turn budget exhausted",
+            ),
+            (
+                "max_output_tokens",
+                Invocation {
+                    max_output_tokens: Some(10),
+                    ..Default::default()
+                },
+                summary_with_budget(1, 15, None),
+                "invocation output-token budget exhausted",
+            ),
+        ];
+        for (label, mut invocation, summary, expected) in cases {
+            let err = record_and_observe(&mut invocation, &summary)
+                .expect_err("exceeding invocation limit fails");
+            assert_eq!(err, TurnAborted::Failed(expected.to_string()), "{label}");
+            assert_eq!(invocation.failure.as_deref(), Some(expected), "{label}");
+            assert_eq!(invocation.blocked.as_deref(), Some(expected), "{label}");
+            assert_eq!(
+                invocation.check_remaining(),
+                Err(expected.to_string()),
+                "{label}"
+            );
+        }
     }
 
     #[test]
