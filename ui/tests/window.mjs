@@ -3645,6 +3645,40 @@ ok(
     picker.room >= 20 && picker.rowDrawsOne === false,
   JSON.stringify(picker),
 );
+await page.waitForFunction(
+  () => document.querySelectorAll("#app-custom-theme option").length >= 3,
+);
+await page.selectOption("#app-custom-theme", "solarized-light");
+const lightCustom = await page.evaluate(() => ({
+  dataTheme: document.documentElement.dataset.theme ?? null,
+  surfaceDeck: document.documentElement.style.getPropertyValue("--surface-deck"),
+  inkChalk: document.documentElement.style.getPropertyValue("--ink-chalk"),
+}));
+ok(
+  "selecting a light custom IDE theme applies its appearance and CSS tokens",
+  lightCustom.dataTheme === "light" &&
+    lightCustom.surfaceDeck === "#fdf6e3" &&
+    lightCustom.inkChalk === "#073642",
+  JSON.stringify(lightCustom),
+);
+await page.selectOption("#app-custom-theme", "");
+const clearedCustom = await page.evaluate(() => ({
+  dataTheme: document.documentElement.dataset.theme ?? null,
+  surfaceDeck: document.documentElement.style.getPropertyValue("--surface-deck"),
+  inkChalk: document.documentElement.style.getPropertyValue("--ink-chalk"),
+  writes: window.__IDE_THEME_WRITES__,
+}));
+ok(
+  "clearing the custom IDE theme removes inline tokens and restores base theme",
+  clearedCustom.dataTheme === null &&
+    clearedCustom.surfaceDeck === "" &&
+    clearedCustom.inkChalk === "" &&
+    JSON.stringify(clearedCustom.writes) === JSON.stringify([
+      { themeId: "solarized-light" },
+      { themeId: null },
+    ]),
+  JSON.stringify(clearedCustom),
+);
 await page.evaluate(() => setSettingsOpen(false));
 
 

@@ -2143,6 +2143,38 @@ const stubBackend = ({ boot, pollers }) => {
       window.__UI_ZOOM_APPLIES__.push(JSON.parse(JSON.stringify(args)));
       return null;
     },
+    list_ide_themes: () => window.__IDE_THEMES__ ?? {
+      themes: [
+        {
+          id: "tokyo-night",
+          name: "Tokyo Night",
+          appearance: "dark",
+          author: "ZeroCode",
+          source: "builtin",
+          tokens: {
+            "--surface-deck": "#1a1b26",
+            "--ink-chalk": "#c0caf5",
+          },
+        },
+        {
+          id: "solarized-light",
+          name: "Solarized Light",
+          appearance: "light",
+          author: "ZeroCode",
+          source: "builtin",
+          tokens: {
+            "--surface-deck": "#fdf6e3",
+            "--ink-chalk": "#073642",
+          },
+        },
+      ],
+      warnings: [],
+    },
+    set_ide_theme: (args) => {
+      window.__IDE_THEME_WRITES__ = window.__IDE_THEME_WRITES__ ?? [];
+      window.__IDE_THEME_WRITES__.push(JSON.parse(JSON.stringify(args)));
+      return null;
+    },
     sessions: () => [],
     // A fresh id per shell, the way the backend hands them out. A constant
     // was enough while a terminal tab was one shell; a tab that can be split

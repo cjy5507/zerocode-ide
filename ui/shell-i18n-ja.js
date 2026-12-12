@@ -7340,6 +7340,8 @@ registerI18nCatalog("ja", {
     "settings.appearance.theme.system": "システム設定",
     "settings.appearance.theme.dark": "ダーク",
     "settings.appearance.theme.light": "ライト",
+    "settings.appearance.customTheme.title": "カラーテーマ",
+    "settings.appearance.customTheme.default": "デフォルト",
     "view.sidebarResize": "スレッドパネルの幅",
     "view.asideResize": "ファイルパネルの幅",
     "settings.laneDigits": "レーン 1–9 へ移動",

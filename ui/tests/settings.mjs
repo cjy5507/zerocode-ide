@@ -856,8 +856,36 @@ function scmTreeRows(area, paths, folded) {
   return rows;
 }
 
+const IDE_THEME_CATALOG = Object.freeze({
+  themes: [
+    {
+      id: "tokyo-night",
+      name: "Tokyo Night",
+      appearance: "dark",
+      author: "ZeroCode",
+      source: "builtin",
+      tokens: {
+        "--surface-deck": "#1a1b26",
+        "--ink-chalk": "#c0caf5",
+      },
+    },
+    {
+      id: "solarized-light",
+      name: "Solarized Light",
+      appearance: "light",
+      author: "ZeroCode",
+      source: "builtin",
+      tokens: {
+        "--surface-deck": "#fdf6e3",
+        "--ink-chalk": "#073642",
+      },
+    },
+  ],
+  warnings: [],
+});
+
 const SETTINGS_MUTATION_COMMANDS = new Set([
-  "set_crash_watchdog", "set_theme", "set_locale", "set_ui_zoom", "set_app_font_family", "set_chat_font_size", "set_chat_wide_blocks", "set_chat_list_sidebar", "set_show_titlebar_app_name", "set_show_menu_bar_icon", "set_minimize_to_tray_on_close", "set_compact_worktree_cards", "set_show_git_ignored_files", "set_source_control_group_order", "set_source_control_compare_base", "set_refresh_local_base_ref_on_worktree_create", "patch_left_sidebar_appearance", "set_status_bar_item", "set_usage_percentage_display", "set_status_bar_usage_mode", "set_usage_analytics_enabled", "set_source_control_view_mode", "set_terminal_command", "set_setup_script_launch_mode", "set_terminal_shortcut_policy", "set_terminal_prefs",
+  "set_crash_watchdog", "set_theme", "set_ide_theme", "set_locale", "set_ui_zoom", "set_app_font_family", "set_chat_font_size", "set_chat_wide_blocks", "set_chat_list_sidebar", "set_show_titlebar_app_name", "set_show_menu_bar_icon", "set_minimize_to_tray_on_close", "set_compact_worktree_cards", "set_show_git_ignored_files", "set_source_control_group_order", "set_source_control_compare_base", "set_refresh_local_base_ref_on_worktree_create", "patch_left_sidebar_appearance", "set_status_bar_item", "set_usage_percentage_display", "set_status_bar_usage_mode", "set_usage_analytics_enabled", "set_source_control_view_mode", "set_terminal_command", "set_setup_script_launch_mode", "set_terminal_shortcut_policy", "set_terminal_prefs",
   "patch_terminal_prefs", "patch_editing_prefs", "patch_update_prefs", "apply_ghostty_import", "set_panel_width",
   "set_notification_preference", "set_finish_notification_mode", "set_browser_home_page", "set_browser_search_engine",
   "patch_browser_link_routing", "patch_browser_user_agents", "set_browser_restore_tabs", "set_browser_default_zoom", "set_browser_open_tabs",
@@ -1252,6 +1280,18 @@ class StatefulBackend {
         this.settings.theme = args.code;
         keys = ["theme"];
         break;
+      case "set_ide_theme": {
+        const next = typeof args.themeId === "string" && args.themeId.trim()
+          ? args.themeId.trim()
+          : null;
+        if (next && !(this.ideThemes?.themes ?? IDE_THEME_CATALOG.themes).some((entry) => entry.id === next)) {
+          throw new Error(`unknown IDE theme: ${next}`);
+        }
+        if (next === null) delete this.settings.custom_theme;
+        else this.settings.custom_theme = next;
+        keys = ["custom_theme"];
+        break;
+      }
       case "set_locale":
         this.settings.locale = args.code;
         keys = ["locale"];
@@ -2669,6 +2709,7 @@ class StatefulBackend {
         return clone(this.integrationQueue);
       }
       case "worktree_prefs": return { branch_prefix: "none", custom_prefix: null };
+      case "list_ide_themes": return clone(this.ideThemes ?? IDE_THEME_CATALOG);
       // Which releases the catalog superseded, asked once as every window boots (t-46882): this
       // fixture's lineup supersedes none, so it answers with the real command's empty map.
       case "superseded_models": return {};

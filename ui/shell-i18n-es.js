@@ -7340,6 +7340,8 @@ registerI18nCatalog("es", {
     "settings.appearance.theme.system": "Ajuste del sistema",
     "settings.appearance.theme.dark": "Oscuro",
     "settings.appearance.theme.light": "Claro",
+    "settings.appearance.customTheme.title": "Tema de color",
+    "settings.appearance.customTheme.default": "Predeterminado",
     "view.sidebarResize": "Ancho del panel de hilos",
     "view.asideResize": "Ancho del panel de archivos",
     "settings.laneDigits": "Ir al lane 1–9",

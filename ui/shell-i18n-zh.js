@@ -7340,6 +7340,8 @@ registerI18nCatalog("zh", {
     "settings.appearance.theme.system": "跟随系统",
     "settings.appearance.theme.dark": "深色",
     "settings.appearance.theme.light": "浅色",
+    "settings.appearance.customTheme.title": "配色主题",
+    "settings.appearance.customTheme.default": "默认",
     "view.sidebarResize": "会话面板宽度",
     "view.asideResize": "文件面板宽度",
     "settings.laneDigits": "跳转到通道 1–9",
