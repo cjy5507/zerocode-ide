@@ -393,39 +393,32 @@ pub(crate) fn stage_dropped_files_in(
     Ok(staged)
 }
 
+pub(crate) fn is_relative_normal_path(path: &str) -> bool {
+    if path.is_empty() || path.trim() != path || path.contains('\0') {
+        return false;
+    }
+    #[cfg(not(windows))]
+    if path.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(path).components();
+    matches!(comps.next(), Some(Component::Normal(_)))
+        && comps.all(|c| matches!(c, Component::Normal(_)))
+}
+
 pub(crate) fn resolve_channel_attachment_path(
     config_root: &Path,
     channel_id: &str,
     rel_path: &str,
 ) -> Result<PathBuf, String> {
-    let trimmed = rel_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\\') {
-        return Err("invalid_attachment_path".to_string());
-    }
-    let rel = Path::new(trimmed);
-    if rel.is_absolute() {
-        return Err("invalid_attachment_path".to_string());
-    }
-    let mut normal_count = 0usize;
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(_) => normal_count += 1,
-            Component::CurDir
-            | Component::ParentDir
-            | Component::RootDir
-            | Component::Prefix(_) => {
-                return Err("invalid_attachment_path".to_string());
-            }
-        }
-    }
-    if normal_count == 0 {
+    if rel_path.contains('\\') || !is_relative_normal_path(rel_path) {
         return Err("invalid_attachment_path".to_string());
     }
 
     let dir = channel_attachments_dir(config_root, channel_id)?;
     let canon_dir = fs::canonicalize(&dir).map_err(|_| "attachment_not_found".to_string())?;
-    let canon_target =
-        fs::canonicalize(canon_dir.join(rel)).map_err(|_| "attachment_not_found".to_string())?;
+    let canon_target = fs::canonicalize(canon_dir.join(rel_path))
+        .map_err(|_| "attachment_not_found".to_string())?;
     if !canon_target.starts_with(&canon_dir) {
         return Err("invalid_attachment_path".to_string());
     }
