@@ -12944,6 +12944,73 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_text_buffer_clears_at_turn_boundary_without_merging_across_turns() {
+        let assistant_entries = |ui: &super::Ui| -> Vec<String> {
+            ui.transcript_items
+                .iter()
+                .filter_map(|entry| match entry {
+                    transcript::Entry::Replay(ReplayItem::Assistant(text)) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let end_turn = |fixture: &mut StreamFixture| {
+            fixture.ui.close_segment();
+            fixture.ui.flush_transcript_reasoning();
+        };
+
+        // Interrupted before any completed answer.
+        let ids = BlockIdGen::default();
+        let mut before = StreamFixture::new(test_ui());
+        before.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: false });
+        end_turn(&mut before);
+        assert_eq!(before.ui.last_answer, "");
+        assert!(assistant_entries(&before.ui).is_empty());
+        let after_cut = before.full_rows();
+        assert!(after_cut.iter().any(|row| row.contains('가')), "{after_cut:#?}");
+
+        before.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "나".into(), done: true });
+        end_turn(&mut before);
+        assert_eq!(before.ui.last_answer, "나");
+        assert_eq!(assistant_entries(&before.ui), vec!["나"]);
+        let after_next = before.full_rows();
+        assert!(after_next.iter().any(|row| row.contains('가')), "{after_next:#?}");
+        assert!(after_next.iter().any(|row| row.contains('나')), "{after_next:#?}");
+
+        // Interrupted after a completed answer keeps the prior done result and screen output.
+        let mut after = StreamFixture::new(test_ui());
+        after.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "이전".into(), done: true });
+        end_turn(&mut after);
+        assert_eq!(after.ui.last_answer, "이전");
+
+        after.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: false });
+        end_turn(&mut after);
+        assert_eq!(after.ui.last_answer, "이전");
+        assert_eq!(assistant_entries(&after.ui), vec!["이전"]);
+
+        after.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "나".into(), done: true });
+        end_turn(&mut after);
+        assert_eq!(after.ui.last_answer, "나");
+        assert_eq!(assistant_entries(&after.ui), vec!["이전", "나"]);
+        let rows = after.full_rows();
+        assert!(rows.iter().any(|row| row.contains("이전")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains('가')), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains('나')), "{rows:#?}");
+
+        // Interrupted split passport label does not leak into the next turn,
+        // and normal multi-chunk done:true within one turn still joins.
+        let label = runtime::REASONING_PASSPORT_LABEL;
+        let mut passport = StreamFixture::new(test_ui());
+        passport.ui.block(RenderBlock::TextDelta { id: ids.next(), text: label[..8].into(), done: false });
+        end_turn(&mut passport);
+        let multi = ids.next();
+        passport.ui.block(RenderBlock::TextDelta { id: multi, text: format!("{label}\n가"), done: false });
+        passport.ui.block(RenderBlock::TextDelta { id: multi, text: "나".into(), done: true });
+        end_turn(&mut passport);
+        assert_eq!(passport.ui.last_answer, "가나");
+    }
+
+    #[test]
     fn batched_hangul_markdown_newlines_and_empty_chunks_match_unbatched() {
         let ids = BlockIdGen::default();
         let id = ids.next();

@@ -678,3 +678,397 @@ async fn zo_without_permission_mode_flag_defaults_to_read_only() {
         "explicit --permission-mode danger-full-access must still grant full access, got: {full_line}"
     );
 }
+
+#[cfg(unix)]
+fn append_sse_event(buf: &mut String, event: &str, payload: &Value) {
+    use std::fmt::Write as _;
+    writeln!(buf, "event: {event}").unwrap();
+    writeln!(buf, "data: {payload}").unwrap();
+    buf.push('\n');
+}
+
+#[cfg(unix)]
+fn preamble_and_held_bash_sse(preamble: &str, started: &Path, release: &Path) -> String {
+    let command = format!(
+        "touch '{}' && i=0; while [ ! -e '{}' ] && [ \"$i\" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done; printf 'held done'",
+        started.display(),
+        release.display()
+    );
+    let input = json!({"command": command, "timeout": 120_000}).to_string();
+    let mut body = String::new();
+    append_sse_event(
+        &mut body,
+        "message_start",
+        &json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_cancel_preamble",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "claude-sonnet-4-6",
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": 12, "output_tokens": 0}
+            }
+        }),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_start",
+        &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_delta",
+        &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": preamble}}),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_stop",
+        &json!({"type": "content_block_stop", "index": 0}),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_start",
+        &json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_cancel_bash", "name": "bash", "input": {}}}),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_delta",
+        &json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": input}}),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_stop",
+        &json!({"type": "content_block_stop", "index": 1}),
+    );
+    append_sse_event(
+        &mut body,
+        "message_delta",
+        &json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"input_tokens": 12, "output_tokens": 4}}),
+    );
+    append_sse_event(&mut body, "message_stop", &json!({"type": "message_stop"}));
+    body
+}
+
+#[cfg(unix)]
+fn plain_text_sse(message_id: &str, text: &str) -> String {
+    let mut body = String::new();
+    append_sse_event(
+        &mut body,
+        "message_start",
+        &json!({
+            "type": "message_start",
+            "message": {
+                "id": message_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "claude-sonnet-4-6",
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": 12, "output_tokens": 0}
+            }
+        }),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_start",
+        &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_delta",
+        &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_stop",
+        &json!({"type": "content_block_stop", "index": 0}),
+    );
+    append_sse_event(
+        &mut body,
+        "message_delta",
+        &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"input_tokens": 12, "output_tokens": 8}}),
+    );
+    append_sse_event(&mut body, "message_stop", &json!({"type": "message_stop"}));
+    body
+}
+
+#[cfg(unix)]
+async fn read_request_body(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buffer = Vec::new();
+    let header_end = loop {
+        let mut chunk = [0_u8; 1024];
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buffer[..header_end]);
+    let content_length = headers
+        .split("\r\n")
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = buffer[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let mut chunk = vec![0_u8; content_length - body.len()];
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    Some(String::from_utf8_lossy(&body).into_owned())
+}
+
+#[cfg(unix)]
+async fn spawn_cancel_sse_server(
+    responses: Vec<String>,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured = std::sync::Arc::clone(&requests);
+    let responses = std::sync::Arc::new(responses);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let captured = std::sync::Arc::clone(&captured);
+            let responses = std::sync::Arc::clone(&responses);
+            tokio::spawn(async move {
+                let Some(body) = read_request_body(&mut stream).await else {
+                    return;
+                };
+                let index = {
+                    let mut list = captured.lock().await;
+                    let idx = list.len();
+                    list.push(body);
+                    idx
+                };
+                let sse = responses
+                    .get(index)
+                    .or_else(|| responses.last())
+                    .map_or("", String::as_str);
+                let frame = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(frame.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (address, requests, handle)
+}
+
+#[cfg(unix)]
+async fn wait_for_marker(path: &Path) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("bash tool did not start before timeout");
+}
+
+#[cfg(unix)]
+fn send_sigint(child: &tokio::process::Child) {
+    let raw = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), nix::sys::signal::Signal::SIGINT)
+        .expect("send SIGINT to child");
+}
+
+#[cfg(unix)]
+fn spawn_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+) -> tokio::task::JoinHandle<Vec<u8>> {
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).await.unwrap();
+        buf
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_one_shot_cancel_after_preamble_fails_and_preserves_last_message() {
+    let f = Fixture::new();
+    let schema = f.cwd.join("schema.json");
+    let output = f.cwd.join("answer.json");
+    let started = f.root.path().join("bash-started");
+    let release = f.root.path().join("bash-release");
+    fs::write(
+        &schema,
+        json!({"type": "object", "properties": {"count": {"type": "integer"}}, "required": ["count"]}).to_string(),
+    )
+    .unwrap();
+    fs::write(&output, "prior").unwrap();
+
+    let (address, requests, server) = spawn_cancel_sse_server(vec![
+        preamble_and_held_bash_sse("작업 안내", &started, &release),
+        plain_text_sse("msg_unreachable", r#"{"count":2}"#),
+    ])
+    .await;
+
+    let args = [
+        "--json", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access",
+        "--output-schema", schema.to_str().unwrap(), "--last-message", output.to_str().unwrap(),
+        "run bash then return json",
+    ];
+    let mut command = f.command(&args, None);
+    command.env("ANTHROPIC_API_KEY", "test-dummy-key").env("ANTHROPIC_BASE_URL", format!("http://{address}"));
+    let mut child = command.spawn().unwrap();
+    drop(child.stdin.take());
+    let stdout_task = spawn_drain(child.stdout.take().unwrap());
+    let stderr_task = spawn_drain(child.stderr.take().unwrap());
+
+    wait_for_marker(&started).await;
+    send_sigint(&child);
+
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("CLI did not exit after SIGINT")
+        .unwrap();
+    let _ = fs::write(&release, b"");
+    server.abort();
+    let stdout_text = String::from_utf8_lossy(&stdout_task.await.unwrap()).into_owned();
+    let stderr_text = String::from_utf8_lossy(&stderr_task.await.unwrap()).into_owned();
+    let parsed: Vec<Value> = stdout_text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+
+    assert!(!status.success(), "cancelled one-shot --json must fail:\n{stdout_text}\n{stderr_text}");
+    assert_eq!(fs::read_to_string(&output).unwrap(), "prior");
+    assert!(
+        parsed.iter().any(|event| {
+            event["type"] == "result" && event["status"] == "failed" && event["output_validated"] == false
+        }),
+        "expected failed result with output_validated=false: {parsed:#?}"
+    );
+    assert!(
+        !parsed.iter().any(|event| event["type"] == "result" && event["status"] == "succeeded"),
+        "cancelled one-shot must never emit succeeded: {parsed:#?}"
+    );
+    assert_eq!(requests.lock().await.len(), 1);
+}
+
+#[cfg(unix)]
+async fn wait_for_idle_model_reply(
+    input: &mut tokio::process::ChildStdin,
+    output_lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    seen: &mut Vec<Value>,
+) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        input.write_all(b"/model\n").await.unwrap();
+        input.flush().await.unwrap();
+        loop {
+            let line = output_lines
+                .next_line()
+                .await
+                .unwrap()
+                .expect("persistent session must not exit on turn cancel");
+            let event: Value = serde_json::from_str(&line).unwrap();
+            let text = event["text"].as_str().unwrap_or("");
+            let busy = event["type"] == "system" && text.contains("턴이 끝난 뒤");
+            let idle = event["type"] == "system" && text.contains("model ");
+            seen.push(event);
+            if busy {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                input.write_all(b"/model\n").await.unwrap();
+                input.flush().await.unwrap();
+            }
+            if idle {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("persistent session did not return to idle after cancel");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_json_session_survives_cancel_and_answers_next_prompt() {
+    use tokio::io::AsyncBufReadExt;
+
+    let f = Fixture::new();
+    let output = f.cwd.join("answer.json");
+    let started = f.root.path().join("bash-started");
+    let release = f.root.path().join("bash-release");
+    fs::write(&output, "prior").unwrap();
+
+    let (address, requests, server) = spawn_cancel_sse_server(vec![
+        preamble_and_held_bash_sse("작업 안내", &started, &release),
+        plain_text_sse("msg_after_cancel", "새 답"),
+    ])
+    .await;
+
+    let args = [
+        "--json", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access",
+        "--last-message", output.to_str().unwrap(),
+    ];
+    let mut command = f.command(&args, None);
+    command.env("ANTHROPIC_API_KEY", "test-dummy-key").env("ANTHROPIC_BASE_URL", format!("http://{address}"));
+    let mut child = command.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output_lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let stderr_task = spawn_drain(child.stderr.take().unwrap());
+
+    input.write_all(b"first prompt before cancel\n").await.unwrap();
+    input.flush().await.unwrap();
+    wait_for_marker(&started).await;
+    send_sigint(&child);
+
+    let mut seen = Vec::new();
+    wait_for_idle_model_reply(&mut input, &mut output_lines, &mut seen).await;
+
+    input.write_all(b"second prompt after cancel\n").await.unwrap();
+    input.flush().await.unwrap();
+    drop(input);
+
+    while let Some(line) = tokio::time::timeout(Duration::from_secs(20), output_lines.next_line())
+        .await
+        .expect("second prompt timed out")
+        .unwrap()
+    {
+        seen.push(serde_json::from_str(&line).unwrap());
+    }
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("CLI did not exit after EOF")
+        .unwrap();
+    let _ = fs::write(&release, b"");
+    server.abort();
+    let _ = stderr_task.await;
+
+    assert!(status.success(), "follow-up prompt should succeed: {seen:#?}");
+    assert_eq!(fs::read_to_string(&output).unwrap(), "새 답");
+    assert!(
+        seen.iter().any(|event| event["type"] == "assistant" && event["text"] == "새 답"),
+        "expected clean follow-up assistant answer: {seen:#?}"
+    );
+    assert!(
+        seen.iter().any(|event| event["type"] == "result" && event["status"] == "succeeded"),
+        "expected succeeded result after recovery: {seen:#?}"
+    );
+    let bodies = requests.lock().await;
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[1].contains("second prompt after cancel"));
+}
