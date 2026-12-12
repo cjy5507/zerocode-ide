@@ -1379,17 +1379,23 @@
     const items = [];
     const baseIndent = block.length - block.trimStart().length;
     let listed = false;
+    let blanks = "";
     for (const line of block.split("\n")) {
       const content = line.trimStart();
+      if (!content) {
+        blanks += `\n${line}`;
+        continue;
+      }
       const indent = line.length - content.length;
       if (indent === baseIndent && ITEM_MARKER.test(content)) {
         listed = true;
         items.push(content.replace(ITEM_MARKER, ""));
-      } else if (items.length && (listed || !content || indent > baseIndent)) {
-        items[items.length - 1] += `\n${line}`;
+      } else if (items.length && (listed || indent > baseIndent)) {
+        items[items.length - 1] += `${blanks}\n${line}`;
       } else {
         items.push(content);
       }
+      blanks = "";
     }
     return items.length === 1 && EMPTY_ITEM.test(items[0]) ? [] : items;
   }
@@ -2870,7 +2876,15 @@
       for (const s of snap.streams) {
         if (!s?.bot_id || (s.channel_id && s.channel_id !== channelId) || request.updatedBots.has(s.bot_id)) continue;
         const key = streamKey(channelId, s.bot_id);
-        // The runtime omits cancelled calls. A snapshot requested after Stop can contain a new routine.
+        if (s.stopping) {
+          if (!matchesTurnChannel(s.bot_id, channelId)) continue;
+          state.moods[s.bot_id] = "working";
+          state.turnChannels.set(s.bot_id, channelId);
+          state.cancelledStreams.add(key);
+          state.stoppingBots.add(s.bot_id);
+          continue;
+        }
+        // A snapshot requested after Stop can contain a new routine.
         if (state.cancelledStreams.delete(key)) state.stoppingBots.delete(s.bot_id);
         if (s.mood) {
           state.moods[s.bot_id] = s.mood;
@@ -4300,9 +4314,12 @@
           : turnStoppedNote(bot);
         if (roomWide) {
           if (plan) state.stoppedPlans.set(channelId, plan.seq);
-          state.stoppingBots.delete(bot.id);
+          if (matchesTurnChannel(bot.id, channelId)) state.stoppingBots.delete(bot.id);
           for (const member of [bot, ...roomMembers(channelId), ...activeTurnBotsInChannel(channelId)]) {
             state.cancelledStreams.add(streamKey(channelId, member.id));
+            if (member.binding?.provider === "antigravity" && isBotRunningInChannel(member, channelId)) {
+              state.stoppingBots.add(member.id);
+            }
           }
           for (const [key] of channelStreamEntries(channelId)) state.cancelledStreams.add(key);
           state.discussionProgressByChannel.delete(channelId);
@@ -6230,6 +6247,9 @@
   }
 
   function isFreshStreamStart(ev) {
+    // A late thinking update from a still-running Antigravity call isn't a new routine.
+    if (state.stoppingBots.has(ev.bot_id)
+      && state.registry.bots.some((bot) => bot.id === ev.bot_id && bot.binding?.provider === "antigravity")) return false;
     return !ev.live_text && (!ev.activity || ev.activity === "thinking");
   }
 

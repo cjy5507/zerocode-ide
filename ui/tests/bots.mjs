@@ -1414,6 +1414,50 @@ async function checkRoomActivity(page, baseUrl) {
     expect(await stopped() && await page.evaluate(() => document.getElementById("btn-stop-turn").hidden), "an authoritative idle snapshot clears the last Stop");
   }, "&delegation");
 
+  await stageB2Case(page, baseUrl, "Antigravity stays busy without a reply across focus and room changes until finish", async () => {
+    const stream = { channel_id: "ch-main", bot_id: "bot-research", mood: "working" };
+    const stopping = { channel_id: "ch-main", streams: [{ ...stream, stopping: true }], background_active: true };
+    const stop = page.locator("#btn-stop-turn");
+    const mood = page.locator('[data-bot-id="bot-research"] [data-mood]');
+    const banner = page.locator("#live-stream-banner");
+    const expectStopping = async (when) => {
+      expect(await mood.getAttribute("data-mood") === "working" && await stop.isVisible() && await stop.isDisabled()
+        && await stop.getAttribute("aria-busy") === "true", `Antigravity must stay working with Stop pending ${when}`);
+      expect(await streamIsGone(banner), `no cancelled text or activity may return ${when}`);
+    };
+    await snapshot({ streams: [{ ...stream, live_text: "이전 응답" }] });
+    await page.evaluate(() => { Object.assign(window.__TEST_STATE__, { pendingPeer: {}, antigravityStillRunning: true }); });
+    await stop.click();
+    await snapshot(stopping);
+    await page.evaluate((stream) => {
+      const tell = window.__TEST_STATE__.deltaListener;
+      tell({ ...stream, kind: "turn_streaming", activity: "thinking" });
+      tell({ ...stream, kind: "turn_streaming", live_text: "늦은 응답" });
+    }, stream);
+    await frames();
+    await expectStopping("after focus");
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    expect(await stop.isHidden(), "a different room must not own the pending Stop");
+    await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').click();
+    await frames();
+    await expectStopping("after switching back");
+    await page.evaluate((stream) => window.__TEST_STATE__.deltaListener({ ...stream, kind: "bot_mood", mood: "idle" }), stream);
+    await frames();
+    expect(await stop.isHidden() && await mood.getAttribute("data-mood") === "idle", "the real finish clears the pending Stop");
+    await snapshot({ streams: [{ ...stream, live_text: "새 응답" }] });
+    expect(await stop.isVisible() && await stop.isEnabled() && (await banner.textContent()).includes("새 응답"), "a new routine can start after finish");
+    await snapshot(stopping);
+    await expectStopping("when joining a cancellation");
+    await snapshot({ streams: [] });
+    expect(await stop.isHidden() && await mood.getAttribute("data-mood") === "idle", "an empty snapshot also clears the pending Stop");
+    await snapshot(stopping, true);
+    await page.evaluate((stream) => window.__TEST_STATE__.deltaListener({ ...stream, channel_id: "ch-design", kind: "turn_streaming", live_text: "새 작업" }), stream);
+    await frames();
+    await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+    await frames();
+    expect(await stop.isHidden() && await mood.getAttribute("data-mood") === "working", "a late stopping snapshot cannot reclaim the bot from another room");
+  }, "&delegation&past&antigravity-chair");
+
   await stageB2Case(page, baseUrl, "Codex status is separate from a live answer without redrawing other controls", async () => {
     const marker = '::browser-complete{title="Checked browser availability"}';
     const stream = async (text, bot = "bot-reviewer") => {
@@ -3166,6 +3210,8 @@ async function checkDelegation(page, baseUrl) {
 
   const nextCases = [
     ["flat bullets", "NEXT:\n- 일\n- 이\n- 삼", ["일", "이", "삼"]],
+    ["separated bullets", "NEXT:\n- A\n\n- B", ["A", "B"]],
+    ["separators and substeps", "NEXT:\n  - 일\n\n    - 하위\n  \n\n  - 일", ["일\n\n    - 하위", "일"]],
     ["repeated plain lines", "NEXT:\n확인\n저장\n확인", ["확인", "저장", "확인"]],
     ["indented bullets", "NEXT:\n  - 일\n  - 이\n  - 삼", ["일", "이", "삼"]],
     ["indented bullets with children", "NEXT:\n\n  - 일\n    - 하위\n      설명\n\n    이어서\n  - 이\n  - 이",
@@ -3340,6 +3386,7 @@ async function checkDelegation(page, baseUrl) {
     await stop.click();
     await page.waitForFunction(() => window.__TEST_STATE__.cancelCalls?.length === 1);
     await page.locator("#last-compile-info").filter({ hasText: "남은 분담 턴을 취소했습니다" }).waitFor();
+    expect(await stop.isVisible() && await stop.isDisabled(), "a running Antigravity call keeps Stop pending immediately after a room Stop");
     const info = (await page.locator("#last-compile-info").textContent()).trim();
     const chairMoodWhileRunning = await page.locator('.bots-item[aria-current="true"] [data-mood]').getAttribute("data-mood");
     expect(

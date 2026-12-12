@@ -426,6 +426,7 @@ pub(crate) struct BotActiveTurnSnapshot {
     pub(crate) bot_id: String,
     pub(crate) channel_id: String,
     pub(crate) mood: BotMood,
+    pub(crate) stopping: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) activity: Option<BotActivityKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1048,6 +1049,7 @@ impl BotsRuntime {
                 bot_id: bot_id.to_string(),
                 channel_id: channel_id.to_string(),
                 mood,
+                stopping: false,
                 activity: None,
                 activity_target: None,
                 live_text: None,
@@ -1096,12 +1098,23 @@ impl BotsRuntime {
             .filter(|turn| turn.channel_id == channel_id)
         {
             let key = (turn.channel_id.clone(), turn.bot_id.clone());
-            // A cancelled call can still hold its slot until the runner exits.
             if state
                 .turn_cancels
                 .get(&key)
                 .is_some_and(TurnCancel::is_cancelled)
             {
+                // Antigravity stays busy until finish_turn, but none of its output survives Stop.
+                if turn.antigravity {
+                    streams.push(BotActiveTurnSnapshot {
+                        bot_id: key.1,
+                        channel_id: key.0,
+                        mood: BotMood::Working,
+                        stopping: true,
+                        activity: None,
+                        activity_target: None,
+                        live_text: None,
+                    });
+                }
                 continue;
             }
             streams.push(match state.live_snapshots.get(&key) {
@@ -1114,6 +1127,7 @@ impl BotsRuntime {
                         .get(&turn.bot_id)
                         .copied()
                         .unwrap_or(BotMood::Working),
+                    stopping: false,
                     activity: Some(BotActivityKind::Thinking),
                     activity_target: None,
                     live_text: None,
@@ -1606,7 +1620,7 @@ impl BotsRuntime {
             let capacity = {
                 let state = self.lock_state();
                 if !state.locks.is_empty() {
-                    return;
+                    break;
                 }
                 worker_process_budget().saturating_sub(count_active_processes(&state.active_turns))
             };
@@ -1616,11 +1630,11 @@ impl BotsRuntime {
                     Some(DiscussionRole::Assigned { .. })
                 )
             {
-                return;
+                break;
             }
             let Ok(saved) = load_bots() else {
                 pending.hops.clear();
-                return;
+                break;
             };
             let mut accounts = HashSet::new();
             let mut providers = HashSet::new();
@@ -1641,7 +1655,7 @@ impl BotsRuntime {
                 candidates.push((bot, hop));
             }
             if candidates.len() < 2 {
-                return;
+                break;
             }
             // Acquire the real slots in plan order before starting any worker. A lost
             // race leaves the first unadmitted hop on the queue, without spending it.
@@ -1670,7 +1684,7 @@ impl BotsRuntime {
             }
             let spent = batch.len();
             if spent == 0 {
-                return;
+                break;
             }
             std::thread::scope(|scope| {
                 let saved = &saved;
@@ -1692,9 +1706,13 @@ impl BotsRuntime {
             pending.total_replies_used = pending.total_replies_used.saturating_add(spent as u64);
             pending.hops.drain(..spent);
             if spent < 2 {
-                return;
+                break;
             }
         }
+        // The workers save in completion order, not necessarily the order of the plan.
+        window
+            .research_replies
+            .sort_unstable_by_key(|line| line.seq);
     }
 
     pub(crate) fn run_relay_window(
@@ -6278,12 +6296,12 @@ mod tests {
                     response
                         .peer_replies
                         .iter()
-                        .map(|line| line.kind)
+                        .map(|line| (line.seq, line.kind))
                         .collect::<Vec<_>>(),
                     [
-                        ChannelMessageKind::TurnFailed,
-                        ChannelMessageKind::Bot,
-                        ChannelMessageKind::DelegationResult
+                        (PLAN_SEQ + 1, ChannelMessageKind::Bot),
+                        (PLAN_SEQ + 2, ChannelMessageKind::TurnFailed),
+                        (PLAN_SEQ + 3, ChannelMessageKind::DelegationResult)
                     ]
                 );
                 assert_eq!(guard_of(&rt).replies_used, 3);
@@ -7421,9 +7439,16 @@ mod tests {
         assert!(rt.turn_cancel(RELAY_CHANNEL, "bot-b").is_cancelled());
         assert!(stopped.bots.is_empty());
         assert!(guard_of(&rt).generation > generation);
+        let snap = rt.active_turns_snapshot(RELAY_CHANNEL);
+        assert!(snap.background_active);
+        assert_eq!(snap.streams.len(), 1);
+        assert!(snap.streams[0].stopping);
+        assert_eq!(snap.streams[0].mood, BotMood::Working);
+        assert_eq!(snap.streams[0].activity, None);
 
         // Once finish_turn runs on process exit, mood settles to Idle.
         rt.finish_turn("bot-b", BotMood::Idle);
+        assert!(rt.active_turns_snapshot(RELAY_CHANNEL).streams.is_empty());
         assert_eq!(
             rt.moods_snapshot(std::slice::from_ref(&agy)).get("bot-b"),
             Some(&BotMood::Idle)
@@ -7473,6 +7498,14 @@ mod tests {
                 );
 
                 // Stop arrives while Antigravity bot-b is still actively executing its CLI call.
+                rt.record_live_snapshot(
+                    RELAY_CHANNEL,
+                    &bot.id,
+                    BotMood::Working,
+                    Some(BotActivityKind::EditingFile),
+                    Some("lib.rs".to_string()),
+                    Some("partial answer".to_string()),
+                );
                 let stopped = rt
                     .cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-b")
                     .expect("person stop")
@@ -7491,6 +7524,16 @@ mod tests {
                     "turn_cancel is marked so its late reply is dropped on return"
                 );
                 assert_eq!(rt.budget_snapshot().active_turns, 1);
+                let snap = rt.active_turns_snapshot(RELAY_CHANNEL);
+                assert_eq!(snap.streams.len(), 1);
+                let stream = &snap.streams[0];
+                assert_eq!(stream.bot_id, bot.id);
+                assert_eq!(stream.channel_id, RELAY_CHANNEL);
+                assert!(stream.stopping);
+                assert_eq!(stream.mood, BotMood::Working);
+                assert_eq!(stream.live_text, None);
+                assert_eq!(stream.activity, None);
+                assert_eq!(stream.activity_target, None);
                 *stop_result.borrow_mut() = Some(stopped);
 
                 // Late return drops the reply without saving, then finish_turn releases slot & sets Idle.
@@ -7513,6 +7556,10 @@ mod tests {
         );
         assert_eq!(rt.budget_snapshot().active_turns, 0);
         assert!(guard_of(&rt).generation > generation);
+        rt.begin_human_turn(TurnHand::Person, RELAY_CHANNEL, &agy, 3_000)
+            .expect("a new turn can start after the cancelled call returns");
+        assert!(!rt.active_turns_snapshot(RELAY_CHANNEL).streams[0].stopping);
+        rt.finish_turn(&agy.id, BotMood::Idle);
     }
 
     #[test]
