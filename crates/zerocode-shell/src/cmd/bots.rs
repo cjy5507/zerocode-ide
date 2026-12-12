@@ -4800,6 +4800,7 @@ pub(crate) fn resolve_composer_attachments_with_images(
         inputs,
         workspace_root,
         is_picked,
+        |canonical, _fmt, _raw_bytes| Ok(canonical.to_path_buf()),
     )
 }
 
@@ -4809,6 +4810,11 @@ fn resolve_composer_attachments_inner(
     inputs: &[ComposerAttachmentInput],
     workspace_root: Option<&Path>,
     is_picked: impl Fn(&Path) -> bool,
+    mut on_image: impl FnMut(
+        &Path,
+        crate::bots_attachments::ImageFormat,
+        &[u8],
+    ) -> Result<PathBuf, String>,
 ) -> Result<(String, Vec<BotMessageAttachmentMeta>, Vec<PathBuf>), String> {
     if inputs.is_empty() {
         return Ok((String::new(), Vec::new(), Vec::new()));
@@ -4900,7 +4906,8 @@ fn resolve_composer_attachments_inner(
                 None
             };
             let display_path = display_path_for_attachment(&canonical, canon_root.as_deref());
-            image_paths.push(canonical);
+            let resolved_image_path = on_image(&canonical, fmt, &raw_bytes)?;
+            image_paths.push(resolved_image_path);
             metas.push(BotMessageAttachmentMeta {
                 display_path,
                 line_start: None,
@@ -7716,20 +7723,98 @@ pub(crate) fn resolve_retry_prompt(
 
 pub(crate) const ATTACHMENT_RETRY_RESELECT_ERROR: &str = "attachment_retry_reselect";
 
+fn sanitize_retry_image_stem(source_path: &Path) -> String {
+    let raw_stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let mut out = String::new();
+    for ch in raw_stem.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            out.push(ch);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "image".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RetryAttachmentGuard {
+    files: Vec<tempfile::TempPath>,
+    _dir: Option<tempfile::TempDir>,
+}
+
+impl RetryAttachmentGuard {
+    fn ensure_dir(&mut self) -> Result<&Path, String> {
+        if self._dir.is_none() {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("zc-retry-img-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let dir = builder
+                .tempdir()
+                .map_err(|err| format!("failed creating retry image temp dir: {err}"))?;
+            self._dir = Some(dir);
+        }
+        self._dir
+            .as_ref()
+            .map(tempfile::TempDir::path)
+            .ok_or_else(|| "retry_temp_dir_missing".to_string())
+    }
+
+    fn snapshot_image(
+        &mut self,
+        source_path: &Path,
+        fmt: crate::bots_attachments::ImageFormat,
+        raw_bytes: &[u8],
+    ) -> Result<PathBuf, String> {
+        use std::io::Write as _;
+
+        let dir = self.ensure_dir()?;
+        let stem = sanitize_retry_image_stem(source_path);
+        let prefix = format!("{stem}-");
+        let suffix = format!(".{}", fmt.ext());
+        let mut file = tempfile::Builder::new()
+            .prefix(&prefix)
+            .suffix(&suffix)
+            .tempfile_in(dir)
+            .map_err(|err| format!("failed creating retry image snapshot: {err}"))?;
+        file.write_all(raw_bytes)
+            .and_then(|()| file.flush())
+            .map_err(|err| format!("failed writing retry image snapshot: {err}"))?;
+        let temp_path = file.into_temp_path();
+        let path = temp_path.to_path_buf();
+        self.files.push(temp_path);
+        Ok(path)
+    }
+}
+
 pub(crate) fn rehydrate_retry_attachments(
     config_root: &Path,
     channel_id: &str,
     messages: &[ChannelMessage],
     human_seq: u64,
     workspace_root: Option<&Path>,
-) -> Result<(Option<String>, Vec<PathBuf>), String> {
+) -> Result<(Option<String>, Vec<PathBuf>, RetryAttachmentGuard), String> {
     let saved_metas = messages
         .iter()
         .find(|m| m.seq == human_seq && m.kind == ChannelMessageKind::Human)
         .and_then(|m| m.attachments.as_deref())
         .unwrap_or(&[]);
     if saved_metas.is_empty() {
-        return Ok((None, Vec::new()));
+        return Ok((None, Vec::new(), RetryAttachmentGuard::default()));
     }
     if saved_metas.len() > MAX_COMPOSER_ATTACHMENTS {
         return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string());
@@ -7765,20 +7850,35 @@ pub(crate) fn rehydrate_retry_attachments(
         });
     }
 
-    let (block, current_metas, image_paths) = resolve_composer_attachments_with_images(
-        config_root,
-        channel_id,
+    let mut guard = RetryAttachmentGuard::default();
+    let mut snapshot_failed = false;
+    let (block, current_metas, image_paths) = resolve_composer_attachments_inner(
+        Some(config_root),
+        Some(channel_id),
         &inputs,
         workspace_root,
         |_| false,
+        |canonical, fmt, raw_bytes| {
+            guard
+                .snapshot_image(canonical, fmt, raw_bytes)
+                .inspect_err(|_| {
+                    snapshot_failed = true;
+                })
+        },
     )
-    .map_err(|_| ATTACHMENT_RETRY_RESELECT_ERROR.to_string())?;
+    .map_err(|err| {
+        if snapshot_failed {
+            err
+        } else {
+            ATTACHMENT_RETRY_RESELECT_ERROR.to_string()
+        }
+    })?;
 
     if current_metas.as_slice() != saved_metas {
         return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string());
     }
 
-    Ok(((!block.is_empty()).then_some(block), image_paths))
+    Ok(((!block.is_empty()).then_some(block), image_paths, guard))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -7808,7 +7908,7 @@ pub(crate) async fn bots_retry_turn(
         let (resolved_seq, resolved_input, resolved_is_discussion) =
             resolve_retry_prompt(&messages, &members, topic.as_deref(), &bot.id, trigger_seq)?;
         let workspace_root = bot_workspace_root(bot, &state);
-        let (attachments_block, image_paths) = rehydrate_retry_attachments(
+        let (attachments_block, image_paths, retry_attachment_guard) = rehydrate_retry_attachments(
             state.config_root(),
             &channel_id,
             &messages,
@@ -7876,6 +7976,7 @@ pub(crate) async fn bots_retry_turn(
                     return Err(error.into_detail());
                 }
             };
+        drop(retry_attachment_guard);
 
         let reply_now = epoch_ms_now();
         let candidate = ChannelMessage {
