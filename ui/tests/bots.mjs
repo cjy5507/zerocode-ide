@@ -2761,7 +2761,54 @@ async function checkDelegation(page, baseUrl) {
   }, seq);
   const person = (seq, text) => ({ seq, channel_id: "ch-main", sender_id: "person", kind: "human", text, reply_to_seq: null, created_at_ms: Date.now() + seq });
   const bot = (seq, sender_id, kind, text, reply_to_seq) => ({ seq, channel_id: "ch-main", sender_id, kind, text, reply_to_seq, created_at_ms: Date.now() + seq });
-  const PLAN = "이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 안내 글을 쓴다\nbot-reviewer: 시안을 고친다\nstudio: 시안을 비교한다\nbot-qa: SKIP 나중에 부탁할게요";
+  const planMessage = () => ({
+    ...bot(7, "bot-research", "delegation_plan", "이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 안내 글을 쓴다\nbot-reviewer: 시안을 고친다\nstudio: 시안을 비교한다\nbot-qa: SKIP 나중에 부탁할게요", 6),
+    delegation_plan: {
+      lead: "이렇게 나눴어요.", tail: "",
+      shares: [
+        { id: "bot-writer", skipped: false, text: "안내 글을 쓴다" },
+        { id: "bot-reviewer", skipped: false, text: "시안을 고친다" },
+        { id: "studio", skipped: false, text: "시안을 비교한다" },
+        { id: "bot-qa", skipped: true, text: "나중에 부탁할게요" },
+      ],
+    },
+  });
+
+  await stageB2Case(page, baseUrl, "delegation: the card follows the confirmed shares, not an example in the chair's words", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    const lead = "Example:\n```\nDELEGATE:\nbot-a: example only\n\n```";
+    const tail = "~~~\nbot-a: another example\n~~~";
+    const text = `${lead}\n\n\`DELEGATE:\`\n1. @BOT-B：real\twork\n2) \`bot-gone\`: SKIP — (busy)\n${tail}`;
+    const delegation_plan = { lead, tail, shares: [
+      { id: "bot-b", skipped: false, text: "real work" },
+      { id: "bot-gone", skipped: true, text: "busy" },
+    ] };
+    const send = (message) => tell({ kind: "peer_reply", bot_id: message.sender_id, channel_id: "ch-main", mood: "responded", message });
+    await send({ ...bot(6, "bot-research", "delegation_plan", text, 1), delegation_plan });
+    await send(bot(7, "bot-b", "turn_failed", "run", 6));
+    expect((await card(6))?.rows[0]?.state === "failed", "delegation: the first attempt failed");
+    await send(bot(8, "bot-b", "peer_relay", "Done", 6));
+    await send(bot(9, "bot-gone", "bot", "Not assigned", 6));
+    const shown = await card(6);
+    expect(shown?.rows.map((row) => `${row.who}:${row.share}:${row.state}`).join("|") === "bot-b:real work:done|bot-gone:busy:skipped" && shown.now === "1", `delegation: historical members keep their ids, shares and latest replies: ${JSON.stringify(shown)}`);
+    const surrounding = await page.locator('#transcript-items .bots-msg[data-seq="6"] .bots-delegation-words').allTextContents();
+    expect(surrounding.length === 2 && surrounding[0].includes("example only") && surrounding[1].includes("another example"), `delegation: both examples stay outside the list: ${surrounding}`);
+    await send(bot(10, "bot-b", "turn_failed", "run", 6));
+    const failed = await card(6);
+    expect(failed?.rows.map((row) => row.state).join() === "failed,skipped" && failed.now === "0", `delegation: a failed retry replaces the earlier success: ${JSON.stringify(failed)}`);
+
+    const raw = "DELEGATE:\nbot-writer: plain words";
+    for (const message of [
+      bot(11, "bot-research", "bot", raw, 1),
+      bot(12, "bot-research", "delegation_plan", raw, 1),
+      { ...bot(13, "bot-research", "delegation_plan", raw, 1), delegation_plan: { lead: "", tail: "", shares: [null] } },
+      { ...bot(14, "bot-research", "delegation_plan", raw, 1), delegation_plan: { ...delegation_plan, shares: [...delegation_plan.shares, { id: "BOT-B", skipped: false, text: "twice" }] } },
+    ]) {
+      await send(message);
+      const bubble = page.locator(`#transcript-items .bots-msg[data-seq="${message.seq}"] .bots-bubble`);
+      expect(await card(message.seq) === null && (await bubble.textContent()).includes("bot-writer: plain words"), `delegation: no valid projection, keep the original message ${message.seq}`);
+    }
+  }, past);
 
   await stageB2Case(page, baseUrl, "delegation: the plan as a card, each member's standing, the result as four cells", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
@@ -2827,7 +2874,7 @@ async function checkDelegation(page, baseUrl) {
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-research", "delegation: an untagged send goes to the chair, who splits");
     await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "베타 공개 준비도 나눠서 진행해 주세요.") });
-    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: planMessage() });
     const states = async () => (await card(7))?.rows.map((row) => row.state).join();
     expect(await states() === "waiting,waiting,waiting,skipped" && (await card(7)).caption === "3 가운데 0 끝남 → 결과 카드", `delegation: the plan arrives with every share waiting: ${await states()}`);
     // The keyboard stands on Stop through all that follows: a redraw of the card takes nothing from it.
@@ -2870,7 +2917,7 @@ async function checkDelegation(page, baseUrl) {
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "베타 공개 준비도 나눠서 진행해 주세요.") });
-    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: planMessage() });
     await tell({ kind: "turn_streaming", bot_id: "bot-writer", channel_id: "ch-main", mood: "working", live_text: "" });
     await tell({ kind: "peer_reply", bot_id: "bot-writer", channel_id: "ch-main", mood: "responded", message: bot(8, "bot-writer", "bot", "안내 글을 썼어요.", 7) });
     await tell({ kind: "bot_mood", bot_id: "bot-writer", channel_id: "ch-main", mood: "idle" });
@@ -2900,7 +2947,7 @@ async function checkDelegation(page, baseUrl) {
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "Antigravity 진행자 분담을 시작해 주세요.") });
-    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: planMessage() });
     await tell({ kind: "turn_streaming", bot_id: "bot-writer", channel_id: "ch-main", mood: "working", live_text: "" });
     await tell({ kind: "peer_reply", bot_id: "bot-writer", channel_id: "ch-main", mood: "responded", message: bot(8, "bot-writer", "bot", "안내 글을 썼어요.", 7) });
     await tell({ kind: "bot_mood", bot_id: "bot-writer", channel_id: "ch-main", mood: "idle" });
@@ -2926,7 +2973,7 @@ async function checkDelegation(page, baseUrl) {
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "Antigravity 호출 실행 중 중지 시험입니다.") });
-    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: planMessage() });
     // Chair (Antigravity) is actively running its own closing/share turn when Stop is clicked.
     await tell({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working", live_text: "" });
     expect(await stop.isVisible(), "delegation: Stop is offered during a running Antigravity delegation turn");
@@ -7291,15 +7338,36 @@ async function main() {
         ({ seq, channel_id: "ch-main", sender_id, kind, text, reply_to_seq, created_at_ms });
       state.bootstrap.recent_page.messages = [
         say(1, "person", "human", "출시 전에 해야 할 일을 나눠서 끝내 주세요.", at),
-        say(2, "bot-research", "delegation_plan",
-          "출시 준비를 이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 안내 문서 초안을 쓴다\nbot-reviewer: 품질 기준 3가지를 정한다\nstudio: SKIP 이번에는 시안이 필요 없다", at + 20_000, 1),
+        {
+          ...say(2, "bot-research", "delegation_plan",
+            "출시 준비를 이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 안내 문서 초안을 쓴다\nbot-reviewer: 품질 기준 3가지를 정한다\nstudio: SKIP 이번에는 시안이 필요 없다", at + 20_000, 1),
+          delegation_plan: {
+            lead: "출시 준비를 이렇게 나눴어요.", tail: "",
+            shares: [
+              { id: "bot-writer", skipped: false, text: "안내 문서 초안을 쓴다" },
+              { id: "bot-reviewer", skipped: false, text: "품질 기준 3가지를 정한다" },
+              { id: "studio", skipped: true, text: "이번에는 시안이 필요 없다" },
+            ],
+          },
+        },
         say(3, "bot-writer", "bot", "안내 문서 초안을 썼어요. 설치와 첫 실행, 두 부분으로 나눴습니다.", at + 50_000, 2),
         say(4, "bot-reviewer", "bot", "품질 기준 3가지를 정했어요: 첫 실행 성공, 오류 문구, 반응 속도.", at + 80_000, 2),
         say(5, "bot-research", "delegation_result",
           "RESULT: 안내 문서 초안과 품질 기준 3가지가 준비됐어요.\nWHO: 문서봇은 안내 문서 초안을 썼고, 디자이너는 품질 기준을 정했어요.\nREMAINING: 없음\nNEXT:\n- 베타 공개 일정 정하기\n- 검수봇에게 품질 기준 검사 맡기기", at + 110_000, 2),
         say(6, "person", "human", "이어서 베타 공개 준비도 나눠서 진행해 주세요.", at + 300_000),
-        say(7, "bot-research", "delegation_plan",
-          "베타 공개 준비를 이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 공개 안내 글을 쓴다\nbot-reviewer: 첫 화면 시안을 고친다\nstudio: 시안 두 가지를 비교한다\nbot-qa: SKIP 기준이 정해진 뒤에 부탁할게요", at + 320_000, 6),
+        {
+          ...say(7, "bot-research", "delegation_plan",
+            "베타 공개 준비를 이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 공개 안내 글을 쓴다\nbot-reviewer: 첫 화면 시안을 고친다\nstudio: 시안 두 가지를 비교한다\nbot-qa: SKIP 기준이 정해진 뒤에 부탁할게요", at + 320_000, 6),
+          delegation_plan: {
+            lead: "베타 공개 준비를 이렇게 나눴어요.", tail: "",
+            shares: [
+              { id: "bot-writer", skipped: false, text: "공개 안내 글을 쓴다" },
+              { id: "bot-reviewer", skipped: false, text: "첫 화면 시안을 고친다" },
+              { id: "studio", skipped: false, text: "시안 두 가지를 비교한다" },
+              { id: "bot-qa", skipped: true, text: "기준이 정해진 뒤에 부탁할게요" },
+            ],
+          },
+        },
         say(8, "bot-writer", "bot", "공개 안내 글을 올렸어요. 날짜만 정해지면 바로 쓸 수 있어요.", at + 350_000, 7),
       ];
       state.bootstrap.approvals = [{ id: "appr-delegation", bot_id: "studio", channel_id: "ch-main", tool: "browser", summary: "예제 로그인 화면을 열어도 되는지 확인이 필요합니다.", created_at_ms: at + 400_000, status: "pending" }];

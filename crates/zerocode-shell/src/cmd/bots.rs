@@ -166,6 +166,52 @@ pub(crate) struct BotsSharedContext {
     pub(crate) endpoint_key_present: HashMap<String, bool>,
 }
 
+// Only window responses carry the derived card. The store serializes ChannelMessage directly.
+fn serialize_window_message<S: serde::Serializer>(
+    message: &ChannelMessage,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    message.for_window().serialize(serializer)
+}
+
+fn serialize_delta_message<S: serde::Serializer>(
+    message: &Option<ChannelMessage>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    message
+        .as_ref()
+        .map(ChannelMessage::for_window)
+        .serialize(serializer)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WindowChannelPage(ChannelPage);
+
+impl Serialize for WindowChannelPage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Page<T> {
+            messages: T,
+            next_before_offset: Option<u64>,
+            has_more: bool,
+        }
+        let ChannelPage {
+            messages,
+            next_before_offset,
+            has_more,
+        } = &self.0;
+        Page {
+            messages: messages
+                .iter()
+                .map(ChannelMessage::for_window)
+                .collect::<Vec<_>>(),
+            next_before_offset: *next_before_offset,
+            has_more: *has_more,
+        }
+        .serialize(serializer)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct BotsBootstrapPayload {
     pub(crate) registry: BotRegistry,
@@ -180,7 +226,7 @@ pub(crate) struct BotsBootstrapPayload {
     pub(crate) channels: Vec<String>,
     /// The same rooms with the names their person gave them.
     pub(crate) channel_infos: Vec<BotChannelInfo>,
-    pub(crate) recent_page: ChannelPage,
+    pub(crate) recent_page: WindowChannelPage,
     pub(crate) moods: HashMap<String, BotMood>,
     pub(crate) approvals: Vec<BotApproval>,
     pub(crate) pending_relays: Vec<PendingRelaySummary>,
@@ -207,7 +253,10 @@ pub(crate) struct BotDeltaEvent {
     pub(crate) mood: Option<BotMood>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) live_text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_delta_message"
+    )]
     pub(crate) message: Option<ChannelMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) approval: Option<BotApproval>,
@@ -340,6 +389,7 @@ pub(crate) struct BotAutoDraftPayload {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct SendTurnOutcome {
     pub(crate) human_message: ChannelMessage,
+    #[serde(serialize_with = "serialize_window_message")]
     pub(crate) bot_message: ChannelMessage,
     pub(crate) binding_mode: &'static str,
     pub(crate) reanchored: bool,
@@ -1077,7 +1127,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             active_channel_id: DEFAULT_CHANNEL_ID.to_string(),
             channels,
             channel_infos,
-            recent_page,
+            recent_page: WindowChannelPage(recent_page),
             moods,
             approvals: state.bots().approvals_snapshot(),
             pending_relays: state.bots().pending_relays_snapshot(),
@@ -2326,13 +2376,14 @@ pub(crate) fn bots_channel_page(
     channel_id: String,
     before_offset: Option<u64>,
     limit: usize,
-) -> Result<ChannelPage, String> {
+) -> Result<WindowChannelPage, String> {
     read_channel_page(
         state.config_root(),
         &channel_id,
         before_offset,
         limit.min(200),
     )
+    .map(WindowChannelPage)
 }
 
 fn complete_bot_turn_and_notify(
