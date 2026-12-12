@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -176,6 +177,85 @@ class RoundTripTasks(unittest.TestCase):
 
     def test_a_tree_only_task_is_judged_as_before_with_the_answer_beside_it(self):
         self.assertFalse(self.judged("24-crlf-config", "whatever was said"))
+
+    def test_edit_task_rejects_symlinks_and_line_ending_changes_while_preserving_existing_links(self):
+        task_dir = BENCH / "tasks" / "29-one-line-edit"
+
+        def git(w, *args):
+            subprocess.run(["git", *run_tasks.GIT_IDENTITY, *args], cwd=w, check=True, capture_output=True)
+
+        # Counterexample 1 (LF origin, CRLF edit): changing LF -> CRLF must fail.
+        crlf_cfg = RIGHT_CFG.replace("\n", "\r\n").encode()
+        self.assertFalse(self.judged("29-one-line-edit", "done", lambda w: (w / "config.toml").write_bytes(crlf_cfg)))
+
+        with tempfile.TemporaryDirectory(prefix="zo-bench-sym-crlf-") as tmp:
+            root = Path(tmp)
+
+            # Symlink exploit: replacing config.toml with a symlink to a file with RIGHT_CFG must fail.
+            target = root / "right.toml"
+            target.write_bytes(RIGHT_CFG.encode())
+            for stage in (False, True):
+                work = run_tasks.prepare_workdir(task_dir, root / f"work-sym-{int(stage)}")
+                answer = root / f"ans-sym-{int(stage)}.txt"
+                answer.write_text("done", encoding="utf-8")
+                (work / "config.toml").unlink()
+                (work / "config.toml").symlink_to(target)
+                if stage:
+                    git(work, "add", "config.toml")
+                self.assertFalse(run_tasks.judge(task_dir, work, answer)[0])
+
+            # Dangling symlink must fail cleanly without crashing judge().
+            work_dangling = run_tasks.prepare_workdir(task_dir, root / "work-dangling")
+            ans_dangling = root / "ans-dangling.txt"
+            ans_dangling.write_text("done", encoding="utf-8")
+            (work_dangling / "config.toml").unlink()
+            (work_dangling / "config.toml").symlink_to(root / "does-not-exist.toml")
+            self.assertFalse(run_tasks.judge(task_dir, work_dangling, ans_dangling)[0])
+
+            # Other tasks: judge() must preserve existing symlinks rather than dereferencing or altering them.
+            other_task = root / "other-task"
+            (other_task / "repo").mkdir(parents=True)
+            (other_task / "hidden").mkdir()
+            (other_task / "hidden" / "verify.sh").write_text(
+                "#!/bin/sh\n"
+                "cd \"$1\" || exit 2\n"
+                "python3 -c 'import os; from pathlib import Path; "
+                "assert Path(\"kept\").is_symlink() and os.readlink(\"kept\") == \"real.txt\"'\n",
+                encoding="utf-8",
+            )
+            other_work = root / "other-work"
+            other_work.mkdir()
+            (other_work / "real.txt").write_text("ok", encoding="utf-8")
+            (other_work / "kept").symlink_to("real.txt")
+            other_ans = root / "other-ans.txt"
+            other_ans.write_text("done", encoding="utf-8")
+            self.assertTrue(run_tasks.judge(other_task, other_work, other_ans)[0])
+
+            # CRLF origin: preserving CRLF passes, while converting CRLF -> LF fails.
+            crlf_task = root / "29-crlf-copy"
+            shutil.copytree(task_dir, crlf_task)
+            orig_crlf = RIGHT_CFG.replace("9090", "8080").replace("\n", "\r\n").encode()
+            (crlf_task / "repo" / "config.toml").write_bytes(orig_crlf)
+
+            work_ok = run_tasks.prepare_workdir(crlf_task, root / "work-crlf-ok")
+            (work_ok / "config.toml").write_bytes(crlf_cfg)
+            ans_crlf = root / "ans-crlf.txt"
+            ans_crlf.write_text("done", encoding="utf-8")
+            self.assertTrue(run_tasks.judge(crlf_task, work_ok, ans_crlf)[0])
+
+            # Counterexample 2 (CRLF origin, LF edit): changing CRLF -> LF must fail.
+            work_lf = run_tasks.prepare_workdir(crlf_task, root / "work-crlf-to-lf")
+            (work_lf / "config.toml").write_bytes(RIGHT_CFG.encode())
+            self.assertFalse(run_tasks.judge(crlf_task, work_lf, ans_crlf)[0])
+
+            # Duplicate port = 8080 lines in origin must fail (only a unique port line is accepted).
+            dup_task = root / "29-dup-copy"
+            shutil.copytree(task_dir, dup_task)
+            orig_dup = b'name = "demo"\nport = 8080\nport = 8080\n'
+            (dup_task / "repo" / "config.toml").write_bytes(orig_dup)
+            work_dup = run_tasks.prepare_workdir(dup_task, root / "work-dup")
+            (work_dup / "config.toml").write_bytes(b'name = "demo"\nport = 9090\nport = 8080\n')
+            self.assertFalse(run_tasks.judge(dup_task, work_dup, ans_crlf)[0])
 
 
 class SummarizeAndTimeout(unittest.TestCase):
