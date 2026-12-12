@@ -469,12 +469,7 @@ pub(crate) fn failover_for_bot(
             {
                 return Err(format!("backup codex account `{to_account}` not found"));
             }
-            codex_accounts::select_account(
-                state.config_root(),
-                state.local_data_root(),
-                Some(to_account),
-            )
-            .map(|_| ())?;
+            select_codex_for_bot(state.config_root(), state.local_data_root(), to_account)?;
             note_window_event(
                 state.local_data_root(),
                 "bots: rotated codex account for bot failover",
@@ -484,6 +479,15 @@ pub(crate) fn failover_for_bot(
         }
         _ => Err("backup_accounts_unsupported_for_provider".to_string()),
     }
+}
+
+/// Points the shared Codex runtime home at `to_account` for a bot's failover.
+fn select_codex_for_bot(
+    config_root: &Path,
+    local_data_root: &Path,
+    to_account: &str,
+) -> Result<(), String> {
+    codex_accounts::select_account(config_root, local_data_root, Some(to_account)).map(|_| ())
 }
 
 /// The conversation a Claude pane is in and what it runs right now, read
@@ -2932,6 +2936,22 @@ pub(crate) fn apply(app: &AppHandle, token: &str, by: &str) -> Result<Applied, S
 mod tests {
     use super::*;
     use zerocode_core::account_autoswitch::{AccountGauge, GaugeWindow};
+
+    /// A bot's Codex failover stands in the Codex switch line that the
+    /// settings picker and the Codex auto-switch hold: while one of them is
+    /// moving the runtime home, the failover refuses instead of writing over
+    /// it (two writers in different lines could save one account's tokens
+    /// over another's).
+    #[test]
+    fn a_bot_failover_for_codex_refuses_while_a_codex_switch_is_in_flight() {
+        let config = tempfile::tempdir().expect("config root");
+        let local = tempfile::tempdir().expect("local data root");
+        let _switching = crate::usage_runtime::lock_codex_switch_line();
+        assert_eq!(
+            select_codex_for_bot(config.path(), local.path(), "backup").unwrap_err(),
+            "account_switch_in_flight"
+        );
+    }
 
     fn row(worker: &str, term: u32, account: Option<&str>) -> WalledRow {
         WalledRow {
