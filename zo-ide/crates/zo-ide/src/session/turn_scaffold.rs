@@ -32,6 +32,7 @@ use crate::ide::channel::wire::TurnOutcome;
 use crate::ide::events::{self, EventsChannel};
 use crate::session::permission_bridge::{run_permission_pump, PermissionBridgeError};
 use crate::session::plain_session::{CompactReport, PlainSession};
+use crate::session::stream::TurnAborted;
 use crate::session::task_continuity::SendWords;
 use crate::session::user_question_bridge::install_tui_user_question_channel;
 
@@ -249,10 +250,10 @@ impl TurnScaffold<'_> {
 
     /// 턴이 끝났다 — 펌프를 끊고 IDE 에 결과를 알린다.
     ///
-    /// 결과 판정은 한 벌이다: 오류면 실패, 오류가 없고 사람이 끊었으면 취소,
-    /// 아니면 완료. 취소된 턴이 실패로 나가면 창의 카드가 빨개진다. 턴과
-    /// `/compact` 가 같은 판정을 지난다 — 결과의 모양만 다르다.
-    pub(crate) fn finish<T>(mut self, outcome: &Result<T, String>) {
+    /// 결과 판정은 한 벌이다: 완료된 턴/압축은 뒤늦은 취소 깃발이 서도
+    /// `Completed`, 실제 실패는 동시 취소 깃발이 서도 `Failed`, 명시적인
+    /// 사용자 취소만 `Cancelled` 다. 턴과 `/compact` 가 같은 판정을 지난다.
+    pub(crate) fn finish<O: TurnFinishOutcome>(mut self, outcome: &O) {
         self.pump.abort();
         let unread = self.notices.as_ref().and_then(runtime::WindowNotices::take_unread);
         self.held_notice = self.held_notice.or(unread);
@@ -262,12 +263,8 @@ impl TurnScaffold<'_> {
         let (Some(channel), Some(turn_id)) = (self.ide, self.turn_id) else {
             return;
         };
-        let (result, error) = match outcome {
-            Err(error) => (TurnOutcome::Failed, Some(error.clone())),
-            Ok(_) if self.cancelled() => (TurnOutcome::Cancelled, None),
-            Ok(_) => (TurnOutcome::Completed, None),
-        };
-        channel.end_turn_leaving(turn_id, result, error.as_deref(), self.shells, self.helpers);
+        let (result, error) = outcome.turn_outcome(self.cancelled());
+        channel.end_turn_leaving(turn_id, result, error, self.shells, self.helpers);
     }
 
     /// The turn leaves `shells` and `helpers` of its own running. Told before
@@ -276,6 +273,42 @@ impl TurnScaffold<'_> {
     pub(crate) fn leaves_running(&mut self, shells: usize, helpers: usize) {
         self.shells = shells;
         self.helpers = helpers;
+    }
+}
+
+/// Maps a finished turn or compaction onto the IDE channel's terminal verdict.
+pub(crate) trait TurnFinishOutcome {
+    fn turn_outcome(&self, cancelled_flag: bool) -> (TurnOutcome, Option<&str>);
+}
+
+impl TurnFinishOutcome for Result<TurnSummary, TurnAborted> {
+    fn turn_outcome(&self, _cancelled_flag: bool) -> (TurnOutcome, Option<&str>) {
+        match self {
+            Ok(_) => (TurnOutcome::Completed, None),
+            Err(TurnAborted::UserCancelled) => (TurnOutcome::Cancelled, None),
+            Err(TurnAborted::Failed(error)) => (TurnOutcome::Failed, Some(error.as_str())),
+        }
+    }
+}
+
+impl TurnFinishOutcome for Result<CompactReport, String> {
+    fn turn_outcome(&self, _cancelled_flag: bool) -> (TurnOutcome, Option<&str>) {
+        match self {
+            Ok(CompactReport::Cancelled) => (TurnOutcome::Cancelled, None),
+            Ok(_) => (TurnOutcome::Completed, None),
+            Err(error) => (TurnOutcome::Failed, Some(error.as_str())),
+        }
+    }
+}
+
+#[cfg(test)]
+impl TurnFinishOutcome for Result<(), String> {
+    fn turn_outcome(&self, cancelled_flag: bool) -> (TurnOutcome, Option<&str>) {
+        match self {
+            Err(error) => (TurnOutcome::Failed, Some(error.as_str())),
+            Ok(()) if cancelled_flag => (TurnOutcome::Cancelled, None),
+            Ok(()) => (TurnOutcome::Completed, None),
+        }
     }
 }
 
@@ -293,8 +326,8 @@ impl TurnLaunch {
         self,
         session: &mut PlainSession,
         input: &str,
-    ) -> Result<TurnSummary, String> {
-        let outcome = Box::pin(catch_lifeline_panic(session.run_turn(
+    ) -> Result<TurnSummary, TurnAborted> {
+        let outcome = Box::pin(catch_lifeline_panic(session.run_turn_outcome(
             input,
             self.blocks,
             self.prompter,
@@ -306,7 +339,7 @@ impl TurnLaunch {
             Ok(outcome) => outcome,
             Err(error) => {
                 session.record_process_event("lifeline_panic", &error);
-                Err(error)
+                Err(TurnAborted::Failed(error))
             }
         }
     }
@@ -319,9 +352,9 @@ impl TurnLaunch {
         mut session: PlainSession,
         input: String,
         images: Vec<(String, String)>,
-    ) -> JoinHandle<(PlainSession, Result<TurnSummary, String>)> {
+    ) -> JoinHandle<(PlainSession, Result<TurnSummary, TurnAborted>)> {
         tokio::spawn(async move {
-            let guarded = Box::pin(catch_lifeline_panic(session.run_turn_with_images(
+            let guarded = Box::pin(catch_lifeline_panic(session.run_turn_with_images_outcome(
                 &input,
                 images,
                 self.blocks,
@@ -334,7 +367,7 @@ impl TurnLaunch {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     session.record_process_event("lifeline_panic", &error);
-                    Err(error)
+                    Err(TurnAborted::Failed(error))
                 }
             };
             (session, outcome)
@@ -560,5 +593,214 @@ mod tests {
             result.expect_err("panic must cross the lifeline boundary as an error"),
             "session lifeline panicked: stream consumer stopped"
         );
+    }
+
+    fn empty_summary() -> runtime::TurnSummary {
+        runtime::TurnSummary {
+            assistant_messages: Vec::new(),
+            tool_results: Vec::new(),
+            prompt_cache_events: Vec::new(),
+            iterations: 1,
+            usage: runtime::TokenUsage::default(),
+            turn_output_tokens: 5,
+            auto_compaction: None,
+            microcompact: None,
+            deep_verification: None,
+            verification_issues: Vec::new(),
+            deep_verifier_parse: None,
+            deep_verifier_model: None,
+            budget_exhausted: None,
+        }
+    }
+
+    async fn open_serving_channel() -> crate::ide::events::EventsChannel {
+        let config = crate::ide::events::EventsConfig {
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            session_id: "fixture".into(),
+            addr_file: None,
+            discovery_file: None,
+        };
+        let mut channel = crate::ide::events::EventsChannel::bind(&config)
+            .await
+            .expect("bind channel");
+        channel.serve(&config).expect("serve channel");
+        channel
+    }
+
+    async fn subscribe_frames(
+        channel: &crate::ide::events::EventsChannel,
+    ) -> (
+        tokio::io::Lines<tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>>,
+        tokio::net::tcp::OwnedWriteHalf,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let stream = tokio::net::TcpStream::connect(channel.local_addr())
+            .await
+            .expect("connect");
+        let (read, mut write) = stream.into_split();
+        write
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":1,"method":"session.subscribe","params":{"id":"fixture"}}"#,
+            )
+            .await
+            .expect("subscribe");
+        write.write_all(b"\n").await.expect("newline");
+        let mut lines = BufReader::new(read).lines();
+        let _ = lines.next_line().await.expect("response").expect("line");
+        (lines, write)
+    }
+
+    async fn next_turn_end_frame(
+        lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>>,
+    ) -> serde_json::Value {
+        loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+                .await
+                .expect("frame timeout")
+                .expect("read frame")
+                .expect("frame line");
+            let frame: serde_json::Value = serde_json::from_str(&line).expect("frame json");
+            if frame["type"] == "turn" && frame["phase"] == "end" {
+                return frame;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn late_cancel_after_completed_turn_still_emits_completed_on_ide_channel() {
+        let channel = open_serving_channel().await;
+        let (mut lines, _write) = subscribe_frames(&channel).await;
+        let mut scaffold = test_scaffold(Some(SteeringQueue::default()));
+        scaffold.ide = Some(&channel);
+        scaffold.turn_id = Some(channel.begin_turn());
+
+        scaffold.cancel_turn();
+        scaffold.finish(&Ok(empty_summary()));
+
+        let end = next_turn_end_frame(&mut lines).await;
+        assert_eq!(end["outcome"], "completed");
+        assert!(end["error"].is_null());
+    }
+
+    #[tokio::test]
+    async fn user_cancelled_turn_emits_cancelled_once_with_no_error() {
+        let channel = open_serving_channel().await;
+        let (mut lines, _write) = subscribe_frames(&channel).await;
+        let mut scaffold = test_scaffold(Some(SteeringQueue::default()));
+        scaffold.ide = Some(&channel);
+        scaffold.turn_id = Some(channel.begin_turn());
+        scaffold.cancel_turn();
+
+        scaffold.finish(&Err::<runtime::TurnSummary, _>(
+            super::TurnAborted::UserCancelled,
+        ));
+
+        let end = next_turn_end_frame(&mut lines).await;
+        assert_eq!(end["outcome"], "cancelled");
+        assert!(end["error"].is_null());
+        let no_second = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            lines.next_line(),
+        )
+        .await;
+        assert!(no_second.is_err(), "turn end must be emitted only once");
+    }
+
+    #[tokio::test]
+    async fn failed_turn_with_concurrent_cancel_still_emits_failed_with_error() {
+        let channel = open_serving_channel().await;
+        let (mut lines, _write) = subscribe_frames(&channel).await;
+        let mut scaffold = test_scaffold(Some(SteeringQueue::default()));
+        scaffold.ide = Some(&channel);
+        scaffold.turn_id = Some(channel.begin_turn());
+        scaffold.cancel_turn();
+
+        scaffold.finish(&Err::<runtime::TurnSummary, _>(super::TurnAborted::Failed(
+            "runtime: provider 500".to_string(),
+        )));
+
+        let end = next_turn_end_frame(&mut lines).await;
+        assert_eq!(end["outcome"], "failed");
+        assert_eq!(end["error"], "runtime: provider 500");
+    }
+
+    #[tokio::test]
+    async fn compaction_finish_respects_compact_report_even_with_late_cancel() {
+        use super::CompactReport;
+        let channel = open_serving_channel().await;
+        let (mut lines, _write) = subscribe_frames(&channel).await;
+
+        let mut cancelled_scaffold = test_scaffold(Some(SteeringQueue::default()));
+        cancelled_scaffold.ide = Some(&channel);
+        cancelled_scaffold.turn_id = Some(channel.begin_turn());
+        cancelled_scaffold.cancel_turn();
+        cancelled_scaffold.finish(&Ok::<CompactReport, String>(CompactReport::Cancelled));
+        assert_eq!(next_turn_end_frame(&mut lines).await["outcome"], "cancelled");
+
+        let mut completed_scaffold = test_scaffold(Some(SteeringQueue::default()));
+        completed_scaffold.ide = Some(&channel);
+        completed_scaffold.turn_id = Some(channel.begin_turn());
+        completed_scaffold.cancel_turn();
+        completed_scaffold.finish(&Ok::<CompactReport, String>(
+            CompactReport::NothingToCompact { kept: 2 },
+        ));
+        assert_eq!(next_turn_end_frame(&mut lines).await["outcome"], "completed");
+    }
+
+    #[tokio::test]
+    async fn drain_delivers_remaining_blocks_to_ide_channel_and_handler_before_completed() {
+        use runtime::message_stream::RenderBlock;
+        let channel = open_serving_channel().await;
+        let (mut lines, _write) = subscribe_frames(&channel).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut scaffold = test_scaffold(Some(SteeringQueue::default()));
+        scaffold.ide = Some(&channel);
+        scaffold.turn_id = Some(channel.begin_turn());
+
+        let id = scaffold.ids.next();
+        tx.send(RenderBlock::TextDelta {
+            id,
+            text: "tail-1".to_string(),
+            done: false,
+        })
+        .await
+        .expect("send tail-1");
+        tx.send(RenderBlock::TextDelta {
+            id,
+            text: "tail-2".to_string(),
+            done: true,
+        })
+        .await
+        .expect("send tail-2");
+        drop(tx);
+
+        let mut handled = Vec::new();
+        scaffold.drain(&mut rx, |block| {
+            if let RenderBlock::TextDelta { text, .. } = block {
+                handled.push(text);
+            }
+        });
+        assert_eq!(handled, vec!["tail-1".to_string(), "tail-2".to_string()]);
+        scaffold.finish(&Ok(empty_summary()));
+
+        let mut saw_texts = Vec::new();
+        let end = loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+                .await
+                .expect("frame timeout")
+                .expect("read frame")
+                .expect("frame line");
+            let frame: serde_json::Value = serde_json::from_str(&line).expect("frame json");
+            if frame["type"] == "text_delta" {
+                if let Some(text) = frame["text"].as_str() {
+                    saw_texts.push(text.to_string());
+                }
+            } else if frame["type"] == "turn" && frame["phase"] == "end" {
+                break frame;
+            }
+        };
+        assert_eq!(saw_texts, vec!["tail-1".to_string(), "tail-2".to_string()]);
+        assert_eq!(end["outcome"], "completed");
     }
 }
