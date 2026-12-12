@@ -3018,7 +3018,7 @@ mod tests {
         assert_eq!(compacting.header, "Checking the lexer");
     }
 
-    fn frame<'a>(composer: &'a Composer, status: Option<&'a Status>) -> Frame<'a> {
+    pub(super) fn frame<'a>(composer: &'a Composer, status: Option<&'a Status>) -> Frame<'a> {
         Frame {
             composer,
             effort_tier: None,
@@ -4937,5 +4937,134 @@ mod clip_tests {
         assert_eq!(plain(super::clip_newest(&rows, 10)).len(), 10, "a cell that fits is whole");
         assert_eq!(plain(super::clip_newest(&rows, 4)), [more_lines(7).as_str(), "row 7", "row 8", "row 9"]);
         assert_eq!(plain(super::clip_active(&rows, 4)), ["row 0", "row 1", "row 2", more_lines(7).as_str()]);
+    }
+}
+
+/// The question overlay's layout where Claude Code's stands apart from what
+/// zo drew in 1.1.209 (I-209-zoq-1).
+#[cfg(test)]
+mod question_tests {
+    use super::{build, palette, Question};
+    use crate::tui::ansi::{Color, Line};
+    use crate::tui::composer::Composer;
+    use runtime::message_stream::{BlockId, QuestionOption, QuestionStep, UserQuestionPrompt};
+
+    /// Question `index` of a call asking `questions` — `(chip, words,
+    /// answer)` each — as the overlay parks it.
+    fn asked(index: usize, questions: &[(&str, &str, Option<&str>)], options: &[&str], multi: bool) -> Question {
+        let (responder, _) = tokio::sync::oneshot::channel();
+        let (moves, _) = tokio::sync::oneshot::channel();
+        let answered: Vec<(String, Option<Vec<String>>)> = questions
+            .iter()
+            .map(|(_, words, answer)| ((*words).to_string(), answer.map(|answer| vec![answer.to_string()])))
+            .collect();
+        crate::tui::question::view(&UserQuestionPrompt {
+            id: BlockId(1),
+            question: questions[index].1.to_string(),
+            header: Some(questions[index].0.to_string()),
+            options: options.iter().map(|option| QuestionOption::plain(*option)).collect(),
+            multi_select: multi,
+            step: Some(QuestionStep {
+                index,
+                headers: questions.iter().map(|(chip, _, _)| (*chip).to_string()).collect(),
+                answered,
+                drafts: vec![String::new(); questions.len()],
+                again: false,
+            }),
+            moves: Some(moves),
+            responder,
+        })
+    }
+
+    const TWO: [(&str, &str, Option<&str>); 2] =
+        [("Cache", "Which store?", None), ("Checks", "Which checks?", None)];
+    const FOUR: [(&str, &str, Option<&str>); 4] = [
+        ("Cache", "Which store?", Some("Redis")),
+        ("Checks", "Which checks?", Some("Unit")),
+        ("Targets", "Which platforms?", Some("macOS")),
+        ("Owners", "Who signs?", Some("Release team")),
+    ];
+
+    fn plain(rows: &[Line]) -> Vec<String> {
+        rows.iter().map(Line::plain).collect()
+    }
+
+    /// 명세 H3: Claude Code leaves a blank row between its tabs and the
+    /// question.
+    #[test]
+    fn a_blank_row_stands_between_the_tabs_and_the_question() {
+        let rows = plain(&asked(0, &TWO, &["Redis", "Memory"], false).lines(80, 40));
+        assert_eq!(rows[2].trim_end(), "  Cache   Checks   Submit", "{rows:#?}");
+        assert_eq!(rows[3], "", "{rows:#?}");
+        assert_eq!(rows[4].trim_end(), "  Which store?", "{rows:#?}");
+    }
+
+    /// 명세 H5: the check after an answer chosen before is green — on an
+    /// option, and on the own-answer row that holds the words sent.
+    #[test]
+    fn the_check_on_an_answer_chosen_before_is_green() {
+        let check = |question: &Question, row: &str| -> Option<Option<Color>> {
+            question
+                .lines(80, 40)
+                .into_iter()
+                .find(|line| line.plain().contains(row))
+                .and_then(|line| line.spans.iter().find(|span| span.text.contains('✔')).map(|span| span.style.fg))
+        };
+        let option = asked(0, &[("Cache", "Which store?", Some("Memory")), TWO[1]], &["Redis", "Memory"], false);
+        assert_eq!(check(&option, "2. Memory ✔"), Some(Some(palette::TOOL_OK)), "under the cursor");
+        let own = asked(0, &[("Cache", "Which store?", Some("Valkey")), TWO[1]], &["Redis", "Memory"], false);
+        assert_eq!(check(&own, "3. Valkey ✔"), Some(Some(palette::TOOL_OK)), "the own-answer row");
+    }
+
+    /// A tab row wider than the screen keeps the tab on screen: the first
+    /// tabs give way, not the one the person is on.
+    #[test]
+    fn a_narrow_tab_row_keeps_the_tab_on_screen() {
+        let width = 30;
+        let mut question = asked(3, &FOUR, &["Release team", "Nobody"], false);
+        let tabs = plain(&question.lines(width, 40))[2].clone();
+        assert!(tabs.contains("Owners ✔"), "{tabs:?}");
+        question.open_review();
+        let tabs = plain(&question.lines(width, 40))[2].clone();
+        assert!(tabs.contains("Submit"), "{tabs:?}");
+        assert!(unicode_width::UnicodeWidthStr::width(tabs.as_str()) <= width, "{tabs:?}");
+    }
+
+    /// The `Submit` tab keeps to the screen's width — a label wider than
+    /// the room for its answers wraps them at the margin — and to the rows
+    /// it has: the answers give way before `Submit answers` and `Cancel`.
+    #[test]
+    fn the_submit_tab_keeps_to_the_width_and_the_rows_it_has() {
+        let width = 30;
+        let mut long = asked(1, &[("", "Which store keeps the session cache?", Some("Redis")), TWO[1]], &["Unit"], false);
+        long.open_review();
+        for row in plain(&long.lines(width, 40)) {
+            assert!(unicode_width::UnicodeWidthStr::width(row.as_str()) <= width, "{row:?} is wider than {width}");
+        }
+
+        let mut four = asked(3, &FOUR, &["Release team"], false);
+        four.open_review();
+        let rows = plain(&four.lines(80, 10));
+        assert!(rows.len() <= 10, "{} rows: {rows:#?}", rows.len());
+        assert!(rows.iter().any(|row| row.trim_end() == "› 1. Submit answers"), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.trim_end() == "  2. Cancel"), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("esc to cancel")), "{rows:#?}");
+    }
+
+    /// A multi-select question's own answer, its input open: the composer
+    /// takes what the screen leaves, the `Next` row counted.
+    #[test]
+    fn an_open_own_answer_leaves_the_next_row_its_room() {
+        let mut question = asked(1, &TWO, &["Unit", "e2e"], true);
+        assert!(question.begin_other_input());
+        let mut composer = Composer::new();
+        composer.insert_str(&"word ".repeat(200));
+        let mut frame = super::tests::frame(&composer, None);
+        frame.question = Some(&question);
+        frame.max_rows = 16;
+        frame.max_height = 16;
+        let rows = plain(&build(&frame).0);
+        assert!(rows.len() <= 16, "{} rows: {rows:#?}", rows.len());
+        assert!(rows.iter().any(|row| row.trim() == "Next"), "{rows:#?}");
     }
 }

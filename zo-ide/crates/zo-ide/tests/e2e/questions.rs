@@ -216,6 +216,26 @@ async fn e2e_question_tabs_move_both_ways_and_stop_at_the_ends() {
     assert!(body_text_contains(&serde_json::from_str(&bodies[1]).expect("json"), "dismissed"), "{}", bodies[1]);
 }
 
+/// 명세 K22, one key at a time (I-209-zoq-3): on the `Submit` tab Tab stays,
+/// and so does →. A key only the `Submit` tab reads follows each — ↓ or ↑
+/// between its two rows — so a Tab or → that left the tab is caught here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_tab_and_right_each_stay_on_the_submit_tab() {
+    let (_layout, _service, mut run) = asked(&[("AskUserQuestion", three_questions())]).await;
+    press(&mut run, RIGHT, "the second question", |rows| on_question(rows, CHECKS));
+    press(&mut run, RIGHT, "the third question", |rows| on_question(rows, TARGETS));
+    press(&mut run, RIGHT, "the Submit tab", on_submit_tab);
+    run.send(b"\t").expect("tab on Submit");
+    press(&mut run, DOWN, "Cancel on the Submit tab", |rows| on_submit_tab(rows) && cursor_row(rows) == "› 2. Cancel");
+    run.send(RIGHT).expect("right on Submit");
+    press(&mut run, UP, "Submit answers on the Submit tab", |rows| {
+        on_submit_tab(rows) && cursor_row(rows) == "› 1. Submit answers"
+    });
+    run.send(b"\x1b").expect("decline");
+    run.wait_for_history_row("Answers received.", TEST_TIMEOUT);
+    let _ = run.finish();
+}
+
 /// 명세 T2 · T3 · T4 · H2 · H5 · K6 · K9 · K19 (통과 기준 3): answer all
 /// three, go back to the first, change it, and send — the changed answer
 /// goes, and the later answers with it.

@@ -13194,6 +13194,96 @@ mod tests {
         assert!(rows.iter().any(|row| row == "  · Checks (unanswered)"), "{rows:#?}");
     }
 
+    /// The `Submit` tab's rows answer to their numbers as to Enter on them
+    /// (I-209-zoq-1): `1` sends the answers, `2` declines the call.
+    #[test]
+    fn the_submit_tabs_rows_answer_to_their_numbers() {
+        use crossterm::event::KeyCode;
+        use runtime::message_stream::{QuestionMove, QuestionOption};
+
+        let mut ui = test_ui();
+        let ids = BlockIdGen::default();
+        let answered = || vec![("Which store?".to_string(), Some(vec!["Redis".to_string()])), ("Which checks?".to_string(), None)];
+        let options = || vec![QuestionOption::plain("Unit"), QuestionOption::plain("e2e")];
+        let (sent, _sent_answer, mut sent_move) = step_prompt(&ids, 1, answered(), "Which checks?", options(), false);
+        ui.block(sent);
+        key(&mut ui, KeyCode::Char('2'));
+        assert!(ui.parked_question().is_some_and(super::view::Question::is_review), "the Submit tab");
+        key(&mut ui, KeyCode::Char('1'));
+        assert_eq!(
+            sent_move.try_recv().expect("1 sends the answers"),
+            QuestionMove { answer: Some(vec!["e2e".to_string()]), draft: String::new(), to: None }
+        );
+        assert!(ui.parked.is_none());
+
+        let (declined, mut declined_answer, mut declined_move) =
+            step_prompt(&ids, 1, answered(), "Which checks?", options(), false);
+        ui.block(declined);
+        key(&mut ui, KeyCode::Char('1'));
+        assert!(ui.parked_question().is_some_and(super::view::Question::is_review), "the Submit tab");
+        key(&mut ui, KeyCode::Char('2'));
+        assert!(ui.parked.is_none(), "2 ends the call");
+        assert!(declined_move.try_recv().is_err(), "and sends nothing");
+        assert!(declined_answer.try_recv().is_err());
+        let rows = history(&ui);
+        assert!(rows.iter().any(|row| row == "• Questions 2/2 answered (interrupted)"), "{rows:#?}");
+    }
+
+    /// A multi-select question come back to, its box turned off, then Esc:
+    /// the scrollback keeps the question as it stood — unanswered — not the
+    /// answer it was asked with (I-209-zoq-2).
+    #[test]
+    fn esc_after_a_box_turned_off_keeps_the_answer_as_it_stands() {
+        use crossterm::event::KeyCode;
+        use runtime::message_stream::QuestionOption;
+
+        let mut ui = test_ui();
+        let ids = BlockIdGen::default();
+        let (second, _second_answer, _second_move) = step_prompt(
+            &ids,
+            1,
+            vec![("Which store?".to_string(), Some(vec!["Redis".to_string()])), ("Which checks?".to_string(), Some(vec!["Unit".to_string()]))],
+            "Which checks?",
+            vec![QuestionOption::plain("Unit"), QuestionOption::plain("e2e")],
+            true,
+        );
+        ui.block(second);
+        assert!(screen(&ui).iter().any(|row| row.contains("[x] Unit")), "{:#?}", screen(&ui));
+        key(&mut ui, KeyCode::Char(' '));
+        key(&mut ui, KeyCode::Esc);
+        let rows = history(&ui);
+        assert!(rows.iter().any(|row| row == "  · Checks (unanswered)"), "{rows:#?}");
+        assert!(!rows.iter().any(|row| row.contains("Checks → Unit")), "{rows:#?}");
+    }
+
+    /// A single-select question answered in its own words, come back to and
+    /// answered with an option: the words are no longer its answer, so the
+    /// row lets them go — they do not ride the move, nor reach the composer
+    /// on a later Esc (I-209-zoq-2).
+    #[test]
+    fn an_option_chosen_over_an_own_answer_lets_its_words_go() {
+        use crossterm::event::KeyCode;
+        use runtime::message_stream::{QuestionMove, QuestionOption};
+
+        let mut ui = test_ui();
+        let ids = BlockIdGen::default();
+        let (first, _first_answer, mut first_move) = step_prompt(
+            &ids,
+            0,
+            vec![("Which store?".to_string(), Some(vec!["Valkey".to_string()])), ("Which checks?".to_string(), None)],
+            "Which store?",
+            vec![QuestionOption::plain("Redis"), QuestionOption::plain("Memory")],
+            false,
+        );
+        ui.block(first);
+        assert!(screen(&ui).iter().any(|row| row.contains("3. Valkey ✔")), "{:#?}", screen(&ui));
+        key(&mut ui, KeyCode::Char('1'));
+        assert_eq!(
+            first_move.try_recv().expect("answered with Redis"),
+            QuestionMove { answer: Some(vec!["Redis".to_string()]), draft: String::new(), to: Some(1) }
+        );
+    }
+
     #[test]
     fn a_finished_sibling_does_not_reannounce_the_tool_still_running() {
         use runtime::message_stream::types::ToolResultBody;
