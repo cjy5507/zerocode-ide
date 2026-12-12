@@ -82,19 +82,16 @@ def parse_args(argv):
 def arms_of(specs):
     if not specs:
         return [("shipped", None)]
-    arms = []
-    seen = set()
+    arms, seen = [], set()
     for spec in specs:
         if not isinstance(spec, str) or "=" not in spec:
             raise ValueError(f"invalid --arm {spec!r}: expected name=<json>")
         raw_name, _, overlay = spec.partition("=")
         name = raw_name.strip()
-        if not name:
-            raise ValueError(f"invalid --arm {spec!r}: empty arm name")
+        if not name or not overlay.strip():
+            raise ValueError(f"invalid --arm {spec!r}: empty arm name or overlay")
         if name in seen:
             raise ValueError(f"duplicate --arm: {name!r}")
-        if not overlay.strip():
-            raise ValueError(f"invalid --arm {spec!r}: empty JSON overlay")
         json.loads(overlay)  # refuse a malformed arm before any run is paid for
         seen.add(name)
         arms.append((name, overlay))
@@ -105,7 +102,7 @@ def tasks_in(root, only):
     wanted = None
     if only is not None:
         parts = [part.strip() for part in only.split(",")]
-        if not parts or any(not part for part in parts):
+        if any(not part for part in parts):
             raise ValueError(f"invalid --only list: {only!r}")
         wanted = set(parts)
 
@@ -114,48 +111,37 @@ def tasks_in(root, only):
         raise ValueError(f"tasks directory not found: {root}")
 
     available = []
-    available_ids = set()
     for task in sorted(root_path.iterdir()):
         meta_path = task / "meta.json"
-        if not task.is_dir() or not (task / "prompt.txt").is_file() or not meta_path.is_file():
-            continue
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        task_id = meta.get("id")
-        if task_id is not None:
-            available_ids.add(task_id)
-        available.append((task, meta))
+        if task.is_dir() and (task / "prompt.txt").is_file() and meta_path.is_file():
+            available.append((task, json.loads(meta_path.read_text(encoding="utf-8"))))
 
     if wanted is not None:
-        unknown = sorted(wanted - available_ids)
+        unknown = sorted(wanted - {meta.get("id") for _, meta in available})
         if unknown:
             raise ValueError(f"unknown task id(s) in --only: {', '.join(unknown)}")
-        selected = [(task, meta) for task, meta in available if meta.get("id") in wanted]
-    else:
-        selected = available
+        available = [(task, meta) for task, meta in available if meta.get("id") in wanted]
 
-    if not selected:
+    if not available:
         raise ValueError(f"no tasks found in {root}")
-    return selected
+    return available
 
 
-def prepare_workdir(task):
-    work = Path(tempfile.mkdtemp(prefix=f"zo-bench-{task.name}-"))
+def prepare_workdir(task, dest=None):
+    work = Path(tempfile.mkdtemp(prefix=f"zo-bench-{task.name}-")) if dest is None else Path(dest)
     try:
         shutil.copytree(task / "repo", work, dirs_exist_ok=True)
         for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "task"]):
             subprocess.run(["git", *GIT_IDENTITY, *GIT_NO_UPKEEP, *args], cwd=work, check=True, capture_output=True)
         return work
     except Exception:
-        shutil.rmtree(work, ignore_errors=True)
+        if dest is None:
+            shutil.rmtree(work, ignore_errors=True)
         raise
 
 
-def _coerce_text(value):
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
+def _timeout_text(value):
+    return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (value or "")
 
 
 def run_zo(args, model, overlay, work, prompt, answer):
@@ -181,12 +167,12 @@ def run_zo(args, model, overlay, work, prompt, answer):
             encoding="utf-8", errors="replace",
             timeout=args.timeout, stdin=subprocess.DEVNULL,
         )
-        return done.returncode, _coerce_text(done.stdout), _coerce_text(done.stderr), time.monotonic() - started, False
+        return done.returncode, done.stdout or "", done.stderr or "", time.monotonic() - started, False
     except subprocess.TimeoutExpired as expired:
         return (
             None,
-            _coerce_text(expired.stdout),
-            _coerce_text(expired.stderr),
+            _timeout_text(expired.stdout),
+            _timeout_text(expired.stderr),
             time.monotonic() - started,
             True,
         )
@@ -221,7 +207,9 @@ def read_events(stdout):
             if isinstance(raw_tokens, int) and not isinstance(raw_tokens, bool) and raw_tokens >= 0:
                 total_tokens = raw_tokens if total_tokens is None else max(total_tokens, raw_tokens)
         elif kind == "tool_call":
-            calls[event.get("id")] = event.get("name")
+            call_id = event.get("id")
+            if call_id is None or (isinstance(call_id, (str, int)) and not isinstance(call_id, bool)):
+                calls[call_id] = event.get("name")
         elif kind == "tool_result" and event.get("is_error"):
             tool_errors += 1
         elif kind == "stream_phase":
@@ -262,16 +250,13 @@ def judge(task, work, answer):
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
     else:
-        scratch = Path(tempfile.mkdtemp(prefix=f"zo-judge-{task.name}-"))
-        try:
+        with tempfile.TemporaryDirectory(prefix=f"zo-judge-{task.name}-") as scratch:
             shutil.copytree(work, scratch, dirs_exist_ok=True)
             done = subprocess.run(
-                ["sh", str(task / "hidden" / "verify.sh"), str(scratch), str(task / "repo"), str(answer)],
+                ["sh", str(task / "hidden" / "verify.sh"), scratch, str(task / "repo"), str(answer)],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
-        finally:
-            shutil.rmtree(scratch, ignore_errors=True)
-    return done.returncode == 0, (_coerce_text(done.stdout) + _coerce_text(done.stderr)).strip()[-600:]
+    return done.returncode == 0, ((done.stdout or "") + (done.stderr or "")).strip()[-600:]
 
 
 def wilson_lower(passed, total, z=1.96):
@@ -283,47 +268,78 @@ def wilson_lower(passed, total, z=1.96):
     return (centre - spread) / (1 + z * z / total)
 
 
+def _valid_tokens(row):
+    tok = row.get("total_tokens")
+    return tok if isinstance(tok, int) and not isinstance(tok, bool) and tok >= 0 else None
+
+
 def summarize(rows):
     groups = {}
     for row in rows:
         groups.setdefault((row["model"], row["arm"]), []).append(row)
     print(
         f"{'model':24} {'arm':14} {'pass':>7} {'exec':>7} {'art':>7} {'wilson95':>9} "
-        f"{'wall_s':>7} {'tokens':>8} {'tok_n':>7} {'req':>5} {'calls':>6} {'tool_err':>8} {'wire_model'}"
+        f"{'wall_s':>7} {'tokens':>8} {'tok_n':>7} {'partial':>7} {'req':>5} {'calls':>6} {'tool_err':>8} {'wire_model'}"
     )
     for (model, arm), group in sorted(groups.items()):
         total = len(group)
         passed = sum(1 for row in group if row["passed"])
         exec_ok = sum(1 for row in group if row.get("execution_ok", row["passed"]))
         art_ok = sum(1 for row in group if row.get("artifact_passed", row["passed"]))
-        observed_tokens = [
-            row["total_tokens"]
-            for row in group
-            if isinstance(row.get("total_tokens"), int) and not isinstance(row.get("total_tokens"), bool)
-        ]
-        tok_str = f"{statistics.median(observed_tokens):.0f}" if observed_tokens else "unobs"
-        tok_n = f"{len(observed_tokens)}/{total}"
-        wire_models = []
+        complete_tokens = []
+        partial_tokens = 0
         for row in group:
-            for wm in row.get("models") or ():
-                if wm not in wire_models:
-                    wire_models.append(wm)
-        if not wire_models:
-            wire_str = "unobs"
-        elif any(wm != model for wm in wire_models):
-            wire_str = ",".join(wire_models)
-        else:
-            wire_str = "="
+            tok = _valid_tokens(row)
+            if tok is None:
+                continue
+            if row.get("tokens_partial") or row.get("timed_out"):
+                partial_tokens += 1
+            else:
+                complete_tokens.append(tok)
+        tok_str = f"{statistics.median(complete_tokens):.0f}" if complete_tokens else "unobs"
+        tok_n = f"{len(complete_tokens)}/{total}"
+        wire_models = list(dict.fromkeys(wm for row in group for wm in (row.get("models") or ())))
+        wire_str = "unobs" if not wire_models else (",".join(wire_models) if any(wm != model for wm in wire_models) else "=")
         print(
             f"{model:24} {arm:14} {passed:>3}/{total:<3} {exec_ok:>3}/{total:<3} {art_ok:>3}/{total:<3} "
             f"{wilson_lower(passed, total):>9.2f} "
             f"{statistics.median(row['wall_s'] for row in group):>7.0f} "
-            f"{tok_str:>8} {tok_n:>7} "
+            f"{tok_str:>8} {tok_n:>7} {partial_tokens:>7} "
             f"{statistics.mean(row.get('requests', 0) for row in group):>5.1f} "
             f"{statistics.mean(row['tool_calls'] for row in group):>6.1f} "
             f"{statistics.mean(row['tool_errors'] for row in group):>8.1f} "
             f"{wire_str}"
         )
+
+
+def run_one(args, task, meta, prompt, model, arm, overlay, attempt):
+    with tempfile.TemporaryDirectory(prefix=f"zo-bench-{task.name}-") as work_dir, \
+         tempfile.TemporaryDirectory(prefix=f"zo-bench-said-{task.name}-") as said_dir:
+        work = prepare_workdir(task, work_dir)
+        # Beside the tree, not in it: the model neither sees
+        # the file nor finds it in `git status`.
+        answer = Path(said_dir) / "last-message.txt"
+        code, stdout, stderr, wall, timed_out = run_zo(args, model, overlay, work, prompt, answer)
+        artifact_passed, verdict = judge(task, work, answer)
+    events = read_events(stdout)
+    execution_ok = (code == 0) and (not timed_out) and (events["status"] == "succeeded")
+    passed = artifact_passed and execution_ok
+    tokens_partial = (events["total_tokens"] is not None) and (timed_out or events["status"] is None)
+    row = {
+        "task": meta.get("id"), "slug": meta.get("slug"), "model": model,
+        "arm": arm, "attempt": attempt,
+        "passed": passed, "artifact_passed": artifact_passed, "execution_ok": execution_ok,
+        "wall_s": round(wall, 1), "exit": code, "timed_out": timed_out,
+        "tokens_partial": tokens_partial,
+        "verdict": verdict, "stderr_tail": stderr.strip()[-300:],
+        **events,
+    }
+    outcome = "PASS" if passed else (
+        "FAIL(exec)" if artifact_passed else ("FAIL(art)" if execution_ok else "FAIL(exec+art)")
+    )
+    wire_note = f" wire={','.join(events['models'])}" if any(m != model for m in events["models"]) else ""
+    print(f"{meta.get('id'):>4} {model:24} {arm:14} {outcome:14} {wall:6.0f}s{wire_note}", flush=True)
+    return row
 
 
 def main(argv):
@@ -341,50 +357,10 @@ def main(argv):
             for model in args.model:
                 for arm, overlay in arms:
                     for attempt in range(args.repeat):
-                        work = None
-                        said = None
-                        try:
-                            work = prepare_workdir(task)
-                            # Beside the tree, not in it: the model neither sees
-                            # the file nor finds it in `git status`.
-                            said = Path(tempfile.mkdtemp(prefix=f"zo-bench-said-{task.name}-"))
-                            answer = said / "last-message.txt"
-                            code, stdout, stderr, wall, timed_out = run_zo(args, model, overlay, work, prompt, answer)
-                            artifact_passed, verdict = judge(task, work, answer)
-                            events = read_events(stdout)
-                            execution_ok = (code == 0) and (not timed_out) and (events["status"] == "succeeded")
-                            passed = artifact_passed and execution_ok
-                            row = {
-                                "task": meta.get("id"), "slug": meta.get("slug"), "model": model,
-                                "arm": arm, "attempt": attempt,
-                                "passed": passed, "artifact_passed": artifact_passed, "execution_ok": execution_ok,
-                                "wall_s": round(wall, 1), "exit": code, "timed_out": timed_out,
-                                "verdict": verdict, "stderr_tail": stderr.strip()[-300:],
-                                **events,
-                            }
-                            rows.append(row)
-                            out.write(json.dumps(row) + "\n")
-                            out.flush()
-                            if passed:
-                                outcome = "PASS"
-                            elif artifact_passed and not execution_ok:
-                                outcome = "FAIL(exec)"
-                            elif execution_ok and not artifact_passed:
-                                outcome = "FAIL(art)"
-                            else:
-                                outcome = "FAIL(exec+art)"
-                            wire_note = ""
-                            if events["models"] and any(m != model for m in events["models"]):
-                                wire_note = f" wire={','.join(events['models'])}"
-                            print(
-                                f"{meta.get('id'):>4} {model:24} {arm:14} {outcome:14} {wall:6.0f}s{wire_note}",
-                                flush=True,
-                            )
-                        finally:
-                            if work is not None:
-                                shutil.rmtree(work, ignore_errors=True)
-                            if said is not None:
-                                shutil.rmtree(said, ignore_errors=True)
+                        row = run_one(args, task, meta, prompt, model, arm, overlay, attempt)
+                        rows.append(row)
+                        out.write(json.dumps(row) + "\n")
+                        out.flush()
     summarize(rows)
     return 0
 
