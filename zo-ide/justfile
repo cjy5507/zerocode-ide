@@ -66,10 +66,10 @@ doc:
 # test its crate's folder as the working folder, zo writes `.zo/` there, and
 # `.gitignore` hides it: this is the only place it shows. It runs after `test`,
 # whose binaries it has to see the leftovers of.
-# Use `--workspace` so feature unification matches `test:` above and reuses its
-# compiled binary (~0.5s) instead of rebuilding all crates with `-p zo-ide`.
+# Scan `crates/` directly with POSIX `find` instead of re-invoking `cargo`,
+# falling back to the Rust guard only when no POSIX `find` is available.
 stray-zo:
-    cargo test --workspace --test stray_dot_zo
+    @finder=; if command -v find >/dev/null 2>&1; then finder=$(command -v find); case "$(uname -s 2>/dev/null || echo unknown):$finder" in MINGW*:*[Ss][Yy][Ss][Tt][Ee][Mm]32[\\/]*|MSYS*:*[Ss][Yy][Ss][Tt][Ee][Mm]32[\\/]*|CYGWIN*:*[Ss][Yy][Ss][Tt][Ee][Mm]32[\\/]*|MINGW*:*[Ss][Yy][Ss][Ww][Oo][Ww]64[\\/]*|MSYS*:*[Ss][Yy][Ss][Ww][Oo][Ww]64[\\/]*|CYGWIN*:*[Ss][Yy][Ss][Ww][Oo][Ww]64[\\/]*) if [ -x /usr/bin/find ]; then finder=/usr/bin/find; else finder=; fi ;; esac; fi; if [ -n "$finder" ]; then rc=0; stray=$("$finder" crates \( -name target -o -name node_modules -o -name .git \) -prune -o -type d -name .zo -prune -print) || rc=$?; if [ -n "$stray" ]; then printf '%s\n' "a test left zo's bookkeeping in crate folder(s):" "$stray" '`.gitignore` hides them. Find the test by the file names inside (a session id, an artifact'\''s sha) and give it a folder of its own: a temp folder as the working folder or root, or `ZO_ARTIFACT_STORE` / `ZO_TRACE_ROOT` pointed at one. Delete the folders afterwards; nothing of value is in them.' >&2; exit 1; fi; if [ "$rc" -ne 0 ]; then exit "$rc"; fi; else :; cargo test --workspace --test stray_dot_zo; fi
 
 verify: fmt-check doc clippy test stray-zo win-check-if-available
 
