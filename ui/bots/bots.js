@@ -4324,12 +4324,20 @@
     return dom.composerInput.value !== "" || state.composerAttachments.length > 0 || state.composerVaultNotes.length > 0;
   }
 
-  function isComposerMatchingOriginal(originalText) {
+  function isDraftMatchingTextOnly(draft, originalText) {
     return typeof originalText === "string"
       && originalText !== ""
-      && dom.composerInput?.value === originalText
-      && state.composerAttachments.length === 0
-      && state.composerVaultNotes.length === 0;
+      && draft?.text === originalText
+      && !draft?.attachments?.length
+      && !draft?.vaultNotes?.length;
+  }
+
+  function isComposerMatchingOriginal(originalText) {
+    return isDraftMatchingTextOnly({
+      text: dom.composerInput?.value,
+      attachments: state.composerAttachments,
+      vaultNotes: state.composerVaultNotes,
+    }, originalText);
   }
 
   function restoreReselectComposerText(channelId, originalText) {
@@ -4727,7 +4735,7 @@
     if (!botId || triggerSeq == null || isChannelLocked(targetChannelId)) return;
     state.cancelledStreams.delete(streamKey(targetChannelId, botId));
     const deltaVersion = relayDeltaVersion(targetChannelId);
-    const turn = { botId, ended: false };
+    const turn = { botId, ended: false, humanSeq: triggerSeq, failedErrorKind: null };
     state.sendingTurns.set(targetChannelId, turn);
     const originalText = resolveOriginalHumanText(targetChannelId, triggerSeq);
     state.failedTurnsByChannel.delete(targetChannelId);
@@ -4932,10 +4940,15 @@
       channel_id, bot_id: bot.id, text, force_reanchor: false,
     }, triggerEvent))) return;
     state.failedDrafts.delete(failedDraftKey(channel_id, bot.id));
-    if (state.activeChannelId === channel_id && state.activeBotId === bot.id && dom.composerInput.value === draft) {
-      dom.composerInput.value = "";
-      closeMentionPopup();
-      syncSendButtonState();
+    if (state.activeChannelId === channel_id) {
+      if (isComposerMatchingOriginal(draft)) {
+        dom.composerInput.value = "";
+        state.channelDrafts.delete(channel_id);
+        closeMentionPopup();
+        syncSendButtonState();
+      }
+    } else if (isDraftMatchingTextOnly(state.channelDrafts.get(channel_id), draft)) {
+      state.channelDrafts.delete(channel_id);
     }
   }
 
@@ -5852,6 +5865,43 @@
     return !ev.live_text && (!ev.activity || ev.activity === "thinking");
   }
 
+  function sendingTurnOwner(delta) {
+    const channelId = delta?.channel_id ?? delta?.message?.channel_id;
+    if (!channelId || !delta?.bot_id) return null;
+    const turn = state.sendingTurns.get(channelId);
+    return turn && turn.botId === delta.bot_id ? turn : null;
+  }
+
+  function recordSendingTurnReceipt(delta) {
+    const turn = sendingTurnOwner(delta);
+    if (!turn) return { skipFailedStrip: false };
+    if (delta.kind === "human_message") {
+      if (typeof delta.message?.seq === "number" && turn.humanSeq == null) {
+        turn.humanSeq = delta.message.seq;
+      }
+      return { skipFailedStrip: false };
+    }
+    if (delta.kind === "turn_failed") {
+      const seq = delta.trigger_seq ?? delta.message?.reply_to_seq ?? null;
+      if (seq != null && turn.humanSeq === seq) {
+        turn.ended = true;
+        if (turn.failedErrorKind == null) {
+          turn.failedErrorKind = delta.error_kind || delta.message?.error_kind || "execution_failed";
+        }
+        return { skipFailedStrip: false };
+      }
+      return { skipFailedStrip: true };
+    }
+    if (delta.mood || delta.kind === "turn_cancelled" || delta.kind === "turn_completed") {
+      if (delta.kind === "turn_streaming" && isBusyMood(delta.mood) && !turn.ended) {
+        state.composerMoodOwners.set(delta.bot_id, turn);
+      } else {
+        turn.ended = true;
+      }
+    }
+    return { skipFailedStrip: false };
+  }
+
   let pendingDeltaRaf = false;
   const queuedDeltas = [];
   const afterDraws = [];
@@ -5861,26 +5911,7 @@
     }
     if (delta.kind === "human_message") {
       const ch = delta.channel_id ?? delta.message?.channel_id;
-      if (ch) {
-        clearCancelledStreamsForChannel(ch);
-        const sending = state.sendingTurns.get(ch);
-        if (sending) {
-          sending.humanPersisted = true;
-          if (typeof delta.message?.seq === "number") sending.humanPersistedSeq = delta.message.seq;
-        }
-      }
-    }
-    if (delta.kind === "turn_failed" && delta.channel_id) {
-      const sending = state.sendingTurns.get(delta.channel_id);
-      const seq = delta.trigger_seq ?? delta.message?.reply_to_seq ?? null;
-      if (sending && seq != null) {
-        sending.humanPersisted = true;
-        sending.humanPersistedSeq = seq;
-        sending.failedDelta = {
-          errorKind: delta.error_kind || delta.message?.error_kind || "execution_failed",
-          triggerSeq: seq,
-        };
-      }
+      if (ch) clearCancelledStreamsForChannel(ch);
     }
     if (delta.kind === "turn_streaming" && delta.bot_id && delta.channel_id) {
       const key = streamKey(delta.channel_id, delta.bot_id);
@@ -5891,22 +5922,15 @@
     }
     // Track ownership at receipt, even if the failed invoke settles before the next frame.
     if (delta.bot_id && (delta.mood || delta.kind === "turn_cancelled" || delta.kind === "turn_completed" || delta.kind === "turn_failed")) {
-      const turn = state.sendingTurns.get(delta.channel_id);
       state.composerMoodOwners.delete(delta.bot_id);
-      if (turn?.botId === delta.bot_id) {
-        if (delta.kind === "turn_streaming" && isBusyMood(delta.mood) && !turn.ended) {
-          state.composerMoodOwners.set(delta.bot_id, turn);
-        } else {
-          turn.ended = true;
-        }
-      }
     }
+    const { skipFailedStrip } = recordSendingTurnReceipt(delta);
     // A queued turn can change the relay after an earlier IPC built its reply.
     // Count events at receipt, even before the next frame applies them.
     if (delta.channel_id && ["relay_paused", "relay_discarded", "relay_stopped"].includes(delta.kind)) {
       state.relayDeltaVersions.set(delta.channel_id, relayDeltaVersion(delta.channel_id) + 1);
     }
-    queuedDeltas.push(delta);
+    queuedDeltas.push({ ev: delta, skipFailedStrip });
     if (pendingDeltaRaf) return;
     pendingDeltaRaf = true;
     requestAnimationFrame(() => {
@@ -5925,7 +5949,7 @@
       let failedStripChanged = false;
       let undoBarChanged = false;
       while (queuedDeltas.length) {
-        const ev = queuedDeltas.shift();
+        const { ev, skipFailedStrip: ignoreFailedStrip } = queuedDeltas.shift();
         if (ev.kind === "channel_deleted" && ev.channel_id) {
           if (removeChannelLocally(ev.channel_id)) deletedActiveChanged = true;
           channelsChanged = true;
@@ -6076,7 +6100,7 @@
             rested: false,
           });
         }
-        if (ev.kind === "turn_failed" && ev.channel_id) {
+        if (ev.kind === "turn_failed" && ev.channel_id && !ignoreFailedStrip) {
           const triggerSeq = ev.trigger_seq ?? ev.message?.reply_to_seq ?? null;
           if (triggerSeq != null) {
             const prevFail = state.failedTurnsByChannel.get(ev.channel_id);
@@ -6418,7 +6442,7 @@
       const isActiveTarget = () => state.activeBotId === bot.id && state.activeChannelId === targetChannelId;
       const busyAtStart = new Set(state.registry.bots.filter(isBotBusy));
       const deltaVersion = relayDeltaVersion(targetChannelId);
-      const turn = { botId: bot.id, ended: false, humanPersisted: false, humanPersistedSeq: null, failedDelta: null };
+      const turn = { botId: bot.id, ended: false, humanSeq: null, failedErrorKind: null };
       state.sendingTurns.set(targetChannelId, turn);
       if (bot.id !== state.activeBotId) void selectBot(bot.id, { restoreDraft: false });
       const savedAttachments = fromOverride ? [] : [...state.composerAttachments];
@@ -6524,13 +6548,12 @@
             if (!document.hidden) vlist.setItems(state.messages);
           }
           dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? plainError(err)}`;
-          const persistedSeq = turn.failedDelta?.triggerSeq ?? turn.humanPersistedSeq ?? null;
-          if (turn.humanPersisted && persistedSeq != null) {
+          if (turn.humanSeq != null) {
             state.failedTurnsByChannel.set(targetChannelId, {
               channelId: targetChannelId,
               botId: bot.id,
-              errorKind: turn.failedDelta?.errorKind ?? inferErrorKind(err),
-              triggerSeq: persistedSeq,
+              errorKind: turn.failedErrorKind ?? inferErrorKind(err),
+              triggerSeq: turn.humanSeq,
               originalText: fromOverride ? null : (sendText || null),
             });
           } else if (!fromOverride && !deletedChannelIds.has(targetChannelId)) {
