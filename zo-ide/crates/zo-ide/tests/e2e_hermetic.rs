@@ -14315,3 +14315,213 @@ async fn e2e_plain_pty_exits_on_slash_exit_alone_with_open_terminal() {
     let _ = run.finish();
     assert!(service.request_bodies().await.is_empty());
 }
+
+fn configure_hermetic_zo_command(
+    command: &mut tokio::process::Command,
+    layout: &Layout,
+    base_url: &str,
+    args: &[&str],
+) {
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy();
+        if key.starts_with("ZEROCODE_")
+            || key.starts_with("ZO_EVENTS_")
+            || key.starts_with("ZO_SERVE_")
+            || key.starts_with("ZO_MODEL_")
+            || key.starts_with("ZO_LAUNCH_")
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+        .args(args)
+        .current_dir(&layout.cwd)
+        .env("HOME", &layout.home)
+        .env("USERPROFILE", &layout.home)
+        .env("ZO_CONFIG_HOME", &layout.home)
+        .env("TMPDIR", &layout.state)
+        .env("ZO_DISABLE_MODEL_DISCOVERY", "1")
+        .env("CODEX_HOME", layout.home.join("codex"))
+        .env("ZO_CODEX_HOME", layout.home.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", layout.home.join("claude"))
+        .env_remove(api::managed_account::CLAUDE_SECURE_STORAGE_DIR_ENV)
+        .env("ZO_SESSION_ROOT", &layout.sessions)
+        .env("ZO_STATE_DIR", &layout.state)
+        .env("ANTHROPIC_BASE_URL", base_url)
+        .env("ANTHROPIC_API_KEY", "test-dummy-key")
+        .env("ZO_DISABLE_KEYCHAIN", "1")
+        .env_remove("ZO_TUI_STYLE")
+        .env_remove(zo_ide::tui::theme::THEME_ENV)
+        .env_remove(zo_ide::tui::ground::TERMINAL_BACKGROUND_ENV)
+        .env_remove(zo_ide::tui::ground::COLORFGBG_ENV)
+        .env("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1")
+        .env("TERM", "xterm-256color")
+        .env("RUST_BACKTRACE", "1")
+        .env_remove("NO_COLOR")
+        .env_remove("ZO_HOME")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("XAI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("ZO_CUSTOM_PROVIDERS")
+        .env_remove(runtime::second_brain::VAULT_ENV)
+        .env_remove("ZO_AUTO_VERIFY")
+        .env_remove("ZO_AUTO_VERIFY_CMD")
+        .env_remove("ZO_TUI_FOLD_MARKERS")
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .env_remove("ZO_SUBAGENT_MODE");
+}
+
+async fn run_plain_on_shared_pipe(
+    layout: &Layout,
+    base_url: &str,
+    input: &[u8],
+    timeout: Duration,
+) -> (std::process::ExitStatus, Vec<u8>, String, String) {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let (pipe_read, mut pipe_write) = std::io::pipe().expect("open shared pipe");
+    pipe_write.write_all(input).expect("write shared pipe");
+    pipe_write.flush().expect("flush shared pipe");
+
+    let child_stdin = pipe_read.try_clone().expect("clone shared pipe read end");
+    let stdout_path = layout.state.join("shared-pipe-stdout.log");
+    let stderr_path = layout.state.join("shared-pipe-stderr.log");
+    let stdout_file = fs::File::create(&stdout_path).expect("create stdout log");
+    let stderr_file = fs::File::create(&stderr_path).expect("create stderr log");
+
+    let binary = std::env::var_os("ZO_E2E_BIN")
+        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_zo")), PathBuf::from);
+    let mut command = tokio::process::Command::new(binary);
+    configure_hermetic_zo_command(
+        &mut command,
+        layout,
+        base_url,
+        &["--plain", "--permission-mode", "danger-full-access"],
+    );
+    let mut child = command
+        .stdin(Stdio::from(child_stdin))
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn zo --plain on shared pipe");
+    drop(command);
+
+    let Ok(result) = tokio::time::timeout(timeout, child.wait()).await else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+        let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+        panic!(
+            "zo --plain did not exit within {timeout:?} while pipe writer stayed open;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    };
+    let status = result.expect("wait for zo --plain");
+
+    // Close the writer only after zo exits so the second reader gets EOF
+    // right after whatever unread bytes remain in the shared pipe.
+    drop(pipe_write);
+
+    let next_reader = tokio::time::timeout(
+        timeout,
+        tokio::process::Command::new("cat")
+            .stdin(Stdio::from(pipe_read))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .expect("second reader timed out reading shared pipe")
+    .expect("run second reader on shared pipe");
+    assert!(
+        next_reader.status.success(),
+        "second reader exited with {:?}: {}",
+        next_reader.status,
+        String::from_utf8_lossy(&next_reader.stderr)
+    );
+
+    let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+    (status, next_reader.stdout, stdout, stderr)
+}
+
+/// Two CLI readers sharing one OS pipe: `zo --plain` must exit 0 on `/exit`
+/// (and its `/quit` alias, with outer whitespace or CRLF) even while the pipe
+/// writer stays open, leaving the next reader's bytes unread in the pipe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_plain_shared_pipe_preserves_next_reader_bytes_while_writer_stays_open() {
+    for (label, input, expected_unread) in [
+        ("lf", b"/exit\nnext\n".as_slice(), b"next\n".as_slice()),
+        (
+            "crlf-alias",
+            b"  /quit \r\nnext\r\n".as_slice(),
+            b"next\r\n".as_slice(),
+        ),
+    ] {
+        let layout = Layout::new();
+        let service = ScriptedAnthropicService::text("unused")
+            .await
+            .expect("start unused provider");
+        let (status, unread, stdout, stderr) = run_plain_on_shared_pipe(
+            &layout,
+            service.base_url(),
+            input,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            status.success(),
+            "case {label}: zo --plain exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            service.request_bodies().await.is_empty(),
+            "case {label}: exit command must not send a model request"
+        );
+        assert_eq!(
+            unread.as_slice(),
+            expected_unread,
+            "case {label}: next reader got {:?}, expected {:?}",
+            String::from_utf8_lossy(&unread),
+            String::from_utf8_lossy(expected_unread)
+        );
+    }
+}
+
+/// Bracketed paste mode must keep a pasted `/exit` line inside the single turn
+/// submission while stopping at the real `/exit` line after it so the next
+/// reader on the same pipe receives its trailing bytes intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_shared_pipe_preserves_paste_mode_before_exit() {
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("ok")
+        .await
+        .expect("start scripted provider");
+    let input = b"\x1b[200~alpha\n/exit\nbeta\x1b[201~\n/exit\nnext\n";
+    let (status, unread, stdout, stderr) =
+        run_plain_on_shared_pipe(&layout, service.base_url(), input, TEST_TIMEOUT).await;
+    assert!(
+        status.success(),
+        "zo --plain exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(bodies.len(), 1, "expected one pasted turn request: {bodies:?}");
+    let body = parse_body(&bodies[0]);
+    assert_eq!(
+        user_texts(&body),
+        vec![vec!["alpha\n/exit\nbeta".to_string()]],
+        "pasted /exit must stay inside one user turn: {body}"
+    );
+    assert!(
+        !stdout.contains("steer queued"),
+        "pasted lines must not split into steers:\n{stdout}"
+    );
+    assert_eq!(
+        unread.as_slice(),
+        b"next\n".as_slice(),
+        "next reader got {:?}, expected \"next\\n\"",
+        String::from_utf8_lossy(&unread)
+    );
+}
