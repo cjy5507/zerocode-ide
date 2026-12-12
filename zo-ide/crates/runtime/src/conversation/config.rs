@@ -478,6 +478,12 @@ where
          self.invocation_output_budget.map(|(baseline, _)| self.usage_tracker.cumulative_usage().output_tokens.saturating_sub(baseline)))
     }
 
+    pub(super) fn consume_invocation_iteration(&mut self) {
+        if let Some(remaining) = &mut self.invocation_iterations_remaining {
+            *remaining = remaining.saturating_sub(1);
+        }
+    }
+
     /// Set the per-turn cumulative-output-token budget (the cost circuit
     /// breaker). `None` clears it (unbounded). See
     /// `ConversationRuntime::turn_output_token_budget`.
