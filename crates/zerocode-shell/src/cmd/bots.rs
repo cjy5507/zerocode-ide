@@ -1834,7 +1834,44 @@ fn validate_acp_binding(
     } else {
         binding.acp_agent_id = None;
     }
+    if binding.provider == BotProvider::ZoEndpoint {
+        binding.yolo = false;
+    }
     Ok(())
+}
+
+/// Decides whether a live wire ask should be auto-approved in YOLO mode.
+/// Clarifying questions (`ask_kind == "question"`) always reach the person.
+pub(crate) fn decide_yolo_auto_allow(yolo_enabled: bool, ask_kind: &str) -> bool {
+    yolo_enabled && ask_kind != "question"
+}
+
+/// Returns the cataloged non-interactive permission-skip flags for Antigravity
+/// from `zerocode_core::launch::default_launch_args`.
+pub(crate) fn antigravity_yolo_args() -> Vec<String> {
+    zerocode_core::launch::default_launch_args(zerocode_core::agent::AgentKind::Antigravity.slug())
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+fn live_bot_yolo(state: &AppState, bot: &BotSpec) -> bool {
+    load_registry(state.config_root())
+        .ok()
+        .and_then(|registry| registry.get(&bot.id).map(|saved| saved.binding.yolo))
+        .unwrap_or(bot.binding.yolo)
+}
+
+fn cancel_running_turns_for_bot(app: &AppHandle, state: &AppState, hand: TurnHand, bot_id: &str) {
+    let channels: Vec<String> = state
+        .bots()
+        .turn_channels_snapshot()
+        .into_iter()
+        .filter_map(|(id, ch)| (id == bot_id).then_some(ch))
+        .collect();
+    for channel_id in channels {
+        let _ = cancel_bot_turn_in_channel(app, state, hand, &channel_id, bot_id);
+    }
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -1922,6 +1959,55 @@ pub(crate) fn bots_update(
     )?;
     save_registry(state.config_root(), &registry)?;
     settle_endpoint_key(state.local_data_root(), before.as_ref(), &spec);
+    if before.as_ref().is_some_and(|prev| prev.binding.yolo) && !spec.binding.yolo {
+        cancel_running_turns_for_bot(&app, &state, TurnHand::Person, &spec.id);
+    }
+    stop_warm_sessions(
+        &state.shell_runtime().wires,
+        state.bots().evict_warm_for_bot(&spec.id),
+    );
+    emit_bots_delta(
+        &app,
+        &state,
+        BotDeltaEvent {
+            bot_id: Some(spec.id.clone()),
+            mood: Some(spec.appearance.mood),
+            ..BotDeltaEvent::new("bot_updated", state.bots().budget_snapshot())
+        },
+        true,
+    );
+    Ok(spec)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_set_yolo(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    bot_id: String,
+    yolo: bool,
+) -> Result<BotSpec, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    let mut registry = load_registry(state.config_root())?;
+    let mut spec = registry
+        .get(&bot_id)
+        .cloned()
+        .ok_or_else(|| format!("bot `{bot_id}` not found"))?;
+    if yolo && spec.binding.provider == BotProvider::ZoEndpoint {
+        return Err("yolo_unsupported_for_endpoint".to_string());
+    }
+    let disabling_yolo = spec.binding.yolo && !yolo;
+    spec.binding.yolo = yolo;
+    spec.updated_at_ms = epoch_ms_now();
+    registry
+        .update_bot(spec.clone())
+        .map_err(|e| e.to_string())?;
+    save_registry(state.config_root(), &registry)?;
+    if disabling_yolo {
+        cancel_running_turns_for_bot(&app, &state, TurnHand::Person, &spec.id);
+    }
     stop_warm_sessions(
         &state.shell_runtime().wires,
         state.bots().evict_warm_for_bot(&spec.id),
@@ -3004,6 +3090,9 @@ fn execute_antigravity_turn(
             tuning.push("--effort".to_string());
             tuning.push(effort.to_string());
         }
+        if bot.binding.yolo {
+            tuning.extend(antigravity_yolo_args());
+        }
         return run_warm_wire_turn(
             app,
             state,
@@ -3058,6 +3147,9 @@ fn execute_antigravity_turn(
         .filter(|s| !s.is_empty())
     {
         command.args(["--effort", effort]);
+    }
+    if bot.binding.yolo {
+        command.args(antigravity_yolo_args());
     }
     // `-p`/`--print` consumes its immediate next token as the prompt value.
     command.args(["--print", &prompt_text]);
@@ -3354,6 +3446,7 @@ fn run_warm_wire_turn(
         model: bot.binding.model.clone(),
         effort: bot.binding.effort.clone(),
         acp_agent_id: bot.binding.acp_agent_id.clone(),
+        yolo: bot.binding.yolo,
         workspace_path: cwd.clone(),
         role_hash,
     };
@@ -3991,6 +4084,12 @@ impl WireTurnPort for LiveWire<'_> {
     fn ask_person(&self, ask: &wire_runtime::WireAsk) -> PersonReply {
         self.emitted_output
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        // YOLO mode auto-approves tool/plan permissions via live registry state
+        // so disabling YOLO mid-turn takes effect immediately; clarifying
+        // questions still reach the person because wire CLIs stay interactive.
+        if decide_yolo_auto_allow(live_bot_yolo(self.state, self.bot), ask.kind) {
+            return PersonReply::Allowed(Vec::new());
+        }
         let now_ms = epoch_ms_now();
         let approval = BotApproval {
             id: format!("appr-{}", next_message_seq(now_ms)),
@@ -7283,28 +7382,27 @@ pub(crate) fn bots_resolve_approval(
 /// `false` when no such turn was running — a press that came late — or when
 /// the bot is an Antigravity one: its turn is one blocking call to its CLI
 /// with no way to end it early, so nothing is claimed stopped.
-#[tauri::command(async, rename_all = "snake_case")]
-pub(crate) fn bots_cancel_turn(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    hand: Hand<'_>,
-    channel_id: String,
-    bot_id: String,
+fn cancel_bot_turn_in_channel(
+    app: &AppHandle,
+    state: &AppState,
+    hand: TurnHand,
+    channel_id: &str,
+    bot_id: &str,
 ) -> Result<bool, String> {
     let Some(stopped) = state
         .bots()
-        .cancel_turn(turn_hand_of(hand), &channel_id, &bot_id)
+        .cancel_turn(hand, channel_id, bot_id)
         .map_err(|error| error.to_string())?
     else {
         return Ok(false);
     };
     for card in stopped.approvals {
         emit_bots_delta(
-            &app,
-            &state,
+            app,
+            state,
             BotDeltaEvent {
                 bot_id: Some(card.bot_id.clone()),
-                channel_id: Some(channel_id.clone()),
+                channel_id: Some(channel_id.to_string()),
                 approval: Some(card),
                 ..BotDeltaEvent::new("approval_resolved", state.bots().budget_snapshot())
             },
@@ -7316,18 +7414,18 @@ pub(crate) fn bots_cancel_turn(
     for stopped_bot in stopped.bots {
         for id in state
             .bots()
-            .stop_session_ids_for_bot_in_channel(&channel_id, &stopped_bot)
+            .stop_session_ids_for_bot_in_channel(channel_id, &stopped_bot)
         {
             if !session_ids_to_stop.contains(&id) {
                 session_ids_to_stop.push(id);
             }
         }
         emit_bots_delta(
-            &app,
-            &state,
+            app,
+            state,
             BotDeltaEvent {
                 bot_id: Some(stopped_bot),
-                channel_id: Some(channel_id.clone()),
+                channel_id: Some(channel_id.to_string()),
                 mood: Some(BotMood::Idle),
                 ..BotDeltaEvent::new("turn_cancelled", state.bots().budget_snapshot())
             },
@@ -7335,10 +7433,21 @@ pub(crate) fn bots_cancel_turn(
         );
     }
     if stopped.queue_changed {
-        emit_queue_updated(&app, &state, Some(&bot_id));
+        emit_queue_updated(app, state, Some(bot_id));
     }
     stop_warm_sessions(&state.shell_runtime().wires, session_ids_to_stop);
     Ok(true)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_cancel_turn(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    channel_id: String,
+    bot_id: String,
+) -> Result<bool, String> {
+    cancel_bot_turn_in_channel(&app, &state, turn_hand_of(hand), &channel_id, &bot_id)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]

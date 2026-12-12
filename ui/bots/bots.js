@@ -418,6 +418,7 @@
     inspectorFeedback: document.getElementById("inspector-feedback"),
     routineFeedback: document.getElementById("routine-feedback"),
     btnTakeControl: document.getElementById("btn-take-control"),
+    btnToggleYolo: document.getElementById("btn-toggle-yolo"),
     modal: document.getElementById("bot-modal"),
     modalTitle: document.getElementById("modal-title"),
     modalPreview: document.getElementById("modal-avatar-preview"),
@@ -425,6 +426,8 @@
     botBackupAccountsWrap: document.getElementById("bot-backup-accounts-wrap"),
     botBackupAccountsLabel: document.getElementById("bot-backup-accounts-label"),
     botBackupAccountsList: document.getElementById("bot-backup-accounts-list"),
+    formYoloWrap: document.getElementById("form-yolo-wrap"),
+    formYolo: document.getElementById("form-yolo"),
     btnRefreshContext: document.getElementById("btn-refresh-context"),
     btnSubmitBot: document.getElementById("btn-submit-bot"),
     btnCloseModal: document.getElementById("btn-close-modal"),
@@ -926,7 +929,7 @@
     const errSig = msg.kind === "turn_failed"
       ? `${msg.error_kind ?? ""}:${msg.trigger_seq ?? ""}:${lockedSig}`
       : "";
-    return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood, standing, memorySaved, metricsSig, errSig, afterSig, lockedSig].join("|");
+    return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.binding?.yolo ? 1 : 0, sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood, standing, memorySaved, metricsSig, errSig, afterSig, lockedSig].join("|");
   }
 
   function renderMessageRow(node, msg) {
@@ -1029,6 +1032,13 @@
       name.textContent = senderName(msg);
       if (msg._live && msg._livePrimary !== false) name.id = "live-stream-sender";
       who.appendChild(name);
+      const senderBot = state.registry.bots.find((b) => b.id === msg.sender_id);
+      if (senderBot?.binding?.yolo) {
+        const yoloBadge = document.createElement("span");
+        yoloBadge.className = "bots-yolo-badge";
+        yoloBadge.textContent = t("bots.yoloBadge", "YOLO");
+        who.appendChild(yoloBadge);
+      }
       if (msg._live) {
         const badge = document.createElement("span");
         badge.className = "bots-live-provider";
@@ -2301,7 +2311,7 @@
       state.registry.bots
         .map((b) => {
           const mood = state.moods[b.id] || b.appearance?.mood || "idle";
-          return `${b.id}:${b.name}:${b.binding.provider}:${b.binding.model}:${endpointHost(b)}:${b.appearance?.shape || ""}:${b.appearance?.palette || ""}:${mood}`;
+          return `${b.id}:${b.name}:${b.binding.provider}:${b.binding.model}:${b.binding.yolo ? 1 : 0}:${endpointHost(b)}:${b.appearance?.shape || ""}:${b.appearance?.palette || ""}:${mood}`;
         })
         .join(";");
     if (sig === lastRailSig) return;
@@ -2329,7 +2339,15 @@
       meta.className = "bots-item-meta";
       const name = document.createElement("div");
       name.className = "bots-item-name";
-      name.textContent = bot.name;
+      const nameText = document.createElement("span");
+      nameText.textContent = bot.name;
+      name.appendChild(nameText);
+      if (bot.binding?.yolo) {
+        const yoloBadge = document.createElement("span");
+        yoloBadge.className = "bots-yolo-badge";
+        yoloBadge.textContent = t("bots.yoloBadge", "YOLO");
+        name.appendChild(yoloBadge);
+      }
       const sub = document.createElement("div");
       sub.className = "bots-item-sub";
       sub.textContent = `${isEndpointProvider(bot.binding.provider) ? endpointHost(bot) : bot.binding.provider} · ${bot.binding.model}`;
@@ -3683,6 +3701,17 @@
     dom.inspectorNoBot.hidden = Boolean(bot);
     dom.inspectorDocs.hidden = !bot;
     dom.btnTakeControl.hidden = !bot;
+    if (dom.btnToggleYolo) {
+      const supportsYolo = Boolean(bot) && !isEndpointProvider(bot.binding.provider);
+      dom.btnToggleYolo.hidden = !supportsYolo;
+      if (supportsYolo) {
+        const isYolo = Boolean(bot.binding?.yolo);
+        dom.btnToggleYolo.setAttribute("aria-pressed", String(isYolo));
+        dom.btnToggleYolo.textContent = isYolo
+          ? t("bots.yoloToggleOn", "YOLO 켜짐")
+          : t("bots.yoloToggleOff", "YOLO 꺼짐");
+      }
+    }
     if (!bot) {
       renderEndpointCard();
       dom.routineSubscriptionNote.hidden = true;
@@ -5353,6 +5382,8 @@
     dom.providerAccountRow.classList.toggle("is-single", endpoint || isAcp);
     dom.modelEffortRow.hidden = endpoint;
     dom.formWorkspaceField.hidden = endpoint;
+    if (dom.formYoloWrap) dom.formYoloWrap.hidden = endpoint;
+    if (endpoint && dom.formYolo) dom.formYolo.checked = false;
     dom.formEndpointUrl.required = endpoint;
     dom.formEndpointModel.required = endpoint;
     populateSavedApiPicker();
@@ -5735,6 +5766,7 @@
       account: dom.formAccount.value,
       backupAccounts: [...modalBackupAccountIds],
       acpAgent: dom.formAcpAgent?.value || "",
+      yolo: Boolean(dom.formYolo?.checked),
       model: dom.formModel.value,
       effort: dom.formEffortField.hidden ? "" : dom.formEffort.value,
       workspacePath: dom.formWorkspacePath?.value || "",
@@ -5803,6 +5835,7 @@
     dom.formEndpointUrl.value = bot?.custom_endpoint?.base_url ?? "";
     dom.formEndpointModel.value = bot?.custom_endpoint?.model_id ?? "";
     dom.formEndpointKey.value = "";
+    if (dom.formYolo) dom.formYolo.checked = Boolean(bot?.binding?.yolo);
     setModalWorkspacePath(bot?.workspace_path || "");
     updateModalAvatar();
     modalInitialSnapshot = botModalSnapshot();
@@ -6475,6 +6508,30 @@
       const bot = activeBot();
       if (bot) openBotModal(bot, ev.currentTarget);
     });
+    if (dom.btnToggleYolo) {
+      dom.btnToggleYolo.addEventListener("click", async (ev) => {
+        const bot = activeBot();
+        if (!bot || isEndpointProvider(bot.binding.provider)) return;
+        const nextYolo = !Boolean(bot.binding?.yolo);
+        dom.btnToggleYolo.disabled = true;
+        try {
+          const updated = await invokePerson("bots_set_yolo", { bot_id: bot.id, yolo: nextYolo }, ev);
+          if (updated && updated.id) {
+            const idx = state.registry.bots.findIndex((b) => b.id === updated.id);
+            if (idx >= 0) state.registry.bots[idx] = updated;
+          } else {
+            bot.binding.yolo = nextYolo;
+          }
+          renderBotsRail();
+          renderStageBanner();
+          vlist.refreshNow();
+        } catch (err) {
+          dom.compileInfo.textContent = plainError(err);
+        } finally {
+          dom.btnToggleYolo.disabled = false;
+        }
+      });
+    }
     dom.btnCloseModal.addEventListener("click", () => closeModal(false));
     dom.btnCancelModal.addEventListener("click", () => closeModal(false));
     dom.btnBotKeepEditing.addEventListener("click", () => {
@@ -6983,6 +7040,7 @@
               acp_agent_id: acpAgentId,
               model: dom.formModel.value,
               effort: dom.formEffortField.hidden ? null : dom.formEffort.value || null,
+              yolo: Boolean(dom.formYolo?.checked),
             }
             : {
               provider: dom.formProvider.value,
@@ -6990,6 +7048,7 @@
               model: dom.formModel.value,
               effort: dom.formEffortField.hidden ? null : dom.formEffort.value || null,
               ...(includeBackups ? { backup_account_ids: [...modalBackupAccountIds] } : {}),
+              yolo: Boolean(dom.formYolo?.checked),
             },
         workspace_path: endpoint ? null : dom.formWorkspacePath?.value.trim() || null,
         ...(isAcp ? { acp_agent_id: acpAgentId } : {}),

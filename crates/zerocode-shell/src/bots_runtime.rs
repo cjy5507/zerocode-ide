@@ -57,6 +57,7 @@ pub(crate) struct WarmSessionFingerprint {
     pub(crate) model: String,
     pub(crate) effort: Option<String>,
     pub(crate) acp_agent_id: Option<String>,
+    pub(crate) yolo: bool,
     pub(crate) workspace_path: PathBuf,
     pub(crate) role_hash: u64,
 }
@@ -2951,6 +2952,7 @@ mod tests {
                 effort: Some("high".to_string()),
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: Some("/Users/dev/acme".to_string()),
             custom_endpoint: None,
@@ -3676,6 +3678,7 @@ mod tests {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             custom_endpoint: Some(zerocode_core::bots::BotCustomEndpoint {
                 base_url: "http://127.0.0.1:11434/v1".to_string(),
@@ -7306,6 +7309,7 @@ mod tests {
             model: model.to_string(),
             effort: Some("high".to_string()),
             acp_agent_id: None,
+            yolo: false,
             workspace_path: PathBuf::from("/Users/dev/acme"),
             role_hash,
         }

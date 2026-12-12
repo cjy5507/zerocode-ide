@@ -38460,6 +38460,7 @@ mod bot_turns {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: workspace_path.map(str::to_string),
             custom_endpoint: None,
@@ -40867,6 +40868,7 @@ mod bot_turns {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             custom_endpoint: Some(zerocode_core::bots::BotCustomEndpoint {
                 base_url: base_url.to_string(),
@@ -42910,6 +42912,7 @@ mod bots_providers {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: Some(BotCustomEndpoint {
@@ -43087,6 +43090,7 @@ mod bots_providers {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43170,6 +43174,7 @@ mod bots_providers {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43255,6 +43260,7 @@ mod bots_providers {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43494,6 +43500,7 @@ mod bots_providers {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43749,6 +43756,7 @@ mod bots_providers {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -44526,6 +44534,7 @@ mod bots_208_fixes {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -44712,6 +44721,7 @@ mod bots_208_fixes {
                 model: b1.binding.model.clone(),
                 effort: None,
                 acp_agent_id: None,
+                yolo: false,
                 workspace_path: here.path().to_path_buf(),
                 role_hash: 1,
             };
@@ -45212,6 +45222,7 @@ mod scm_git_blame_tests {
             model: "auto".to_string(),
             effort: None,
             acp_agent_id: Some("opencode".to_string()),
+            yolo: false,
             workspace_path: std::path::PathBuf::from("/Users/dev/acme"),
             role_hash: 1,
         };
@@ -45225,6 +45236,7 @@ mod scm_git_blame_tests {
             model: "gemini-3-pro".to_string(),
             effort: None,
             acp_agent_id: None,
+            yolo: false,
             workspace_path: std::path::PathBuf::from("/Users/dev/acme"),
             role_hash: 1,
         };
@@ -45249,6 +45261,7 @@ mod scm_git_blame_tests {
                 effort: None,
                 acp_agent_id: Some("bash".to_string()),
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -45975,6 +45988,51 @@ mod scm_git_blame_tests {
         .expect("rehydrate text-only retry");
         assert_eq!(text_block.as_deref(), Some(text_orig_block.as_str()));
         assert!(text_retry_images.is_empty());
+    }
+
+    #[test]
+    fn bots_yolo_mode_decides_auto_allow_derives_antigravity_args_and_defaults_off() {
+        use crate::bots_runtime::WarmSessionFingerprint;
+        use crate::cmd::bots::{antigravity_yolo_args, decide_yolo_auto_allow};
+        use zerocode_core::bots::{BotProvider, BotRuntimeBinding};
+
+        // Tool/plan approvals auto-allow only when YOLO is enabled; clarifying questions never skip.
+        assert!(decide_yolo_auto_allow(true, "approval"));
+        assert!(!decide_yolo_auto_allow(true, "question"));
+        assert!(!decide_yolo_auto_allow(false, "approval"));
+        assert!(!decide_yolo_auto_allow(false, "question"));
+
+        // Antigravity flags come straight from zerocode_core::launch::default_launch_args.
+        let expected_agy: Vec<String> = zerocode_core::launch::default_launch_args(
+            zerocode_core::agent::AgentKind::Antigravity.slug(),
+        )
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+        assert!(!expected_agy.is_empty());
+        assert_eq!(antigravity_yolo_args(), expected_agy);
+
+        // Legacy JSON without `yolo` always deserializes as false (opt-in only).
+        let legacy: BotRuntimeBinding = serde_json::from_str(
+            r#"{"provider":"claude","account_id":null,"model":"claude-sonnet-4-6","effort":"high"}"#,
+        )
+        .expect("legacy deserialize");
+        assert!(!legacy.yolo);
+
+        // Toggling YOLO flips WarmSessionFingerprint so stale sessions are never reused.
+        let fp_safe = WarmSessionFingerprint {
+            provider: BotProvider::Claude,
+            account_id: None,
+            model: "claude-sonnet-4-6".to_string(),
+            effort: None,
+            acp_agent_id: None,
+            yolo: false,
+            workspace_path: std::path::PathBuf::from("/Users/dev/acme"),
+            role_hash: 42,
+        };
+        let mut fp_yolo = fp_safe.clone();
+        fp_yolo.yolo = true;
+        assert_ne!(fp_safe, fp_yolo);
     }
 }
 

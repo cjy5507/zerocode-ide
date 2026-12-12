@@ -5592,6 +5592,25 @@ async function checkBotsV3Phase2(page, baseUrl) {
     await page.locator("#room-bg-indicator").waitFor({ state: "visible" });
     assert((await page.locator("#room-bg-indicator").textContent()).trim() === "백그라운드 진행 중", "background indicator text mismatch");
 
+    // 4b. YOLO mode 1-click toggle (#btn-toggle-yolo), live sidebar + chat bubble badges, and modal sync (default OFF)
+    const yoloBtn = page.locator("#btn-toggle-yolo");
+    await yoloBtn.waitFor({ state: "visible" });
+    expect(await yoloBtn.getAttribute("aria-pressed") === "false", "YOLO toggle must default to off");
+    expect(await page.locator("#transcript-items .bots-yolo-badge").count() === 0, "chat bubbles must not show YOLO badge when off");
+    await yoloBtn.click();
+    await page.waitForFunction(() => document.getElementById("btn-toggle-yolo")?.getAttribute("aria-pressed") === "true");
+    expect(await page.locator(".bots-item .bots-yolo-badge").count() >= 1, "sidebar bot item must render YOLO badge when enabled");
+    expect(await page.locator("#transcript-items .bots-yolo-badge").count() >= 1, "chat bubble header must immediately render YOLO badge after toggle");
+    await page.click("#btn-edit-bot");
+    await page.locator("#bot-modal:not([hidden])").waitFor({ state: "visible" });
+    expect(await page.locator("#form-yolo").isChecked(), "modal #form-yolo must reflect enabled YOLO state");
+    await page.click("#btn-cancel-modal");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    await yoloBtn.click();
+    await page.waitForFunction(() => document.getElementById("btn-toggle-yolo")?.getAttribute("aria-pressed") === "false");
+    expect(await page.locator(".bots-item .bots-yolo-badge").count() === 0, "sidebar YOLO badge must disappear when disabled");
+    expect(await page.locator("#transcript-items .bots-yolo-badge").count() === 0, "chat bubble YOLO badge must immediately disappear after disabling");
+
     // 5. Reduced motion + Dark/Light screenshots + English repaint check
     await page.emulateMedia({ reducedMotion: "reduce" });
     const reduced = await page.evaluate(() => ({
@@ -7644,6 +7663,16 @@ async function main() {
               Object.assign(registered, args.draft);
             }
             return { ...registered, ...args.draft, updated_at_ms: Date.now() };
+          }
+          case "bots_set_yolo": {
+            if (hand !== "person") throw "human_hand_required";
+            const target = state.bootstrap.registry.bots.find((bot) => bot.id === args.bot_id);
+            if (!target) throw `bot \`${args.bot_id}\` not found`;
+            if (args.yolo && target.binding.provider === "zo_endpoint") throw "yolo_unsupported_for_endpoint";
+            target.binding.yolo = Boolean(args.yolo);
+            state.yoloCalls = state.yoloCalls || [];
+            state.yoloCalls.push({ bot_id: args.bot_id, yolo: Boolean(args.yolo) });
+            return structuredClone(target);
           }
           case "bots_set_endpoint_api_key": {
             if (hand !== "person") throw "human_hand_required";
