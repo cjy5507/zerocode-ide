@@ -1,19 +1,9 @@
 //! System commands: what this process is, and what the release lane left
 //! for it. The gap map (B8) reserves this file for `update_status`,
-//! `check_for_update` and `install_update`; these two are the read-only
+//! `check_for_update` and `install_update`; `release_status` is the read-only
 //! front of that — the machine's own lane, no feed, no download.
 
 use crate::*;
-
-/// The three compile-time stamps (`build.rs::stamp_identity`), verbatim.
-/// `--version` and the crash report read the same env values; this is the
-/// window's door to them, which did not exist before the release lane
-/// needed the window to say which build it is.
-#[tauri::command]
-pub(crate) fn build_stamp() -> update_runtime::BuildStamp {
-    let _crumb = crate::crumbs::Command::enter("build_stamp");
-    update_runtime::build_stamp()
-}
 
 /// The lane's `installed.json` as read just now, and the notice judged over it
 /// (docs/design/release-lane-off-the-window.md §2.3–2.4). Read-only: the

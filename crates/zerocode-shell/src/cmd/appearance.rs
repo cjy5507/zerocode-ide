@@ -123,40 +123,6 @@ pub(crate) fn apply_ghostty_import(
     )
 }
 
-/// Store the compatible full record and apply its Rust-owned scrollback depth.
-///
-/// The other fields are renderer preferences and repaint from the returned
-/// canonical snapshot. Scrollback is a Rust-side buffer, so every live
-/// terminal is retold here as part of an intentional full-record replacement.
-#[tauri::command(async)]
-pub(crate) fn set_terminal_prefs(
-    app: AppHandle,
-    webview: tauri::Webview,
-    state: State<'_, AppState>,
-    prefs: TerminalPrefs,
-) -> Result<SettingsSnapshot, String> {
-    let kept = prefs.clamped();
-    let scrollback = kept.scrollback;
-    let snapshot = commit_setting(
-        &app,
-        &webview,
-        &state,
-        &[setting_key::TERMINAL_PREFS],
-        move |settings| {
-            settings.terminal_prefs = kept.clone();
-            Ok(())
-        },
-    )?;
-    for pty in state.terminals().handles() {
-        lock_pty(&pty)
-            .terminal_mut()
-            .grid_mut()
-            .set_scrollback_cap(scrollback);
-    }
-    sync_claude_theme(&app);
-    Ok(snapshot)
-}
-
 /// The renderer says what it paints terminals with, and every shell is told.
 ///
 /// The grid answers `OSC 10/11/12 ; ?` only with colours it was handed, and
@@ -299,8 +265,6 @@ fn claude_loads_custom_themes() -> bool {
 }
 
 /// Store exactly one terminal control against the latest canonical record.
-/// This is the renderer path; the full-object command remains for compatible
-/// callers that intentionally replace the complete preference record.
 #[tauri::command(async)]
 pub(crate) fn patch_terminal_prefs(
     app: AppHandle,

@@ -53,15 +53,6 @@ pub(crate) fn skill_reveal(state: State<'_, AppState>, path: String) -> Result<(
 }
 // Compatibility entry points: existing integration panes share this runtime.
 #[tauri::command]
-pub(crate) async fn list_skills(
-    state: State<'_, AppState>,
-) -> Result<zerocode_core::skill::SkillReport, String> {
-    let context = Context::from_state(&state)?;
-    tauri::async_runtime::spawn_blocking(move || skills_runtime::legacy_list(context))
-        .await
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
 pub(crate) async fn orchestration_report(
     state: State<'_, AppState>,
 ) -> Result<zerocode_core::skill::OrchestrationReport, String> {

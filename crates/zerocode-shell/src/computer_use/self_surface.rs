@@ -138,7 +138,6 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // An account added, removed, switched, signed in or out.
     "add_claude_account",
     "add_codex_account",
-    "antigravity_read_current_account",
     "antigravity_save_current_account",
     "select_antigravity_account",
     "remove_antigravity_account",

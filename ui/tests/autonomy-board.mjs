@@ -20,7 +20,7 @@ export async function testAutonomyBoard(browser, origin, ok) {
         state_started_at: Date.now(), heading: "목표와 반복 실행", worktree: path }];
       window.__COLUMNS__ = [];
       // Rust owns grouping; its matching lifecycle cases live in board::tests.
-      window.__ANSWER__.board_columns = ({ cards }) => ["attention", "working", "done", "idle"].map((bucket) => ({
+      window.__BOARD_COLUMNS__ = ({ cards }) => ["attention", "working", "done", "idle"].map((bucket) => ({
         bucket, cards: cards.filter((card) => {
           const retired = ["released", "release_pending", "release_unknown", "sleeping"].includes(card.ledger);
           const running = card.autonomy?.goal?.phase === "running" || card.autonomy?.loops?.some((one) => one.phase === "running");

@@ -127,8 +127,8 @@ mod tests {
             "the -dirty rule is the crash report's, not a second one"
         );
         assert!(
-            backend.contains("build_stamp,") && backend.contains("release_status,"),
-            "both commands are registered"
+            backend.contains("release_status,"),
+            "release_status is registered"
         );
 
         let window = window_source();
@@ -16958,7 +16958,6 @@ mod tests {
             "preview_warp_terminal_themes",
             "preview_ghostty_import",
             "apply_ghostty_import",
-            "set_terminal_prefs",
             "patch_terminal_prefs",
         ] {
             assert!(
@@ -17071,11 +17070,11 @@ mod tests {
         // through ONE door, because there are eight spawn sites and a depth
         // applied at seven of them is the bug that reads as "the setting works
         // except for agents".
-        let saving = block_after(shipped, "fn set_terminal_prefs(");
+        let saving = block_after(shipped, "fn patch_terminal_prefs(");
         assert!(
-            saving.contains("settings.terminal_prefs = kept.clone();")
+            saving.contains("patch.apply(&mut settings.terminal_prefs);")
                 && saving.contains("for pty in state.terminals().handles() {"),
-            "the compatible full-record setter no longer replaces deliberately or updates live scrollback:\n{saving}"
+            "the terminal prefs setter no longer applies patches or updates live scrollback:\n{saving}"
         );
         let holding = block_after(
             shipped,
@@ -24621,7 +24620,6 @@ mod tests {
         for command in [
             "worktree_prefs",
             "save_worktree_prefs",
-            "validate_branch_name",
             "list_branches",
             "work_item_seed",
             "github_work_items",
@@ -32848,7 +32846,7 @@ mod tests {
         );
         let painted = block_after(source, "async function paintBoardView(");
         assert!(
-            painted.contains(r#"invoke("board_columns""#),
+            painted.contains(r#"invoke("board_snapshot""#),
             "the window groups the board itself, which is a second copy of the \
              tested rules:\n{painted}"
         );
@@ -32859,7 +32857,7 @@ mod tests {
         // The badge asks the same question through the same door.
         let badge = block_after(source, "async function refreshBoardBadge() {");
         assert!(
-            badge.contains(r#"invoke("board_columns""#) && badge.contains(r#"=== "attention""#),
+            badge.contains(r#"invoke("board_snapshot""#) && badge.contains(r#"=== "attention""#),
             "the door's badge counts by its own rule, so it can disagree with \
              the column behind it:\n{badge}"
         );
@@ -32923,10 +32921,10 @@ mod tests {
         );
 
         // The shell hands core ITS clock — the one that wrote the stamps.
-        let grouping = block_after(shipped, "fn board_columns(");
+        let grouping = block_after(shipped, "fn board_snapshot(");
         assert!(
-            grouping.contains("zerocode_core::board::columns(&cards, &query, epoch_ms_now())"),
-            "the column grouping stopped passing this process's clock:\n{grouping}"
+            grouping.contains("zerocode_core::board::snapshot(&cards, &query, epoch_ms_now())"),
+            "the board snapshot stopped passing this process's clock:\n{grouping}"
         );
 
         // The lane stamp: at ingestion, on the transition, and never at render.
@@ -39949,7 +39947,6 @@ mod tests {
             "pub(crate) fn artifact_reveal(",
             "pub(crate) fn artifact_copy_path(",
             "pub(crate) fn artifact_delete(",
-            "pub(crate) fn artifact_register(",
             "pub(crate) fn artifact_versions(",
             "pub(crate) fn artifact_page_at(",
             "pub(crate) fn artifact_import_transcripts(",

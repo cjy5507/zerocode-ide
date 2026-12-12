@@ -336,7 +336,7 @@ pub(crate) fn installed_agents() -> Vec<(String, String)> {
         .map(|agent| (agent.id.to_string(), agent.name.to_string()))
         .collect()
 }
-pub(crate) fn legacy_list(context: Context) -> SkillReport {
+fn legacy_list(context: Context) -> SkillReport {
     runtime().scan(context.sources(), &context.policy, false).0
 }
 pub(crate) fn legacy_orchestration(context: Context) -> skill::OrchestrationReport {
