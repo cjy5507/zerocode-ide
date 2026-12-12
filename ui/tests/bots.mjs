@@ -6235,72 +6235,81 @@ async function checkBots210Fixes(page, baseUrl) {
     }
   }, "&v3-phase1");
 
+  const switchRoom = async (channelId) => {
+    await page.locator(`.bots-channel-btn[data-channel-id="${channelId}"]`).click();
+    await page.locator(`.bots-channel-btn[data-channel-id="${channelId}"][aria-selected="true"]`).waitFor();
+  };
+
+  const attachFileAndVault = async (vaultSlug, pickedFile) => {
+    if (pickedFile) {
+      await page.evaluate((file) => { window.__TEST_STATE__.pickedFiles = [file]; }, pickedFile);
+    }
+    await page.click("#btn-attach-files");
+    await page.locator("#composer-attachments .bots-attachment-chip").first().waitFor({ state: "visible" });
+    await page.click("#btn-attach-vault");
+    await page.locator(`#vault-search-results .bots-vault-result[data-vault-slug="${vaultSlug}"]`).click();
+    await page.locator(`#composer-attachments .bots-vault-chip[data-vault-slug="${vaultSlug}"]`).waitFor({ state: "visible" });
+  };
+
+  const clearComposerAndAttachments = async () => {
+    await page.locator("#composer-input").fill("");
+    const removeBtns = page.locator("#composer-attachments .bots-attachment-remove");
+    while (await removeBtns.count() > 0) {
+      await removeBtns.first().click();
+    }
+  };
+
   await stageB2Case(page, baseUrl, "210: per-bot send ownership isolates queued failures, mismatches, and late events", async () => {
     const composer = page.locator("#composer-input");
     const send = page.locator("#btn-send");
     const strip = page.locator("#failed-turn-strip");
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
 
+    const emitQueuedFailure = async ({ botId, humanSeq, failSeq, text }) => {
+      await page.evaluate(({ botId: id, humanSeq: hSeq, failSeq: fSeq, text: body }) => {
+        const now = Date.now();
+        window.__TEST_STATE__.deltaListener?.({
+          kind: "queued_turn_started",
+          bot_id: id,
+          channel_id: "ch-main",
+          mood: "working",
+          message: { seq: hSeq, channel_id: "ch-main", sender_id: "person", kind: "human", text: body, reply_to_seq: null, created_at_ms: now },
+        });
+        window.__TEST_STATE__.deltaListener?.({
+          kind: "turn_failed",
+          bot_id: id,
+          channel_id: "ch-main",
+          mood: "failed",
+          error_kind: "execution_failed",
+          trigger_seq: hSeq,
+        });
+        window.__TEST_STATE__.deltaListener?.({
+          kind: "turn_completed",
+          bot_id: id,
+          channel_id: "ch-main",
+          mood: "failed",
+          message: { seq: fSeq, channel_id: "ch-main", sender_id: id, kind: "turn_failed", text: "execution_failed", reply_to_seq: hSeq, created_at_ms: now + 1 },
+        });
+      }, { botId, humanSeq, failSeq, text });
+      await frames();
+    };
+
     // 1. Hold direct B (bot-reviewer) before persistence while queued A (bot-research) fails with A's trigger_seq
     await page.locator('#bots-rail .bots-item', { hasText: "디자이너" }).click();
-    await page.evaluate(() => {
-      window.__TEST_STATE__.pickedFiles = [
-        { path: "/Users/dev/acme/src/b-draft.js", display_path: "src/b-draft.js", line_start: null, line_end: null, byte_len: 48, truncated: false },
-      ];
-      window.__TEST_STATE__.holdSendForBot = "bot-reviewer";
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-reviewer"; });
+    await attachFileAndVault("wiki/architecture", {
+      path: "/Users/dev/acme/src/b-draft.js",
+      display_path: "src/b-draft.js",
+      line_start: null,
+      line_end: null,
+      byte_len: 48,
+      truncated: false,
     });
-    await page.click("#btn-attach-files");
-    await page.locator("#composer-attachments .bots-attachment-chip").first().waitFor({ state: "visible" });
-    await page.click("#btn-attach-vault");
-    await page.locator('#vault-search-results .bots-vault-result[data-vault-slug="wiki/architecture"]').click();
     await composer.fill("@디자이너 B의 직접 질문");
     await send.click();
     await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
 
-    await page.evaluate(() => {
-      const now = Date.now();
-      const queuedHuman = {
-        seq: 910,
-        channel_id: "ch-main",
-        sender_id: "person",
-        kind: "human",
-        text: "A 대기열 질문",
-        reply_to_seq: null,
-        created_at_ms: now,
-      };
-      const queuedFail = {
-        seq: 911,
-        channel_id: "ch-main",
-        sender_id: "bot-research",
-        kind: "turn_failed",
-        text: "execution_failed",
-        reply_to_seq: 910,
-        created_at_ms: now + 1,
-      };
-      window.__TEST_STATE__.deltaListener?.({
-        kind: "queued_turn_started",
-        bot_id: "bot-research",
-        channel_id: "ch-main",
-        mood: "working",
-        message: queuedHuman,
-      });
-      window.__TEST_STATE__.deltaListener?.({
-        kind: "turn_failed",
-        bot_id: "bot-research",
-        channel_id: "ch-main",
-        mood: "failed",
-        error_kind: "execution_failed",
-        trigger_seq: 910,
-      });
-      window.__TEST_STATE__.deltaListener?.({
-        kind: "turn_completed",
-        bot_id: "bot-research",
-        channel_id: "ch-main",
-        mood: "failed",
-        message: queuedFail,
-      });
-    });
-    await frames();
+    await emitQueuedFailure({ botId: "bot-research", humanSeq: 910, failSeq: 911, text: "A 대기열 질문" });
 
     await page.evaluate(() => window.__TEST_STATE__.pendingSend?.reject(new Error("attachment_too_large")));
     await page.locator("#btn-send:not([disabled])").waitFor();
@@ -6313,8 +6322,9 @@ async function checkBots210Fixes(page, baseUrl) {
 
     const queuedRetryBtnA = page.locator('#transcript-items .bots-msg[data-seq="911"] button:has-text("다시 시도")');
     expect(await queuedRetryBtnA.count() === 1 && await queuedRetryBtnA.isEnabled(), "3x9: queued A failure must stay retryable in transcript");
+    const retryCountBeforeA = await page.evaluate(() => window.__TEST_STATE__.retryCalls?.length || 0);
     await queuedRetryBtnA.click();
-    await page.waitForFunction(() => (window.__TEST_STATE__.retryCalls?.length || 0) === 1);
+    await page.waitForFunction((prev) => (window.__TEST_STATE__.retryCalls?.length || 0) === prev + 1, retryCountBeforeA);
     const retryA = await page.evaluate(() => window.__TEST_STATE__.retryCalls.at(-1));
     expect(retryA?.bot_id === "bot-research" && retryA?.trigger_seq === 910, `3x9: queued A Retry must keep its own bot and seq 910, got ${JSON.stringify(retryA)}`);
 
@@ -6334,32 +6344,7 @@ async function checkBots210Fixes(page, baseUrl) {
     await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-reviewer"; });
     await send.click();
     await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
-    await page.evaluate(() => {
-      const now = Date.now();
-      window.__TEST_STATE__.deltaListener?.({
-        kind: "queued_turn_started",
-        bot_id: "bot-reviewer",
-        channel_id: "ch-main",
-        mood: "working",
-        message: { seq: 920, channel_id: "ch-main", sender_id: "person", kind: "human", text: "B 이전 대기열", reply_to_seq: null, created_at_ms: now },
-      });
-      window.__TEST_STATE__.deltaListener?.({
-        kind: "turn_failed",
-        bot_id: "bot-reviewer",
-        channel_id: "ch-main",
-        mood: "failed",
-        error_kind: "execution_failed",
-        trigger_seq: 920,
-      });
-      window.__TEST_STATE__.deltaListener?.({
-        kind: "turn_completed",
-        bot_id: "bot-reviewer",
-        channel_id: "ch-main",
-        mood: "failed",
-        message: { seq: 921, channel_id: "ch-main", sender_id: "bot-reviewer", kind: "turn_failed", text: "execution_failed", reply_to_seq: 920, created_at_ms: now + 1 },
-      });
-    });
-    await frames();
+    await emitQueuedFailure({ botId: "bot-reviewer", humanSeq: 920, failSeq: 921, text: "B 이전 대기열" });
     await page.evaluate(() => window.__TEST_STATE__.pendingSend?.reject(new Error("attachment_too_large")));
     await page.locator("#btn-send:not([disabled])").waitFor();
     await frames();
@@ -6369,10 +6354,7 @@ async function checkBots210Fixes(page, baseUrl) {
     expect(await strip.isHidden(), "3x9: unproven direct B send must not show Retry referencing same-bot queued seq 920");
 
     // Clear B's draft before testing proven post-save failure + late/mismatched events
-    await composer.fill("");
-    while (await page.locator("#composer-attachments .bots-attachment-remove").count() > 0) {
-      await page.locator("#composer-attachments .bots-attachment-remove").first().click();
-    }
+    await clearComposerAndAttachments();
 
     // 3. Matching failure, mismatched existing seq, and no clobber on late events (including rAF after reject)
     await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-reviewer"; });
@@ -6418,8 +6400,9 @@ async function checkBots210Fixes(page, baseUrl) {
     expect(await strip.isVisible(), "3x9: matching persisted direct failure must show Retry strip");
     expect((await strip.textContent()).includes("디자이너"), "3x9: Retry strip must name owning bot B");
     expect(await strip.getByRole("button", { name: "계정 설정 열기" }).count() === 1, "3x9: late mismatched turn_failed must not clobber auth_required");
+    const retryCountBeforeB = await page.evaluate(() => window.__TEST_STATE__.retryCalls?.length || 0);
     await strip.getByRole("button", { name: "다시 시도" }).click();
-    await page.waitForFunction(() => (window.__TEST_STATE__.retryCalls?.length || 0) === 2);
+    await page.waitForFunction((prev) => (window.__TEST_STATE__.retryCalls?.length || 0) === prev + 1, retryCountBeforeB);
     const retryB = await page.evaluate(() => window.__TEST_STATE__.retryCalls.at(-1));
     expect(retryB?.bot_id === "bot-reviewer" && retryB?.trigger_seq === 930, `3x9: Retry must keep exact seq 930 against late/mismatched deltas, got ${JSON.stringify(retryB)}`);
   }, "&v3-phase1");
@@ -6427,9 +6410,33 @@ async function checkBots210Fixes(page, baseUrl) {
   await stageB2Case(page, baseUrl, "210: delayed bots_queue_enqueue across room switch clears only matching text-only draft", async () => {
     const composer = page.locator("#composer-input");
     const send = page.locator("#btn-send");
-    const chMain = page.locator('.bots-channel-btn[data-channel-id="ch-main"]');
-    const chDesign = page.locator('.bots-channel-btn[data-channel-id="ch-design"]');
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+
+    const startGatedEnqueue = async (text) => {
+      const prevCount = await page.evaluate(() => {
+        window.__TEST_STATE__.queueGate = new Promise((resolve, reject) => {
+          window.__TEST_STATE__.resolveQueueGate = resolve;
+          window.__TEST_STATE__.rejectQueueGate = reject;
+        });
+        return window.__TEST_STATE__.counts.bots_queue_enqueue || 0;
+      });
+      if (text !== undefined) await composer.fill(text);
+      await send.click();
+      await page.locator('#btn-send[aria-busy="true"]').waitFor();
+      await page.waitForFunction(
+        (expected) => (window.__TEST_STATE__.counts.bots_queue_enqueue || 0) === expected && window.__TEST_STATE__.queueGate === null,
+        prevCount + 1,
+      );
+    };
+
+    const settleQueuedGate = async (errMessage = null) => {
+      await page.evaluate((msg) => {
+        if (msg) window.__TEST_STATE__.rejectQueueGate?.(new Error(msg));
+        else window.__TEST_STATE__.resolveQueueGate?.();
+      }, errMessage);
+      await page.locator('#btn-send[aria-busy="false"]:not([data-mode="locked"])').waitFor();
+      await frames();
+    };
 
     // Clear pre-seeded queue items so repeated enqueue tests never hit max 5
     await page.evaluate(() => {
@@ -6440,142 +6447,70 @@ async function checkBots210Fixes(page, baseUrl) {
     await composer.fill("선행 진행 중 질문");
     await send.click();
     await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
-    await page.waitForFunction(() => document.getElementById("btn-send").dataset.mode === "queue");
+    await page.locator('#btn-send[data-mode="queue"]').waitFor();
 
     // 1. Delayed acceptance while in another room must NOT revive accepted text-only draft on return
-    await page.evaluate(() => {
-      window.__TEST_STATE__.queueGate = new Promise((resolve, reject) => {
-        window.__TEST_STATE__.resolveQueueGate = resolve;
-        window.__TEST_STATE__.rejectQueueGate = reject;
-      });
-    });
-    await composer.fill("대기열 지연 수락 텍스트");
-    await send.click();
-    await page.waitForFunction(() => (window.__TEST_STATE__.counts.bots_queue_enqueue || 0) === 1);
-    await chDesign.click();
-    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-design"][aria-selected="true"]') !== null);
-    await page.evaluate(() => window.__TEST_STATE__.resolveQueueGate?.());
-    await frames();
-    await chMain.click();
-    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-main"][aria-selected="true"]') !== null);
+    await startGatedEnqueue("대기열 지연 수락 텍스트");
+    await switchRoom("ch-design");
+    await settleQueuedGate();
+    await switchRoom("ch-main");
     await frames();
     expect(await composer.inputValue() === "", "3x4: returning to ch-main must not revive accepted text-only queued draft");
     expect((await page.locator("#queue-tray").textContent()).includes("대기열 지연 수락 텍스트"), "3x4: accepted queued message must appear in queue tray");
 
     // 2. Return to active room and edit text + attach file + vault note before acceptance -> preserve all while still active
-    await page.evaluate(() => {
-      window.__TEST_STATE__.pickedFiles = [
-        { path: "/Users/dev/acme/src/new-edit.js", display_path: "src/new-edit.js", line_start: null, line_end: null, byte_len: 36, truncated: false },
-      ];
-      window.__TEST_STATE__.queueGate = new Promise((resolve, reject) => {
-        window.__TEST_STATE__.resolveQueueGate = resolve;
-        window.__TEST_STATE__.rejectQueueGate = reject;
-      });
-    });
-    await composer.fill("수정 전 대기 텍스트");
-    await send.click();
-    await page.waitForFunction(() => (window.__TEST_STATE__.counts.bots_queue_enqueue || 0) === 2);
-    await chDesign.click();
-    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-design"][aria-selected="true"]') !== null);
-    await chMain.click();
-    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-main"][aria-selected="true"]') !== null);
+    await startGatedEnqueue("수정 전 대기 텍스트");
+    await switchRoom("ch-design");
+    await switchRoom("ch-main");
     await composer.fill("돌아와 새로 쓴 입력");
-    await page.click("#btn-attach-files");
-    await page.locator("#composer-attachments .bots-attachment-chip").first().waitFor({ state: "visible" });
-    await page.click("#btn-attach-vault");
-    await page.locator('#vault-search-results .bots-vault-result[data-vault-slug="wiki/architecture"]').click();
-    await page.evaluate(() => window.__TEST_STATE__.resolveQueueGate?.());
-    await frames();
+    await attachFileAndVault("wiki/architecture", {
+      path: "/Users/dev/acme/src/new-edit.js",
+      display_path: "src/new-edit.js",
+      line_start: null,
+      line_end: null,
+      byte_len: 36,
+      truncated: false,
+    });
+    await settleQueuedGate();
     expect(await composer.inputValue() === "돌아와 새로 쓴 입력", "3x4: active room newer text must survive delayed enqueue acceptance");
     expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "3x4: active room file must survive delayed enqueue acceptance");
     expect(await page.locator("#composer-attachments .bots-vault-chip").count() === 1, "3x4: active room vault note must survive delayed enqueue acceptance");
 
     // 3. Same text kept in active room while file + vault note added -> must NOT clear text or attachments
-    await composer.fill("");
-    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
-    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
-    await page.evaluate(() => {
-      window.__TEST_STATE__.queueGate = new Promise((resolve, reject) => {
-        window.__TEST_STATE__.resolveQueueGate = resolve;
-        window.__TEST_STATE__.rejectQueueGate = reject;
-      });
-    });
-    await composer.fill("글자 동일 첨부 추가");
-    await send.click();
-    await page.waitForFunction(() => (window.__TEST_STATE__.counts.bots_queue_enqueue || 0) === 3);
-    await page.click("#btn-attach-files");
-    await page.locator("#composer-attachments .bots-attachment-chip").first().waitFor({ state: "visible" });
-    await page.click("#btn-attach-vault");
-    await page.locator('#vault-search-results .bots-vault-result[data-vault-slug="wiki/security"]').click();
-    await page.evaluate(() => window.__TEST_STATE__.resolveQueueGate?.());
-    await frames();
+    await clearComposerAndAttachments();
+    await startGatedEnqueue("글자 동일 첨부 추가");
+    await attachFileAndVault("wiki/security");
+    await settleQueuedGate();
     expect(await composer.inputValue() === "글자 동일 첨부 추가", "3x4: active room with same text plus newly added file/note must not clear text");
     expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "3x4: newly added file with same text must survive");
     expect(await page.locator("#composer-attachments .bots-vault-chip").count() === 1, "3x4: newly added vault note with same text must survive");
 
     // 4. Edit newer text + file + note, switch away again before acceptance -> preserve all on return
-    await composer.fill("");
-    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
-    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
-    await page.evaluate(() => {
-      window.__TEST_STATE__.queueGate = new Promise((resolve, reject) => {
-        window.__TEST_STATE__.resolveQueueGate = resolve;
-        window.__TEST_STATE__.rejectQueueGate = reject;
-      });
-    });
-    await composer.fill("전환 전 원래 초안");
-    await send.click();
-    await page.waitForFunction(() => (window.__TEST_STATE__.counts.bots_queue_enqueue || 0) === 4);
-    await chDesign.click();
-    await chMain.click();
+    await clearComposerAndAttachments();
+    await startGatedEnqueue("전환 전 원래 초안");
+    await switchRoom("ch-design");
+    await switchRoom("ch-main");
     await composer.fill("재전환 뒤 보관할 초안");
-    await page.click("#btn-attach-files");
-    await page.locator("#composer-attachments .bots-attachment-chip").first().waitFor({ state: "visible" });
-    await page.click("#btn-attach-vault");
-    await page.locator('#vault-search-results .bots-vault-result[data-vault-slug="wiki/architecture"]').click();
-    await chDesign.click();
-    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-design"][aria-selected="true"]') !== null);
-    await page.evaluate(() => window.__TEST_STATE__.resolveQueueGate?.());
-    await frames();
-    await chMain.click();
-    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-main"][aria-selected="true"]') !== null);
+    await attachFileAndVault("wiki/architecture");
+    await switchRoom("ch-design");
+    await settleQueuedGate();
+    await switchRoom("ch-main");
     await frames();
     expect(await composer.inputValue() === "재전환 뒤 보관할 초안", "3x4: newer saved room draft text must survive delayed enqueue acceptance");
     expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "3x4: newer saved room draft file must survive delayed enqueue acceptance");
     expect(await page.locator("#composer-attachments .bots-vault-chip").count() === 1, "3x4: newer saved room draft vault note must survive delayed enqueue acceptance");
 
     // 5. Enqueue failure across room switch and in active room must NOT clear draft
-    await composer.fill("");
-    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
-    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
-    await page.evaluate(() => {
-      window.__TEST_STATE__.queueGate = new Promise((resolve, reject) => {
-        window.__TEST_STATE__.resolveQueueGate = resolve;
-        window.__TEST_STATE__.rejectQueueGate = reject;
-      });
-    });
-    await composer.fill("실패 시 보존될 대기 초안");
-    await send.click();
-    await page.waitForFunction(() => (window.__TEST_STATE__.counts.bots_queue_enqueue || 0) === 5);
-    await chDesign.click();
-    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-design"][aria-selected="true"]') !== null);
-    await page.evaluate(() => window.__TEST_STATE__.rejectQueueGate?.(new Error("enqueue failed")));
-    await frames();
-    await chMain.click();
-    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-main"][aria-selected="true"]') !== null);
+    await clearComposerAndAttachments();
+    await startGatedEnqueue("실패 시 보존될 대기 초안");
+    await switchRoom("ch-design");
+    await settleQueuedGate("enqueue failed");
+    await switchRoom("ch-main");
     await frames();
     expect(await composer.inputValue() === "실패 시 보존될 대기 초안", "3x4: failed enqueue across room switch must preserve draft");
 
-    await page.evaluate(() => {
-      window.__TEST_STATE__.queueGate = new Promise((resolve, reject) => {
-        window.__TEST_STATE__.resolveQueueGate = resolve;
-        window.__TEST_STATE__.rejectQueueGate = reject;
-      });
-    });
-    await send.click();
-    await page.waitForFunction(() => (window.__TEST_STATE__.counts.bots_queue_enqueue || 0) === 6);
-    await page.evaluate(() => window.__TEST_STATE__.rejectQueueGate?.(new Error("enqueue failed")));
-    await frames();
+    await startGatedEnqueue();
+    await settleQueuedGate("enqueue failed");
     expect(await composer.inputValue() === "실패 시 보존될 대기 초안", "3x4: failed enqueue in active room must preserve draft");
 
     await page.evaluate(() => window.__TEST_STATE__.pendingSend?.resolve());

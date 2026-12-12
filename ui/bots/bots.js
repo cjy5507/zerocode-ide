@@ -5874,12 +5874,12 @@
 
   function recordSendingTurnReceipt(delta) {
     const turn = sendingTurnOwner(delta);
-    if (!turn) return { skipFailedStrip: false };
+    if (!turn) return false;
     if (delta.kind === "human_message") {
       if (typeof delta.message?.seq === "number" && turn.humanSeq == null) {
         turn.humanSeq = delta.message.seq;
       }
-      return { skipFailedStrip: false };
+      return false;
     }
     if (delta.kind === "turn_failed") {
       const seq = delta.trigger_seq ?? delta.message?.reply_to_seq ?? null;
@@ -5888,9 +5888,9 @@
         if (turn.failedErrorKind == null) {
           turn.failedErrorKind = delta.error_kind || delta.message?.error_kind || "execution_failed";
         }
-        return { skipFailedStrip: false };
+        return false;
       }
-      return { skipFailedStrip: true };
+      return true;
     }
     if (delta.mood || delta.kind === "turn_cancelled" || delta.kind === "turn_completed") {
       if (delta.kind === "turn_streaming" && isBusyMood(delta.mood) && !turn.ended) {
@@ -5899,7 +5899,7 @@
         turn.ended = true;
       }
     }
-    return { skipFailedStrip: false };
+    return false;
   }
 
   let pendingDeltaRaf = false;
@@ -5924,13 +5924,13 @@
     if (delta.bot_id && (delta.mood || delta.kind === "turn_cancelled" || delta.kind === "turn_completed" || delta.kind === "turn_failed")) {
       state.composerMoodOwners.delete(delta.bot_id);
     }
-    const { skipFailedStrip } = recordSendingTurnReceipt(delta);
+    const skipFailedStrip = recordSendingTurnReceipt(delta);
     // A queued turn can change the relay after an earlier IPC built its reply.
     // Count events at receipt, even before the next frame applies them.
     if (delta.channel_id && ["relay_paused", "relay_discarded", "relay_stopped"].includes(delta.kind)) {
       state.relayDeltaVersions.set(delta.channel_id, relayDeltaVersion(delta.channel_id) + 1);
     }
-    queuedDeltas.push({ ev: delta, skipFailedStrip });
+    queuedDeltas.push(skipFailedStrip ? { ...delta, _skipFailedStrip: true } : delta);
     if (pendingDeltaRaf) return;
     pendingDeltaRaf = true;
     requestAnimationFrame(() => {
@@ -5949,7 +5949,7 @@
       let failedStripChanged = false;
       let undoBarChanged = false;
       while (queuedDeltas.length) {
-        const { ev, skipFailedStrip: ignoreFailedStrip } = queuedDeltas.shift();
+        const ev = queuedDeltas.shift();
         if (ev.kind === "channel_deleted" && ev.channel_id) {
           if (removeChannelLocally(ev.channel_id)) deletedActiveChanged = true;
           channelsChanged = true;
@@ -6100,7 +6100,7 @@
             rested: false,
           });
         }
-        if (ev.kind === "turn_failed" && ev.channel_id && !ignoreFailedStrip) {
+        if (ev.kind === "turn_failed" && ev.channel_id && !ev._skipFailedStrip) {
           const triggerSeq = ev.trigger_seq ?? ev.message?.reply_to_seq ?? null;
           if (triggerSeq != null) {
             const prevFail = state.failedTurnsByChannel.get(ev.channel_id);
