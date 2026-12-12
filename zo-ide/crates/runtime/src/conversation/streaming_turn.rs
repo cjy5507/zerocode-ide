@@ -253,25 +253,20 @@ fn steering_pending(queue: &SteeringQueue) -> bool {
     queue.lock().map(|queue| !queue.is_empty()).unwrap_or(false)
 }
 
-fn rebase_rollback_boundary(
-    boundary: usize,
-    len_before: usize,
-    len_after: usize,
-    require_prefix_retained: bool,
-) -> usize {
-    if len_after == len_before {
-        return boundary;
-    }
-    let tail = len_before.saturating_sub(boundary);
-    let valid = if require_prefix_retained {
-        len_after > tail
-    } else {
-        len_after >= tail
-    };
-    if valid {
-        len_after - tail
-    } else {
-        len_after
+struct InitialTurnUser {
+    updated_at_ms: Option<u64>,
+    image_count: usize,
+    text: String,
+}
+
+impl InitialTurnUser {
+    fn matches(&self, message: &ConversationMessage) -> bool {
+        message.role == crate::session::MessageRole::User
+            && message.updated_at_ms == self.updated_at_ms
+            && matches!(
+                message.blocks.get(self.image_count),
+                Some(ContentBlock::Text { text }) if text == &self.text
+            )
     }
 }
 
@@ -848,6 +843,58 @@ where
         self.resync_recalled_memory_slugs();
     }
 
+    fn is_persisted_reminder_message(&self, idx: usize, message: &ConversationMessage) -> bool {
+        if idx == 0 && self.session.compaction.is_some() {
+            return false;
+        }
+        message.role == crate::session::MessageRole::System
+            && !message.blocks.is_empty()
+            && message.blocks.iter().all(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Text { text }
+                        if crate::convert_messages::is_persisted_reminder_text(text)
+                            && !text.starts_with(
+                                "This session is being continued from a previous conversation",
+                            )
+                )
+            })
+    }
+
+    fn streaming_failure_rollback_index(
+        &self,
+        no_settled_assistant_work: bool,
+        notice_acknowledged: bool,
+        initial_user: Option<&InitialTurnUser>,
+        undispatched_from: usize,
+    ) -> usize {
+        if no_settled_assistant_work && !notice_acknowledged {
+            if let Some(idx) = initial_user.and_then(|initial| {
+                self.session
+                    .messages
+                    .iter()
+                    .rposition(|msg| initial.matches(msg))
+                    .filter(|&idx| {
+                        self.session.messages[idx].blocks.len() == initial.image_count + 1
+                            && self.session.messages[idx + 1..]
+                                .iter()
+                                .enumerate()
+                                .all(|(offset, msg)| {
+                                    self.is_persisted_reminder_message(idx + 1 + offset, msg)
+                                })
+                    })
+            }) {
+                return idx;
+            }
+        }
+        self.session
+            .messages
+            .iter()
+            .enumerate()
+            .rposition(|(idx, msg)| !self.is_persisted_reminder_message(idx, msg))
+            .map_or(undispatched_from, |idx| idx + 1)
+    }
+
     pub(super) fn cancel_streaming_turn(
         &mut self,
         iteration: usize,
@@ -1091,8 +1138,19 @@ where
         // [`Self::begin_streaming_turn`]). Internal deep-lane subturns carry
         // program-generated prompts, so they preserve the pre-A1 streaming
         // lifecycle behavior: no TurnStart or UserPromptSubmit policy.
+        let initial_image_count = images.len();
         let (turn_start_output_tokens, message_count_before) =
             self.begin_streaming_turn(user_input, images, internal_subturn)?;
+        let initial_user = self.session.messages.get(message_count_before).and_then(|msg| {
+            match msg.blocks.get(initial_image_count) {
+                Some(ContentBlock::Text { text }) => Some(InitialTurnUser {
+                    updated_at_ms: msg.updated_at_ms,
+                    image_count: initial_image_count,
+                    text: text.clone(),
+                }),
+                _ => None,
+            }
+        });
         // Input-side baseline for the third cost breaker; captured here (after
         // `begin_streaming_turn`, which makes no provider call) so both token
         // baselines describe the same instant.
@@ -1144,8 +1202,8 @@ where
         // boundary, before a compaction can take any of it, and once more
         // when the turn ends (`Self::tell_recall_seat`).
         let mut recall_heard_from = message_count_before;
-        let mut rollback_boundary = message_count_before;
         let mut recall_answered = false;
+        let mut notice_acknowledged = false;
         // How long the last answer's tools ran: the request that carries
         // their results back says so on its timing row (t-78938).
         let mut tools_ran: Option<crate::request_timings::ToolRuns> = None;
@@ -1404,7 +1462,6 @@ where
             // resumed or fast-growing session from jumping past the 85% trigger
             // before the runtime has a chance to shrink it.
             let compaction_began = std::time::Instant::now();
-            let len_before_compaction = self.session.messages.len();
             if iterations == 1 {
                 if let Some(event) = self
                     .maybe_microcompact_preflight_streaming(&render_tx, &id_gen)
@@ -1434,12 +1491,6 @@ where
                         .await;
                 }
             }
-            rollback_boundary = rebase_rollback_boundary(
-                rollback_boundary,
-                len_before_compaction,
-                self.session.messages.len(),
-                true,
-            );
             // The first request's checks are the turn's preflight, a wait in
             // front of the turn's first send that its timing row names.
             let preflight = (iterations == 1).then(|| compaction_began..std::time::Instant::now());
@@ -1486,14 +1537,13 @@ where
             // request's tail bytes every iteration, re-billing the prior tool
             // batch as uncached input. Runs after the compaction preflights so
             // a freshly-persisted reminder is never immediately compacted away.
-            // `rollback_boundary` starts at `message_count_before`, tracks
-            // compaction/clean shifts while the first request has not yet
-            // settled, and advances past each settled assistant/tool/follow-up
-            // message once work lands. `message_count_before` cannot be used
-            // directly because compaction swaps in a summarized, usually
-            // SHORTER session, making `truncate(message_count_before)` a no-op
-            // while leaving the undelivered user input and absorbed reminders
-            // in the transcript.
+            //
+            // On a terminal failure before the first answer settles,
+            // `streaming_failure_rollback_index` locates the turn's initial
+            // user input directly (rather than relying on a stale turn-start
+            // count after preflight compaction) and withdraws it along with any
+            // absorbed reminders; once assistant/tool work has settled, only
+            // trailing undispatched reminders are withdrawn.
             if steering_pending(&self.steering) {
                 let steers = self.drain_steering();
                 for steer in &steers {
@@ -1515,7 +1565,13 @@ where
             if let Err(error) = self.ensure_request_context_budget(notice_text.as_slice()) {
                 self.clear_empty_retry_reminder(empty_retries);
                 self.record_turn_failed(iterations, &error);
-                self.withdraw_undispatched_reminders(rollback_boundary);
+                let rollback_to = self.streaming_failure_rollback_index(
+                    assistant_messages.is_empty(),
+                    notice_acknowledged,
+                    initial_user.as_ref(),
+                    undispatched_from,
+                );
+                self.withdraw_undispatched_reminders(rollback_to);
                 return Err(StreamingTurnError::from(error));
             }
             let mut request = self.assemble_request(Arc::from(Vec::new()), wrap_up_choice);
@@ -1812,19 +1868,12 @@ where
                                         ) {
                                             self.adopt_provider_context_ceiling(ceiling);
                                         }
-                                        let len_before_compaction = self.session.messages.len();
                                         if let Some(event) = self
                                             .recover_provider_context_overflow_streaming(
                                                 &render_tx, &id_gen,
                                             )
                                             .await
                                         {
-                                            rollback_boundary = rebase_rollback_boundary(
-                                                rollback_boundary,
-                                                len_before_compaction,
-                                                self.session.messages.len(),
-                                                true,
-                                            );
                                             auto_compaction.get_or_insert(event);
                                             continue 'outer;
                                         }
@@ -1913,7 +1962,13 @@ where
                             let error = self.explain_overflow(error);
                             self.clear_empty_retry_reminder(empty_retries);
                             self.record_turn_failed(iterations, &error);
-                            self.withdraw_undispatched_reminders(rollback_boundary);
+                            let rollback_to = self.streaming_failure_rollback_index(
+                                assistant_messages.is_empty(),
+                                notice_acknowledged,
+                                initial_user.as_ref(),
+                                undispatched_from,
+                            );
+                            self.withdraw_undispatched_reminders(rollback_to);
                             return Err(StreamingTurnError::from(error));
                         }
                     }
@@ -1959,19 +2014,12 @@ where
                                         ) {
                                             self.adopt_provider_context_ceiling(ceiling);
                                         }
-                                        let len_before_compaction = self.session.messages.len();
                                         if let Some(event) = self
                                             .recover_provider_context_overflow_streaming(
                                                 &render_tx, &id_gen,
                                             )
                                             .await
                                         {
-                                            rollback_boundary = rebase_rollback_boundary(
-                                                rollback_boundary,
-                                                len_before_compaction,
-                                                self.session.messages.len(),
-                                                true,
-                                            );
                                             auto_compaction.get_or_insert(event);
                                             continue 'outer;
                                         }
@@ -2059,7 +2107,13 @@ where
                             let error = self.explain_overflow(error);
                             self.clear_empty_retry_reminder(empty_retries);
                             self.record_turn_failed(iterations, &error);
-                            self.withdraw_undispatched_reminders(rollback_boundary);
+                            let rollback_to = self.streaming_failure_rollback_index(
+                                assistant_messages.is_empty(),
+                                notice_acknowledged,
+                                initial_user.as_ref(),
+                                undispatched_from,
+                            );
+                            self.withdraw_undispatched_reminders(rollback_to);
                             return Err(StreamingTurnError::from(error));
                         }
                     };
@@ -2112,6 +2166,7 @@ where
             if let (Some(sent), Some(message)) = (&notice, notice_message) {
                 self.session.push_message(message).map_err(|e| StreamingTurnError::runtime(e.to_string()))?;
                 self.window_notices.acknowledge(sent);
+                notice_acknowledged = true;
                 let _ = render_tx.send(RenderBlock::System {
                     id: id_gen.next(), level: SystemLevel::Info, text: format!("Window notice: {sent}"),
                 }).await;
@@ -2264,17 +2319,10 @@ where
                                     ),
                                 })
                                 .await;
-                            let len_before_compaction = self.session.messages.len();
                             if let Some(event) = self
                                 .apply_auto_compaction_streaming(config, &render_tx, &id_gen)
                                 .await
                             {
-                                rollback_boundary = rebase_rollback_boundary(
-                                    rollback_boundary,
-                                    len_before_compaction,
-                                    self.session.messages.len(),
-                                    true,
-                                );
                                 if let Some(usage) = refused_usage {
                                     self.usage_tracker.record(usage);
                                 }
@@ -2311,14 +2359,7 @@ where
                         ),
                     )),
                     RefusalDecision::RetryCleaned => {
-                        let len_before_clean = self.session.messages.len();
                         self.drop_last_declined_exchange();
-                        rollback_boundary = rebase_rollback_boundary(
-                            rollback_boundary,
-                            len_before_clean,
-                            self.session.messages.len(),
-                            false,
-                        );
                         Some((SystemLevel::Info, REFUSAL_CONTEXT_CLEANED_WARN.to_string()))
                     }
                     RefusalDecision::Surface
@@ -2585,7 +2626,6 @@ where
                 self.session
                     .push_message(assistant_message)
                     .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
-                rollback_boundary = self.session.messages.len();
                 if let Some(msg) = self.session.messages.last().cloned() {
                     assistant_messages.push(msg);
                 }
@@ -2634,7 +2674,6 @@ where
                         self.session
                             .push_user_text(super::turn_end_gate::turn_end_gate_reminder(issue))
                             .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
-                        rollback_boundary = self.session.messages.len();
                         continue;
                     }
                     // The receipt: this turn edited, then a check ran green
@@ -2670,7 +2709,6 @@ where
                 self.session
                     .push_user_text(continuation_text)
                     .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
-                rollback_boundary = self.session.messages.len();
                 // A fold boundary was reached, so the gen-abort cap resets: the
                 // next generation may again be abandoned for a *newer* steer.
                 steering_reissued = false;
@@ -2707,7 +2745,6 @@ where
             self.session
                 .push_message(assistant_message)
                 .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
-            rollback_boundary = self.session.messages.len();
             if let Some(msg) = self.session.messages.last().cloned() {
                 assistant_messages.push(msg);
             }
@@ -3290,7 +3327,6 @@ where
                 self.session
                     .push_message(result_message.clone())
                     .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
-                rollback_boundary = self.session.messages.len();
                 self.record_tool_finished(iterations, &result_message, p.effective_input.as_str());
                 self.note_progress_tool_result(&result_message);
                 tool_results.push(result_message);

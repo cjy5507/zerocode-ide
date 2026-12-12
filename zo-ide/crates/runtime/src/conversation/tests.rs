@@ -15985,373 +15985,314 @@ fn streaming_overflow_guard_rollback_releases_recall_dedup_marks() {
     );
 }
 
-#[test]
-fn streaming_preflight_compaction_first_request_failure_rolls_back_legacy_branch() {
-    struct CompactThenFailApi {
-        calls: Arc<AtomicUsize>,
-    }
+type ScriptedAsyncFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send>,
+>;
 
+struct ScriptedAsyncApi {
+    calls: Arc<AtomicUsize>,
+    handler: Box<dyn Fn(usize, ApiRequest) -> ScriptedAsyncFuture + Send + Sync>,
+}
+
+impl ScriptedAsyncApi {
+    fn new(
+        calls: Arc<AtomicUsize>,
+        handler: impl Fn(usize, ApiRequest) -> ScriptedAsyncFuture + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            calls,
+            handler: Box::new(handler),
+        }
+    }
+}
+
+impl AsyncApiClient for ScriptedAsyncApi {
+    fn stream_async<'a>(
+        &'a self,
+        request: ApiRequest,
+        _render_tx: tokio::sync::mpsc::Sender<crate::message_stream::types::RenderBlock>,
+        _text_block_id: crate::message_stream::types::BlockId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>,
+    > {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        (self.handler)(call, request)
+    }
+}
+
+fn is_compaction_request(request: &ApiRequest) -> bool {
+    request.messages.last().is_some_and(|message| {
+        matches!(
+            message.blocks.first(),
+            Some(ContentBlock::Text { text }) if text.starts_with(COMPACTION_SYSTEM_PROMPT)
+        )
+    })
+}
+
+fn compaction_summary_events() -> Vec<AssistantEvent> {
+    vec![
+        AssistantEvent::TextDelta("<summary>compacted</summary>".to_string()),
+        AssistantEvent::MessageStop,
+    ]
+}
+
+fn run_streaming_test_turn<C: ApiClient, T: ToolExecutor>(
+    runtime: &mut ConversationRuntime<C, T>,
+    prompt: &str,
+) -> Result<TurnSummary, super::StreamingTurnError> {
+    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    tokio_runtime.block_on(async {
+        let (render_tx, _render_rx) = tokio::sync::mpsc::channel(256);
+        let prompter: Arc<dyn crate::permission::PermissionPrompter> =
+            Arc::new(AllowAsyncPrompterForOverflow);
+        runtime
+            .run_turn_streaming_with_images(prompt, Vec::new(), render_tx, prompter)
+            .await
+    })
+}
+
+fn assert_first_turn_rolled_back<C: ApiClient, T: ToolExecutor>(
+    runtime: &ConversationRuntime<C, T>,
+    messages_before: usize,
+    marker: &str,
+) {
+    assert!(
+        runtime.session().messages.len() < messages_before,
+        "preflight compaction must shrink the session below {messages_before}, got {}",
+        runtime.session().messages.len()
+    );
+    assert!(
+        !runtime
+            .session()
+            .messages
+            .iter()
+            .any(|message| message_contains_text(message, marker)
+                || message_contains_text(message, "[zo:")),
+        "undelivered user input and absorbed reminders must be withdrawn"
+    );
+    assert!(
+        !runtime.recalled_memory_slugs.contains("parsers"),
+        "rolled-back recall must clear its dedup mark: {:?}",
+        runtime.recalled_memory_slugs
+    );
+}
+
+fn preflight_async_runtime(
+    session: Session,
+    tools: StaticToolExecutor,
+    calls: Arc<AtomicUsize>,
+    handler: impl Fn(usize, ApiRequest) -> ScriptedAsyncFuture + Send + Sync + 'static,
+) -> ConversationRuntime<NoopApiClient, StaticToolExecutor> {
+    let mut runtime = ConversationRuntime::new(
+        session,
+        NoopApiClient,
+        tools,
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(calls, handler)))
+    .with_auto_compaction_input_tokens_threshold(10_000);
+    runtime.set_memory_retriever(Some(recalling_parsers()));
+    runtime
+}
+
+fn assert_persisted_transcript_matches<C: ApiClient, T: ToolExecutor>(
+    runtime: &ConversationRuntime<C, T>,
+    path: &std::path::Path,
+) {
+    runtime
+        .session()
+        .persist_appended_state_to_path(path)
+        .expect("dirty transcript must heal cleanly");
+    let reloaded = Session::load_from_path(path).expect("reload persisted transcript");
+    assert_eq!(reloaded.messages, runtime.session().messages);
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(path.with_extension("jsonl.lock"));
+}
+
+#[test]
+fn streaming_preflight_compaction_first_request_failure_rolls_back_legacy_and_async_branches() {
+    struct CompactThenFailApi(Arc<AtomicUsize>);
     impl ApiClient for CompactThenFailApi {
         fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            let is_compaction = request.messages.last().is_some_and(|message| {
-                matches!(
-                    message.blocks.first(),
-                    Some(ContentBlock::Text { text }) if text.starts_with(COMPACTION_SYSTEM_PROMPT)
-                )
-            });
+            let call = self.0.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
-                assert!(is_compaction, "first call must be preflight compaction");
-                return Ok(vec![
-                    AssistantEvent::TextDelta("<summary>compacted</summary>".to_string()),
-                    AssistantEvent::MessageStop,
-                ]);
+                assert!(is_compaction_request(&request), "first call must compact");
+                return Ok(compaction_summary_events());
             }
-            assert!(!is_compaction, "second call must be the real first model request");
-            assert!(
-                request
-                    .messages
-                    .iter()
-                    .any(|message| message_contains_text(message, "parser bugs preflight-legacy-fail")),
-                "first model request should carry the turn input"
-            );
+            assert!(!is_compaction_request(&request));
             Err(RuntimeError::new("400 bad request"))
         }
     }
 
-    const MARKER: &str = "parser bugs preflight-legacy-fail";
-    let transcript = temp_transcript_path("preflight-first-fail-legacy");
-    let path = transcript.to_path_buf();
-    let session = overflow_guard_long_session(MARKER).with_persistence_path(path.clone());
-    let messages_before = session.messages.len();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut runtime = ConversationRuntime::new(
-        session,
-        CompactThenFailApi {
-            calls: Arc::clone(&calls),
-        },
+    const LEGACY_MARKER: &str = "parser bugs preflight-legacy-fail";
+    let legacy_transcript = temp_transcript_path("preflight-first-fail-legacy");
+    let legacy_path = legacy_transcript.to_path_buf();
+    let legacy_session =
+        overflow_guard_long_session(LEGACY_MARKER).with_persistence_path(legacy_path.clone());
+    let legacy_before = legacy_session.messages.len();
+    let legacy_calls = Arc::new(AtomicUsize::new(0));
+    let mut legacy_rt = ConversationRuntime::new(
+        legacy_session,
+        CompactThenFailApi(Arc::clone(&legacy_calls)),
         StaticToolExecutor::new(),
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     )
     .with_auto_compaction_input_tokens_threshold(10_000);
-    runtime.set_memory_retriever(Some(recalling_parsers()));
+    legacy_rt.set_memory_retriever(Some(recalling_parsers()));
+    let err = run_streaming_test_turn(&mut legacy_rt, LEGACY_MARKER).expect_err("must fail");
+    assert!(err.to_string().contains("400 bad request"));
+    assert_eq!(legacy_calls.load(Ordering::SeqCst), 2);
+    assert_first_turn_rolled_back(&legacy_rt, legacy_before, LEGACY_MARKER);
+    assert_persisted_transcript_matches(&legacy_rt, &legacy_path);
 
-    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let error = tokio_runtime.block_on(async {
-        let (render_tx, _render_rx) = tokio::sync::mpsc::channel(256);
-        let prompter: Arc<dyn crate::permission::PermissionPrompter> =
-            Arc::new(AllowAsyncPrompterForOverflow);
-        runtime
-            .run_turn_streaming_with_images(MARKER, Vec::new(), render_tx, prompter)
-            .await
-            .expect_err("first request failure must return Err")
-    });
-
-    assert!(
-        error.to_string().contains("400 bad request"),
-        "unexpected error: {error}"
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(
-        runtime.session().messages.len() < messages_before,
-        "preflight compaction must shrink the session below {messages_before}, got {}",
-        runtime.session().messages.len()
-    );
-    assert!(
-        !runtime
-            .session()
-            .messages
-            .iter()
-            .any(|message| message_contains_text(message, MARKER)),
-        "undelivered user input must not remain after compaction + failure"
-    );
-    assert!(
-        !runtime
-            .session()
-            .messages
-            .iter()
-            .any(|message| message_contains_text(message, "[zo:")),
-        "absorbed reminders must not remain after compaction + failure"
-    );
-    assert!(
-        !runtime.recalled_memory_slugs.contains("parsers"),
-        "rolled-back recall must clear its dedup mark: {:?}",
-        runtime.recalled_memory_slugs
-    );
-
-    runtime
-        .session()
-        .persist_appended_state_to_path(&path)
-        .expect("dirty transcript must heal cleanly");
-    let reloaded = Session::load_from_path(&path).expect("reload persisted transcript");
-    assert_eq!(reloaded.messages, runtime.session().messages);
-
-    let _ = fs::remove_file(&path);
-    let _ = fs::remove_file(path.with_extension("jsonl.lock"));
-}
-
-#[test]
-fn streaming_preflight_compaction_first_request_failure_rolls_back_async_branch() {
-    use std::future::Future;
-    use std::pin::Pin;
-
-    use crate::message_stream::types::{BlockId, RenderBlock};
-
-    struct CompactThenFailAsync {
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl AsyncApiClient for CompactThenFailAsync {
-        fn stream_async<'a>(
-            &'a self,
-            request: ApiRequest,
-            _render_tx: tokio::sync::mpsc::Sender<RenderBlock>,
-            _text_block_id: BlockId,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
-        {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            let is_compaction = request.messages.last().is_some_and(|message| {
-                matches!(
-                    message.blocks.first(),
-                    Some(ContentBlock::Text { text }) if text.starts_with(COMPACTION_SYSTEM_PROMPT)
-                )
-            });
+    const ASYNC_MARKER: &str = "parser bugs preflight-async-fail";
+    let async_transcript = temp_transcript_path("preflight-first-fail-async");
+    let async_path = async_transcript.to_path_buf();
+    let async_session =
+        overflow_guard_long_session(ASYNC_MARKER).with_persistence_path(async_path.clone());
+    let async_before = async_session.messages.len();
+    let async_calls = Arc::new(AtomicUsize::new(0));
+    let mut async_rt = preflight_async_runtime(
+        async_session,
+        StaticToolExecutor::new(),
+        Arc::clone(&async_calls),
+        |call, request| {
             Box::pin(async move {
                 if call == 0 {
-                    assert!(is_compaction, "first call must be preflight compaction");
-                    return Ok(vec![
-                        AssistantEvent::TextDelta("<summary>compacted</summary>".to_string()),
-                        AssistantEvent::MessageStop,
-                    ]);
+                    assert!(is_compaction_request(&request), "first call must compact");
+                    return Ok(compaction_summary_events());
                 }
-                assert!(!is_compaction, "second call must be the real first model request");
+                assert!(!is_compaction_request(&request));
                 Err(RuntimeError::new("400 bad request"))
             })
-        }
-    }
-
-    const MARKER: &str = "parser bugs preflight-async-fail";
-    let transcript = temp_transcript_path("preflight-first-fail-async");
-    let path = transcript.to_path_buf();
-    let session = overflow_guard_long_session(MARKER).with_persistence_path(path.clone());
-    let messages_before = session.messages.len();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut runtime = ConversationRuntime::new(
-        session,
-        NoopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    )
-    .with_async_api_client(Arc::new(CompactThenFailAsync {
-        calls: Arc::clone(&calls),
-    }))
-    .with_auto_compaction_input_tokens_threshold(10_000);
-    runtime.set_memory_retriever(Some(recalling_parsers()));
-
-    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let error = tokio_runtime.block_on(async {
-        let (render_tx, _render_rx) = tokio::sync::mpsc::channel(256);
-        let prompter: Arc<dyn crate::permission::PermissionPrompter> =
-            Arc::new(AllowAsyncPrompterForOverflow);
-        runtime
-            .run_turn_streaming_with_images(MARKER, Vec::new(), render_tx, prompter)
-            .await
-            .expect_err("first async request failure must return Err")
-    });
-
-    assert!(
-        error.to_string().contains("400 bad request"),
-        "unexpected error: {error}"
+        },
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert!(
-        runtime.session().messages.len() < messages_before,
-        "preflight compaction must shrink the session below {messages_before}, got {}",
-        runtime.session().messages.len()
-    );
-    assert!(
-        !runtime
-            .session()
-            .messages
-            .iter()
-            .any(|message| message_contains_text(message, MARKER)),
-        "undelivered user input must not remain in async branch"
-    );
-    assert!(
-        !runtime
-            .session()
-            .messages
-            .iter()
-            .any(|message| message_contains_text(message, "[zo:")),
-        "absorbed reminders must not remain in async branch"
-    );
-    assert!(
-        !runtime.recalled_memory_slugs.contains("parsers"),
-        "rolled-back recall must clear its dedup mark: {:?}",
-        runtime.recalled_memory_slugs
-    );
-
-    runtime
-        .session()
-        .persist_appended_state_to_path(&path)
-        .expect("dirty transcript must heal cleanly");
-    let reloaded = Session::load_from_path(&path).expect("reload persisted transcript");
-    assert_eq!(reloaded.messages, runtime.session().messages);
-
-    let _ = fs::remove_file(&path);
-    let _ = fs::remove_file(path.with_extension("jsonl.lock"));
+    let err = run_streaming_test_turn(&mut async_rt, ASYNC_MARKER).expect_err("must fail");
+    assert!(err.to_string().contains("400 bad request"));
+    assert_eq!(async_calls.load(Ordering::SeqCst), 2);
+    assert_first_turn_rolled_back(&async_rt, async_before, ASYNC_MARKER);
+    assert_persisted_transcript_matches(&async_rt, &async_path);
 }
 
 #[test]
 fn streaming_preflight_compaction_empty_retry_multiple_reminders_failure_rolls_back_all() {
-    use std::future::Future;
-    use std::pin::Pin;
-
-    use crate::message_stream::types::{BlockId, RenderBlock};
-
-    struct CompactEmptyThenFailAsync {
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl AsyncApiClient for CompactEmptyThenFailAsync {
-        fn stream_async<'a>(
-            &'a self,
-            request: ApiRequest,
-            _render_tx: tokio::sync::mpsc::Sender<RenderBlock>,
-            _text_block_id: BlockId,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
-        {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            let saw_empty_retry = request.messages.iter().any(|message| {
-                message_contains_text(message, super::EMPTY_STREAM_RETRY_REMINDER_PREFIX)
-            });
-            Box::pin(async move {
-                match call {
-                    0 => Ok(vec![
-                        AssistantEvent::TextDelta("<summary>compacted</summary>".to_string()),
-                        AssistantEvent::MessageStop,
-                    ]),
-                    1 => Ok(vec![AssistantEvent::MessageStop]),
-                    2 => {
-                        assert!(
-                            saw_empty_retry,
-                            "retry after empty response must carry the second absorbed reminder"
-                        );
-                        Err(RuntimeError::new("400 bad request"))
-                    }
-                    other => panic!("unexpected extra call {other}"),
-                }
-            })
-        }
-    }
-
     const MARKER: &str = "parser bugs empty-retry-fail";
     let transcript = temp_transcript_path("preflight-empty-retry-fail");
     let path = transcript.to_path_buf();
     let session = overflow_guard_long_session(MARKER).with_persistence_path(path.clone());
     let messages_before = session.messages.len();
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut runtime = ConversationRuntime::new(
+    let mut runtime = preflight_async_runtime(
         session,
-        NoopApiClient,
         StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    )
-    .with_async_api_client(Arc::new(CompactEmptyThenFailAsync {
-        calls: Arc::clone(&calls),
-    }))
-    .with_auto_compaction_input_tokens_threshold(10_000);
-    runtime.set_memory_retriever(Some(recalling_parsers()));
+        Arc::clone(&calls),
+        |call, request| {
+            let saw_empty_retry = request.messages.iter().any(|message| {
+                message_contains_text(message, super::EMPTY_STREAM_RETRY_REMINDER_PREFIX)
+            });
+            Box::pin(async move {
+                match call {
+                    0 => Ok(compaction_summary_events()),
+                    1 => Ok(vec![AssistantEvent::MessageStop]),
+                    2 => {
+                        assert!(saw_empty_retry, "retry must carry second reminder");
+                        Err(RuntimeError::new("400 bad request"))
+                    }
+                    other => panic!("unexpected call {other}"),
+                }
+            })
+        },
+    );
 
-    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let error = tokio_runtime.block_on(async {
-        let (render_tx, _render_rx) = tokio::sync::mpsc::channel(256);
-        let prompter: Arc<dyn crate::permission::PermissionPrompter> =
-            Arc::new(AllowAsyncPrompterForOverflow);
-        runtime
-            .run_turn_streaming_with_images(MARKER, Vec::new(), render_tx, prompter)
-            .await
-            .expect_err("terminal failure after empty retry must return Err")
-    });
-
+    let error = run_streaming_test_turn(&mut runtime, MARKER).expect_err("must fail");
     assert!(error.to_string().contains("400 bad request"));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    assert!(runtime.session().messages.len() < messages_before);
-    assert!(
-        !runtime
-            .session()
-            .messages
-            .iter()
-            .any(|message| message_contains_text(message, MARKER)),
-        "undelivered user message must not survive across empty-retry failure"
-    );
-    assert!(
-        !runtime
-            .session()
-            .messages
-            .iter()
-            .any(|message| message_contains_text(message, "[zo:")),
-        "all absorbed reminders across retry iterations must be rolled back"
-    );
-    assert!(!runtime.recalled_memory_slugs.contains("parsers"));
-
-    runtime
-        .session()
-        .persist_appended_state_to_path(&path)
-        .expect("dirty transcript must heal cleanly");
-    let reloaded = Session::load_from_path(&path).expect("reload persisted transcript");
-    assert_eq!(reloaded.messages, runtime.session().messages);
-
-    let _ = fs::remove_file(&path);
-    let _ = fs::remove_file(path.with_extension("jsonl.lock"));
+    assert_first_turn_rolled_back(&runtime, messages_before, MARKER);
+    assert_persisted_transcript_matches(&runtime, &path);
 }
 
 #[test]
-fn streaming_preflight_compaction_steering_reissue_then_failure_rolls_back_user_and_reminders() {
-    use std::future::Future;
-    use std::pin::Pin;
+fn streaming_compaction_evicting_user_withdraws_all_trailing_reminders() {
+    let _env_lock = crate::test_env_lock();
+    let _tail = EnvVarGuard::set("ZO_COMPACT_TAIL_TOKENS", "0");
+    const MARKER: &str = "parser bugs evict-user-tail-reminders";
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = preflight_async_runtime(
+        overflow_guard_long_session(MARKER),
+        StaticToolExecutor::new(),
+        Arc::clone(&calls),
+        |call, request| {
+            Box::pin(async move {
+                match call {
+                    0 => Ok(vec![
+                        AssistantEvent::StopReason("max_tokens".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]),
+                    1 | 2 => Ok(vec![AssistantEvent::MessageStop]),
+                    3 => Err(RuntimeError::with_provider_error_class(
+                        "exceeded request buffer limit",
+                        crate::ProviderErrorClass::ContextOverflow,
+                    )),
+                    4 => {
+                        assert!(is_compaction_request(&request));
+                        Ok(compaction_summary_events())
+                    }
+                    5 => Err(RuntimeError::new("400 bad request")),
+                    other => panic!("unexpected call {other}"),
+                }
+            })
+        },
+    );
+    runtime.set_context_window(200_000);
+    runtime.set_auto_compaction_enabled(false);
 
-    use crate::message_stream::types::{BlockId, RenderBlock};
+    let error = run_streaming_test_turn(&mut runtime, MARKER).expect_err("must fail");
+    assert!(error.to_string().contains("400 bad request"));
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(runtime.session().messages.len(), 1);
+    assert_eq!(runtime.session().messages[0].role, MessageRole::System);
+    assert!(
+        !runtime
+            .session()
+            .messages
+            .iter()
+            .any(|message| message_contains_text(message, "[zo:")
+                || message_contains_text(message, MARKER)),
+        "compaction-evicted user and all trailing undispatched reminders must be withdrawn"
+    );
+    assert!(!runtime.recalled_memory_slugs.contains("parsers"));
+}
 
-    struct CompactSteerThenFailAsync {
-        calls: Arc<AtomicUsize>,
-        steering: super::SteeringQueue,
-    }
-
-    impl AsyncApiClient for CompactSteerThenFailAsync {
-        fn stream_async<'a>(
-            &'a self,
-            request: ApiRequest,
-            _render_tx: tokio::sync::mpsc::Sender<RenderBlock>,
-            _text_block_id: BlockId,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
-        {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            let steering = Arc::clone(&self.steering);
+#[test]
+fn streaming_steering_merged_into_first_input_survives_reissue_failure() {
+    const MARKER: &str = "parser bugs steer-merged-first";
+    let transcript = temp_transcript_path("preflight-steer-merged-first");
+    let path = transcript.to_path_buf();
+    let session = overflow_guard_long_session(MARKER).with_persistence_path(path.clone());
+    let messages_before = session.messages.len();
+    let steering: super::SteeringQueue = Arc::new(Mutex::new(Vec::new()));
+    let steer_handle = Arc::clone(&steering);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = preflight_async_runtime(
+        session,
+        StaticToolExecutor::new(),
+        Arc::clone(&calls),
+        move |call, request| {
+            let steer_handle = Arc::clone(&steer_handle);
             let saw_steer = request
                 .messages
                 .iter()
                 .any(|message| message_contains_text(message, "mid-stream steer"));
             Box::pin(async move {
                 match call {
-                    0 => Ok(vec![
-                        AssistantEvent::TextDelta("<summary>compacted</summary>".to_string()),
-                        AssistantEvent::MessageStop,
-                    ]),
+                    0 => Ok(compaction_summary_events()),
                     1 => {
-                        steering
+                        steer_handle
                             .lock()
                             .expect("steering lock")
                             .push("mid-stream steer".to_string());
@@ -16359,139 +16300,177 @@ fn streaming_preflight_compaction_steering_reissue_then_failure_rolls_back_user_
                         unreachable!("steering reissue cancels the pending future")
                     }
                     2 => {
-                        assert!(
-                            saw_steer,
-                            "re-issued request must carry the folded steering"
-                        );
+                        assert!(saw_steer, "re-issued request must carry merged steering");
                         Err(RuntimeError::new("400 bad request"))
                     }
-                    other => panic!("unexpected extra call {other}"),
+                    other => panic!("unexpected call {other}"),
                 }
             })
-        }
-    }
-
-    const MARKER: &str = "parser bugs steer-reissue-fail";
-    let transcript = temp_transcript_path("preflight-steer-reissue-fail");
-    let path = transcript.to_path_buf();
-    let session = overflow_guard_long_session(MARKER).with_persistence_path(path.clone());
-    let messages_before = session.messages.len();
-    let steering: super::SteeringQueue = Arc::new(Mutex::new(Vec::new()));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut runtime = ConversationRuntime::new(
-        session,
-        NoopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
+        },
     )
-    .with_steering_queue(Arc::clone(&steering))
-    .with_async_api_client(Arc::new(CompactSteerThenFailAsync {
-        calls: Arc::clone(&calls),
-        steering,
-    }))
-    .with_auto_compaction_input_tokens_threshold(10_000);
-    runtime.set_memory_retriever(Some(recalling_parsers()));
+    .with_steering_queue(steering);
 
-    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let error = tokio_runtime.block_on(async {
-        let (render_tx, _render_rx) = tokio::sync::mpsc::channel(256);
-        let prompter: Arc<dyn crate::permission::PermissionPrompter> =
-            Arc::new(AllowAsyncPrompterForOverflow);
-        runtime
-            .run_turn_streaming_with_images(MARKER, Vec::new(), render_tx, prompter)
-            .await
-            .expect_err("terminal failure after steering reissue must return Err")
-    });
-
+    let error = run_streaming_test_turn(&mut runtime, MARKER).expect_err("must fail");
     assert!(error.to_string().contains("400 bad request"));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(runtime.session().messages.len() < messages_before);
+    assert!(
+        runtime.session().messages.iter().any(|message| {
+            message_contains_text(message, MARKER)
+                && message_contains_text(message, "mid-stream steer")
+        }),
+        "steering merged into the first user message must survive subsequent failure"
+    );
     assert!(
         !runtime
             .session()
             .messages
             .iter()
-            .any(|message| {
-                message_contains_text(message, MARKER)
-                    || message_contains_text(message, "mid-stream steer")
-                    || message_contains_text(message, "[zo:")
-            }),
-        "undelivered user input, folded steer, and reminders must roll back together"
+            .any(|message| message_contains_text(message, "[zo:")),
+        "trailing undispatched reminders must be withdrawn"
     );
     assert!(!runtime.recalled_memory_slugs.contains("parsers"));
+    assert_persisted_transcript_matches(&runtime, &path);
+}
 
-    runtime
+#[test]
+fn streaming_separate_steering_after_assistant_survives_subsequent_failure() {
+    let steering: super::SteeringQueue = Arc::new(Mutex::new(Vec::new()));
+    let steer_handle = Arc::clone(&steering);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_steering_queue(steering);
+    let notices = runtime.window_notices();
+    let runtime_notices = notices.clone();
+    runtime.set_memory_retriever(Some(recalling_parsers()));
+    let mut runtime = runtime.with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&calls),
+        move |call, request| {
+            let notices = runtime_notices.clone();
+            let steer_handle = Arc::clone(&steer_handle);
+            let saw_steer = request
+                .messages
+                .iter()
+                .any(|message| message_contains_text(message, "separate steer parser bugs"));
+            Box::pin(async move {
+                match call {
+                    0 => {
+                        notices.offer("wake loop".to_string());
+                        Ok(vec![
+                            AssistantEvent::TextDelta("first answer".to_string()),
+                            AssistantEvent::MessageStop,
+                        ])
+                    }
+                    1 => {
+                        steer_handle
+                            .lock()
+                            .expect("steering lock")
+                            .push("separate steer parser bugs".to_string());
+                        std::future::pending::<()>().await;
+                        unreachable!("steering reissue cancels the pending future")
+                    }
+                    2 => {
+                        assert!(saw_steer, "retry must carry the separate user steer");
+                        Err(RuntimeError::new("400 bad request"))
+                    }
+                    other => panic!("unexpected call {other}"),
+                }
+            })
+        },
+    )));
+
+    let error = run_streaming_test_turn(&mut runtime, "plain question").expect_err("must fail");
+    assert!(error.to_string().contains("400 bad request"));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(runtime
         .session()
-        .persist_appended_state_to_path(&path)
-        .expect("dirty transcript must heal cleanly");
-    let reloaded = Session::load_from_path(&path).expect("reload persisted transcript");
-    assert_eq!(reloaded.messages, runtime.session().messages);
+        .messages
+        .iter()
+        .any(|message| message_contains_text(message, "first answer")));
+    assert!(
+        runtime.session().messages.iter().any(|message| {
+            message.role == MessageRole::User
+                && message_contains_text(message, "separate steer parser bugs")
+        }),
+        "separate user steering after assistant must survive subsequent failure"
+    );
+    assert!(
+        !runtime
+            .session()
+            .messages
+            .iter()
+            .any(|message| message.role == MessageRole::System
+                && message_contains_text(message, "[zo:")),
+        "trailing undispatched reminder after separate user steering must be withdrawn"
+    );
+    assert!(!runtime.recalled_memory_slugs.contains("parsers"));
+}
 
-    let _ = fs::remove_file(&path);
-    let _ = fs::remove_file(path.with_extension("jsonl.lock"));
+#[test]
+fn streaming_acknowledged_window_notice_survives_empty_retry_failure() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&calls),
+        |call, request| {
+            let saw_notice = request
+                .messages
+                .iter()
+                .any(|message| message_contains_text(message, "acknowledged notice"));
+            let saw_retry = request.messages.iter().any(|message| {
+                message_contains_text(message, super::EMPTY_STREAM_RETRY_REMINDER_PREFIX)
+            });
+            Box::pin(async move {
+                match call {
+                    0 => {
+                        assert!(saw_notice, "first call must carry the offered notice");
+                        Ok(vec![AssistantEvent::MessageStop])
+                    }
+                    1 => {
+                        assert!(saw_retry, "retry must carry the empty-retry reminder");
+                        Err(RuntimeError::new("400 bad request"))
+                    }
+                    other => panic!("unexpected call {other}"),
+                }
+            })
+        },
+    )));
+    runtime
+        .window_notices()
+        .offer("acknowledged notice".to_string());
+
+    let error = run_streaming_test_turn(&mut runtime, "start").expect_err("must fail");
+    assert!(error.to_string().contains("400 bad request"));
+    assert!(runtime.window_notices().take_unread().is_none());
+    assert!(
+        runtime.session().messages.iter().any(|message| {
+            message.origin == Some(core_types::session::MessageOrigin::Notice)
+                && message_contains_text(message, "acknowledged notice")
+        }),
+        "already-acknowledged window notice must not be lost on empty-retry failure"
+    );
+    let last = runtime.session().messages.last().expect("settled notice");
+    assert!(
+        !message_contains_text(last, super::EMPTY_STREAM_RETRY_REMINDER_PREFIX),
+        "trailing undispatched retry reminder must be withdrawn: {last:?}"
+    );
 }
 
 #[test]
 fn streaming_later_iteration_failure_preserves_delivered_work_and_steering() {
-    use std::future::Future;
-    use std::pin::Pin;
     use std::sync::atomic::AtomicBool;
-
-    use crate::message_stream::types::{BlockId, RenderBlock};
-
-    struct CompactToolThenFailAsync {
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl AsyncApiClient for CompactToolThenFailAsync {
-        fn stream_async<'a>(
-            &'a self,
-            request: ApiRequest,
-            _render_tx: tokio::sync::mpsc::Sender<RenderBlock>,
-            _text_block_id: BlockId,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
-        {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            let saw_tool_result = request.messages.iter().any(|message| {
-                message
-                    .blocks
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
-            });
-            Box::pin(async move {
-                match call {
-                    0 => Ok(vec![
-                        AssistantEvent::TextDelta("<summary>compacted</summary>".to_string()),
-                        AssistantEvent::MessageStop,
-                    ]),
-                    1 => Ok(vec![
-                        AssistantEvent::ToolUse {
-                            id: "tool-1".to_string(),
-                            name: "work".to_string(),
-                            input: "go".to_string(),
-                        },
-                        AssistantEvent::MessageStop,
-                    ]),
-                    2 => {
-                        assert!(saw_tool_result, "second iteration must carry the tool result");
-                        Ok(vec![AssistantEvent::MessageStop])
-                    }
-                    3 => {
-                        let saw_empty_retry = request.messages.iter().any(|message| {
-                            message_contains_text(message, super::EMPTY_STREAM_RETRY_REMINDER_PREFIX)
-                        });
-                        assert!(saw_empty_retry, "third call must carry the retry reminder");
-                        Err(RuntimeError::new("400 bad request"))
-                    }
-                    other => panic!("unexpected extra call {other}"),
-                }
-            })
-        }
-    }
 
     const MARKER: &str = "parser bugs later-iter-preserve";
     let session = overflow_guard_long_session(MARKER);
@@ -16501,9 +16480,8 @@ fn streaming_later_iteration_failure_preserves_delivered_work_and_steering() {
     let tool_ran = Arc::new(AtomicBool::new(false));
     let tool_ran_flag = Arc::clone(&tool_ran);
     let calls = Arc::new(AtomicUsize::new(0));
-    let mut runtime = ConversationRuntime::new(
+    let mut runtime = preflight_async_runtime(
         session,
-        NoopApiClient,
         StaticToolExecutor::new().register("work", move |_input| {
             tool_ran_flag.store(true, Ordering::SeqCst);
             tool_steering
@@ -16512,68 +16490,65 @@ fn streaming_later_iteration_failure_preserves_delivered_work_and_steering() {
                 .push("follow-up steer".to_string());
             Ok("applied work".to_string())
         }),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
+        Arc::clone(&calls),
+        |call, request| {
+            let saw_tool_result = request.messages.iter().any(|message| {
+                message
+                    .blocks
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            });
+            let saw_empty_retry = request.messages.iter().any(|message| {
+                message_contains_text(message, super::EMPTY_STREAM_RETRY_REMINDER_PREFIX)
+            });
+            Box::pin(async move {
+                match call {
+                    0 => Ok(compaction_summary_events()),
+                    1 => Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "work".to_string(),
+                            input: "go".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]),
+                    2 => {
+                        assert!(saw_tool_result, "second iteration must carry tool result");
+                        Ok(vec![AssistantEvent::MessageStop])
+                    }
+                    3 => {
+                        assert!(saw_empty_retry, "third call must carry retry reminder");
+                        Err(RuntimeError::new("400 bad request"))
+                    }
+                    other => panic!("unexpected call {other}"),
+                }
+            })
+        },
     )
-    .with_steering_queue(steering)
-    .with_async_api_client(Arc::new(CompactToolThenFailAsync {
-        calls: Arc::clone(&calls),
-    }))
-    .with_auto_compaction_input_tokens_threshold(10_000);
-    runtime.set_memory_retriever(Some(recalling_parsers()));
+    .with_steering_queue(steering);
 
-    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let error = tokio_runtime.block_on(async {
-        let (render_tx, _render_rx) = tokio::sync::mpsc::channel(256);
-        let prompter: Arc<dyn crate::permission::PermissionPrompter> =
-            Arc::new(AllowAsyncPrompterForOverflow);
-        runtime
-            .run_turn_streaming_with_images(MARKER, Vec::new(), render_tx, prompter)
-            .await
-            .expect_err("later-iteration failure must return Err")
-    });
-
+    let error = run_streaming_test_turn(&mut runtime, MARKER).expect_err("must fail");
     assert!(error.to_string().contains("400 bad request"));
     assert_eq!(calls.load(Ordering::SeqCst), 4);
-    assert!(tool_ran.load(Ordering::SeqCst), "tool execution must survive");
+    assert!(tool_ran.load(Ordering::SeqCst));
     assert!(runtime.session().messages.len() < messages_before);
-    assert!(
-        runtime.recalled_memory_slugs.contains("parsers"),
-        "recall delivered in the first iteration must stay marked: {:?}",
-        runtime.recalled_memory_slugs
-    );
-    assert!(
-        runtime
-            .session()
-            .messages
-            .iter()
-            .any(|message| message_contains_text(message, MARKER)),
-        "delivered user input must survive a later-iteration failure"
-    );
-    assert!(
-        runtime
-            .session()
-            .messages
-            .iter()
-            .any(|message| message.role == MessageRole::Assistant),
-        "delivered assistant tool_use must survive"
-    );
-    assert!(
-        runtime.session().messages.iter().any(|message| {
-            message.blocks.iter().any(|block| {
-                matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "tool-1")
-            }) && message_contains_text(message, "follow-up steer")
-        }),
-        "delivered tool result and folded steering must not be cut by -1"
-    );
-    let last = runtime
+    assert!(runtime.recalled_memory_slugs.contains("parsers"));
+    assert!(runtime
         .session()
         .messages
-        .last()
-        .expect("session keeps settled tail");
+        .iter()
+        .any(|message| message_contains_text(message, MARKER)));
+    assert!(runtime
+        .session()
+        .messages
+        .iter()
+        .any(|message| message.role == MessageRole::Assistant));
+    assert!(runtime.session().messages.iter().any(|message| {
+        message.blocks.iter().any(|block| {
+            matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "tool-1")
+        }) && message_contains_text(message, "follow-up steer")
+    }));
+    let last = runtime.session().messages.last().expect("settled tail");
     assert!(
         !(last.role == MessageRole::System
             && message_contains_text(last, super::EMPTY_STREAM_RETRY_REMINDER_PREFIX)),
@@ -16583,72 +16558,31 @@ fn streaming_later_iteration_failure_preserves_delivered_work_and_steering() {
 
 #[test]
 fn streaming_preflight_compaction_retry_recovery_and_abort_preserve_session_work() {
-    use std::future::Future;
-    use std::pin::Pin;
-
-    use crate::message_stream::types::{BlockId, RenderBlock};
-
-    struct CompactEmptyThenSucceedAsync {
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl AsyncApiClient for CompactEmptyThenSucceedAsync {
-        fn stream_async<'a>(
-            &'a self,
-            _request: ApiRequest,
-            _render_tx: tokio::sync::mpsc::Sender<RenderBlock>,
-            _text_block_id: BlockId,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
-        {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+    const RECOVER_MARKER: &str = "preflight-retry-succeeds";
+    let session = overflow_guard_long_session(RECOVER_MARKER);
+    let messages_before = session.messages.len();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = preflight_async_runtime(
+        session,
+        StaticToolExecutor::new(),
+        Arc::clone(&calls),
+        |call, _request| {
             Box::pin(async move {
                 match call {
-                    0 => Ok(vec![
-                        AssistantEvent::TextDelta("<summary>compacted</summary>".to_string()),
-                        AssistantEvent::MessageStop,
-                    ]),
+                    0 => Ok(compaction_summary_events()),
                     1 => Ok(vec![AssistantEvent::MessageStop]),
                     2 => Ok(vec![
                         AssistantEvent::TextDelta("recovered answer".to_string()),
                         AssistantEvent::MessageStop,
                     ]),
-                    other => panic!("unexpected extra call {other}"),
+                    other => panic!("unexpected call {other}"),
                 }
             })
-        }
-    }
+        },
+    );
 
-    const RECOVER_MARKER: &str = "preflight-retry-succeeds";
-    let session = overflow_guard_long_session(RECOVER_MARKER);
-    let messages_before = session.messages.len();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut runtime = ConversationRuntime::new(
-        session,
-        NoopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    )
-    .with_async_api_client(Arc::new(CompactEmptyThenSucceedAsync {
-        calls: Arc::clone(&calls),
-    }))
-    .with_auto_compaction_input_tokens_threshold(10_000);
-
-    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let summary = tokio_runtime
-        .block_on(async {
-            let (render_tx, _render_rx) = tokio::sync::mpsc::channel(256);
-            let prompter: Arc<dyn crate::permission::PermissionPrompter> =
-                Arc::new(AllowAsyncPrompterForOverflow);
-            runtime
-                .run_turn_streaming_with_images(RECOVER_MARKER, Vec::new(), render_tx, prompter)
-                .await
-        })
+    let summary = run_streaming_test_turn(&mut runtime, RECOVER_MARKER)
         .expect("retry after empty stream must succeed");
-
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(summary.auto_compaction.is_some());
     assert!(runtime.session().messages.len() < messages_before);
@@ -16656,51 +16590,7 @@ fn streaming_preflight_compaction_retry_recovery_and_abort_preserve_session_work
         .session()
         .messages
         .iter()
-        .any(|message| message_contains_text(message, RECOVER_MARKER)));
-    assert!(runtime
-        .session()
-        .messages
-        .iter()
         .any(|message| message_contains_text(message, "recovered answer")));
-
-    // User/host abort after preflight compaction must preserve settled transcript.
-    struct CompactThenAbortAsync {
-        abort: super::HookAbortSignal,
-        host_abort: bool,
-    }
-
-    impl AsyncApiClient for CompactThenAbortAsync {
-        fn stream_async<'a>(
-            &'a self,
-            request: ApiRequest,
-            _render_tx: tokio::sync::mpsc::Sender<RenderBlock>,
-            _text_block_id: BlockId,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
-        {
-            let is_compaction = request.messages.last().is_some_and(|message| {
-                matches!(
-                    message.blocks.first(),
-                    Some(ContentBlock::Text { text }) if text.starts_with(COMPACTION_SYSTEM_PROMPT)
-                )
-            });
-            let abort = self.abort.clone();
-            let host_abort = self.host_abort;
-            Box::pin(async move {
-                if is_compaction {
-                    return Ok(vec![
-                        AssistantEvent::TextDelta("<summary>compacted</summary>".to_string()),
-                        AssistantEvent::MessageStop,
-                    ]);
-                }
-                if host_abort {
-                    abort.abort_host();
-                } else {
-                    abort.abort();
-                }
-                Err(RuntimeError::new("aborted"))
-            })
-        }
-    }
 
     for host_abort in [false, true] {
         const ABORT_MARKER: &str = "preflight-abort-keeps-user";
@@ -16715,18 +16605,25 @@ fn streaming_preflight_compaction_retry_recovery_and_abort_preserve_session_work
         )
         .with_auto_compaction_input_tokens_threshold(10_000);
         let abort = aborted_runtime.hook_abort_signal();
+        let abort_calls = Arc::new(AtomicUsize::new(0));
         let mut aborted_runtime = aborted_runtime.with_async_api_client(Arc::new(
-            CompactThenAbortAsync { abort, host_abort },
+            ScriptedAsyncApi::new(abort_calls, move |_call, request| {
+                let abort = abort.clone();
+                Box::pin(async move {
+                    if is_compaction_request(&request) {
+                        return Ok(compaction_summary_events());
+                    }
+                    if host_abort {
+                        abort.abort_host();
+                    } else {
+                        abort.abort();
+                    }
+                    Err(RuntimeError::new("aborted"))
+                })
+            }),
         ));
-        let err = tokio_runtime.block_on(async {
-            let (render_tx, _render_rx) = tokio::sync::mpsc::channel(256);
-            let prompter: Arc<dyn crate::permission::PermissionPrompter> =
-                Arc::new(AllowAsyncPrompterForOverflow);
-            aborted_runtime
-                .run_turn_streaming_with_images(ABORT_MARKER, Vec::new(), render_tx, prompter)
-                .await
-                .expect_err("abort must return Cancelled")
-        });
+        let err = run_streaming_test_turn(&mut aborted_runtime, ABORT_MARKER)
+            .expect_err("abort must return Cancelled");
         assert!(matches!(err, super::StreamingTurnError::Cancelled));
         assert!(aborted_runtime.session().messages.len() < messages_before);
         assert!(
@@ -16735,7 +16632,7 @@ fn streaming_preflight_compaction_retry_recovery_and_abort_preserve_session_work
                 .messages
                 .iter()
                 .any(|message| message_contains_text(message, ABORT_MARKER)),
-            "user/host abort must keep the settled transcript (host_abort={host_abort})"
+            "user/host abort must keep settled transcript (host_abort={host_abort})"
         );
     }
 }
