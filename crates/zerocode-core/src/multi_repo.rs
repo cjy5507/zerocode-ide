@@ -21,7 +21,7 @@ pub const MAX_ALLOWED_DEPTH: usize = 8;
 /// Hard ceiling on discovered repositories.
 pub const MAX_ALLOWED_REPOS: usize = 64;
 
-const MAX_GITFILE_BYTES: u64 = 16 * 1024;
+const MAX_GITFILE_BYTES: usize = 4096;
 
 /// Directory names skipped during nested repository discovery.
 pub const IGNORED_SCAN_DIRS: &[&str] = &[
@@ -103,12 +103,16 @@ pub struct DiscoveredRepo {
     pub is_worktree: bool,
     /// Whether automatic `git status` is allowed without extra user confirmation.
     ///
-    /// `true` only for the workspace root or a `.git` file whose `gitdir:` target
-    /// resolves strictly inside the root repository's own `.git` directory (linked
-    /// worktrees and submodules). Independent nested repositories and repositories
-    /// under a non-git container root always set this to `false`.
+    /// `true` only for the workspace root or a linked worktree `.git` file whose
+    /// `gitdir: ` target resolves to a direct child of the root repository's
+    /// `.git/worktrees` directory whose `gitdir` back-pointer resolves to that
+    /// entry's `.git` file. Independent nested repositories, submodules, and
+    /// repositories under a non-git container root always set this to `false`.
     #[serde(default)]
     pub trusted_for_auto_status: bool,
+    /// Verified canonical gitdir for trusted linked worktrees (`None` for root and untrusted entries).
+    #[serde(skip)]
+    pub trusted_git_dir: Option<PathBuf>,
 }
 
 /// Result of scanning a workspace directory for Git repositories.
@@ -230,12 +234,15 @@ pub fn discover_nested_repos(root: &Path, policy: &RepoScanPolicy) -> RepoDiscov
             } else {
                 relative_repo_path(root, &dir)
             };
-            let trusted_for_auto_status = if is_root {
-                true
+            let (trusted_for_auto_status, trusted_git_dir) = if is_root {
+                (true, None)
             } else if is_worktree {
-                is_trusted_git_pointer(&dir, root_git_dir.as_deref())
+                match is_trusted_git_pointer(&dir, root_git_dir.as_deref()) {
+                    Some(git_dir) => (true, Some(git_dir)),
+                    None => (false, None),
+                }
             } else {
-                false
+                (false, None)
             };
             repos.push(DiscoveredRepo {
                 rel_path,
@@ -244,6 +251,7 @@ pub fn discover_nested_repos(root: &Path, policy: &RepoScanPolicy) -> RepoDiscov
                 is_root,
                 is_worktree,
                 trusted_for_auto_status,
+                trusted_git_dir,
             });
         }
 
@@ -372,30 +380,70 @@ fn resolve_root_git_dir(root: &Path) -> Option<PathBuf> {
     if meta.is_dir() {
         std::fs::canonicalize(&marker).ok()
     } else if meta.is_file() {
-        read_gitdir_target(root, &marker)
+        read_gitdir_target(&marker)
     } else {
         None
     }
 }
 
-fn is_trusted_git_pointer(entry_dir: &Path, root_git_dir: Option<&Path>) -> bool {
-    let Some(root_git_dir) = root_git_dir else {
-        return false;
-    };
-    let Some(target) = read_gitdir_target(entry_dir, &entry_dir.join(".git")) else {
-        return false;
-    };
-    target != root_git_dir && target.starts_with(root_git_dir)
-}
-
-fn read_gitdir_target(repo_dir: &Path, git_file: &Path) -> Option<PathBuf> {
-    let meta = std::fs::symlink_metadata(git_file).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_GITFILE_BYTES {
+fn is_trusted_git_pointer(entry_dir: &Path, root_git_dir: Option<&Path>) -> Option<PathBuf> {
+    let root_git_dir = root_git_dir?;
+    let worktrees_path = root_git_dir.join("worktrees");
+    let wt_meta = std::fs::symlink_metadata(&worktrees_path).ok()?;
+    if wt_meta.file_type().is_symlink() || !wt_meta.is_dir() {
         return None;
     }
-    let content = std::fs::read_to_string(git_file).ok()?;
-    let first_line = content.lines().next()?;
-    let raw_target = first_line.trim().strip_prefix("gitdir:")?.trim();
+    let worktrees_dir = std::fs::canonicalize(&worktrees_path).ok()?;
+
+    let dot_git = entry_dir.join(".git");
+    let target = read_gitdir_target(&dot_git)?;
+    if target.parent() != Some(worktrees_dir.as_path()) {
+        return None;
+    }
+
+    let back_pointer_raw = read_bounded_git_line(&target.join("gitdir"))?;
+    let back_pointer = resolve_canonical_git_path(&target, &back_pointer_raw)?;
+    let expected_dot_git = std::fs::canonicalize(&dot_git).ok()?;
+    (back_pointer == expected_dot_git).then_some(target)
+}
+
+fn read_gitdir_target(dot_git: &Path) -> Option<PathBuf> {
+    let text = read_bounded_git_line(dot_git)?;
+    let raw_target = text.strip_prefix("gitdir: ")?;
+    let base_dir = dot_git.parent()?;
+    resolve_canonical_git_path(base_dir, raw_target)
+}
+
+fn read_bounded_git_line(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    let link_meta = std::fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() {
+        return None;
+    }
+    let file = crate::orchestration::text_file::open_plain(path).ok()?;
+    let file_meta = file.metadata().ok()?;
+    if !file_meta.file_type().is_file() || file_meta.len() > MAX_GITFILE_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_GITFILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_GITFILE_BYTES {
+        return None;
+    }
+    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+        bytes.pop();
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    if text.contains(['\n', '\r', '\0']) {
+        return None;
+    }
+    Some(text)
+}
+
+fn resolve_canonical_git_path(base_dir: &Path, raw_target: &str) -> Option<PathBuf> {
     if raw_target.is_empty() {
         return None;
     }
@@ -403,7 +451,7 @@ fn read_gitdir_target(repo_dir: &Path, git_file: &Path) -> Option<PathBuf> {
     let joined = if target.is_absolute() {
         target.to_path_buf()
     } else {
-        repo_dir.join(target)
+        base_dir.join(target)
     };
     std::fs::canonicalize(joined).ok()
 }
@@ -439,11 +487,18 @@ mod tests {
         std::fs::create_dir_all(root.path().join("services/api/.git")).expect("api git dir");
         std::fs::create_dir_all(root.path().join("apps/web")).expect("web dir");
         std::fs::write(
+            root.path().join(".git/worktrees/web/gitdir"),
+            format!("{}\n", root.path().join("apps/web/.git").display()),
+        )
+        .expect("worktree back-pointer");
+        std::fs::write(
             root.path().join("apps/web/.git"),
             "gitdir: ../../.git/worktrees/web\n",
         )
         .expect("worktree git pointer");
 
+        let expected_web_git_dir = std::fs::canonicalize(root.path().join(".git/worktrees/web"))
+            .expect("canonical gitdir");
         let report = discover_nested_repos(root.path(), &RepoScanPolicy::default());
         assert_eq!(report.limit_hit, None);
         assert_eq!(report.repos.len(), 3);
@@ -456,6 +511,7 @@ mod tests {
                 is_root: true,
                 is_worktree: false,
                 trusted_for_auto_status: true,
+                trusted_git_dir: None,
             }
         );
         assert_eq!(
@@ -467,6 +523,7 @@ mod tests {
                 is_root: false,
                 is_worktree: true,
                 trusted_for_auto_status: true,
+                trusted_git_dir: Some(expected_web_git_dir),
             }
         );
         assert_eq!(
@@ -478,11 +535,13 @@ mod tests {
                 is_root: false,
                 is_worktree: false,
                 trusted_for_auto_status: false,
+                trusted_git_dir: None,
             }
         );
 
         let wire = serde_json::to_value(&report.repos[1]).expect("serialize DiscoveredRepo");
         assert!(wire.get("path").is_none());
+        assert!(wire.get("trustedGitDir").is_none());
         assert_eq!(wire["trustedForAutoStatus"], true);
     }
 
@@ -496,6 +555,11 @@ mod tests {
         std::fs::create_dir_all(root.join(".git/modules/sub-a")).expect("submodule gitdir");
 
         std::fs::create_dir_all(root.join("worktrees/wt-a")).expect("wt dir");
+        std::fs::write(
+            root.join(".git/worktrees/wt-a/gitdir"),
+            format!("{}\n", root.join("worktrees/wt-a/.git").display()),
+        )
+        .expect("wt back-pointer");
         std::fs::write(
             root.join("worktrees/wt-a/.git"),
             "gitdir: ../../.git/worktrees/wt-a\n",
@@ -539,11 +603,141 @@ mod tests {
 
         assert_eq!(trust_by_rel.get(""), Some(&true));
         assert_eq!(trust_by_rel.get("worktrees/wt-a"), Some(&true));
-        assert_eq!(trust_by_rel.get("deps/sub-a"), Some(&true));
+        assert_eq!(trust_by_rel.get("deps/sub-a"), Some(&false));
         assert_eq!(trust_by_rel.get("nested/independent"), Some(&false));
         assert_eq!(trust_by_rel.get("crafted/rel-escape"), Some(&false));
         assert_eq!(trust_by_rel.get("crafted/abs-escape"), Some(&false));
         assert_eq!(trust_by_rel.get("crafted/self-root"), Some(&false));
+    }
+
+    #[test]
+    fn rejects_m2_a_gitdir_whitespace_multiline_and_non_worktree_payloads() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let root = workspace.path().join("root");
+        std::fs::create_dir_all(root.join(".git/objects")).expect("root objects");
+        std::fs::create_dir_all(root.join(".git/worktrees/wtx")).expect("root worktree");
+
+        let payloads = [
+            ("evil-space", "gitdir: p \n"),
+            ("evil-double-space", "gitdir:  p\n"),
+            ("evil-tab", "gitdir: p\t\n"),
+            ("evil-multiline", "gitdir: p\nX\n"),
+            ("evil-objects", "gitdir: ../.git/objects\n"),
+            ("evil-wt-space", "gitdir: ../.git/worktrees/wtx \n"),
+            ("evil-wt-double-space", "gitdir:  ../.git/worktrees/wtx\n"),
+            ("evil-wt-tab", "gitdir: ../.git/worktrees/wtx\t\n"),
+            ("evil-wt-multiline", "gitdir: ../.git/worktrees/wtx\nX\n"),
+        ];
+
+        for (dir_name, content) in payloads {
+            let entry = root.join(dir_name);
+            std::fs::create_dir_all(entry.join("p")).expect("decoy p dir");
+            std::fs::write(entry.join(".git"), content).expect("write crafted .git");
+        }
+        std::fs::write(
+            root.join(".git/worktrees/wtx/gitdir"),
+            format!("{}\n", root.join("evil-wt-space/.git").display()),
+        )
+        .expect("back-pointer");
+
+        let report = discover_nested_repos(&root, &RepoScanPolicy::default());
+        for (dir_name, _) in payloads {
+            let entry = report
+                .repos
+                .iter()
+                .find(|repo| repo.rel_path == dir_name)
+                .unwrap_or_else(|| panic!("{dir_name} discovered"));
+            assert!(
+                !entry.trusted_for_auto_status,
+                "{dir_name} must not be trusted"
+            );
+            assert_eq!(entry.trusted_git_dir, None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_m2_a_symlinked_decoy_payloads() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let root = workspace.path().join("root");
+        std::fs::create_dir_all(root.join(".git/objects")).expect("root objects");
+        std::fs::create_dir_all(root.join(".git/worktrees/wtx")).expect("root worktree");
+
+        let cases = [
+            ("evil-space", "gitdir: p \n"),
+            ("evil-lead", "gitdir:  p\n"),
+            ("evil-tab", "gitdir: p\t\n"),
+            ("evil-newline", "gitdir: p\nX\n"),
+            ("evil-objects", "gitdir: ../.git/objects\n"),
+        ];
+        for (dir_name, content) in cases {
+            let entry = root.join(dir_name);
+            std::fs::create_dir_all(&entry).expect("entry dir");
+            symlink("../.git/worktrees/wtx", entry.join("p")).expect("symlink decoy p");
+            std::fs::write(entry.join(".git"), content).expect("write crafted .git");
+        }
+        std::fs::write(
+            root.join(".git/worktrees/wtx/gitdir"),
+            format!("{}\n", root.join("evil-space/.git").display()),
+        )
+        .expect("back-pointer");
+
+        let report = discover_nested_repos(&root, &RepoScanPolicy::default());
+        for (dir_name, _) in cases {
+            let entry = report
+                .repos
+                .iter()
+                .find(|repo| repo.rel_path == dir_name)
+                .unwrap_or_else(|| panic!("{dir_name} discovered"));
+            assert!(
+                !entry.trusted_for_auto_status,
+                "{dir_name} must not be trusted"
+            );
+            assert_eq!(entry.trusted_git_dir, None);
+        }
+    }
+
+    #[test]
+    fn rejects_m2_b_forged_worktree_pointer_without_matching_back_pointer() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let root = workspace.path().join("root");
+        let wt_git_dir = root.join(".git/worktrees/wtx");
+        std::fs::create_dir_all(&wt_git_dir).expect("worktree gitdir");
+
+        std::fs::create_dir_all(root.join("real-wt")).expect("real-wt dir");
+        std::fs::write(
+            wt_git_dir.join("gitdir"),
+            format!("{}\n", root.join("real-wt/.git").display()),
+        )
+        .expect("real-wt back-pointer");
+        std::fs::write(root.join("real-wt/.git"), "gitdir: ../.git/worktrees/wtx\n")
+            .expect("real-wt pointer");
+
+        std::fs::create_dir_all(root.join("evil-b")).expect("evil-b dir");
+        std::fs::write(root.join("evil-b/.git"), "gitdir: ../.git/worktrees/wtx\n")
+            .expect("evil-b forged pointer");
+
+        let report = discover_nested_repos(&root, &RepoScanPolicy::default());
+        let real_wt = report
+            .repos
+            .iter()
+            .find(|repo| repo.rel_path == "real-wt")
+            .expect("real-wt discovered");
+        assert!(real_wt.trusted_for_auto_status);
+        assert_eq!(
+            real_wt.trusted_git_dir,
+            Some(std::fs::canonicalize(&wt_git_dir).expect("canonical wt_git_dir"))
+        );
+
+        let evil_b = report
+            .repos
+            .iter()
+            .find(|repo| repo.rel_path == "evil-b")
+            .expect("evil-b discovered");
+        assert!(!evil_b.trusted_for_auto_status);
+        assert_eq!(evil_b.trusted_git_dir, None);
     }
 
     #[test]

@@ -50,18 +50,46 @@ pub(crate) fn collect_multi_repo_status(
         }
 
         let host = Host::for_workspace(&repo.path);
-        let (status, error) = match host.vcs().try_within_max(
-            &repo.path,
-            &[
-                "-c",
-                "core.fsmonitor=false",
-                "status",
-                "--porcelain=v2",
-                "--branch",
-            ],
-            MULTI_REPO_GIT_TIMEOUT,
-            Some(MULTI_REPO_MAX_BYTES),
-        ) {
+        let outcome = if let Some(ref git_dir) = repo.trusted_git_dir {
+            match (git_dir.to_str(), repo.path.to_str()) {
+                (Some(git_dir_str), Some(repo_path_str)) => host.vcs().try_within_max(
+                    &repo.path,
+                    &[
+                        "--git-dir",
+                        git_dir_str,
+                        "--work-tree",
+                        repo_path_str,
+                        "-c",
+                        "core.fsmonitor=false",
+                        "status",
+                        "--porcelain=v2",
+                        "--branch",
+                        "--ignore-submodules=all",
+                    ],
+                    MULTI_REPO_GIT_TIMEOUT,
+                    Some(MULTI_REPO_MAX_BYTES),
+                ),
+                _ => Within::Refused("non-UTF-8 path cannot be passed to git status".to_string()),
+            }
+        } else if repo.is_root {
+            host.vcs().try_within_max(
+                &repo.path,
+                &[
+                    "-c",
+                    "core.fsmonitor=false",
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--ignore-submodules=all",
+                ],
+                MULTI_REPO_GIT_TIMEOUT,
+                Some(MULTI_REPO_MAX_BYTES),
+            )
+        } else {
+            Within::Refused("trusted worktree missing verified gitdir".to_string())
+        };
+
+        let (status, error) = match outcome {
             Within::Said(stdout) => {
                 let parsed = parse_porcelain_v2_status(&stdout);
                 if !parsed.clean {

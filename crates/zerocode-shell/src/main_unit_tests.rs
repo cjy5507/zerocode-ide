@@ -44796,6 +44796,11 @@ mod multi_repo_tests {
         let broken_wt = root.join("worktrees/broken-wt");
         std::fs::create_dir_all(&broken_wt).expect("broken worktree dir");
         std::fs::write(
+            root.join(".git/worktrees/broken-wt/gitdir"),
+            format!("{}\n", broken_wt.join(".git").display()),
+        )
+        .expect("broken worktree back-pointer");
+        std::fs::write(
             broken_wt.join(".git"),
             "gitdir: ../../.git/worktrees/broken-wt\n",
         )
