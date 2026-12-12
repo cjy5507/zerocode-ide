@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use zerocode_core::agent::AgentKind;
 use zerocode_core::bots::model::validate_bot_id;
+use zerocode_core::bots::relay::independent_research_plan;
 use zerocode_core::bots::{
     BotActivityKind, BotAppearance, BotCustomEndpoint, BotMessageAttachmentMeta, BotMood,
     BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotTurnErrorKind, BotTurnMetrics,
@@ -32,10 +33,10 @@ use zeroize::Zeroizing;
 use crate::bots_runtime::{
     APPROVAL_CARD, ApprovalReply, BotApproval, BotQuestionOption, BotQuestionPrompt,
     BotsRelayContinueResponse, BotsRuntime, HumanQueueError, HumanRelayAdmission, PendingRelayHop,
-    PendingRelaySummary, QUESTION_CARD, QueuedHumanTurn, RelayWindow, RuntimeBudgetSnapshot,
-    TurnAdmissionError, TurnCancel, WarmPoolKey, WarmSessionFingerprint, binding_mode_summary,
-    clamp_bounds_to_primary_monitor, delegation_hops, discussion_hops, format_channel_history,
-    opens_discussion, peer_hops_after_reply, room_members,
+    PendingRelaySummary, QUESTION_CARD, QueuedHumanTurn, RelayGrant, RelayWindow,
+    RuntimeBudgetSnapshot, TurnAdmissionError, TurnCancel, WarmPoolKey, WarmSessionFingerprint,
+    binding_mode_summary, clamp_bounds_to_primary_monitor, delegation_hops, discussion_hops,
+    format_channel_history, opens_discussion, peer_hops_after_reply, room_members,
 };
 use crate::bots_store::{
     BotChannelInfo, BotDocsPayload, ChannelPage, QueueLoadWarning, RewindChannelOutcome,
@@ -6347,13 +6348,17 @@ fn run_human_message_turn(
             ))
         }
     });
+    let research = triage_outcome
+        .as_ref()
+        .and_then(|outcome| independent_research_plan(&turn_result.text, outcome));
+    let independent_research = research.is_some();
     let (msg_kind, msg_text) = match triage_outcome {
         Some(ChairTriageOutcome::Solo(ref clean)) => {
             (reply_kind(clean, ChannelMessageKind::Bot), clean.clone())
         }
         Some(ChairTriageOutcome::Delegate(_)) => (
             reply_kind(&turn_result.text, ChannelMessageKind::DelegationPlan),
-            turn_result.text,
+            research.map(str::to_owned).unwrap_or(turn_result.text),
         ),
         _ => (
             reply_kind(&turn_result.text, ChannelMessageKind::Bot),
@@ -6469,7 +6474,8 @@ fn run_human_message_turn(
                     plan.assigned().count(),
                 );
                 schedule_human_queue_drain(app, state, &bot.id);
-                let response = if let Some(window) = window {
+                let response = if let Some(mut window) = window {
+                    window.independent_research = independent_research;
                     run_relay_hops(app, state, channel_id, window)
                 } else {
                     finish_relay_and_wake_queue(app, state, channel_id, relay.generation);
@@ -6661,16 +6667,20 @@ fn run_relay_hops(
     app: &AppHandle,
     state: &AppState,
     channel_id: &str,
-    window: RelayWindow,
+    mut window: RelayWindow,
 ) -> BotsRelayContinueResponse {
     let generation = window.generation;
-    let response = state.bots().run_relay_window(
-        window,
-        epoch_ms_now,
-        // An earlier answer may have taken minutes. Read the current bot and account each time.
-        || load_registry(state.config_root()),
-        |saved, peer_bot, hop, grant| {
+    let independent_research = window.independent_research;
+    let append = Mutex::new(());
+    // An earlier answer may have taken minutes. Read the current bot and account each time.
+    let load = || load_registry(state.config_root());
+    let run_hop =
+        |saved: &BotRegistry, peer_bot: &BotSpec, hop: &PendingRelayHop, grant: RelayGrant<'_>| {
             if !grant.admitted {
+                if independent_research && !state.bots().research_is_current(channel_id, generation)
+                {
+                    return None;
+                }
                 return unrun_share_line(app, state, channel_id, &peer_bot.id, hop.reply_to_seq);
             }
             let began_ms = epoch_ms_now();
@@ -6747,6 +6757,17 @@ fn run_relay_hops(
                     .turn_waits_on_person(channel_id, &peer_bot.id, began_ms);
             let kind = delegation_member_kind(kind, waits);
             let ran = kind != ChannelMessageKind::TurnFailed;
+            // Sequence allocation precedes the store lock. Serialize only this
+            // window's writes and recheck Stop after waiting for another writer.
+            let writer = independent_research.then(|| {
+                append
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            if independent_research && !state.bots().research_is_current(channel_id, generation) {
+                finish_guard.final_mood = BotMood::Idle;
+                return None;
+            }
             let message =
                 match try_append_if_not_cancelled(state.bots(), channel_id, &peer_bot.id, || {
                     append_peer_reply_with_metrics(
@@ -6766,6 +6787,7 @@ fn run_relay_hops(
                     }
                     Err(_) => return None,
                 };
+            drop(writer);
             if ran {
                 finish_guard.final_mood = BotMood::Responded;
             }
@@ -6796,8 +6818,17 @@ fn run_relay_hops(
                 schedule_human_queue_drain(app, state, &peer_bot.id);
             }
             Some(message)
-        },
+        };
+    state.bots().run_research_batches(
+        &mut window,
+        epoch_ms_now,
+        load,
+        |bot| refuse_unselected_account(state.config_root(), bot).is_ok(),
+        &run_hop,
     );
+    let response = state
+        .bots()
+        .run_relay_window(window, epoch_ms_now, load, run_hop);
     if let Some(pending) = &response.pending_relay {
         emit_relay_delta(
             app,
