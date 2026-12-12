@@ -5481,25 +5481,16 @@ async function checkBotsV3Phase2(page, baseUrl) {
     const pasteChipText = (await page.locator("#composer-attachments .bots-attachment-chip.is-image").first().textContent()) || "";
     assert(pasteChipText.includes("320×180"), `pasted image chip must show dimensions 320×180, got ${JSON.stringify(pasteChipText)}`);
 
-    // Drag-and-drop staging + max 4 attachments check
+    // Native Tauri OS drag-drop (tauri://drag-enter / tauri://drag-drop) staging
     await page.evaluate(() => {
-      const form = document.getElementById("composer-form");
-      const dt = new DataTransfer();
-      const fileA = new File(["hello"], "notes.txt", { type: "text/plain" });
-      Object.defineProperty(fileA, "path", { value: "/Users/dev/acme/notes.txt" });
-      dt.items.add(fileA);
-      form.dispatchEvent(new DragEvent("dragover", { dataTransfer: dt, bubbles: true, cancelable: true }));
+      window.__TEST_STATE__.dragEnterListener?.({ payload: { paths: ["/Users/dev/acme/notes.txt"] } });
     });
-    expect(await page.locator("#composer-form.is-dragover").count() === 1, "dragover must highlight .bots-composer with .is-dragover");
+    expect(await page.locator("#composer-form.is-dragover").count() === 1, "tauri://drag-enter must highlight .bots-composer with .is-dragover");
     await page.evaluate(() => {
-      const form = document.getElementById("composer-form");
-      const dt = new DataTransfer();
-      const fileA = new File(["hello"], "notes.txt", { type: "text/plain" });
-      Object.defineProperty(fileA, "path", { value: "/Users/dev/acme/notes.txt" });
-      dt.items.add(fileA);
-      form.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+      window.__TEST_STATE__.dragDropListener?.({ payload: { paths: ["/Users/dev/acme/notes.txt"] } });
     });
     await page.waitForFunction(() => document.querySelectorAll("#composer-attachments .bots-attachment-chip").length === 2);
+    expect(await page.locator("#composer-form.is-dragover").count() === 0, "tauri://drag-drop must clear .is-dragover");
 
     // 3. Pillar #4: Vault picker (#btn-attach-vault) attaching [[wiki/...]] chip + 1-click IDE handoff
     await page.click("#btn-attach-vault");
@@ -5777,6 +5768,7 @@ async function main() {
         ],
         runtime_budget: { active_processes: 0, max_processes: 3, idle_processes: 0, active_turns: 0 },
         max_composer_attachments: 3,
+        max_backup_accounts: 3,
       },
       holdSendForBot: null,
       pendingSend: null,
@@ -6147,6 +6139,9 @@ async function main() {
         if (eventName === "settings:changed") state.settingsListener = cb;
         if (eventName === "bots:accounts-changed") state.accountsListener = cb;
         if (eventName === "summon-lineup:read") state.lineupListener = cb;
+        if (eventName === "tauri://drag-enter") state.dragEnterListener = cb;
+        if (eventName === "tauri://drag-leave") state.dragLeaveListener = cb;
+        if (eventName === "tauri://drag-drop") state.dragDropListener = cb;
         return () => {};
       },
       async invoke(cmd, args = {}, opts = {}) {

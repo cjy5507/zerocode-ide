@@ -287,7 +287,7 @@ pub(crate) fn stage_image_bytes(
     })
 }
 
-fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
     let meta = fs::metadata(path).map_err(|err| format!("attachment_unreadable: {err}"))?;
     if !meta.is_file() {
         return Err("attachment_not_file".to_string());

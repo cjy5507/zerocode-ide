@@ -498,7 +498,7 @@ impl ResponsesDecoder {
 
     /// Flush any trailing SSE frame buffered without a final blank line on EOF.
     pub(super) fn finish(&mut self) -> Result<(Vec<StreamEvent>, Option<ApiError>), ApiError> {
-        match self.parser.flush()? {
+        match self.parser.flush() {
             Some(value) => Ok(self.ingest_values(vec![value])),
             None => Ok((Vec::new(), None)),
         }

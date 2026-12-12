@@ -191,6 +191,7 @@ pub(crate) struct BotsBootstrapPayload {
     pub(crate) runtime_budget: RuntimeBudgetSnapshot,
     pub(crate) endpoint_key_present: HashMap<String, bool>,
     pub(crate) max_composer_attachments: usize,
+    pub(crate) max_backup_accounts: usize,
     #[serde(default)]
     pub(crate) turn_channels: HashMap<String, String>,
 }
@@ -1086,6 +1087,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             runtime_budget: state.bots().budget_snapshot(),
             endpoint_key_present,
             max_composer_attachments: MAX_COMPOSER_ATTACHMENTS,
+            max_backup_accounts: zerocode_core::bots::MAX_BOT_BACKUP_ACCOUNTS,
             turn_channels: state.bots().turn_channels_snapshot(),
         })
     })
@@ -1816,6 +1818,23 @@ pub(crate) async fn bots_auto_generate_draft(
     .map_err(|_| "generation_failed".to_string())?
 }
 
+fn validate_acp_binding(binding: &mut zerocode_core::bots::BotBinding) -> Result<(), String> {
+    if binding.provider == BotProvider::Acp {
+        let valid_acp = binding
+            .acp_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .is_some_and(|id| zerocode_core::agent::acp_bot_wire_road(id).is_some());
+        if !valid_acp {
+            return Err("acp_agent_not_allowed".to_string());
+        }
+    } else {
+        binding.acp_agent_id = None;
+    }
+    Ok(())
+}
+
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_create(
     app: AppHandle,
@@ -1827,20 +1846,7 @@ pub(crate) fn bots_create(
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
     ensure_runnable_provider(draft.binding.provider)?;
-    if draft.binding.provider == BotProvider::Acp {
-        let valid_acp = draft
-            .binding
-            .acp_agent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .is_some_and(|id| zerocode_core::agent::acp_bot_wire_road(id).is_some());
-        if !valid_acp {
-            return Err("acp_agent_not_allowed".to_string());
-        }
-    } else {
-        draft.binding.acp_agent_id = None;
-    }
+    validate_acp_binding(&mut draft.binding)?;
     let now_ms = epoch_ms_now();
     let spec = BotSpec {
         id: draft.id,
@@ -1889,20 +1895,7 @@ pub(crate) fn bots_update(
     if before.as_ref().map(|bot| bot.binding.provider) != Some(draft.binding.provider) {
         ensure_runnable_provider(draft.binding.provider)?;
     }
-    if draft.binding.provider == BotProvider::Acp {
-        let valid_acp = draft
-            .binding
-            .acp_agent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .is_some_and(|id| zerocode_core::agent::acp_bot_wire_road(id).is_some());
-        if !valid_acp {
-            return Err("acp_agent_not_allowed".to_string());
-        }
-    } else {
-        draft.binding.acp_agent_id = None;
-    }
+    validate_acp_binding(&mut draft.binding)?;
     let created_at_ms = before
         .as_ref()
         .map_or(now_ms, |existing| existing.created_at_ms);
@@ -2692,6 +2685,9 @@ pub(crate) struct TurnError {
     kept: Option<String>,
     /// The person pressed Stop: the turn is neither an answer nor a failure.
     cancelled: bool,
+    /// Whether this turn already streamed text or started a tool/approval ask
+    /// before failing (bars automatic account-failover retries).
+    emitted_output: bool,
 }
 
 /// What the person's own press hears of a turn they stopped, in place of the
@@ -2706,6 +2702,7 @@ impl TurnError {
             detail,
             kept: None,
             cancelled: false,
+            emitted_output: false,
         }
     }
 
@@ -2719,6 +2716,7 @@ impl TurnError {
             detail: error.words(),
             kept: error.token(),
             cancelled: false,
+            emitted_output: false,
         }
     }
 
@@ -2730,7 +2728,17 @@ impl TurnError {
             detail: TURN_CANCELLED.to_string(),
             kept: None,
             cancelled: true,
+            emitted_output: false,
         }
+    }
+
+    pub(crate) fn with_emitted_output(mut self, emitted: bool) -> Self {
+        self.emitted_output = emitted;
+        self
+    }
+
+    pub(crate) fn emitted_output(&self) -> bool {
+        self.emitted_output
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -2758,6 +2766,7 @@ impl From<String> for TurnError {
             detail,
             kept: None,
             cancelled: false,
+            emitted_output: false,
         }
     }
 }
@@ -3520,12 +3529,24 @@ fn run_warm_wire_turn(
         cancel,
         log_after,
         current_activity: Mutex::new((BotActivityKind::Thinking, None)),
+        emitted_output: std::sync::atomic::AtomicBool::new(false),
     };
-    let reply_text = match drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT)
-        .map_err(|stop| stop.into_turn_error(&bot.id))?
-    {
+    let reply_text = match drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT).map_err(|stop| {
+        stop.into_turn_error(&bot.id).with_emitted_output(
+            port.emitted_output
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    })? {
         WireEnd::Finished { status, turns } => {
-            wire_turn_answer(&bot.id, status, &turns).map_err(TurnError::from)?
+            let has_output = port
+                .emitted_output
+                .load(std::sync::atomic::Ordering::Relaxed)
+                || turns.iter().any(|turn| {
+                    turn.tool.is_some()
+                        || (turn.role == "assistant" && !turn.text.trim().is_empty())
+                });
+            wire_turn_answer(&bot.id, status, &turns)
+                .map_err(|err| TurnError::from(err).with_emitted_output(has_output))?
         }
         // No words of the bot's: the transcript keeps a handoff (`reply_kind`).
         WireEnd::TakenOver => {
@@ -3897,6 +3918,7 @@ struct LiveWire<'a> {
     cancel: &'a TurnCancel,
     log_after: u64,
     current_activity: Mutex<(BotActivityKind, Option<String>)>,
+    emitted_output: std::sync::atomic::AtomicBool,
 }
 
 impl WireTurnPort for LiveWire<'_> {
@@ -3921,6 +3943,10 @@ impl WireTurnPort for LiveWire<'_> {
     }
 
     fn stream(&self, live_text: &str) -> bool {
+        if !live_text.trim().is_empty() {
+            self.emitted_output
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let (activity, activity_target) = self
             .current_activity
             .lock()
@@ -3944,6 +3970,10 @@ impl WireTurnPort for LiveWire<'_> {
     }
 
     fn stream_activity(&self, activity: BotActivityKind, target: Option<&str>) {
+        if !matches!(activity, BotActivityKind::Thinking) {
+            self.emitted_output
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let target_owned = target.map(str::to_string);
         {
             let mut guard = self
@@ -3969,6 +3999,8 @@ impl WireTurnPort for LiveWire<'_> {
     }
 
     fn ask_person(&self, ask: &wire_runtime::WireAsk) -> PersonReply {
+        self.emitted_output
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let now_ms = epoch_ms_now();
         let approval = BotApproval {
             id: format!("appr-{}", next_message_seq(now_ms)),
@@ -4234,72 +4266,98 @@ fn execute_bot_turn_for_spec(
 
         if supports_failover {
             let now = Instant::now();
-            let primary_account = bound_account(&effective_bot)
-                .map(str::to_string)
-                .or_else(|| {
-                    selected_account_id(state.config_root(), effective_bot.binding.provider)
-                });
-            if let Some(ref primary) = primary_account
-                && state
+            let bound_primary = bound_account(&effective_bot).map(str::to_string);
+            let current_selected =
+                selected_account_id(state.config_root(), effective_bot.binding.provider);
+            let primary_account = bound_primary.clone().or_else(|| current_selected.clone());
+            if let Some(ref primary) = primary_account {
+                if state
                     .bots()
                     .is_account_cooled(effective_bot.binding.provider, primary, now)
-            {
-                let blocked = crate::account_switch::blocked_ide_worker_accounts(
-                    state,
-                    effective_bot.binding.provider,
-                );
-                if let Some(backup) =
-                    state
-                        .bots()
-                        .select_failover_account(&effective_bot, primary, &blocked, now)
                 {
-                    let current_selected =
-                        selected_account_id(state.config_root(), effective_bot.binding.provider);
-                    if current_selected.as_deref() == Some(backup.as_str()) {
-                        effective_bot.binding.account_id = Some(backup);
-                    } else if crate::account_switch::failover_for_bot(
+                    let blocked = crate::account_switch::blocked_ide_worker_accounts(
                         state,
                         effective_bot.binding.provider,
-                        &backup,
-                    )
-                    .is_ok()
+                    );
+                    if let Some(backup) =
+                        state
+                            .bots()
+                            .select_failover_account(&effective_bot, primary, &blocked, now)
                     {
-                        emit_bots_delta(
-                            app,
+                        if current_selected.as_deref() == Some(backup.as_str()) {
+                            effective_bot.binding.account_id = Some(backup);
+                        } else if crate::account_switch::failover_for_bot(
                             state,
-                            BotDeltaEvent {
-                                bot_id: Some(effective_bot.id.clone()),
-                                channel_id: Some(channel_id.to_string()),
-                                from_account: Some(primary.clone()),
-                                to_account: Some(backup.clone()),
-                                ..BotDeltaEvent::new(
-                                    "account_failover",
-                                    state.bots().budget_snapshot(),
-                                )
-                            },
-                            true,
-                        );
-                        effective_bot.binding.account_id = Some(backup);
+                            effective_bot.binding.provider,
+                            &backup,
+                        )
+                        .is_ok()
+                        {
+                            emit_bots_delta(
+                                app,
+                                state,
+                                BotDeltaEvent {
+                                    bot_id: Some(effective_bot.id.clone()),
+                                    channel_id: Some(channel_id.to_string()),
+                                    from_account: Some(primary.clone()),
+                                    to_account: Some(backup.clone()),
+                                    ..BotDeltaEvent::new(
+                                        "account_failover",
+                                        state.bots().budget_snapshot(),
+                                    )
+                                },
+                                true,
+                            );
+                            effective_bot.binding.account_id = Some(backup);
+                        }
+                    }
+                } else if let Some(ref bound) = bound_primary
+                    && let Some(ref selected) = current_selected
+                    && selected != bound
+                    && effective_bot
+                        .binding
+                        .backup_account_ids
+                        .iter()
+                        .any(|backup| backup == selected)
+                {
+                    // Cooldown expired while global selection is still on one of this
+                    // bot's failover backups: try returning selection to the primary, or
+                    // keep using the currently selected backup if an IDE worker holds it.
+                    if crate::account_switch::failover_for_bot(
+                        state,
+                        effective_bot.binding.provider,
+                        bound,
+                    )
+                    .is_err()
+                    {
+                        effective_bot.binding.account_id = Some(selected.clone());
                     }
                 }
             }
         }
 
         let mut turn = run_single(&effective_bot);
-        let mut failover_attempted = false;
-        if supports_failover
-            && !failover_attempted
-            && let Err(ref err) = turn
-            && !err.is_cancelled()
-            && err.error_kind() == BotTurnErrorKind::RateLimited
-        {
-            let now = Instant::now();
-            let failed_account = bound_account(&effective_bot)
-                .map(str::to_string)
-                .or_else(|| {
-                    selected_account_id(state.config_root(), effective_bot.binding.provider)
-                });
-            if let Some(failed) = failed_account {
+        if supports_failover {
+            for _hop in 0..zerocode_core::bots::MAX_ACCOUNT_FAILOVER_HOPS_PER_TURN {
+                let Err(ref err) = turn else {
+                    break;
+                };
+                if err.is_cancelled()
+                    || err.emitted_output()
+                    || err.error_kind() != BotTurnErrorKind::RateLimited
+                {
+                    break;
+                }
+                let now = Instant::now();
+                let failed_account =
+                    bound_account(&effective_bot)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            selected_account_id(state.config_root(), effective_bot.binding.provider)
+                        });
+                let Some(failed) = failed_account else {
+                    break;
+                };
                 state.bots().mark_account_rate_limited(
                     effective_bot.binding.provider,
                     &failed,
@@ -4309,62 +4367,65 @@ fn execute_bot_turn_for_spec(
                     state,
                     effective_bot.binding.provider,
                 );
-                if let Some(next_backup) =
+                let Some(next_backup) =
                     state
                         .bots()
                         .select_failover_account(&effective_bot, &failed, &blocked, now)
-                    && crate::account_switch::failover_for_bot(
-                        state,
+                else {
+                    break;
+                };
+                if crate::account_switch::failover_for_bot(
+                    state,
+                    effective_bot.binding.provider,
+                    &next_backup,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                stop_warm_sessions(
+                    &state.shell_runtime().wires,
+                    state.bots().evict_warm_for_bot(&effective_bot.id),
+                );
+                emit_bots_delta(
+                    app,
+                    state,
+                    BotDeltaEvent {
+                        bot_id: Some(effective_bot.id.clone()),
+                        channel_id: Some(channel_id.to_string()),
+                        mood: Some(BotMood::Working),
+                        live_text: Some(String::new()),
+                        activity: Some(BotActivityKind::Thinking),
+                        ..BotDeltaEvent::new("turn_streaming", state.bots().budget_snapshot())
+                    },
+                    true,
+                );
+                emit_bots_delta(
+                    app,
+                    state,
+                    BotDeltaEvent {
+                        bot_id: Some(effective_bot.id.clone()),
+                        channel_id: Some(channel_id.to_string()),
+                        from_account: Some(failed),
+                        to_account: Some(next_backup.clone()),
+                        ..BotDeltaEvent::new("account_failover", state.bots().budget_snapshot())
+                    },
+                    true,
+                );
+                effective_bot.binding.account_id = Some(next_backup.clone());
+                turn = run_single(&effective_bot);
+                if let Err(ref retry_err) = turn
+                    && !retry_err.emitted_output()
+                    && retry_err.error_kind() == BotTurnErrorKind::RateLimited
+                {
+                    state.bots().mark_account_rate_limited(
                         effective_bot.binding.provider,
                         &next_backup,
-                    )
-                    .is_ok()
-                {
-                    failover_attempted = true;
-                    stop_warm_sessions(
-                        &state.shell_runtime().wires,
-                        state.bots().evict_warm_for_bot(&effective_bot.id),
+                        Instant::now(),
                     );
-                    emit_bots_delta(
-                        app,
-                        state,
-                        BotDeltaEvent {
-                            bot_id: Some(effective_bot.id.clone()),
-                            channel_id: Some(channel_id.to_string()),
-                            mood: Some(BotMood::Working),
-                            live_text: Some(String::new()),
-                            activity: Some(BotActivityKind::Thinking),
-                            ..BotDeltaEvent::new("turn_streaming", state.bots().budget_snapshot())
-                        },
-                        true,
-                    );
-                    emit_bots_delta(
-                        app,
-                        state,
-                        BotDeltaEvent {
-                            bot_id: Some(effective_bot.id.clone()),
-                            channel_id: Some(channel_id.to_string()),
-                            from_account: Some(failed),
-                            to_account: Some(next_backup.clone()),
-                            ..BotDeltaEvent::new("account_failover", state.bots().budget_snapshot())
-                        },
-                        true,
-                    );
-                    effective_bot.binding.account_id = Some(next_backup.clone());
-                    turn = run_single(&effective_bot);
-                    if let Err(ref retry_err) = turn
-                        && retry_err.error_kind() == BotTurnErrorKind::RateLimited
-                    {
-                        state.bots().mark_account_rate_limited(
-                            effective_bot.binding.provider,
-                            &next_backup,
-                            Instant::now(),
-                        );
-                    }
                 }
             }
         }
-        let _ = failover_attempted;
         turn
     };
     // A Stop that reached the turn keeps nothing of what it came to as it ended.
@@ -7807,6 +7868,14 @@ pub(crate) fn resolve_bot_approval_remote_in(
         "reject_once" => "deny",
         _ => return Err("remote_only_allows_once".to_string()),
     };
+    let is_approval = runtime
+        .approvals_snapshot()
+        .into_iter()
+        .find(|card| card.id == approval_id)
+        .is_some_and(|card| card.kind == APPROVAL_CARD);
+    if !is_approval {
+        return Err("remote_only_allows_approval_cards".to_string());
+    }
     runtime.resolve_approval(TurnHand::Person, approval_id, mapped, None)
 }
 

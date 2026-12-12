@@ -176,7 +176,7 @@ impl Drop for AwakeHoldGuard {
 }
 
 impl AwakeHandle {
-    pub(crate) fn hold(&self, _key: impl Into<String>) -> AwakeHoldGuard {
+    pub(crate) fn hold(&self) -> AwakeHoldGuard {
         let (lock, nudge) = &*self.shared;
         let mut inner = lock
             .lock()
@@ -291,10 +291,7 @@ fn keeper_loop(shared: &Arc<(Mutex<Inner>, Condvar)>) {
         }
         let now = Instant::now();
         let heard: Vec<Instant> = inner.working_heard_at.values().copied().collect();
-        let bots_held = inner
-            .bot_holds
-            .values()
-            .any(|at| now.saturating_duration_since(*at) <= STALE_AFTER);
+        let bots_held = !inner.bot_holds.is_empty();
         let wanted = should_block_with_bots(inner.mode, &heard, now, bots_held);
         let requested_revision = inner.requested_revision;
         // Enforcement happens OUTSIDE the lock: spawning a process while
@@ -641,8 +638,8 @@ mod tests {
 
         let service = AwakeService::default();
         let handle = service.handle();
-        let first = handle.hold("zerocode-bots-active-turn");
-        let second = handle.hold("zerocode-bots-active-turn");
+        let first = handle.hold();
+        let second = handle.hold();
         assert!(
             !service.status().1,
             "Off must not block even with bot holds"

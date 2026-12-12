@@ -43,7 +43,6 @@ const MAX_WORKSPACE_BRIEF_CACHE_ENTRIES: usize = 16;
 const MAX_USAGE_ROLLUP_CACHE_ENTRIES: usize = 32;
 // Chosen, not measured: avoids repeatedly hammering a rate-limited primary across consecutive turns.
 pub(crate) const ACCOUNT_FAILOVER_COOLDOWN: Duration = Duration::from_secs(900);
-const BOTS_AWAKE_HOLD_KEY: &str = "zerocode-bots-active-turn";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct WarmPoolKey {
@@ -2597,7 +2596,7 @@ fn record_active_turn_locked(
     if state.awake_hold.is_none()
         && let Some(awake) = state.awake_service.as_ref()
     {
-        state.awake_hold = Some(awake.hold(BOTS_AWAKE_HOLD_KEY));
+        state.awake_hold = Some(awake.hold());
     }
 }
 

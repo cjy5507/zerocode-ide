@@ -582,33 +582,36 @@ impl BotTurnErrorKind {
     /// Classifies an error detail string (and account-mismatch flag) into a [`BotTurnErrorKind`].
     #[must_use]
     pub fn classify(detail: &str, is_account: bool) -> Self {
-        let lower = detail.to_ascii_lowercase();
-        if is_account
-            || [
-                "auth",
-                "login",
-                "unauthorized",
-                "401",
-                "403",
-                "signed in",
-                "account",
-            ]
-            .iter()
-            .any(|needle| lower.contains(needle))
-        {
+        if is_account {
             return Self::AuthRequired;
         }
+        let lower = detail.to_ascii_lowercase();
         if [
             "rate limit",
+            "usage limit",
+            "usage_limit_reached",
             "429",
             "too many requests",
             "quota",
-            "overloaded",
         ]
         .iter()
         .any(|needle| lower.contains(needle))
         {
             return Self::RateLimited;
+        }
+        if [
+            "auth",
+            "login",
+            "unauthorized",
+            "401",
+            "403",
+            "signed in",
+            "account",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        {
+            return Self::AuthRequired;
         }
         if ["not found on path", "not installed", "no such file"]
             .iter()
@@ -1187,7 +1190,8 @@ mod tests {
             "HTTP 429 Too Many Requests",
             "rate limit exceeded",
             "quota exhausted",
-            "server overloaded",
+            "The usage limit has been reached for your account",
+            "usage_limit_reached",
         ] {
             assert_eq!(
                 BotTurnErrorKind::classify(msg, false),
@@ -1195,6 +1199,10 @@ mod tests {
                 "{msg}"
             );
         }
+        assert_eq!(
+            BotTurnErrorKind::classify("server overloaded", false),
+            BotTurnErrorKind::ExecutionFailed
+        );
         for msg in [
             "codex not found on PATH",
             "claude CLI not installed",

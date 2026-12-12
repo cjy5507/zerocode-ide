@@ -2680,37 +2680,65 @@ pub fn wire_road(id: &str) -> Option<WireRoad> {
     agent_voice(id).wire
 }
 
-/// Verified ACP stdio launch roads for cataloged CLIs allowed as Bots.
-/// Never accepts arbitrary shell commands or uncataloged binaries.
-#[must_use]
-pub fn acp_bot_wire_road(agent_id: &str) -> Option<WireRoad> {
-    match agent_id {
-        "opencode" => Some(WireRoad {
+struct AcpBotAllowEntry {
+    id: &'static str,
+    fallback_binary: &'static str,
+    road: WireRoad,
+}
+
+/// Allowlisted ACP stdio CLIs supported by ZeroCode Bots (cataloged CLIs plus
+/// `gemini --acp`, never arbitrary user-supplied commands).
+const ACP_BOT_ALLOWLIST: &[AcpBotAllowEntry] = &[
+    AcpBotAllowEntry {
+        id: "opencode",
+        fallback_binary: "opencode",
+        road: WireRoad {
             protocol: "acp",
             args: &["acp"],
             resume: None,
-        }),
-        "goose" => Some(WireRoad {
+        },
+    },
+    AcpBotAllowEntry {
+        id: "goose",
+        fallback_binary: "goose",
+        road: WireRoad {
             protocol: "acp",
             args: &["acp"],
             resume: None,
-        }),
-        "gemini" => Some(WireRoad {
+        },
+    },
+    AcpBotAllowEntry {
+        id: "gemini",
+        fallback_binary: "gemini",
+        road: WireRoad {
             protocol: "acp",
             args: &["--acp"],
             resume: None,
-        }),
-        _ => None,
-    }
+        },
+    },
+];
+
+/// Verified ACP stdio launch roads for allowlisted CLIs supported as Bots.
+/// Never accepts arbitrary shell commands outside [`ACP_BOT_ALLOWLIST`].
+#[must_use]
+pub fn acp_bot_wire_road(agent_id: &str) -> Option<WireRoad> {
+    ACP_BOT_ALLOWLIST
+        .iter()
+        .find(|entry| entry.id == agent_id)
+        .map(|entry| entry.road)
 }
 
 /// Binary name on `PATH` for an allowlisted ACP bot agent.
 #[must_use]
 pub fn acp_bot_binary(agent_id: &str) -> Option<&'static str> {
-    acp_bot_wire_road(agent_id)?;
-    agent_spec(agent_id)
-        .map(|spec| spec.detect)
-        .or_else(|| (agent_id == "gemini").then_some("gemini"))
+    let entry = ACP_BOT_ALLOWLIST
+        .iter()
+        .find(|entry| entry.id == agent_id)?;
+    Some(
+        agent_spec(agent_id)
+            .map(|spec| spec.detect)
+            .unwrap_or(entry.fallback_binary),
+    )
 }
 
 /// How far `mode` lets `agent` act on its own — [`PermissionReach::Ask`] for

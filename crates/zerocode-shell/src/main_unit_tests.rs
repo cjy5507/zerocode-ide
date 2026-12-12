@@ -43519,9 +43519,20 @@ mod bots_providers {
             BotTurnErrorKind::RateLimited
         );
         assert_eq!(
+            BotTurnErrorKind::classify("The usage limit has been reached for your account", false),
+            BotTurnErrorKind::RateLimited
+        );
+        assert_eq!(
             BotTurnErrorKind::classify("account expired", true),
             BotTurnErrorKind::AuthRequired
         );
+        let pre_token_rl = crate::cmd::bots::TurnError::from("429 too many requests".to_string());
+        assert!(!pre_token_rl.emitted_output());
+        assert_eq!(pre_token_rl.error_kind(), BotTurnErrorKind::RateLimited);
+        let mid_turn_rl = crate::cmd::bots::TurnError::from("429 too many requests".to_string())
+            .with_emitted_output(true);
+        assert!(mid_turn_rl.emitted_output());
+        assert_eq!(mid_turn_rl.error_kind(), BotTurnErrorKind::RateLimited);
 
         let brief = parse_git_workspace_brief(
             "acme",

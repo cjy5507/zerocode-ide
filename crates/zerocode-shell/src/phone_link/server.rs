@@ -1755,7 +1755,7 @@ mod tests {
                 self.runtime
                     .approvals_snapshot()
                     .into_iter()
-                    .filter(|card| card.status == "pending")
+                    .filter(|card| card.status == "pending" && card.kind == "approval")
                     .collect()
             }
             fn resolve_bot_approval(
@@ -1774,6 +1774,17 @@ mod tests {
         let win = BotApprovalWindow {
             runtime: BotsRuntime::default(),
         };
+        let _question_waiter = win.runtime.register_approval_waiter(BotApproval {
+            id: "appr-question-1".into(),
+            bot_id: "bot-1".into(),
+            channel_id: "ch-main".into(),
+            tool: "AskUserQuestion".into(),
+            summary: "Pick one".into(),
+            created_at_ms: 1_001,
+            status: "pending".into(),
+            kind: "question".into(),
+            questions: Vec::new(),
+        });
         let _waiter = win.runtime.register_approval_waiter(BotApproval {
             id: "appr-phone-1".into(),
             bot_id: "bot-1".into(),
@@ -1841,6 +1852,17 @@ mod tests {
             ),
         );
         assert_eq!(always.status, 403);
+
+        let question_attempt = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/bots/approvals/resolve",
+                &[("authorization", &bearer)],
+                r#"{"approvalId":"appr-question-1","decision":"allow_once"}"#,
+            ),
+        );
+        assert_ne!(question_attempt.status, 200);
 
         let once = core.handle(
             &win,

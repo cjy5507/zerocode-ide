@@ -375,31 +375,61 @@ pub(crate) fn blocked_ide_worker_accounts(
     provider: zerocode_core::bots::BotProvider,
 ) -> Vec<String> {
     let mut blocked = Vec::new();
-    if provider == zerocode_core::bots::BotProvider::Claude {
-        let seated = crate::orchestration::claude_workers_seated();
-        if !seated.is_empty() {
-            let pane_accounts = state.pane_accounts();
-            for seat in &seated {
-                if let Some(login) = pane_accounts.get(&seat.term)
-                    && !blocked.contains(&login.account)
+    match provider {
+        zerocode_core::bots::BotProvider::Claude => {
+            let seated = crate::orchestration::claude_workers_seated();
+            if !seated.is_empty() {
+                let pane_accounts = state.pane_accounts();
+                for seat in &seated {
+                    if let Some(login) = pane_accounts.get(&seat.term)
+                        && !blocked.contains(&login.account)
+                    {
+                        blocked.push(login.account.clone());
+                    }
+                }
+                drop(pane_accounts);
+                let store = accounts::read_store(state.config_root());
+                if let Some(active) =
+                    zerocode_core::active_account(&store.accounts, &store.selection)
+                    && !blocked.contains(&active.id)
                 {
-                    blocked.push(login.account.clone());
+                    blocked.push(active.id.clone());
                 }
             }
-            drop(pane_accounts);
-            let store = accounts::read_store(state.config_root());
-            if let Some(active) = zerocode_core::active_account(&store.accounts, &store.selection)
-                && !blocked.contains(&active.id)
-            {
-                blocked.push(active.id.clone());
+        }
+        zerocode_core::bots::BotProvider::Codex => {
+            let codex_terms: Vec<_> = state
+                .agent_terms()
+                .iter()
+                .filter_map(|(&term, &agent)| (agent == "codex").then_some(term))
+                .collect();
+            if !codex_terms.is_empty() {
+                let pane_accounts = state.pane_accounts();
+                for term in &codex_terms {
+                    if let Some(login) = pane_accounts.get(term)
+                        && !blocked.contains(&login.account)
+                    {
+                        blocked.push(login.account.clone());
+                    }
+                }
+                drop(pane_accounts);
+                let store = codex_accounts::read_store(state.config_root());
+                if let Some(active) =
+                    zerocode_core::codex_account::active_account(&store.accounts, &store.selection)
+                    && !blocked.contains(&active.id)
+                {
+                    blocked.push(active.id.clone());
+                }
             }
         }
+        _ => {}
     }
     blocked
 }
 
-/// Rotates the shared runtime home to an opt-in backup account for a Bot turn
-/// under [`SWITCH_LINE`], refusing if an active IDE worker holds the home.
+/// Rotates the shared runtime home to an opt-in backup account (or back to the
+/// primary after cooldown) for a Bot turn under [`SWITCH_LINE`], refusing if
+/// an active IDE worker for that provider holds the home.
 pub(crate) fn failover_for_bot(
     state: &AppState,
     provider: zerocode_core::bots::BotProvider,
@@ -420,10 +450,17 @@ pub(crate) fn failover_for_bot(
             let program = claude_program()
                 .ok_or_else(|| "claude CLI is not installed on this machine".to_string())?;
             accounts::select_account(state.config_root(), &program, to_account).map(|_| ())?;
+            note_window_event(
+                state.local_data_root(),
+                "bots: rotated claude account for bot failover",
+            );
             announce_account_switch(state, zerocode_core::account::Provider::Anthropic);
             Ok(())
         }
         zerocode_core::bots::BotProvider::Codex => {
+            if state.agent_terms().values().any(|&agent| agent == "codex") {
+                return Err("ide_worker_active".to_string());
+            }
             let store = codex_accounts::read_store(state.config_root());
             if !store
                 .accounts
@@ -438,6 +475,10 @@ pub(crate) fn failover_for_bot(
                 Some(to_account),
             )
             .map(|_| ())?;
+            note_window_event(
+                state.local_data_root(),
+                "bots: rotated codex account for bot failover",
+            );
             announce_account_switch(state, zerocode_core::account::Provider::OpenAi);
             Ok(())
         }

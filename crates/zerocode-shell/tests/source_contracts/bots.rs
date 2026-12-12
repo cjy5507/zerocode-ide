@@ -2178,10 +2178,13 @@ fn bots_v3_phase1_acp_agy_stream_and_usage_contracts() {
         "wire_runtime.rs must implement Protocol::AgyStream, agy_take, and start_with_road"
     );
     let interrupt = block_after(&wire_shipped, "pub(crate) fn interrupt(");
+    let interrupt_within = block_after(&wire_shipped, "pub(crate) fn interrupt_within(");
     let stop = block_after(&wire_shipped, "pub(crate) fn stop(");
     assert!(
-        interrupt.contains("cancel_pending_asks(") && stop.contains("cancel_pending_asks("),
-        "interrupt and stop must clear/cancel pending WireAsk elicitations"
+        interrupt.contains("interrupt_within(")
+            && interrupt_within.contains("cancel_pending_asks(")
+            && stop.contains("cancel_pending_asks("),
+        "interrupt (via interrupt_within) and stop must clear/cancel pending WireAsk elicitations"
     );
 
     let main = shipped_source(SHELL_MAIN);

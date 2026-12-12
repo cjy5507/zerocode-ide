@@ -10,9 +10,7 @@
   const MAX_BOT_ID_LEN = 48;
   const MAX_ROLE_BYTES = 16_384;
   const MAX_QUEUED_PER_BOT = 5;
-  const MAX_COMPOSER_ATTACHMENTS = 4;
   const MAX_COMPOSER_VAULT_NOTES = 3;
-  const MAX_BACKUP_ACCOUNTS = 3;
   const AUTOGEN_WALL_SECONDS = 45;
   /* The form fields generation may replace (the ones asked about first) and the run settings it leaves alone. */
   const AUTOGEN_WRITTEN_FIELDS = ["name", "id", "summary", "roleMd"];
@@ -106,6 +104,7 @@
     failedTurnsByChannel: new Map(),
     composerAttachments: [],
     maxComposerAttachments: null,
+    maxBackupAccounts: null,
     composerVaultNotes: [],
     handedOffIdeKeys: new Set(),
     handingOffIdeKeys: new Set(),
@@ -421,6 +420,7 @@
     modalPreview: document.getElementById("modal-avatar-preview"),
     modalAccountStatus: document.getElementById("modal-account-status"),
     botBackupAccountsWrap: document.getElementById("bot-backup-accounts-wrap"),
+    botBackupAccountsLabel: document.getElementById("bot-backup-accounts-label"),
     botBackupAccountsList: document.getElementById("bot-backup-accounts-list"),
     btnRefreshContext: document.getElementById("btn-refresh-context"),
     btnSubmitBot: document.getElementById("btn-submit-bot"),
@@ -4194,6 +4194,18 @@
     return state.maxComposerAttachments;
   }
 
+  function backupAccountLimit() {
+    return state.maxBackupAccounts;
+  }
+
+  function paintBackupAccountsLabel() {
+    if (!dom.botBackupAccountsLabel) return;
+    const limit = backupAccountLimit();
+    dom.botBackupAccountsLabel.textContent = limit !== null
+      ? t("bots.backupAccountsLabel", "한도 시 백업 계정 (최대 {{max}}개, 선택)", { max: limit })
+      : t("bots.backupAccountsLabelNoCap", "한도 시 백업 계정 (선택)");
+  }
+
   function paintAttachFilesTitle() {
     if (!dom.btnAttachFiles) return;
     const limit = composerAttachmentLimit();
@@ -4936,8 +4948,10 @@
       return;
     }
     const candidateIds = new Set(candidates.map((a) => a.id));
-    modalBackupAccountIds = modalBackupAccountIds.filter((id) => candidateIds.has(id)).slice(0, MAX_BACKUP_ACCOUNTS);
-    const atLimit = modalBackupAccountIds.length >= MAX_BACKUP_ACCOUNTS;
+    const limit = backupAccountLimit();
+    modalBackupAccountIds = modalBackupAccountIds.filter((id) => candidateIds.has(id));
+    if (limit !== null) modalBackupAccountIds = modalBackupAccountIds.slice(0, limit);
+    const atLimit = limit !== null && modalBackupAccountIds.length >= limit;
     const frag = document.createDocumentFragment();
     for (const account of candidates) {
       const checked = modalBackupAccountIds.includes(account.id);
@@ -4951,7 +4965,7 @@
       checkbox.disabled = disabled;
       checkbox.addEventListener("change", () => {
         if (checkbox.checked) {
-          if (!modalBackupAccountIds.includes(account.id) && modalBackupAccountIds.length < MAX_BACKUP_ACCOUNTS) {
+          if (!modalBackupAccountIds.includes(account.id) && (limit === null || modalBackupAccountIds.length < limit)) {
             modalBackupAccountIds.push(account.id);
           }
         } else {
@@ -6096,6 +6110,9 @@
       state.failedDrafts.delete(failedDraftKey(targetChannelId, bot.id));
       state.discardedRelays.delete(targetChannelId);
       state.failedTurnsByChannel.delete(targetChannelId);
+      if (state.undoRewindChannels.delete(targetChannelId)) {
+        renderUndoRewindBar();
+      }
       if (discuss) {
         clearCancelledStreamsForChannel(targetChannelId);
         state.activeDiscussionChannels.add(targetChannelId);
@@ -6113,7 +6130,8 @@
       if (bot.id !== state.activeBotId) void selectBot(bot.id);
       const savedAttachments = fromOverride ? [] : [...state.composerAttachments];
       const savedVaultNotes = fromOverride ? [] : [...state.composerVaultNotes];
-      const pickedAttachments = savedAttachments.slice(0, MAX_COMPOSER_ATTACHMENTS);
+      const attachCap = composerAttachmentLimit();
+      const pickedAttachments = attachCap !== null ? savedAttachments.slice(0, attachCap) : savedAttachments;
       const vaultPrefix = savedVaultNotes.map((note) => `[[${note.slug}]]`).join(" ");
       const sendText = vaultPrefix ? `${vaultPrefix}\n${text}` : text;
       const attachmentsArg = pickedAttachments.map((att) => ({
@@ -6262,6 +6280,32 @@
         dom.compileInfo.textContent = plainError(err);
       }
     });
+    async function stageDroppedFilePaths(paths, triggerEvent = null) {
+      const cleanPaths = Array.isArray(paths)
+        ? paths.filter((p) => typeof p === "string" && p.trim().length > 0)
+        : [];
+      if (!cleanPaths.length) return;
+      try {
+        const staged = await invokePerson(
+          "bots_stage_dropped_files",
+          { channel_id: state.activeChannelId, paths: cleanPaths },
+          triggerEvent,
+        );
+        if (Array.isArray(staged)) {
+          const cap = composerAttachmentLimit();
+          for (const item of staged) {
+            if (!addComposerAttachment(item)) {
+              if (cap !== null && state.composerAttachments.length >= cap) break;
+            }
+          }
+          renderComposerAttachments();
+          syncSendButtonState();
+        }
+      } catch (err) {
+        dom.compileInfo.textContent = plainError(err);
+      }
+    }
+    state.stageDroppedFilePaths = stageDroppedFilePaths;
     dom.composerForm.addEventListener("dragover", (ev) => {
       const types = Array.from(ev.dataTransfer?.types || []);
       if (!types.includes("Files") && !(ev.dataTransfer?.files?.length)) return;
@@ -6280,21 +6324,7 @@
       if (!files.length && !paths.length) return;
       ev.preventDefault();
       if (ev.isTrusted === false && window.__ALLOW_SYNTHETIC_TESTS__ !== true) return;
-      if (!paths.length) return;
-      try {
-        const staged = await invokePerson("bots_stage_dropped_files", { channel_id: state.activeChannelId, paths }, ev);
-        if (Array.isArray(staged)) {
-          for (const item of staged) {
-            if (!addComposerAttachment(item)) {
-              if (state.composerAttachments.length >= MAX_COMPOSER_ATTACHMENTS) break;
-            }
-          }
-          renderComposerAttachments();
-          syncSendButtonState();
-        }
-      } catch (err) {
-        dom.compileInfo.textContent = plainError(err);
-      }
+      await stageDroppedFilePaths(paths, ev);
     });
     dom.composerInput.addEventListener("click", () => renderMentionPopup());
     dom.composerInput.addEventListener("blur", closeMentionPopup);
@@ -6821,6 +6851,7 @@
   function repaintWords() {
     applyDom();
     paintAttachFilesTitle();
+    paintBackupAccountsLabel();
     if (!dom.roomClearPanel.hidden && pendingClearRoomId) paintClearRoomTitle();
     if (dom.roomRewindPanel && !dom.roomRewindPanel.hidden && pendingRewind) paintRewindPanel();
     renderUndoRewindBar();
@@ -6885,6 +6916,19 @@
       await listener("bots:delta", (event) => handleDelta(event.payload || event));
       await listener("bots:accounts-changed", () => void refreshSharedContext());
       await listener("summon-lineup:read", () => void refreshSharedContext());
+      await listener("tauri://drag-enter", () => {
+        dom.composerForm?.classList.add("is-dragover");
+      });
+      await listener("tauri://drag-leave", () => {
+        dom.composerForm?.classList.remove("is-dragover");
+      });
+      await listener("tauri://drag-drop", (event) => {
+        dom.composerForm?.classList.remove("is-dragover");
+        const paths = event?.payload?.paths;
+        if (Array.isArray(paths) && paths.length && typeof state.stageDroppedFilePaths === "function") {
+          void state.stageDroppedFilePaths(paths, null);
+        }
+      });
       await listener("settings:changed", (ev) => {
         void followPersonSettings().then((changed) => {
           if (changed) repaintWords();
@@ -6900,7 +6944,9 @@
     applyDom();
     deletedChannelIds.clear();
     state.maxComposerAttachments = positiveIntOrNull(snap.max_composer_attachments);
+    state.maxBackupAccounts = positiveIntOrNull(snap.max_backup_accounts);
     paintAttachFilesTitle();
+    paintBackupAccountsLabel();
     state.savedMemoryKeys.clear();
     state.savingMemoryKeys.clear();
     state.handedOffIdeKeys.clear();

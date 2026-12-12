@@ -17,7 +17,7 @@ use zerocode_core::bots::{
 };
 
 use crate::bots_runtime::BotsRuntime;
-use crate::bots_store::load_registry;
+use crate::bots_store::{channel_path, load_registry};
 
 pub(crate) fn compute_channel_usage_rollup(
     config_root: &Path,
@@ -25,10 +25,7 @@ pub(crate) fn compute_channel_usage_rollup(
     channel_id: &str,
 ) -> Result<ChannelUsageRollup, String> {
     validate_bot_id(channel_id).map_err(|err| err.to_string())?;
-    let path = config_root
-        .join("bots")
-        .join("channels")
-        .join(format!("{channel_id}.jsonl"));
+    let path = channel_path(config_root, channel_id)?;
     let meta = match fs::metadata(&path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {

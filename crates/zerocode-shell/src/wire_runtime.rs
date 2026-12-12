@@ -2403,10 +2403,6 @@ impl WireSession {
         text: &str,
         image_paths: &[std::path::PathBuf],
     ) -> Result<(), String> {
-        if image_paths.is_empty() {
-            return self.send(text);
-        }
-        let encoded = load_wire_images(image_paths)?;
         let (thread, protocol, acp_supports_images) = {
             let state = self
                 .state
@@ -2418,6 +2414,15 @@ impl WireSession {
                 state.acp_supports_images,
             )
         };
+        let encoded = if image_paths.is_empty() {
+            Vec::new()
+        } else {
+            let need_base64 = matches!(protocol, Protocol::ClaudeStream)
+                || (matches!(protocol, Protocol::Acp) && acp_supports_images);
+            load_wire_images(image_paths, need_base64)?
+        };
+        // Claude Code has no thread to name until its first turn; JSON-RPC
+        // protocols address the thread the handshake opened.
         let thread = if protocol.json_rpc() {
             thread.ok_or("the wire has no thread yet")?
         } else {
@@ -2455,7 +2460,11 @@ impl WireSession {
                 Ok(())
             }
             Protocol::Acp => {
-                let prompt = build_acp_prompt_blocks(text, &encoded, acp_supports_images);
+                let prompt = if encoded.is_empty() {
+                    vec![serde_json::json!({ "type": "text", "text": text })]
+                } else {
+                    build_acp_prompt_blocks(text, &encoded, acp_supports_images)
+                };
                 let mut state = self
                     .state
                     .lock()
@@ -2476,7 +2485,11 @@ impl WireSession {
                 Ok(())
             }
             Protocol::ClaudeStream => {
-                let content = build_claude_content_blocks(text, &encoded);
+                let content = if encoded.is_empty() {
+                    serde_json::Value::String(text.to_string())
+                } else {
+                    build_claude_content_blocks(text, &encoded)
+                };
                 let mut state = self
                     .state
                     .lock()
@@ -2493,7 +2506,11 @@ impl WireSession {
                 }))
             }
             Protocol::AgyStream => {
-                let fallback = append_image_note(text, &encoded, "Attached images");
+                let content = if encoded.is_empty() {
+                    text.to_string()
+                } else {
+                    append_image_note(text, &encoded, "Attached images")
+                };
                 let mut state = self
                     .state
                     .lock()
@@ -2506,104 +2523,14 @@ impl WireSession {
                 self.settled();
                 self.write(&serde_json::json!({
                     "event": "user",
-                    "message": { "role": "user", "content": fallback }
+                    "message": { "role": "user", "content": content }
                 }))
             }
         }
     }
 
     pub(crate) fn send(&self, text: &str) -> Result<(), String> {
-        let (thread, protocol) = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| "wire state lock".to_string())?;
-            (state.thread.clone(), self.protocol)
-        };
-        // Claude Code has no thread to name until its first turn; the other
-        // two address the thread the handshake opened.
-        let thread = if protocol.json_rpc() {
-            thread.ok_or("the wire has no thread yet")?
-        } else {
-            thread.unwrap_or_default()
-        };
-        match protocol {
-            Protocol::AppServer => {
-                let mut params = serde_json::json!({ "threadId": thread, "input": [{ "type": "text", "text": text }] });
-                if let Some(model) = self.state.lock().ok().and_then(|state| state.model.clone()) {
-                    params["model"] = serde_json::Value::String(model);
-                }
-                let mut state = self
-                    .state
-                    .lock()
-                    .map_err(|_| "wire state lock".to_string())?;
-                state.last_turn_usage = None;
-                state.say("user", text);
-                state.becomes("working");
-                drop(state);
-                self.settled();
-                let turn = self
-                    .ask("turn/start", params, REPLY_WAIT)
-                    .map_err(start_word)?;
-                if let Ok(mut state) = self.state.lock() {
-                    state.turn = turn
-                        .get("turn")
-                        .and_then(|turn| turn.get("id"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string);
-                }
-                Ok(())
-            }
-            Protocol::Acp => {
-                let mut state = self
-                    .state
-                    .lock()
-                    .map_err(|_| "wire state lock".to_string())?;
-                state.last_turn_usage = None;
-                state.say("user", text);
-                state.becomes("working");
-                drop(state);
-                self.settled();
-                let id = self.send_request(
-                    "session/prompt",
-                    serde_json::json!({ "sessionId": thread, "prompt": [{ "type": "text", "text": text }] }),
-                    None,
-                )?;
-                if let Ok(mut state) = self.state.lock() {
-                    state.prompt_request = Some(serde_json::Value::from(id));
-                }
-                Ok(())
-            }
-            Protocol::ClaudeStream => {
-                let mut state = self
-                    .state
-                    .lock()
-                    .map_err(|_| "wire state lock".to_string())?;
-                state.last_turn_usage = None;
-                state.say("user", text);
-                state.becomes("working");
-                state.live.clear();
-                drop(state);
-                self.settled();
-                self.write(&serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } }))
-            }
-            Protocol::AgyStream => {
-                let mut state = self
-                    .state
-                    .lock()
-                    .map_err(|_| "wire state lock".to_string())?;
-                state.last_turn_usage = None;
-                state.say("user", text);
-                state.becomes("working");
-                state.live.clear();
-                drop(state);
-                self.settled();
-                self.write(&serde_json::json!({
-                    "event": "user",
-                    "message": { "role": "user", "content": text }
-                }))
-            }
-        }
+        self.send_with_images(text, &[])
     }
 
     /// Put words into the turn that RUNS, without stopping it (t-86909, the
@@ -2744,7 +2671,9 @@ impl WireSession {
     }
 
     pub(crate) fn interrupt_within(&self, wait: Duration) -> Result<(), String> {
-        self.cancel_pending_asks();
+        if self.protocol == Protocol::Acp {
+            self.cancel_pending_asks();
+        }
         let (thread, turn) = {
             let state = self
                 .state
@@ -3686,26 +3615,18 @@ struct EncodedWireImage {
     b64: String,
 }
 
-fn load_wire_images(image_paths: &[std::path::PathBuf]) -> Result<Vec<EncodedWireImage>, String> {
+fn load_wire_images(
+    image_paths: &[std::path::PathBuf],
+    need_base64: bool,
+) -> Result<Vec<EncodedWireImage>, String> {
     use base64::Engine as _;
-    use std::io::Read as _;
 
     let mut out = Vec::with_capacity(image_paths.len());
     for path in image_paths {
-        let meta =
-            std::fs::metadata(path).map_err(|err| format!("wire_image_unreadable: {err}"))?;
-        if !meta.is_file() {
-            return Err("wire_image_not_file".to_string());
-        }
-        if meta.len() > crate::bots_attachments::MAX_IMAGE_PREVIEW_BYTES {
-            return Err("wire_image_too_large".to_string());
-        }
-        let file =
-            std::fs::File::open(path).map_err(|err| format!("wire_image_unreadable: {err}"))?;
-        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        file.take(crate::bots_attachments::MAX_IMAGE_PREVIEW_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|err| format!("wire_image_unreadable: {err}"))?;
+        let bytes = crate::bots_attachments::read_bounded_file(
+            path,
+            crate::bots_attachments::MAX_IMAGE_PREVIEW_BYTES,
+        )?;
         let fmt = crate::bots_attachments::sniff_image_format(&bytes)
             .ok_or_else(|| "unsupported_image_format".to_string())?;
         let name = path
@@ -3713,7 +3634,11 @@ fn load_wire_images(image_paths: &[std::path::PathBuf]) -> Result<Vec<EncodedWir
             .and_then(|n| n.to_str())
             .unwrap_or("image")
             .to_string();
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let b64 = if need_base64 {
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        } else {
+            String::new()
+        };
         out.push(EncodedWireImage {
             path: path.to_string_lossy().into_owned(),
             name,

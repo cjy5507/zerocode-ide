@@ -111,7 +111,7 @@ pub(crate) fn bot_workspace_dir(config_root: &Path, bot_id: &str) -> Result<Path
     Ok(dir)
 }
 
-fn channel_path(config_root: &Path, channel_id: &str) -> Result<PathBuf, String> {
+pub(crate) fn channel_path(config_root: &Path, channel_id: &str) -> Result<PathBuf, String> {
     validate_bot_id(channel_id).map_err(|err| err.to_string())?;
     Ok(bots_root(config_root)
         .join(CHANNELS_SUBDIR)
@@ -878,6 +878,31 @@ fn channel_rewind_backup_path(config_root: &Path, channel_id: &str) -> Result<Pa
         .join(format!("{channel_id}.rewind-backup.jsonl")))
 }
 
+fn channel_rewind_backup_meta_path(
+    config_root: &Path,
+    channel_id: &str,
+) -> Result<PathBuf, String> {
+    validate_bot_id(channel_id).map_err(|err| err.to_string())?;
+    Ok(bots_root(config_root)
+        .join(CHANNELS_SUBDIR)
+        .join(format!("{channel_id}.rewind-backup.meta.json")))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct RewindBackupMeta {
+    up_to_seq: u64,
+    #[serde(default)]
+    saved_memory_seqs: Vec<u64>,
+}
+
+fn remove_rewind_backup_files(config_root: &Path, channel_id: &str) -> Result<(), String> {
+    let backup_path = channel_rewind_backup_path(config_root, channel_id)?;
+    remove_file_ignoring_not_found(&backup_path)?;
+    let meta_path = channel_rewind_backup_meta_path(config_root, channel_id)?;
+    remove_file_ignoring_not_found(&meta_path)?;
+    Ok(())
+}
+
 fn remove_file_ignoring_not_found(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -993,6 +1018,7 @@ pub(crate) fn fork_channel(
 
     let source_path = channel_path(config_root, source_channel_id)?;
     let mut forked_jsonl = String::new();
+    let mut attachment_files_to_copy: BTreeSet<String> = BTreeSet::new();
     match fs::read_to_string(&source_path) {
         Ok(raw) => {
             for line in raw.lines() {
@@ -1004,6 +1030,16 @@ pub(crate) fn fork_channel(
                     continue;
                 };
                 if msg.seq <= up_to_seq {
+                    for att in msg.attachments.iter().flatten() {
+                        if let Some(rel) = att.stored_rel_path.as_deref()
+                            && !rel.is_empty()
+                            && !rel.contains('/')
+                            && !rel.contains('\\')
+                            && !rel.contains("..")
+                        {
+                            attachment_files_to_copy.insert(rel.to_string());
+                        }
+                    }
                     msg.channel_id = new_id.clone();
                     let encoded = serde_json::to_string(&msg)
                         .map_err(|err| format!("serialize forked message: {err}"))?;
@@ -1021,6 +1057,23 @@ pub(crate) fn fork_channel(
         ensure_dir(parent)?;
     }
     write_private_file(&dest_path, forked_jsonl.as_bytes())?;
+
+    if !attachment_files_to_copy.is_empty()
+        && let (Ok(src_dir), Ok(dst_dir)) = (
+            crate::bots_attachments::channel_attachments_dir(config_root, source_channel_id),
+            crate::bots_attachments::channel_attachments_dir(config_root, &new_id),
+        )
+        && src_dir.is_dir()
+    {
+        let _ = ensure_dir(&dst_dir);
+        for rel in &attachment_files_to_copy {
+            let src_file = src_dir.join(rel);
+            let dst_file = dst_dir.join(rel);
+            if src_file.is_file() {
+                let _ = fs::copy(&src_file, &dst_file);
+            }
+        }
+    }
 
     let source_meta = file.channels.get(source_channel_id).cloned();
     let made = ChannelMeta {
@@ -1077,6 +1130,7 @@ pub(crate) fn rewind_channel(
 
     let path = channel_path(config_root, channel_id)?;
     let backup_path = channel_rewind_backup_path(config_root, channel_id)?;
+    let backup_meta_path = channel_rewind_backup_meta_path(config_root, channel_id)?;
     if let Some(parent) = path.parent() {
         ensure_dir(parent)?;
     }
@@ -1086,7 +1140,19 @@ pub(crate) fn rewind_channel(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(format!("failed reading {}: {err}", path.display())),
     };
+    let prev_saved_memory_seqs = file
+        .channels
+        .get(channel_id)
+        .map(|meta| meta.saved_memory_seqs.clone())
+        .unwrap_or_default();
+    let backup_meta = RewindBackupMeta {
+        up_to_seq,
+        saved_memory_seqs: prev_saved_memory_seqs,
+    };
+    let backup_meta_bytes = serde_json::to_vec(&backup_meta)
+        .map_err(|err| format!("serialize rewind backup meta: {err}"))?;
     write_private_file(&backup_path, &raw_bytes)?;
+    write_private_file(&backup_meta_path, &backup_meta_bytes)?;
 
     let raw_text = String::from_utf8_lossy(&raw_bytes);
     let mut kept = String::new();
@@ -1096,14 +1162,19 @@ pub(crate) fn rewind_channel(
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(msg) = serde_json::from_str::<ChannelMessage>(trimmed) else {
-            continue;
-        };
-        if msg.seq <= up_to_seq {
-            kept.push_str(trimmed);
-            kept.push('\n');
-        } else {
-            removed_count = removed_count.saturating_add(1);
+        match serde_json::from_str::<ChannelMessage>(trimmed) {
+            Ok(msg) if msg.seq <= up_to_seq => {
+                kept.push_str(trimmed);
+                kept.push('\n');
+            }
+            Ok(_) => {
+                removed_count = removed_count.saturating_add(1);
+            }
+            Err(_) => {
+                // Preserve unrecognized lines instead of silently dropping them.
+                kept.push_str(trimmed);
+                kept.push('\n');
+            }
         }
     }
     write_private_file(&path, kept.as_bytes())?;
@@ -1126,6 +1197,7 @@ pub(crate) fn rewind_channel(
 
 /// Restores `<channel_id>.jsonl` from `<channel_id>.rewind-backup.jsonl` and
 /// deletes the consumed backup file, returning the restored message count.
+/// Refuses to overwrite messages appended after the rewind (`rewind_superseded`).
 pub(crate) fn undo_rewind_channel(
     config_root: &Path,
     hand: TurnHand,
@@ -1140,7 +1212,7 @@ pub(crate) fn undo_rewind_channel(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     can_proceed()?;
-    let file = load_channels_meta_file_strict(config_root)?;
+    let mut file = load_channels_meta_file_strict(config_root)?;
     if !list_channels_locked(config_root, &file.channels, &file.retired_ids)
         .iter()
         .any(|id| id == channel_id)
@@ -1149,6 +1221,7 @@ pub(crate) fn undo_rewind_channel(
     }
 
     let backup_path = channel_rewind_backup_path(config_root, channel_id)?;
+    let backup_meta_path = channel_rewind_backup_meta_path(config_root, channel_id)?;
     let backup_bytes = match fs::read(&backup_path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1156,13 +1229,37 @@ pub(crate) fn undo_rewind_channel(
         }
         Err(err) => return Err(format!("failed reading {}: {err}", backup_path.display())),
     };
+    let backup_meta = fs::read(&backup_meta_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<RewindBackupMeta>(&raw).ok());
 
     let path = channel_path(config_root, channel_id)?;
+    if let Some(ref meta) = backup_meta
+        && let Ok(current_raw) = fs::read_to_string(&path)
+    {
+        let has_newer = current_raw.lines().any(|line| {
+            serde_json::from_str::<ChannelMessage>(line.trim())
+                .is_ok_and(|msg| msg.seq > meta.up_to_seq)
+        });
+        if has_newer {
+            let _ = remove_rewind_backup_files(config_root, channel_id);
+            return Err("rewind_superseded".to_string());
+        }
+    }
+
     if let Some(parent) = path.parent() {
         ensure_dir(parent)?;
     }
     write_private_file(&path, &backup_bytes)?;
-    remove_file_ignoring_not_found(&backup_path)?;
+    remove_rewind_backup_files(config_root, channel_id)?;
+
+    if let Some(meta) = backup_meta
+        && let Some(entry) = file.channels.get_mut(channel_id)
+        && entry.saved_memory_seqs != meta.saved_memory_seqs
+    {
+        entry.saved_memory_seqs = meta.saved_memory_seqs;
+        save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
+    }
 
     let restored_text = String::from_utf8_lossy(&backup_bytes);
     let restored_count = restored_text
@@ -1204,8 +1301,7 @@ pub(crate) fn delete_channel(
     }
     let path = channel_path(config_root, channel_id)?;
     remove_file_ignoring_not_found(&path)?;
-    let backup_path = channel_rewind_backup_path(config_root, channel_id)?;
-    remove_file_ignoring_not_found(&backup_path)?;
+    remove_rewind_backup_files(config_root, channel_id)?;
     file.channels.remove(channel_id);
     file.retired_ids.insert(channel_id.to_string());
     save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
@@ -1242,8 +1338,7 @@ pub(crate) fn clear_channel(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(format!("failed clearing {}: {err}", path.display())),
     }
-    let backup_path = channel_rewind_backup_path(config_root, channel_id)?;
-    remove_file_ignoring_not_found(&backup_path)?;
+    remove_rewind_backup_files(config_root, channel_id)?;
     Ok(())
 }
 
@@ -1348,7 +1443,10 @@ pub(crate) fn append_channel_message(
         .open(&path)
         .map_err(|err| format!("failed opening {}: {err}", path.display()))?;
     file.write_all(line.as_bytes())
-        .map_err(|err| format!("failed appending {}: {err}", path.display()))
+        .map_err(|err| format!("failed appending {}: {err}", path.display()))?;
+    // A new message after a rewind supersedes any undo snapshot for this room.
+    let _ = remove_rewind_backup_files(config_root, &msg.channel_id);
+    Ok(())
 }
 
 /// Reads up to `limit` messages ending before `before_byte_offset` (or EOF) using 8 KiB
@@ -2650,7 +2748,7 @@ mod tests {
         let src_info = infos.iter().find(|c| c.id == source.id).expect("src info");
         assert_eq!(src_info.saved_memory_seqs, vec![2]);
 
-        // Undo rewind restores all 6 messages and consumes backup.
+        // Undo rewind restores all 6 messages AND saved_memory_seqs, and consumes backup.
         let restored = undo_rewind_channel(dir.path(), TurnHand::Person, &source.id, || Ok(()))
             .expect("undo rewind");
         assert_eq!(restored, 6);
@@ -2663,10 +2761,108 @@ mod tests {
             .expect("read restored")
             .messages;
         assert_eq!(after_undo.len(), 6);
+        let restored_info = list_channel_infos(dir.path())
+            .into_iter()
+            .find(|c| c.id == source.id)
+            .expect("restored info");
+        assert_eq!(restored_info.saved_memory_seqs, vec![2, 6]);
 
         // Second undo without backup fails with no_rewind_backup.
         let missing = undo_rewind_channel(dir.path(), TurnHand::Person, &source.id, || Ok(()))
             .expect_err("no backup");
         assert_eq!(missing, "no_rewind_backup");
+
+        // M-2: rewinding then sending a new message invalidates undo so new messages are never lost.
+        rewind_channel(dir.path(), TurnHand::Person, &source.id, 3, || Ok(()))
+            .expect("second rewind");
+        append_channel_message(
+            dir.path(),
+            &ChannelMessage {
+                seq: 7,
+                channel_id: source.id.clone(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "new message after rewind".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 2_000,
+                metrics: None,
+                attachments: None,
+            },
+        )
+        .expect("append after rewind");
+        assert!(
+            undo_rewind_channel(dir.path(), TurnHand::Person, &source.id, || Ok(())).is_err(),
+            "undo must refuse after a new message is appended"
+        );
+        let preserved = read_channel_page(dir.path(), &source.id, None, 20)
+            .expect("read preserved")
+            .messages;
+        assert_eq!(
+            preserved.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 7]
+        );
+    }
+
+    #[test]
+    fn fork_channel_copies_referenced_attachments_independently_of_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "Img Room",
+            "",
+            &["bot-a".to_string()],
+            &["bot-a".to_string()],
+            1_700_000_000_000,
+        )
+        .expect("create room");
+        let src_attach_dir =
+            crate::bots_attachments::channel_attachments_dir(dir.path(), &source.id)
+                .expect("src attach dir");
+        fs::create_dir_all(&src_attach_dir).expect("mkdir attach");
+        fs::write(src_attach_dir.join("shot-1.png"), b"png-bytes").expect("write attach");
+        append_channel_message(
+            dir.path(),
+            &ChannelMessage {
+                seq: 1,
+                channel_id: source.id.clone(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "see image".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 1_001,
+                metrics: None,
+                attachments: Some(vec![zerocode_core::bots::MessageAttachment {
+                    display_path: "shot-1.png".to_string(),
+                    line_start: None,
+                    line_end: None,
+                    byte_len: 9,
+                    truncated: false,
+                    stored_rel_path: Some("shot-1.png".to_string()),
+                    mime_type: Some("image/png".to_string()),
+                    is_image: true,
+                    width: Some(10),
+                    height: Some(10),
+                }]),
+            },
+        )
+        .expect("append image msg");
+
+        let forked = fork_channel(
+            dir.path(),
+            TurnHand::Person,
+            &source.id,
+            1,
+            Some("Img Fork"),
+        )
+        .expect("fork");
+        let dst_file = crate::bots_attachments::channel_attachments_dir(dir.path(), &forked.id)
+            .expect("dst attach dir")
+            .join("shot-1.png");
+        assert!(
+            dst_file.is_file(),
+            "forked room must keep its own copy of attachments"
+        );
+        assert_eq!(fs::read(&dst_file).unwrap(), b"png-bytes");
     }
 }

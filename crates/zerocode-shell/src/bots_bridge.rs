@@ -186,18 +186,10 @@ pub(crate) fn bots_handoff_to_ide(
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_search_vault(
-    state: State<'_, AppState>,
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<BotVaultHit>, String> {
-    let from_hooks = crate::hooks::second_brain_vault();
-    let configured = if let Some(path) = from_hooks {
-        Some(std::path::PathBuf::from(path))
-    } else {
-        let loaded = crate::settings_runtime::load_settings_resilient(state.settings());
-        let raw = loaded.document.second_brain_vault.trim();
-        (!raw.is_empty()).then(|| std::path::PathBuf::from(raw))
-    };
+    let configured = crate::hooks::second_brain_vault().map(std::path::PathBuf::from);
     search_vault_in(configured.as_deref(), &query, limit)
 }
 
