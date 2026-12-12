@@ -491,16 +491,19 @@ pub(crate) fn failover_for_bot(
 /// standing in it too keeps their read-back and write from interleaving with
 /// this one. A `try_lock`, as everywhere on this road: a switch in flight
 /// refuses rather than waits.
-pub(crate) fn select_codex_for_bot(
+fn select_codex_for_bot(
     config_root: &Path,
     local_data_root: &Path,
     to_account: &str,
 ) -> Result<(), String> {
-    let _codex_line = crate::usage_runtime::try_lock_codex_switch_line()
+    let codex_line = crate::usage_runtime::try_lock_codex_switch_line()
         .ok_or_else(|| "account_switch_in_flight".to_string())?;
-    codex_accounts::select_account(config_root, local_data_root, Some(to_account))?;
-    crate::usage_runtime::clear_codex_usage_cache(local_data_root);
-    Ok(())
+    crate::usage_runtime::select_codex_account_for_bot_under_line(
+        &codex_line,
+        config_root,
+        local_data_root,
+        to_account,
+    )
 }
 
 /// The conversation a Claude pane is in and what it runs right now, read
