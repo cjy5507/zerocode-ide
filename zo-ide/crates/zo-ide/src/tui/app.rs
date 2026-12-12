@@ -12674,6 +12674,535 @@ mod tests {
         }
     }
 
+    type BlockTag = (&'static str, u64, String);
+
+    fn count_stream_pushes<T>(run: impl FnOnce() -> T) -> (T, usize) {
+        super::TEST_STREAM_PUSHES.with(|cell| cell.set(0));
+        let value = run();
+        let pushes = super::TEST_STREAM_PUSHES.with(std::cell::Cell::get);
+        (value, pushes)
+    }
+
+    fn block_tag(block: &RenderBlock) -> BlockTag {
+        match block {
+            RenderBlock::TextDelta { id, text, done } => ("text", id.0, format!("{done}:{text}")),
+            RenderBlock::ToolCall { id, tool_call_id, .. } => ("tool_call", id.0, tool_call_id.0.clone()),
+            RenderBlock::ToolResult { id, tool_call_id, .. } => ("tool_result", id.0, tool_call_id.0.clone()),
+            RenderBlock::UserQuestionPrompt(prompt) => ("question", prompt.id.0, prompt.question.clone()),
+            RenderBlock::PermissionPrompt(prompt) => ("permission", prompt.id.0, prompt.tool_name.clone()),
+            _ => ("other", 0, String::new()),
+        }
+    }
+
+    fn full_screen_rows(ui: &mut super::Ui, screen: &mut crate::tui::test_screen::TestScreen) -> Vec<String> {
+        use crate::tui::test_screen::Glyph;
+        let visible = painted(ui, screen);
+        let mut rows: Vec<String> = screen
+            .scrollback
+            .iter()
+            .map(|line| {
+                line.iter()
+                    .filter_map(|cell| match cell.glyph {
+                        Glyph::Blank => Some(' '),
+                        Glyph::Narrow(ch) | Glyph::WideHead(ch) => Some(ch),
+                        Glyph::WideTail => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        rows.extend(visible);
+        rows
+    }
+
+    fn past_stream_interval() -> std::time::Instant {
+        std::time::Instant::now()
+            .checked_sub(super::STREAM_FRAME_INTERVAL + Duration::from_millis(5))
+            .unwrap_or_else(std::time::Instant::now)
+    }
+
+    struct BatchProbe {
+        should_draw: bool,
+        pushes: usize,
+        published: Vec<BlockTag>,
+        cancelled: usize,
+        permission_blocked: bool,
+        question_blocked: bool,
+    }
+
+    fn run_block_batch(
+        ui: &mut super::Ui,
+        rx: &mut tokio::sync::mpsc::Receiver<RenderBlock>,
+        last_assistant: &mut String,
+        autonomous_writes: bool,
+        last_draw: std::time::Instant,
+    ) -> BatchProbe {
+        let first_block = rx.try_recv().expect("at least one block queued");
+        let mut published = Vec::new();
+        let mut cancelled = 0usize;
+        let mut permission_blocked = false;
+        let mut question_blocked = false;
+        let (should_draw, pushes) = count_stream_pushes(|| {
+            let mut ctx = super::TurnBlockBatchContext {
+                session_id: "test-session",
+                last_assistant,
+                autonomous_writes,
+                permission_blocked: &mut permission_blocked,
+                question_blocked: &mut question_blocked,
+                last_draw,
+            };
+            super::process_turn_block_batch(
+                ui,
+                first_block,
+                rx,
+                &mut ctx,
+                |block| {
+                    published.push(block_tag(block));
+                    None
+                },
+                || cancelled += 1,
+            )
+        });
+        BatchProbe {
+            should_draw,
+            pushes,
+            published,
+            cancelled,
+            permission_blocked,
+            question_blocked,
+        }
+    }
+
+    struct StreamFixture {
+        ui: super::Ui,
+        screen: crate::tui::test_screen::TestScreen,
+        assistant: String,
+    }
+
+    impl StreamFixture {
+        fn new(ui: super::Ui) -> Self {
+            Self {
+                ui,
+                screen: crate::tui::test_screen::TestScreen::new(80, 24),
+                assistant: String::new(),
+            }
+        }
+
+        fn painted(&mut self) -> Vec<String> {
+            painted(&mut self.ui, &mut self.screen)
+        }
+
+        fn full_rows(&mut self) -> Vec<String> {
+            full_screen_rows(&mut self.ui, &mut self.screen)
+        }
+
+        fn run_unbatched(&mut self, blocks: impl IntoIterator<Item = RenderBlock>) -> usize {
+            count_stream_pushes(|| {
+                for block in blocks {
+                    self.ui.observe(&block, "test-session", &mut self.assistant);
+                    self.ui.block(block);
+                }
+            })
+            .1
+        }
+
+        fn run_batch(
+            &mut self,
+            rx: &mut tokio::sync::mpsc::Receiver<RenderBlock>,
+            autonomous_writes: bool,
+            last_draw: std::time::Instant,
+        ) -> BatchProbe {
+            run_block_batch(&mut self.ui, rx, &mut self.assistant, autonomous_writes, last_draw)
+        }
+    }
+
+    struct QueuedBatch {
+        tx: tokio::sync::mpsc::Sender<RenderBlock>,
+        rx: tokio::sync::mpsc::Receiver<RenderBlock>,
+        tags: Vec<BlockTag>,
+    }
+
+    impl QueuedBatch {
+        fn new(capacity: usize, blocks: impl IntoIterator<Item = RenderBlock>) -> Self {
+            let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+            let mut tags = Vec::new();
+            for block in blocks {
+                tags.push(block_tag(&block));
+                tx.try_send(block).expect("queue block");
+            }
+            Self { tx, rx, tags }
+        }
+    }
+
+    #[test]
+    fn text_delta_batch_coalesces_markdown_pushes_with_exact_parity_and_cap() {
+        let ids = BlockIdGen::default();
+        let text_id = ids.next();
+        let make_blocks = || {
+            (0..70).map(|index| RenderBlock::TextDelta {
+                id: text_id,
+                text: format!("줄 {index:02}: **항목** 내용\n"),
+                done: index + 1 == 70,
+            })
+        };
+
+        // Baseline: 1-by-1 unbatched delivery.
+        let mut baseline = StreamFixture::new(test_ui());
+        assert_eq!(baseline.run_unbatched(make_blocks()), 70);
+        let baseline_rows = baseline.full_rows();
+
+        // Batched delivery over block_rx: capped at BLOCK_COALESCE_BATCH (64).
+        let mut batched = StreamFixture::new(test_ui());
+        let mut batch = QueuedBatch::new(128, make_blocks());
+
+        let first = batched.run_batch(&mut batch.rx, false, std::time::Instant::now());
+        assert!(first.should_draw, "first visible text draws immediately");
+        assert_eq!(first.published.len(), super::BLOCK_COALESCE_BATCH);
+        assert_eq!(batch.rx.len(), 6, "batch cap leaves remaining items for the next wake");
+        assert_eq!(first.pushes, 2, "64 deltas reduce to 1st + 1 flushed markdown push");
+        let _ = batched.full_rows();
+
+        let second = batched.run_batch(&mut batch.rx, false, past_stream_interval());
+        assert_eq!(second.published.len(), 6);
+        assert!(batch.rx.try_recv().is_err());
+        assert_eq!(second.pushes, 3, "5 done:false (2 pushes) + 1 done:true");
+
+        let mut all_published = first.published;
+        all_published.extend(second.published);
+        assert_eq!(all_published, batch.tags);
+        assert_eq!(batched.assistant, baseline.assistant);
+        assert_eq!(batched.ui.last_answer, baseline.ui.last_answer);
+        assert_eq!(batched.full_rows(), baseline_rows);
+
+        // Reproducible 64-chunk done:false batch gain: 64 -> 2 markdown pushes.
+        let mut pure = StreamFixture::new(test_ui());
+        let pure_id = ids.next();
+        let mut pure_batch = QueuedBatch::new(
+            64,
+            (0..super::BLOCK_COALESCE_BATCH).map(|n| RenderBlock::TextDelta {
+                id: pure_id,
+                text: format!("line {n}\n"),
+                done: false,
+            }),
+        );
+        let pure_probe = pure.run_batch(&mut pure_batch.rx, false, std::time::Instant::now());
+        assert_eq!(pure_probe.pushes, 2);
+    }
+
+    #[test]
+    fn first_visible_text_exempts_last_draw_gate_only_until_first_draw() {
+        let mut fixture = StreamFixture::new(test_ui());
+        let ids = BlockIdGen::default();
+        let id = ids.next();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let label = runtime::REASONING_PASSPORT_LABEL;
+
+        // Invisible prefixes (empty, spaces, newline, passport label prefix) do not bypass 16ms gate.
+        for piece in ["", "   ", "\n", &label[..8]] {
+            tx.try_send(RenderBlock::TextDelta { id, text: piece.to_string(), done: false })
+                .expect("queue invisible piece");
+            let probe = fixture.run_batch(&mut rx, false, std::time::Instant::now());
+            assert!(!probe.should_draw, "{piece:?} is invisible and must not bypass last_draw");
+        }
+
+        // First visible text after passport label draws immediately even with 0ms elapsed.
+        tx.try_send(RenderBlock::TextDelta {
+            id,
+            text: format!("{}첫 보이는 글", &label[8..]),
+            done: false,
+        })
+        .expect("queue first visible text");
+        let first = fixture.run_batch(&mut rx, false, std::time::Instant::now());
+        assert!(first.should_draw, "first visible text bypasses 16ms gate");
+        let rows = fixture.painted();
+        assert!(rows.iter().any(|row| row.contains("첫 보이는 글")), "{rows:#?}");
+        assert!(!rows.iter().any(|row| row.contains(label)), "passport label stripped: {rows:#?}");
+
+        // Subsequent deltas of the same drawn segment obey the 16ms gate.
+        tx.try_send(RenderBlock::TextDelta { id, text: " 후속".to_string(), done: false })
+            .expect("queue followup");
+        let gated = fixture.run_batch(&mut rx, false, std::time::Instant::now());
+        assert!(!gated.should_draw, "subsequent delta obeys 16ms last_draw gate");
+
+        tx.try_send(RenderBlock::TextDelta { id, text: " 끝".to_string(), done: true })
+            .expect("queue done after interval");
+        let elapsed_ok = fixture.run_batch(&mut rx, false, past_stream_interval());
+        assert!(elapsed_ok.should_draw);
+
+        // Single-chunk done:true answer also bypasses 16ms gate on first visible text.
+        let mut single = StreamFixture::new(test_ui());
+        let mut single_batch = QueuedBatch::new(
+            4,
+            [RenderBlock::TextDelta { id: ids.next(), text: "단답.".to_string(), done: true }],
+        );
+        let single_probe = single.run_batch(&mut single_batch.rx, false, std::time::Instant::now());
+        assert!(single_probe.should_draw, "single-chunk done:true first answer draws immediately");
+        let single_rows = single.full_rows();
+        assert!(single_rows.iter().any(|row| row.contains("단답.")), "{single_rows:#?}");
+    }
+
+    #[test]
+    fn batched_hangul_markdown_newlines_and_empty_chunks_match_unbatched() {
+        let ids = BlockIdGen::default();
+        let id = ids.next();
+        let pieces = [
+            "",
+            "# 제목",
+            "\n\n",
+            "안",
+            "녕하",
+            "세요 ",
+            "",
+            "  ",
+            "- 첫째 ",
+            "항목",
+            "\n",
+            "- 둘째 항목\n\n",
+            "| 열1 | 열2 |\n",
+            "| --- | --- |\n",
+            "| 값1 | 값2 |\n\n",
+            "마지막 글자",
+        ];
+        let make_blocks = || {
+            pieces.iter().enumerate().map(|(index, piece)| RenderBlock::TextDelta {
+                id,
+                text: (*piece).to_string(),
+                done: index + 1 == pieces.len(),
+            })
+        };
+
+        let mut base = StreamFixture::new(test_ui());
+        let _ = base.run_unbatched(make_blocks());
+        let base_rows = base.full_rows();
+
+        let mut batched = StreamFixture::new(test_ui());
+        let mut batch = QueuedBatch::new(32, make_blocks());
+        let probe = batched.run_batch(&mut batch.rx, false, std::time::Instant::now());
+        assert!(probe.should_draw);
+        assert!(probe.pushes < pieces.len(), "pushed {} times for {} pieces", probe.pushes, pieces.len());
+        assert_eq!(batched.full_rows(), base_rows);
+        assert_eq!(batched.ui.last_answer, base.ui.last_answer);
+        assert_eq!(batched.assistant, base.assistant);
+        assert!(batched.ui.last_answer.ends_with("마지막 글자"));
+
+        // Turns view first-answer landing position stays stable when newline arrives later.
+        let mut turns = StreamFixture::new(marks_turn());
+        turns.ui.view = super::super::style::ConversationView::Turns;
+        turns.ui.user_cell("질문입니다.");
+        let _ = turns.painted();
+        let tid = ids.next();
+        let mut turns_batch = QueuedBatch::new(
+            8,
+            ["1. 첫 번째 ", "답변입니다."].map(|piece| RenderBlock::TextDelta {
+                id: tid,
+                text: piece.to_string(),
+                done: false,
+            }),
+        );
+        let first_probe = turns.run_batch(&mut turns_batch.rx, false, std::time::Instant::now());
+        assert!(first_probe.should_draw);
+        let written = turns.painted();
+        assert!(written.iter().any(|row| row.contains("첫 번째 답변입니다.")), "{written:#?}");
+
+        turns_batch
+            .tx
+            .try_send(RenderBlock::TextDelta { id: tid, text: "\n".to_string(), done: false })
+            .expect("queue newline");
+        let _ = turns.run_batch(&mut turns_batch.rx, false, past_stream_interval());
+        let landed = turns.painted();
+        assert_eq!(landed, written, "newline must not shift the first answer row");
+        assert_eq!(turns.ui.history_tail, super::HistoryTail::Answer);
+    }
+
+    #[test]
+    fn batched_code_fence_and_tool_boundary_flushes_and_preserves_order() {
+        use runtime::message_stream::types::ToolResultBody;
+
+        let ids = BlockIdGen::default();
+        let text_1 = ids.next();
+        let text_2 = ids.next();
+        let make_blocks = || {
+            [
+                RenderBlock::TextDelta { id: text_1, text: "설명:\n```rust\n".to_string(), done: false },
+                RenderBlock::TextDelta { id: text_1, text: "fn hi() {}\n".to_string(), done: false },
+                RenderBlock::TextDelta { id: text_1, text: "```\n".to_string(), done: false },
+                tool_call(&ids, "toolu_lib", "read_file", &json!({ "path": "src/lib.rs" })),
+                RenderBlock::ToolResult {
+                    id: ids.next(),
+                    tool_call_id: ToolCallId("toolu_lib".to_string()),
+                    is_error: false,
+                    body: ToolResultBody::Text { content: "pub fn ok() {}\n".to_string(), truncated: false },
+                },
+                RenderBlock::TextDelta { id: text_2, text: "다음 답변".to_string(), done: false },
+            ]
+        };
+
+        let mut base = StreamFixture::new(marks_turn());
+        let _ = base.run_unbatched(make_blocks());
+        let base_rows = base.full_rows();
+
+        let mut batched = StreamFixture::new(marks_turn());
+        let mut batch = QueuedBatch::new(16, make_blocks());
+        let probe = batched.run_batch(&mut batch.rx, false, std::time::Instant::now());
+        assert!(probe.should_draw, "new text after tool result draws immediately");
+        assert_eq!(probe.published, batch.tags);
+        assert_eq!(batched.assistant, base.assistant);
+        assert_eq!(batched.full_rows(), base_rows);
+    }
+
+    #[test]
+    fn batched_done_and_id_switch_flush_deferred_text_and_preserve_last_char() {
+        let ids = BlockIdGen::default();
+        let (id1, id2, id3, id4) = (ids.next(), ids.next(), ids.next(), ids.next());
+        let make_blocks = || {
+            [
+                RenderBlock::TextDelta { id: id1, text: "첫 부분 ".to_string(), done: false },
+                RenderBlock::TextDelta { id: id1, text: "끝 글자!".to_string(), done: true },
+                RenderBlock::TextDelta { id: id2, text: "새 ".to_string(), done: false },
+                RenderBlock::TextDelta { id: id2, text: "블록".to_string(), done: false },
+                RenderBlock::TextDelta { id: id2, text: String::new(), done: true },
+                RenderBlock::TextDelta { id: id3, text: "A".to_string(), done: false },
+                RenderBlock::TextDelta { id: id3, text: "B".to_string(), done: false },
+                RenderBlock::TextDelta { id: id4, text: "C".to_string(), done: true },
+            ]
+        };
+
+        let mut base = StreamFixture::new(marks_turn());
+        let _ = base.run_unbatched(make_blocks());
+        let base_rows = base.full_rows();
+
+        let mut batched = StreamFixture::new(marks_turn());
+        let mut batch = QueuedBatch::new(16, make_blocks());
+        let probe = batched.run_batch(&mut batch.rx, false, std::time::Instant::now());
+        assert!(probe.should_draw);
+        assert_eq!(batched.assistant, base.assistant);
+        assert_eq!(batched.ui.last_answer, base.ui.last_answer);
+        assert_eq!(batched.ui.words_newest.is_some(), base.ui.words_newest.is_some());
+        assert_eq!(batched.ui.transcript_items.len(), base.ui.transcript_items.len());
+        assert_eq!(batched.full_rows(), base_rows);
+    }
+
+    #[test]
+    fn batched_text_preserves_reveal_first_word_and_slow_gap_pacing() {
+        use std::fmt::Write as _;
+
+        // Slow gap: 60 words split across 4 deltas in one batch stay held in Reveal.
+        let mut slow = StreamFixture::new(test_ui());
+        slow.ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
+        let came = std::time::Instant::now();
+        super::super::reveal::set_test_now(came);
+        slow.ui.reveal = super::super::reveal::Reveal::after_gap(Duration::from_millis(600), came);
+        let ids = BlockIdGen::default();
+        let id = ids.next();
+        let mut batch = QueuedBatch::new(
+            8,
+            (0..4usize).map(|chunk| {
+                let mut piece = String::new();
+                for n in (chunk * 15 + 1)..=((chunk + 1) * 15) {
+                    let _ = write!(piece, "w{n:03} ");
+                }
+                RenderBlock::TextDelta { id, text: piece, done: false }
+            }),
+        );
+        let probe = slow.run_batch(&mut batch.rx, false, std::time::Instant::now());
+        assert!(!probe.should_draw, "held slow-gap text has not emitted visible words at t=0");
+        assert!(slow.ui.reveal.holds(), "batched slow-gap deltas must stay held for smooth reveal");
+
+        super::super::reveal::set_test_now(came + Duration::from_millis(300));
+        let mid = slow.painted();
+        assert!(mid.iter().any(|row| row.contains("w001")), "first words arrive by mid-gap: {mid:#?}");
+        assert!(!mid.iter().any(|row| row.contains("w060")), "last word waits its gap: {mid:#?}");
+
+        super::super::reveal::set_test_now(came + Duration::from_millis(600));
+        let end = slow.painted();
+        assert!(end.iter().any(|row| row.contains("w060")), "all words finish by gap end: {end:#?}");
+        assert!(!slow.ui.reveal.holds());
+
+        // Fast stream (Reveal::new): first piece emits immediately on frame 1.
+        let mut fast = StreamFixture::new(test_ui());
+        let fast_start = std::time::Instant::now();
+        super::super::reveal::set_test_now(fast_start);
+        fast.ui.reveal = super::super::reveal::Reveal::new(fast_start);
+        let fid = ids.next();
+        let mut fast_batch = QueuedBatch::new(
+            8,
+            ["첫단어 ", "둘째 ", "셋째"].map(|piece| RenderBlock::TextDelta {
+                id: fid,
+                text: piece.to_string(),
+                done: false,
+            }),
+        );
+        let fast_probe = fast.run_batch(&mut fast_batch.rx, false, std::time::Instant::now());
+        assert!(fast_probe.should_draw, "first word of fresh stream draws on frame 1");
+        assert!(!fast.ui.reveal.holds());
+    }
+
+    #[test]
+    fn batched_question_and_permission_prompts_flush_stop_batch_and_preserve_order() {
+        use runtime::message_stream::{QuestionOption, UserQuestionPrompt};
+
+        let ids = BlockIdGen::default();
+        let q_text_id = ids.next();
+        let after_q_id = ids.next();
+        let (q_responder, _q_answer) = tokio::sync::oneshot::channel();
+        let mut fixture = StreamFixture::new(marks_turn());
+        let mut batch = QueuedBatch::new(
+            8,
+            [
+                RenderBlock::TextDelta { id: q_text_id, text: "질문 전 ".to_string(), done: false },
+                RenderBlock::TextDelta { id: q_text_id, text: "안내".to_string(), done: false },
+                RenderBlock::UserQuestionPrompt(UserQuestionPrompt {
+                    id: ids.next(),
+                    question: "어느 쪽을 쓸까요?".to_string(),
+                    header: None,
+                    options: vec![QuestionOption::plain("A"), QuestionOption::plain("B")],
+                    multi_select: false,
+                    step: None,
+                    moves: None,
+                    responder: q_responder,
+                }),
+                RenderBlock::TextDelta { id: after_q_id, text: "이후 블록".to_string(), done: false },
+            ],
+        );
+        let probe = fixture.run_batch(&mut batch.rx, false, std::time::Instant::now());
+        assert!(probe.should_draw, "question prompt is urgent");
+        assert_eq!(probe.published.len(), 3, "batch stops at question prompt");
+        assert_eq!(probe.published[2].0, "question");
+        assert!(matches!(
+            batch.rx.try_recv(),
+            Ok(RenderBlock::TextDelta { id, text, .. }) if id == after_q_id && text == "이후 블록"
+        ));
+        let parked = fixture.ui.parked_question().expect("question parked");
+        assert_eq!(parked.question, "어느 쪽을 쓸까요?");
+        let rows = history(&fixture.ui);
+        assert!(rows.iter().any(|row| row.contains("질문 전 안내")), "deferred text flushed before question: {rows:#?}");
+
+        // Autonomous permission prompt flushes deferred text, cancels turn, and notes warning after it.
+        let mut auto = StreamFixture::new(marks_turn());
+        let p_text_id = ids.next();
+        let (perm_block, _decision) = permission_prompt(&ids, "toolu_perm", "bash");
+        let mut auto_batch = QueuedBatch::new(
+            8,
+            [
+                RenderBlock::TextDelta { id: p_text_id, text: "실행 ".to_string(), done: false },
+                RenderBlock::TextDelta { id: p_text_id, text: "준비".to_string(), done: false },
+                perm_block,
+            ],
+        );
+        let auto_probe = auto.run_batch(&mut auto_batch.rx, true, std::time::Instant::now());
+        assert!(auto_probe.should_draw);
+        assert!(auto_probe.permission_blocked);
+        assert!(!auto_probe.question_blocked);
+        assert_eq!(auto_probe.cancelled, 1);
+        assert!(auto.ui.parked.is_none(), "autonomous turn dismisses parked permission");
+        let auto_rows = history(&auto.ui);
+        let text_pos = auto_rows.iter().position(|row| row.contains("실행 준비")).expect("flushed text");
+        let warn_pos = auto_rows
+            .iter()
+            .position(|row| row.contains("autonomous turn stopped: approval requires a person"))
+            .expect("autonomous warning");
+        assert!(text_pos < warn_pos, "flushed text stands before warning: {auto_rows:#?}");
+    }
+
     fn review_result(ids: &BlockIdGen, id: &str, error: bool, text: &str) -> RenderBlock {
         RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: error,
             body: runtime::message_stream::types::ToolResultBody::Text { content: text.into(), truncated: false } }
@@ -18593,562 +19122,5 @@ mod theme_tests {
             failed.contains("Dracula") && failed.contains("not saved") && failed.contains("permission denied"),
             "{failed}"
         );
-    }
-
-    fn count_stream_pushes<T>(run: impl FnOnce() -> T) -> (T, usize) {
-        super::TEST_STREAM_PUSHES.with(|cell| cell.set(0));
-        let value = run();
-        let pushes = super::TEST_STREAM_PUSHES.with(std::cell::Cell::get);
-        (value, pushes)
-    }
-
-    fn block_tag(block: &RenderBlock) -> (&'static str, u64, String) {
-        match block {
-            RenderBlock::TextDelta { id, text, done } => ("text", id.0, format!("{done}:{text}")),
-            RenderBlock::ToolCall { id, tool_call_id, .. } => ("tool_call", id.0, tool_call_id.0.clone()),
-            RenderBlock::ToolResult { id, tool_call_id, .. } => ("tool_result", id.0, tool_call_id.0.clone()),
-            RenderBlock::UserQuestionPrompt(prompt) => ("question", prompt.id.0, prompt.question.clone()),
-            RenderBlock::PermissionPrompt(prompt) => ("permission", prompt.id.0, prompt.tool_name.clone()),
-            _ => ("other", 0, String::new()),
-        }
-    }
-
-    fn full_screen_rows(ui: &mut super::Ui, screen: &mut crate::tui::test_screen::TestScreen) -> Vec<String> {
-        use crate::tui::test_screen::Glyph;
-        let visible = painted(ui, screen);
-        let mut rows: Vec<String> = screen
-            .scrollback
-            .iter()
-            .map(|line| {
-                line.iter()
-                    .filter_map(|cell| match cell.glyph {
-                        Glyph::Blank => Some(' '),
-                        Glyph::Narrow(ch) | Glyph::WideHead(ch) => Some(ch),
-                        Glyph::WideTail => None,
-                    })
-                    .collect()
-            })
-            .collect();
-        rows.extend(visible);
-        rows
-    }
-
-    fn past_stream_interval() -> std::time::Instant {
-        std::time::Instant::now()
-            .checked_sub(super::STREAM_FRAME_INTERVAL + Duration::from_millis(5))
-            .unwrap_or_else(std::time::Instant::now)
-    }
-
-    struct BatchProbe {
-        should_draw: bool,
-        pushes: usize,
-        published: Vec<(&'static str, u64, String)>,
-        cancelled: usize,
-        permission_blocked: bool,
-        question_blocked: bool,
-    }
-
-    fn run_block_batch(
-        ui: &mut super::Ui,
-        rx: &mut tokio::sync::mpsc::Receiver<RenderBlock>,
-        last_assistant: &mut String,
-        autonomous_writes: bool,
-        last_draw: std::time::Instant,
-    ) -> BatchProbe {
-        let first_block = rx.try_recv().expect("at least one block queued");
-        let mut published = Vec::new();
-        let mut cancelled = 0usize;
-        let mut permission_blocked = false;
-        let mut question_blocked = false;
-        let (should_draw, pushes) = count_stream_pushes(|| {
-            let mut ctx = super::TurnBlockBatchContext {
-                session_id: "test-session",
-                last_assistant,
-                autonomous_writes,
-                permission_blocked: &mut permission_blocked,
-                question_blocked: &mut question_blocked,
-                last_draw,
-            };
-            super::process_turn_block_batch(
-                ui,
-                first_block,
-                rx,
-                &mut ctx,
-                |block| {
-                    published.push(block_tag(block));
-                    None
-                },
-                || cancelled += 1,
-            )
-        });
-        BatchProbe {
-            should_draw,
-            pushes,
-            published,
-            cancelled,
-            permission_blocked,
-            question_blocked,
-        }
-    }
-
-    #[test]
-    fn text_delta_batch_coalesces_markdown_pushes_with_exact_parity_and_cap() {
-        use crate::tui::test_screen::TestScreen;
-
-        let ids = BlockIdGen::default();
-        let text_id = ids.next();
-        let chunks: Vec<String> = (0..70)
-            .map(|n| format!("줄 {n:02}: **항목** 내용\n"))
-            .collect();
-
-        // Baseline: 1-by-1 unbatched delivery.
-        let mut baseline_ui = test_ui();
-        let mut baseline_screen = TestScreen::new(80, 24);
-        let mut baseline_assistant = String::new();
-        let (_, baseline_pushes) = count_stream_pushes(|| {
-            for (index, chunk) in chunks.iter().enumerate() {
-                let block = RenderBlock::TextDelta {
-                    id: text_id,
-                    text: chunk.clone(),
-                    done: index + 1 == chunks.len(),
-                };
-                baseline_ui.observe(&block, "test-session", &mut baseline_assistant);
-                baseline_ui.block(block);
-            }
-        });
-        assert_eq!(baseline_pushes, 70);
-        let baseline_rows = full_screen_rows(&mut baseline_ui, &mut baseline_screen);
-
-        // Batched delivery over block_rx: capped at BLOCK_COALESCE_BATCH (64).
-        let mut batched_ui = test_ui();
-        let mut batched_screen = TestScreen::new(80, 24);
-        let mut batched_assistant = String::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(128);
-        let mut expected_published = Vec::new();
-        for (index, chunk) in chunks.iter().enumerate() {
-            let block = RenderBlock::TextDelta {
-                id: text_id,
-                text: chunk.clone(),
-                done: index + 1 == chunks.len(),
-            };
-            expected_published.push(block_tag(&block));
-            tx.try_send(block).expect("queue block");
-        }
-
-        let first = run_block_batch(
-            &mut batched_ui,
-            &mut rx,
-            &mut batched_assistant,
-            false,
-            std::time::Instant::now(),
-        );
-        assert!(first.should_draw, "first visible text draws immediately");
-        assert_eq!(first.published.len(), super::BLOCK_COALESCE_BATCH);
-        assert_eq!(rx.len(), 6, "batch cap leaves remaining items for the next wake");
-        assert_eq!(first.pushes, 2, "64 deltas reduce to 1st + 1 flushed markdown push");
-        let _ = full_screen_rows(&mut batched_ui, &mut batched_screen);
-
-        let second = run_block_batch(
-            &mut batched_ui,
-            &mut rx,
-            &mut batched_assistant,
-            false,
-            past_stream_interval(),
-        );
-        assert_eq!(second.published.len(), 6);
-        assert!(rx.try_recv().is_err());
-        assert_eq!(second.pushes, 3, "5 done:false (2 pushes) + 1 done:true");
-
-        let mut all_published = first.published;
-        all_published.extend(second.published);
-        assert_eq!(all_published, expected_published);
-        assert_eq!(batched_assistant, baseline_assistant);
-        assert_eq!(batched_ui.last_answer, baseline_ui.last_answer);
-        let batched_rows = full_screen_rows(&mut batched_ui, &mut batched_screen);
-        assert_eq!(batched_rows, baseline_rows);
-
-        // Reproducible 64-chunk done:false batch gain: 64 -> 2 markdown pushes.
-        let mut pure_ui = test_ui();
-        let pure_id = ids.next();
-        let (ptx, mut prx) = tokio::sync::mpsc::channel(64);
-        for n in 0..super::BLOCK_COALESCE_BATCH {
-            ptx.try_send(RenderBlock::TextDelta {
-                id: pure_id,
-                text: format!("line {n}\n"),
-                done: false,
-            })
-            .expect("queue pure batch");
-        }
-        let mut pure_assistant = String::new();
-        let pure = run_block_batch(
-            &mut pure_ui,
-            &mut prx,
-            &mut pure_assistant,
-            false,
-            std::time::Instant::now(),
-        );
-        assert_eq!(pure.pushes, 2);
-    }
-
-    #[test]
-    fn first_visible_text_exempts_last_draw_gate_only_until_first_draw() {
-        use crate::tui::test_screen::TestScreen;
-
-        let mut ui = test_ui();
-        let mut screen = TestScreen::new(80, 24);
-        let ids = BlockIdGen::default();
-        let id = ids.next();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-        let mut last_assistant = String::new();
-        let label = runtime::REASONING_PASSPORT_LABEL;
-
-        // Invisible prefixes (empty, spaces, newline, passport label prefix) do not bypass 16ms gate.
-        for piece in ["", "   ", "\n", &label[..8]] {
-            tx.try_send(RenderBlock::TextDelta { id, text: piece.to_string(), done: false })
-                .expect("queue invisible piece");
-            let probe = run_block_batch(&mut ui, &mut rx, &mut last_assistant, false, std::time::Instant::now());
-            assert!(!probe.should_draw, "{piece:?} is invisible and must not bypass last_draw");
-        }
-
-        // First visible text after passport label draws immediately even with 0ms elapsed.
-        tx.try_send(RenderBlock::TextDelta {
-            id,
-            text: format!("{}첫 보이는 글", &label[8..]),
-            done: false,
-        })
-        .expect("queue first visible text");
-        let first = run_block_batch(&mut ui, &mut rx, &mut last_assistant, false, std::time::Instant::now());
-        assert!(first.should_draw, "first visible text bypasses 16ms gate");
-        let rows = painted(&mut ui, &mut screen);
-        assert!(rows.iter().any(|row| row.contains("첫 보이는 글")), "{rows:#?}");
-        assert!(!rows.iter().any(|row| row.contains(label)), "passport label stripped: {rows:#?}");
-
-        // Subsequent deltas of the same drawn segment obey the 16ms gate.
-        tx.try_send(RenderBlock::TextDelta { id, text: " 후속".to_string(), done: false })
-            .expect("queue followup");
-        let gated = run_block_batch(&mut ui, &mut rx, &mut last_assistant, false, std::time::Instant::now());
-        assert!(!gated.should_draw, "subsequent delta obeys 16ms last_draw gate");
-
-        tx.try_send(RenderBlock::TextDelta { id, text: " 끝".to_string(), done: true })
-            .expect("queue done after interval");
-        let elapsed_ok = run_block_batch(&mut ui, &mut rx, &mut last_assistant, false, past_stream_interval());
-        assert!(elapsed_ok.should_draw);
-
-        // Single-chunk done:true answer also bypasses 16ms gate on first visible text.
-        let mut single_ui = test_ui();
-        let mut single_screen = TestScreen::new(80, 24);
-        let mut single_assistant = String::new();
-        let (stx, mut srx) = tokio::sync::mpsc::channel(4);
-        stx.try_send(RenderBlock::TextDelta { id: ids.next(), text: "단답.".to_string(), done: true })
-            .expect("queue single done");
-        let single = run_block_batch(&mut single_ui, &mut srx, &mut single_assistant, false, std::time::Instant::now());
-        assert!(single.should_draw, "single-chunk done:true first answer draws immediately");
-        let single_rows = full_screen_rows(&mut single_ui, &mut single_screen);
-        assert!(single_rows.iter().any(|row| row.contains("단답.")), "{single_rows:#?}");
-    }
-
-    #[test]
-    fn batched_hangul_markdown_newlines_and_empty_chunks_match_unbatched() {
-        use crate::tui::test_screen::TestScreen;
-
-        let ids = BlockIdGen::default();
-        let id = ids.next();
-        let pieces = [
-            "",
-            "# 제목",
-            "\n\n",
-            "안",
-            "녕하",
-            "세요 ",
-            "",
-            "  ",
-            "- 첫째 ",
-            "항목",
-            "\n",
-            "- 둘째 항목\n\n",
-            "| 열1 | 열2 |\n",
-            "| --- | --- |\n",
-            "| 값1 | 값2 |\n\n",
-            "마지막 글자",
-        ];
-
-        let mut base_ui = test_ui();
-        let mut base_screen = TestScreen::new(80, 24);
-        let mut base_assistant = String::new();
-        for (index, piece) in pieces.iter().enumerate() {
-            let block = RenderBlock::TextDelta {
-                id,
-                text: (*piece).to_string(),
-                done: index + 1 == pieces.len(),
-            };
-            base_ui.observe(&block, "test-session", &mut base_assistant);
-            base_ui.block(block);
-        }
-        let base_rows = full_screen_rows(&mut base_ui, &mut base_screen);
-
-        let mut batch_ui = test_ui();
-        let mut batch_screen = TestScreen::new(80, 24);
-        let mut batch_assistant = String::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-        for (index, piece) in pieces.iter().enumerate() {
-            tx.try_send(RenderBlock::TextDelta {
-                id,
-                text: (*piece).to_string(),
-                done: index + 1 == pieces.len(),
-            })
-            .expect("queue piece");
-        }
-        let probe = run_block_batch(&mut batch_ui, &mut rx, &mut batch_assistant, false, std::time::Instant::now());
-        assert!(probe.should_draw);
-        assert!(probe.pushes < pieces.len(), "pushed {} times for {} pieces", probe.pushes, pieces.len());
-        let batch_rows = full_screen_rows(&mut batch_ui, &mut batch_screen);
-        assert_eq!(batch_rows, base_rows);
-        assert_eq!(batch_ui.last_answer, base_ui.last_answer);
-        assert_eq!(batch_assistant, base_assistant);
-        assert!(batch_ui.last_answer.ends_with("마지막 글자"));
-
-        // Turns view first-answer landing position stays stable when newline arrives later.
-        let mut turns_ui = marks_turn();
-        turns_ui.view = super::super::style::ConversationView::Turns;
-        turns_ui.user_cell("질문입니다.");
-        let mut turns_screen = TestScreen::new(80, 24);
-        let _ = painted(&mut turns_ui, &mut turns_screen);
-        let (ttx, mut trx) = tokio::sync::mpsc::channel(8);
-        let tid = ids.next();
-        let mut turns_assistant = String::new();
-        for piece in ["1. 첫 번째 ", "답변입니다."] {
-            ttx.try_send(RenderBlock::TextDelta { id: tid, text: piece.to_string(), done: false })
-                .expect("queue turns piece");
-        }
-        let first_probe = run_block_batch(&mut turns_ui, &mut trx, &mut turns_assistant, false, std::time::Instant::now());
-        assert!(first_probe.should_draw);
-        let written = painted(&mut turns_ui, &mut turns_screen);
-        assert!(written.iter().any(|row| row.contains("첫 번째 답변입니다.")), "{written:#?}");
-
-        ttx.try_send(RenderBlock::TextDelta { id: tid, text: "\n".to_string(), done: false })
-            .expect("queue newline");
-        let _ = run_block_batch(&mut turns_ui, &mut trx, &mut turns_assistant, false, past_stream_interval());
-        let landed = painted(&mut turns_ui, &mut turns_screen);
-        assert_eq!(landed, written, "newline must not shift the first answer row");
-        assert_eq!(turns_ui.history_tail, super::HistoryTail::Answer);
-    }
-
-    #[test]
-    fn batched_code_fence_and_tool_boundary_flushes_and_preserves_order() {
-        use crate::tui::test_screen::TestScreen;
-        use runtime::message_stream::types::ToolResultBody;
-
-        let ids = BlockIdGen::default();
-        let text_1 = ids.next();
-        let text_2 = ids.next();
-        let make_blocks = || {
-            vec![
-                RenderBlock::TextDelta { id: text_1, text: "설명:\n```rust\n".to_string(), done: false },
-                RenderBlock::TextDelta { id: text_1, text: "fn hi() {}\n".to_string(), done: false },
-                RenderBlock::TextDelta { id: text_1, text: "```\n".to_string(), done: false },
-                tool_call(&ids, "toolu_lib", "read_file", &json!({ "path": "src/lib.rs" })),
-                RenderBlock::ToolResult {
-                    id: ids.next(),
-                    tool_call_id: ToolCallId("toolu_lib".to_string()),
-                    is_error: false,
-                    body: ToolResultBody::Text { content: "pub fn ok() {}\n".to_string(), truncated: false },
-                },
-                RenderBlock::TextDelta { id: text_2, text: "다음 답변".to_string(), done: false },
-            ]
-        };
-
-        let mut base_ui = marks_turn();
-        let mut base_screen = TestScreen::new(80, 24);
-        let mut base_assistant = String::new();
-        for block in make_blocks() {
-            base_ui.observe(&block, "test-session", &mut base_assistant);
-            base_ui.block(block);
-        }
-        let base_rows = full_screen_rows(&mut base_ui, &mut base_screen);
-
-        let mut batch_ui = marks_turn();
-        let mut batch_screen = TestScreen::new(80, 24);
-        let mut batch_assistant = String::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let mut expected_tags = Vec::new();
-        for block in make_blocks() {
-            expected_tags.push(block_tag(&block));
-            tx.try_send(block).expect("queue boundary block");
-        }
-        let probe = run_block_batch(&mut batch_ui, &mut rx, &mut batch_assistant, false, std::time::Instant::now());
-        assert!(probe.should_draw, "new text after tool result draws immediately");
-        assert_eq!(probe.published, expected_tags);
-        assert_eq!(batch_assistant, base_assistant);
-        let batch_rows = full_screen_rows(&mut batch_ui, &mut batch_screen);
-        assert_eq!(batch_rows, base_rows);
-    }
-
-    #[test]
-    fn batched_done_and_id_switch_flush_deferred_text_and_preserve_last_char() {
-        use crate::tui::test_screen::TestScreen;
-
-        let ids = BlockIdGen::default();
-        let (id1, id2, id3, id4) = (ids.next(), ids.next(), ids.next(), ids.next());
-        let make_blocks = || {
-            vec![
-                RenderBlock::TextDelta { id: id1, text: "첫 부분 ".to_string(), done: false },
-                RenderBlock::TextDelta { id: id1, text: "끝 글자!".to_string(), done: true },
-                RenderBlock::TextDelta { id: id2, text: "새 ".to_string(), done: false },
-                RenderBlock::TextDelta { id: id2, text: "블록".to_string(), done: false },
-                RenderBlock::TextDelta { id: id2, text: String::new(), done: true },
-                RenderBlock::TextDelta { id: id3, text: "A".to_string(), done: false },
-                RenderBlock::TextDelta { id: id3, text: "B".to_string(), done: false },
-                RenderBlock::TextDelta { id: id4, text: "C".to_string(), done: true },
-            ]
-        };
-
-        let mut base_ui = marks_turn();
-        let mut base_screen = TestScreen::new(80, 24);
-        let mut base_assistant = String::new();
-        for block in make_blocks() {
-            base_ui.observe(&block, "test-session", &mut base_assistant);
-            base_ui.block(block);
-        }
-        let base_rows = full_screen_rows(&mut base_ui, &mut base_screen);
-
-        let mut batch_ui = marks_turn();
-        let mut batch_screen = TestScreen::new(80, 24);
-        let mut batch_assistant = String::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        for block in make_blocks() {
-            tx.try_send(block).expect("queue done/id block");
-        }
-        let probe = run_block_batch(&mut batch_ui, &mut rx, &mut batch_assistant, false, std::time::Instant::now());
-        assert!(probe.should_draw);
-        assert_eq!(batch_assistant, base_assistant);
-        assert_eq!(batch_ui.last_answer, base_ui.last_answer);
-        assert_eq!(batch_ui.words_newest.is_some(), base_ui.words_newest.is_some());
-        assert_eq!(batch_ui.transcript_items.len(), base_ui.transcript_items.len());
-        let batch_rows = full_screen_rows(&mut batch_ui, &mut batch_screen);
-        assert_eq!(batch_rows, base_rows);
-    }
-
-    #[test]
-    fn batched_text_preserves_reveal_first_word_and_slow_gap_pacing() {
-        use crate::tui::test_screen::TestScreen;
-        use std::fmt::Write as _;
-
-        // Slow gap: 60 words split across 4 deltas in one batch stay held in Reveal.
-        let mut ui = test_ui();
-        ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(1)));
-        let came = std::time::Instant::now();
-        super::super::reveal::set_test_now(came);
-        ui.reveal = super::super::reveal::Reveal::after_gap(Duration::from_millis(600), came);
-        let mut screen = TestScreen::new(80, 24);
-        let ids = BlockIdGen::default();
-        let id = ids.next();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        for chunk in 0..4usize {
-            let mut piece = String::new();
-            for n in (chunk * 15 + 1)..=((chunk + 1) * 15) {
-                let _ = write!(piece, "w{n:03} ");
-            }
-            tx.try_send(RenderBlock::TextDelta { id, text: piece, done: false })
-                .expect("queue reveal chunk");
-        }
-        let mut assistant = String::new();
-        let probe = run_block_batch(&mut ui, &mut rx, &mut assistant, false, std::time::Instant::now());
-        assert!(!probe.should_draw, "held slow-gap text has not emitted visible words at t=0");
-        assert!(ui.reveal.holds(), "batched slow-gap deltas must stay held for smooth reveal");
-
-        super::super::reveal::set_test_now(came + Duration::from_millis(300));
-        let mid = painted(&mut ui, &mut screen);
-        assert!(mid.iter().any(|row| row.contains("w001")), "first words arrive by mid-gap: {mid:#?}");
-        assert!(!mid.iter().any(|row| row.contains("w060")), "last word waits its gap: {mid:#?}");
-
-        super::super::reveal::set_test_now(came + Duration::from_millis(600));
-        let end = painted(&mut ui, &mut screen);
-        assert!(end.iter().any(|row| row.contains("w060")), "all words finish by gap end: {end:#?}");
-        assert!(!ui.reveal.holds());
-
-        // Fast stream (Reveal::new): first piece emits immediately on frame 1.
-        let mut fast_ui = test_ui();
-        let fast_start = std::time::Instant::now();
-        super::super::reveal::set_test_now(fast_start);
-        fast_ui.reveal = super::super::reveal::Reveal::new(fast_start);
-        let (ftx, mut frx) = tokio::sync::mpsc::channel(8);
-        let fid = ids.next();
-        for piece in ["첫단어 ", "둘째 ", "셋째"] {
-            ftx.try_send(RenderBlock::TextDelta { id: fid, text: piece.to_string(), done: false })
-                .expect("queue fast piece");
-        }
-        let mut fast_assistant = String::new();
-        let fast = run_block_batch(&mut fast_ui, &mut frx, &mut fast_assistant, false, std::time::Instant::now());
-        assert!(fast.should_draw, "first word of fresh stream draws on frame 1");
-        assert!(!fast_ui.reveal.holds());
-    }
-
-    #[test]
-    fn batched_question_and_permission_prompts_flush_stop_batch_and_preserve_order() {
-        use runtime::message_stream::{QuestionOption, UserQuestionPrompt};
-
-        let ids = BlockIdGen::default();
-        let q_text_id = ids.next();
-        let after_q_id = ids.next();
-        let (q_responder, _q_answer) = tokio::sync::oneshot::channel();
-        let mut ui = marks_turn();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        for block in [
-            RenderBlock::TextDelta { id: q_text_id, text: "질문 전 ".to_string(), done: false },
-            RenderBlock::TextDelta { id: q_text_id, text: "안내".to_string(), done: false },
-            RenderBlock::UserQuestionPrompt(UserQuestionPrompt {
-                id: ids.next(),
-                question: "어느 쪽을 쓸까요?".to_string(),
-                header: None,
-                options: vec![QuestionOption::plain("A"), QuestionOption::plain("B")],
-                multi_select: false,
-                step: None,
-                moves: None,
-                responder: q_responder,
-            }),
-            RenderBlock::TextDelta { id: after_q_id, text: "이후 블록".to_string(), done: false },
-        ] {
-            tx.try_send(block).expect("queue question batch");
-        }
-        let mut assistant = String::new();
-        let probe = run_block_batch(&mut ui, &mut rx, &mut assistant, false, std::time::Instant::now());
-        assert!(probe.should_draw, "question prompt is urgent");
-        assert_eq!(probe.published.len(), 3, "batch stops at question prompt");
-        assert_eq!(probe.published[2].0, "question");
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(RenderBlock::TextDelta { id, text, .. }) if id == after_q_id && text == "이후 블록"
-        ));
-        let parked = ui.parked_question().expect("question parked");
-        assert_eq!(parked.question, "어느 쪽을 쓸까요?");
-        let rows = history(&ui);
-        assert!(rows.iter().any(|row| row.contains("질문 전 안내")), "deferred text flushed before question: {rows:#?}");
-
-        // Autonomous permission prompt flushes deferred text, cancels turn, and notes warning after it.
-        let mut auto_ui = marks_turn();
-        let p_text_id = ids.next();
-        let (perm_block, _decision) = permission_prompt(&ids, "toolu_perm", "bash");
-        let (ptx, mut prx) = tokio::sync::mpsc::channel(8);
-        for block in [
-            RenderBlock::TextDelta { id: p_text_id, text: "실행 ".to_string(), done: false },
-            RenderBlock::TextDelta { id: p_text_id, text: "준비".to_string(), done: false },
-            perm_block,
-        ] {
-            ptx.try_send(block).expect("queue perm batch");
-        }
-        let mut auto_assistant = String::new();
-        let auto = run_block_batch(&mut auto_ui, &mut prx, &mut auto_assistant, true, std::time::Instant::now());
-        assert!(auto.should_draw);
-        assert!(auto.permission_blocked);
-        assert!(!auto.question_blocked);
-        assert_eq!(auto.cancelled, 1);
-        assert!(auto_ui.parked.is_none(), "autonomous turn dismisses parked permission");
-        let auto_rows = history(&auto_ui);
-        let text_pos = auto_rows.iter().position(|row| row.contains("실행 준비")).expect("flushed text");
-        let warn_pos = auto_rows
-            .iter()
-            .position(|row| row.contains("autonomous turn stopped: approval requires a person"))
-            .expect("autonomous warning");
-        assert!(text_pos < warn_pos, "flushed text stands before warning: {auto_rows:#?}");
     }
 }
