@@ -48,6 +48,9 @@ ABLATE_PROMPT_ENV = "ZO_ABLATE_PROMPT"
 ANSWER_CHECK_ENV = "ZO_BENCH_ANSWER_CHECK"
 ANSWER_CHECK_PATH = Path(__file__).with_name("answer_check.py")
 JUDGE_TIMEOUT = 120
+LEGACY_MULTI_FAIL_TASK_ID = "17"
+LEGACY_MULTI_FAIL_TASK_SLUG = "pipe-exit-code"
+LEGACY_MULTI_FAIL_MAX = 7
 # The window plants its vault into every pane; a bench run is not a pane's
 # session and must not recall the developer's notes — nor write to them, which
 # a session told of a vault does. The variable is set to zo's own "off" word
@@ -359,8 +362,34 @@ def _judge_env(checker_path):
     return env
 
 
-def _is_legacy_check_failure_count(returncode, stdout, stderr):
-    if not (2 <= returncode <= 124) or stderr.strip():
+def _is_legacy_task_17(task_path):
+    meta_path = task_path / "meta.json"
+    hidden_dir = task_path / "hidden"
+    verify_sh = hidden_dir / "verify.sh"
+    try:
+        _check_optional_entry(meta_path, task_path, "task meta.json")
+        _check_optional_entry(hidden_dir, task_path, "task hidden directory")
+        if hidden_dir.is_dir():
+            _check_optional_entry(verify_sh, task_path, "task hidden/verify.sh")
+    except ValueError:
+        return False
+    if not meta_path.is_file() or not verify_sh.is_file():
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(meta, dict)
+        and meta.get("id") == LEGACY_MULTI_FAIL_TASK_ID
+        and meta.get("slug") == LEGACY_MULTI_FAIL_TASK_SLUG
+    )
+
+
+def _is_legacy_check_failure_count(task_path, returncode, stdout, stderr):
+    if not _is_legacy_task_17(task_path):
+        return False
+    if not (2 <= returncode <= LEGACY_MULTI_FAIL_MAX) or stderr:
         return False
     fail_lines = sum(1 for line in stdout.splitlines() if line.startswith("FAIL: "))
     return fail_lines == returncode
@@ -422,7 +451,7 @@ def judge(task, work, answer, timeout=None):
         return True, verdict
     if done.returncode == 1:
         return False, verdict
-    if used_check_sh and _is_legacy_check_failure_count(done.returncode, stdout, stderr):
+    if used_check_sh and _is_legacy_check_failure_count(task_path, done.returncode, stdout, stderr):
         return False, verdict
     detail = f": {verdict}" if verdict else ""
     raise JudgeError(
@@ -535,29 +564,91 @@ def run_one(args, task, meta, prompt, model, arm, overlay, attempt):
     return row
 
 
+def _resolve_out_path(raw):
+    if not raw:
+        raise ValueError("output path must not be empty")
+    return raw if os.path.isabs(raw) else os.path.join(os.getcwd(), raw)
+
+
+def _open_out(out_path):
+    flags_create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND
+    flags_append = os.O_WRONLY | os.O_APPEND
+    for extra in ("O_CLOEXEC", "O_BINARY"):
+        flag = getattr(os, extra, 0)
+        flags_create |= flag
+        flags_append |= flag
+    created = False
+    try:
+        fd = os.open(out_path, flags_create, 0o666)
+        created = True
+    except FileExistsError:
+        fd = os.open(out_path, flags_append)
+    try:
+        created_stat = os.fstat(fd) if created else None
+        handle = os.fdopen(fd, "a", encoding="utf-8", newline="\n")
+    except Exception:
+        os.close(fd)
+        raise
+    return handle, created_stat
+
+
+def _close_out(out, out_path, created_stat, wrote_any):
+    if created_stat is None or wrote_any:
+        out.close()
+        return
+    if os.name != "nt":
+        try:
+            cur = os.lstat(out_path)
+            if os.path.samestat(cur, created_stat) and cur.st_size == 0:
+                os.unlink(out_path)
+        except OSError:
+            pass
+        finally:
+            out.close()
+        return
+    out.close()
+    try:
+        cur = os.lstat(out_path)
+        if cur.st_ino != 0 and os.path.samestat(cur, created_stat) and cur.st_size == 0:
+            os.unlink(out_path)
+    except OSError:
+        pass
+
+
 def main(argv):
     args = parse_args(argv)
     try:
         arms = arms_of(args.arm)
         selected_tasks = tasks_in(args.tasks, args.only)
         _resolve_answer_checker()
-    except (ValueError, JudgeError) as exc:
+        out_path = _resolve_out_path(args.out)
+        out, created_stat = _open_out(out_path)
+    except (ValueError, JudgeError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     rows = []
-    for task, meta in selected_tasks:
-        prompt = (task / "prompt.txt").read_text(encoding="utf-8").strip()
-        for model in args.model:
-            for arm, overlay in arms:
-                for attempt in range(args.repeat):
-                    try:
-                        row = run_one(args, task, meta, prompt, model, arm, overlay, attempt)
-                    except (ValueError, JudgeError) as exc:
-                        print(f"error: {exc}", file=sys.stderr)
-                        return 2
-                    rows.append(row)
-                    with open(args.out, "a", encoding="utf-8", newline="\n") as out:
-                        out.write(json.dumps(row) + "\n")
+    wrote_any = False
+    try:
+        for task, meta in selected_tasks:
+            prompt = (task / "prompt.txt").read_text(encoding="utf-8").strip()
+            for model in args.model:
+                for arm, overlay in arms:
+                    for attempt in range(args.repeat):
+                        try:
+                            row = run_one(args, task, meta, prompt, model, arm, overlay, attempt)
+                        except (ValueError, JudgeError) as exc:
+                            print(f"error: {exc}", file=sys.stderr)
+                            return 2
+                        try:
+                            out.write(json.dumps(row) + "\n")
+                            out.flush()
+                        except OSError as exc:
+                            print(f"error: {exc}", file=sys.stderr)
+                            return 2
+                        wrote_any = True
+                        rows.append(row)
+    finally:
+        _close_out(out, out_path, created_stat, wrote_any)
     summarize(rows)
     return 0
 
