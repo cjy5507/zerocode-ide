@@ -98,23 +98,54 @@ def arms_of(specs):
     return arms
 
 
+_MACOS_SYSTEM_ALIASES = (
+    (Path("/tmp"), Path("/private/tmp")),
+    (Path("/var"), Path("/private/var")),
+)
+
+
+def _macos_system_alias_target(path):
+    if sys.platform != "darwin":
+        return None
+    for alias, target in _MACOS_SYSTEM_ALIASES:
+        if path == alias:
+            try:
+                if path.resolve(strict=True) == target:
+                    return target
+            except OSError:
+                return None
+    return None
+
+
 def _reject_symlink_path(raw, label):
+    if not str(raw):
+        raise ValueError(f"{label} must not be empty")
     raw_path = Path(raw)
-    if not raw_path.is_absolute():
-        cur = Path.cwd()
-        for part in raw_path.parts:
-            if part in ("", "."):
+    if raw_path.is_absolute():
+        cur = Path(raw_path.anchor)
+        parts = raw_path.parts[1:]
+    else:
+        cwd = Path.cwd()
+        cur = Path(cwd.anchor)
+        parts = (*cwd.parts[1:], *raw_path.parts)
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not cur.is_dir():
+                raise ValueError(f"{label} not found: {raw}")
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            alias_target = _macos_system_alias_target(cur)
+            if alias_target is not None:
+                cur = alias_target
                 continue
-            if part == "..":
-                cur = cur.parent
-                continue
-            cur = cur / part
-            if cur.is_symlink():
-                raise ValueError(f"{label} must not traverse a symlink: {raw}")
-    abs_path = Path(os.path.abspath(raw_path))
-    if abs_path.is_symlink():
+            raise ValueError(f"{label} must not traverse a symlink: {raw}")
+    if cur.is_symlink():
         raise ValueError(f"{label} must not be a symlink: {raw}")
-    return abs_path
+    return cur
 
 
 def _ensure_within(path, root, label):
