@@ -111,24 +111,7 @@ impl Invocation {
     }
 }
 
-/// Extract the final assistant message's concatenated text blocks using the
-/// exact rule output-schema validation applies to a completed turn.
-#[must_use]
-pub fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
-    summary
-        .assistant_messages
-        .last()
-        .map_or_else(String::new, |message| {
-            message
-                .blocks
-                .iter()
-                .filter_map(|block| match block {
-                    core_types::ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect()
-        })
-}
+pub(crate) use runtime::final_assistant_text;
 
 pub fn canonical_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut canonical = Vec::new();
