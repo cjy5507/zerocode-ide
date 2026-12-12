@@ -682,7 +682,13 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let orphan = loop {
             let rows = read_rows().expect("the table");
-            if let Some(found) = rows.iter().find(|row| row.pid == pid && row.ppid == 1) {
+            // Until the forked shell execs the sleep, its row still shows the
+            // shell's command line: a mark made from that row no longer matches
+            // once the sleep runs, and the reaper rightly sends nothing.
+            if let Some(found) = rows
+                .iter()
+                .find(|row| row.pid == pid && row.ppid == 1 && row.args.starts_with("sleep "))
+            {
                 break found.clone();
             }
             assert!(
