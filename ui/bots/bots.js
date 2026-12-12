@@ -143,8 +143,26 @@
   let modalAccountId = "";
   let modalAcpAgentId = "";
   let modalBackupAccountIds = [];
+  const MAX_ATTACHMENT_PREVIEW_CACHE = 24;
   const attachmentPreviewCache = new Map();
   const attachmentPreviewInflight = new Map();
+
+  function setAttachmentPreviewCache(cacheKey, dataUrl) {
+    if (attachmentPreviewCache.has(cacheKey)) {
+      attachmentPreviewCache.delete(cacheKey);
+    } else if (attachmentPreviewCache.size >= MAX_ATTACHMENT_PREVIEW_CACHE) {
+      const oldestKey = attachmentPreviewCache.keys().next().value;
+      if (oldestKey !== undefined) attachmentPreviewCache.delete(oldestKey);
+    }
+    attachmentPreviewCache.set(cacheKey, dataUrl);
+  }
+
+  function evictChannelAttachmentPreviews(channelId) {
+    const prefix = `${channelId}:`;
+    for (const key of [...attachmentPreviewCache.keys()]) {
+      if (key.startsWith(prefix)) attachmentPreviewCache.delete(key);
+    }
+  }
   let vaultSearchTimer = null;
   let vaultSearchSeq = 0;
   let lastRehydrateAt = 0;
@@ -3168,6 +3186,7 @@
     state.usageRollupByChannel.delete(channelId);
     state.undoRewindChannels.delete(channelId);
     state.backgroundActiveByChannel.delete(channelId);
+    evictChannelAttachmentPreviews(channelId);
     clearChannelStream(channelId);
     if (state.editingHumanMsg?.channelId === channelId) state.editingHumanMsg = null;
     if (channelId === pendingClearRoomId) {
@@ -3575,9 +3594,10 @@
     if (usesSubscription) {
       dom.routineSubscriptionNote.textContent = t("bots.routineSubscription", "구독 계정으로 실행되는 루틴은 정해진 시각마다 구독 한도를 사용합니다");
     }
+    const summary = typeof bot.summary === "string" ? bot.summary.trim() : "";
     dom.activeSummary.textContent = `${bot.binding.model}${
       bot.binding.effort ? ` · ${bot.binding.effort}` : ""
-    } — ${bot.summary}`;
+    }${summary ? ` — ${summary}` : ""}`;
 
     const isTaken = state.takeoverByBot.has(bot.id);
     dom.btnTakeControl.setAttribute("aria-pressed", String(isTaken));
@@ -3630,7 +3650,9 @@
     const card = document.createElement("div");
     card.className = "bots-approval-card";
     const text = document.createElement("span");
-    text.textContent = `[${appr.bot_id}] ${appr.tool}: ${appr.summary}`;
+    const toolLabel = typeof appr.tool === "string" ? appr.tool.trim() : "";
+    const summaryLabel = typeof appr.summary === "string" ? appr.summary : "";
+    text.textContent = `[${appr.bot_id}] ${toolLabel ? `${toolLabel}: ` : ""}${summaryLabel}`;
     const actions = document.createElement("div");
     actions.className = "bots-approval-actions";
 
@@ -4204,7 +4226,9 @@
     const ch = channelId || state.activeChannelId;
     const cacheKey = `${ch}:${relPath}`;
     if (attachmentPreviewCache.has(cacheKey)) {
-      imgEl.src = attachmentPreviewCache.get(cacheKey);
+      const cached = attachmentPreviewCache.get(cacheKey);
+      setAttachmentPreviewCache(cacheKey, cached);
+      imgEl.src = cached;
       return;
     }
     let req = attachmentPreviewInflight.get(cacheKey);
@@ -4214,7 +4238,7 @@
         rel_path: relPath,
       }).then((dataUrl) => {
         if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
-          attachmentPreviewCache.set(cacheKey, dataUrl);
+          setAttachmentPreviewCache(cacheKey, dataUrl);
           return dataUrl;
         }
         return "";
@@ -6878,6 +6902,7 @@
     state.backgroundActiveByChannel.clear();
     state.usageRollupByChannel.clear();
     state.undoRewindChannels.clear();
+    attachmentPreviewCache.clear();
     state.composerVaultNotes = [];
     state.editingHumanMsg = null;
     pendingRewind = null;

@@ -8913,6 +8913,7 @@ registerI18nCatalog("zh", {
     "bots.accountFailoverNotice": "已切换账户：{{from}} → {{to}}",
     "bots.attachmentLimitReached": "最多可附加 {{max}} 个附件。",
     "bots.handoffToIde": "发送到 IDE 任务",
+    "bots.handoffReceived": "已将机器人讨论结果填入创建工作树。",
     "bots.handedOffToIde": "已发送到 IDE",
     "bots.handedOffToIdeNotice": "已发送到 IDE 任务：{{title}}",
     "bots.attachVault": "引用库笔记",

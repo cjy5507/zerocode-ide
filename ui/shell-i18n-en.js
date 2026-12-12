@@ -8914,6 +8914,7 @@ registerI18nCatalog("en", {
     "bots.accountFailoverNotice": "Account switched: {{from}} → {{to}}",
     "bots.attachmentLimitReached": "You can attach up to {{max}} items.",
     "bots.handoffToIde": "Send to IDE task",
+    "bots.handoffReceived": "Loaded Bots discussion into Create Worktree.",
     "bots.handedOffToIde": "Sent to IDE",
     "bots.handedOffToIdeNotice": "Sent to IDE task: {{title}}",
     "bots.attachVault": "Vault ref",

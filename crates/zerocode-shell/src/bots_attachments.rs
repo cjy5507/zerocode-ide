@@ -2,11 +2,14 @@
 //! path-confined preview serving for ZeroCode Bots.
 
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{Cursor, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageFormat as ImgFmt, ImageReader};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager as _, State};
 use zerocode_core::bots::model::validate_bot_id;
@@ -15,8 +18,6 @@ use zerocode_core::bots::{BotsError, TurnHand};
 use crate::bots_runtime::BotsRuntime;
 use crate::bots_store::{bots_root, write_private_file};
 use crate::cmd::bots::{is_forbidden_secret_file, turn_hand_of};
-use crate::computer_use::compare::decode_png;
-use crate::computer_use::screenshot_png::RgbaImage;
 use crate::computer_use::self_surface::Hand;
 use crate::{AppState, ShellStateExt};
 
@@ -32,6 +33,8 @@ pub(crate) const MAX_IMAGE_PREVIEW_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_DROPPED_IMAGE_RAW_BYTES: u64 = 20 * 1024 * 1024;
 /// Chosen, not measured: 4 MiB read cap for dropped text files.
 const MAX_DROPPED_TEXT_RAW_BYTES: u64 = 4 * 1024 * 1024;
+/// Magic-header probe length (covers PNG 8B, JPEG 3B, RIFF/WEBP 12B).
+const MAGIC_HEADER_BYTES: usize = 12;
 
 static ATTACH_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -74,6 +77,43 @@ impl ImageFormat {
             Self::Webp => "webp",
         }
     }
+
+    fn to_image_crate_format(self) -> Option<ImgFmt> {
+        match self {
+            Self::Png => Some(ImgFmt::Png),
+            Self::Jpeg => Some(ImgFmt::Jpeg),
+            Self::Webp => None,
+        }
+    }
+}
+
+fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 30 {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8 " if bytes[23] == 0x9D && bytes[24] == 0x01 && bytes[25] == 0x2A => {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        b"VP8L" if bytes[20] == 0x2F => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+        }
+        b"VP8X" => {
+            let w = 1
+                + (u32::from(bytes[24])
+                    | (u32::from(bytes[25]) << 8)
+                    | (u32::from(bytes[26]) << 16));
+            let h = 1
+                + (u32::from(bytes[27])
+                    | (u32::from(bytes[28]) << 8)
+                    | (u32::from(bytes[29]) << 16));
+            Some((w, h))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn sniff_image_format(bytes: &[u8]) -> Option<ImageFormat> {
@@ -89,110 +129,13 @@ pub(crate) fn sniff_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     None
 }
 
-pub(crate) fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    match sniff_image_format(bytes)? {
-        ImageFormat::Png => {
-            if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
-                return None;
-            }
-            let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-            let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-            (width > 0 && height > 0).then_some((width, height))
-        }
-        ImageFormat::Jpeg => jpeg_dimensions(bytes),
-        ImageFormat::Webp => webp_dimensions(bytes),
-    }
-}
-
-fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    let mut i = 2usize;
-    while i + 4 < bytes.len() {
-        if bytes[i] != 0xFF {
-            i += 1;
-            continue;
-        }
-        while i < bytes.len() && bytes[i] == 0xFF {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let marker = bytes[i];
-        i += 1;
-        if marker == 0xD8 || marker == 0xD9 || marker == 0x00 || (0xD0..=0xD7).contains(&marker) {
-            continue;
-        }
-        if i + 2 > bytes.len() {
-            break;
-        }
-        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
-        if seg_len < 2 || i + seg_len > bytes.len() {
-            break;
-        }
-        let is_sof = matches!(
-            marker,
-            0xC0 | 0xC1
-                | 0xC2
-                | 0xC3
-                | 0xC5
-                | 0xC6
-                | 0xC7
-                | 0xC9
-                | 0xCA
-                | 0xCB
-                | 0xCD
-                | 0xCE
-                | 0xCF
-        );
-        if is_sof && seg_len >= 7 {
-            let height = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
-            let width = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
-            return (width > 0 && height > 0).then_some((width, height));
-        }
-        i += seg_len;
-    }
-    None
-}
-
-fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 30 {
-        return None;
-    }
-    match &bytes[12..16] {
-        b"VP8 " => {
-            if bytes[23] != 0x9D || bytes[24] != 0x01 || bytes[25] != 0x2A {
-                return None;
-            }
-            let width = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
-            let height = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
-            (width > 0 && height > 0).then_some((width, height))
-        }
-        b"VP8L" => {
-            if bytes[20] != 0x2F {
-                return None;
-            }
-            let b0 = u32::from(bytes[21]);
-            let b1 = u32::from(bytes[22]);
-            let b2 = u32::from(bytes[23]);
-            let b3 = u32::from(bytes[24]);
-            let bits = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-            let width = (bits & 0x3FFF) + 1;
-            let height = ((bits >> 14) & 0x3FFF) + 1;
-            Some((width, height))
-        }
-        b"VP8X" => {
-            let width = 1
-                + (u32::from(bytes[24])
-                    | (u32::from(bytes[25]) << 8)
-                    | (u32::from(bytes[26]) << 16));
-            let height = 1
-                + (u32::from(bytes[27])
-                    | (u32::from(bytes[28]) << 8)
-                    | (u32::from(bytes[29]) << 16));
-            Some((width, height))
-        }
-        _ => None,
-    }
+fn sniff_file_image_format(path: &Path) -> Result<Option<ImageFormat>, String> {
+    let mut file = File::open(path).map_err(|err| format!("attachment_unreadable: {err}"))?;
+    let mut header = [0u8; MAGIC_HEADER_BYTES];
+    let n = file
+        .read(&mut header)
+        .map_err(|err| format!("attachment_unreadable: {err}"))?;
+    Ok(sniff_image_format(&header[..n]))
 }
 
 pub(crate) fn channel_attachments_dir(
@@ -224,77 +167,62 @@ fn next_attachment_file_name(dir: &Path, ext: &str) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn macos_transcode_to_png(raw_bytes: &[u8]) -> Option<Vec<u8>> {
-    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
-    use objc2_foundation::{NSData, NSDictionary};
-    let data = NSData::with_bytes(raw_bytes);
-    let rep = NSBitmapImageRep::imageRepWithData(&data)?;
-    let png_data = unsafe {
-        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
-    }?;
-    Some(png_data.to_vec())
+fn encode_png(img: &DynamicImage) -> Option<Vec<u8>> {
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, ImgFmt::Png).ok()?;
+    Some(out.into_inner())
 }
 
-#[cfg(target_os = "macos")]
-fn macos_encode_jpeg(png_bytes: &[u8]) -> Option<Vec<u8>> {
-    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
-    use objc2_foundation::{NSData, NSDictionary};
-    let data = NSData::with_bytes(png_bytes);
-    let rep = NSBitmapImageRep::imageRepWithData(&data)?;
-    let jpeg_data = unsafe {
-        rep.representationUsingType_properties(NSBitmapImageFileType::JPEG, &NSDictionary::new())
-    }?;
-    Some(jpeg_data.to_vec())
+fn encode_jpeg(img: &DynamicImage, quality: u8) -> Option<Vec<u8>> {
+    let rgb = img.to_rgb8();
+    let mut out = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, quality);
+    encoder.encode_image(&rgb).ok()?;
+    Some(out)
 }
 
-fn resize_rgba_to_max_edge(rgba: RgbaImage) -> RgbaImage {
-    let long_edge = rgba.width.max(rgba.height);
-    if long_edge <= MAX_IMAGE_EDGE_PX {
-        return rgba;
-    }
-    let scale = f64::from(MAX_IMAGE_EDGE_PX) / f64::from(long_edge);
-    rgba.downscaled(scale)
-}
-
-fn encode_bounded_image(rgba: RgbaImage) -> Result<(Vec<u8>, ImageFormat, u32, u32), String> {
-    let fitted = resize_rgba_to_max_edge(rgba);
-    let png_bytes = fitted
-        .encode()
-        .ok_or_else(|| "image_encode_failed".to_string())?;
-    if png_bytes.len() <= MAX_IMAGE_BYTES {
-        return Ok((png_bytes, ImageFormat::Png, fitted.width, fitted.height));
-    }
-
-    #[cfg(target_os = "macos")]
-    if let Some(jpeg_bytes) = macos_encode_jpeg(&png_bytes)
-        && jpeg_bytes.len() <= MAX_IMAGE_BYTES
+fn encode_bounded_image(img: DynamicImage) -> Result<(Vec<u8>, ImageFormat, u32, u32), String> {
+    let fitted = if img.width() > MAX_IMAGE_EDGE_PX || img.height() > MAX_IMAGE_EDGE_PX {
+        img.resize(MAX_IMAGE_EDGE_PX, MAX_IMAGE_EDGE_PX, FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let (w, h) = (fitted.width(), fitted.height());
+    if let Some(png_bytes) = encode_png(&fitted)
+        && png_bytes.len() <= MAX_IMAGE_BYTES
     {
-        return Ok((jpeg_bytes, ImageFormat::Jpeg, fitted.width, fitted.height));
+        return Ok((png_bytes, ImageFormat::Png, w, h));
+    }
+
+    // Chosen, not measured: JPEG quality stepdown fits noisy Retina photos under 4.5 MiB
+    // across macOS and Windows without sacrificing native 2048px dimensions.
+    for quality in [88u8, 78, 65] {
+        if let Some(jpeg_bytes) = encode_jpeg(&fitted, quality)
+            && jpeg_bytes.len() <= MAX_IMAGE_BYTES
+        {
+            return Ok((jpeg_bytes, ImageFormat::Jpeg, w, h));
+        }
     }
 
     // Chosen, not measured: progressive scale rungs guarantee <= 4.5 MiB on all platforms.
-    for scale in [0.85, 0.70, 0.55, 0.40] {
-        let smaller = fitted.downscaled(scale);
-        if let Some(candidate) = smaller.encode()
-            && candidate.len() <= MAX_IMAGE_BYTES
+    for scale in [0.85_f64, 0.70, 0.55, 0.40] {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let nw = (f64::from(w) * scale).round().max(1.0) as u32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let nh = (f64::from(h) * scale).round().max(1.0) as u32;
+        let smaller = fitted.resize(nw, nh, FilterType::Lanczos3);
+        if let Some(jpeg_bytes) = encode_jpeg(&smaller, 80)
+            && jpeg_bytes.len() <= MAX_IMAGE_BYTES
         {
-            return Ok((candidate, ImageFormat::Png, smaller.width, smaller.height));
+            return Ok((
+                jpeg_bytes,
+                ImageFormat::Jpeg,
+                smaller.width(),
+                smaller.height(),
+            ));
         }
     }
     Err("image_too_large".to_string())
-}
-
-fn decode_png_with_fallback(raw_bytes: &[u8]) -> Option<RgbaImage> {
-    #[cfg(target_os = "macos")]
-    {
-        decode_png(raw_bytes)
-            .or_else(|| macos_transcode_to_png(raw_bytes).and_then(|png| decode_png(&png)))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        decode_png(raw_bytes)
-    }
 }
 
 pub(crate) fn stage_image_bytes(
@@ -308,34 +236,30 @@ pub(crate) fn stage_image_bytes(
     let fmt =
         sniff_image_format(raw_bytes).ok_or_else(|| "unsupported_image_format".to_string())?;
 
-    let (encoded_bytes, out_fmt, width, height) = match fmt {
-        ImageFormat::Png => {
-            let rgba = decode_png_with_fallback(raw_bytes)
-                .ok_or_else(|| "invalid_image_data".to_string())?;
-            encode_bounded_image(rgba)?
+    let (encoded_bytes, out_fmt, width, height) = if let Some(crate_fmt) =
+        fmt.to_image_crate_format()
+    {
+        let (w, h) = ImageReader::with_format(Cursor::new(raw_bytes), crate_fmt)
+            .into_dimensions()
+            .map_err(|_| "invalid_image_data".to_string())?;
+        if w == 0 || h == 0 {
+            return Err("invalid_image_data".to_string());
         }
-        ImageFormat::Jpeg | ImageFormat::Webp => {
-            let (w, h) =
-                image_dimensions(raw_bytes).ok_or_else(|| "invalid_image_data".to_string())?;
-            if w <= MAX_IMAGE_EDGE_PX
-                && h <= MAX_IMAGE_EDGE_PX
-                && raw_bytes.len() <= MAX_IMAGE_BYTES
-            {
-                (raw_bytes.to_vec(), fmt, w, h)
-            } else {
-                #[cfg(target_os = "macos")]
-                {
-                    let png_bytes = macos_transcode_to_png(raw_bytes)
-                        .ok_or_else(|| "image_too_large".to_string())?;
-                    let rgba =
-                        decode_png(&png_bytes).ok_or_else(|| "invalid_image_data".to_string())?;
-                    encode_bounded_image(rgba)?
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    return Err("image_too_large".to_string());
-                }
-            }
+        if w <= MAX_IMAGE_EDGE_PX && h <= MAX_IMAGE_EDGE_PX && raw_bytes.len() <= MAX_IMAGE_BYTES {
+            image::load_from_memory_with_format(raw_bytes, crate_fmt)
+                .map_err(|_| "invalid_image_data".to_string())?;
+            (raw_bytes.to_vec(), fmt, w, h)
+        } else {
+            let decoded = image::load_from_memory_with_format(raw_bytes, crate_fmt)
+                .map_err(|_| "invalid_image_data".to_string())?;
+            encode_bounded_image(decoded)?
+        }
+    } else {
+        let (w, h) = webp_dimensions(raw_bytes).ok_or_else(|| "invalid_image_data".to_string())?;
+        if w <= MAX_IMAGE_EDGE_PX && h <= MAX_IMAGE_EDGE_PX && raw_bytes.len() <= MAX_IMAGE_BYTES {
+            (raw_bytes.to_vec(), fmt, w, h)
+        } else {
+            return Err("image_too_large".to_string());
         }
     };
 
@@ -415,8 +339,16 @@ pub(crate) fn stage_dropped_files_in(
             return Err("attachment_secret_forbidden".to_string());
         }
 
-        let bytes = read_bounded_file(&canonical, MAX_DROPPED_IMAGE_RAW_BYTES)?;
-        if sniff_image_format(&bytes).is_some() {
+        // Sniff 12-byte magic header BEFORE reading the full file so oversized text/log
+        // files fail at the 4 MiB metadata check instead of allocating up to 20 MiB.
+        let is_image = sniff_file_image_format(&canonical)?.is_some();
+        let read_cap = if is_image {
+            MAX_DROPPED_IMAGE_RAW_BYTES
+        } else {
+            MAX_DROPPED_TEXT_RAW_BYTES
+        };
+        let bytes = read_bounded_file(&canonical, read_cap)?;
+        if is_image && sniff_image_format(&bytes).is_some() {
             let item = stage_image_bytes(config_root, channel_id, &bytes, canon_name)?;
             allowlist.push(PathBuf::from(&item.path));
             staged.push(item);
@@ -540,19 +472,26 @@ pub(crate) fn bots_read_attachment_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::RgbImage;
+
+    fn synthetic_rgb(width: u32, height: u32) -> DynamicImage {
+        let mut img = RgbImage::new(width, height);
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            *pixel = image::Rgb([
+                ((x.wrapping_mul(3) + y) % 251) as u8,
+                ((x + y.wrapping_mul(7)) % 251) as u8,
+                ((x.wrapping_mul(11) + y.wrapping_mul(13)) % 251) as u8,
+            ]);
+        }
+        DynamicImage::ImageRgb8(img)
+    }
 
     fn synthetic_png(width: u32, height: u32) -> Vec<u8> {
-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
-        for (idx, chunk) in pixels.chunks_exact_mut(4).enumerate() {
-            chunk[0] = (idx % 251) as u8;
-            chunk[1] = ((idx * 7) % 251) as u8;
-            chunk[2] = ((idx * 13) % 251) as u8;
-            chunk[3] = 255;
-        }
-        RgbaImage::new(width, height, pixels)
-            .expect("rgba image")
-            .encode()
-            .expect("png encode")
+        encode_png(&synthetic_rgb(width, height)).expect("png encode")
+    }
+
+    fn synthetic_jpeg(width: u32, height: u32) -> Vec<u8> {
+        encode_jpeg(&synthetic_rgb(width, height), 85).expect("jpeg encode")
     }
 
     #[test]
@@ -562,7 +501,10 @@ mod tests {
         let staged = stage_image_bytes(dir.path(), "ch-retina", &raw, "retina.png").expect("stage");
 
         assert!(staged.is_image);
-        assert_eq!(staged.mime_type, "image/png");
+        assert!(matches!(
+            staged.mime_type.as_str(),
+            "image/png" | "image/jpeg"
+        ));
         let w = staged.width.expect("width");
         let h = staged.height.expect("height");
         assert!(w <= MAX_IMAGE_EDGE_PX && h <= MAX_IMAGE_EDGE_PX, "{w}x{h}");
@@ -574,7 +516,22 @@ mod tests {
         assert!(rel.starts_with("pasted-image-"));
 
         let preview = read_attachment_preview_in(dir.path(), "ch-retina", rel).expect("preview");
-        assert!(preview.starts_with("data:image/png;base64,"));
+        assert!(
+            preview.starts_with("data:image/png;base64,")
+                || preview.starts_with("data:image/jpeg;base64,")
+        );
+    }
+
+    #[test]
+    fn stage_image_bytes_resizes_oversized_jpeg_cross_platform() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let raw = synthetic_jpeg(2600, 1800);
+        let staged = stage_image_bytes(dir.path(), "ch-jpg", &raw, "photo.jpg").expect("stage jpg");
+
+        assert!(staged.is_image);
+        assert_eq!(staged.width, Some(2048));
+        assert!((1417..=1419).contains(&staged.height.expect("h")));
+        assert!(staged.byte_len <= MAX_IMAGE_BYTES);
     }
 
     #[test]
@@ -601,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_dropped_files_rejects_secret_files_and_stages_valid_files() {
+    fn stage_dropped_files_rejects_secret_and_oversized_text_before_full_read() {
         let dir = tempfile::tempdir().expect("tempdir");
         let rt = BotsRuntime::default();
         let files_dir = dir.path().join("drop");
@@ -617,6 +574,21 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "attachment_secret_forbidden");
+
+        let oversized_log = files_dir.join("huge.log");
+        fs::write(
+            &oversized_log,
+            vec![b'a'; (MAX_DROPPED_TEXT_RAW_BYTES + 1024) as usize],
+        )
+        .expect("write oversized log");
+        let err = stage_dropped_files_in(
+            dir.path(),
+            &rt,
+            "ch-drop",
+            &[oversized_log.to_string_lossy().into_owned()],
+        )
+        .unwrap_err();
+        assert_eq!(err, "attachment_too_large");
 
         let note = files_dir.join("notes.md");
         fs::write(&note, b"# Notes\nHello\n").expect("write note");

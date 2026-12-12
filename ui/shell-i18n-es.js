@@ -8920,6 +8920,7 @@ registerI18nCatalog("es", {
     "bots.accountFailoverNotice": "Cuenta cambiada: {{from}} → {{to}}",
     "bots.attachmentLimitReached": "Puedes adjuntar hasta {{max}} elementos.",
     "bots.handoffToIde": "Enviar a tarea del IDE",
+    "bots.handoffReceived": "Debate de Bots cargado en Crear árbol de trabajo.",
     "bots.handedOffToIde": "Enviado al IDE",
     "bots.handedOffToIdeNotice": "Enviado a tarea del IDE: {{title}}",
     "bots.attachVault": "Ref. bóveda",

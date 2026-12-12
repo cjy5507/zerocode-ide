@@ -61,14 +61,6 @@ pub(crate) fn compute_channel_usage_rollup(
     Ok(rollup)
 }
 
-fn infer_provider_from_model(model: &str) -> BotProvider {
-    if model.trim().to_ascii_lowercase().starts_with("claude") {
-        BotProvider::Claude
-    } else {
-        BotProvider::Codex
-    }
-}
-
 fn rollup_channel_jsonl(
     path: &Path,
     channel_id: &str,
@@ -110,10 +102,7 @@ fn rollup_channel_jsonl(
             || metrics.output_tokens.is_some()
             || metrics.cached_tokens.is_some();
 
-        let provider = providers_by_bot
-            .get(&msg.sender_id)
-            .copied()
-            .unwrap_or_else(|| infer_provider_from_model(&metrics.model));
+        let provider = providers_by_bot.get(&msg.sender_id).copied();
         let uncached_in = uncached_input_tokens(provider, &metrics.model, raw_in, cached);
         let day = if msg.created_at_ms > 0 {
             model_prices::day_at_millis(msg.created_at_ms)

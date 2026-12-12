@@ -47,17 +47,17 @@ pub(crate) fn build_ide_handoff_spec(
     next_items: &[String],
     vault_notes: &[String],
 ) -> String {
-    let clean_room = mask(room_name.trim()).text;
-    let clean_conclusion = mask(conclusion.trim()).text;
+    let clean_room = room_name.trim();
+    let clean_conclusion = conclusion.trim();
     let goal = if clean_conclusion.is_empty() {
-        "Continue work from Bots discussion.".to_string()
+        "Continue work from Bots discussion."
     } else {
         clean_conclusion
     };
 
     let criteria_lines: Vec<String> = next_items
         .iter()
-        .map(|item| mask(item.trim()).text)
+        .map(|item| item.trim())
         .filter(|item| !item.is_empty())
         .map(|item| format!("- [ ] {item}"))
         .collect();
@@ -69,7 +69,7 @@ pub(crate) fn build_ide_handoff_spec(
 
     let vault_lines: Vec<String> = vault_notes
         .iter()
-        .map(|note| mask(note.trim()).text)
+        .map(|note| note.trim())
         .filter(|note| !note.is_empty())
         .map(|note| format!("- [[{note}]]"))
         .collect();
@@ -80,7 +80,7 @@ pub(crate) fn build_ide_handoff_spec(
     };
 
     let source_room = if clean_room.is_empty() {
-        "Bots Room".to_string()
+        "Bots Room"
     } else {
         clean_room
     };

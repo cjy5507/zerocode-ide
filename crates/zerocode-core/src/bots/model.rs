@@ -729,12 +729,18 @@ pub struct ChannelMessage {
 /// Normalizes reported `input_tokens` into uncached input tokens for offline pricing.
 /// Claude reports uncached `input_tokens` separately from `cache_read_input_tokens`;
 /// Codex/OpenAI and Gemini report `input_tokens` inclusive of cached tokens.
+/// Passing `provider: None` (for a deleted bot) classifies by model name directly.
 #[must_use]
-pub fn uncached_input_tokens(provider: BotProvider, model: &str, input: u64, cached: u64) -> u64 {
+pub fn uncached_input_tokens(
+    provider: Option<BotProvider>,
+    model: &str,
+    input: u64,
+    cached: u64,
+) -> u64 {
     match provider {
-        BotProvider::Claude => input,
-        BotProvider::Codex => input.saturating_sub(cached),
-        BotProvider::Antigravity | BotProvider::Acp | BotProvider::ZoEndpoint => {
+        Some(BotProvider::Claude) => input,
+        Some(BotProvider::Codex) => input.saturating_sub(cached),
+        Some(BotProvider::Antigravity | BotProvider::Acp | BotProvider::ZoEndpoint) | None => {
             if model.trim().to_ascii_lowercase().starts_with("claude") {
                 input
             } else {
@@ -1294,37 +1300,47 @@ mod tests {
     fn uncached_input_tokens_normalizes_by_provider_and_model() {
         // Claude reports input_tokens already excluding cached tokens.
         assert_eq!(
-            uncached_input_tokens(BotProvider::Claude, "claude-opus-4-6", 1_000, 800),
+            uncached_input_tokens(Some(BotProvider::Claude), "claude-opus-4-6", 1_000, 800),
             1_000
         );
         // Codex reports input_tokens inclusive of cached tokens.
         assert_eq!(
-            uncached_input_tokens(BotProvider::Codex, "gpt-5.4", 1_000, 800),
+            uncached_input_tokens(Some(BotProvider::Codex), "gpt-5.4", 1_000, 800),
             200
         );
         assert_eq!(
-            uncached_input_tokens(BotProvider::Codex, "gpt-5.4", 500, 900),
+            uncached_input_tokens(Some(BotProvider::Codex), "gpt-5.4", 500, 900),
             0
         );
-        // Antigravity / Acp / ZoEndpoint branch on claude vs non-claude model names.
+        // Antigravity / Acp / ZoEndpoint / deleted bot (None) branch on claude vs non-claude model names.
         assert_eq!(
-            uncached_input_tokens(BotProvider::Antigravity, "claude-sonnet-4-6", 1_200, 900),
+            uncached_input_tokens(
+                Some(BotProvider::Antigravity),
+                "claude-sonnet-4-6",
+                1_200,
+                900
+            ),
             1_200
         );
         assert_eq!(
-            uncached_input_tokens(BotProvider::Antigravity, "gemini-3-pro", 1_200, 900),
+            uncached_input_tokens(Some(BotProvider::Antigravity), "gemini-3-pro", 1_200, 900),
             300
         );
         assert_eq!(
-            uncached_input_tokens(BotProvider::Acp, "gemini-2.5-pro", 2_000, 500),
+            uncached_input_tokens(Some(BotProvider::Acp), "gemini-2.5-pro", 2_000, 500),
             1_500
         );
         assert_eq!(
-            uncached_input_tokens(BotProvider::ZoEndpoint, "claude-haiku-4-5", 400, 200),
+            uncached_input_tokens(None, "claude-opus-4-6", 1_000, 600),
+            1_000
+        );
+        assert_eq!(uncached_input_tokens(None, "gpt-5.4", 1_000, 600), 400);
+        assert_eq!(
+            uncached_input_tokens(Some(BotProvider::ZoEndpoint), "claude-haiku-4-5", 400, 200),
             400
         );
         assert_eq!(
-            uncached_input_tokens(BotProvider::ZoEndpoint, "qwen3-coder", 400, 100),
+            uncached_input_tokens(Some(BotProvider::ZoEndpoint), "qwen3-coder", 400, 100),
             300
         );
     }

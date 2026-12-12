@@ -8914,6 +8914,7 @@ registerI18nCatalog("ja", {
     "bots.accountFailoverNotice": "アカウント切り替え: {{from}} → {{to}}",
     "bots.attachmentLimitReached": "添付は最大{{max}}件まで追加できます。",
     "bots.handoffToIde": "IDE タスクへ送る",
+    "bots.handoffReceived": "ボットの議論結果をワークツリー作成に反映しました。",
     "bots.handedOffToIde": "IDE へ送信済み",
     "bots.handedOffToIdeNotice": "IDE タスクへ送りました: {{title}}",
     "bots.attachVault": "Vault参照",

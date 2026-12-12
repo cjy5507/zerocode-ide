@@ -7806,11 +7806,24 @@ pub(crate) fn resolve_bot_approval_remote_in(
     runtime.resolve_approval(TurnHand::Person, approval_id, mapped, None)
 }
 
-#[expect(dead_code, reason = "remote approval bridge entrypoint")]
 pub(crate) fn resolve_bot_approval_remote(
+    app: &AppHandle,
     state: &AppState,
     approval_id: &str,
     decision: &str,
-) -> Result<(), String> {
-    resolve_bot_approval_remote_in(state.bots(), approval_id, decision).map(|_| ())
+) -> Result<BotApproval, String> {
+    let resolved = resolve_bot_approval_remote_in(state.bots(), approval_id, decision)?;
+    emit_bots_delta(
+        app,
+        state,
+        BotDeltaEvent {
+            bot_id: Some(resolved.bot_id.clone()),
+            channel_id: Some(resolved.channel_id.clone()),
+            approval: Some(resolved.clone()),
+            ..BotDeltaEvent::new("approval_resolved", state.bots().budget_snapshot())
+        },
+        true,
+    );
+    schedule_human_queue_drain(app, state, &resolved.bot_id);
+    Ok(resolved)
 }
