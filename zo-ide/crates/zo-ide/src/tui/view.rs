@@ -1711,14 +1711,20 @@ impl Question {
         let submit = std::iter::once(("Submit".to_string(), self.is_review()));
         let tabs: Vec<(String, bool)> = tabs.chain(submit).collect();
         let on_screen = tabs.iter().position(|(_, current)| *current).unwrap_or(0);
-        let fits = |first: usize| {
+        let row_width = |first: usize| {
             let labels: usize =
                 tabs[first..=on_screen].iter().map(|(label, _)| unicode_width::UnicodeWidthStr::width(label.as_str())).sum();
-            QUESTION_MARGIN.len() + labels + TAB_GAP.len() * (on_screen - first) <= width
+            QUESTION_MARGIN.len() + labels + TAB_GAP.len() * (on_screen - first)
         };
-        let first = (0..on_screen).find(|first| fits(*first)).unwrap_or(on_screen);
+        // A row cut short ends in a `…`: with tabs after the one on screen,
+        // that cell is not the tab's to have.
+        let more = usize::from(on_screen + 1 < tabs.len());
+        let first = (0..on_screen).find(|first| row_width(*first) + more <= width).unwrap_or(on_screen);
+        // Where even the tab on screen alone leaves no cell for the `…`, the
+        // tabs after it are left off.
+        let last = if row_width(first) + more <= width { tabs.len() } else { on_screen + 1 };
         let mut spans = vec![Span::raw(QUESTION_MARGIN)];
-        for (index, (label, current)) in tabs.into_iter().skip(first).enumerate() {
+        for (index, (label, current)) in tabs.into_iter().take(last).skip(first).enumerate() {
             if index > 0 {
                 spans.push(Span::raw(TAB_GAP));
             }
@@ -1762,8 +1768,8 @@ impl Question {
     /// The `Submit` tab's rows, as Claude Code lays them (명세 H7):
     /// `Cache:   Redis` per question — `Not answered` for one without —
     /// then `Submit answers` and `Cancel` to choose between. They keep to
-    /// `width` and to the `room` rows left them: the choices first, the
-    /// answers in the rows over.
+    /// `width` and to the `room` rows left them: the choices first, then
+    /// a blank row over them and one under, the answers in the rows over.
     fn review_rows(&self, width: usize, room: usize, focus: Color) -> Vec<Line> {
         // The labels were made safe to print when the question was built
         // ([`super::question::label`]).
@@ -1785,9 +1791,16 @@ impl Question {
             out.extend(wrap_line(&Line::new(spans), width, &under));
         }
         let focused = self.call.review.map_or(0, |row| row as usize);
-        let mut choices = vec![Line::empty()];
-        choices.extend(selection_rows(&*REVIEW_CHOICES, focused, width, room, focus, None, PickerRowColors::default()));
-        choices.push(Line::empty());
+        let picks = selection_rows(&*REVIEW_CHOICES, focused, width, room, focus, None, PickerRowColors::default());
+        let blanks = room.saturating_sub(picks.len()).min(2);
+        let mut choices = Vec::new();
+        if blanks > 0 {
+            choices.push(Line::empty());
+        }
+        choices.extend(picks);
+        if blanks > 1 {
+            choices.push(Line::empty());
+        }
         out.truncate(room.saturating_sub(choices.len()));
         out.extend(choices);
         out
