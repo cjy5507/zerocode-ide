@@ -3604,22 +3604,27 @@ pub(super) fn hooks_report_of(state: &AppState) -> HooksReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zerocode_core::account_autoswitch::{AutoSwitchMode, Decision, SwitchReason};
-    use zerocode_core::codex_account::{CodexAccount, CodexSelection};
+    use zerocode_core::account_autoswitch::{
+        AutoSwitchMode, CODEX_ACCOUNT_AUTOSWITCH, Decision, SwitchReason, Unfit,
+    };
+    use zerocode_core::codex_account::{AUTH_FILE, CodexAccount, CodexSelection};
 
     fn codex_account(
         root: &Path,
         id: &str,
         email: &str,
         provider_account_id: &str,
+        with_auth: bool,
     ) -> CodexAccount {
         let home_dir = codex_accounts::account_home(root, id).expect("valid account home");
         std::fs::create_dir_all(&home_dir).expect("create home dir");
-        std::fs::write(
-            home_dir.join(zerocode_core::codex_account::AUTH_FILE),
-            format!(r#"{{"OPENAI_API_KEY":"sk-fixture-{id}"}}"#),
-        )
-        .expect("write fixture auth");
+        if with_auth {
+            std::fs::write(
+                home_dir.join(AUTH_FILE),
+                format!(r#"{{"OPENAI_API_KEY":"sk-fixture-{id}"}}"#),
+            )
+            .expect("write fixture auth");
+        }
         CodexAccount {
             id: id.to_string(),
             email: Some(email.to_string()),
@@ -3664,17 +3669,25 @@ mod tests {
         }
     }
 
-    fn seed_two_codex_accounts(config: &Path, local: &Path, active: &str) {
+    fn seed_codex_accounts(config: &Path, accounts: Vec<CodexAccount>, active: Option<&str>) {
         let store = codex_accounts::CodexAccountStore {
-            accounts: vec![
-                codex_account(local, "c1", "first@example.com", "acct-1"),
-                codex_account(local, "c2", "second@example.com", "acct-2"),
-            ],
+            accounts,
             selection: CodexSelection {
-                active: Some(active.to_string()),
+                active: active.map(str::to_string),
             },
         };
         codex_accounts::write_store(config, &store).expect("write codex store");
+    }
+
+    fn seed_two_codex_accounts(config: &Path, local: &Path, active: &str) {
+        seed_codex_accounts(
+            config,
+            vec![
+                codex_account(local, "c1", "first@example.com", "acct-1", true),
+                codex_account(local, "c2", "second@example.com", "acct-2", true),
+            ],
+            Some(active),
+        );
     }
 
     #[test]
@@ -3948,5 +3961,207 @@ mod tests {
                 "accepted: {accepted}"
             );
         }
+    }
+
+    #[test]
+    fn select_account_rolls_back_active_selection_when_materialize_fails() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        seed_codex_accounts(
+            config.path(),
+            vec![
+                codex_account(local.path(), "c1", "first@example.com", "acct-1", true),
+                codex_account(local.path(), "c2", "second@example.com", "acct-2", false),
+            ],
+            Some("c1"),
+        );
+        codex_accounts::materialize(config.path(), local.path()).expect("materialize c1");
+
+        let err = codex_accounts::select_account(config.path(), local.path(), Some("c2"))
+            .expect_err("missing target auth.json must fail");
+        assert!(!err.is_empty());
+        assert_eq!(
+            codex_accounts::read_store(config.path())
+                .selection
+                .active
+                .as_deref(),
+            Some("c1"),
+            "failed materialize must roll codex-accounts.json back to the previous active account"
+        );
+        let runtime_auth =
+            std::fs::read_to_string(codex_accounts::runtime_home(local.path()).join(AUTH_FILE))
+                .expect("runtime auth stays intact");
+        assert!(runtime_auth.contains("sk-fixture-c1"));
+    }
+
+    #[test]
+    fn compute_codex_plan_never_chooses_unsigned_in_candidate() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        seed_codex_accounts(
+            config.path(),
+            vec![
+                codex_account(local.path(), "c1", "first@example.com", "acct-1", true),
+                codex_account(local.path(), "c2", "second@example.com", "acct-2", false),
+            ],
+            Some("c1"),
+        );
+        land_codex_account_usage(local.path(), "c1", &codex_snapshot("c1", 95, 20, now));
+        land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 5, 5, now));
+
+        let plan = compute_codex_plan(config.path(), local.path(), AutoSwitchMode::Auto, now);
+        assert_eq!(
+            plan.decision,
+            Decision::Stay {
+                why: "no_candidate"
+            }
+        );
+        assert!(plan.next.is_none());
+        let c2_fitness = plan
+            .fitness
+            .iter()
+            .find(|fit| fit.id == "c2")
+            .expect("c2 fitness row");
+        assert_eq!(c2_fitness.unfit, Some(Unfit::Unknown));
+        assert!(c2_fitness.room_percent.is_none());
+
+        // Adding a signed-in third account picks it rather than the unsigned-in c2.
+        seed_codex_accounts(
+            config.path(),
+            vec![
+                codex_account(local.path(), "c1", "first@example.com", "acct-1", true),
+                codex_account(local.path(), "c2", "second@example.com", "acct-2", false),
+                codex_account(local.path(), "c3", "third@example.com", "acct-3", true),
+            ],
+            Some("c1"),
+        );
+        land_codex_account_usage(local.path(), "c3", &codex_snapshot("c3", 30, 15, now));
+
+        let with_c3 = compute_codex_plan(config.path(), local.path(), AutoSwitchMode::Auto, now);
+        assert!(matches!(
+            with_c3.decision,
+            Decision::Switch { ref to, .. } if to == "c3"
+        ));
+    }
+
+    #[test]
+    fn evaluate_codex_autoswitch_logs_failure_and_applies_failure_cooldown() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        seed_two_codex_accounts(config.path(), local.path(), "c1");
+        land_codex_account_usage(local.path(), "c1", &codex_snapshot("c1", 95, 20, now));
+        land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 5, 5, now));
+
+        // Block runtime_home with a regular file so materialize fails during autoswitch.
+        let runtime = codex_accounts::runtime_home(local.path());
+        if let Some(parent) = runtime.parent() {
+            std::fs::create_dir_all(parent).expect("runtime parent");
+        }
+        std::fs::write(&runtime, b"blocked").expect("block runtime home");
+
+        let (after_fail, switched) =
+            evaluate_codex_autoswitch(config.path(), local.path(), AutoSwitchMode::Auto, now);
+        assert!(!switched);
+        assert_eq!(after_fail.active.as_deref(), Some("c1"));
+        assert_eq!(
+            after_fail.decision,
+            Decision::Stay {
+                why: "no_candidate"
+            }
+        );
+        assert_eq!(
+            codex_accounts::read_store(config.path())
+                .selection
+                .active
+                .as_deref(),
+            Some("c1")
+        );
+
+        let log_text = std::fs::read_to_string(local.path().join(system_runtime::WINDOW_LOG))
+            .expect("window event log");
+        assert!(log_text.contains("codex autoswitch to c2 failed:"));
+        assert!(!log_text.contains("sk-fixture-"));
+
+        // Even after the runtime obstacle is removed, c2 remains excluded inside cooldown.
+        std::fs::remove_file(&runtime).expect("unblock runtime home");
+        let (during_cooldown, switched_during) = evaluate_codex_autoswitch(
+            config.path(),
+            local.path(),
+            AutoSwitchMode::Auto,
+            now + 1_000,
+        );
+        assert!(!switched_during);
+        assert_eq!(
+            during_cooldown.decision,
+            Decision::Stay {
+                why: "no_candidate"
+            }
+        );
+        assert_eq!(
+            during_cooldown
+                .fitness
+                .iter()
+                .find(|fit| fit.id == "c2")
+                .and_then(|fit| fit.unfit),
+            Some(Unfit::Unknown)
+        );
+
+        // Once the cooldown window expires, c2 becomes eligible again and switches cleanly.
+        let after = now + CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms;
+        land_codex_account_usage(local.path(), "c1", &codex_snapshot("c1", 95, 20, after));
+        land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 5, 5, after));
+        let (recovered, switched_after) =
+            evaluate_codex_autoswitch(config.path(), local.path(), AutoSwitchMode::Auto, after);
+        assert!(switched_after);
+        assert_eq!(recovered.active.as_deref(), Some("c2"));
+    }
+
+    #[test]
+    fn concurrent_apply_codex_account_switch_serializes_through_codex_switch_line() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        seed_two_codex_accounts(config.path(), local.path(), "c1");
+        land_codex_account_usage(local.path(), "c1", &codex_snapshot("c1", 93, 25, now));
+        land_codex_account_usage(local.path(), "c2", &codex_snapshot("c2", 8, 10, now));
+
+        let plan = compute_codex_plan(config.path(), local.path(), AutoSwitchMode::Ask, now);
+        assert!(matches!(plan.decision, Decision::Switch { .. }));
+        let token = plan.token;
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let results: Vec<Result<CodexSwitchPlan, String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let config_root = config.path();
+                let local_data_root = local.path();
+                let token = token.as_str();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    apply_codex_account_switch_at(
+                        config_root,
+                        local_data_root,
+                        AutoSwitchMode::Ask,
+                        token,
+                        now,
+                    )
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("switch thread"))
+                .collect()
+        });
+
+        let ok_plans: Vec<&CodexSwitchPlan> =
+            results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        let errs: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+        assert_eq!(ok_plans.len(), 1);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(ok_plans[0].active.as_deref(), Some("c2"));
+        assert!(errs[0].contains("변경"));
     }
 }
