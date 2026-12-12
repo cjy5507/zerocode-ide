@@ -167,7 +167,7 @@ pub async fn run() {
             let line = row.json();
             writeln!(OpenOptions::new().create(true).append(true).open(output.join("runs.jsonl")).unwrap(), "{line}").unwrap();
             if let Some(previous) = verdicts.insert(task, (row.verified, row.interventions)) { assert_eq!(previous, (row.verified, row.interventions), "verdict changed for {task}"); }
-            if !row.verified { failed.push(format!("{task}-{repeat}")); }
+            if !row.is_accepted_verdict() { failed.push(format!("{task}-{repeat}")); }
         }
     }
     assert!(failed.is_empty(), "failed judges: {failed:?}; evidence {}", output.display());
