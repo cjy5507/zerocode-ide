@@ -192,8 +192,9 @@ pub(crate) fn withhold_tools(names: &[&str]) {
 /// migrations (`load_for_session`) or read-only (`load`).
 ///
 /// Only a new ephemeral `--prompt-input` diagnostic uses `ReadOnly`, so it
-/// avoids writing `allow-always-narrow/done` or other user-state files while
-/// still reading the full configuration and permission policy.
+/// avoids writing `allow-always-narrow/done`, plugin install/registry state,
+/// or running plugin lifecycle scripts while still reading and validating the
+/// full configuration, plugins, and permission policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RuntimeConfigLoad {
     Session,
@@ -250,9 +251,15 @@ pub(crate) fn build_runtime_with_thinking(
         spawn_session_retention_cleanup(&runtime_config);
     }
     let plugin_state_started = std::time::Instant::now();
-    let runtime_plugin_state =
-        build_runtime_plugin_state_with_loader(cwd, &loader, &runtime_config, tasks, Some(&model))
-            .map_err(|error| format!("startup stage plugin-state: {error:?}"))?;
+    let runtime_plugin_state = build_runtime_plugin_state_with_loader(
+        cwd,
+        &loader,
+        &runtime_config,
+        tasks,
+        Some(&model),
+        config_load,
+    )
+    .map_err(|error| format!("startup stage plugin-state: {error:?}"))?;
     log_boot_stage("plugin-state", plugin_state_started);
     let built = build_runtime_with_plugin_state(
         session,
@@ -267,6 +274,7 @@ pub(crate) fn build_runtime_with_thinking(
         named_effort,
         effort_band_ceiling,
         remote_mcp,
+        config_load,
     )?;
     log_boot_stage("runtime-ready", runtime_started);
     Ok(built)
@@ -286,6 +294,7 @@ pub(crate) fn build_runtime_with_plugin_state(
     named_effort: Option<api::EffortLevel>,
     effort_band_ceiling: Option<api::EffortLevel>,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
+    config_load: RuntimeConfigLoad,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     let RuntimePluginState {
         feature_config,
@@ -332,11 +341,13 @@ pub(crate) fn build_runtime_with_plugin_state(
     // "escapes workspace boundary". A live Shift+Tab / `/permission` switch
     // refreshes it through the same shared cell (see `apply_permission_change`).
     tool_registry.context().set_permission_mode(permission_mode);
-    let plugin_initialize_started = std::time::Instant::now();
-    plugin_registry
-        .initialize()
-        .map_err(|error| format!("startup stage plugin-initialize: {error:?}"))?;
-    log_boot_stage("plugin-initialize", plugin_initialize_started);
+    if config_load == RuntimeConfigLoad::Session {
+        let plugin_initialize_started = std::time::Instant::now();
+        plugin_registry
+            .initialize()
+            .map_err(|error| format!("startup stage plugin-initialize: {error:?}"))?;
+        log_boot_stage("plugin-initialize", plugin_initialize_started);
+    }
     let permission_started = std::time::Instant::now();
     let policy = permission_policy(permission_mode, &feature_config, &tool_registry)
         .map_err(|error| format!("startup stage permission-policy: {error:?}"))?;
@@ -447,12 +458,16 @@ pub(crate) fn build_runtime_with_plugin_state(
         long_running_registry.has_runtime_tool(name)
     }));
 
-    Ok(BuiltRuntime::new(
+    let mut built = BuiltRuntime::new(
         runtime,
         plugin_registry,
         mcp_state,
         lsp_state,
-    ))
+    );
+    if config_load == RuntimeConfigLoad::ReadOnly {
+        built.plugins_active = false;
+    }
+    Ok(built)
 }
 
 /// Install the sub-agent MCP passthrough on the registry: spawned agents
