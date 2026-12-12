@@ -2483,7 +2483,7 @@ impl WireSession {
             }
             Protocol::Acp => {
                 let prompt = if encoded.is_empty() {
-                    vec![serde_json::json!({ "type": "text", "text": text })]
+                    serde_json::json!([{ "type": "text", "text": text }])
                 } else {
                     build_acp_prompt_blocks(text, &encoded, acp_supports_images)
                 };

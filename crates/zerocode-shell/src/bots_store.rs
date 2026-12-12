@@ -665,6 +665,10 @@ pub(crate) fn list_channel_infos_for_registry(
                     topic,
                     member_bot_ids,
                     created_ms: meta.and_then(|kept| kept.created_ms),
+                    forked_from: meta.and_then(|kept| kept.forked_from.clone()),
+                    saved_memory_seqs: meta
+                        .map(|kept| kept.saved_memory_seqs.clone())
+                        .unwrap_or_default(),
                 }),
             )
         })
@@ -892,7 +896,7 @@ fn channel_rewind_backup_meta_path(
 struct RewindBackupMeta {
     up_to_seq: u64,
     #[serde(default)]
-    saved_memory_seqs: Vec<u64>,
+    saved_memory_seqs: BTreeSet<u64>,
 }
 
 fn remove_rewind_backup_files(config_root: &Path, channel_id: &str) -> Result<(), String> {
@@ -2838,7 +2842,7 @@ mod tests {
                 reply_to_seq: None,
                 created_at_ms: 1_001,
                 metrics: None,
-                attachments: Some(vec![zerocode_core::bots::MessageAttachment {
+                attachments: Some(vec![zerocode_core::bots::BotMessageAttachmentMeta {
                     display_path: "shot-1.png".to_string(),
                     line_start: None,
                     line_end: None,

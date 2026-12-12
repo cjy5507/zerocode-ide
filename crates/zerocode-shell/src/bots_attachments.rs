@@ -116,6 +116,19 @@ fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+pub(crate) fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let fmt = sniff_image_format(bytes)?;
+    match fmt {
+        ImageFormat::Webp => webp_dimensions(bytes),
+        ImageFormat::Png | ImageFormat::Jpeg => {
+            let img_fmt = fmt.to_image_format()?;
+            image::ImageReader::with_format(std::io::Cursor::new(bytes), img_fmt)
+                .into_dimensions()
+                .ok()
+        }
+    }
+}
+
 pub(crate) fn sniff_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(ImageFormat::Png);

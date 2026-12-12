@@ -1818,7 +1818,9 @@ pub(crate) async fn bots_auto_generate_draft(
     .map_err(|_| "generation_failed".to_string())?
 }
 
-fn validate_acp_binding(binding: &mut zerocode_core::bots::BotBinding) -> Result<(), String> {
+fn validate_acp_binding(
+    binding: &mut zerocode_core::bots::BotRuntimeBinding,
+) -> Result<(), String> {
     if binding.provider == BotProvider::Acp {
         let valid_acp = binding
             .acp_agent_id

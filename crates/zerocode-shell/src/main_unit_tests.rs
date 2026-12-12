@@ -43736,6 +43736,8 @@ mod bots_providers {
                 account_id: None,
                 model: "gpt-5".to_string(),
                 effort: None,
+                acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -44040,6 +44042,8 @@ mod bots_208_fixes {
                 account_id: None,
                 model: "claude-sonnet-4-5".to_string(),
                 effort: None,
+                acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -44225,6 +44229,7 @@ mod bots_208_fixes {
                 account_id: None,
                 model: b1.binding.model.clone(),
                 effort: None,
+                acp_agent_id: None,
                 workspace_path: here.path().to_path_buf(),
                 role_hash: 1,
             };
@@ -44750,10 +44755,10 @@ mod scm_git_blame_tests {
             id: "bot-bad-acp".to_string(),
             name: "Bad ACP".to_string(),
             summary: "test".to_string(),
-            appearance: BotAppearance {
+            appearance: zerocode_core::bots::BotAppearance {
                 shape: "bloub".to_string(),
                 palette: "emerald".to_string(),
-                mood: BotMood::Idle,
+                mood: zerocode_core::bots::BotMood::Idle,
             },
             binding: BotRuntimeBinding {
                 provider: BotProvider::Acp,

@@ -512,8 +512,9 @@ mod tests {
     #[test]
     fn responses_decoder_finish_flushes_trailing_sse_frame_without_blank_line() {
         let mut decoder = ResponsesDecoder::new(
-            &crate::providers::openai_compat::config::OPENAI_COMPAT_DEFAULT,
-            "test-road",
+            "gpt-5.4".to_string(),
+            OpenAiCompatConfig::openai(),
+            "https://api.openai.com/v1",
         );
         let chunk = br#"data: {"type":"response.output_text.delta","delta":"tail"}"#;
         let (pushed, err) = decoder.push(chunk).expect("push");
