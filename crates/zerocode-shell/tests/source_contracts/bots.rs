@@ -2306,7 +2306,7 @@ fn bots_yolo_mode_is_opt_in_person_only_and_never_skips_questions() {
     assert!(
         decide.contains(r#"ask_kind != "question""#)
             && ask_person.contains("decide_yolo_auto_allow(live_bot_yolo(")
-            && ask_person.contains("return PersonReply::Allow"),
+            && ask_person.contains("return PersonReply::Allowed(Vec::new())"),
         "LiveWire::ask_person must check live YOLO state via decide_yolo_auto_allow while still prompting for questions"
     );
 

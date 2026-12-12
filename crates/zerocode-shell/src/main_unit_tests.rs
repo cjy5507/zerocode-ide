@@ -45368,11 +45368,12 @@ mod scm_git_blame_tests {
         assert!(!decide_yolo_auto_allow(false, "question"));
 
         // Antigravity flags come straight from zerocode_core::launch::default_launch_args.
-        let expected_agy: Vec<String> =
-            zerocode_core::launch::default_launch_args(BotProvider::Antigravity.slug())
-                .split_whitespace()
-                .map(str::to_string)
-                .collect();
+        let expected_agy: Vec<String> = zerocode_core::launch::default_launch_args(
+            zerocode_core::agent::AgentKind::Antigravity.slug(),
+        )
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
         assert!(!expected_agy.is_empty());
         assert_eq!(antigravity_yolo_args(), expected_agy);
 

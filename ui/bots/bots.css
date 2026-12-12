@@ -3484,6 +3484,7 @@ h3.bots-md-h {
 
 .bots-yolo-badge {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   padding: 0 var(--space-1);
   border: var(--rule-width) solid var(--signal-wait);
@@ -3500,6 +3501,14 @@ h3.bots-md-h {
   display: flex;
   align-items: center;
   gap: var(--space-1);
+  min-width: 0;
+}
+
+.bots-item-name > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .bots-yolo-toggle[aria-pressed="true"] {

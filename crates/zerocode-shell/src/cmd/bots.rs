@@ -1849,7 +1849,7 @@ pub(crate) fn decide_yolo_auto_allow(yolo_enabled: bool, ask_kind: &str) -> bool
 /// Returns the cataloged non-interactive permission-skip flags for Antigravity
 /// from `zerocode_core::launch::default_launch_args`.
 pub(crate) fn antigravity_yolo_args() -> Vec<String> {
-    zerocode_core::launch::default_launch_args(BotProvider::Antigravity.slug())
+    zerocode_core::launch::default_launch_args(zerocode_core::agent::AgentKind::Antigravity.slug())
         .split_whitespace()
         .map(str::to_string)
         .collect()
@@ -4088,7 +4088,7 @@ impl WireTurnPort for LiveWire<'_> {
         // so disabling YOLO mid-turn takes effect immediately; clarifying
         // questions still reach the person because wire CLIs stay interactive.
         if decide_yolo_auto_allow(live_bot_yolo(self.state, self.bot), &ask.kind) {
-            return PersonReply::Allow;
+            return PersonReply::Allowed(Vec::new());
         }
         let now_ms = epoch_ms_now();
         let approval = BotApproval {
