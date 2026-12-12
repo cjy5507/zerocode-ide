@@ -1880,7 +1880,7 @@ pub fn body_text_contains(body: &Value, needle: &str) -> bool {
         .any(|text| text.contains(needle))
 }
 
-fn bad_request_refusal(message: &str) -> String {
+pub fn bad_request_refusal(message: &str) -> String {
     let body = json!({
         "type": "error",
         "error": {
