@@ -1273,16 +1273,6 @@ pub(crate) fn report(
     )
 }
 
-pub(crate) fn read_current(config_root: &Path, now_ms: i64) -> Result<CurrentAgyLogin, String> {
-    read_current_with(
-        config_root,
-        &OsNativeSlot,
-        now_ms,
-        &fetch_userinfo_email,
-        &google_login::refreshed_access_token,
-    )
-}
-
 pub(crate) fn save_current(config_root: &Path, now_ms: i64) -> Result<AntigravityAccount, String> {
     let vault = default_vault();
     save_current_with(

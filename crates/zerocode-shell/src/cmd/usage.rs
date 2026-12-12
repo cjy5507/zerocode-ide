@@ -642,18 +642,6 @@ pub(crate) fn antigravity_account_usage(
 }
 
 #[tauri::command]
-pub(crate) async fn antigravity_read_current_account(
-    state: State<'_, AppState>,
-) -> Result<antigravity_accounts::AntigravityAccountsReport, String> {
-    let config = state.config_root().to_path_buf();
-    let now = epoch_ms_now();
-    tauri::async_runtime::spawn_blocking(move || antigravity_accounts::read_current(&config, now))
-        .await
-        .map_err(|error| error.to_string())??;
-    Ok(current_antigravity_report(&state))
-}
-
-#[tauri::command]
 pub(crate) async fn antigravity_save_current_account(
     app: AppHandle,
     state: State<'_, AppState>,

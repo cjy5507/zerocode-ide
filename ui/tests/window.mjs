@@ -22155,7 +22155,7 @@ ok(
  * that stayed, which is the whole question here. */
 const closedCard = await page.evaluate(async (columns) => {
   const seen = {};
-  window.__ANSWER__.board_columns = (args) => {
+  window.__BOARD_COLUMNS__ = (args) => {
     window.__ASKED_BOARD__ = args;
     const cards = (args.cards ?? []).map((card) => ({
       lineage: { depth: 0, is_first_sibling: true, is_last_sibling: true, child_count: 0 },
@@ -22187,7 +22187,7 @@ const closedCard = await page.evaluate(async (columns) => {
   seen.after = cards().length;
   window.__COLUMNS__ = columns;
   window.__PANES__ = [];
-  delete window.__ANSWER__.board_columns;
+  delete window.__BOARD_COLUMNS__;
   return seen;
 }, COLUMNS);
 ok(
@@ -22428,7 +22428,7 @@ ok(
 const autonomyCard = await page.evaluate(async () => {
   const heldColumns = window.__COLUMNS__;
   const heldPanes = window.__PANES__;
-  const heldGrouping = window.__ANSWER__.board_columns;
+  const heldGrouping = window.__BOARD_COLUMNS__;
   const heldSelected = agentGraphSelectedKey;
   const heldLocale = locale;
   const nextAt = new Date(2026, 8, 5, 4, 12, 0, 0).getTime();
@@ -22490,7 +22490,7 @@ const autonomyCard = await page.evaluate(async () => {
   locale = "en";
   window.__COLUMNS__ = [];
   window.__PANES__ = [pane];
-  window.__ANSWER__.board_columns = grouped;
+  window.__BOARD_COLUMNS__ = grouped;
   publish(goalFrame);
   await paintBoardView(boardTab(), { force: true });
   await window.__PAINTED__();
@@ -22521,7 +22521,7 @@ const autonomyCard = await page.evaluate(async () => {
   };
 
   locale = heldLocale;
-  window.__ANSWER__.board_columns = heldGrouping;
+  window.__BOARD_COLUMNS__ = heldGrouping;
   window.__PANES__ = heldPanes;
   window.__COLUMNS__ = heldColumns;
   paneAutonomy.delete(2454);
@@ -39797,7 +39797,7 @@ const orchestraClosing = await page.evaluate(async () => {
   const view = () => docHost(tab.pane, "board");
   const host = () => view().querySelector(".agent-graph-layout");
   // 이번에는 그룹화도 진짜에 가깝게: 창이 모은 카드를 그대로 한 열로 돌려준다.
-  window.__ANSWER__.board_columns = (args) => [
+  window.__BOARD_COLUMNS__ = (args) => [
     {
       bucket: "working",
       cards: (args.cards ?? []).map((one) => ({
@@ -39846,7 +39846,7 @@ const orchestraClosing = await page.evaluate(async () => {
     (key) => key === `term:${worker}` || key.startsWith(`sub:${leader}:`),
   ).length;
   seen.backToGraph = !view().querySelector(".agent-graph-layout").hidden;
-  delete window.__ANSWER__.board_columns;
+  delete window.__BOARD_COLUMNS__;
   delete window.__PANES__;
   for (const tab of [...tabs]) dropTab(tab.id);
   for (const term of [...termViews.keys()]) dropTermView(term);
@@ -39871,7 +39871,7 @@ ok(
 const boardCalm = await page.evaluate(async () => {
   const settle = async () => new Promise((done) => setTimeout(done, 90));
   const seen = {};
-  window.__ANSWER__.board_columns = (args) => ["working", "done"].map((bucket) => ({
+  window.__BOARD_COLUMNS__ = (args) => ["working", "done"].map((bucket) => ({
     bucket,
     cards: (args.cards ?? []).filter((one) => (one.state === "done" ? "done" : "working") === bucket)
       .map((one) => ({
@@ -39902,7 +39902,7 @@ const boardCalm = await page.evaluate(async () => {
   await settle();
   seen.movedUpdates = card()?.dataset.probe === "held" && card().classList.contains("is-done")
     && card().querySelector(".agent-graph-state-word")?.textContent !== previousState;
-  delete window.__ANSWER__.board_columns;
+  delete window.__BOARD_COLUMNS__;
   delete window.__PANES__;
   for (const one of [...tabs]) dropTab(one.id);
   for (const term of [...termViews.keys()]) dropTermView(term);
@@ -47340,10 +47340,10 @@ const boardDress = await page.evaluate(async () => {
   const idleColumn = { bucket: "idle", cards: [
     { pane: "term:778", agent: "codex", state: "idle", heading: "쉬는 카드",
       worktree: "main", project: "/p", task: "", unseen: false, changed_at: 4, at: 4 }] };
-  // `board_columns`가 답하는 규칙 하나를 그 자리에 세운다: idle 열은
+  // `board_snapshot`이 답하는 규칙 하나를 그 자리에 세운다: idle 열은
   // `show_idle`일 때에만 돌아온다. 계보 기본값을 채우는 것도 그쪽 규칙의
   // 대역이므로 함께 선다 — 위쪽 보드 시험들의 스텁과 같은 손이다.
-  window.__ANSWER__.board_columns = (args) => {
+  window.__BOARD_COLUMNS__ = (args) => {
     window.__ASKED_BOARD__ = args;
     return (args.query.show_idle ? [...base, idleColumn] : base).map((column) => ({
       ...column,
@@ -47425,7 +47425,7 @@ const boardDress = await page.evaluate(async () => {
   document.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
   seen.popDismisses = pop.hidden || pop.classList.contains("is-closing");
 
-  delete window.__ANSWER__.board_columns;
+  delete window.__BOARD_COLUMNS__;
   delete window.__REVIEWS__;
   delete window.__ASKED_REVIEWS__;
   boardShowIdle = false;
@@ -47454,7 +47454,7 @@ ok(
  *
  * What is asserted here is the PIPELINE, because that is what splits: the
  * project axis rides `BoardQuery.projects`, which Rust already accepts, so the
- * proof is what arrives in `board_columns`; the review axis is a fact only this
+ * proof is what arrives in `board_snapshot`; the review axis is a fact only this
  * window holds, so the proof is that the cards are already narrowed when they
  * leave. Both together narrow the same list the columns draw — Orca filters
  * before it groups, and so does this. */
@@ -47497,7 +47497,7 @@ const boardFilters = await page.evaluate(async () => {
   // 이 스텁은 Rust의 그룹핑 대역이므로 **프로젝트 축은 저쪽에서** 걸러야 한다:
   // 이 창이 보내는 것은 값뿐이고(`query.projects`), 그 값으로 좁히는 일은
   // `zerocode_core::board`의 몫이다. 리뷰 축은 이미 걸러져서 도착한다.
-  window.__ANSWER__.board_columns = (args) => {
+  window.__BOARD_COLUMNS__ = (args) => {
     window.__ASKED_BOARD__ = args;
     const kept = args.cards.filter((card) =>
       args.query.projects.length === 0 || args.query.projects.includes(card.project));
@@ -47613,7 +47613,7 @@ const boardFilters = await page.evaluate(async () => {
   document.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
   seen.popDismisses = pop.hidden || pop.classList.contains("is-closing");
 
-  delete window.__ANSWER__.board_columns;
+  delete window.__BOARD_COLUMNS__;
   delete window.__REVIEWS__;
   delete window.__ASKED_REVIEWS__;
   window.__PANES__ = [];
@@ -47889,7 +47889,7 @@ const boardMapView = await page.evaluate(async () => {
     const worker = await seat(main, leader.term);
     const other = await seat(second);
     window.__PANES__ = [leader, worker, other];
-    window.__ANSWER__.board_columns = (args) => {
+    window.__BOARD_COLUMNS__ = (args) => {
       window.__ASKED_BOARD__ = args;
       const wanted = (args.cards ?? []).filter((card) =>
         args.query.query === ""
@@ -47947,7 +47947,7 @@ const boardMapView = await page.evaluate(async () => {
     query.value = "";
     query.dispatchEvent(new Event("input", { bubbles: true }));
     await settle();
-    delete window.__ANSWER__.board_columns;
+    delete window.__BOARD_COLUMNS__;
     window.__PANES__ = [];
     projects = heldProjects;
     boardQuery = "";
@@ -48008,7 +48008,7 @@ const boardMapView = await page.evaluate(async () => {
   // `zerocode_core::board::columns`의 두 규칙만 세운 대역: 검색·프로젝트로
   // 좁히고, 유휴 열은 `show_idle`일 때만 돌려준다. 카드 자체는 창이 보낸 것을
   // 그대로 되돌려 준다 — 이 시험이 보는 것은 그 조립이다.
-  window.__ANSWER__.board_columns = (args) => {
+  window.__BOARD_COLUMNS__ = (args) => {
     window.__ASKED_BOARD__ = args;
     const bucketOf = (card) =>
       card.state === "idle" ? "idle" : card.state === "done" ? "done" : "working";
@@ -48181,7 +48181,7 @@ const boardMapView = await page.evaluate(async () => {
   seen.mapEmptiedOnLeave = canvas()?.childElementCount ?? -1;
 
   seen.panes = { busy, resting, remote };
-  delete window.__ANSWER__.board_columns;
+  delete window.__BOARD_COLUMNS__;
   window.__PANES__ = [];
   window.__COLUMNS__ = [];
   projects = heldProjects;

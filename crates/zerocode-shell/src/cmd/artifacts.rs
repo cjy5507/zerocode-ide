@@ -514,24 +514,6 @@ pub(crate) fn artifact_delete(id: String, confirmed: bool) -> Result<bool, Strin
     store_or_refuse()?.delete(&id, confirmed)
 }
 
-/// Register a file by hand — the road this feature proves itself by: the
-/// worker's own report, put in the store from the window. Copied into the
-/// manual bucket with no origin, because a hand-registered file has none the
-/// ledger can vouch for.
-#[tauri::command(async)]
-pub(crate) fn artifact_register(path: String) -> Result<Artifact, String> {
-    let source = PathBuf::from(&path);
-    if !source.is_absolute() || !source.is_file() {
-        return Err("절대 경로의 파일만 등록할 수 있습니다".into());
-    }
-    store_or_refuse()?.register_copy(
-        &source,
-        zerocode_core::artifact::Source::Manual,
-        zerocode_core::artifact::Origin::default(),
-        now_epoch_ms(),
-    )
-}
-
 /// The agents this window can run once on this machine, for the explain
 /// card's "make it separately" rows (t-32787): a catalog row with a one-shot
 /// road whose program is installed.

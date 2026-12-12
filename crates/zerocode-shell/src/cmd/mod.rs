@@ -119,11 +119,11 @@ pub(crate) use fs::{
 pub(crate) use usage::{
     add_claude_account, add_codex_account, antigravity_account_usage, antigravity_accounts,
     antigravity_login_cancel, antigravity_login_complete, antigravity_login_start,
-    antigravity_login_status, antigravity_read_current_account, antigravity_save_current_account,
-    antigravity_usage, apply_antigravity_account_switch, apply_codex_account_switch,
-    cancel_google_login, claude_account_usage, claude_accounts, claude_autoswitch_apply,
-    claude_token_usage, claude_usage, claude_usage_stats, cli_login_list, cli_login_logout,
-    cli_login_start, cli_login_wait, cli_login_witness, cli_login_witness_drop, codex_account_list,
+    antigravity_login_status, antigravity_save_current_account, antigravity_usage,
+    apply_antigravity_account_switch, apply_codex_account_switch, cancel_google_login,
+    claude_account_usage, claude_accounts, claude_autoswitch_apply, claude_token_usage,
+    claude_usage, claude_usage_stats, cli_login_list, cli_login_logout, cli_login_start,
+    cli_login_wait, cli_login_witness, cli_login_witness_drop, codex_account_list,
     codex_account_switch_plan, codex_token_usage, codex_usage, codex_usage_stats, google_account,
     google_login_finish, google_login_start, google_logout, grok_usage, kimi_usage,
     logout_codex_login, opencode_usage, opencode_usage_stats, relogin_claude_account,
@@ -145,9 +145,9 @@ pub(crate) use appearance::{
     set_locale, set_minimize_to_tray_on_close, set_refresh_local_base_ref_on_worktree_create,
     set_setup_script_launch_mode, set_show_git_ignored_files, set_show_menu_bar_icon,
     set_show_titlebar_app_name, set_source_control_compare_base, set_source_control_group_order,
-    set_status_bar_item, set_terminal_opacity, set_terminal_prefs, set_terminal_shortcut_policy,
-    set_theme, set_ui_zoom, set_window_blur, stop_workspace_port, terminal_command_argv,
-    terminal_prefs, terminal_windows_status,
+    set_status_bar_item, set_terminal_opacity, set_terminal_shortcut_policy, set_theme,
+    set_ui_zoom, set_window_blur, stop_workspace_port, terminal_command_argv, terminal_prefs,
+    terminal_windows_status,
 };
 
 pub(crate) use onboarding::{
@@ -163,10 +163,10 @@ pub(crate) use agent_launch::{
 };
 
 pub(crate) use board::{
-    ack_board_agent, agent_icon, board_columns, board_desk, board_settle, board_snapshot,
-    claim_coordinator_seat, clipboard_has_image, continuation_source, coordinator_handover_status,
-    coordinator_seat_runs, coordinator_seats, create_untitled_markdown, delete_untitled_markdown,
-    desk_ack, desk_checkouts, desk_hold_resolve, desk_question_close, desk_reply, desk_review_pass,
+    ack_board_agent, agent_icon, board_desk, board_settle, board_snapshot, claim_coordinator_seat,
+    clipboard_has_image, continuation_source, coordinator_handover_status, coordinator_seat_runs,
+    coordinator_seats, create_untitled_markdown, delete_untitled_markdown, desk_ack,
+    desk_checkouts, desk_hold_resolve, desk_question_close, desk_reply, desk_review_pass,
     hooks_report, install_hooks, ledger_agents, machine_load, open_board_popout,
     orchestration_accuracy, pane_activities, pane_agents, pane_sessions, pane_subagents,
     quota_wall_handover, quota_wall_retry, release_untitled_markdown, resume_line, resume_session,
@@ -275,7 +275,7 @@ pub(crate) use scm::{
     worktree_committed_diff,
 };
 
-pub(crate) use system::{build_stamp, release_status};
+pub(crate) use system::release_status;
 
 pub(crate) use update::{
     patch_update_prefs, update_check, update_download, update_history, update_install,
@@ -289,9 +289,8 @@ pub(crate) use worktree::{
     gitlab_project_members, gitlab_retry_job, gitlab_set_item_open, gitlab_set_mr_reviewers,
     gitlab_todos, gitlab_update_mr, gitlab_work_items, list_branches, list_worktrees,
     merge_and_remove_worktree, plan_worktree, remove_worktree, resolve_mr_base, resolve_pr_base,
-    save_worktree_prefs, set_active_worktree, validate_branch_name, work_item_seed,
-    worktree_evidence, worktree_landing_stamp, worktree_last_agent, worktree_loss, worktree_prefs,
-    worktree_stamp,
+    save_worktree_prefs, set_active_worktree, work_item_seed, worktree_evidence,
+    worktree_landing_stamp, worktree_last_agent, worktree_loss, worktree_prefs, worktree_stamp,
 };
 
 pub(crate) use settings::{
@@ -339,9 +338,9 @@ pub(crate) use artifacts::{
     artifact_document, artifact_export, artifact_export_formats, artifact_export_reveal,
     artifact_feedback_record, artifact_flow, artifact_import_transcripts, artifact_open,
     artifact_open_record, artifact_page_at, artifact_preference_revoke, artifact_preference_save,
-    artifact_preferences, artifact_preview, artifact_register, artifact_reveal, artifact_search,
-    artifact_tasks, artifact_thumbnail, artifact_versions, artifacts_list, explain_cancel,
-    explain_preview, explain_roads, explain_start,
+    artifact_preferences, artifact_preview, artifact_reveal, artifact_search, artifact_tasks,
+    artifact_thumbnail, artifact_versions, artifacts_list, explain_cancel, explain_preview,
+    explain_roads, explain_start,
 };
 pub(crate) use library::{
     library_look, library_mcp_on_first_call, library_paste_add, library_paste_read, library_pause,
@@ -351,8 +350,8 @@ pub(crate) use library::{
     library_skill_import, library_skill_list, library_skill_remove, library_undo,
 };
 pub(crate) use skills::{
-    computer_use_skill_report, install_bundled_skill, list_skills, orchestration_report,
-    skill_detail, skill_install_plan, skill_reveal, skills_list, skills_rescan,
+    computer_use_skill_report, install_bundled_skill, orchestration_report, skill_detail,
+    skill_install_plan, skill_reveal, skills_list, skills_rescan,
 };
 
 pub(crate) use session::{crash_bundle, crash_open_log, set_crash_watchdog};

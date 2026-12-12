@@ -6747,7 +6747,7 @@ listen("term:preview", (event) => {
  *
  * A close is one shell, but the roads that close them close them in LOOPS:
  * switching projects, removing a checkout, sweeping the idle ones. Each pass
- * through `dropTermView` used to send `pane_agents` and `board_columns` on its
+ * through `dropTermView` used to send `pane_agents` and `board_snapshot` on its
  * own, so a click that ended eight shells spent sixteen round trips deciding
  * a badge, and the first fifteen answers were about a machine that had already
  * changed.
