@@ -6729,6 +6729,8 @@
           }
           if (state.activeChannelId === targetChannelId) {
             dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? plainError(err)}`;
+          } else if (!fromOverride && !deletedChannelIds.has(targetChannelId)) {
+            dom.compileInfo.textContent = `${bot.name} — ${plainError(err)}`;
           }
           const errorKind = turn.failedErrorKind ?? inferErrorKind(err);
           if (turn.humanSeq != null) {
