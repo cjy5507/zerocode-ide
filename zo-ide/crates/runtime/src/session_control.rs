@@ -547,7 +547,7 @@ pub fn is_managed_session_file(path: &Path) -> bool {
     // extensions but are NOT resumable transcripts: the append-only Raw Vault
     // (`<id>.vault.jsonl`), rotated transcript fragments
     // (`<id>.rot-<ts>.jsonl`), per-session todo stores (`<id>.todos.json`), and
-    // preference stores (`<id>.prefs.json`), and ATIF (`<id>.atif.json`). Excluding them keeps
+    // preference stores (`<id>.prefs.json`), ATIF (`<id>.atif.json`), and system prompts (`<id>.system-prompt.json`). Excluding them keeps
     // them out of session listings and out of `resume latest` (which picks by
     // mtime — sidecars can be touched after their owning transcript and would
     // otherwise win).
@@ -560,6 +560,7 @@ pub fn is_managed_session_file(path: &Path) -> bool {
         && !name.ends_with(".todos.json")
         && !name.ends_with(".prefs.json")
         && !name.ends_with(ATIF_DOCUMENT_SUFFIX)
+        && !name.ends_with(".system-prompt.json")
 }
 
 pub fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, SessionControlError> {
