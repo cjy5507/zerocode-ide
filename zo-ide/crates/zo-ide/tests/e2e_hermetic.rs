@@ -14315,3 +14315,693 @@ async fn e2e_plain_pty_exits_on_slash_exit_alone_with_open_terminal() {
     let _ = run.finish();
     assert!(service.request_bodies().await.is_empty());
 }
+
+fn configure_hermetic_zo_command(
+    command: &mut tokio::process::Command,
+    layout: &Layout,
+    base_url: &str,
+    args: &[&str],
+) {
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy();
+        if key.starts_with("ZEROCODE_")
+            || key.starts_with("ZO_EVENTS_")
+            || key.starts_with("ZO_SERVE_")
+            || key.starts_with("ZO_MODEL_")
+            || key.starts_with("ZO_LAUNCH_")
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+        .args(args)
+        .current_dir(&layout.cwd)
+        .env("HOME", &layout.home)
+        .env("USERPROFILE", &layout.home)
+        .env("ZO_CONFIG_HOME", &layout.home)
+        .env("TMPDIR", &layout.state)
+        .env("ZO_DISABLE_MODEL_DISCOVERY", "1")
+        .env("CODEX_HOME", layout.home.join("codex"))
+        .env("ZO_CODEX_HOME", layout.home.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", layout.home.join("claude"))
+        .env_remove(api::managed_account::CLAUDE_SECURE_STORAGE_DIR_ENV)
+        .env("ZO_SESSION_ROOT", &layout.sessions)
+        .env("ZO_STATE_DIR", &layout.state)
+        .env("ANTHROPIC_BASE_URL", base_url)
+        .env("ANTHROPIC_API_KEY", "test-dummy-key")
+        .env("ZO_DISABLE_KEYCHAIN", "1")
+        .env_remove("ZO_TUI_STYLE")
+        .env_remove(zo_ide::tui::theme::THEME_ENV)
+        .env_remove(zo_ide::tui::ground::TERMINAL_BACKGROUND_ENV)
+        .env_remove(zo_ide::tui::ground::COLORFGBG_ENV)
+        .env("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1")
+        .env("TERM", "xterm-256color")
+        .env("RUST_BACKTRACE", "1")
+        .env_remove("NO_COLOR")
+        .env_remove("ZO_HOME")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("XAI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("ZO_CUSTOM_PROVIDERS")
+        .env_remove(runtime::second_brain::VAULT_ENV)
+        .env_remove("ZO_AUTO_VERIFY")
+        .env_remove("ZO_AUTO_VERIFY_CMD")
+        .env_remove("ZO_TUI_FOLD_MARKERS")
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .env_remove("ZO_SUBAGENT_MODE");
+}
+
+async fn run_plain_on_shared_pipe(
+    layout: &Layout,
+    base_url: &str,
+    input: &[u8],
+    timeout: Duration,
+) -> (std::process::ExitStatus, Vec<u8>, String, String) {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let (pipe_read, mut pipe_write) = std::io::pipe().expect("open shared pipe");
+    pipe_write.write_all(input).expect("write shared pipe");
+    pipe_write.flush().expect("flush shared pipe");
+
+    let child_stdin = pipe_read.try_clone().expect("clone shared pipe read end");
+    let stdout_path = layout.state.join("shared-pipe-stdout.log");
+    let stderr_path = layout.state.join("shared-pipe-stderr.log");
+    let stdout_file = fs::File::create(&stdout_path).expect("create stdout log");
+    let stderr_file = fs::File::create(&stderr_path).expect("create stderr log");
+
+    let binary = std::env::var_os("ZO_E2E_BIN")
+        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_zo")), PathBuf::from);
+    let mut command = tokio::process::Command::new(binary);
+    configure_hermetic_zo_command(
+        &mut command,
+        layout,
+        base_url,
+        &["--plain", "--permission-mode", "danger-full-access"],
+    );
+    let mut child = command
+        .stdin(Stdio::from(child_stdin))
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn zo --plain on shared pipe");
+    drop(command);
+
+    let Ok(result) = tokio::time::timeout(timeout, child.wait()).await else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+        let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+        panic!(
+            "zo --plain did not exit within {timeout:?} while pipe writer stayed open;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    };
+    let status = result.expect("wait for zo --plain");
+
+    // Close the writer only after zo exits so the second reader gets EOF
+    // right after whatever unread bytes remain in the shared pipe.
+    drop(pipe_write);
+
+    let next_reader = tokio::time::timeout(
+        timeout,
+        tokio::process::Command::new("cat")
+            .stdin(Stdio::from(pipe_read))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .expect("second reader timed out reading shared pipe")
+    .expect("run second reader on shared pipe");
+    assert!(
+        next_reader.status.success(),
+        "second reader exited with {:?}: {}",
+        next_reader.status,
+        String::from_utf8_lossy(&next_reader.stderr)
+    );
+
+    let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+    (status, next_reader.stdout, stdout, stderr)
+}
+
+/// Two CLI readers sharing one OS pipe: `zo --plain` must exit 0 on `/exit`
+/// (and its `/quit` alias, with outer whitespace or CRLF) even while the pipe
+/// writer stays open, leaving the next reader's bytes unread in the pipe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_plain_shared_pipe_preserves_next_reader_bytes_while_writer_stays_open() {
+    for (label, input, expected_unread) in [
+        ("lf", b"/exit\nnext\n".as_slice(), b"next\n".as_slice()),
+        (
+            "crlf-alias",
+            b"  /quit \r\nnext\r\n".as_slice(),
+            b"next\r\n".as_slice(),
+        ),
+    ] {
+        let layout = Layout::new();
+        let service = ScriptedAnthropicService::text("unused")
+            .await
+            .expect("start unused provider");
+        let (status, unread, stdout, stderr) = run_plain_on_shared_pipe(
+            &layout,
+            service.base_url(),
+            input,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            status.success(),
+            "case {label}: zo --plain exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            service.request_bodies().await.is_empty(),
+            "case {label}: exit command must not send a model request"
+        );
+        assert_eq!(
+            unread.as_slice(),
+            expected_unread,
+            "case {label}: next reader got {:?}, expected {:?}",
+            String::from_utf8_lossy(&unread),
+            String::from_utf8_lossy(expected_unread)
+        );
+    }
+}
+
+/// Bracketed paste mode must keep a pasted `/exit` line inside the single turn
+/// submission while stopping at the real `/exit` line after it so the next
+/// reader on the same pipe receives its trailing bytes intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_shared_pipe_preserves_paste_mode_before_exit() {
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("ok")
+        .await
+        .expect("start scripted provider");
+    let input = b"\x1b[200~alpha\n/exit\nbeta\x1b[201~\n/exit\nnext\n";
+    let (status, unread, stdout, stderr) =
+        run_plain_on_shared_pipe(&layout, service.base_url(), input, TEST_TIMEOUT).await;
+    assert!(
+        status.success(),
+        "zo --plain exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(bodies.len(), 1, "expected one pasted turn request: {bodies:?}");
+    let body = parse_body(&bodies[0]);
+    assert_eq!(
+        user_texts(&body),
+        vec![vec!["alpha\n/exit\nbeta".to_string()]],
+        "pasted /exit must stay inside one user turn: {body}"
+    );
+    assert!(
+        !stdout.contains("steer queued"),
+        "pasted lines must not split into steers:\n{stdout}"
+    );
+    assert_eq!(
+        unread.as_slice(),
+        b"next\n".as_slice(),
+        "next reader got {:?}, expected \"next\\n\"",
+        String::from_utf8_lossy(&unread)
+    );
+}
+
+struct SharedPipePlain {
+    child: tokio::process::Child,
+    pipe_read: std::io::PipeReader,
+    pipe_write: std::io::PipeWriter,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+}
+
+impl SharedPipePlain {
+    fn spawn(layout: &Layout, base_url: &str) -> Self {
+        use std::process::Stdio;
+
+        let (pipe_read, pipe_write) = std::io::pipe().expect("open shared pipe");
+        let child_stdin = pipe_read.try_clone().expect("clone shared pipe read end");
+        let stdout_path = layout.state.join("shared-pipe-stdout.log");
+        let stderr_path = layout.state.join("shared-pipe-stderr.log");
+        let stdout_file = fs::File::create(&stdout_path).expect("create stdout log");
+        let stderr_file = fs::File::create(&stderr_path).expect("create stderr log");
+
+        let binary = std::env::var_os("ZO_E2E_BIN")
+            .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_zo")), PathBuf::from);
+        let mut command = tokio::process::Command::new(binary);
+        configure_hermetic_zo_command(
+            &mut command,
+            layout,
+            base_url,
+            &["--plain", "--permission-mode", "danger-full-access"],
+        );
+        let child = command
+            .stdin(Stdio::from(child_stdin))
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn zo --plain on shared pipe");
+        drop(command);
+
+        Self {
+            child,
+            pipe_read,
+            pipe_write,
+            stdout_path,
+            stderr_path,
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        use std::io::Write as _;
+
+        self.pipe_write.write_all(bytes).expect("write shared pipe");
+        self.pipe_write.flush().expect("flush shared pipe");
+    }
+
+    async fn wait_for_stdout_count(&mut self, needle: &str, expected: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+            if stdout.matches(needle).count() >= expected {
+                return;
+            }
+            if let Some(status) = self.child.try_wait().expect("poll zo --plain status") {
+                let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+                if stdout.matches(needle).count() >= expected {
+                    return;
+                }
+                let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+                panic!(
+                    "zo --plain exited early ({status:?}) before stdout showed {needle:?} {expected} time(s);\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill().await;
+                let _ = self.child.wait().await;
+                let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+                panic!(
+                    "timed out waiting for stdout to show {needle:?} {expected} time(s);\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_exit_and_read_remaining(
+        mut self,
+        timeout: Duration,
+    ) -> (std::process::ExitStatus, Vec<u8>, String, String) {
+        use std::process::Stdio;
+
+        let Ok(result) = tokio::time::timeout(timeout, self.child.wait()).await else {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+            let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+            let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+            panic!(
+                "zo --plain did not exit within {timeout:?} while pipe writer stayed open;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        };
+        let status = result.expect("wait for zo --plain");
+
+        drop(self.pipe_write);
+
+        let next_reader = tokio::time::timeout(
+            timeout,
+            tokio::process::Command::new("cat")
+                .stdin(Stdio::from(self.pipe_read))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .expect("second reader timed out reading shared pipe")
+        .expect("run second reader on shared pipe");
+        assert!(
+            next_reader.status.success(),
+            "second reader exited with {:?}: {}",
+            next_reader.status,
+            String::from_utf8_lossy(&next_reader.stderr)
+        );
+
+        let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+        let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+        (status, next_reader.stdout, stdout, stderr)
+    }
+}
+
+/// Idle `/exit <arg>` and `/quit <arg>` actually exit via `handle_slash`, so
+/// the stdin pump must stop after them and leave the next reader's bytes
+/// unread in the shared pipe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_plain_shared_pipe_preserves_next_reader_bytes_on_idle_exit_with_arg() {
+    for (label, input, expected_unread) in [
+        ("exit-arg", b"/exit foo\nnext\n".as_slice(), b"next\n".as_slice()),
+        (
+            "quit-arg-crlf",
+            b"  /quit bar \r\nnext\r\n".as_slice(),
+            b"next\r\n".as_slice(),
+        ),
+    ] {
+        let layout = Layout::new();
+        let service = ScriptedAnthropicService::text("unused")
+            .await
+            .expect("start unused provider");
+        let (status, unread, stdout, stderr) = run_plain_on_shared_pipe(
+            &layout,
+            service.base_url(),
+            input,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            status.success(),
+            "case {label}: zo --plain exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            service.request_bodies().await.is_empty(),
+            "case {label}: idle exit with arg must not send a model request"
+        );
+        assert_eq!(
+            unread.as_slice(),
+            expected_unread,
+            "case {label}: next reader got {:?}, expected {:?}",
+            String::from_utf8_lossy(&unread),
+            String::from_utf8_lossy(expected_unread)
+        );
+    }
+}
+
+/// Answering a parked `AskUserQuestion` prompt with `/exit` in `--plain` mode
+/// must resolve the question and keep reading subsequent input rather than
+/// stopping the stdin pump early; only a later real `/exit` exits 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_pty_keeps_reading_after_exit_answers_question() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Which command should be logged?", "header": "Command", "options": [
+            { "label": "status", "description": "Log the status command." },
+            { "label": "help", "description": "Log the help command." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question)],
+        "Question turn done.",
+    )
+    .await
+    .expect("start scripted question provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "danger-full-access"],
+    );
+    let idle0 = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask me which command to log\r")
+        .expect("send initial prompt");
+    let asked = run.wait_for_after("[1]-[2] or free text", idle0, TEST_TIMEOUT);
+
+    run.send(b"/exit\r").expect("answer question with /exit");
+    let done1 = run.wait_for_after("Question turn done.", asked, TEST_TIMEOUT);
+    let idle1 = run.wait_for_after("❯ ", done1, TEST_TIMEOUT);
+
+    run.send(b"Follow up after question\r")
+        .expect("send follow-up prompt");
+    let done2 = run.wait_for_after("Question turn done.", idle1, TEST_TIMEOUT);
+    let _idle2 = run.wait_for_after("❯ ", done2, TEST_TIMEOUT);
+
+    run.send(b"/exit\r").expect("send real /exit");
+    let code = run.exit_code(Duration::from_secs(5));
+    assert_eq!(
+        code,
+        Some(0),
+        "zo --plain did not exit 0 on final /exit; output:\n{}",
+        String::from_utf8_lossy(&run.snapshot_output())
+    );
+    let _ = run.finish();
+
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        3,
+        "expected question request, question-answer continuation, and follow-up turn: {bodies:?}"
+    );
+    let answer_request = parse_body(&bodies[1]);
+    assert!(
+        e2e::scripted::body_text_contains(
+            &answer_request,
+            "\"Which command should be logged?\": \"/exit\"",
+        ),
+        "question answer must carry literal /exit: {}",
+        bodies[1]
+    );
+    let followup_request = parse_body(&bodies[2]);
+    assert!(
+        user_text_contains(&followup_request, "Follow up after question"),
+        "follow-up turn must reach the model after /exit answered the question: {}",
+        bodies[2]
+    );
+}
+
+/// An ignored `/exit <arg>` during a running turn must keep reading follow-up
+/// input; only an idle `/exit <arg>` actually exits and preserves trailing
+/// bytes for the next reader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_shared_pipe_keeps_reading_after_mid_turn_ignored_exit() {
+    let layout = Layout::new();
+    layout.model_led();
+    let hold = layout.root.path().join("hold");
+    fs::create_dir(&hold).expect("create held-tool folder");
+    let service = ScriptedAnthropicService::held_tool(&hold, "Held turn finished.")
+        .await
+        .expect("start held-tool provider");
+
+    let mut run = SharedPipePlain::spawn(&layout, service.base_url());
+    run.write_bytes(b"Run held tool\n");
+    wait_for_path(&hold.join("started"), TEST_TIMEOUT);
+
+    run.write_bytes(b"/exit foo\n");
+    run.wait_for_stdout_count("턴이 끝난 뒤 실행하세요 (지금 입력은 무시)", 1, TEST_TIMEOUT)
+        .await;
+
+    fs::write(hold.join("release"), "").expect("release held tool");
+    run.wait_for_stdout_count("Held turn finished.", 1, TEST_TIMEOUT)
+        .await;
+    run.wait_for_stdout_count("tokens used", 1, TEST_TIMEOUT)
+        .await;
+
+    run.write_bytes(b"Follow up after ignored exit\n");
+    run.wait_for_stdout_count("Held turn finished.", 2, TEST_TIMEOUT)
+        .await;
+    run.wait_for_stdout_count("tokens used", 2, TEST_TIMEOUT)
+        .await;
+
+    run.write_bytes(b"/exit done\nnext\n");
+    let (status, unread, stdout, stderr) = run.wait_exit_and_read_remaining(TEST_TIMEOUT).await;
+    assert!(
+        status.success(),
+        "zo --plain exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        3,
+        "expected held-tool request, tool-result completion, and follow-up turn: {bodies:?}"
+    );
+    let followup_request = parse_body(&bodies[2]);
+    assert!(
+        user_text_contains(&followup_request, "Follow up after ignored exit"),
+        "follow-up turn must reach the model after ignored mid-turn /exit foo: {}",
+        bodies[2]
+    );
+    assert_eq!(
+        unread.as_slice(),
+        b"next\n".as_slice(),
+        "next reader got {:?}, expected \"next\\n\"",
+        String::from_utf8_lossy(&unread)
+    );
+}
+
+/// Closing TTY input while an `AllowOnce`-capable approval is parked must deny
+/// that approval rather than auto-approving it, and a later `AskUserQuestion`
+/// arriving after the TTY closed must dismiss without hanging the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_denies_parked_approval_and_dismisses_late_question() {
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch tty-eof-should-not-run.txt && printf should-not-run"
+    });
+    let question = serde_json::json!({ "questions": [
+        { "question": "Pick an option after TTY closed?", "header": "Closed", "options": [
+            { "label": "alpha", "description": "First option." },
+            { "label": "beta", "description": "Second option." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call), ("AskUserQuestion", question)],
+        "Closed TTY turn finished.",
+    )
+    .await
+    .expect("start scripted closed-tty provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Run bash then ask\r").expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let _choices = run.wait_for_after(" — [", parked, TEST_TIMEOUT);
+
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY must not hang on parked approval or late question:\n{shown}"
+    );
+    assert!(
+        !layout.cwd.join("tty-eof-should-not-run.txt").exists(),
+        "TTY EOF must deny parked AllowOnce approval rather than executing bash:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never emit unattended approval:\n{shown}"
+    );
+    assert!(
+        shown.contains("Closed TTY turn finished."),
+        "turn must complete after denying parked approval and dismissing late question:\n{shown}"
+    );
+    assert_eq!(
+        service.request_bodies().await.len(),
+        3,
+        "expected bash request, late question request, and final response"
+    );
+}
+
+/// Closing TTY input while a question is parked must dismiss the question and
+/// deny a later `AllowOnce`-capable approval without parking or executing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_dismisses_parked_question_and_denies_late_approval() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Pick before TTY closes?", "header": "First", "options": [
+            { "label": "one", "description": "Option one." },
+            { "label": "two", "description": "Option two." }
+        ]}
+    ]});
+    let bash_call = serde_json::json!({
+        "command": "touch late-tty-should-not-run.txt && printf late-should-not-run"
+    });
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question), ("bash", bash_call)],
+        "Late approval denied cleanly.",
+    )
+    .await
+    .expect("start scripted late-approval provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask then run bash\r").expect("send initial prompt");
+    let _asked = run.wait_for_after("[1]-[2] or free text", initial_idle, TEST_TIMEOUT);
+
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY must not hang on a late AllowOnce approval:\n{shown}"
+    );
+    assert!(
+        !layout.cwd.join("late-tty-should-not-run.txt").exists(),
+        "late bash approval after TTY closed must be denied, not executed:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never auto-approve late tools:\n{shown}"
+    );
+    assert!(
+        shown.contains("Late approval denied cleanly."),
+        "turn must complete after dismissing question and denying late approval:\n{shown}"
+    );
+    assert_eq!(
+        service.request_bodies().await.len(),
+        3,
+        "expected question request, late bash request, and final response"
+    );
+}
+
+/// Non-TTY pipe runs keep the existing unattended policy: dismiss questions
+/// and approve `AllowOnce`-capable calls once under `workspace-write`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_pipe_keeps_unattended_approval_and_question_dismissal() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Pipe question?", "header": "Pipe", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let bash_call = serde_json::json!({
+        "command": "touch pipe-approved.txt && printf pipe-ran"
+    });
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question), ("bash", bash_call)],
+        "Pipe policy kept.",
+    )
+    .await
+    .expect("start scripted pipe provider");
+
+    let output = run_pipe(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+        b"Ask then run bash\n/exit\n",
+    )
+    .expect("run plain pipe");
+    let screen = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "pipe run must succeed:\n{screen}");
+    assert!(
+        layout.cwd.join("pipe-approved.txt").exists(),
+        "non-TTY pipe under workspace-write must still approve once and run bash:\n{screen}"
+    );
+    assert!(
+        screen.contains("unattended: a question had nobody to answer it"),
+        "non-TTY pipe must still note dismissed question:\n{screen}"
+    );
+    let approved_note = format!(
+        "unattended: {} approved once",
+        core_types::tool_names::CoreTool::Bash.wire()
+    );
+    assert!(
+        screen.contains(&approved_note),
+        "non-TTY pipe must still emit unattended allow-once note:\n{screen}"
+    );
+    assert!(
+        screen.contains("Pipe policy kept."),
+        "non-TTY pipe must finish the turn cleanly:\n{screen}"
+    );
+}

@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use super::args::{HeadlessLoop, HeadlessLoopTrigger, RenderFlags};
 #[cfg(test)]
 use super::events::{forward_subagent_frames, SubagentFrameSink};
-use super::input::{spawn_stdin_pump, InputEvent};
+use super::input::{spawn_stdin_pump, ContinueReading, InputEvent};
 use super::prompt::PendingPrompt;
 use super::reporter::{HookReporter, ToolCallFacts};
 use super::channel::state::Command;
@@ -38,6 +38,111 @@ const PASTE_MODE_ON: &str = "\u{1b}[?2004h";
 const PASTE_MODE_OFF: &str = "\u{1b}[?2004l";
 /// 유휴 상태에서 Ctrl-C 두 번이 이 간격 안에 오면 종료.
 const DOUBLE_INTERRUPT_WINDOW: Duration = Duration::from_secs(1);
+
+/// Restores bracketed-paste mode (`PASTE_MODE_OFF`) on every exit path when
+/// plain mode enabled it, including errors returned by `finalize_run`.
+struct PasteModeGuard {
+    enabled: bool,
+}
+
+impl PasteModeGuard {
+    fn enter(enabled: bool) -> Self {
+        if enabled {
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(PASTE_MODE_ON.as_bytes());
+            let _ = stdout.flush();
+        }
+        Self { enabled }
+    }
+
+    fn exit_to<W: Write>(&mut self, out: &mut W) {
+        if self.enabled {
+            self.enabled = false;
+            let _ = out.write_all(PASTE_MODE_OFF.as_bytes());
+            let _ = out.flush();
+        }
+    }
+
+    fn exit(&mut self) {
+        let mut stdout = std::io::stdout();
+        self.exit_to(&mut stdout);
+    }
+}
+
+impl Drop for PasteModeGuard {
+    fn drop(&mut self) {
+        self.exit();
+    }
+}
+
+/// Persistent Ctrl-C listener kept outside `select!` loops so another ready
+/// branch never drops an already-delivered interrupt.
+struct CtrlC {
+    #[cfg(unix)]
+    signal: Option<tokio::signal::unix::Signal>,
+    #[cfg(windows)]
+    signal: Option<tokio::signal::windows::CtrlC>,
+}
+
+impl CtrlC {
+    fn new() -> Self {
+        Self {
+            #[cfg(unix)]
+            signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
+            #[cfg(windows)]
+            signal: tokio::signal::windows::ctrl_c().ok(),
+        }
+    }
+
+    #[cfg(test)]
+    const fn disabled() -> Self {
+        Self {
+            #[cfg(any(unix, windows))]
+            signal: None,
+        }
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(any(unix, windows))]
+        {
+            if let Some(signal) = self.signal.as_mut() {
+                if signal.recv().await.is_some() {
+                    return;
+                }
+                self.signal = None;
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = self;
+        std::future::pending::<()>().await;
+    }
+}
+
+enum IdleEvent {
+    Interrupt,
+    Input(Option<InputEvent>),
+    Wakeup,
+    Command(Command),
+}
+
+/// Idle `select!` order: consume an already-ready Ctrl-C before starting a
+/// new input turn so an interrupt delivered while idle cannot cancel the
+/// next prompt.
+async fn next_idle_event<F: std::future::Future<Output = ()>>(
+    ctrl_c: F,
+    input_rx: &mut mpsc::Receiver<InputEvent>,
+    input_open: bool,
+    next_wakeup: Option<u64>,
+    ide: Option<&events::EventsChannel>,
+) -> IdleEvent {
+    tokio::select! {
+        biased;
+        () = ctrl_c => IdleEvent::Interrupt,
+        event = input_rx.recv(), if input_open => IdleEvent::Input(event),
+        () = wait_for_wakeup(next_wakeup) => IdleEvent::Wakeup,
+        command = events::next_command(ide) => IdleEvent::Command(command),
+    }
+}
 
 static KEEP_LIST_HELP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     Slash::CATALOG.iter().filter(|command| command.handled_in_pipe())
@@ -170,6 +275,61 @@ fn decide_unattended<W: Write>(
     }
 }
 
+/// Dismiss a prompt on a closed interactive TTY without ever auto-approving:
+/// once the person's terminal input is closed (mid-turn `/exit` or TTY EOF),
+/// no new tool approval may be granted and no prompt may stay parked.
+fn dismiss_closed_tty_prompt<W: Write>(
+    prompt: PendingPrompt,
+    prompt_id: Option<u64>,
+    renderer: &mut Renderer<W>,
+) {
+    let message = match &prompt {
+        PendingPrompt::Permission(inner) => {
+            let subject = inner.question.as_ref().map_or_else(
+                || core_types::tool_names::wire_tool_name(&inner.tool_name).to_string(),
+                |asked| asked.title.clone(),
+            );
+            format!("input closed: {subject} denied")
+        }
+        PendingPrompt::Question(_) => {
+            "input closed: question dismissed; the turn goes on".to_string()
+        }
+    };
+    prompt.dismiss();
+    events::retire_prompt(prompt_id, ResolvedBy::Dismissed);
+    note(renderer, &message);
+}
+
+fn settle_or_park_prompt<W: Write>(
+    prompt: PendingPrompt,
+    prompt_id: Option<u64>,
+    unattended: bool,
+    input_open: bool,
+    permission_mode: core_types::PermissionMode,
+    renderer: &mut Renderer<W>,
+) -> (Option<PendingPrompt>, Option<u64>) {
+    if unattended && (!input_open || prompt.only_a_person_may_answer()) {
+        // Nobody will type an answer: decide now, note it,
+        // and let the turn continue. A prompt only a person
+        // may answer is decided — refused — while the pipe is
+        // still open too: a line a program writes into it is
+        // no person's answer (t-105031).
+        let parked = decide_unattended(prompt, permission_mode, renderer);
+        let parked_id = if parked.is_some() {
+            prompt_id
+        } else {
+            events::retire_prompt(prompt_id, ResolvedBy::Pane);
+            None
+        };
+        (parked, parked_id)
+    } else if input_open {
+        (Some(prompt), prompt_id)
+    } else {
+        dismiss_closed_tty_prompt(prompt, prompt_id, renderer);
+        (None, None)
+    }
+}
+
 /// 이번 실행의 렌더 옵션.
 ///
 /// tty 판별은 여기서 **한 번**만 잰다 — 렌더러는 env 도 tty 도 직접 읽지
@@ -240,13 +400,9 @@ async fn run_frontend(
     headless_loop: Option<HeadlessLoop>,
 ) -> Result<HeadlessRunOutcome, Box<dyn std::error::Error>> {
     install_stderr_redirect(flags);
-    let mut stdout = std::io::stdout();
     // 괄호 붙여넣기 모드는 사람의 터미널에 거는 것이다. JSON 계약은 첫 줄부터
     // 파싱돼야 하므로 제어 시퀀스를 한 바이트도 내지 않는다.
-    if !flags.json {
-        let _ = stdout.write_all(PASTE_MODE_ON.as_bytes());
-        let _ = stdout.flush();
-    }
+    let mut paste_mode = PasteModeGuard::enter(!flags.json);
 
     let options = render_options(flags, &session);
     let input_source = options.input;
@@ -297,7 +453,7 @@ async fn run_frontend(
     if let Some(prompt) = session.take_initial_prompt() {
         // A named prompt is one headless invocation. Stdin keeps its existing
         // line/paste behavior when no prompt was named.
-        input_tx.send(InputEvent::Submit(prompt)).await?;
+        input_tx.send(InputEvent::submit(prompt)).await?;
         input_tx.send(InputEvent::Eof).await?;
     } else {
         // Measured before the pump's first read can be pending: on Windows
@@ -305,10 +461,7 @@ async fn run_frontend(
         // (`tools::stdin_is_terminal`, t-78118).
         let _ = tools::stdin_is_terminal();
         if let Err(error) = spawn_stdin_pump(input_tx) {
-            if !flags.json {
-                let _ = stdout.write_all(PASTE_MODE_OFF.as_bytes());
-                let _ = stdout.flush();
-            }
+            paste_mode.exit();
             return Err(error.into());
         }
     }
@@ -328,6 +481,9 @@ async fn run_frontend(
     };
     let mut last_turn_cancelled = false;
 
+    // 첫 idle 표시 전에 지속 수신기를 등록해 유휴 Ctrl-C 가 기본 시그널로
+    // 프로세스를 죽이거나 유실되지 않게 한다.
+    let mut ctrl_c = CtrlC::new();
     // 유휴로 들어간다 — 배너 직후가 첫 마커 자리다.
     renderer.idle_marker();
     let mut last_interrupt: Option<Instant> = None;
@@ -341,12 +497,35 @@ async fn run_frontend(
             channel.shells_left(session.background_shells().load());
         }
         let next_wakeup = session.next_autonomy_wakeup();
-        tokio::select! {
-            biased;
-            event = input_rx.recv(), if input_open => match event {
-                Some(InputEvent::Submit(line)) => {
+        match next_idle_event(
+            ctrl_c.wait(),
+            &mut input_rx,
+            input_open,
+            next_wakeup,
+            events::channel(),
+        )
+        .await
+        {
+            IdleEvent::Interrupt => {
+                if headless_loop.is_some() {
+                    break ExitReason::Interrupted;
+                }
+                let now = Instant::now();
+                if last_interrupt.is_some_and(|previous| now.duration_since(previous) <= DOUBLE_INTERRUPT_WINDOW) {
+                    break ExitReason::UserExit;
+                }
+                last_interrupt = Some(now);
+                note(&mut renderer, "Ctrl-C 한 번 더 누르면 종료합니다 (또는 /exit)");
+                renderer.idle_marker();
+            }
+            IdleEvent::Input(event) => match event {
+                Some(InputEvent::Submit {
+                    text: line,
+                    continue_reading,
+                }) => {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
+                        allow_continue(continue_reading);
                         // 빈 줄에도 마커는 다시 나와야 한다 — tty 에코가 앞
                         // 마커의 줄을 이미 닫았다.
                         renderer.idle_marker();
@@ -371,42 +550,43 @@ async fn run_frontend(
                             spec.config.max_runs,
                             spec.config.allow_writes,
                         )?);
+                        allow_continue(continue_reading);
                     } else if headless_loop.is_some() {
+                        allow_continue(continue_reading);
                         note(&mut renderer, "headless loop ignores stdin after its first prompt");
                     } else if let Some(command) = trimmed.strip_prefix('/').filter(|_| !literal_prompt) {
                         match handle_slash(&mut session, command, &mut renderer, reporter.as_ref()) {
-                            SlashOutcome::Continue => {}
-                            SlashOutcome::Exit => break ExitReason::UserExit,
+                            SlashOutcome::Continue => allow_continue(continue_reading),
+                            SlashOutcome::Exit => {
+                                drop(continue_reading);
+                                break ExitReason::UserExit;
+                            }
                             SlashOutcome::Turn(prompt) => {
-                                let completion = run_one_turn(&mut session, &prompt, &mut renderer, &mut input_rx, reporter.as_ref(), None).await;
-                                last_turn_cancelled = completion.outcome.cancelled;
-                                if completion.exit == TurnExit::ExitAfter {
-                                    break if completion.outcome.cancelled {
-                                        ExitReason::Interrupted
-                                    } else {
-                                        ExitReason::UserExit
-                                    };
+                                allow_continue(continue_reading);
+                                last_interrupt = None;
+                                let completion = run_one_turn(&mut session, &prompt, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
+                                if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
+                                    break reason;
                                 }
                             }
                             SlashOutcome::Compact(focus) => {
-                                run_compaction(&mut session, focus, &mut renderer).await;
+                                allow_continue(continue_reading);
+                                run_compaction(&mut session, focus, &mut renderer, &mut ctrl_c).await;
                             }
                         }
                     } else {
-                        let completion = run_one_turn(&mut session, trimmed, &mut renderer, &mut input_rx, reporter.as_ref(), None).await;
-                        last_turn_cancelled = completion.outcome.cancelled;
-                        if completion.exit == TurnExit::ExitAfter {
-                            break if completion.outcome.cancelled {
-                                ExitReason::Interrupted
-                            } else {
-                                ExitReason::UserExit
-                            };
+                        allow_continue(continue_reading);
+                        last_interrupt = None;
+                        let completion = run_one_turn(&mut session, trimmed, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
+                        if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
+                            break reason;
                         }
                     }
                     if drive_autonomy(
                         &mut session,
                         &mut renderer,
                         &mut input_rx,
+                        &mut ctrl_c,
                         reporter.as_ref(),
                         headless_loop.as_ref().and_then(HeadlessLoopRun::id),
                     )
@@ -435,11 +615,12 @@ async fn run_frontend(
                     }
                 }
             },
-            () = wait_for_wakeup(next_wakeup) => {
+            IdleEvent::Wakeup => {
                 if drive_autonomy(
                     &mut session,
                     &mut renderer,
                     &mut input_rx,
+                    &mut ctrl_c,
                     reporter.as_ref(),
                     headless_loop.as_ref().and_then(HeadlessLoopRun::id),
                 )
@@ -452,8 +633,8 @@ async fn run_frontend(
                     break reason;
                 }
                 renderer.idle_marker();
-            },
-            command = events::next_command(events::channel()) => match command {
+            }
+            IdleEvent::Command(command) => match command {
                 Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {
                     note(
@@ -465,19 +646,16 @@ async fn run_frontend(
                 // The window's mail notice opens the next turn (t-75726).
                 Command::Notice { text } => {
                     session.mark_notice_turn();
-                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, reporter.as_ref(), None).await;
-                    last_turn_cancelled = completion.outcome.cancelled;
-                    if completion.exit == TurnExit::ExitAfter {
-                        break if completion.outcome.cancelled {
-                            ExitReason::Interrupted
-                        } else {
-                            ExitReason::UserExit
-                        };
+                    last_interrupt = None;
+                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
+                    if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
+                        break reason;
                     }
                     if drive_autonomy(
                         &mut session,
                         &mut renderer,
                         &mut input_rx,
+                        &mut ctrl_c,
                         reporter.as_ref(),
                         headless_loop.as_ref().and_then(HeadlessLoopRun::id),
                     )
@@ -492,19 +670,16 @@ async fn run_frontend(
                     renderer.idle_marker();
                 }
                 Command::Steer { text } => {
-                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, reporter.as_ref(), None).await;
-                    last_turn_cancelled = completion.outcome.cancelled;
-                    if completion.exit == TurnExit::ExitAfter {
-                        break if completion.outcome.cancelled {
-                            ExitReason::Interrupted
-                        } else {
-                            ExitReason::UserExit
-                        };
+                    last_interrupt = None;
+                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
+                    if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
+                        break reason;
                     }
                     if drive_autonomy(
                         &mut session,
                         &mut renderer,
                         &mut input_rx,
+                        &mut ctrl_c,
                         reporter.as_ref(),
                         headless_loop.as_ref().and_then(HeadlessLoopRun::id),
                     )
@@ -520,18 +695,6 @@ async fn run_frontend(
                 }
                 _ => {}
             },
-            _ = tokio::signal::ctrl_c() => {
-                if headless_loop.is_some() {
-                    break ExitReason::Interrupted;
-                }
-                let now = Instant::now();
-                if last_interrupt.is_some_and(|previous| now.duration_since(previous) <= DOUBLE_INTERRUPT_WINDOW) {
-                    break ExitReason::UserExit;
-                }
-                last_interrupt = Some(now);
-                note(&mut renderer, "Ctrl-C 한 번 더 누르면 종료합니다 (또는 /exit)");
-                renderer.idle_marker();
-            }
         }
     };
 
@@ -552,12 +715,22 @@ async fn run_frontend(
             has_schema: session.invocation.schema.is_some(),
             cancel_policy,
         },
-    )?;
-    if !flags.json {
-        let _ = stdout.write_all(PASTE_MODE_OFF.as_bytes());
-    }
-    let _ = stdout.flush();
-    Ok(outcome)
+    );
+    paste_mode.exit();
+    let _ = std::io::stdout().flush();
+    outcome.map_err(Into::into)
+}
+
+fn exit_after_turn(
+    completion: &TurnCompletion,
+    last_turn_cancelled: &mut bool,
+) -> Option<ExitReason> {
+    *last_turn_cancelled = completion.outcome.cancelled;
+    (completion.exit == TurnExit::ExitAfter).then_some(if completion.outcome.cancelled {
+        ExitReason::Interrupted
+    } else {
+        ExitReason::UserExit
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -995,6 +1168,49 @@ struct TurnCompletion {
     outcome: TurnOutcome,
 }
 
+fn allow_continue(continue_reading: Option<ContinueReading>) {
+    if let Some(gate) = continue_reading {
+        gate.allow_next();
+    }
+}
+
+/// 턴 진행 중 도착한 stdin 제출 하나를 처리하고, 턴 종료 뒤 세션을 끝내야
+/// 하면 `true` 를 돌려준다.
+fn handle_turn_submission<W: Write>(
+    line: String,
+    continue_reading: Option<ContinueReading>,
+    pending: &mut Option<PendingPrompt>,
+    pending_id: &mut Option<u64>,
+    renderer: &mut Renderer<W>,
+    steer: impl FnOnce(String) -> bool,
+) -> bool {
+    let trimmed = line.trim();
+    if let Some(prompt) = pending.take() {
+        match prompt.answer(&line) {
+            None => events::retire_prompt(pending_id.take(), ResolvedBy::Pane),
+            Some(prompt) => {
+                note(renderer, &prompt.hint());
+                *pending = Some(prompt);
+            }
+        }
+        allow_continue(continue_reading);
+        false
+    } else if Slash::Exit.is_bare_line(trimmed) {
+        drop(continue_reading);
+        true
+    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        allow_continue(continue_reading);
+        note(renderer, "턴이 끝난 뒤 실행하세요 (지금 입력은 무시)");
+        false
+    } else {
+        allow_continue(continue_reading);
+        if steer(line) {
+            note(renderer, "↳ steer queued");
+        }
+        false
+    }
+}
+
 /// 턴 하나: 권한 펌프·질문 채널을 렌더 채널에 물리고, 블록을 그리면서 stdin 도
 /// 계속 듣는다(파킹된 프롬프트의 답 / 스티어 / Ctrl-C 취소).
 #[allow(clippy::too_many_lines)] // 한 턴의 select! 상태기계 — 갈래마다 한 arm
@@ -1003,6 +1219,7 @@ async fn run_one_turn<W: Write>(
     input: &str,
     renderer: &mut Renderer<W>,
     input_rx: &mut mpsc::Receiver<InputEvent>,
+    ctrl_c: &mut CtrlC,
     reporter: Option<&HookReporter>,
     autonomous: Option<crate::autonomy::TurnWrites>,
 ) -> TurnCompletion {
@@ -1064,6 +1281,12 @@ async fn run_one_turn<W: Write>(
         tokio::select! {
             biased;
             result = &mut turn => break result,
+            () = ctrl_c.wait() => {
+                if let Some(prompt) = pending.take() {
+                    prompt.dismiss();
+                }
+                turn_scaffold.cancel_turn();
+            }
             Some(block) = block_rx.recv() => {
                 let is_permission = matches!(&block, RenderBlock::PermissionPrompt(_));
                 let is_question = matches!(&block, RenderBlock::UserQuestionPrompt(_));
@@ -1091,20 +1314,15 @@ async fn run_one_turn<W: Write>(
                                 "autonomous turn stopped: a question requires a person"
                             },
                         );
-                    } else if unattended && (!input_open || prompt.only_a_person_may_answer()) {
-                        // Nobody will type an answer: decide now, note it,
-                        // and let the turn continue. A prompt only a person
-                        // may answer is decided — refused — while the pipe is
-                        // still open too: a line a program writes into it is
-                        // no person's answer (t-105031).
-                        pending = decide_unattended(prompt, permission_mode, renderer);
-                        pending_id = if pending.is_some() { published } else {
-                            events::retire_prompt(published, ResolvedBy::Pane);
-                            None
-                        };
                     } else {
-                        pending = Some(prompt);
-                        pending_id = published;
+                        (pending, pending_id) = settle_or_park_prompt(
+                            prompt,
+                            published,
+                            unattended,
+                            input_open,
+                            permission_mode,
+                            renderer,
+                        );
                     }
                 }
             }
@@ -1148,22 +1366,20 @@ async fn run_one_turn<W: Write>(
                 }
             },
             event = input_rx.recv(), if input_open => match event {
-                Some(InputEvent::Submit(line)) => {
-                    let trimmed = line.trim();
-                    if let Some(prompt) = pending.take() {
-                        match prompt.answer(&line) {
-                            None => events::retire_prompt(pending_id.take(), ResolvedBy::Pane),
-                            Some(prompt) => {
-                                note(renderer, &prompt.hint());
-                                pending = Some(prompt);
-                            }
-                        }
-                    } else if Slash::Exit.is_bare_line(trimmed) {
+                Some(InputEvent::Submit {
+                    text: line,
+                    continue_reading,
+                }) => {
+                    if handle_turn_submission(
+                        line,
+                        continue_reading,
+                        &mut pending,
+                        &mut pending_id,
+                        renderer,
+                        |steer| turn_scaffold.steer(steer),
+                    ) {
                         exit_after = true;
-                    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
-                        note(renderer, "턴이 끝난 뒤 실행하세요 (지금 입력은 무시)");
-                    } else if turn_scaffold.steer(line) {
-                        note(renderer, "↳ steer queued");
+                        input_open = false;
                     }
                 }
                 Some(InputEvent::Eof) | None => {
@@ -1175,19 +1391,17 @@ async fn run_one_turn<W: Write>(
                     // A prompt already parked can no longer be answered by a
                     // person; policy answers it so the turn does not hang.
                     if let Some(prompt) = pending.take() {
-                        pending = decide_unattended(prompt, permission_mode, renderer);
-                        if pending.is_none() {
-                            events::retire_prompt(pending_id.take(), ResolvedBy::Pane);
-                        }
+                        (pending, pending_id) = settle_or_park_prompt(
+                            prompt,
+                            pending_id.take(),
+                            unattended,
+                            input_open,
+                            permission_mode,
+                            renderer,
+                        );
                     }
                 }
             },
-            _ = tokio::signal::ctrl_c() => {
-                if let Some(prompt) = pending.take() {
-                    prompt.dismiss();
-                }
-                turn_scaffold.cancel_turn();
-            }
         }
     };
     // The boxed future borrows `session`; destroy it before restoring the
@@ -1213,6 +1427,9 @@ async fn run_one_turn<W: Write>(
         prompt.dismiss();
     }
     renderer.finish_turn();
+    if let Ok(summary) = &outcome {
+        renderer.set_last_assistant_message(crate::automation::final_assistant_text(summary));
+    }
     let verdict = TurnVerdict::of(&outcome);
     // What the turn leaves running rides its end frame and its `Stop`
     // (t-158340), as the TUI's turns say it.
@@ -1267,6 +1484,7 @@ struct HeadlessFrontend<'a, W: Write> {
     session: &'a mut PlainSession,
     renderer: &'a mut Renderer<W>,
     input_rx: &'a mut mpsc::Receiver<InputEvent>,
+    ctrl_c: &'a mut CtrlC,
     reporter: Option<&'a HookReporter>,
     /// The `--loop-*` loop, whose iterations get a machine-facing boundary record.
     headless_id: Option<&'a str>,
@@ -1299,6 +1517,7 @@ impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
             prompt,
             self.renderer,
             self.input_rx,
+            self.ctrl_c,
             self.reporter,
             Some(writes),
         )
@@ -1339,6 +1558,7 @@ async fn drive_autonomy<W: Write>(
     session: &mut PlainSession,
     renderer: &mut Renderer<W>,
     input_rx: &mut mpsc::Receiver<InputEvent>,
+    ctrl_c: &mut CtrlC,
     reporter: Option<&HookReporter>,
     headless_id: Option<&str>,
 ) -> Drive {
@@ -1346,6 +1566,7 @@ async fn drive_autonomy<W: Write>(
         session,
         renderer,
         input_rx,
+        ctrl_c,
         reporter,
         headless_id,
     };
@@ -1491,6 +1712,7 @@ async fn run_compaction<W: Write>(
     session: &mut PlainSession,
     focus: Option<String>,
     renderer: &mut Renderer<W>,
+    ctrl_c: &mut CtrlC,
 ) {
     let (mut turn_scaffold, mut block_rx) = TurnScaffold::start(session);
     let outcome = {
@@ -1499,6 +1721,7 @@ async fn run_compaction<W: Write>(
             tokio::select! {
                 biased;
                 outcome = &mut compaction => break outcome,
+                () = ctrl_c.wait() => turn_scaffold.cancel_turn(),
                 Some(block) = block_rx.recv() => {
                     let _ = turn_scaffold.publish(&block);
                     let _ = renderer.push(block);
@@ -1515,7 +1738,6 @@ async fn run_compaction<W: Write>(
                         note(renderer, &crate::status_format::account_switch_notice(&label));
                     }
                 },
-                _ = tokio::signal::ctrl_c() => turn_scaffold.cancel_turn(),
             }
         }
     };
@@ -2173,5 +2395,433 @@ mod tests {
         assert_eq!(loop_res.expect("headless loop exit").exit_code, crate::autonomy::limits::HEADLESS_LOOP_EXIT_INTERRUPTED);
         assert_eq!(std::fs::read_to_string(&last_path).expect("read"), "prior");
         assert!(loop_events.iter().any(|event| event["type"] == "result" && event["status"] == "failed"));
+    }
+
+    #[test]
+    fn exit_after_turn_updates_cancelled_state_and_maps_exit_reason() {
+        let completion = |exit, cancelled| super::TurnCompletion {
+            exit,
+            outcome: super::TurnOutcome {
+                cancelled,
+                ..Default::default()
+            },
+        };
+        let mut last_cancelled = false;
+        assert_eq!(
+            super::exit_after_turn(&completion(super::TurnExit::Continue, true), &mut last_cancelled),
+            None
+        );
+        assert!(last_cancelled);
+
+        assert_eq!(
+            super::exit_after_turn(&completion(super::TurnExit::Continue, false), &mut last_cancelled),
+            None
+        );
+        assert!(!last_cancelled);
+
+        assert_eq!(
+            super::exit_after_turn(&completion(super::TurnExit::ExitAfter, true), &mut last_cancelled),
+            Some(super::ExitReason::Interrupted)
+        );
+        assert!(last_cancelled);
+
+        assert_eq!(
+            super::exit_after_turn(&completion(super::TurnExit::ExitAfter, false), &mut last_cancelled),
+            Some(super::ExitReason::UserExit)
+        );
+        assert!(!last_cancelled);
+    }
+
+    #[test]
+    fn paste_mode_guard_restores_once_on_exit_and_is_noop_when_disabled() {
+        let mut out = Vec::new();
+        let mut enabled = super::PasteModeGuard { enabled: true };
+        enabled.exit_to(&mut out);
+        enabled.exit_to(&mut out);
+        assert_eq!(out, super::PASTE_MODE_OFF.as_bytes());
+
+        let mut json_out = Vec::new();
+        let mut disabled = super::PasteModeGuard { enabled: false };
+        disabled.exit_to(&mut json_out);
+        assert!(json_out.is_empty());
+    }
+
+    #[test]
+    fn handle_turn_submission_keeps_reading_for_pending_prompt_answers() {
+        use runtime::message_stream::{
+            BlockId, PermissionChoice, PermissionDecision, PermissionPrompt, QuestionOption,
+            ToolCallId, UserQuestionPrompt,
+        };
+        use tokio::sync::oneshot;
+
+        let mut out = Vec::new();
+        let mut renderer = super::Renderer::new(&mut out, super::RenderOptions::default());
+        let mut pending_id = None;
+
+        let (answer_tx, mut answer_rx) = oneshot::channel();
+        let mut pending = Some(super::PendingPrompt::Question(UserQuestionPrompt {
+            id: BlockId(1),
+            question: "Which command?".to_string(),
+            header: None,
+            options: vec![QuestionOption {
+                label: "status".to_string(),
+                description: None,
+                preview: None,
+            }],
+            multi_select: false,
+            step: None,
+            moves: None,
+            responder: answer_tx,
+        }));
+        let (gate, mut continue_rx) = super::ContinueReading::pair();
+        assert!(!super::handle_turn_submission(
+            "/exit".to_string(),
+            Some(gate),
+            &mut pending,
+            &mut pending_id,
+            &mut renderer,
+            |_| unreachable!("question answer must not steer"),
+        ));
+        assert!(pending.is_none());
+        assert_eq!(answer_rx.try_recv(), Ok(vec!["/exit".to_string()]));
+        assert_eq!(continue_rx.try_recv(), Ok(()));
+
+        let (perm_tx, mut perm_rx) = oneshot::channel();
+        let mut pending = Some(super::PendingPrompt::Permission(PermissionPrompt {
+            id: BlockId(2),
+            tool_call_id: ToolCallId(String::new()),
+            file_target: None,
+            tool_name: "Bash".to_string(),
+            reasoning: "ls".to_string(),
+            audit_hint: None,
+            risk_level: None,
+            choices: vec![
+                PermissionChoice {
+                    key: 'y',
+                    label: "allow once".to_string(),
+                    decision: PermissionDecision::AllowOnce,
+                },
+                PermissionChoice {
+                    key: 'n',
+                    label: "deny".to_string(),
+                    decision: PermissionDecision::Deny,
+                },
+            ],
+            person_only: false,
+            question: None,
+            responder: perm_tx,
+        }));
+        let (gate, mut continue_rx) = super::ContinueReading::pair();
+        assert!(!super::handle_turn_submission(
+            "/exit".to_string(),
+            Some(gate),
+            &mut pending,
+            &mut pending_id,
+            &mut renderer,
+            |_| unreachable!("permission answer must not steer"),
+        ));
+        assert!(pending.is_some());
+        assert_eq!(perm_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(continue_rx.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn handle_turn_submission_only_stops_for_bare_exit_without_pending_prompt() {
+        use tokio::sync::oneshot;
+
+        let mut out = Vec::new();
+        let mut renderer = super::Renderer::new(&mut out, super::RenderOptions::default());
+        let mut pending = None;
+        let mut pending_id = None;
+
+        let (gate, mut continue_rx) = super::ContinueReading::pair();
+        assert!(!super::handle_turn_submission(
+            "/exit foo".to_string(),
+            Some(gate),
+            &mut pending,
+            &mut pending_id,
+            &mut renderer,
+            |_| unreachable!("ignored slash command must not steer"),
+        ));
+        assert_eq!(continue_rx.try_recv(), Ok(()));
+
+        for command in ["/exit", "  /quit  "] {
+            let (gate, mut continue_rx) = super::ContinueReading::pair();
+            assert!(super::handle_turn_submission(
+                command.to_string(),
+                Some(gate),
+                &mut pending,
+                &mut pending_id,
+                &mut renderer,
+                |_| unreachable!("bare exit must not steer"),
+            ));
+            assert_eq!(
+                continue_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
+        }
+
+        let mut steered = Vec::new();
+        assert!(!super::handle_turn_submission(
+            "//exit".to_string(),
+            None,
+            &mut pending,
+            &mut pending_id,
+            &mut renderer,
+            |text| {
+                steered.push(text);
+                true
+            },
+        ));
+        assert_eq!(steered, vec!["//exit".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn idle_select_handles_ready_ctrl_c_before_ready_input_and_preserves_prompt() {
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        input_tx
+            .send(super::InputEvent::submit("next question".to_string()))
+            .await
+            .expect("queue follow-up prompt");
+
+        assert!(matches!(
+            super::next_idle_event(std::future::ready(()), &mut input_rx, true, Some(0), None)
+                .await,
+            super::IdleEvent::Interrupt
+        ));
+
+        match super::next_idle_event(std::future::pending(), &mut input_rx, true, None, None).await
+        {
+            super::IdleEvent::Input(Some(super::InputEvent::Submit {
+                text,
+                continue_reading,
+            })) => {
+                assert_eq!(text, "next question");
+                assert!(continue_reading.is_none());
+            }
+            _ => panic!("expected queued follow-up prompt after handling idle Ctrl-C"),
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_ctrl_c_stays_pending_without_repoll_or_busy_loop() {
+        let mut ctrl_c = super::CtrlC::disabled();
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        input_tx
+            .send(super::InputEvent::submit("first".to_string()))
+            .await
+            .expect("queue first");
+        input_tx
+            .send(super::InputEvent::submit("second".to_string()))
+            .await
+            .expect("queue second");
+
+        for expected in ["first", "second"] {
+            match super::next_idle_event(ctrl_c.wait(), &mut input_rx, true, None, None).await {
+                super::IdleEvent::Input(Some(super::InputEvent::Submit { text, .. })) => {
+                    assert_eq!(text, expected);
+                }
+                _ => panic!("disabled CtrlC must not fire ahead of ready input"),
+            }
+        }
+    }
+
+    fn test_permission_prompt(
+        person_only: bool,
+    ) -> (
+        super::PendingPrompt,
+        tokio::sync::oneshot::Receiver<runtime::message_stream::PermissionDecision>,
+    ) {
+        use runtime::message_stream::{
+            BlockId, PermissionChoice, PermissionDecision, PermissionPrompt, ToolCallId,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let prompt = super::PendingPrompt::Permission(PermissionPrompt {
+            id: BlockId(10),
+            tool_call_id: ToolCallId(String::new()),
+            file_target: None,
+            tool_name: "bash".to_string(),
+            reasoning: "touch file".to_string(),
+            audit_hint: None,
+            risk_level: None,
+            choices: vec![
+                PermissionChoice {
+                    key: 'y',
+                    label: "allow always".to_string(),
+                    decision: PermissionDecision::AllowAlways,
+                },
+                PermissionChoice {
+                    key: 'o',
+                    label: "allow once".to_string(),
+                    decision: PermissionDecision::AllowOnce,
+                },
+                PermissionChoice {
+                    key: 'n',
+                    label: "deny".to_string(),
+                    decision: PermissionDecision::Deny,
+                },
+            ],
+            person_only,
+            question: None,
+            responder: tx,
+        });
+        (prompt, rx)
+    }
+
+    fn test_question_prompt(
+    ) -> (super::PendingPrompt, tokio::sync::oneshot::Receiver<Vec<String>>) {
+        use runtime::message_stream::{BlockId, QuestionOption, UserQuestionPrompt};
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let prompt = super::PendingPrompt::Question(UserQuestionPrompt {
+            id: BlockId(11),
+            question: "Continue?".to_string(),
+            header: None,
+            options: vec![QuestionOption {
+                label: "yes".to_string(),
+                description: None,
+                preview: None,
+            }],
+            multi_select: false,
+            step: None,
+            moves: None,
+            responder: tx,
+        });
+        (prompt, rx)
+    }
+
+    #[test]
+    fn closed_tty_after_mid_turn_exit_dismisses_late_question_and_denies_allow_once() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let opts = super::RenderOptions {
+            color: false,
+            ..super::RenderOptions::default()
+        };
+        let mut tty_buf = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut tty_buf, opts);
+            let mut pending = None;
+            let mut pending_id = None;
+            let (gate, mut continue_rx) = super::ContinueReading::pair();
+            assert!(super::handle_turn_submission(
+                "/exit".to_string(),
+                Some(gate),
+                &mut pending,
+                &mut pending_id,
+                &mut renderer,
+                |_| unreachable!("bare /exit must not steer"),
+            ));
+            assert_eq!(continue_rx.try_recv(), Err(TryRecvError::Closed));
+
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            let (parked, parked_id) = super::settle_or_park_prompt(
+                perm_prompt,
+                Some(1),
+                false,
+                false,
+                core_types::PermissionMode::WorkspaceWrite,
+                &mut renderer,
+            );
+            assert!(parked.is_none() && parked_id.is_none());
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+
+            let (question_prompt, mut question_rx) = test_question_prompt();
+            let (parked, parked_id) = super::settle_or_park_prompt(
+                question_prompt,
+                Some(2),
+                false,
+                false,
+                core_types::PermissionMode::WorkspaceWrite,
+                &mut renderer,
+            );
+            assert!(parked.is_none() && parked_id.is_none());
+            assert_eq!(question_rx.try_recv(), Err(TryRecvError::Closed));
+        }
+        let tty_notes = String::from_utf8_lossy(&tty_buf);
+        let denied_note = format!(
+            "input closed: {} denied",
+            core_types::tool_names::CoreTool::Bash.wire()
+        );
+        assert!(tty_notes.contains(&denied_note), "{tty_notes}");
+        assert!(!tty_notes.contains("approved once"), "{tty_notes}");
+        assert!(
+            tty_notes.contains("input closed: question dismissed"),
+            "{tty_notes}"
+        );
+    }
+
+    #[test]
+    fn settle_or_park_prompt_keeps_open_tty_and_pipe_policies() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let opts = super::RenderOptions {
+            color: false,
+            ..super::RenderOptions::default()
+        };
+        let mut open_buf = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut open_buf, opts.clone());
+            let (open_perm, mut open_perm_rx) = test_permission_prompt(true);
+            let (parked, parked_id) = super::settle_or_park_prompt(
+                open_perm,
+                Some(3),
+                false,
+                true,
+                core_types::PermissionMode::WorkspaceWrite,
+                &mut renderer,
+            );
+            assert!(parked.is_some() && parked_id == Some(3));
+            assert_eq!(open_perm_rx.try_recv(), Err(TryRecvError::Empty));
+            drop(parked);
+
+            let (open_question, mut open_question_rx) = test_question_prompt();
+            let (parked, parked_id) = super::settle_or_park_prompt(
+                open_question,
+                Some(4),
+                false,
+                true,
+                core_types::PermissionMode::WorkspaceWrite,
+                &mut renderer,
+            );
+            assert!(parked.is_some() && parked_id == Some(4));
+            assert_eq!(open_question_rx.try_recv(), Err(TryRecvError::Empty));
+            drop(parked);
+        }
+
+        let mut pipe_buf = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut pipe_buf, opts);
+            let (pipe_perm, mut pipe_perm_rx) = test_permission_prompt(false);
+            let (parked, parked_id) = super::settle_or_park_prompt(
+                pipe_perm,
+                Some(5),
+                true,
+                false,
+                core_types::PermissionMode::WorkspaceWrite,
+                &mut renderer,
+            );
+            assert!(parked.is_none() && parked_id.is_none());
+            assert_eq!(pipe_perm_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
+
+            let (pipe_question, mut pipe_question_rx) = test_question_prompt();
+            let (parked, parked_id) = super::settle_or_park_prompt(
+                pipe_question,
+                Some(6),
+                true,
+                false,
+                core_types::PermissionMode::WorkspaceWrite,
+                &mut renderer,
+            );
+            assert!(parked.is_none() && parked_id.is_none());
+            assert_eq!(pipe_question_rx.try_recv(), Err(TryRecvError::Closed));
+        }
+        let pipe_notes = String::from_utf8_lossy(&pipe_buf);
+        assert!(pipe_notes.contains("approved once"), "{pipe_notes}");
+        assert!(
+            pipe_notes.contains("unattended: a question had nobody to answer it"),
+            "{pipe_notes}"
+        );
     }
 }

@@ -1691,9 +1691,7 @@ impl PlainSession {
         self.persist().map_err(|error| TurnAborted::Failed(error.to_string()))?;
         record_result?;
         if let Some(schema) = &self.invocation.schema {
-            let answer = summary.assistant_messages.last().map(|message| message.blocks.iter().filter_map(|block| match block {
-                core_types::ContentBlock::Text { text } => Some(text.as_str()), _ => None,
-            }).collect::<String>()).unwrap_or_default();
+            let answer = runtime::final_assistant_text(&summary);
             schema.validate(&answer).map_err(TurnAborted::Failed)?;
         }
         Ok(summary)

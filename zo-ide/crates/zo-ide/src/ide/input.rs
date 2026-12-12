@@ -5,20 +5,58 @@
 //! 제출로 다시 합쳐야 여러 줄 붙여넣기가 N 턴이 아니라 한 턴이 된다.
 //! 사용자 텍스트 안의 ESC 는 IDE 가 `␛` 로 바꿔 보내므로 마커는 모호하지 않다.
 
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Seek};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::slash::Slash;
 
 pub const PASTE_START: &str = "\u{1b}[200~";
 pub const PASTE_END: &str = "\u{1b}[201~";
 
+/// One-shot signal telling the stdin pump that a possible exit submission did
+/// not terminate the session and reading must continue. Dropping this handle
+/// without calling [`Self::allow_next`] wakes the pump so it stops reading.
+#[derive(Debug)]
+pub struct ContinueReading(oneshot::Sender<()>);
+
+impl ContinueReading {
+    /// Resume reading subsequent stdin input after a non-exiting candidate.
+    pub fn allow_next(self) {
+        let _ = self.0.send(());
+    }
+
+    #[cfg(test)]
+    pub(super) fn pair() -> (Self, oneshot::Receiver<()>) {
+        let (tx, rx) = oneshot::channel();
+        (Self(tx), rx)
+    }
+}
+
 /// stdin 에서 온 한 사건.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum InputEvent {
     /// 완성된 제출(단일 줄, 또는 붙여넣기 봉투를 합친 여러 줄).
-    Submit(String),
+    ///
+    /// 가능한 종료 제출에만 일회성 계속읽기 신호가 붙는다. 일반 입력은 `None`
+    /// 이라 왕복 없이 바로 다음 줄을 읽는다.
+    Submit {
+        text: String,
+        continue_reading: Option<ContinueReading>,
+    },
     /// Ctrl-D / 파이프 종료.
     Eof,
+}
+
+impl InputEvent {
+    /// 일반 제출 사건(왕복 신호 없음)을 만든다.
+    #[must_use]
+    pub fn submit(text: String) -> Self {
+        Self::Submit {
+            text,
+            continue_reading: None,
+        }
+    }
 }
 
 /// 붙여넣기 봉투를 줄 단위 입력에서 되살리는 누적기.
@@ -63,16 +101,101 @@ impl PasteAccumulator {
     }
 }
 
-/// `reader` 에서 줄을 동기식으로 읽어 `tx` 로 사건을 보낸다.
-fn pump_reader(reader: &mut impl BufRead, tx: &mpsc::Sender<InputEvent>) {
+/// 완성된 제출이 유휴 `handle_slash` 또는 턴 중 종료 분기에서 세션 종료를
+/// 일으킬 수 있는 후보인가.
+///
+/// 일반 입력·`//exit`·본문 안에 `/exit` 가 섞인 붙여넣기에는 `false` 를 돌려
+/// 왕복 없이 바로 다음 줄을 읽고, `Slash::from_word` 가 `Slash::Exit` 로
+/// 판정하는 슬래시 제출에만 일회성 계속읽기 신호를 붙인다.
+fn is_exit_candidate(submit: &str) -> bool {
+    let trimmed = submit.trim();
+    let Some(command) = trimmed.strip_prefix('/') else {
+        return false;
+    };
+    if command.starts_with('/') {
+        return false;
+    }
+    let name = command
+        .split_once(char::is_whitespace)
+        .map_or(command, |(name, _)| name);
+    Slash::from_word(name) == Some(Slash::Exit)
+}
+
+trait LineSource {
+    fn next_line(&mut self, buf: &mut String) -> io::Result<usize>;
+
+    fn rewind_unread(&mut self) {}
+}
+
+struct BufferedLineSource<'a, R>(&'a mut R);
+
+impl<R: BufRead> LineSource for BufferedLineSource<'_, R> {
+    fn next_line(&mut self, buf: &mut String) -> io::Result<usize> {
+        self.0.read_line(buf)
+    }
+}
+
+struct SeekableFileLineSource {
+    buffered: io::BufReader<std::fs::File>,
+}
+
+impl LineSource for SeekableFileLineSource {
+    fn next_line(&mut self, buf: &mut String) -> io::Result<usize> {
+        self.buffered.read_line(buf)
+    }
+
+    fn rewind_unread(&mut self) {
+        let unread = self.buffered.buffer().len();
+        if unread > 0 {
+            self.buffered.consume(unread);
+            if let Ok(offset) = i64::try_from(unread) {
+                let _ = self.buffered.get_mut().seek(io::SeekFrom::Current(-offset));
+            }
+        }
+    }
+}
+
+struct UnbufferedLineSource<'a, R> {
+    reader: &'a mut R,
+    raw_bytes: Vec<u8>,
+}
+
+impl<R: io::Read> LineSource for UnbufferedLineSource<'_, R> {
+    fn next_line(&mut self, buf: &mut String) -> io::Result<usize> {
+        self.raw_bytes.clear();
+        let mut byte = [0u8; 1];
+        loop {
+            match self.reader.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    self.raw_bytes.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if self.raw_bytes.is_empty() {
+            return Ok(0);
+        }
+        let line = std::str::from_utf8(&self.raw_bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        buf.push_str(line);
+        Ok(self.raw_bytes.len())
+    }
+}
+
+fn pump_lines(source: &mut impl LineSource, tx: &mpsc::Sender<InputEvent>) {
     let mut paste = PasteAccumulator::default();
     let mut raw = String::new();
     loop {
         raw.clear();
-        match reader.read_line(&mut raw) {
+        match source.next_line(&mut raw) {
             Ok(0) | Err(_) => {
                 if let Some(submit) = paste.flush() {
-                    let _ = tx.blocking_send(InputEvent::Submit(submit));
+                    let _ = tx.blocking_send(InputEvent::submit(submit));
                 }
                 let _ = tx.blocking_send(InputEvent::Eof);
                 return;
@@ -80,7 +203,21 @@ fn pump_reader(reader: &mut impl BufRead, tx: &mpsc::Sender<InputEvent>) {
             Ok(_) => {
                 let line = raw.strip_suffix('\n').unwrap_or(&raw).trim_end_matches('\r');
                 if let Some(submit) = paste.push_line(line) {
-                    if tx.blocking_send(InputEvent::Submit(submit)).is_err() {
+                    if is_exit_candidate(&submit) {
+                        source.rewind_unread();
+                        let (continue_tx, continue_rx) = oneshot::channel();
+                        let event = InputEvent::Submit {
+                            text: submit,
+                            continue_reading: Some(ContinueReading(continue_tx)),
+                        };
+                        if tx.blocking_send(event).is_err() {
+                            return;
+                        }
+                        if continue_rx.blocking_recv().is_err() {
+                            return;
+                        }
+                    } else if tx.blocking_send(InputEvent::submit(submit)).is_err() {
+                        source.rewind_unread();
                         return;
                     }
                 }
@@ -89,16 +226,81 @@ fn pump_reader(reader: &mut impl BufRead, tx: &mpsc::Sender<InputEvent>) {
     }
 }
 
+/// `reader` 에서 줄을 동기식으로 읽어 `tx` 로 사건을 보낸다.
+fn pump_reader(reader: &mut impl BufRead, tx: &mpsc::Sender<InputEvent>) {
+    let mut source = BufferedLineSource(reader);
+    pump_lines(&mut source, tx);
+}
+
+/// 선행 버퍼 없이 줄 끝(`\n`)까지만 읽어 `tx` 로 사건을 보낸다.
+fn pump_unbuffered(reader: &mut impl io::Read, tx: &mpsc::Sender<InputEvent>) {
+    let mut source = UnbufferedLineSource {
+        reader,
+        raw_bytes: Vec::new(),
+    };
+    pump_lines(&mut source, tx);
+}
+
+fn is_seekable_file(file: &mut std::fs::File) -> bool {
+    file.metadata().is_ok_and(|meta| meta.is_file()) && file.stream_position().is_ok()
+}
+
+#[cfg(unix)]
+fn clone_unbuffered_stdin(stdin: &io::Stdin) -> Option<std::fs::File> {
+    use std::os::fd::AsFd as _;
+
+    stdin.as_fd().try_clone_to_owned().ok().map(std::fs::File::from)
+}
+
+#[cfg(windows)]
+fn clone_unbuffered_stdin(stdin: &io::Stdin) -> Option<std::fs::File> {
+    use std::os::windows::io::AsHandle as _;
+
+    stdin
+        .as_handle()
+        .try_clone_to_owned()
+        .ok()
+        .map(std::fs::File::from)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn clone_unbuffered_stdin(_stdin: &io::Stdin) -> Option<std::fs::File> {
+    None
+}
+
 /// 루프의 유일한 stdin 독자 스레드를 띄운다.
 ///
 /// `tokio::io::stdin` 은 내부 blocking 풀 읽기를 취소할 수 없어 열린 터미널에서
 /// 런타임 종료를 붙잡는다. 전용 `std::thread` 를 분리해 두고 join 하지 않아야
 /// `/exit` 뒤 추가 입력이나 EOF 없이 정상 종료할 수 있다.
+///
+/// 터미널(Unix canonical TTY · Windows 콘솔)은 `stdin.lock()` 으로 줄 단위
+/// 읽기와 콘솔 유니코드를 유지한다. 파이프는 복제한 OS 핸들에서 선행 버퍼
+/// 없이 `\n` 까지만 읽어 `/exit` 뒤 다음 프로그램의 입력을 먹지 않는다.
+/// 탐색 가능한 일반 파일은 버퍼링해 읽되 조기 종료 시 남은 바이트만큼 오프셋을
+/// 되돌린다.
 pub fn spawn_stdin_pump(tx: mpsc::Sender<InputEvent>) -> io::Result<()> {
+    let is_tty = tools::stdin_is_terminal();
     std::thread::Builder::new()
         .name("zo-plain-stdin".into())
         .spawn(move || {
             let stdin = io::stdin();
+            if is_tty {
+                let mut locked = stdin.lock();
+                pump_reader(&mut locked, &tx);
+                return;
+            }
+            if let Some(mut file) = clone_unbuffered_stdin(&stdin) {
+                if is_seekable_file(&mut file) {
+                    let mut source = SeekableFileLineSource {
+                        buffered: io::BufReader::new(file),
+                    };
+                    pump_lines(&mut source, &tx);
+                } else {
+                    pump_unbuffered(&mut file, &tx);
+                }
+                return;
+            }
             let mut locked = stdin.lock();
             pump_reader(&mut locked, &tx);
         })?;
@@ -107,17 +309,26 @@ pub fn spawn_stdin_pump(tx: mpsc::Sender<InputEvent>) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, BufReader};
+    use std::io::{self, BufReader, Read, Seek, Write};
 
     use tokio::sync::mpsc;
 
-    use super::{pump_reader, InputEvent, PasteAccumulator, PASTE_END, PASTE_START};
+    use super::{
+        is_seekable_file, pump_lines, pump_reader, pump_unbuffered, ContinueReading, InputEvent,
+        PasteAccumulator, SeekableFileLineSource, PASTE_END, PASTE_START,
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordedEvent {
+        Submit(String),
+        Eof,
+    }
 
     struct FailAfterChunkReader {
         chunk: Option<Vec<u8>>,
     }
 
-    impl io::Read for FailAfterChunkReader {
+    impl Read for FailAfterChunkReader {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if let Some(mut bytes) = self.chunk.take() {
                 let count = bytes.len().min(buf.len());
@@ -129,6 +340,58 @@ mod tests {
                 return Ok(count);
             }
             Err(io::Error::other("simulated stdin error"))
+        }
+    }
+
+    struct InterruptedReader<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        interrupt_next: bool,
+    }
+
+    impl Read for InterruptedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.interrupt_next {
+                self.interrupt_next = false;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            self.interrupt_next = true;
+            if self.pos >= self.bytes.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.bytes[self.pos];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    fn drain_non_exit_events(mut rx: mpsc::Receiver<InputEvent>) -> Vec<RecordedEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                InputEvent::Submit {
+                    text,
+                    continue_reading,
+                } => {
+                    assert!(
+                        continue_reading.is_none(),
+                        "unexpected continue gate on non-exit submission: {text:?}"
+                    );
+                    events.push(RecordedEvent::Submit(text));
+                }
+                InputEvent::Eof => events.push(RecordedEvent::Eof),
+            }
+        }
+        events
+    }
+
+    fn recv_submit(rx: &mut mpsc::Receiver<InputEvent>) -> (String, Option<ContinueReading>) {
+        match rx.blocking_recv() {
+            Some(InputEvent::Submit {
+                text,
+                continue_reading,
+            }) => (text, continue_reading),
+            other => panic!("expected Submit event, got {other:?}"),
         }
     }
 
@@ -169,20 +432,16 @@ mod tests {
     fn pump_reader_strips_crlf_accumulates_paste_and_sends_eof() {
         let input = format!("first\r\n{PASTE_START}alpha\r\nbeta{PASTE_END}\r\nlast");
         let mut cursor = io::Cursor::new(input.into_bytes());
-        let (tx, mut rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(16);
         pump_reader(&mut cursor, &tx);
         drop(tx);
-        let mut events = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            events.push(event);
-        }
         assert_eq!(
-            events,
+            drain_non_exit_events(rx),
             vec![
-                InputEvent::Submit("first".to_string()),
-                InputEvent::Submit("alpha\nbeta".to_string()),
-                InputEvent::Submit("last".to_string()),
-                InputEvent::Eof,
+                RecordedEvent::Submit("first".to_string()),
+                RecordedEvent::Submit("alpha\nbeta".to_string()),
+                RecordedEvent::Submit("last".to_string()),
+                RecordedEvent::Eof,
             ]
         );
     }
@@ -193,18 +452,14 @@ mod tests {
             chunk: Some(format!("{PASTE_START}partial\n").into_bytes()),
         };
         let mut buffered = BufReader::new(reader);
-        let (tx, mut rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(16);
         pump_reader(&mut buffered, &tx);
         drop(tx);
-        let mut events = Vec::new();
-        while let Ok(event) = rx.try_recv() {
-            events.push(event);
-        }
         assert_eq!(
-            events,
+            drain_non_exit_events(rx),
             vec![
-                InputEvent::Submit("partial".to_string()),
-                InputEvent::Eof,
+                RecordedEvent::Submit("partial".to_string()),
+                RecordedEvent::Eof,
             ]
         );
     }
@@ -216,11 +471,293 @@ mod tests {
             let mut cursor = io::Cursor::new(b"one\ntwo\nthree\n".as_slice());
             pump_reader(&mut cursor, &tx);
         });
-        assert_eq!(
-            rx.blocking_recv(),
-            Some(InputEvent::Submit("one".to_string()))
-        );
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "one");
+        assert!(gate.is_none());
         drop(rx);
         handle.join().expect("pump thread stops after receiver drop");
+    }
+
+    #[test]
+    fn pump_unbuffered_stops_after_exit_and_preserves_trailing_bytes() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = std::thread::spawn(move || {
+            let mut cursor = io::Cursor::new(b"/exit\nnext\n".to_vec());
+            pump_unbuffered(&mut cursor, &tx);
+            cursor
+        });
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/exit");
+        drop(gate.expect("bare /exit carries continue gate"));
+        let cursor = handle.join().expect("pump thread stops on exit");
+        assert!(rx.blocking_recv().is_none());
+        let pos = usize::try_from(cursor.position()).expect("cursor position fits usize");
+        assert_eq!(&cursor.into_inner()[pos..], b"next\n");
+    }
+
+    #[test]
+    fn pump_unbuffered_recognizes_exit_alias_outer_whitespace_and_crlf() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = std::thread::spawn(move || {
+            let mut cursor = io::Cursor::new(b"  /quit \t\r\nnext\r\n".to_vec());
+            pump_unbuffered(&mut cursor, &tx);
+            cursor
+        });
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "  /quit \t");
+        drop(gate.expect("/quit alias carries continue gate"));
+        let cursor = handle.join().expect("pump thread stops on /quit");
+        assert!(rx.blocking_recv().is_none());
+        let pos = usize::try_from(cursor.position()).expect("cursor position fits usize");
+        assert_eq!(&cursor.into_inner()[pos..], b"next\r\n");
+    }
+
+    #[test]
+    fn pump_unbuffered_keeps_pasted_exit_and_non_bare_commands_reading() {
+        let input = format!(
+            "{PASTE_START}alpha\n/exit\nbeta{PASTE_END}\n\
+             {PASTE_START}/exit\nmore{PASTE_END}\n\
+             //exit\n\
+             /exit later\n\
+             /help\n\
+             /exit\n\
+             next\n"
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let handle = std::thread::spawn(move || {
+            let mut cursor = io::Cursor::new(input.into_bytes());
+            pump_unbuffered(&mut cursor, &tx);
+            cursor
+        });
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "alpha\n/exit\nbeta");
+        assert!(gate.is_none());
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/exit\nmore");
+        gate.expect("pasted /exit prefix carries continue gate")
+            .allow_next();
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "//exit");
+        assert!(gate.is_none());
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/exit later");
+        gate.expect("/exit with arg carries continue gate")
+            .allow_next();
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/help");
+        assert!(gate.is_none());
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/exit");
+        drop(gate.expect("bare /exit carries continue gate"));
+
+        let cursor = handle.join().expect("pump thread stops on exit");
+        assert!(rx.blocking_recv().is_none());
+        let pos = usize::try_from(cursor.position()).expect("cursor position fits usize");
+        assert_eq!(&cursor.into_inner()[pos..], b"next\n");
+    }
+
+    #[test]
+    fn pump_unbuffered_on_open_os_pipe_exits_without_eof_and_leaves_next_bytes() {
+        let (mut reader, mut writer) = io::pipe().expect("open pipe");
+        writer.write_all(b"/exit\nnext\n").expect("write pipe");
+        writer.flush().expect("flush pipe");
+
+        let mut first = reader.try_clone().expect("clone pipe reader");
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = std::thread::spawn(move || {
+            pump_unbuffered(&mut first, &tx);
+        });
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/exit");
+        drop(gate.expect("bare /exit carries continue gate"));
+        handle.join().expect("pipe pump thread stops on exit");
+        assert!(rx.blocking_recv().is_none());
+
+        drop(writer);
+        let mut remaining = Vec::new();
+        reader
+            .read_to_end(&mut remaining)
+            .expect("read remaining pipe bytes");
+        assert_eq!(remaining, b"next\n");
+    }
+
+    #[test]
+    fn pump_unbuffered_on_open_os_pipe_continues_when_exit_candidate_allowed_and_stops_on_real_exit() {
+        let (mut reader, mut writer) = io::pipe().expect("open pipe");
+        writer
+            .write_all(b"/exit foo\nfollow up\n/quit bar\nnext\n")
+            .expect("write pipe");
+        writer.flush().expect("flush pipe");
+
+        let mut first = reader.try_clone().expect("clone pipe reader");
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = std::thread::spawn(move || {
+            pump_unbuffered(&mut first, &tx);
+        });
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/exit foo");
+        gate.expect("/exit foo carries continue gate").allow_next();
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "follow up");
+        assert!(gate.is_none());
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/quit bar");
+        drop(gate.expect("/quit bar carries continue gate"));
+
+        handle.join().expect("pipe pump thread stops on real exit");
+        assert!(rx.blocking_recv().is_none());
+
+        drop(writer);
+        let mut remaining = Vec::new();
+        reader
+            .read_to_end(&mut remaining)
+            .expect("read remaining pipe bytes");
+        assert_eq!(remaining, b"next\n");
+    }
+
+    #[test]
+    fn seekable_file_source_rewinds_unread_bytes_on_exit() {
+        let mut file = tempfile::tempfile().expect("create temp file");
+        file.write_all(b"/exit\r\nnext\r\n").expect("write temp file");
+        file.seek(io::SeekFrom::Start(0)).expect("rewind temp file");
+        assert!(is_seekable_file(&mut file));
+
+        let mut second = file.try_clone().expect("clone temp file");
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = std::thread::spawn(move || {
+            let mut source = SeekableFileLineSource {
+                buffered: BufReader::new(file),
+            };
+            pump_lines(&mut source, &tx);
+        });
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/exit");
+        let gate = gate.expect("bare /exit carries continue gate");
+
+        let mut remaining = Vec::new();
+        second
+            .read_to_end(&mut remaining)
+            .expect("read unread file bytes");
+        assert_eq!(remaining, b"next\r\n");
+
+        drop(gate);
+        handle.join().expect("seekable pump thread stops on exit");
+        assert!(rx.blocking_recv().is_none());
+    }
+
+    #[test]
+    fn seekable_file_source_resumes_cleanly_when_exit_candidate_continues_and_rewinds_on_exit() {
+        let mut file = tempfile::tempfile().expect("create temp file");
+        file.write_all(b"/exit foo\r\nfollow up\r\n/quit bar\r\nnext\r\n")
+            .expect("write temp file");
+        file.seek(io::SeekFrom::Start(0)).expect("rewind temp file");
+
+        let mut second = file.try_clone().expect("clone temp file");
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = std::thread::spawn(move || {
+            let mut source = SeekableFileLineSource {
+                buffered: BufReader::new(file),
+            };
+            pump_lines(&mut source, &tx);
+        });
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/exit foo");
+        gate.expect("/exit foo carries continue gate").allow_next();
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "follow up");
+        assert!(gate.is_none());
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/quit bar");
+        let gate = gate.expect("/quit bar carries continue gate");
+
+        let mut remaining = Vec::new();
+        second
+            .read_to_end(&mut remaining)
+            .expect("read unread file bytes");
+        assert_eq!(remaining, b"next\r\n");
+
+        drop(gate);
+        handle.join().expect("seekable pump thread stops on real exit");
+        assert!(rx.blocking_recv().is_none());
+    }
+
+    #[test]
+    fn pump_unbuffered_wakes_and_stops_if_receiver_drops_before_handling_candidate() {
+        let (mut reader, mut writer) = io::pipe().expect("open pipe");
+        writer.write_all(b"/exit\nnext\n").expect("write pipe");
+        writer.flush().expect("flush pipe");
+
+        let mut first = reader.try_clone().expect("clone pipe reader");
+        let (tx, rx) = mpsc::channel(1);
+        let handle = std::thread::spawn(move || {
+            pump_unbuffered(&mut first, &tx);
+        });
+
+        drop(rx);
+        handle
+            .join()
+            .expect("pump thread wakes and stops when receiver drops");
+
+        drop(writer);
+        let mut remaining = Vec::new();
+        reader
+            .read_to_end(&mut remaining)
+            .expect("read remaining pipe bytes");
+        assert_eq!(remaining, b"next\n");
+    }
+
+    #[test]
+    fn pump_unbuffered_handles_utf8_and_interrupted_reads() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = std::thread::spawn(move || {
+            let mut reader = InterruptedReader {
+                bytes: "안녕\n/exit\n다음\n".as_bytes(),
+                pos: 0,
+                interrupt_next: true,
+            };
+            pump_unbuffered(&mut reader, &tx);
+            reader
+        });
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "안녕");
+        assert!(gate.is_none());
+
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/exit");
+        drop(gate.expect("bare /exit carries continue gate"));
+
+        let reader = handle.join().expect("pump thread stops on exit");
+        assert!(rx.blocking_recv().is_none());
+        assert_eq!(&reader.bytes[reader.pos..], "다음\n".as_bytes());
+    }
+
+    #[test]
+    fn pump_unbuffered_flushes_open_paste_and_sends_eof_on_read_error() {
+        let mut reader = FailAfterChunkReader {
+            chunk: Some(format!("{PASTE_START}partial\n").into_bytes()),
+        };
+        let (tx, rx) = mpsc::channel(8);
+        pump_unbuffered(&mut reader, &tx);
+        drop(tx);
+        assert_eq!(
+            drain_non_exit_events(rx),
+            vec![
+                RecordedEvent::Submit("partial".to_string()),
+                RecordedEvent::Eof,
+            ]
+        );
     }
 }

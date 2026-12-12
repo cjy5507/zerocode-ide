@@ -16125,6 +16125,7 @@ fn streaming_preflight_compaction_first_request_failure_rolls_back_legacy_and_as
     }
 
     const LEGACY_MARKER: &str = "parser bugs preflight-legacy-fail";
+    const ASYNC_MARKER: &str = "parser bugs preflight-async-fail";
     let legacy_transcript = temp_transcript_path("preflight-first-fail-legacy");
     let legacy_path = legacy_transcript.to_path_buf();
     let legacy_session =
@@ -16146,7 +16147,6 @@ fn streaming_preflight_compaction_first_request_failure_rolls_back_legacy_and_as
     assert_first_turn_rolled_back(&legacy_rt, legacy_before, LEGACY_MARKER);
     assert_persisted_transcript_matches(&legacy_rt, &legacy_path);
 
-    const ASYNC_MARKER: &str = "parser bugs preflight-async-fail";
     let async_transcript = temp_transcript_path("preflight-first-fail-async");
     let async_path = async_transcript.to_path_buf();
     let async_session =
@@ -16214,9 +16214,9 @@ fn streaming_preflight_compaction_empty_retry_multiple_reminders_failure_rolls_b
 
 #[test]
 fn streaming_compaction_evicting_user_withdraws_all_trailing_reminders() {
+    const MARKER: &str = "parser bugs evict-user-tail-reminders";
     let _env_lock = crate::test_env_lock();
     let _tail = EnvVarGuard::set("ZO_COMPACT_TAIL_TOKENS", "0");
-    const MARKER: &str = "parser bugs evict-user-tail-reminders";
     let calls = Arc::new(AtomicUsize::new(0));
     let mut runtime = preflight_async_runtime(
         overflow_guard_long_session(MARKER),
@@ -22600,11 +22600,24 @@ fn refusal_prompt_cancel_and_select_drop_account_output_tokens_once_at_budget_bo
     }
 }
 
+fn plain_refusal_usage_events(text: Option<&str>, output_tokens: u32) -> Vec<AssistantEvent> {
+    let mut events = vec![AssistantEvent::StopReason("refusal".to_string())];
+    if let Some(text) = text {
+        events.push(AssistantEvent::TextDelta(text.to_string()));
+    }
+    events.push(AssistantEvent::Usage(TokenUsage {
+        output_tokens,
+        ..TokenUsage::default()
+    }));
+    events.push(AssistantEvent::MessageStop);
+    events
+}
+
 fn run_refusal_usage_accounting_case(
     model: &str,
     images: Vec<(String, String)>,
     answer: crate::permission::PermissionDecision,
-    handler: impl Fn(usize, ApiRequest) -> ScriptedAsyncFuture + Send + Sync + 'static,
+    responses: Vec<Vec<AssistantEvent>>,
 ) -> (Option<u32>, usize) {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut runtime = ConversationRuntime::new(
@@ -22614,7 +22627,15 @@ fn run_refusal_usage_accounting_case(
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     )
-    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(Arc::clone(&calls), handler)));
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&calls),
+        move |call_index, _| {
+            let Some(events) = responses.get(call_index).cloned() else {
+                panic!("unexpected call {call_index}");
+            };
+            Box::pin(async move { Ok(events) })
+        },
+    )));
     runtime.set_context_model(model);
     runtime.set_attendance(crate::Attendance::Attended);
     runtime.set_classifier_fallback(crate::ClassifierFallback::Ask);
@@ -22649,13 +22670,11 @@ fn refusal_usage_is_never_double_counted_across_retry_accept_deny_normal_and_cha
             "claude-fable-5-1",
             Vec::new(),
             PermissionDecision::AllowOnce,
-            |call, _| Box::pin(async move {
-                match call {
-                    0 | 1 => Ok(refusal_usage_events(4)),
-                    2 => Ok(text_usage_events("switched", 3)),
-                    other => panic!("unexpected call {other}"),
-                }
-            }),
+            vec![
+                refusal_usage_events(4),
+                refusal_usage_events(4),
+                text_usage_events("switched", 3),
+            ],
         ),
         (Some(11), 3)
     );
@@ -22664,13 +22683,7 @@ fn refusal_usage_is_never_double_counted_across_retry_accept_deny_normal_and_cha
             "claude-fable-5-1",
             screenshot.clone(),
             PermissionDecision::AllowOnce,
-            |call, _| Box::pin(async move {
-                match call {
-                    0 => Ok(refusal_usage_events(4)),
-                    1 => Ok(text_usage_events("without image", 3)),
-                    other => panic!("unexpected call {other}"),
-                }
-            }),
+            vec![refusal_usage_events(4), text_usage_events("without image", 3)],
         ),
         (Some(7), 2)
     );
@@ -22679,12 +22692,7 @@ fn refusal_usage_is_never_double_counted_across_retry_accept_deny_normal_and_cha
             "claude-fable-5-1",
             screenshot,
             PermissionDecision::Deny,
-            |call, _| Box::pin(async move {
-                match call {
-                    0 | 1 => Ok(refusal_usage_events(4)),
-                    other => panic!("unexpected call {other}"),
-                }
-            }),
+            vec![refusal_usage_events(4), refusal_usage_events(4)],
         ),
         (Some(8), 2)
     );
@@ -22693,18 +22701,7 @@ fn refusal_usage_is_never_double_counted_across_retry_accept_deny_normal_and_cha
             "gpt-5.6-sol",
             Vec::new(),
             PermissionDecision::Deny,
-            |call, _| Box::pin(async move {
-                assert_eq!(call, 0);
-                Ok(vec![
-                    AssistantEvent::StopReason("refusal".to_string()),
-                    AssistantEvent::TextDelta("kept".to_string()),
-                    AssistantEvent::Usage(TokenUsage {
-                        output_tokens: 4,
-                        ..TokenUsage::default()
-                    }),
-                    AssistantEvent::MessageStop,
-                ])
-            }),
+            vec![plain_refusal_usage_events(Some("kept"), 4)],
         ),
         (Some(4), 1)
     );
@@ -22713,20 +22710,10 @@ fn refusal_usage_is_never_double_counted_across_retry_accept_deny_normal_and_cha
             "gpt-5.6-sol",
             Vec::new(),
             PermissionDecision::Deny,
-            |call, _| Box::pin(async move {
-                match call {
-                    0 => Ok(vec![
-                        AssistantEvent::StopReason("refusal".to_string()),
-                        AssistantEvent::Usage(TokenUsage {
-                            output_tokens: 4,
-                            ..TokenUsage::default()
-                        }),
-                        AssistantEvent::MessageStop,
-                    ]),
-                    1 => Ok(text_usage_events("recovered", 3)),
-                    other => panic!("unexpected call {other}"),
-                }
-            }),
+            vec![
+                plain_refusal_usage_events(None, 4),
+                text_usage_events("recovered", 3),
+            ],
         ),
         (Some(7), 2)
     );
@@ -22735,10 +22722,7 @@ fn refusal_usage_is_never_double_counted_across_retry_accept_deny_normal_and_cha
             "claude-fable-5-1",
             Vec::new(),
             PermissionDecision::Deny,
-            |call, _| Box::pin(async move {
-                assert_eq!(call, 0);
-                Ok(text_usage_events("normal", 4))
-            }),
+            vec![text_usage_events("normal", 4)],
         ),
         (Some(4), 1)
     );

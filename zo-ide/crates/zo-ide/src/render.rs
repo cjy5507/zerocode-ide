@@ -136,7 +136,7 @@ mod tests {
     use super::tool_result_body_text;
 
     #[test]
-    fn tool_result_body_text_handles_empty_stderr_and_truncation() {
+    fn tool_result_body_text_handles_text_and_status_truncation() {
         assert_eq!(
             tool_result_body_text(
                 &ToolResultBody::Text {
@@ -208,6 +208,10 @@ mod tests {
             ),
             "denied"
         );
+    }
+
+    #[test]
+    fn tool_result_body_text_handles_empty_stderr_and_truncation() {
         assert_eq!(
             tool_result_body_text(
                 &ToolResultBody::Bash(BashResult {
@@ -300,6 +304,10 @@ mod tests {
             ),
             "a.rs\nb.rs"
         );
+    }
+
+    #[test]
+    fn tool_result_body_text_formats_diffs() {
         assert_eq!(
             tool_result_body_text(
                 &ToolResultBody::Diff(DiffView {
@@ -366,7 +374,10 @@ mod tests {
             tool_result_body_text(&ToolResultBody::Diff(diff), "NOTE"),
             "@@ -1,3 +1,3 @@\n fn a() {}\n-old\n+new\n@@ -5,0 +5,0 @@\n@@ -10,1 +10,2 @@\n keep\n+extra"
         );
+    }
 
+    #[test]
+    fn tool_result_body_text_formats_todos() {
         assert_eq!(
             tool_result_body_text(&ToolResultBody::Todos(Vec::new()), "NOTE"),
             ""
