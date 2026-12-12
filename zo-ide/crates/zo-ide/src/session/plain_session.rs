@@ -1532,7 +1532,10 @@ impl PlainSession {
         hook_abort_signal: HookAbortSignal,
         user_cancel_requested: Arc<AtomicBool>,
     ) -> Result<runtime::TurnSummary, TurnAborted> {
-        self.invocation.check_remaining().map_err(TurnAborted::Failed)?;
+        self.invocation
+            .check_remaining()
+            .inspect_err(|_| self.clear_notice_mark())
+            .map_err(TurnAborted::Failed)?;
         let schema_input = self.invocation.schema.as_ref().map(|schema| schema.instruction(input));
         let input = schema_input.as_deref().unwrap_or(input);
         if let Some(payload) = self.pending_scheduled_workflow.take() {

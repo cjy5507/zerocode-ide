@@ -102,7 +102,7 @@ impl Invocation {
         } else if self.max_output_tokens.is_some_and(|max| self.used_output_tokens > max) {
             Some("invocation output-token budget exhausted".to_string())
         } else { None };
-        if let Some(failure) = failure { self.failure = Some(failure.clone()); self.blocked = Some(failure.clone()); return Err(failure); }
+        if let Some(failure) = failure { self.failure = Some(failure.clone()); return Err(failure); }
         Ok(())
     }
 }
