@@ -9548,6 +9548,26 @@ async function main() {
       `confirmed IDE handoff overwrite mismatch: ${JSON.stringify(acceptedHandoff)}`,
     );
 
+    // Both confirmations start from the same draft. Accepting the second must explain how to resend it.
+    const firstResult = "검색 결과 정렬";
+    const resendNotice = idePage.locator(".toast").filter({ hasText: /초안이 바뀌.*봇 대화에서 다시 보낼/ });
+    await idePage.evaluate((titles) => {
+      const event = "bots:handoff-task";
+      for (const title of titles) {
+        for (const listener of window.__LISTENERS__[event]) listener({ event, payload: { title } });
+      }
+    }, [firstResult, "검색 기록 삭제"]);
+    await idePage.click("#ask-yes");
+    expect((await idePage.inputValue("#wt-spec")) === firstResult, "the first queued handoff must replace the original draft");
+    expect(await resendNotice.isHidden(), "the first replacement must not show a resend notice");
+    await idePage.click("#ask-yes");
+    await idePage.locator("#ask-scrim").waitFor({ state: "hidden", timeout: slow(1500) });
+    expect((await idePage.inputValue("#wt-spec")) === firstResult, "the stale handoff must keep the first accepted draft");
+    expect(
+      await resendNotice.isVisible(),
+      "a stale handoff must explain that the draft changed and the result can be resent from Bots",
+    );
+
     // Stale confirmation when #wt-spec changes while askConfirm is open must be ignored
     await idePage.evaluate(() => {
       for (const listener of window.__LISTENERS__["bots:handoff-task"] ?? []) {

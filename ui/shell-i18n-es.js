@@ -8941,6 +8941,7 @@ registerI18nCatalog("es", {
     "bots.handoffReplaceBody": "Ya hay un borrador en Crear árbol de trabajo. ¿Reemplazarlo con el nuevo debate de Bots?",
     "bots.handoffReplaceConfirm": "Reemplazar borrador",
     "bots.handoffKeepDraft": "Mantener borrador",
+    "bots.handoffDraftChanged": "El borrador cambió, así que no se aplicó este resultado. Puedes volver a enviarlo desde la conversación de Bots.",
     "bots.handedOffToIde": "Enviar borrador de nuevo",
     "bots.handedOffToIdeNotice": "Borrador enviado al compositor del IDE: {{title}}",
     "bots.attachVault": "Ref. bóveda",

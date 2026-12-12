@@ -14256,7 +14256,11 @@ listen("bots:handoff-task", async (event) => {
       deny: t("bots.handoffKeepDraft", "기존 초안 유지"),
       cancel: false,
     });
-    if (generation !== worktreeFormGeneration || wtNewScrim.hidden || wtSpec.value !== existing) {
+    if (generation !== worktreeFormGeneration || wtNewScrim.hidden) return;
+    if (wtSpec.value !== existing) {
+      if (replace === true) {
+        toast(t("bots.handoffDraftChanged", "초안이 바뀌어 이번 결과를 적용하지 않았습니다. 봇 대화에서 다시 보낼 수 있습니다."));
+      }
       return;
     }
     if (replace !== true) {
