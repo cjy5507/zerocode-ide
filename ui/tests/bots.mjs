@@ -5627,17 +5627,25 @@ async function checkBots208Fixes(page, baseUrl) {
     await page.click("#btn-send");
     await stop.waitFor();
   };
+  const stopWorkingTurn = async (channel_id) => {
+    await page.evaluate((channel_id) => {
+      window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id, bot_id: "bot-research", mood: "working", live_text: "" });
+    }, channel_id);
+    await frames();
+    await stop.click();
+    await page.waitForFunction((id) => window.__TEST_STATE__.cancelCalls?.some((call) => call.channel_id === id && call.bot_id === "bot-research"), channel_id);
+    await frames();
+  };
   const checkStop = async (idleSource) => {
     await startHeldSend();
     expect(await stop.isEnabled(), "bots-208 #1: #btn-stop-turn must be clickable immediately on send startup before turn_streaming arrives");
-
-    await page.evaluate(() => {
-      window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-research", mood: "working", live_text: "" });
-    });
-    await frames();
-    await stop.click();
-    await page.waitForFunction(() => (window.__TEST_STATE__.cancelCalls?.length || 0) === 1);
-    await frames();
+    await stopWorkingTurn("ch-main");
+    if (idleSource === "other-room-idle") {
+      await page.evaluate(() => {
+        window.__TEST_STATE__.deltaListener({ kind: "bot_mood", channel_id: "ch-design", bot_id: "bot-research", mood: "idle" });
+      });
+      await frames();
+    }
     expect(await stop.isVisible() && await stop.isDisabled(), "bots-208 #1: #btn-stop-turn must remain disabled while backend is unwinding cancel");
     const moodDuringCancel = await page.locator('.bots-item[aria-current="true"] [data-mood]').getAttribute("data-mood");
     expect(moodDuringCancel === "working", `bots-208 #1: bot mood must not prematurely flip to idle before terminal delta, got ${moodDuringCancel}`);
@@ -5664,6 +5672,35 @@ async function checkBots208Fixes(page, baseUrl) {
   };
   await stageB2Case(page, baseUrl, "bots-208 #1: Stop is clickable during startup and waits for terminal delta to set idle", () => checkStop("turn_cancelled"));
   await stageB2Case(page, baseUrl, "bots-208 #1: Stop waits for the idle fallback when rejection comes first", () => checkStop("fallback"));
+  await stageB2Case(page, baseUrl, "bots-208 #1: another room's idle does not prevent the send's idle fallback", () => checkStop("other-room-idle"));
+  await stageB2Case(page, baseUrl, "bots-208 #1: late cancellation in main leaves the same bot stopping in design", async () => {
+    const mood = page.locator('[data-bot-id="bot-research"] [data-mood]');
+    const cancelled = async (channel_id) => {
+      await page.evaluate((channel_id) => {
+        window.__TEST_STATE__.deltaListener({ kind: "turn_cancelled", channel_id, bot_id: "bot-research", mood: "idle" });
+      }, channel_id);
+      await frames();
+    };
+    const expectStopping = async (when) => {
+      expect(await stop.isVisible() && await stop.isDisabled(), `bots-208 #1: design must show disabled Stop ${when}`);
+      expect(await mood.getAttribute("data-mood") === "working", `bots-208 #1: design must stay working ${when}`);
+    };
+    await startHeldSend();
+    await stopWorkingTurn("ch-main");
+    await cancelled("ch-main");
+    expect(await stop.isHidden(), "bots-208 #1: main's cancellation must hide Stop before its send rejects");
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"][aria-current="true"]').waitFor();
+    await stopWorkingTurn("ch-design");
+    await expectStopping("before main's send rejects");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject("turn_cancelled"));
+    await frames();
+    await expectStopping("after main's send rejects");
+    await cancelled("ch-main");
+    await expectStopping("after main's duplicate cancellation");
+    await cancelled("ch-design");
+    expect(await stop.isHidden() && await mood.getAttribute("data-mood") === "idle", "bots-208 #1: design's own cancellation must hide Stop and set idle");
+  });
   await stageB2Case(page, baseUrl, "bots-208 #1: Stop works again after a cancellation before streaming", async () => {
     await startHeldSend();
     await stop.click();

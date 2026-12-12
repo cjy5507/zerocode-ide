@@ -4197,6 +4197,12 @@
     return isBusyMood(mood) || mood === "waiting";
   }
 
+  // A new turn can move the bot, but a late end in another room cannot end that turn.
+  function matchesTurnChannel(botId, channelId) {
+    const owner = state.turnChannels.get(botId);
+    return !owner || !channelId || owner === channelId;
+  }
+
   function isBotRunningInChannel(bot, channelId) {
     if (!bot || !isTurnMood(botMood(bot))) return false;
     if (state.turnChannels.has(bot.id)) {
@@ -6290,7 +6296,10 @@
     }
     // Track ownership at receipt, even if the failed invoke settles before the next frame.
     if (delta.bot_id && (delta.mood || delta.kind === "turn_cancelled" || delta.kind === "turn_completed" || delta.kind === "turn_failed")) {
-      state.composerMoodOwners.delete(delta.bot_id);
+      const owner = state.composerMoodOwners.get(delta.bot_id);
+      if (owner && (isTurnMood(delta.mood) || !channelId || state.sendingTurns.get(channelId) === owner)) {
+        state.composerMoodOwners.delete(delta.bot_id);
+      }
     }
     const skipFailedStrip = recordSendingTurnReceipt(delta);
     // A queued turn can change the relay after an earlier IPC built its reply.
@@ -6401,20 +6410,16 @@
             state.cancelledStreams.delete(key);
           }
         }
-        if ((ev.channel_id ?? ev.message?.channel_id) === state.activeChannelId
+        const turnChannelId = ev.channel_id ?? ev.message?.channel_id;
+        if (turnChannelId === state.activeChannelId
           && (ev.mood || ev.approval || ev.kind === "turn_cancelled")) {
           standingChanged = true;
         }
-        if (ev.bot_id && ev.mood) {
+        if (ev.bot_id && isTurnMood(ev.mood)) {
           state.moods[ev.bot_id] = ev.mood;
-          if (isTurnMood(ev.mood)) {
-            if (ev.channel_id) state.turnChannels.set(ev.bot_id, ev.channel_id);
-          } else {
-            state.turnChannels.delete(ev.bot_id);
-            state.stoppingBots.delete(ev.bot_id);
-          }
-        } else if (ev.kind === "turn_cancelled" && ev.bot_id) {
-          state.moods[ev.bot_id] = "idle";
+          if (ev.channel_id) state.turnChannels.set(ev.bot_id, ev.channel_id);
+        } else if (ev.bot_id && (ev.mood || ev.kind === "turn_cancelled") && matchesTurnChannel(ev.bot_id, turnChannelId)) {
+          state.moods[ev.bot_id] = ev.mood || "idle";
           state.turnChannels.delete(ev.bot_id);
           state.stoppingBots.delete(ev.bot_id);
         }
@@ -6510,7 +6515,8 @@
         if (atRest || ev.kind === "turn_completed" || ev.kind === "turn_cancelled" || ev.kind === "turn_failed" || ev.kind === "peer_reply" || ev.kind === "routine_completed" || ev.kind === "take_control") {
           const botId = ev.kind === "turn_cancelled" ? ev.bot_id : ev.message?.sender_id ?? ev.bot_id;
           const channelId = ev.message?.channel_id ?? ev.channel_id ?? state.activeChannelId;
-          if (botId && (ev.kind === "turn_cancelled" || ev.kind === "turn_completed" || ev.kind === "turn_failed" || (atRest && !isTurnMood(ev.mood)))) {
+          if (botId && matchesTurnChannel(botId, turnChannelId)
+            && (ev.kind === "turn_cancelled" || ev.kind === "turn_completed" || ev.kind === "turn_failed" || (atRest && !isTurnMood(ev.mood)))) {
             state.stoppingBots.delete(botId);
           }
           if (ev.kind === "turn_completed" && channelId) {
@@ -6995,8 +7001,8 @@
           handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: bot.id, mood: "idle" });
         }
         if (isTurnCancelled(err)) {
-          // A running bot clears Stop with its idle frame. Before streaming, that frame may never come.
-          if (!isBotRunningInChannel(bot, targetChannelId)) state.stoppingBots.delete(bot.id);
+          // Stop belongs to the bot, which may already be running in another room. Before streaming there may be no idle frame.
+          if (!isTurnMood(botMood(bot))) state.stoppingBots.delete(bot.id);
           state.cancelledStreams.add(streamKey(targetChannelId, bot.id));
           if (state.activeChannelId === targetChannelId) dom.compileInfo.textContent = turnStoppedNote(bot);
           clearBotStream(targetChannelId, bot.id, turnStoppedNote(bot));
