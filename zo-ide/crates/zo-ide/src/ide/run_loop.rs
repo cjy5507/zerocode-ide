@@ -282,6 +282,7 @@ fn dismiss_closed_tty_prompt<W: Write>(
     prompt: PendingPrompt,
     prompt_id: Option<u64>,
     renderer: &mut Renderer<W>,
+    retire: impl FnOnce(Option<u64>, ResolvedBy),
 ) {
     let message = match &prompt {
         PendingPrompt::Permission(inner) => {
@@ -296,10 +297,76 @@ fn dismiss_closed_tty_prompt<W: Write>(
         }
     };
     prompt.dismiss();
-    events::retire_prompt(prompt_id, ResolvedBy::Dismissed);
+    retire(prompt_id, ResolvedBy::Dismissed);
     note(renderer, &message);
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TurnPromptPolicy {
+    unattended: bool,
+    autonomous: bool,
+    permission_mode: core_types::PermissionMode,
+}
+
+struct TurnLoopState {
+    pending: Option<PendingPrompt>,
+    pending_id: Option<u64>,
+    exit_after: bool,
+    input_open: bool,
+}
+
+impl TurnLoopState {
+    fn new() -> Self {
+        Self {
+            pending: None,
+            pending_id: None,
+            exit_after: false,
+            input_open: true,
+        }
+    }
+
+    fn waiting(&self) -> Option<(u64, PromptKind)> {
+        self.pending.as_ref().zip(self.pending_id).map(|(prompt, id)| {
+            let kind = match prompt {
+                PendingPrompt::Permission(_) => PromptKind::Permission,
+                PendingPrompt::Question(_) => PromptKind::Question,
+            };
+            (id, kind)
+        })
+    }
+}
+
+fn settle_or_park_prompt_with_retire<W: Write>(
+    prompt: PendingPrompt,
+    prompt_id: Option<u64>,
+    policy: TurnPromptPolicy,
+    input_open: bool,
+    renderer: &mut Renderer<W>,
+    retire: impl FnOnce(Option<u64>, ResolvedBy),
+) -> (Option<PendingPrompt>, Option<u64>) {
+    if policy.unattended && (!input_open || prompt.only_a_person_may_answer()) {
+        // Nobody will type an answer: decide now, note it,
+        // and let the turn continue. A prompt only a person
+        // may answer is decided — refused — while the pipe is
+        // still open too: a line a program writes into it is
+        // no person's answer (t-105031).
+        let parked = decide_unattended(prompt, policy.permission_mode, renderer);
+        let parked_id = if parked.is_some() {
+            prompt_id
+        } else {
+            retire(prompt_id, ResolvedBy::Pane);
+            None
+        };
+        (parked, parked_id)
+    } else if input_open {
+        (Some(prompt), prompt_id)
+    } else {
+        dismiss_closed_tty_prompt(prompt, prompt_id, renderer, retire);
+        (None, None)
+    }
+}
+
+#[cfg(test)]
 fn settle_or_park_prompt<W: Write>(
     prompt: PendingPrompt,
     prompt_id: Option<u64>,
@@ -308,26 +375,18 @@ fn settle_or_park_prompt<W: Write>(
     permission_mode: core_types::PermissionMode,
     renderer: &mut Renderer<W>,
 ) -> (Option<PendingPrompt>, Option<u64>) {
-    if unattended && (!input_open || prompt.only_a_person_may_answer()) {
-        // Nobody will type an answer: decide now, note it,
-        // and let the turn continue. A prompt only a person
-        // may answer is decided — refused — while the pipe is
-        // still open too: a line a program writes into it is
-        // no person's answer (t-105031).
-        let parked = decide_unattended(prompt, permission_mode, renderer);
-        let parked_id = if parked.is_some() {
-            prompt_id
-        } else {
-            events::retire_prompt(prompt_id, ResolvedBy::Pane);
-            None
-        };
-        (parked, parked_id)
-    } else if input_open {
-        (Some(prompt), prompt_id)
-    } else {
-        dismiss_closed_tty_prompt(prompt, prompt_id, renderer);
-        (None, None)
-    }
+    settle_or_park_prompt_with_retire(
+        prompt,
+        prompt_id,
+        TurnPromptPolicy {
+            unattended,
+            autonomous: false,
+            permission_mode,
+        },
+        input_open,
+        renderer,
+        events::retire_prompt,
+    )
 }
 
 /// 이번 실행의 렌더 옵션.
@@ -1174,20 +1233,100 @@ fn allow_continue(continue_reading: Option<ContinueReading>) {
     }
 }
 
+trait TurnLoopHooks {
+    fn observe_block(&mut self, block: &RenderBlock);
+    fn publish_block(&mut self, block: &RenderBlock) -> Option<u64>;
+    fn retire_prompt(&mut self, prompt_id: Option<u64>, by: ResolvedBy);
+    fn steer(&mut self, text: String) -> bool;
+    fn cancel_turn(&mut self);
+}
+
+struct LiveTurnHooks<'a, 'channel> {
+    turn_scaffold: &'a TurnScaffold<'channel>,
+    reporter: Option<&'a HookReporter>,
+    registry: &'a tools::AgentRegistry,
+    session_id: &'a str,
+    tool_names: &'a mut std::collections::HashMap<String, ToolMemo>,
+    last_assistant: &'a mut String,
+}
+
+impl TurnLoopHooks for LiveTurnHooks<'_, '_> {
+    fn observe_block(&mut self, block: &RenderBlock) {
+        observe_for_reporter(
+            self.reporter,
+            self.registry,
+            block,
+            self.session_id,
+            self.tool_names,
+            self.last_assistant,
+        );
+    }
+
+    fn publish_block(&mut self, block: &RenderBlock) -> Option<u64> {
+        self.turn_scaffold.publish(block)
+    }
+
+    fn retire_prompt(&mut self, prompt_id: Option<u64>, by: ResolvedBy) {
+        events::retire_prompt(prompt_id, by);
+    }
+
+    fn steer(&mut self, text: String) -> bool {
+        self.turn_scaffold.steer(text)
+    }
+
+    fn cancel_turn(&mut self) {
+        self.turn_scaffold.cancel_turn();
+    }
+}
+
+enum TurnEvent<R> {
+    TurnDone(Box<R>),
+    Interrupt,
+    Block(Box<RenderBlock>),
+    IdeAnswer(events::Answer),
+    IdeCommand(Command),
+    Input(Option<InputEvent>),
+}
+
+async fn next_turn_event<R, T, C>(
+    turn: &mut T,
+    ctrl_c: C,
+    block_rx: &mut mpsc::Receiver<RenderBlock>,
+    input_rx: &mut mpsc::Receiver<InputEvent>,
+    ide: Option<&events::EventsChannel>,
+    state: &TurnLoopState,
+) -> TurnEvent<R>
+where
+    T: std::future::Future<Output = R> + Unpin,
+    C: std::future::Future<Output = ()>,
+{
+    let input_open = state.input_open;
+    let waiting = state.waiting();
+    tokio::select! {
+        biased;
+        result = turn => TurnEvent::TurnDone(Box::new(result)),
+        () = ctrl_c => TurnEvent::Interrupt,
+        Some(block) = block_rx.recv() => TurnEvent::Block(Box::new(block)),
+        Some(answer) = events::wait_answer(ide, waiting) => TurnEvent::IdeAnswer(answer),
+        command = events::next_command(ide) => TurnEvent::IdeCommand(command),
+        event = input_rx.recv(), if input_open => TurnEvent::Input(event),
+    }
+}
+
 /// 턴 진행 중 도착한 stdin 제출 하나를 처리하고, 턴 종료 뒤 세션을 끝내야
 /// 하면 `true` 를 돌려준다.
-fn handle_turn_submission<W: Write>(
+fn handle_turn_submission_with_hooks<W: Write, H: TurnLoopHooks>(
     line: String,
     continue_reading: Option<ContinueReading>,
     pending: &mut Option<PendingPrompt>,
     pending_id: &mut Option<u64>,
     renderer: &mut Renderer<W>,
-    steer: impl FnOnce(String) -> bool,
+    hooks: &mut H,
 ) -> bool {
     let trimmed = line.trim();
     if let Some(prompt) = pending.take() {
         match prompt.answer(&line) {
-            None => events::retire_prompt(pending_id.take(), ResolvedBy::Pane),
+            None => hooks.retire_prompt(pending_id.take(), ResolvedBy::Pane),
             Some(prompt) => {
                 note(renderer, &prompt.hint());
                 *pending = Some(prompt);
@@ -1204,11 +1343,173 @@ fn handle_turn_submission<W: Write>(
         false
     } else {
         allow_continue(continue_reading);
-        if steer(line) {
+        if hooks.steer(line) {
             note(renderer, "↳ steer queued");
         }
         false
     }
+}
+
+#[cfg(test)]
+fn handle_turn_submission<W: Write>(
+    line: String,
+    continue_reading: Option<ContinueReading>,
+    pending: &mut Option<PendingPrompt>,
+    pending_id: &mut Option<u64>,
+    renderer: &mut Renderer<W>,
+    steer: impl FnOnce(String) -> bool,
+) -> bool {
+    struct TestSteerHooks<F>(Option<F>);
+
+    impl<F: FnOnce(String) -> bool> TurnLoopHooks for TestSteerHooks<F> {
+        fn observe_block(&mut self, _block: &RenderBlock) {}
+
+        fn publish_block(&mut self, _block: &RenderBlock) -> Option<u64> {
+            None
+        }
+
+        fn retire_prompt(&mut self, prompt_id: Option<u64>, by: ResolvedBy) {
+            events::retire_prompt(prompt_id, by);
+        }
+
+        fn steer(&mut self, text: String) -> bool {
+            self.0.take().is_some_and(|f| f(text))
+        }
+
+        fn cancel_turn(&mut self) {}
+    }
+
+    let mut hooks = TestSteerHooks(Some(steer));
+    handle_turn_submission_with_hooks(
+        line,
+        continue_reading,
+        pending,
+        pending_id,
+        renderer,
+        &mut hooks,
+    )
+}
+
+fn handle_turn_input_event<W: Write, H: TurnLoopHooks>(
+    event: Option<InputEvent>,
+    state: &mut TurnLoopState,
+    policy: TurnPromptPolicy,
+    renderer: &mut Renderer<W>,
+    hooks: &mut H,
+) {
+    match event {
+        Some(InputEvent::Submit {
+            text: line,
+            continue_reading,
+        }) => {
+            if handle_turn_submission_with_hooks(
+                line,
+                continue_reading,
+                &mut state.pending,
+                &mut state.pending_id,
+                renderer,
+                hooks,
+            ) {
+                state.exit_after = true;
+                state.input_open = false;
+            }
+        }
+        Some(InputEvent::Eof) | None => {
+            // stdin 이 끝났다고 답을 버리지 않는다 — 턴은 끝까지, 그 뒤 종료.
+            state.input_open = false;
+            if !policy.autonomous {
+                state.exit_after = true;
+            }
+            // A prompt already parked can no longer be answered by a
+            // person; policy answers it so the turn does not hang.
+            if let Some(prompt) = state.pending.take() {
+                (state.pending, state.pending_id) = settle_or_park_prompt_with_retire(
+                    prompt,
+                    state.pending_id.take(),
+                    policy,
+                    state.input_open,
+                    renderer,
+                    |id, by| hooks.retire_prompt(id, by),
+                );
+            }
+        }
+    }
+}
+
+fn drain_ready_input_before_prompt<W: Write, H: TurnLoopHooks>(
+    input_rx: &mut mpsc::Receiver<InputEvent>,
+    state: &mut TurnLoopState,
+    policy: TurnPromptPolicy,
+    renderer: &mut Renderer<W>,
+    hooks: &mut H,
+) {
+    if state.pending.is_some() || !state.input_open {
+        return;
+    }
+    // Drain only what is already queued when a new prompt arrives (plus one
+    // probe for closure) so an earlier `/exit`, EOF, or ordinary steer line is
+    // handled before the prompt parks without letting input starve rendering.
+    let mut remaining = input_rx.len().saturating_add(1);
+    while state.input_open && state.pending.is_none() && remaining > 0 {
+        remaining -= 1;
+        match input_rx.try_recv() {
+            Ok(event) => {
+                handle_turn_input_event(Some(event), state, policy, renderer, hooks);
+            }
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                handle_turn_input_event(None, state, policy, renderer, hooks);
+                break;
+            }
+            Err(mpsc::error::TryRecvError::Empty) => break,
+        }
+    }
+}
+
+fn handle_turn_block<W: Write, H: TurnLoopHooks>(
+    block: RenderBlock,
+    input_rx: &mut mpsc::Receiver<InputEvent>,
+    state: &mut TurnLoopState,
+    policy: TurnPromptPolicy,
+    renderer: &mut Renderer<W>,
+    hooks: &mut H,
+) -> Option<PromptKind> {
+    let is_permission = matches!(&block, RenderBlock::PermissionPrompt(_));
+    let is_question = matches!(&block, RenderBlock::UserQuestionPrompt(_));
+    if is_permission || is_question {
+        drain_ready_input_before_prompt(input_rx, state, policy, renderer, hooks);
+    }
+    hooks.observe_block(&block);
+    let published = hooks.publish_block(&block);
+    let Some(prompt) = renderer.push(block) else {
+        return None;
+    };
+    if policy.autonomous && (is_permission || is_question) {
+        prompt.dismiss();
+        hooks.retire_prompt(published, ResolvedBy::Dismissed);
+        hooks.cancel_turn();
+        note(
+            renderer,
+            if is_permission {
+                "autonomous turn stopped: approval requires a person"
+            } else {
+                "autonomous turn stopped: a question requires a person"
+            },
+        );
+        return Some(if is_permission {
+            PromptKind::Permission
+        } else {
+            PromptKind::Question
+        });
+    }
+    (state.pending, state.pending_id) = settle_or_park_prompt_with_retire(
+        prompt,
+        published,
+        policy,
+        state.input_open,
+        renderer,
+        |id, by| hooks.retire_prompt(id, by),
+    );
+    None
 }
 
 /// 턴 하나: 권한 펌프·질문 채널을 렌더 채널에 물리고, 블록을 그리면서 stdin 도
@@ -1259,89 +1560,72 @@ async fn run_one_turn<W: Write>(
     let permission_mode = session.permission_mode;
     let mut turn = Box::pin(turn_scaffold.launch().drive(session, input));
 
-    let mut pending: Option<PendingPrompt> = None;
-    // 채널에 등록된 프롬프트 id — 패인과 IDE 모달이 같은 id 를 본다.
-    let mut pending_id: Option<u64> = None;
-    let mut exit_after = false;
-    let mut input_open = true;
     // stdin that is not a terminal has no person behind it: a pipe hands over
     // its lines and closes, and a prompt parked after that would wait forever.
-    let unattended = !tools::stdin_is_terminal();
+    let policy = TurnPromptPolicy {
+        unattended: !tools::stdin_is_terminal(),
+        autonomous: autonomous.is_some(),
+        permission_mode,
+    };
+    let mut state = TurnLoopState::new();
     let mut permission_blocked = false;
     let mut question_blocked = false;
     let outcome = loop {
-        // select! 의 팔이 `pending` 을 빌리지 않도록, 기다릴 프롬프트는 Copy 값으로 뽑는다.
-        let waiting = pending.as_ref().zip(pending_id).map(|(prompt, id)| {
-            let kind = match prompt {
-                PendingPrompt::Permission(_) => PromptKind::Permission,
-                PendingPrompt::Question(_) => PromptKind::Question,
-            };
-            (id, kind)
-        });
-        tokio::select! {
-            biased;
-            result = &mut turn => break result,
-            () = ctrl_c.wait() => {
-                if let Some(prompt) = pending.take() {
+        match next_turn_event(
+            &mut turn,
+            ctrl_c.wait(),
+            &mut block_rx,
+            input_rx,
+            turn_scaffold.ide,
+            &state,
+        )
+        .await
+        {
+            TurnEvent::TurnDone(result) => break *result,
+            TurnEvent::Interrupt => {
+                if let Some(prompt) = state.pending.take() {
                     prompt.dismiss();
                 }
                 turn_scaffold.cancel_turn();
             }
-            Some(block) = block_rx.recv() => {
-                let is_permission = matches!(&block, RenderBlock::PermissionPrompt(_));
-                let is_question = matches!(&block, RenderBlock::UserQuestionPrompt(_));
-                observe_for_reporter(
-            reporter,
-            &registry,
-            &block,
-            &session_id,
-            &mut tool_names,
-            &mut last_assistant,
-        );
-                let published = turn_scaffold.publish(&block);
-                if let Some(prompt) = renderer.push(block) {
-                    if autonomous.is_some() && (is_permission || is_question) {
-                        permission_blocked |= is_permission;
-                        question_blocked |= is_question;
-                        prompt.dismiss();
-                        events::retire_prompt(published, ResolvedBy::Dismissed);
-                        turn_scaffold.cancel_turn();
-                        note(
-                            renderer,
-                            if is_permission {
-                                "autonomous turn stopped: approval requires a person"
-                            } else {
-                                "autonomous turn stopped: a question requires a person"
-                            },
-                        );
-                    } else {
-                        (pending, pending_id) = settle_or_park_prompt(
-                            prompt,
-                            published,
-                            unattended,
-                            input_open,
-                            permission_mode,
-                            renderer,
-                        );
-                    }
+            TurnEvent::Block(block) => {
+                let mut hooks = LiveTurnHooks {
+                    turn_scaffold: &turn_scaffold,
+                    reporter,
+                    registry: &registry,
+                    session_id: &session_id,
+                    tool_names: &mut tool_names,
+                    last_assistant: &mut last_assistant,
+                };
+                match handle_turn_block(
+                    *block,
+                    input_rx,
+                    &mut state,
+                    policy,
+                    renderer,
+                    &mut hooks,
+                ) {
+                    Some(PromptKind::Permission) => permission_blocked = true,
+                    Some(PromptKind::Question) => question_blocked = true,
+                    None => {}
                 }
             }
-            Some(answer) = events::wait_answer(turn_scaffold.ide, waiting) => {
+            TurnEvent::IdeAnswer(answer) => {
                 // IDE 모달이 먼저 답했다 — 패인의 프롬프트를 그 답으로 닫는다.
-                if let Some(prompt) = pending.take() {
+                if let Some(prompt) = state.pending.take() {
                     let resolved = events::resolve_pending(prompt, &answer);
                     events::retire_prompt(
-                        pending_id.take(),
+                        state.pending_id.take(),
                         if resolved { ResolvedBy::Ide } else { ResolvedBy::Dismissed },
                     );
                 }
             }
-            command = events::next_command(turn_scaffold.ide) => match command {
+            TurnEvent::IdeCommand(command) => match command {
                 // A `Close` is a stop here: the plain front-end is never a
                 // teammate pane (a teammate is interactive by construction),
                 // so the server refuses the method before it could arrive.
                 Command::CancelTurn { .. } | Command::Close { .. } => {
-                    if let Some(prompt) = pending.take() {
+                    if let Some(prompt) = state.pending.take() {
                         prompt.dismiss();
                     }
                     turn_scaffold.cancel_turn();
@@ -1357,51 +1641,27 @@ async fn run_one_turn<W: Write>(
                 }
                 // This front-end draws no run list to open (t-167212).
                 Command::OpenRun { .. } => {}
-                Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
-                    Command::AccountSwitch { label } => {
+                Command::ConversationAction { ticket, .. } => {
+                    crate::ide::events::refuse_conversation_action(ticket);
+                }
+                Command::AccountSwitch { label } => {
                     note(
                         renderer,
                         &crate::status_format::account_switch_notice(&label),
                     );
                 }
             },
-            event = input_rx.recv(), if input_open => match event {
-                Some(InputEvent::Submit {
-                    text: line,
-                    continue_reading,
-                }) => {
-                    if handle_turn_submission(
-                        line,
-                        continue_reading,
-                        &mut pending,
-                        &mut pending_id,
-                        renderer,
-                        |steer| turn_scaffold.steer(steer),
-                    ) {
-                        exit_after = true;
-                        input_open = false;
-                    }
-                }
-                Some(InputEvent::Eof) | None => {
-                    // stdin 이 끝났다고 답을 버리지 않는다 — 턴은 끝까지, 그 뒤 종료.
-                    input_open = false;
-                    if autonomous.is_none() {
-                        exit_after = true;
-                    }
-                    // A prompt already parked can no longer be answered by a
-                    // person; policy answers it so the turn does not hang.
-                    if let Some(prompt) = pending.take() {
-                        (pending, pending_id) = settle_or_park_prompt(
-                            prompt,
-                            pending_id.take(),
-                            unattended,
-                            input_open,
-                            permission_mode,
-                            renderer,
-                        );
-                    }
-                }
-            },
+            TurnEvent::Input(event) => {
+                let mut hooks = LiveTurnHooks {
+                    turn_scaffold: &turn_scaffold,
+                    reporter,
+                    registry: &registry,
+                    session_id: &session_id,
+                    tool_names: &mut tool_names,
+                    last_assistant: &mut last_assistant,
+                };
+                handle_turn_input_event(event, &mut state, policy, renderer, &mut hooks);
+            }
         }
     };
     // The boxed future borrows `session`; destroy it before restoring the
@@ -1423,7 +1683,7 @@ async fn run_one_turn<W: Write>(
             prompt.dismiss();
         }
     });
-    if let Some(prompt) = pending.take() {
+    if let Some(prompt) = state.pending.take() {
         prompt.dismiss();
     }
     renderer.finish_turn();
@@ -1458,7 +1718,7 @@ async fn run_one_turn<W: Write>(
     if let Some(saved) = saved_permission {
         session.finish_autonomous_turn(saved);
     }
-    let exit = if exit_after {
+    let exit = if state.exit_after {
         TurnExit::ExitAfter
     } else {
         TurnExit::Continue
@@ -2823,5 +3083,480 @@ mod tests {
             pipe_notes.contains("unattended: a question had nobody to answer it"),
             "{pipe_notes}"
         );
+    }
+
+    #[derive(Default)]
+    struct RecordingTurnHooks {
+        next_prompt_id: u64,
+        steered: Vec<String>,
+        retired: Vec<(u64, super::ResolvedBy)>,
+        cancelled: bool,
+    }
+
+    impl super::TurnLoopHooks for RecordingTurnHooks {
+        fn observe_block(&mut self, _block: &runtime::message_stream::RenderBlock) {}
+
+        fn publish_block(&mut self, block: &runtime::message_stream::RenderBlock) -> Option<u64> {
+            if matches!(
+                block,
+                runtime::message_stream::RenderBlock::PermissionPrompt(_)
+                    | runtime::message_stream::RenderBlock::UserQuestionPrompt(_)
+            ) {
+                self.next_prompt_id += 1;
+                Some(self.next_prompt_id)
+            } else {
+                None
+            }
+        }
+
+        fn retire_prompt(&mut self, prompt_id: Option<u64>, by: super::ResolvedBy) {
+            if let Some(id) = prompt_id {
+                self.retired.push((id, by));
+            }
+        }
+
+        fn steer(&mut self, text: String) -> bool {
+            self.steered.push(text);
+            true
+        }
+
+        fn cancel_turn(&mut self) {
+            self.cancelled = true;
+        }
+    }
+
+    fn prompt_to_block(prompt: super::PendingPrompt) -> runtime::message_stream::RenderBlock {
+        match prompt {
+            super::PendingPrompt::Permission(inner) => {
+                runtime::message_stream::RenderBlock::PermissionPrompt(inner)
+            }
+            super::PendingPrompt::Question(inner) => {
+                runtime::message_stream::RenderBlock::UserQuestionPrompt(inner)
+            }
+        }
+    }
+
+    async fn step_ready_block<W: std::io::Write>(
+        block_rx: &mut mpsc::Receiver<runtime::message_stream::RenderBlock>,
+        input_rx: &mut mpsc::Receiver<super::InputEvent>,
+        state: &mut super::TurnLoopState,
+        policy: super::TurnPromptPolicy,
+        renderer: &mut super::Renderer<W>,
+        hooks: &mut RecordingTurnHooks,
+    ) {
+        let mut turn = std::future::pending::<()>();
+        match super::next_turn_event(
+            &mut turn,
+            std::future::pending(),
+            block_rx,
+            input_rx,
+            None,
+            state,
+        )
+        .await
+        {
+            super::TurnEvent::Block(block) => {
+                assert!(super::handle_turn_block(
+                    *block,
+                    input_rx,
+                    state,
+                    policy,
+                    renderer,
+                    hooks,
+                )
+                .is_none());
+            }
+            _ => panic!("expected ready block event"),
+        }
+    }
+
+    async fn step_ready_input<W: std::io::Write>(
+        block_rx: &mut mpsc::Receiver<runtime::message_stream::RenderBlock>,
+        input_rx: &mut mpsc::Receiver<super::InputEvent>,
+        state: &mut super::TurnLoopState,
+        policy: super::TurnPromptPolicy,
+        renderer: &mut super::Renderer<W>,
+        hooks: &mut RecordingTurnHooks,
+    ) {
+        let mut turn = std::future::pending::<()>();
+        match super::next_turn_event(
+            &mut turn,
+            std::future::pending(),
+            block_rx,
+            input_rx,
+            None,
+            state,
+        )
+        .await
+        {
+            super::TurnEvent::Input(event) => {
+                super::handle_turn_input_event(event, state, policy, renderer, hooks);
+            }
+            _ => panic!("expected ready input event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_loop_drains_ready_exit_before_ready_permission_prompt() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = super::TurnPromptPolicy {
+            unattended: false,
+            autonomous: false,
+            permission_mode: core_types::PermissionMode::WorkspaceWrite,
+        };
+        let mut out = Vec::new();
+        let mut renderer = super::Renderer::new(
+            &mut out,
+            super::RenderOptions {
+                color: false,
+                ..super::RenderOptions::default()
+            },
+        );
+        let (block_tx, mut block_rx) = mpsc::channel(4);
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+        let (gate, mut continue_rx) = super::ContinueReading::pair();
+        block_tx
+            .send(prompt_to_block(perm_prompt))
+            .await
+            .expect("queue permission prompt");
+        input_tx
+            .send(super::InputEvent::Submit {
+                text: "/exit".to_string(),
+                continue_reading: Some(gate),
+            })
+            .await
+            .expect("queue /exit");
+
+        let mut state = super::TurnLoopState::new();
+        let mut hooks = RecordingTurnHooks::default();
+        step_ready_block(
+            &mut block_rx,
+            &mut input_rx,
+            &mut state,
+            policy,
+            &mut renderer,
+            &mut hooks,
+        )
+        .await;
+        assert!(state.exit_after);
+        assert!(!state.input_open);
+        assert!(state.pending.is_none() && state.pending_id.is_none());
+        assert_eq!(continue_rx.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+        assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Dismissed)]);
+        assert!(hooks.steered.is_empty());
+        assert!(!hooks.cancelled);
+    }
+
+    #[tokio::test]
+    async fn turn_loop_drains_ready_exit_and_eof_before_ready_question_and_permission() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = super::TurnPromptPolicy {
+            unattended: false,
+            autonomous: false,
+            permission_mode: core_types::PermissionMode::WorkspaceWrite,
+        };
+        let opts = super::RenderOptions {
+            color: false,
+            ..super::RenderOptions::default()
+        };
+
+        let mut question_buf = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut question_buf, opts.clone());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let (question_prompt, mut question_rx) = test_question_prompt();
+            let (gate, mut continue_rx) = super::ContinueReading::pair();
+            block_tx
+                .send(prompt_to_block(question_prompt))
+                .await
+                .expect("queue question prompt");
+            input_tx
+                .send(super::InputEvent::Submit {
+                    text: "/exit".to_string(),
+                    continue_reading: Some(gate),
+                })
+                .await
+                .expect("queue /exit");
+
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            step_ready_block(
+                &mut block_rx,
+                &mut input_rx,
+                &mut state,
+                policy,
+                &mut renderer,
+                &mut hooks,
+            )
+            .await;
+            assert!(state.exit_after && !state.input_open);
+            assert!(state.pending.is_none() && state.pending_id.is_none());
+            assert_eq!(continue_rx.try_recv(), Err(TryRecvError::Closed));
+            assert_eq!(question_rx.try_recv(), Err(TryRecvError::Closed));
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Dismissed)]);
+        }
+
+        let mut eof_buf = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut eof_buf, opts);
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            block_tx
+                .send(prompt_to_block(perm_prompt))
+                .await
+                .expect("queue permission prompt");
+            input_tx
+                .send(super::InputEvent::Eof)
+                .await
+                .expect("queue EOF");
+
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            step_ready_block(
+                &mut block_rx,
+                &mut input_rx,
+                &mut state,
+                policy,
+                &mut renderer,
+                &mut hooks,
+            )
+            .await;
+            assert!(state.exit_after && !state.input_open);
+            assert!(state.pending.is_none());
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Dismissed)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_loop_keeps_exit_as_question_answer_when_modal_opened_first() {
+        let policy = super::TurnPromptPolicy {
+            unattended: false,
+            autonomous: false,
+            permission_mode: core_types::PermissionMode::WorkspaceWrite,
+        };
+        let mut out = Vec::new();
+        let mut renderer = super::Renderer::new(
+            &mut out,
+            super::RenderOptions {
+                color: false,
+                ..super::RenderOptions::default()
+            },
+        );
+        let (block_tx, mut block_rx) = mpsc::channel(4);
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        let (question_prompt, mut question_rx) = test_question_prompt();
+        block_tx
+            .send(prompt_to_block(question_prompt))
+            .await
+            .expect("queue question prompt");
+
+        let mut state = super::TurnLoopState::new();
+        let mut hooks = RecordingTurnHooks::default();
+        step_ready_block(
+            &mut block_rx,
+            &mut input_rx,
+            &mut state,
+            policy,
+            &mut renderer,
+            &mut hooks,
+        )
+        .await;
+        assert!(state.pending.is_some());
+        assert_eq!(state.pending_id, Some(1));
+        assert!(hooks.retired.is_empty());
+
+        let (gate, mut continue_rx) = super::ContinueReading::pair();
+        input_tx
+            .send(super::InputEvent::Submit {
+                text: "/exit".to_string(),
+                continue_reading: Some(gate),
+            })
+            .await
+            .expect("queue /exit answer");
+        step_ready_input(
+            &mut block_rx,
+            &mut input_rx,
+            &mut state,
+            policy,
+            &mut renderer,
+            &mut hooks,
+        )
+        .await;
+        assert!(!state.exit_after && state.input_open);
+        assert!(state.pending.is_none() && state.pending_id.is_none());
+        assert_eq!(question_rx.try_recv(), Ok(vec!["/exit".to_string()]));
+        assert_eq!(continue_rx.try_recv(), Ok(()));
+        assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+    }
+
+    #[tokio::test]
+    async fn turn_loop_steers_stale_input_before_new_approval_without_starving_screen() {
+        use runtime::message_stream::{BlockId, PermissionDecision, RenderBlock};
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = super::TurnPromptPolicy {
+            unattended: false,
+            autonomous: false,
+            permission_mode: core_types::PermissionMode::WorkspaceWrite,
+        };
+        let mut out = Vec::new();
+        let mut renderer = super::Renderer::new(
+            &mut out,
+            super::RenderOptions {
+                color: false,
+                ..super::RenderOptions::default()
+            },
+        );
+        let (block_tx, mut block_rx) = mpsc::channel(4);
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        block_tx
+            .send(RenderBlock::TextDelta {
+                id: BlockId(1),
+                text: "streamed".to_string(),
+                done: false,
+            })
+            .await
+            .expect("queue text delta");
+        input_tx
+            .send(super::InputEvent::submit("o".to_string()))
+            .await
+            .expect("queue earlier ordinary line");
+
+        let mut state = super::TurnLoopState::new();
+        let mut hooks = RecordingTurnHooks::default();
+        step_ready_block(
+            &mut block_rx,
+            &mut input_rx,
+            &mut state,
+            policy,
+            &mut renderer,
+            &mut hooks,
+        )
+        .await;
+        assert!(hooks.steered.is_empty());
+
+        let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+        block_tx
+            .send(prompt_to_block(perm_prompt))
+            .await
+            .expect("queue permission prompt");
+        step_ready_block(
+            &mut block_rx,
+            &mut input_rx,
+            &mut state,
+            policy,
+            &mut renderer,
+            &mut hooks,
+        )
+        .await;
+        assert_eq!(hooks.steered, vec!["o".to_string()]);
+        assert!(state.pending.is_some());
+        assert_eq!(perm_rx.try_recv(), Err(TryRecvError::Empty));
+        assert!(hooks.retired.is_empty());
+
+        input_tx
+            .send(super::InputEvent::submit("n".to_string()))
+            .await
+            .expect("queue explicit deny");
+        step_ready_input(
+            &mut block_rx,
+            &mut input_rx,
+            &mut state,
+            policy,
+            &mut renderer,
+            &mut hooks,
+        )
+        .await;
+        assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+        assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+    }
+
+    #[tokio::test]
+    async fn turn_loop_preserves_completion_ctrl_c_priority_and_unattended_pipe_policy() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let (block_tx, mut block_rx) = mpsc::channel(4);
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+        let (gate, mut continue_rx) = super::ContinueReading::pair();
+        block_tx
+            .send(prompt_to_block(perm_prompt))
+            .await
+            .expect("queue permission prompt");
+        input_tx
+            .send(super::InputEvent::Submit {
+                text: "/exit".to_string(),
+                continue_reading: Some(gate),
+            })
+            .await
+            .expect("queue /exit");
+
+        let mut state = super::TurnLoopState::new();
+        let mut ready_turn = std::future::ready(7_u8);
+        assert!(matches!(
+            super::next_turn_event(
+                &mut ready_turn,
+                std::future::ready(()),
+                &mut block_rx,
+                &mut input_rx,
+                None,
+                &state,
+            )
+            .await,
+            super::TurnEvent::TurnDone(value) if *value == 7
+        ));
+
+        let mut pending_turn = std::future::pending::<()>();
+        assert!(matches!(
+            super::next_turn_event(
+                &mut pending_turn,
+                std::future::ready(()),
+                &mut block_rx,
+                &mut input_rx,
+                None,
+                &state,
+            )
+            .await,
+            super::TurnEvent::Interrupt
+        ));
+
+        let pipe_policy = super::TurnPromptPolicy {
+            unattended: true,
+            autonomous: false,
+            permission_mode: core_types::PermissionMode::WorkspaceWrite,
+        };
+        let mut out = Vec::new();
+        let mut renderer = super::Renderer::new(
+            &mut out,
+            super::RenderOptions {
+                color: false,
+                ..super::RenderOptions::default()
+            },
+        );
+        let mut hooks = RecordingTurnHooks::default();
+        step_ready_block(
+            &mut block_rx,
+            &mut input_rx,
+            &mut state,
+            pipe_policy,
+            &mut renderer,
+            &mut hooks,
+        )
+        .await;
+        assert!(state.exit_after && !state.input_open);
+        assert!(state.pending.is_none());
+        assert_eq!(continue_rx.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
+        assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
     }
 }
