@@ -227,6 +227,50 @@ export async function testSidebarActivity({ browser, origin, ok, faults }) {
         card.next.length > 0,
       JSON.stringify(card),
     );
+    const stoppedFlow = await page.evaluate(async (path) => {
+      const row = window.__LEDGER__.find((one) => one.checkout === path && one.settled);
+      const saved = row.progress;
+      const savedCatalog = window.__ANSWER__.project_catalog;
+      window.__ANSWER__.project_catalog = () => savedCatalog().map((project) => ({
+        ...project,
+        worktrees: project.worktrees.map((wt) => ({ ...wt, active: wt.path === path })),
+      }));
+      const snap = () => ({
+        cardHidden: document.getElementById("stage-card")?.hidden ?? true,
+        state: document.querySelector(".stage-card-state")?.textContent ?? "",
+        next: document.querySelector(".stage-card-next")?.textContent ?? "",
+        placeholderHidden: document.getElementById("placeholder")?.hidden ?? true,
+        door: Boolean(document.querySelector(".placeholder .stage-door")),
+      });
+      const missingNext = [...Object.values(WORK_STAGES), ...Object.values(WORK_CLAIMS)]
+        .map((one) => one.landing).filter((landing) => landing !== null && !STAGE_NEXT[landing]);
+      try {
+        row.progress = { stage: "stopped", source: row.handed_in };
+        await refreshPaneLedger();
+        updateStage();
+        await window.__PAINTED__();
+        const stopped = snap();
+        row.progress = saved;
+        await refreshPaneLedger();
+        updateStage();
+        await window.__PAINTED__();
+        return { stopped, after: snap(), missingNext };
+      } finally {
+        if (row.progress !== saved) { row.progress = saved; await refreshPaneLedger(); await window.__PAINTED__(); }
+        window.__ANSWER__.project_catalog = savedCatalog;
+        activeWorktreePath = path;
+        updateStage();
+      }
+    }, FINISHED);
+    ok(
+      "a stopped worktree changes the card state to 중단 and replaces the merge hint while keeping the placeholder and door visible, then restores verified",
+      stoppedFlow.missingNext.length === 0 && !stoppedFlow.stopped.cardHidden &&
+        stoppedFlow.stopped.state === "중단" && stoppedFlow.stopped.next === "다시 맡기거나 버리세요" &&
+        !stoppedFlow.stopped.placeholderHidden && stoppedFlow.stopped.door &&
+        !stoppedFlow.after.cardHidden && stoppedFlow.after.state === "착지 대기" &&
+        stoppedFlow.after.next === "병합을 기다리는 중",
+      JSON.stringify(stoppedFlow),
+    );
 
     /* ④ — the tab names, from the task, the first words or the folder. */
     const tabs = await page.evaluate((list) => list.map((one) => ({ term: one.term, want: one.want, got: window.__TAB__(one.term) })), TABS);
