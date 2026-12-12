@@ -3397,6 +3397,7 @@ fn main() -> ExitCode {
             bots_auto_generate_draft,
             bots_create,
             bots_update,
+            cmd::bots::bots_set_yolo,
             bots_delete,
             cmd::bots::bots_set_endpoint_api_key,
             cmd::bots::bots_clear_endpoint_api_key,

@@ -131,6 +131,9 @@ pub struct BotRuntimeBinding {
     /// Opt-in same-provider backup account IDs for automatic `RateLimited` failover.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backup_account_ids: Vec<String>,
+    /// Opt-in YOLO mode: auto-approves tool permissions without asking. Always defaults to `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub yolo: bool,
 }
 
 impl BotRuntimeBinding {
@@ -807,6 +810,7 @@ mod tests {
                 effort: Some("high".to_string()),
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: Some("/Users/dev/acme".to_string()),
             custom_endpoint: None,
@@ -824,6 +828,7 @@ mod tests {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             custom_endpoint: Some(BotCustomEndpoint {
                 base_url: base_url.to_string(),
@@ -1365,6 +1370,7 @@ mod tests {
             effort: None,
             acp_agent_id: Some("opencode".to_string()),
             backup_account_ids: Vec::new(),
+            yolo: false,
         };
         assert!(bot.validate().is_ok());
 

@@ -15,6 +15,7 @@ const BOTS_ZO_ENDPOINT: &str = include_str!("../../src/bots_zo_endpoint.rs");
 const BOT_KEYCHAIN: &str = include_str!("../../src/bot_endpoint_keychain.rs");
 const WIRE_RUNTIME: &str = include_str!("../../src/wire_runtime.rs");
 const CORE_AGENT: &str = include_str!("../../../zerocode-core/src/agent.rs");
+const CORE_BOTS_MODEL: &str = include_str!("../../../zerocode-core/src/bots/model.rs");
 const SHELL_MAIN: &str = include_str!("../../src/main.rs");
 const BOTS_CAP: &str = include_str!("../../capabilities/bots.json");
 const RELAY_CORE: &str = include_str!("../../../zerocode-core/src/bots/relay.rs");
@@ -618,10 +619,14 @@ fn a_stopped_turn_keeps_nothing_asks_no_peer_and_starts_nothing_queued() {
 
     // The command itself: the person's press, naming the room and the bot.
     let command = squash(block_after(&code, "fn bots_cancel_turn("));
+    let cancel_helper = squash(block_after(&code, "fn cancel_bot_turn_in_channel("));
     assert!(
         command.contains("channel_id:String,")
             && command.contains("bot_id:String,")
-            && command.contains(".cancel_turn(turn_hand_of(hand),&channel_id,&bot_id)"),
+            && command.contains(
+                "cancel_bot_turn_in_channel(&app,&state,turn_hand_of(hand),&channel_id,&bot_id)"
+            )
+            && cancel_helper.contains(".cancel_turn(hand,channel_id,bot_id)"),
         "the Stop does not name the turn it ends by its room and its bot"
     );
 }
@@ -2298,4 +2303,53 @@ fn bots_v3_phase2_failover_attachments_bridge_and_remote_contracts() {
             "`{command}` must be registered in main.rs"
         );
     }
+}
+
+#[test]
+fn bots_yolo_mode_is_opt_in_person_only_and_never_skips_questions() {
+    let model = shipped_source(CORE_BOTS_MODEL);
+    let binding = block_after(&model, "pub struct BotRuntimeBinding");
+    assert!(
+        binding.contains("#[serde(default") && binding.contains("pub yolo: bool"),
+        "BotRuntimeBinding.yolo must default to false via #[serde(default)]"
+    );
+
+    let bots_cmd = shipped_source(BOTS_CMD);
+    let set_yolo = block_after(&bots_cmd, "pub(crate) fn bots_set_yolo(");
+    assert!(
+        set_yolo.contains("turn_hand_of(hand) != TurnHand::Person")
+            && set_yolo.contains("cancel_running_turns_for_bot(")
+            && set_yolo.contains("evict_warm_for_bot(")
+            && set_yolo.contains("yolo_unsupported_for_endpoint"),
+        "bots_set_yolo must require TurnHand::Person, reject ZoEndpoint, cancel running turns when disabling, and evict warm sessions"
+    );
+
+    let decide = block_after(&bots_cmd, "pub(crate) fn decide_yolo_auto_allow(");
+    let live_wire = block_after(&bots_cmd, "impl WireTurnPort for LiveWire");
+    let ask_person = block_after(live_wire, "fn ask_person(&self");
+    assert!(
+        decide.contains(r#"ask_kind != "question""#)
+            && ask_person.contains("decide_yolo_auto_allow(live_bot_yolo(")
+            && ask_person.contains("return PersonReply::Allowed(Vec::new())"),
+        "LiveWire::ask_person must check live YOLO state via decide_yolo_auto_allow while still prompting for questions"
+    );
+
+    let agy_args = block_after(&bots_cmd, "pub(crate) fn antigravity_yolo_args(");
+    assert!(
+        agy_args.contains("default_launch_args(")
+            && !bots_cmd.contains("--dangerously-skip-permissions"),
+        "Antigravity YOLO flags must come from zerocode_core::launch::default_launch_args without hardcoding"
+    );
+
+    let self_surface = shipped_source(SELF_SURFACE);
+    assert!(
+        self_surface.contains("\"bots_set_yolo\""),
+        "bots_set_yolo must be in PERSON_ONLY_COMMANDS"
+    );
+
+    let main_rs = shipped_source(SHELL_MAIN);
+    assert!(
+        main_rs.contains("cmd::bots::bots_set_yolo"),
+        "cmd::bots::bots_set_yolo must be registered in main.rs"
+    );
 }
