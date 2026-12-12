@@ -1339,6 +1339,24 @@ fn interrupted_tool_wire_validation_rejects_missing_mismatched_reordered_duplica
         ]
     });
     assert!(validate_interrupted_tool_wire(&non_interrupted, &["toolu_a"]).is_err());
+
+    let valid_command_only = json!({"messages": [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_a", "name": "bash", "input": {"command": "printf 'held done'"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_a", "is_error": true, "content": "[Interrupted: cancelled]"}]}
+    ]});
+    assert!(validate_interrupted_tool_wire(&valid_command_only, &["toolu_a"]).is_ok());
+
+    let leaked_string = json!({"messages": [
+        {"role": "assistant", "content": [tool_use("toolu_a")]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_a", "is_error": true, "content": "[Interrupted: cancelled]\nheld done"}]}
+    ]});
+    assert!(validate_interrupted_tool_wire(&leaked_string, &["toolu_a"]).is_err());
+
+    let leaked_array = json!({"messages": [
+        {"role": "assistant", "content": [tool_use("toolu_a")]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_a", "is_error": true, "content": [{"type": "text", "text": "[Interrupted: cancelled]"}, {"type": "text", "text": "held done"}]}]}
+    ]});
+    assert!(validate_interrupted_tool_wire(&leaked_array, &["toolu_a"]).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
