@@ -1,14 +1,21 @@
 //! The sole run-record schema; Grid/Limits are read from the shared table.
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
+fn required_option<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer)
+}
+
 macro_rules! fields {
-    ($name:ident { $($field:ident : $ty:ty),* $(,)? }) => {
+    ($name:ident { $( $(#[$meta:meta])* $field:ident : $ty:ty),* $(,)? }) => {
         #[derive(Debug, Clone, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
-        pub struct $name { $(pub $field: $ty),* }
+        pub struct $name { $( $(#[$meta])* pub $field: $ty),* }
     };
 }
 fields!(Build { git_sha: Option<String>, dirty: Option<bool>, profile: String });
@@ -22,6 +29,7 @@ fields!(Tokens { r#in: u64, out: u64, cached: u64 });
 fields!(Fields {
     task: String, surface: String, build: Build, protocol: Protocol,
     model: Model, account: Account, host: Host, verified: bool,
+    #[serde(deserialize_with = "required_option")]
     interventions: Option<u64>, elapsed_ms: u64, first_visible_ms: Option<f64>,
     stream: Stream, tokens: Tokens, cost_usd: Option<f64>,
     rss_peak_mb: Option<f64>, disk_delta_mb: f64,
@@ -70,6 +78,14 @@ impl Fields {
         validate(&line).unwrap();
         line
     }
+    #[must_use]
+    pub fn has_accepted_interventions(&self) -> bool {
+        matches!(self.interventions, None | Some(0))
+    }
+    #[must_use]
+    pub fn is_accepted_verdict(&self) -> bool {
+        self.verified && self.has_accepted_interventions()
+    }
 }
 pub fn validate(line: &str) -> Result<Fields, String> {
     let row: Fields = serde_json::from_str(line).map_err(|e| e.to_string())?;
@@ -95,12 +111,38 @@ pub fn schema_contract() {
     let names: BTreeSet<_> = value.as_object().unwrap().keys().cloned().collect();
     assert_eq!(names, table().fields.into_iter().collect());
     assert!(value.get("interventions").is_some_and(Value::is_null));
-    validate(&value.to_string()).unwrap();
+    let mut unmeasured_row = validate(&value.to_string()).unwrap();
+    assert!(unmeasured_row.interventions.is_none());
+    assert!(unmeasured_row.has_accepted_interventions());
+    assert!(!unmeasured_row.is_accepted_verdict());
+    unmeasured_row.verified = true;
+    assert!(unmeasured_row.is_accepted_verdict());
+
     let mut observed_zero = value.clone(); observed_zero["interventions"] = json!(0);
-    validate(&observed_zero.to_string()).unwrap();
+    let mut zero_row = validate(&observed_zero.to_string()).unwrap();
+    assert_eq!(zero_row.interventions, Some(0));
+    assert!(zero_row.has_accepted_interventions());
+    assert!(!zero_row.is_accepted_verdict());
+    zero_row.verified = true;
+    assert!(zero_row.is_accepted_verdict());
+
+    let mut observed_help = value.clone(); observed_help["interventions"] = json!(1); observed_help["verified"] = json!(true);
+    let assisted_row = validate(&observed_help.to_string()).unwrap();
+    assert_eq!(assisted_row.interventions, Some(1));
+    assert!(assisted_row.verified);
+    assert!(!assisted_row.has_accepted_interventions());
+    assert!(!assisted_row.is_accepted_verdict());
+
+    let mut minimal_build = value.clone();
+    minimal_build["build"].as_object_mut().unwrap().remove("git_sha");
+    minimal_build["build"].as_object_mut().unwrap().remove("dirty");
+    let minimal_build_row = validate(&minimal_build.to_string()).unwrap();
+    assert!(minimal_build_row.build.git_sha.is_none());
+    assert!(minimal_build_row.build.dirty.is_none());
+
     let mut missing_interventions = value.clone(); missing_interventions.as_object_mut().unwrap().remove("interventions");
     assert!(validate(&missing_interventions.to_string()).is_err());
-    for bad in [json!("0"), json!(-1), json!(1.5), json!(false)] {
+    for bad in [json!("0"), json!(-1), json!(1.5), json!(false), json!([]), json!({})] {
         let mut bad_row = value.clone(); bad_row["interventions"] = bad;
         assert!(validate(&bad_row.to_string()).is_err());
     }
