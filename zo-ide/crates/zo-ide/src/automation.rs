@@ -111,6 +111,25 @@ impl Invocation {
     }
 }
 
+/// Extract the final assistant message's concatenated text blocks using the
+/// exact rule output-schema validation applies to a completed turn.
+#[must_use]
+pub fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
+    summary
+        .assistant_messages
+        .last()
+        .map_or_else(String::new, |message| {
+            message
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    core_types::ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        })
+}
+
 pub fn canonical_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut canonical = Vec::new();
     for path in roots {
@@ -386,5 +405,48 @@ mod tests {
         assert_eq!((unconstrained.used_turns, unconstrained.used_output_tokens), (usize::MAX, u32::MAX));
         assert_eq!((unconstrained.failure.as_deref(), unconstrained.blocked.as_deref()), (None, None));
         assert!(unconstrained.check_remaining().is_ok());
+    }
+
+    #[test]
+    fn final_assistant_text_joins_split_text_blocks_of_last_message_only() {
+        use core_types::{ContentBlock, ConversationMessage};
+
+        let empty = test_summary(0);
+        assert_eq!(super::final_assistant_text(&empty), "");
+
+        let mut split = test_summary(8);
+        split.assistant_messages = vec![
+            ConversationMessage::assistant(vec![
+                ContentBlock::Text { text: "tool preamble".into() },
+                ContentBlock::ToolUse {
+                    id: "toolu_1".into(),
+                    name: "read_file".into(),
+                    input: "{}".into(),
+                },
+            ]),
+            ConversationMessage::assistant(vec![
+                ContentBlock::Text { text: r#"{"count":"#.into() },
+                ContentBlock::Thinking {
+                    thinking: "internal".into(),
+                    signature: String::new(),
+                },
+                ContentBlock::Text { text: "2}".into() },
+            ]),
+        ];
+        let answer = super::final_assistant_text(&split);
+        assert_eq!(answer, r#"{"count":2}"#);
+        let schema = sample_output_schema();
+        assert!(schema.validate(&answer).is_ok());
+
+        let mut tool_only_final = test_summary(4);
+        tool_only_final.assistant_messages = vec![
+            ConversationMessage::assistant(vec![ContentBlock::Text { text: "earlier preamble".into() }]),
+            ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+                id: "toolu_2".into(),
+                name: "read_file".into(),
+                input: "{}".into(),
+            }]),
+        ];
+        assert_eq!(super::final_assistant_text(&tool_only_final), "");
     }
 }
