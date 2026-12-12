@@ -19,6 +19,8 @@ sha2 = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+# The `python3` a test starts, found once per test process (`test_python`).
+zerocode-core = { workspace = true, features = ["test-support"] }
 http-body-util = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

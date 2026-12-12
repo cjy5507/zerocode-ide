@@ -160,6 +160,8 @@ pub mod surface_execution;
 pub mod task;
 #[cfg(test)]
 pub(crate) mod test_paths;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_python;
 pub mod transcript;
 pub mod type_value;
 pub mod untrusted;

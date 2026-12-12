@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# `test_python`: the `python3` a test starts, by its absolute path, found once
+# per test process. Turned on only by other crates' `[dev-dependencies]`.
+test-support = []
+
 [dependencies]
 judgment-provider = { workspace = true }
 serde = { workspace = true }

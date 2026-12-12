@@ -20,5 +20,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+# The `python3` a test starts, found once per test process (`test_python`).
+zerocode-core = { workspace = true, features = ["test-support"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
