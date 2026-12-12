@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use super::args::{HeadlessLoop, HeadlessLoopTrigger, RenderFlags};
 #[cfg(test)]
 use super::events::{forward_subagent_frames, SubagentFrameSink};
-use super::input::{pump_stdin, InputEvent};
+use super::input::{spawn_stdin_pump, InputEvent};
 use super::prompt::PendingPrompt;
 use super::reporter::{HookReporter, ToolCallFacts};
 use super::channel::state::Command;
@@ -304,7 +304,13 @@ async fn run_frontend(
         // the check waits behind that read, and a turn asks it again
         // (`tools::stdin_is_terminal`, t-78118).
         let _ = tools::stdin_is_terminal();
-        tokio::spawn(pump_stdin(input_tx));
+        if let Err(error) = spawn_stdin_pump(input_tx) {
+            if !flags.json {
+                let _ = stdout.write_all(PASTE_MODE_OFF.as_bytes());
+                let _ = stdout.flush();
+            }
+            return Err(error.into());
+        }
     }
     let mut headless_loop = headless_loop.map(HeadlessLoopRun::new);
     let mut input_open = true;

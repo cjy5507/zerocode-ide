@@ -14289,3 +14289,29 @@ async fn marks_new_chat_reads_saved_roles_independently() {
     let _ = run.finish();
     assert!(service.request_bodies().await.is_empty());
 }
+
+/// `--plain` on an open PTY must exit 0 on `/exit` + Enter alone without any
+/// further input, EOF (Ctrl-D), or terminal hang-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_plain_pty_exits_on_slash_exit_alone_with_open_terminal() {
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("unused")
+        .await
+        .expect("start unused provider");
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "danger-full-access"],
+    );
+    run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"/exit\r").expect("send /exit and Enter");
+    let code = run.exit_code(Duration::from_secs(5));
+    assert_eq!(
+        code,
+        Some(0),
+        "zo --plain did not exit 0 on /exit alone with an open PTY; output:\n{}",
+        String::from_utf8_lossy(&run.snapshot_output())
+    );
+    let _ = run.finish();
+    assert!(service.request_bodies().await.is_empty());
+}
