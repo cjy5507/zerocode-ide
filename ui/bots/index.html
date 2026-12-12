@@ -84,7 +84,7 @@
             type="button"
             class="bots-btn bots-btn-ghost"
             id="btn-toggle-inspector"
-            aria-expanded="true"
+            aria-expanded="false"
             aria-controls="bots-inspector"
             data-i18n="bots.roleMemory"
           >
@@ -94,16 +94,16 @@
       </header>
 
       <div class="bots-workspace" id="bots-workspace">
-        <aside class="bots-rail" id="bots-rail" aria-label="봇 및 채널 목록">
+        <aside class="bots-rail" id="bots-rail" aria-labelledby="bots-list-label channels-list-label">
           <div class="bots-section-head">
-            <span data-i18n="bots.botsSection">내 봇</span>
+            <span id="bots-list-label" data-i18n="bots.botsSection">내 봇</span>
             <span class="bots-count-badge" id="bots-count">0</span>
           </div>
-          <ul class="bots-list" id="bots-list" role="listbox" aria-label="봇 선택"></ul>
+          <ul class="bots-list" id="bots-list" aria-labelledby="bots-list-label"></ul>
 
           <div class="bots-section-head">
             <div class="bots-section-head-title">
-              <span data-i18n="bots.channelsSection">공유 대화방</span>
+              <span id="channels-list-label" data-i18n="bots.channelsSection">공유 대화방</span>
               <span class="bots-count-badge" id="channels-count">1</span>
             </div>
             <button type="button" class="bots-btn bots-btn-ghost bots-section-add" id="btn-new-room" data-i18n="bots.newRoom">
@@ -111,7 +111,7 @@
             </button>
           </div>
           <div class="bots-channels-box">
-            <ul class="bots-channels-list" id="channels-list" role="listbox" aria-label="공유 대화방 선택"></ul>
+            <ul class="bots-channels-list" id="channels-list" aria-labelledby="channels-list-label"></ul>
           </div>
 
           <div class="bots-section-head">
@@ -119,33 +119,38 @@
           </div>
           <div class="bots-routines-box">
             <ul class="bots-routines-list" id="routines-list"></ul>
-            <form class="bots-routine-form" id="routine-form">
-              <input
-                type="text"
-                class="bots-input"
-                id="routine-prompt"
-                placeholder="15분+ 주기 프롬프트"
-                data-i18n-placeholder="bots.routinePlaceholder"
-              />
-              <div class="bots-routine-row">
-                <label for="routine-minutes" data-i18n="bots.routineEvery">반복 간격</label>
+            <details class="bots-disclosure" id="routine-create">
+              <summary data-i18n="bots.newRoutine">새 루틴</summary>
+              <form class="bots-routine-form" id="routine-form">
                 <input
-                  type="number"
+                  type="text"
                   class="bots-input"
-                  id="routine-minutes"
-                  min="15"
-                  value="15"
-                  aria-describedby="routine-limits"
+                  id="routine-prompt"
+                  placeholder="반복할 작업"
+                  aria-label="반복할 작업"
+                  data-i18n-aria="bots.routinePlaceholder"
+                  data-i18n-placeholder="bots.routinePlaceholder"
                 />
-                <span data-i18n="bots.routineUnit">분마다</span>
-                <button type="submit" class="bots-btn bots-btn-secondary" data-i18n="bots.addRoutine">
-                  추가
-                </button>
-              </div>
-              <div class="bots-field-hint" id="routine-limits">최소 15분 · 0/20개</div>
-              <p class="bots-field-hint bots-routine-subscription" id="routine-subscription-note" hidden></p>
-              <div class="bots-field-hint bots-error-text" id="routine-feedback" role="alert" hidden></div>
-            </form>
+                <div class="bots-routine-row">
+                  <label for="routine-minutes" data-i18n="bots.routineEvery">반복 간격</label>
+                  <input
+                    type="number"
+                    class="bots-input"
+                    id="routine-minutes"
+                    min="15"
+                    value="15"
+                    aria-describedby="routine-limits"
+                  />
+                  <span data-i18n="bots.routineUnit">분마다</span>
+                  <button type="submit" class="bots-btn bots-btn-secondary" data-i18n="bots.addRoutine">
+                    추가
+                  </button>
+                </div>
+                <div class="bots-field-hint" id="routine-limits">최소 15분 · 0/20개</div>
+                <p class="bots-field-hint bots-routine-subscription" id="routine-subscription-note" hidden></p>
+              </form>
+            </details>
+            <div class="bots-field-hint bots-error-text" id="routine-feedback" role="alert" hidden></div>
           </div>
         </aside>
 
@@ -157,7 +162,7 @@
                 <div class="bots-stage-title-row">
                   <strong id="active-bot-name">봇을 선택하세요</strong>
                   <span class="bots-pill" id="active-bot-wire" hidden></span>
-                  <span class="bots-pill bots-pill-subtle" id="active-bot-account" hidden></span>
+                  <span class="bots-stage-sub" id="active-bot-status" hidden></span>
                 </div>
                 <div class="bots-stage-sub" id="active-bot-summary"></div>
               </div>
@@ -190,14 +195,7 @@
           </div>
 
           <div class="bots-room-bar" id="room-bar" hidden>
-            <button
-              type="button"
-              class="bots-room-topic"
-              id="room-topic"
-              aria-haspopup="dialog"
-              aria-expanded="false"
-              aria-controls="room-modal"
-            ></button>
+            <h2 class="bots-room-topic"><span id="room-label"></span><span id="room-topic"></span></h2>
             <button
               type="button"
               class="bots-room-fork-badge"
@@ -205,8 +203,6 @@
               hidden
             ></button>
             <div class="bots-room-members" id="room-members" role="group" aria-label="방 참여 봇" data-i18n-aria="bots.roomMembersGroup"></div>
-            <span class="bots-room-workspace-chip" id="room-workspace-chip" hidden></span>
-            <span class="bots-room-usage-pill" id="room-usage-rollup" hidden></span>
             <div class="bots-room-progress" id="room-discussion-progress" hidden role="status">
               <span class="bots-room-progress-text" id="room-discussion-progress-text"></span>
               <span class="bots-room-progress-track" aria-hidden="true">
@@ -243,6 +239,16 @@
             >
               방 설정
             </button>
+            <details class="bots-disclosure" id="room-details">
+              <summary data-i18n="bots.roomDetails">계정 · 사용량</summary>
+              <div class="bots-room-facts">
+                <div id="active-bot-account" hidden></div>
+                <div id="active-bot-details" hidden></div>
+                <div id="room-cost-details" hidden></div>
+                <div id="room-workspace-chip" hidden></div>
+                <div id="room-usage-rollup" hidden></div>
+              </div>
+            </details>
           </div>
 
           <section class="bots-room-clear-panel" id="room-clear-panel" role="region" aria-labelledby="room-clear-title" hidden>
@@ -348,7 +354,7 @@
             <ol class="bots-queue-items" id="queue-items" role="list"></ol>
           </section>
 
-          <p class="bots-field-hint bots-queue-usage" id="queue-usage" data-i18n="bots.queueUsage" hidden>대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.</p>
+          <p class="bots-field-hint bots-queue-usage" id="queue-usage" data-i18n="bots.queueUsage" hidden>대기 메시지는 순서대로 전송되며 봇 계정의 사용량이나 구독 한도에 포함됩니다.</p>
 
           <section class="bots-failed-turn-strip" id="failed-turn-strip" role="status" hidden></section>
 
@@ -414,14 +420,14 @@
               role="combobox"
               aria-expanded="false"
               aria-controls="mention-popup"
-              aria-label="지시를 입력하거나 @봇 이름으로 협업을 시작하세요..."
+              aria-label="메시지 입력 또는 @봇 선택"
               data-i18n-aria="bots.composerPlaceholder"
             >
               <textarea
                 id="composer-input"
                 class="bots-textarea"
                 rows="2"
-                placeholder="지시를 입력하거나 @봇 이름으로 협업을 시작하세요..."
+                placeholder="메시지 입력 또는 @봇 선택"
                 data-i18n-placeholder="bots.composerPlaceholder"
                 aria-autocomplete="list"
                 aria-controls="mention-popup"
@@ -464,7 +470,7 @@
           </form>
         </main>
 
-        <aside class="bots-inspector" id="bots-inspector" aria-labelledby="btn-toggle-inspector">
+        <aside class="bots-inspector" id="bots-inspector" aria-labelledby="btn-toggle-inspector" hidden>
           <div class="bots-insp-tabs" role="tablist" aria-labelledby="btn-toggle-inspector">
             <button type="button" class="bots-insp-tab" id="inspector-tab-memory" role="tab" aria-selected="true" aria-controls="inspector-memory" data-i18n="bots.roleMemory">
               역할 · 기억

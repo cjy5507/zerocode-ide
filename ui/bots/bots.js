@@ -139,7 +139,7 @@
   let mentionIndex = 0;
   let mentionPopupSig = "";
   const narrowLayout = window.matchMedia("(max-width: 1020px)");
-  let desktopInspectorOpen = true;
+  let desktopInspectorOpen = false;
   let narrowInspectorOpen = false;
   let modalAccountId = "";
   let modalAcpAgentId = "";
@@ -309,7 +309,9 @@
     channelsCount: document.getElementById("channels-count"),
     btnNewRoom: document.getElementById("btn-new-room"),
     roomBar: document.getElementById("room-bar"),
+    roomLabel: document.getElementById("room-label"),
     roomTopic: document.getElementById("room-topic"),
+    roomCostDetails: document.getElementById("room-cost-details"),
     roomForkBadge: document.getElementById("room-fork-badge"),
     roomMembers: document.getElementById("room-members"),
     roomWorkspaceChip: document.getElementById("room-workspace-chip"),
@@ -374,6 +376,8 @@
     activeName: document.getElementById("active-bot-name"),
     activeWire: document.getElementById("active-bot-wire"),
     activeAccount: document.getElementById("active-bot-account"),
+    activeStatus: document.getElementById("active-bot-status"),
+    activeDetails: document.getElementById("active-bot-details"),
     activeSummary: document.getElementById("active-bot-summary"),
     relayCard: document.getElementById("relay-card"),
     relayPeers: document.getElementById("relay-peer-summary"),
@@ -1201,21 +1205,25 @@
         }
         if (msg.metrics.model) parts.push(msg.metrics.model);
         metrics.textContent = parts.join(" · ");
-        if (msg.metrics.warm === true) {
-          const warm = document.createElement("span");
-          warm.className = "bots-msg-warm";
-          warm.textContent = t("bots.metricsWarm", "빠른 연결");
-          metrics.appendChild(warm);
-        }
+        const diagnostics = [];
+        if (msg.metrics.warm === true) diagnostics.push(t("bots.metricsWarm", "빠른 연결"));
         if (msg.metrics.input_tokens != null || msg.metrics.output_tokens != null) {
           const input = Number(msg.metrics.input_tokens ?? 0).toLocaleString();
           const output = Number(msg.metrics.output_tokens ?? 0).toLocaleString();
           const cached = Number(msg.metrics.cached_tokens ?? 0);
-          metrics.title = cached > 0
+          diagnostics.push(cached > 0
             ? t("bots.metricsTokensCachedTooltip", "입력 {{input}} · 출력 {{output}} · 캐시 {{cached}} 토큰", { input, output, cached: cached.toLocaleString() })
-            : t("bots.metricsTokensTooltip", "입력 {{input}} · 출력 {{output}} 토큰", { input, output });
+            : t("bots.metricsTokensTooltip", "입력 {{input}} · 출력 {{output}} 토큰", { input, output }));
         }
-        meta.appendChild(metrics);
+        if (diagnostics.length) {
+          const details = document.createElement("details");
+          const summary = document.createElement("summary");
+          summary.appendChild(metrics);
+          details.append(summary, diagnostics.join(" · "));
+          meta.appendChild(details);
+        } else {
+          meta.appendChild(metrics);
+        }
       }
       if (canRegen) {
         const regen = document.createElement("button");
@@ -1667,10 +1675,10 @@
       list.appendChild(row);
     }
     const label = view.phase === "closed"
-      ? t("bots.delegationProgressDone", "{{total}} 가운데 {{done}} 끝남 · 결과 카드 나옴", { total: view.total, done: view.done })
+      ? t("bots.delegationProgressDone", "{{done}}/{{total}} 응답 · 종료", { total: view.total, done: view.done })
       : view.phase === "stopped"
-        ? t("bots.delegationProgressStopped", "{{total}} 가운데 {{done}} 끝남 · 멈춤", { total: view.total, done: view.done })
-        : t("bots.delegationProgress", "{{total}} 가운데 {{done}} 끝남 → 결과 카드", { total: view.total, done: view.done });
+        ? t("bots.delegationProgressStopped", "{{done}}/{{total}} 응답 · 멈춤", { total: view.total, done: view.done })
+        : t("bots.delegationProgress", "{{done}}/{{total}} 응답 · 진행 중", { total: view.total, done: view.done });
     const bar = document.createElement("div");
     bar.className = "bots-delegation-bar";
     bar.dataset.phase = view.phase;
@@ -1934,8 +1942,7 @@
     return kept.join(" · ");
   }
 
-  /* The account in full — with its short ID where one tells two accounts apart — for the lists; the stage's header
-   * asks without the ID. */
+  /* The short ID tells two accounts apart; the room's account summary asks without it. */
   function accountLabel(account, { withId = true } = {}) {
     const words = accountWords(account);
     if (account.home_label) {
@@ -2305,7 +2312,7 @@
     const active = activeBot();
     state.activeBotId = active ? active.id : null;
     const sig =
-      `${state.activeBotId || ""}|` +
+      `${activeLocaleCode()}|${state.activeBotId || ""}|` +
       state.registry.bots
         .map((b) => {
           const mood = state.moods[b.id] || b.appearance?.mood || "idle";
@@ -2319,12 +2326,11 @@
     for (const bot of state.registry.bots) {
       const li = document.createElement("li");
       li.className = "bots-rail-row";
-      li.setAttribute("role", "presentation");
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "bots-item";
-      btn.setAttribute("role", "option");
-      btn.setAttribute("aria-selected", String(bot.id === state.activeBotId));
+      btn.dataset.botId = bot.id;
+      if (bot.id === state.activeBotId) btn.setAttribute("aria-current", "true");
       btn.addEventListener("click", () => selectBot(bot.id));
 
       const av = document.createElement("div");
@@ -2358,6 +2364,7 @@
       editBtn.className = "bots-row-edit";
       editBtn.dataset.botEdit = bot.id;
       editBtn.setAttribute("aria-label", t("bots.editBotAria", "봇 편집: {{name}}", { name: bot.name }));
+      editBtn.title = editBtn.getAttribute("aria-label");
       editBtn.appendChild(editPencilSvg());
       editBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -2367,7 +2374,7 @@
       li.append(btn, editBtn);
       frag.appendChild(li);
     }
-    dom.botsList.replaceChildren(frag);
+    replaceKeepingFocus(dom.botsList, frag);
     renderMentionChips();
   }
 
@@ -2401,7 +2408,7 @@
         dom.composerInput.value += `${prefix}@${mentionAlias(bot)} `;
         dom.composerInput.focus();
         closeMentionPopup();
-        syncSendButtonState();
+        syncComposerTarget(true);
       });
       frag.appendChild(chip);
     }
@@ -2449,6 +2456,7 @@
   }
 
   function closeMentionPopup() {
+    if (dom.mentionPopup.hidden) return;
     dom.mentionPopup.hidden = true;
     dom.composerInput.removeAttribute("aria-activedescendant");
     dom.composerInput.parentElement.setAttribute("aria-expanded", "false");
@@ -2474,7 +2482,7 @@
     dom.composerInput.setRangeText(`@${mentionAlias(bot)} `, range.start, end, "end");
     dom.composerInput.focus();
     closeMentionPopup();
-    syncSendButtonState();
+    syncComposerTarget(true);
   }
 
   function mentionMoodLabel(mood) {
@@ -2596,22 +2604,28 @@
   }
 
   /* Who a send goes to: the tagged bot alone, else the room's chair when the room discusses, else the bot in view. */
-  function composerTarget(text) {
-    const tagged = mentionedBots(text)[0];
-    if (tagged) return tagged;
-    return isDiscussionRoom() ? roomMembers()[0] : activeBot();
+  function composerTarget(text, tags = mentionedBots(text), members = roomMembers()) {
+    return tags[0] || (members.length >= 2 ? members[0] : activeBot());
   }
 
   /* What a send costs and who receives it before sending: a tag runs one bot alone; otherwise the chair receives
    * untagged messages (direct answer, topic discussion or task split up to server-computed turn caps) on all
    * participating room accounts. */
-  function renderDiscussionCost() {
-    const members = roomMembers();
+  function renderDiscussionCost(members = roomMembers(), tags = mentionedBots(dom.composerInput.value.trim())) {
     const chair = members[0];
-    const tagged = members.length >= 2 ? mentionedBots(dom.composerInput.value)[0] : null;
+    const tagged = tags[0];
+    const name = tagged && (nameIsShared(tagged) ? `${tagged.name} (${tagged.id})` : tagged.name);
+    const words = members.length < 2
+      ? tags.length > 1 ? t("bots.firstRecipient", "@{{name}}에게 먼저 전송", { name }) : ""
+      : !tagged ? t("bots.chairRecipient", "진행자 {{chair}}에게 전송", { chair: chair.name })
+        : tags.length > 1 ? t("bots.firstTagged", "첫 멘션 @{{name}}만 응답 · 1턴", { name })
+          : t("bots.costTagged", "@{{name}}만 응답 · 1턴", { name });
+    dom.discussionCost.hidden = !words;
+    if (dom.discussionCost.textContent !== words) dom.discussionCost.textContent = words;
+    dom.discussionCost.dataset.tagged = String(Boolean(tagged));
     const caps = roomTurnCaps(activeChannelInfo());
-    const words = members.length < 2 ? ""
-      : tagged ? t("bots.costTagged", "@{{name}} 단독 1턴 (분담·토론 없음)", { name: tagged.name })
+    const details = tagged ? `@${name} · ${botAccountDisplay(tagged)}`
+      : members.length < 2 ? ""
         : (caps.discussionMaxTurns !== null && caps.delegationMaxTurns !== null)
           ? t("bots.costDiscussionHint", "진행자({{chair}})가 받아 인사면 바로 답하고, 주제면 토론(최대 {{turns}}턴)·업무면 분담(최대 {{delegateTurns}}턴)합니다 · 사용 계정: {{accounts}} · 한 봇만 부르려면 @태그", {
             chair: chair.name,
@@ -2623,9 +2637,8 @@
             chair: chair.name,
             accounts: roomAccountSummary(members),
           });
-    dom.discussionCost.hidden = !words;
-    if (dom.discussionCost.textContent !== words) dom.discussionCost.textContent = words;
-    dom.discussionCost.dataset.tagged = String(Boolean(tagged));
+    dom.roomCostDetails.hidden = !details;
+    if (dom.roomCostDetails.textContent !== details) dom.roomCostDetails.textContent = details;
   }
 
   /* The person's `+1 round` sits under a conclusion (even if trailing `discussion_skip` rows follow it),
@@ -2678,9 +2691,11 @@
   /* Draws the buttons of `host` anew and puts the keyboard back on the one it stood on, so a press that redraws its own
    * button does not drop the person's place to the page. */
   function replaceKeepingFocus(host, buttons) {
-    const stood = host.contains(document.activeElement) ? document.activeElement.dataset.botId : null;
+    const focused = document.activeElement;
+    const key = host.contains(focused) && ["data-bot-id", "data-bot-edit", "data-channel-id", "data-channel-edit", "data-channel-delete"]
+      .find((attr) => focused.hasAttribute(attr));
     host.replaceChildren(buttons);
-    if (stood) host.querySelector(`[data-bot-id="${CSS.escape(stood)}"]`)?.focus();
+    if (key) host.querySelector(`[${key}="${CSS.escape(focused.getAttribute(key))}"]`)?.focus({ preventScroll: true });
   }
 
   function renderWorkspaceChip() {
@@ -2690,7 +2705,6 @@
     if (!branch) {
       dom.roomWorkspaceChip.hidden = true;
       dom.roomWorkspaceChip.textContent = "";
-      dom.roomWorkspaceChip.removeAttribute("title");
       return;
     }
     const dirty = (ctx?.modified_count ?? 0) + (ctx?.untracked_count ?? 0);
@@ -2698,11 +2712,8 @@
       ? t("bots.workspaceChipDirty", "{{branch}} · 변경 {{count}}개", { branch, count: dirty })
       : branch;
     const hot = Array.isArray(ctx?.hot_files) && ctx.hot_files.length ? ctx.hot_files.join(", ") : "";
-    if (hot || ctx?.workspace_name) {
-      dom.roomWorkspaceChip.title = hot ? `${ctx.workspace_name || branch} · ${hot}` : ctx.workspace_name;
-    } else {
-      dom.roomWorkspaceChip.removeAttribute("title");
-    }
+    if (ctx.workspace_name && ctx.workspace_name !== branch) dom.roomWorkspaceChip.append(` · ${ctx.workspace_name}`);
+    if (hot) dom.roomWorkspaceChip.append(` · ${hot}`);
     dom.roomWorkspaceChip.hidden = false;
   }
 
@@ -2851,7 +2862,6 @@
     if (!rollup || totalTurns <= 0) {
       dom.roomUsageRollup.hidden = true;
       dom.roomUsageRollup.textContent = "";
-      dom.roomUsageRollup.removeAttribute("title");
       return;
     }
     const lang = activeLocaleCode();
@@ -2905,8 +2915,7 @@
         }));
       }
     }
-    dom.roomUsageRollup.textContent = label;
-    dom.roomUsageRollup.title = lines.join("\n");
+    dom.roomUsageRollup.textContent = [label, ...lines].join("\n");
     dom.roomUsageRollup.hidden = false;
   }
 
@@ -2996,13 +3005,14 @@
     renderBackgroundIndicator();
     const room = state.rooms.get(state.activeChannelId);
     const members = roomMembers();
-    const sig = [state.activeChannelId, room?.topic ?? "", document.documentElement.lang,
+    const label = channelLabel(state.activeChannelId);
+    const sig = [state.activeChannelId, label, room?.topic ?? "", document.documentElement.lang,
       ...members.map((bot) => `${bot.id}:${bot.name}`)].join("|");
     if (sig === roomBarSig) return;
     roomBarSig = sig;
-    const topic = room?.topic ?? "";
-    dom.roomTopic.textContent = topic || t("bots.roomTopicEmpty", "방 주제를 적어 보세요");
-    dom.roomTopic.classList.toggle("is-empty", !topic);
+    const topic = room?.topic?.trim() || "";
+    dom.roomLabel.textContent = `#${label}`;
+    dom.roomTopic.textContent = topic === label || topic === `#${label}` ? "" : topic;
     const chips = document.createDocumentFragment();
     members.forEach((bot, index) => {
       const chip = document.createElement("button");
@@ -3117,9 +3127,7 @@
   }
 
   function syncRoomTriggersExpanded(open) {
-    for (const trigger of [dom.btnRoomSettings, dom.roomTopic]) {
-      trigger?.setAttribute("aria-expanded", String(open));
-    }
+    dom.btnRoomSettings.setAttribute("aria-expanded", String(open));
   }
 
   async function openRoomDeletePreview(targetId) {
@@ -3573,13 +3581,11 @@
     for (const ch of state.channels) {
       const li = document.createElement("li");
       li.className = "bots-rail-row";
-      li.setAttribute("role", "presentation");
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "bots-channel-btn";
-      btn.setAttribute("role", "option");
       btn.dataset.channelId = ch;
-      btn.setAttribute("aria-selected", String(ch === state.activeChannelId));
+      if (ch === state.activeChannelId) btn.setAttribute("aria-current", "true");
       const label = channelLabel(ch);
       const name = document.createElement("span");
       name.className = "bots-channel-name";
@@ -3602,6 +3608,7 @@
       editBtn.className = "bots-row-edit";
       editBtn.dataset.channelEdit = ch;
       editBtn.setAttribute("aria-label", t("bots.editRoomAria", "방 설정 편집: {{name}}", { name: label }));
+      editBtn.title = editBtn.getAttribute("aria-label");
       editBtn.appendChild(editPencilSvg());
       editBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -3626,7 +3633,7 @@
       }
       frag.appendChild(li);
     }
-    dom.channelsList.replaceChildren(frag);
+    replaceKeepingFocus(dom.channelsList, frag);
   }
 
   async function loadChannelTranscript(channelId) {
@@ -3716,6 +3723,8 @@
       dom.activeName.textContent = `#${channelLabel(state.activeChannelId)}`;
       dom.activeWire.hidden = true;
       dom.activeAccount.hidden = true;
+      dom.activeStatus.hidden = true;
+      dom.activeDetails.hidden = true;
       dom.activeSummary.textContent = "";
       dom.activeAvatar.innerHTML = "";
       return;
@@ -3734,9 +3743,10 @@
       : bot.binding.account_id
         ? accounts.find((account) => account.id === bot.binding.account_id)
         : activeIdeAccount(accounts);
+    dom.activeStatus.textContent = acc ? accountStateLabel(acc) : "";
+    dom.activeStatus.hidden = !acc;
     dom.activeAccount.hidden = false;
-    dom.activeAccount.textContent = botAccountDisplay(bot);
-    dom.activeAccount.title = acc ? accountLabel(acc) : "";
+    dom.activeAccount.textContent = `${bot.name} · ${acc ? accountLabel(acc) : botAccountDisplay(bot)}`;
     // The same resolved account drives both displays. Only the backend's
     // subscription OAuth kind counts, not an API key or generic Google OAuth.
     const usesSubscription = acc?.active && acc.signed_in && acc.auth_kind === "oauth";
@@ -3745,9 +3755,9 @@
       dom.routineSubscriptionNote.textContent = t("bots.routineSubscription", "구독 계정으로 실행되는 루틴은 정해진 시각마다 구독 한도를 사용합니다");
     }
     const summary = typeof bot.summary === "string" ? bot.summary.trim() : "";
-    dom.activeSummary.textContent = `${bot.binding.model}${
-      bot.binding.effort ? ` · ${bot.binding.effort}` : ""
-    }${summary ? ` — ${summary}` : ""}`;
+    dom.activeSummary.textContent = [bot.binding.model, bot.binding.effort].filter(Boolean).join(" · ");
+    dom.activeDetails.textContent = [summary, bot.workspace_path].filter(Boolean).join("\n");
+    dom.activeDetails.hidden = !dom.activeDetails.textContent;
 
     const isTaken = state.takeoverByBot.has(bot.id);
     dom.btnTakeControl.setAttribute("aria-pressed", String(isTaken));
@@ -4036,15 +4046,20 @@
   /* The composer has one button. It sends while the bot is free and adds to the queue while the bot is busy; it says
    * "Sending" and waits only while a relay holds the room. In the queue state it is held only while its own call is
    * out (or while there is nothing to queue). Enter never queues: adding to the queue is the person's press. */
-  function syncSendButtonState() {
+  let lastDraftTarget = "";
+  function syncComposerTarget(typing = false) {
     const text = dom.composerInput.value.trim();
-    const bot = composerTarget(text);
+    const tags = mentionedBots(text);
+    const target = `${tags[0]?.id ?? ""}:${tags.length > 1}:${Boolean(text)}`;
+    if (typing && lastDraftTarget === target) return;
+    lastDraftTarget = target;
+    const members = roomMembers();
+    const bot = composerTarget(text, tags, members);
     const queueAction = state.queueActions.has(bot?.id);
     const mode = canQueueFor(bot) ? "queue" : isChannelLocked(state.activeChannelId) || queueAction ? "locked" : "send";
-    const discussRoom = isDiscussionRoom();
-    const tagged = discussRoom ? mentionedBots(text)[0] : null;
+    const discussRoom = members.length >= 2;
     dom.btnDiscuss.hidden = !discussRoom;
-    dom.btnDiscuss.disabled = !discussRoom || mode !== "send" || Boolean(tagged);
+    dom.btnDiscuss.disabled = !discussRoom || mode !== "send" || tags.length > 0;
     dom.btnSend.dataset.mode = mode;
     dom.btnSend.type = mode === "queue" ? "button" : "submit";
     dom.btnSend.disabled = mode === "queue" ? !text || queueAction : mode === "locked";
@@ -4053,9 +4068,13 @@
     else dom.btnSend.removeAttribute("aria-describedby");
     dom.btnSend.textContent = mode === "queue" ? t("bots.queueEnqueue", "대기 줄에 올리기")
       : mode === "locked" ? t("bots.sendingLabel", "전송 중...") : t("bots.sendBtn", "전송");
-    renderDiscussionCost();
-    renderMoreRound();
+    renderDiscussionCost(members, tags);
     paintQueueUsage();
+  }
+
+  function syncSendButtonState() {
+    syncComposerTarget();
+    renderMoreRound();
     renderRelayCard();
     renderFailedTurnStrip();
     syncStopButton();
@@ -4192,7 +4211,8 @@
 
   /* What the queue costs is said once: under the tray while messages wait, or under the button that would add one. */
   function paintQueueUsage() {
-    const waiting = state.queuedMessages.some((item) => item.bot_id === activeBot()?.id);
+    const id = activeBot()?.id;
+    const waiting = id && state.queuedMessages.some((item) => item.bot_id === id);
     dom.queueUsage.hidden = !waiting && dom.btnSend.dataset.mode !== "queue";
   }
 
@@ -6474,7 +6494,13 @@
 
     narrowLayout.addEventListener("change", paintInspectorVisibility);
     paintInspectorVisibility();
-    dom.btnToggleInspector.addEventListener("click", () => setInspectorOpen(dom.inspector.hidden));
+    dom.btnToggleInspector.addEventListener("click", () => {
+      setInspectorOpen(dom.inspector.hidden);
+      if (!dom.inspector.hidden) inspectorTabs[state.inspectorTab].focus();
+    });
+    dom.inspector.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && !ev.isComposing) setInspectorOpen(false);
+    });
     for (const [key, tab] of Object.entries(inspectorTabs)) {
       tab.addEventListener("click", () => selectInspectorTab(key));
       tab.addEventListener("keydown", (ev) => {
@@ -6828,7 +6854,7 @@
     dom.composerInput.addEventListener("input", (ev) => {
       if (!ev.isComposing) {
         renderMentionPopup();
-        syncSendButtonState();
+        syncComposerTarget(true);
       }
     });
     dom.composerInput.addEventListener("paste", async (ev) => {
@@ -6899,7 +6925,7 @@
     dom.composerInput.addEventListener("compositionstart", closeMentionPopup);
     dom.composerInput.addEventListener("compositionend", () => {
       renderMentionPopup();
-      syncSendButtonState();
+      syncComposerTarget(true);
     });
     dom.composerInput.addEventListener("keyup", (ev) => {
       if (!ev.isComposing && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key)) renderMentionPopup();
@@ -7244,9 +7270,7 @@
       openClearRoomPanel(targetId);
     });
     dom.btnNewRoom?.addEventListener("click", (ev) => openRoomModal(null, ev.currentTarget));
-    for (const opener of [dom.btnRoomSettings, dom.roomTopic]) {
-      opener.addEventListener("click", (ev) => openRoomModal(state.activeChannelId, ev.currentTarget));
-    }
+    dom.btnRoomSettings.addEventListener("click", (ev) => openRoomModal(state.activeChannelId, ev.currentTarget));
     dom.btnRoomModalClose.addEventListener("click", () => closeRoomModal(false));
     dom.btnRoomModalCancel.addEventListener("click", () => closeRoomModal(false));
     dom.btnRoomKeepEditing.addEventListener("click", () => {
@@ -7430,6 +7454,7 @@
     if (!dom.mentionPopup.hidden) renderMentionPopup(true);
     if (state.providers) renderSharedContext();
     renderApprovals();
+    renderBotsRail();
     renderChannels();
     renderRoomBar();
     if (!dom.roomModal.hidden) {
