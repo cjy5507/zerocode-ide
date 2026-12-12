@@ -8928,6 +8928,7 @@ registerI18nCatalog("ja", {
     "bots.handoffReplaceBody": "ワークツリー作成の入力欄に作成中の下書きがあります。新しいボット議論の結果で置き換えますか？",
     "bots.handoffReplaceConfirm": "新しい結果に置き換える",
     "bots.handoffKeepDraft": "既存の下書きを残す",
+    "bots.handoffDraftChanged": "下書きが変更されたため、今回の結果は反映しませんでした。ボットとの会話からもう一度送信できます。",
     "bots.handedOffToIde": "下書きをもう一度送る",
     "bots.handedOffToIdeNotice": "IDE の作成入力欄に下書きを送りました: {{title}}",
     "bots.attachVault": "Vault参照",

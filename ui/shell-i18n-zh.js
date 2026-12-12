@@ -8927,6 +8927,7 @@ registerI18nCatalog("zh", {
     "bots.handoffReplaceBody": "“创建工作树”输入框中已有草稿。要替换为新的机器人讨论结果吗？",
     "bots.handoffReplaceConfirm": "替换为新结果",
     "bots.handoffKeepDraft": "保留现有草稿",
+    "bots.handoffDraftChanged": "草稿已更改，因此未应用本次结果。你可以从机器人对话中重新发送。",
     "bots.handedOffToIde": "重新发送草稿",
     "bots.handedOffToIdeNotice": "已将草稿发送到 IDE 输入框：{{title}}",
     "bots.attachVault": "引用库笔记",

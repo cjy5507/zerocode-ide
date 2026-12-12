@@ -8928,6 +8928,7 @@ registerI18nCatalog("en", {
     "bots.handoffReplaceBody": "You already have a draft in Create Worktree. Replace it with the new Bots discussion?",
     "bots.handoffReplaceConfirm": "Replace draft",
     "bots.handoffKeepDraft": "Keep existing draft",
+    "bots.handoffDraftChanged": "The draft changed, so this result was not applied. You can resend it from the Bots conversation.",
     "bots.handedOffToIde": "Send draft again",
     "bots.handedOffToIdeNotice": "Sent draft to IDE composer: {{title}}",
     "bots.attachVault": "Vault ref",
