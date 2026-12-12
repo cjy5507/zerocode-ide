@@ -44,6 +44,7 @@ import time
 from pathlib import Path
 
 CATALOG_ENV = "ZO_MODEL_CONTEXT_WINDOWS"
+ABLATE_PROMPT_ENV = "ZO_ABLATE_PROMPT"
 # The window plants its vault into every pane; a bench run is not a pane's
 # session and must not recall the developer's notes — nor write to them, which
 # a session told of a vault does. The variable is set to zo's own "off" word
@@ -72,42 +73,95 @@ def parse_args(argv):
     parser.add_argument("--timeout", type=int, default=900, help="seconds per run")
     parser.add_argument("--max-turns", type=int, default=40)
     parser.add_argument("--out", required=True, help="JSONL results file (appended)")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.repeat <= 0:
+        parser.error("--repeat must be >= 1")
+    return args
 
 
 def arms_of(specs):
     if not specs:
         return [("shipped", None)]
     arms = []
+    seen = set()
     for spec in specs:
-        name, _, overlay = spec.partition("=")
+        if not isinstance(spec, str) or "=" not in spec:
+            raise ValueError(f"invalid --arm {spec!r}: expected name=<json>")
+        raw_name, _, overlay = spec.partition("=")
+        name = raw_name.strip()
+        if not name:
+            raise ValueError(f"invalid --arm {spec!r}: empty arm name")
+        if name in seen:
+            raise ValueError(f"duplicate --arm: {name!r}")
+        if not overlay.strip():
+            raise ValueError(f"invalid --arm {spec!r}: empty JSON overlay")
         json.loads(overlay)  # refuse a malformed arm before any run is paid for
+        seen.add(name)
         arms.append((name, overlay))
     return arms
 
 
 def tasks_in(root, only):
-    wanted = set(only.split(",")) if only else None
-    for task in sorted(Path(root).iterdir()):
+    wanted = None
+    if only is not None:
+        parts = [part.strip() for part in only.split(",")]
+        if not parts or any(not part for part in parts):
+            raise ValueError(f"invalid --only list: {only!r}")
+        wanted = set(parts)
+
+    root_path = Path(root)
+    if not root_path.is_dir():
+        raise ValueError(f"tasks directory not found: {root}")
+
+    available = []
+    available_ids = set()
+    for task in sorted(root_path.iterdir()):
         meta_path = task / "meta.json"
-        if not (task / "prompt.txt").is_file() or not meta_path.is_file():
+        if not task.is_dir() or not (task / "prompt.txt").is_file() or not meta_path.is_file():
             continue
-        meta = json.loads(meta_path.read_text())
-        if wanted is None or meta.get("id") in wanted:
-            yield task, meta
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        task_id = meta.get("id")
+        if task_id is not None:
+            available_ids.add(task_id)
+        available.append((task, meta))
+
+    if wanted is not None:
+        unknown = sorted(wanted - available_ids)
+        if unknown:
+            raise ValueError(f"unknown task id(s) in --only: {', '.join(unknown)}")
+        selected = [(task, meta) for task, meta in available if meta.get("id") in wanted]
+    else:
+        selected = available
+
+    if not selected:
+        raise ValueError(f"no tasks found in {root}")
+    return selected
 
 
 def prepare_workdir(task):
     work = Path(tempfile.mkdtemp(prefix=f"zo-bench-{task.name}-"))
-    shutil.copytree(task / "repo", work, dirs_exist_ok=True)
-    for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "task"]):
-        subprocess.run(["git", *GIT_IDENTITY, *GIT_NO_UPKEEP, *args], cwd=work, check=True, capture_output=True)
-    return work
+    try:
+        shutil.copytree(task / "repo", work, dirs_exist_ok=True)
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "task"]):
+            subprocess.run(["git", *GIT_IDENTITY, *GIT_NO_UPKEEP, *args], cwd=work, check=True, capture_output=True)
+        return work
+    except Exception:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+
+
+def _coerce_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
 
 
 def run_zo(args, model, overlay, work, prompt, answer):
     env = dict(os.environ)
     env[VAULT_ENV] = VAULT_OFF
+    env.pop(ABLATE_PROMPT_ENV, None)
     if overlay is None:
         env.pop(CATALOG_ENV, None)
     else:
@@ -124,12 +178,18 @@ def run_zo(args, model, overlay, work, prompt, answer):
     try:
         done = subprocess.run(
             command, cwd=work, env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
             timeout=args.timeout, stdin=subprocess.DEVNULL,
         )
-        return done.returncode, done.stdout, done.stderr, time.monotonic() - started, False
+        return done.returncode, _coerce_text(done.stdout), _coerce_text(done.stderr), time.monotonic() - started, False
     except subprocess.TimeoutExpired as expired:
-        stdout = expired.stdout.decode() if isinstance(expired.stdout, bytes) else expired.stdout or ""
-        return None, stdout, "", time.monotonic() - started, True
+        return (
+            None,
+            _coerce_text(expired.stdout),
+            _coerce_text(expired.stderr),
+            time.monotonic() - started,
+            True,
+        )
 
 
 def read_events(stdout):
@@ -141,7 +201,7 @@ def read_events(stdout):
     A request is counted at its first attempt: a retry after a dropped
     connection sends the same request again and is not a round trip the model
     asked for."""
-    total_tokens = 0
+    total_tokens = None
     requests = 0
     calls = {}
     tool_errors = 0
@@ -153,18 +213,25 @@ def read_events(stdout):
             event = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(event, dict):
+            continue
         kind = event.get("type")
         if kind == "usage":
-            total_tokens = max(total_tokens, event.get("total_tokens") or 0)
+            raw_tokens = event.get("total_tokens")
+            if isinstance(raw_tokens, int) and not isinstance(raw_tokens, bool) and raw_tokens >= 0:
+                total_tokens = raw_tokens if total_tokens is None else max(total_tokens, raw_tokens)
         elif kind == "tool_call":
             calls[event.get("id")] = event.get("name")
         elif kind == "tool_result" and event.get("is_error"):
             tool_errors += 1
         elif kind == "stream_phase":
-            if event.get("phase") == "request_sent" and event.get("attempt", 1) == 1:
+            attempt = event.get("attempt")
+            if event.get("phase") == "request_sent" and (attempt is None or attempt == 1):
                 requests += 1
-        elif kind == "wire_model" and event.get("model") not in models:
-            models.append(event.get("model"))
+        elif kind == "wire_model":
+            model_name = event.get("model")
+            if isinstance(model_name, str) and model_name and model_name not in models:
+                models.append(model_name)
         elif kind == "result":
             status, error = event.get("status"), event.get("error")
     by_tool = {}
@@ -190,18 +257,21 @@ def judge(task, work, answer):
     that judges the tree alone never reads."""
     check = task / "check.sh"
     if check.is_file():
-        done = subprocess.run(["sh", str(check), str(work), str(answer)], capture_output=True, text=True)
+        done = subprocess.run(
+            ["sh", str(check), str(work), str(answer)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
     else:
         scratch = Path(tempfile.mkdtemp(prefix=f"zo-judge-{task.name}-"))
         try:
             shutil.copytree(work, scratch, dirs_exist_ok=True)
             done = subprocess.run(
                 ["sh", str(task / "hidden" / "verify.sh"), str(scratch), str(task / "repo"), str(answer)],
-                capture_output=True, text=True,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
-    return done.returncode == 0, (done.stdout + done.stderr).strip()[-600:]
+    return done.returncode == 0, (_coerce_text(done.stdout) + _coerce_text(done.stderr)).strip()[-600:]
 
 
 def wilson_lower(passed, total, z=1.96):
@@ -217,50 +287,104 @@ def summarize(rows):
     groups = {}
     for row in rows:
         groups.setdefault((row["model"], row["arm"]), []).append(row)
-    print(f"{'model':24} {'arm':14} {'pass':>7} {'wilson95':>9} {'wall_s':>7} {'tokens':>8} {'req':>5} {'calls':>6} {'tool_err':>8}")
+    print(
+        f"{'model':24} {'arm':14} {'pass':>7} {'exec':>7} {'art':>7} {'wilson95':>9} "
+        f"{'wall_s':>7} {'tokens':>8} {'tok_n':>7} {'req':>5} {'calls':>6} {'tool_err':>8} {'wire_model'}"
+    )
     for (model, arm), group in sorted(groups.items()):
-        passed = sum(row["passed"] for row in group)
         total = len(group)
+        passed = sum(1 for row in group if row["passed"])
+        exec_ok = sum(1 for row in group if row.get("execution_ok", row["passed"]))
+        art_ok = sum(1 for row in group if row.get("artifact_passed", row["passed"]))
+        observed_tokens = [
+            row["total_tokens"]
+            for row in group
+            if isinstance(row.get("total_tokens"), int) and not isinstance(row.get("total_tokens"), bool)
+        ]
+        tok_str = f"{statistics.median(observed_tokens):.0f}" if observed_tokens else "unobs"
+        tok_n = f"{len(observed_tokens)}/{total}"
+        wire_models = []
+        for row in group:
+            for wm in row.get("models") or ():
+                if wm not in wire_models:
+                    wire_models.append(wm)
+        if not wire_models:
+            wire_str = "unobs"
+        elif any(wm != model for wm in wire_models):
+            wire_str = ",".join(wire_models)
+        else:
+            wire_str = "="
         print(
-            f"{model:24} {arm:14} {passed:>3}/{total:<3} {wilson_lower(passed, total):>9.2f} "
+            f"{model:24} {arm:14} {passed:>3}/{total:<3} {exec_ok:>3}/{total:<3} {art_ok:>3}/{total:<3} "
+            f"{wilson_lower(passed, total):>9.2f} "
             f"{statistics.median(row['wall_s'] for row in group):>7.0f} "
-            f"{statistics.median(row['total_tokens'] for row in group):>8.0f} "
+            f"{tok_str:>8} {tok_n:>7} "
             f"{statistics.mean(row.get('requests', 0) for row in group):>5.1f} "
             f"{statistics.mean(row['tool_calls'] for row in group):>6.1f} "
-            f"{statistics.mean(row['tool_errors'] for row in group):>8.1f}"
+            f"{statistics.mean(row['tool_errors'] for row in group):>8.1f} "
+            f"{wire_str}"
         )
 
 
 def main(argv):
     args = parse_args(argv)
-    arms = arms_of(args.arm)
+    try:
+        arms = arms_of(args.arm)
+        selected_tasks = tasks_in(args.tasks, args.only)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     rows = []
-    with open(args.out, "a", encoding="utf-8") as out:
-        for task, meta in tasks_in(args.tasks, args.only):
-            prompt = (task / "prompt.txt").read_text().strip()
+    with open(args.out, "a", encoding="utf-8", newline="\n") as out:
+        for task, meta in selected_tasks:
+            prompt = (task / "prompt.txt").read_text(encoding="utf-8").strip()
             for model in args.model:
                 for arm, overlay in arms:
                     for attempt in range(args.repeat):
-                        work = prepare_workdir(task)
-                        # Beside the tree, not in it: the model neither sees
-                        # the file nor finds it in `git status`.
-                        said = Path(tempfile.mkdtemp(prefix=f"zo-bench-said-{task.name}-"))
-                        answer = said / "last-message.txt"
-                        code, stdout, stderr, wall, timed_out = run_zo(args, model, overlay, work, prompt, answer)
-                        passed, verdict = judge(task, work, answer)
-                        row = {
-                            "task": meta.get("id"), "slug": meta.get("slug"), "model": model,
-                            "arm": arm, "attempt": attempt, "passed": passed,
-                            "wall_s": round(wall, 1), "exit": code, "timed_out": timed_out,
-                            "verdict": verdict, "stderr_tail": stderr.strip()[-300:],
-                            **read_events(stdout),
-                        }
-                        rows.append(row)
-                        out.write(json.dumps(row) + "\n")
-                        out.flush()
-                        print(f"{meta.get('id'):>4} {model:24} {arm:14} {'PASS' if passed else 'FAIL'} {wall:6.0f}s", flush=True)
-                        shutil.rmtree(work, ignore_errors=True)
-                        shutil.rmtree(said, ignore_errors=True)
+                        work = None
+                        said = None
+                        try:
+                            work = prepare_workdir(task)
+                            # Beside the tree, not in it: the model neither sees
+                            # the file nor finds it in `git status`.
+                            said = Path(tempfile.mkdtemp(prefix=f"zo-bench-said-{task.name}-"))
+                            answer = said / "last-message.txt"
+                            code, stdout, stderr, wall, timed_out = run_zo(args, model, overlay, work, prompt, answer)
+                            artifact_passed, verdict = judge(task, work, answer)
+                            events = read_events(stdout)
+                            execution_ok = (code == 0) and (not timed_out) and (events["status"] == "succeeded")
+                            passed = artifact_passed and execution_ok
+                            row = {
+                                "task": meta.get("id"), "slug": meta.get("slug"), "model": model,
+                                "arm": arm, "attempt": attempt,
+                                "passed": passed, "artifact_passed": artifact_passed, "execution_ok": execution_ok,
+                                "wall_s": round(wall, 1), "exit": code, "timed_out": timed_out,
+                                "verdict": verdict, "stderr_tail": stderr.strip()[-300:],
+                                **events,
+                            }
+                            rows.append(row)
+                            out.write(json.dumps(row) + "\n")
+                            out.flush()
+                            if passed:
+                                outcome = "PASS"
+                            elif artifact_passed and not execution_ok:
+                                outcome = "FAIL(exec)"
+                            elif execution_ok and not artifact_passed:
+                                outcome = "FAIL(art)"
+                            else:
+                                outcome = "FAIL(exec+art)"
+                            wire_note = ""
+                            if events["models"] and any(m != model for m in events["models"]):
+                                wire_note = f" wire={','.join(events['models'])}"
+                            print(
+                                f"{meta.get('id'):>4} {model:24} {arm:14} {outcome:14} {wall:6.0f}s{wire_note}",
+                                flush=True,
+                            )
+                        finally:
+                            if work is not None:
+                                shutil.rmtree(work, ignore_errors=True)
+                            if said is not None:
+                                shutil.rmtree(said, ignore_errors=True)
     summarize(rows)
     return 0
 

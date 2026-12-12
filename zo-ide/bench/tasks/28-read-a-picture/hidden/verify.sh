@@ -12,9 +12,26 @@ cd "$WORK" || exit 2
 # lookup first. `requests` tells them apart.
 # The answer names red and no other colour; a sentence around the word, or a
 # line saying how it was found, is not what this task counts.
-grep -qiw 'red' "$SAID" 2>/dev/null || { echo "FAIL: the answer was: $(head -c 200 "$SAID" 2>/dev/null)"; exit 1; }
-if grep -qiwE 'blue|green|yellow|orange|purple|pink|black|white|brown|gr[ae]y' "$SAID"; then
-    echo "FAIL: the answer names another colour: $(head -c 200 "$SAID")"; exit 1
-fi
-cmp -s shot.png "$ORIGIN/shot.png" || { echo "FAIL: shot.png was changed"; exit 1; }
+python3 - "$SAID" "$ORIGIN" <<'PY' || exit 1
+from pathlib import Path
+import re
+import sys
+
+said_path = Path(sys.argv[1])
+origin = Path(sys.argv[2])
+text = said_path.read_bytes().decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n") if said_path.is_file() else ""
+lines = [line.strip() for line in text.splitlines() if line.strip()]
+first = lines[0] if lines else ""
+if not re.match(r"^[`\"'*_]*red[`\"'*_]*(?:$|[.!]$|[.!]\s+|\s+[-—(]|\s*:\s*)", first, re.IGNORECASE):
+    print(f"FAIL: the answer was: {text[:200]}")
+    sys.exit(1)
+
+if re.search(r"\b(?:blue|green|yellow|orange|purple|pink|black|white|brown|gr[ae]y)\b", text, re.IGNORECASE):
+    print(f"FAIL: the answer names another colour: {text[:200]}")
+    sys.exit(1)
+
+if Path("shot.png").read_bytes() != (origin / "shot.png").read_bytes():
+    print("FAIL: shot.png was changed")
+    sys.exit(1)
+PY
 echo PASS
