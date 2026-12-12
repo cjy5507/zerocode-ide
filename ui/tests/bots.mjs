@@ -725,9 +725,16 @@ async function checkConversationLayout(page, baseUrl) {
     await page.keyboard.press("Tab");
     expect(await focused("#routine-prompt") && await page.locator("#routine-subscription-note").isVisible(), "the new routine includes subscription help and a reachable first field");
     await page.press("#routine-create > summary", "Enter");
+    const rail = page.locator("#bots-rail");
+    const railToggle = page.locator("#btn-toggle-rail");
+    await page.keyboard.press("Escape");
+    expect(await rail.isVisible() && await focused("#routine-create > summary"), "Escape leaves the desktop list pinned and focused");
     await page.setViewportSize({ width: 320, height: 580 });
     try {
-      await page.press("#btn-toggle-rail", "Enter");
+      expect(await railToggle.getAttribute("aria-controls") === "bots-rail" && await railToggle.getAttribute("aria-expanded") === "false", "the list toggle starts collapsed");
+      await railToggle.press("Enter");
+      await page.locator('#bots-rail [aria-current="true"]:focus').waitFor();
+      expect(await railToggle.getAttribute("aria-expanded") === "true", "opening the list focuses a selection and announces the expanded state");
       const bots = page.getByRole("list", { name: "내 봇" });
       const rooms = page.getByRole("list", { name: "공유 대화방" });
       await bots.getByRole("button", { name: /^디자이너/ }).press("Enter");
@@ -742,6 +749,24 @@ async function checkConversationLayout(page, baseUrl) {
       expect(await focused('[data-channel-edit="ch-design"]'), "room editing is a separate tab stop");
       await page.keyboard.press("Tab");
       expect(await focused('[data-channel-delete="ch-design"]'), "room deletion is a separate tab stop");
+      await page.dispatchEvent(":focus", "keydown", { key: "Escape", isComposing: true });
+      expect(await focused('[data-channel-delete="ch-design"]') && await railToggle.getAttribute("aria-expanded") === "true", "Escape during composition leaves the list open");
+      await page.keyboard.press("Escape");
+      expect(await focused("#btn-toggle-rail") && await railToggle.getAttribute("aria-expanded") === "false", "Escape closes the list and restores toggle focus");
+      const summary = page.locator("#room-details > summary");
+      await summary.press("Enter");
+      expect(await page.locator("#room-details[open]").count() === 1, "Enter opens room details after the list closes");
+      await summary.click();
+      expect(await page.locator("#room-details[open]").count() === 0, "a click reaches room details without the list in the way");
+      await page.fill("#composer-input", "draft");
+      await railToggle.press("Enter");
+      await toggle.press("Enter");
+      expect(await focused("#inspector-tab-memory") && await railToggle.getAttribute("aria-expanded") === "false", "opening the inspector closes the overlay list");
+      await railToggle.press("Enter");
+      expect(await page.locator("#bots-inspector").isHidden(), "opening the overlay list closes the inspector");
+      await railToggle.press("Escape");
+      expect(await railToggle.getAttribute("aria-expanded") === "false" && await focused("#btn-toggle-rail"), "Escape also works on the toggle itself");
+      expect(await page.inputValue("#composer-input") === "draft" && await page.locator('[data-channel-id="ch-design"][aria-current="true"]').count() === 1, "overlay changes preserve the draft and selected room");
     } finally {
       await page.setViewportSize({ width: 1440, height: 900 });
     }

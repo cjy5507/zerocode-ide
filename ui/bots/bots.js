@@ -140,6 +140,7 @@
   let mentionIndex = 0;
   let mentionPopupSig = "";
   const narrowLayout = window.matchMedia("(max-width: 1020px)");
+  const mobileRail = window.matchMedia("(max-width: 720px)");
   let desktopInspectorOpen = false;
   let narrowInspectorOpen = false;
   let modalAccountId = "";
@@ -290,6 +291,7 @@
 
   const dom = {
     rail: document.getElementById("bots-rail"),
+    btnToggleRail: document.getElementById("btn-toggle-rail"),
     inspector: document.getElementById("bots-inspector"),
     btnToggleInspector: document.getElementById("btn-toggle-inspector"),
     inspectorNoBot: document.getElementById("inspector-no-bot"),
@@ -6076,7 +6078,36 @@
     dom.btnToggleInspector.setAttribute("aria-expanded", String(open));
   }
 
+  function setRailOpen(open) {
+    if (open && !mobileRail.matches) return;
+    if (open && !dom.inspector.hidden) setInspectorOpen(false);
+    dom.rail.classList.toggle("is-open", open);
+    dom.btnToggleRail.setAttribute("aria-expanded", String(open));
+    if (!open) {
+      if (mobileRail.matches && dom.rail.contains(document.activeElement)) dom.btnToggleRail.focus();
+      return;
+    }
+    const opener = document.activeElement;
+    const focusSelection = () => {
+      if (dom.rail.classList.contains("is-open") && document.activeElement === opener) {
+        (dom.rail.querySelector('[aria-current="true"]') || dom.btnNewRoom).focus();
+      }
+    };
+    focusSelection();
+    // The visibility transition can leave the list unfocusable until the next frame.
+    if (document.activeElement === opener) requestAnimationFrame(focusSelection);
+  }
+
+  function onRailKeydown(ev) {
+    if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return;
+    if (!mobileRail.matches || !dom.rail.classList.contains("is-open")) return;
+    if (modalCtrl.active || dom.vaultPickerPopover?.hidden === false) return;
+    ev.preventDefault();
+    setRailOpen(false);
+  }
+
   function setInspectorOpen(open) {
+    if (open && dom.rail.classList.contains("is-open")) setRailOpen(false);
     if (narrowLayout.matches) narrowInspectorOpen = open;
     else desktopInspectorOpen = open;
     paintInspectorVisibility();
@@ -6650,8 +6681,13 @@
       void invokeCmd("focus_ide_window");
     });
 
-    document.getElementById("btn-toggle-rail").addEventListener("click", () => {
-      dom.rail.classList.toggle("is-open");
+    dom.btnToggleRail.addEventListener("click", () => {
+      setRailOpen(!dom.rail.classList.contains("is-open"));
+    });
+    dom.rail.addEventListener("keydown", onRailKeydown);
+    dom.btnToggleRail.addEventListener("keydown", onRailKeydown);
+    mobileRail.addEventListener("change", () => {
+      if (!mobileRail.matches) setRailOpen(false);
     });
 
     narrowLayout.addEventListener("change", paintInspectorVisibility);
