@@ -75,21 +75,86 @@ impl std::fmt::Display for TurnAborted {
 /// The stop is a flag with no waker ([`runtime::HookAbortSignal`]), so it is polled.
 const ABORT_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// How long post-decision draining waits without receiver progress after a late
+/// abort before releasing a stalled full screen channel.
+const LATE_ABORT_DRAIN_INACTIVITY: std::time::Duration = std::time::Duration::from_millis(250);
+
 pub(in crate::session) async fn wait_for_abort(abort: &runtime::HookAbortSignal) {
     while !abort.is_aborted() {
         tokio::time::sleep(ABORT_POLL).await;
     }
 }
 
-enum StreamRace {
-    Decided(Result<runtime::TurnSummary, runtime::StreamingTurnError>),
-    DecidedNoDrain(Result<runtime::TurnSummary, runtime::StreamingTurnError>),
-    ReceiverDropped,
-    Aborted,
+async fn wait_with_late_abort_inactivity<T, F>(
+    fut: F,
+    abort: &runtime::HookAbortSignal,
+    cancel_seen: &mut bool,
+    inactivity: std::time::Duration,
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    if !*cancel_seen {
+        if abort.is_aborted() {
+            *cancel_seen = true;
+        } else {
+            tokio::select! {
+                biased;
+                output = &mut fut => return Some(output),
+                () = wait_for_abort(abort) => {
+                    *cancel_seen = true;
+                }
+            }
+        }
+    }
+    tokio::time::timeout(inactivity, fut).await.ok()
 }
 
-enum StreamOutcome {
+async fn drain_after_decision(
+    mut pending: Option<RenderBlock>,
+    render_rx: &mut tokio::sync::mpsc::Receiver<RenderBlock>,
+    block_tx: &tokio::sync::mpsc::Sender<RenderBlock>,
+    abort: &runtime::HookAbortSignal,
+    inactivity: std::time::Duration,
+) {
+    let mut cancel_seen = abort.is_aborted();
+    loop {
+        let block = if let Some(block) = pending.take() {
+            block
+        } else {
+            let Some(Some(block)) = wait_with_late_abort_inactivity(
+                render_rx.recv(),
+                abort,
+                &mut cancel_seen,
+                inactivity,
+            )
+            .await
+            else {
+                break;
+            };
+            block
+        };
+        let Some(Ok(permit)) = wait_with_late_abort_inactivity(
+            block_tx.reserve(),
+            abort,
+            &mut cancel_seen,
+            inactivity,
+        )
+        .await
+        else {
+            break;
+        };
+        permit.send(block);
+    }
+}
+
+enum StreamRace {
     Decided(
+        Result<runtime::TurnSummary, runtime::StreamingTurnError>,
+        Option<runtime::HookAbortOrigin>,
+    ),
+    DecidedNoDrain(
         Result<runtime::TurnSummary, runtime::StreamingTurnError>,
         Option<runtime::HookAbortOrigin>,
     ),
@@ -101,8 +166,10 @@ enum StreamOutcome {
 ///
 /// 취소 감시는 런타임 턴이 결정되는 순간까지만 경합한다. 일단 턴이 성공 또는
 /// 실패로 결정되면, 화면 채널 전송 대기 중 늦은 취소나 receiver drop 이 그
-/// 결과를 바꾸지 않는다. 아직 미완료인 상태에서 호출자의 receiver 가 끊기면
-/// 진행 중 턴을 호스트 중단으로 취소한다.
+/// 결과를 바꾸지 않는다. 결정 후 늦은 취소가 와도 수신자가 읽는 동안은 남은
+/// 블록을 끝까지 전달하고, receiver drop 은 즉시, 취소 뒤 전혀 읽지 않는
+/// 채널만 일정 무진행 시간 뒤 해제한다. 아직 미완료인 상태에서 호출자의
+/// receiver 가 끊기면 진행 중 턴을 호스트 중단으로 취소한다.
 pub(crate) async fn drive_render_stream(
     rt: &mut runtime::ConversationRuntime<crate::AnthropicRuntimeClient, crate::CliToolExecutor>,
     live_client: Arc<dyn runtime::AsyncApiClient>,
@@ -141,15 +208,20 @@ where
     rt.set_async_api_client(live_client);
     rt.set_context_model(model);
     let (render_tx, mut render_rx) = tokio::sync::mpsc::channel::<RenderBlock>(64);
+    let mut pending: Option<RenderBlock> = None;
 
     // 턴 시작을 알리는 `· session start · model …` System 블록이 여기 있었다.
     // codex 패인에는 그런 줄이 없다 — 배너가 이미 모델을 말했고, 턴마다
     // 되풀이할 이유도 없다. 렌더러에서 문자열로 숨기는 대신 근원에서 뺀다.
-    let stream_outcome = {
+    let raced = {
         let turn = rt.run_turn_streaming_maybe_deep(input, images, render_tx, prompter);
         let forward = async {
             while let Some(block) = render_rx.recv().await {
-                block_tx.send(block).await.map_err(|_| ())?;
+                pending = Some(block);
+                let permit = block_tx.reserve().await.map_err(|_| ())?;
+                if let Some(queued) = pending.take() {
+                    permit.send(queued);
+                }
             }
             Ok::<(), ()>(())
         };
@@ -157,40 +229,39 @@ where
         tokio::pin!(turn);
         tokio::pin!(forward);
         tokio::pin!(abort_wait);
-        let raced = tokio::select! {
+        tokio::select! {
             biased;
-            turn_result = &mut turn => StreamRace::Decided(turn_result),
+            turn_result = &mut turn => StreamRace::Decided(turn_result, abort.origin()),
             forward_result = &mut forward => match forward_result {
                 Ok(()) => tokio::select! {
                     biased;
-                    turn_result = &mut turn => StreamRace::DecidedNoDrain(turn_result),
+                    turn_result = &mut turn => {
+                        StreamRace::DecidedNoDrain(turn_result, abort.origin())
+                    }
                     () = &mut abort_wait => StreamRace::Aborted,
                 },
                 Err(()) => StreamRace::ReceiverDropped,
             },
             () = &mut abort_wait => StreamRace::Aborted,
-        };
-        match raced {
-            StreamRace::Decided(turn_result) => {
-                let origin = abort.origin();
-                tokio::select! {
-                    biased;
-                    _ = &mut forward => {}
-                    () = &mut abort_wait => {}
-                }
-                StreamOutcome::Decided(turn_result, origin)
-            }
-            StreamRace::DecidedNoDrain(turn_result) => {
-                StreamOutcome::Decided(turn_result, abort.origin())
-            }
-            StreamRace::ReceiverDropped => StreamOutcome::ReceiverDropped,
-            StreamRace::Aborted => StreamOutcome::Aborted,
         }
     };
 
-    match stream_outcome {
-        StreamOutcome::Decided(result, origin) => Some(classify_stream_outcome(Ok(result), origin)),
-        StreamOutcome::ReceiverDropped => {
+    match raced {
+        StreamRace::Decided(result, origin) => {
+            drain_after_decision(
+                pending,
+                &mut render_rx,
+                &block_tx,
+                &abort,
+                LATE_ABORT_DRAIN_INACTIVITY,
+            )
+            .await;
+            Some(classify_stream_outcome(Ok(result), origin))
+        }
+        StreamRace::DecidedNoDrain(result, origin) => {
+            Some(classify_stream_outcome(Ok(result), origin))
+        }
+        StreamRace::ReceiverDropped => {
             if !rt.hook_abort_signal().is_handled() {
                 let _ = rt.cancel_streaming_turn_by_host("render stream receiver dropped");
             }
@@ -199,7 +270,7 @@ where
                 rt.hook_abort_signal().origin(),
             ))
         }
-        StreamOutcome::Aborted => None,
+        StreamRace::Aborted => None,
     }
 }
 
@@ -240,7 +311,10 @@ pub(crate) mod tests {
     };
     use tokio::sync::{mpsc, Notify};
 
-    use super::{classify_stream_outcome, drive_render_stream_with, TurnAborted, TurnVerdict};
+    use super::{
+        classify_stream_outcome, drain_after_decision, drive_render_stream_with, TurnAborted,
+        TurnVerdict, ABORT_POLL, LATE_ABORT_DRAIN_INACTIVITY,
+    };
 
     pub(in crate::session) struct UnusedSyncClient;
 
@@ -563,6 +637,8 @@ pub(crate) mod tests {
         LateUserCancel,
         LateHostAbort,
         LateReceiverDrop,
+        LateUserCancelThenDrain,
+        LateHostAbortThenDrain,
     }
 
     async fn run_full_queue_case(
@@ -570,7 +646,7 @@ pub(crate) mod tests {
         action: QueueAction,
     ) -> (
         Result<runtime::TurnSummary, TurnAborted>,
-        Vec<String>,
+        Vec<(String, bool)>,
         Vec<runtime::TurnOutcome>,
     ) {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -594,7 +670,10 @@ pub(crate) mod tests {
         let trace_session = session_id.clone();
         let trigger_signal = signal.clone();
         let (keep_rx_alive, moved_rx) = match action {
-            QueueAction::DrainInOrder | QueueAction::LateReceiverDrop => (None, Some(block_rx)),
+            QueueAction::DrainInOrder
+            | QueueAction::LateReceiverDrop
+            | QueueAction::LateUserCancelThenDrain
+            | QueueAction::LateHostAbortThenDrain => (None, Some(block_rx)),
             QueueAction::LateUserCancel | QueueAction::LateHostAbort => (Some(block_rx), None),
         };
         let trigger = tokio::spawn(async move {
@@ -614,21 +693,35 @@ pub(crate) mod tests {
             assert!(ready, "turn must decide while bounded channel is full");
             drop(probe);
             tokio::task::yield_now().await;
-            let mut texts = Vec::new();
+            let mut blocks = Vec::new();
             match action {
                 QueueAction::DrainInOrder => {
                     let mut rx = moved_rx.expect("receiver for normal drain");
                     while let Some(block) = rx.recv().await {
-                        if let RenderBlock::TextDelta { text, .. } = block {
-                            texts.push(text);
+                        if let RenderBlock::TextDelta { text, done, .. } = block {
+                            blocks.push((text, done));
                         }
                     }
                 }
                 QueueAction::LateUserCancel => trigger_signal.abort(),
                 QueueAction::LateHostAbort => trigger_signal.abort_host(),
                 QueueAction::LateReceiverDrop => drop(moved_rx),
+                QueueAction::LateUserCancelThenDrain | QueueAction::LateHostAbortThenDrain => {
+                    if matches!(action, QueueAction::LateUserCancelThenDrain) {
+                        trigger_signal.abort();
+                    } else {
+                        trigger_signal.abort_host();
+                    }
+                    tokio::time::sleep(ABORT_POLL * 2).await;
+                    let mut rx = moved_rx.expect("receiver for resumed drain");
+                    while let Some(block) = rx.recv().await {
+                        if let RenderBlock::TextDelta { text, done, .. } = block {
+                            blocks.push((text, done));
+                        }
+                    }
+                }
             }
-            texts
+            blocks
         });
 
         let outcome = tokio::time::timeout(
@@ -638,26 +731,26 @@ pub(crate) mod tests {
         .await
         .expect("decided full-queue stream must not hang");
         drop(keep_rx_alive);
-        let texts = trigger.await.expect("trigger task");
+        let blocks = trigger.await.expect("trigger task");
         let traces = runtime::turn_trace::read_session(dir.path(), &session_id)
             .into_iter()
             .map(|record| record.outcome)
             .collect();
-        (outcome, texts, traces)
+        (outcome, blocks, traces)
     }
 
     #[tokio::test]
     async fn full_queue_preserves_decided_completion_and_failure_across_late_cancels_and_normal_drain()
     {
-        let (drained_ok, drained_texts, drained_traces) =
+        let (drained_ok, drained_blocks, drained_traces) =
             run_full_queue_case(None, QueueAction::DrainInOrder).await;
         assert_eq!(drained_ok.expect("normal drain completes").iterations, 1);
         assert_eq!(
-            drained_texts,
+            drained_blocks,
             vec![
-                "first ".to_string(),
-                "second ".to_string(),
-                "third".to_string()
+                ("first ".to_string(), false),
+                ("second ".to_string(), false),
+                ("third".to_string(), true),
             ]
         );
         assert_eq!(drained_traces, vec![runtime::TurnOutcome::Completed]);
@@ -679,5 +772,183 @@ pub(crate) mod tests {
             );
             assert_eq!(err_traces, vec![runtime::TurnOutcome::Failed]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_queue_resumed_receiver_gets_complete_answer_and_done_after_late_cancel() {
+        let expected_completed = vec![
+            ("first ".to_string(), false),
+            ("second ".to_string(), false),
+            ("third".to_string(), true),
+        ];
+        let expected_failed = vec![
+            ("first ".to_string(), false),
+            ("second ".to_string(), false),
+            ("third".to_string(), false),
+        ];
+        for action in [
+            QueueAction::LateUserCancelThenDrain,
+            QueueAction::LateHostAbortThenDrain,
+        ] {
+            let (ok_outcome, ok_blocks, ok_traces) = run_full_queue_case(None, action).await;
+            let verdict = TurnVerdict::of(&ok_outcome);
+            assert_eq!(
+                (verdict.completed(), verdict.cancelled, verdict.failed),
+                (true, false, false)
+            );
+            assert!(verdict.error_note.is_none());
+            assert_eq!(ok_outcome.expect("decided completion survives late cancel").iterations, 1);
+            assert_eq!(ok_blocks, expected_completed);
+            assert_eq!(ok_traces, vec![runtime::TurnOutcome::Completed]);
+
+            let (err_outcome, err_blocks, err_traces) =
+                run_full_queue_case(Some("provider 500 boom"), action).await;
+            assert_eq!(
+                err_outcome.expect_err("decided failure survives late cancel"),
+                TurnAborted::Failed("runtime: provider 500 boom".to_string())
+            );
+            assert_eq!(err_blocks, expected_failed);
+            assert_eq!(err_traces, vec![runtime::TurnOutcome::Failed]);
+        }
+    }
+
+    fn text_block(text: &str, done: bool) -> RenderBlock {
+        RenderBlock::TextDelta {
+            id: BlockId(1),
+            text: text.to_string(),
+            done,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_after_decision_keeps_unbounded_normal_drain_and_progress_after_late_abort() {
+        let normal_abort = HookAbortSignal::new();
+        let (render_tx, mut render_rx) = mpsc::channel(4);
+        let (block_tx, mut block_rx) = mpsc::channel(1);
+        block_tx.send(text_block("first ", false)).await.expect("fill queue");
+        render_tx.send(text_block("third", true)).await.expect("buffer third");
+        drop(render_tx);
+        let reader = tokio::spawn(async move {
+            tokio::time::sleep(LATE_ABORT_DRAIN_INACTIVITY * 4).await;
+            let mut received = Vec::new();
+            while let Some(block) = block_rx.recv().await {
+                if let RenderBlock::TextDelta { text, done, .. } = block {
+                    received.push((text, done));
+                }
+            }
+            received
+        });
+        drain_after_decision(
+            Some(text_block("second ", false)),
+            &mut render_rx,
+            &block_tx,
+            &normal_abort,
+            LATE_ABORT_DRAIN_INACTIVITY,
+        )
+        .await;
+        drop(block_tx);
+        assert_eq!(
+            reader.await.expect("normal slow reader"),
+            vec![
+                ("first ".to_string(), false),
+                ("second ".to_string(), false),
+                ("third".to_string(), true),
+            ]
+        );
+
+        let late_abort = HookAbortSignal::new();
+        late_abort.abort();
+        let (render_tx, mut render_rx) = mpsc::channel(4);
+        let (block_tx, mut block_rx) = mpsc::channel(1);
+        block_tx.send(text_block("first ", false)).await.expect("fill queue");
+        render_tx.send(text_block("third ", false)).await.expect("buffer third");
+        render_tx.send(text_block("fourth", true)).await.expect("buffer fourth");
+        drop(render_tx);
+        let step = LATE_ABORT_DRAIN_INACTIVITY / 2;
+        let paced_reader = tokio::spawn(async move {
+            let mut received = Vec::new();
+            loop {
+                tokio::time::sleep(step).await;
+                let Some(block) = block_rx.recv().await else {
+                    break;
+                };
+                if let RenderBlock::TextDelta { text, done, .. } = block {
+                    received.push((text, done));
+                }
+            }
+            received
+        });
+        drain_after_decision(
+            Some(text_block("second ", false)),
+            &mut render_rx,
+            &block_tx,
+            &late_abort,
+            LATE_ABORT_DRAIN_INACTIVITY,
+        )
+        .await;
+        drop(block_tx);
+        assert_eq!(
+            paced_reader.await.expect("progressing reader after late abort"),
+            vec![
+                ("first ".to_string(), false),
+                ("second ".to_string(), false),
+                ("third ".to_string(), false),
+                ("fourth".to_string(), true),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_after_decision_releases_dropped_immediately_and_stalled_after_inactivity() {
+        let drop_abort = HookAbortSignal::new();
+        drop_abort.abort();
+        let (render_tx, mut render_rx) = mpsc::channel(4);
+        let (block_tx, block_rx) = mpsc::channel(1);
+        block_tx.send(text_block("first ", false)).await.expect("fill queue");
+        render_tx.send(text_block("third", true)).await.expect("buffer third");
+        drop(render_tx);
+        let dropper = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            drop(block_rx);
+        });
+        let drop_started = tokio::time::Instant::now();
+        drain_after_decision(
+            Some(text_block("second ", false)),
+            &mut render_rx,
+            &block_tx,
+            &drop_abort,
+            LATE_ABORT_DRAIN_INACTIVITY,
+        )
+        .await;
+        let drop_elapsed = drop_started.elapsed();
+        dropper.await.expect("dropper");
+        assert!(
+            drop_elapsed < LATE_ABORT_DRAIN_INACTIVITY / 2,
+            "receiver drop should release immediately, waited {drop_elapsed:?}"
+        );
+
+        let stall_abort = HookAbortSignal::new();
+        stall_abort.abort_host();
+        let (render_tx, mut render_rx) = mpsc::channel(4);
+        let (block_tx, keep_rx_alive) = mpsc::channel(1);
+        block_tx.send(text_block("first ", false)).await.expect("fill queue");
+        render_tx.send(text_block("third", true)).await.expect("buffer third");
+        drop(render_tx);
+        let stall_started = tokio::time::Instant::now();
+        drain_after_decision(
+            Some(text_block("second ", false)),
+            &mut render_rx,
+            &block_tx,
+            &stall_abort,
+            LATE_ABORT_DRAIN_INACTIVITY,
+        )
+        .await;
+        let stall_elapsed = stall_started.elapsed();
+        drop(keep_rx_alive);
+        assert!(
+            stall_elapsed >= LATE_ABORT_DRAIN_INACTIVITY
+                && stall_elapsed < LATE_ABORT_DRAIN_INACTIVITY * 2,
+            "stalled receiver should release at inactivity bound, waited {stall_elapsed:?}"
+        );
     }
 }
