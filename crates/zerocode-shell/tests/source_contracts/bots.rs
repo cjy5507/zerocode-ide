@@ -2281,3 +2281,42 @@ fn bots_v3_phase2_failover_attachments_bridge_and_remote_contracts() {
         );
     }
 }
+
+#[test]
+fn bots_yolo_mode_is_opt_in_person_only_and_never_skips_questions() {
+    let model = shipped_source(CORE_BOTS_MODEL);
+    let binding = block_after(&model, "pub struct BotRuntimeBinding");
+    assert!(
+        binding.contains("#[serde(default") && binding.contains("pub yolo: bool"),
+        "BotRuntimeBinding.yolo must default to false via #[serde(default)]"
+    );
+
+    let bots_cmd = shipped_source(BOTS_CMD);
+    let set_yolo = block_after(&bots_cmd, "pub(crate) fn bots_set_yolo(");
+    assert!(
+        set_yolo.contains("turn_hand_of(hand) != TurnHand::Person")
+            && set_yolo.contains("evict_warm_for_bot(")
+            && set_yolo.contains("yolo_unsupported_for_endpoint"),
+        "bots_set_yolo must require TurnHand::Person, reject ZoEndpoint, and evict warm sessions"
+    );
+
+    let ask_person = block_after(&bots_cmd, "fn ask_person(&self");
+    assert!(
+        ask_person.contains("self.bot.binding.yolo")
+            && ask_person.contains(r#"ask.kind != "question""#)
+            && ask_person.contains("return PersonReply::Allow"),
+        "LiveWire::ask_person must auto-allow tool approvals in YOLO mode while still prompting for questions"
+    );
+
+    let self_surface = shipped_source(SELF_SURFACE);
+    assert!(
+        self_surface.contains("\"bots_set_yolo\""),
+        "bots_set_yolo must be in PERSON_ONLY_COMMANDS"
+    );
+
+    let main_rs = shipped_source(SHELL_MAIN);
+    assert!(
+        main_rs.contains("cmd::bots::bots_set_yolo"),
+        "cmd::bots::bots_set_yolo must be registered in main.rs"
+    );
+}

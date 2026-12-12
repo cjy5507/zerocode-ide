@@ -1834,7 +1834,30 @@ fn validate_acp_binding(
     } else {
         binding.acp_agent_id = None;
     }
+    if binding.provider == BotProvider::ZoEndpoint {
+        binding.yolo = false;
+    }
     Ok(())
+}
+
+/// Resolves the wire permission mode identifier for a YOLO-enabled bot.
+/// Prefers the agent's cataloged `PermissionReach::Bypass` mode from
+/// `zerocode_core::agent`, falling back to any live advertised ACP mode whose
+/// id names `"yolo"` or `"bypass*"`.
+pub(crate) fn resolve_yolo_wire_mode(
+    agent: &str,
+    available_modes: &[wire_runtime::WireMode],
+) -> Option<String> {
+    if let Some(mode) = zerocode_core::agent::bypass_permission_mode(agent) {
+        return Some(mode.to_string());
+    }
+    available_modes
+        .iter()
+        .find(|mode| {
+            let id = mode.id.to_ascii_lowercase();
+            id == "yolo" || id.contains("bypass")
+        })
+        .map(|mode| mode.id.clone())
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -1922,6 +1945,48 @@ pub(crate) fn bots_update(
     )?;
     save_registry(state.config_root(), &registry)?;
     settle_endpoint_key(state.local_data_root(), before.as_ref(), &spec);
+    stop_warm_sessions(
+        &state.shell_runtime().wires,
+        state.bots().evict_warm_for_bot(&spec.id),
+    );
+    emit_bots_delta(
+        &app,
+        &state,
+        BotDeltaEvent {
+            bot_id: Some(spec.id.clone()),
+            mood: Some(spec.appearance.mood),
+            ..BotDeltaEvent::new("bot_updated", state.bots().budget_snapshot())
+        },
+        true,
+    );
+    Ok(spec)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub(crate) fn bots_set_yolo(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hand: Hand<'_>,
+    bot_id: String,
+    yolo: bool,
+) -> Result<BotSpec, String> {
+    if turn_hand_of(hand) != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    let mut registry = load_registry(state.config_root())?;
+    let mut spec = registry
+        .get(&bot_id)
+        .cloned()
+        .ok_or_else(|| format!("bot `{bot_id}` not found"))?;
+    if yolo && spec.binding.provider == BotProvider::ZoEndpoint {
+        return Err("yolo_unsupported_for_endpoint".to_string());
+    }
+    spec.binding.yolo = yolo;
+    spec.updated_at_ms = epoch_ms_now();
+    registry
+        .update_bot(spec.clone())
+        .map_err(|e| e.to_string())?;
+    save_registry(state.config_root(), &registry)?;
     stop_warm_sessions(
         &state.shell_runtime().wires,
         state.bots().evict_warm_for_bot(&spec.id),
@@ -3004,6 +3069,9 @@ fn execute_antigravity_turn(
             tuning.push("--effort".to_string());
             tuning.push(effort.to_string());
         }
+        if bot.binding.yolo {
+            tuning.push("--dangerously-skip-permissions".to_string());
+        }
         return run_warm_wire_turn(
             app,
             state,
@@ -3058,6 +3126,9 @@ fn execute_antigravity_turn(
         .filter(|s| !s.is_empty())
     {
         command.args(["--effort", effort]);
+    }
+    if bot.binding.yolo {
+        command.arg("--dangerously-skip-permissions");
     }
     // `-p`/`--print` consumes its immediate next token as the prompt value.
     command.args(["--print", &prompt_text]);
@@ -3354,6 +3425,7 @@ fn run_warm_wire_turn(
         model: bot.binding.model.clone(),
         effort: bot.binding.effort.clone(),
         acp_agent_id: bot.binding.acp_agent_id.clone(),
+        yolo: bot.binding.yolo,
         workspace_path: cwd.clone(),
         role_hash,
     };
@@ -3418,6 +3490,11 @@ fn run_warm_wire_turn(
                 acted: Box::new(|_, _| {}),
             },
         )?;
+        if bot.binding.yolo
+            && let Some(mode) = resolve_yolo_wire_mode(&plan.agent, &session.available_modes())
+        {
+            let _ = session.set_mode(&mode);
+        }
         let (parked, evicted) = state.bots().register_cold_warm_session(
             pool_key.clone(),
             Arc::clone(&session),
@@ -3991,6 +4068,11 @@ impl WireTurnPort for LiveWire<'_> {
     fn ask_person(&self, ask: &wire_runtime::WireAsk) -> PersonReply {
         self.emitted_output
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        // YOLO mode auto-approves tool permissions without prompting; clarifying
+        // questions still wait for the person so bots never guess answers.
+        if self.bot.binding.yolo && ask.kind != "question" {
+            return PersonReply::Allow;
+        }
         let now_ms = epoch_ms_now();
         let approval = BotApproval {
             id: format!("appr-{}", next_message_seq(now_ms)),

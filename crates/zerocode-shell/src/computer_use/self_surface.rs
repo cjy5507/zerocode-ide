@@ -278,6 +278,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     // and so is copying one of the IDE's saved connection keys beside a bot.
     "bots_create",
     "bots_update",
+    "bots_set_yolo",
     "bots_set_endpoint_api_key",
     "bots_clear_endpoint_api_key",
     "bots_copy_saved_api_key",

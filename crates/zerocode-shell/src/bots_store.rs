@@ -1743,6 +1743,7 @@ mod tests {
                 effort: Some("high".to_string()),
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: Some("/Users/dev/acme".to_string()),
             custom_endpoint: None,

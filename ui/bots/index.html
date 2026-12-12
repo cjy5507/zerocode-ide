@@ -165,6 +165,18 @@
             <div class="bots-stage-controls">
               <button
                 type="button"
+                class="bots-btn bots-btn-ghost bots-yolo-toggle"
+                id="btn-toggle-yolo"
+                hidden
+                aria-pressed="false"
+                title="도구 권한 요청을 묻지 않고 자동 허용합니다 (질문은 그대로 묻습니다)"
+                data-i18n="bots.yoloToggleOff"
+                data-i18n-title="bots.yoloToggleTitle"
+              >
+                YOLO 꺼짐
+              </button>
+              <button
+                type="button"
                 class="bots-btn bots-btn-you"
                 id="btn-take-control"
                 hidden
@@ -714,6 +726,16 @@
               <div class="bots-backup-accounts-list" id="bot-backup-accounts-list" role="group" aria-labelledby="bot-backup-accounts-label"></div>
               <p class="bots-field-hint" data-i18n="bots.backupAccountsHint">
                 기본 계정이 한도에 닿으면 체크한 백업 계정으로 자동 전환합니다.
+              </p>
+            </div>
+
+            <div class="bots-field bots-yolo-field" id="form-yolo-wrap">
+              <label class="bots-yolo-check" for="form-yolo">
+                <input id="form-yolo" type="checkbox" />
+                <span data-i18n="bots.yoloModalLabel">YOLO 모드 (도구 권한 자동 허용)</span>
+              </label>
+              <p class="bots-field-hint" data-i18n="bots.yoloModalHint">
+                파일 편집·명령 실행 권한을 묻지 않고 자동 허용합니다. 기본값은 꺼짐이며, 질문 카드는 그대로 묻습니다.
               </p>
             </div>
 

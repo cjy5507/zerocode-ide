@@ -204,6 +204,7 @@ mod tests {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint,

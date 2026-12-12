@@ -2484,8 +2484,13 @@ impl WireSession {
                     input.push(serde_json::json!({ "type": "localImage", "path": image.path }));
                 }
                 let mut params = serde_json::json!({ "threadId": thread, "input": input });
-                if let Some(model) = self.state.lock().ok().and_then(|state| state.model.clone()) {
-                    params["model"] = serde_json::Value::String(model);
+                if let Ok(state) = self.state.lock() {
+                    if let Some(model) = state.model.clone() {
+                        params["model"] = serde_json::Value::String(model);
+                    }
+                    if let Some(mode) = state.mode.clone() {
+                        params["approvalPolicy"] = serde_json::Value::String(mode);
+                    }
                 }
                 let mut state = self
                     .state
@@ -2813,6 +2818,13 @@ impl WireSession {
             }
             Protocol::AgyStream => Err("agy-stream sets model at launch".to_string()),
         }
+    }
+
+    pub(crate) fn available_modes(&self) -> Vec<WireMode> {
+        self.state
+            .lock()
+            .map(|state| state.modes.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn set_mode(&self, mode: &str) -> Result<(), String> {

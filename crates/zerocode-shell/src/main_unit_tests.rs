@@ -38460,6 +38460,7 @@ mod bot_turns {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: workspace_path.map(str::to_string),
             custom_endpoint: None,
@@ -40867,6 +40868,7 @@ mod bot_turns {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             custom_endpoint: Some(zerocode_core::bots::BotCustomEndpoint {
                 base_url: base_url.to_string(),
@@ -42910,6 +42912,7 @@ mod bots_providers {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: Some(BotCustomEndpoint {
@@ -43087,6 +43090,7 @@ mod bots_providers {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43170,6 +43174,7 @@ mod bots_providers {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43255,6 +43260,7 @@ mod bots_providers {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43494,6 +43500,7 @@ mod bots_providers {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -43749,6 +43756,7 @@ mod bots_providers {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -44522,6 +44530,7 @@ mod bots_208_fixes {
                 effort: None,
                 acp_agent_id: None,
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -44708,6 +44717,7 @@ mod bots_208_fixes {
                 model: b1.binding.model.clone(),
                 effort: None,
                 acp_agent_id: None,
+                yolo: false,
                 workspace_path: here.path().to_path_buf(),
                 role_hash: 1,
             };
@@ -45208,6 +45218,7 @@ mod scm_git_blame_tests {
             model: "auto".to_string(),
             effort: None,
             acp_agent_id: Some("opencode".to_string()),
+            yolo: false,
             workspace_path: std::path::PathBuf::from("/Users/dev/acme"),
             role_hash: 1,
         };
@@ -45221,6 +45232,7 @@ mod scm_git_blame_tests {
             model: "gemini-3-pro".to_string(),
             effort: None,
             acp_agent_id: None,
+            yolo: false,
             workspace_path: std::path::PathBuf::from("/Users/dev/acme"),
             role_hash: 1,
         };
@@ -45245,6 +45257,7 @@ mod scm_git_blame_tests {
                 effort: None,
                 acp_agent_id: Some("bash".to_string()),
                 backup_account_ids: Vec::new(),
+                yolo: false,
             },
             workspace_path: None,
             custom_endpoint: None,
@@ -45340,6 +45353,65 @@ mod scm_git_blame_tests {
         assert_eq!(metas[0].width, Some(64));
         assert_eq!(metas[0].height, Some(48));
         assert_eq!(metas[0].stored_rel_path, staged.stored_rel_path);
+    }
+
+    #[test]
+    fn bots_yolo_mode_resolves_catalog_and_live_acp_modes_and_defaults_off() {
+        use crate::bots_runtime::WarmSessionFingerprint;
+        use crate::cmd::bots::resolve_yolo_wire_mode;
+        use crate::wire_runtime::WireMode;
+        use zerocode_core::bots::{BotProvider, BotRuntimeBinding};
+
+        // Cataloged providers derive bypass mode from zerocode-core's permission_modes.
+        assert_eq!(
+            resolve_yolo_wire_mode("claude", &[]).as_deref(),
+            Some("bypassPermissions")
+        );
+        assert_eq!(
+            resolve_yolo_wire_mode("codex", &[]).as_deref(),
+            Some("never")
+        );
+
+        // ACP CLIs without cataloged modes pick live advertised yolo/bypass modes when present.
+        let gemini_modes = vec![
+            WireMode {
+                id: "default".to_string(),
+                label: "Default".to_string(),
+                description: None,
+            },
+            WireMode {
+                id: "yolo".to_string(),
+                label: "YOLO".to_string(),
+                description: None,
+            },
+        ];
+        assert_eq!(
+            resolve_yolo_wire_mode("gemini", &gemini_modes).as_deref(),
+            Some("yolo")
+        );
+        assert_eq!(resolve_yolo_wire_mode("opencode", &[]), None);
+
+        // Legacy JSON without `yolo` always deserializes as false (opt-in only).
+        let legacy: BotRuntimeBinding = serde_json::from_str(
+            r#"{"provider":"claude","account_id":null,"model":"claude-sonnet-4-6","effort":"high"}"#,
+        )
+        .expect("legacy deserialize");
+        assert!(!legacy.yolo);
+
+        // Toggling YOLO flips WarmSessionFingerprint so stale sessions are never reused.
+        let fp_safe = WarmSessionFingerprint {
+            provider: BotProvider::Claude,
+            account_id: None,
+            model: "claude-sonnet-4-6".to_string(),
+            effort: None,
+            acp_agent_id: None,
+            yolo: false,
+            workspace_path: std::path::PathBuf::from("/Users/dev/acme"),
+            role_hash: 42,
+        };
+        let mut fp_yolo = fp_safe.clone();
+        fp_yolo.yolo = true;
+        assert_ne!(fp_safe, fp_yolo);
     }
 }
 

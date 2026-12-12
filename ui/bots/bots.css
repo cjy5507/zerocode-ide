@@ -3481,3 +3481,49 @@ h3.bots-md-h {
     min-block-size: var(--space-6);
   }
 }
+
+.bots-yolo-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--space-1);
+  border: var(--rule-width) solid var(--amber-700);
+  border-radius: var(--radius-pill);
+  background: var(--amber-200);
+  color: var(--signal-wait-ink);
+  font: var(--type-label-12-mono);
+  letter-spacing: 0.03em;
+  line-height: 1.2;
+  vertical-align: middle;
+}
+
+.bots-item-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.bots-yolo-toggle[aria-pressed="true"] {
+  border-color: var(--amber-700);
+  background: var(--amber-200);
+  color: var(--signal-wait-ink);
+}
+
+.bots-yolo-field {
+  padding: var(--space-2) var(--space-3);
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-md);
+  background: var(--surface-well);
+}
+
+.bots-yolo-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  cursor: pointer;
+  color: var(--ink-chalk);
+  font: var(--type-label-12);
+}
+
+.bots-yolo-check input[type="checkbox"] {
+  accent-color: var(--amber-700);
+}
