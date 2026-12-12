@@ -1070,7 +1070,7 @@ pub(super) fn remember_project(known: &[String], path: &str, cap: usize) -> Vec<
 /// Asked as "has no parent" rather than compared against `"/"`: that is the
 /// same question on Windows, where a drive root (`C:\`) is the answer a
 /// launch from Explorer would give.
-pub(super) fn is_whole_filesystem(path: &Path) -> bool {
+pub(crate) fn is_whole_filesystem(path: &Path) -> bool {
     path.parent().is_none()
 }
 

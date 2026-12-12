@@ -6,7 +6,7 @@ use std::time::Duration;
 use tauri::State;
 use zerocode_core::host::{Host, Within};
 use zerocode_core::multi_repo::{
-    DEFAULT_MAX_DEPTH, MAX_ALLOWED_DEPTH, MultiRepoEntry, MultiRepoStatusReport, RepoScanPolicy,
+    DEFAULT_MAX_DEPTH, MultiRepoEntry, MultiRepoStatusReport, RepoScanPolicy,
     discover_nested_repos, parse_porcelain_v2_status,
 };
 use zerocode_shell_state::AppState;
@@ -16,34 +16,49 @@ use crate::ShellStateExt;
 const MULTI_REPO_GIT_TIMEOUT: Duration = Duration::from_secs(3);
 const MULTI_REPO_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-/// Discover repositories inside `root` and read their porcelain v2 status
-/// through bounded lock-free Git invocations.
+/// Discover repositories inside `root` and read porcelain v2 status for trusted
+/// repositories through bounded lock-free Git invocations.
 pub(crate) fn collect_multi_repo_status(
     root: &Path,
     max_depth: Option<usize>,
 ) -> MultiRepoStatusReport {
+    if crate::project_runtime::is_whole_filesystem(root) {
+        return MultiRepoStatusReport::default();
+    }
+
     let policy = RepoScanPolicy {
-        max_depth: max_depth
-            .unwrap_or(DEFAULT_MAX_DEPTH)
-            .min(MAX_ALLOWED_DEPTH),
+        max_depth: max_depth.unwrap_or(DEFAULT_MAX_DEPTH),
         ..RepoScanPolicy::default()
-    };
+    }
+    .normalized();
     let discovery = discover_nested_repos(root, &policy);
     let mut dirty_repos = 0usize;
     let mut entries = Vec::with_capacity(discovery.repos.len());
 
     for repo in discovery.repos {
-        let repo_path = if repo.is_root || repo.rel_path.is_empty() {
-            root.to_path_buf()
-        } else {
-            repo.rel_path
-                .split('/')
-                .fold(root.to_path_buf(), |path, segment| path.join(segment))
-        };
-        let host = Host::for_workspace(&repo_path);
+        if !repo.trusted_for_auto_status {
+            entries.push(MultiRepoEntry {
+                rel_path: repo.rel_path,
+                name: repo.name,
+                is_root: repo.is_root,
+                is_worktree: repo.is_worktree,
+                status: None,
+                error: None,
+                status_skipped_untrusted: true,
+            });
+            continue;
+        }
+
+        let host = Host::for_workspace(&repo.path);
         let (status, error) = match host.vcs().try_within_max(
-            &repo_path,
-            &["status", "--porcelain=v2", "--branch"],
+            &repo.path,
+            &[
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v2",
+                "--branch",
+            ],
             MULTI_REPO_GIT_TIMEOUT,
             Some(MULTI_REPO_MAX_BYTES),
         ) {
@@ -76,6 +91,7 @@ pub(crate) fn collect_multi_repo_status(
             is_worktree: repo.is_worktree,
             status,
             error,
+            status_skipped_untrusted: false,
         });
     }
 

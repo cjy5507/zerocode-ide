@@ -6,7 +6,7 @@
 //! discovery and a zero-regex single-pass parser for `git status --porcelain=v2 --branch`.
 
 use std::collections::VecDeque;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +20,8 @@ pub const DEFAULT_MAX_VISITED_DIRS: usize = 2_000;
 pub const MAX_ALLOWED_DEPTH: usize = 8;
 /// Hard ceiling on discovered repositories.
 pub const MAX_ALLOWED_REPOS: usize = 64;
+
+const MAX_GITFILE_BYTES: u64 = 16 * 1024;
 
 /// Directory names skipped during nested repository discovery.
 pub const IGNORED_SCAN_DIRS: &[&str] = &[
@@ -44,8 +46,11 @@ pub const IGNORED_SCAN_DIRS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoScanPolicy {
+    /// Maximum directory depth below the workspace root to descend (clamped to [`MAX_ALLOWED_DEPTH`]).
     pub max_depth: usize,
+    /// Maximum number of repositories collected in one scan (clamped to [`MAX_ALLOWED_REPOS`]).
     pub max_repos: usize,
+    /// Maximum number of directories visited before stopping traversal.
     pub max_visited_dirs: usize,
 }
 
@@ -59,11 +64,25 @@ impl Default for RepoScanPolicy {
     }
 }
 
+impl RepoScanPolicy {
+    /// Return a copy of this policy clamped to the hard discovery ceilings.
+    #[must_use]
+    pub fn normalized(self) -> Self {
+        Self {
+            max_depth: self.max_depth.min(MAX_ALLOWED_DEPTH),
+            max_repos: self.max_repos.min(MAX_ALLOWED_REPOS),
+            max_visited_dirs: self.max_visited_dirs,
+        }
+    }
+}
+
 /// Reason a repository scan stopped before traversing the whole workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ScanLimitKind {
+    /// Traversal stopped after reaching `max_repos`.
     MaxRepos,
+    /// Traversal stopped after visiting `max_visited_dirs` directories.
     MaxVisitedDirs,
 }
 
@@ -71,18 +90,36 @@ pub enum ScanLimitKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveredRepo {
+    /// Slash-separated path relative to the scanned root (`""` for the root itself).
     pub rel_path: String,
+    /// Exact filesystem path to the repository directory (omitted from JSON wire format).
+    #[serde(skip)]
+    pub path: PathBuf,
+    /// Display name derived from the repository folder name.
     pub name: String,
+    /// Whether this repository sits at the scanned workspace root.
     pub is_root: bool,
+    /// Whether the repository uses a `.git` file pointer rather than a `.git` directory.
     pub is_worktree: bool,
+    /// Whether automatic `git status` is allowed without extra user confirmation.
+    ///
+    /// `true` only for the workspace root or a `.git` file whose `gitdir:` target
+    /// resolves strictly inside the root repository's own `.git` directory (linked
+    /// worktrees and submodules). Independent nested repositories and repositories
+    /// under a non-git container root always set this to `false`.
+    #[serde(default)]
+    pub trusted_for_auto_status: bool,
 }
 
 /// Result of scanning a workspace directory for Git repositories.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoDiscoveryReport {
+    /// Discovered repositories sorted deterministically by `rel_path` with the root first.
     pub repos: Vec<DiscoveredRepo>,
+    /// Optional traversal limit hit before exploring the full workspace.
     pub limit_hit: Option<ScanLimitKind>,
+    /// Total number of directories inspected during discovery.
     pub visited_dirs: usize,
 }
 
@@ -90,15 +127,26 @@ pub struct RepoDiscoveryReport {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoStatusCounts {
+    /// Active branch name, or `None` when `HEAD` is detached or unborn.
     pub branch: Option<String>,
+    /// Whether `HEAD` is detached.
     pub detached: bool,
+    /// Configured upstream tracking branch name, if any.
     pub upstream: Option<String>,
+    /// Commits ahead of the configured upstream branch.
     pub ahead: u32,
+    /// Commits behind the configured upstream branch.
     pub behind: u32,
+    /// Number of tracked entries with staged index changes.
     pub staged: u32,
+    /// Number of tracked entries with unstaged working-tree changes.
     pub unstaged: u32,
+    /// Number of untracked entries reported by `git status --porcelain=v2`
+    /// (collapsed untracked directories count as a single entry).
     pub untracked: u32,
+    /// Number of unmerged/conflicted entries.
     pub conflicted: u32,
+    /// Whether `staged`, `unstaged`, `untracked`, and `conflicted` are all zero.
     pub clean: bool,
 }
 
@@ -106,21 +154,34 @@ pub struct RepoStatusCounts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MultiRepoEntry {
+    /// Slash-separated path relative to the workspace root (`""` for the root itself).
     pub rel_path: String,
+    /// Display name derived from the repository folder name.
     pub name: String,
+    /// Whether this repository sits at the scanned workspace root.
     pub is_root: bool,
+    /// Whether the repository uses a `.git` file pointer rather than a `.git` directory.
     pub is_worktree: bool,
+    /// Parsed `git status` counts when a trusted repository probe succeeded.
     pub status: Option<RepoStatusCounts>,
+    /// Error message when a trusted repository probe failed, timed out, or exceeded output limits.
     pub error: Option<String>,
+    /// Whether automatic `git status` was deferred because the repository is outside the root trust boundary.
+    #[serde(default)]
+    pub status_skipped_untrusted: bool,
 }
 
 /// Aggregated source-control status across all discovered repositories in a workspace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MultiRepoStatusReport {
+    /// Aggregated status entries for all discovered repositories.
     pub repos: Vec<MultiRepoEntry>,
+    /// Optional traversal limit hit before exploring the full workspace.
     pub limit_hit: Option<ScanLimitKind>,
+    /// Total number of directories inspected during discovery.
     pub visited_dirs: usize,
+    /// Number of probed repositories whose parsed status has `clean == false`.
     pub dirty_repos: usize,
 }
 
@@ -139,9 +200,11 @@ pub fn discover_nested_repos(root: &Path, policy: &RepoScanPolicy) -> RepoDiscov
         };
     }
 
-    let max_depth = policy.max_depth.min(MAX_ALLOWED_DEPTH);
-    let max_repos = policy.max_repos.min(MAX_ALLOWED_REPOS);
+    let policy = policy.normalized();
+    let max_depth = policy.max_depth;
+    let max_repos = policy.max_repos;
     let max_visited_dirs = policy.max_visited_dirs;
+    let root_git_dir = resolve_root_git_dir(root);
 
     let mut repos = Vec::new();
     let mut visited_dirs = 0usize;
@@ -167,11 +230,20 @@ pub fn discover_nested_repos(root: &Path, policy: &RepoScanPolicy) -> RepoDiscov
             } else {
                 relative_repo_path(root, &dir)
             };
+            let trusted_for_auto_status = if is_root {
+                true
+            } else if is_worktree {
+                is_trusted_git_pointer(&dir, root_git_dir.as_deref())
+            } else {
+                false
+            };
             repos.push(DiscoveredRepo {
                 rel_path,
+                path: dir.clone(),
                 name: dir_display_name(&dir),
                 is_root,
                 is_worktree,
+                trusted_for_auto_status,
             });
         }
 
@@ -204,7 +276,11 @@ pub fn discover_nested_repos(root: &Path, policy: &RepoScanPolicy) -> RepoDiscov
         }
     }
 
-    repos.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
+    repos.sort_by(|left, right| {
+        left.rel_path
+            .cmp(&right.rel_path)
+            .then_with(|| left.path.cmp(&right.path))
+    });
     RepoDiscoveryReport {
         repos,
         limit_hit,
@@ -287,6 +363,51 @@ fn detect_git_marker(dir: &Path) -> Option<bool> {
     }
 }
 
+fn resolve_root_git_dir(root: &Path) -> Option<PathBuf> {
+    let marker = root.join(".git");
+    let meta = std::fs::symlink_metadata(&marker).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    if meta.is_dir() {
+        std::fs::canonicalize(&marker).ok()
+    } else if meta.is_file() {
+        read_gitdir_target(root, &marker)
+    } else {
+        None
+    }
+}
+
+fn is_trusted_git_pointer(entry_dir: &Path, root_git_dir: Option<&Path>) -> bool {
+    let Some(root_git_dir) = root_git_dir else {
+        return false;
+    };
+    let Some(target) = read_gitdir_target(entry_dir, &entry_dir.join(".git")) else {
+        return false;
+    };
+    target != root_git_dir && target.starts_with(root_git_dir)
+}
+
+fn read_gitdir_target(repo_dir: &Path, git_file: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(git_file).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_GITFILE_BYTES {
+        return None;
+    }
+    let content = std::fs::read_to_string(git_file).ok()?;
+    let first_line = content.lines().next()?;
+    let raw_target = first_line.trim().strip_prefix("gitdir:")?.trim();
+    if raw_target.is_empty() {
+        return None;
+    }
+    let target = Path::new(raw_target);
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        repo_dir.join(target)
+    };
+    std::fs::canonicalize(joined).ok()
+}
+
 fn relative_repo_path(root: &Path, dir: &Path) -> String {
     let Ok(rel) = dir.strip_prefix(root) else {
         return String::new();
@@ -314,7 +435,7 @@ mod tests {
     #[test]
     fn discovers_root_nested_and_worktree_repos_sorted() {
         let root = tempfile::tempdir().expect("temp workspace");
-        std::fs::create_dir(root.path().join(".git")).expect("root git dir");
+        std::fs::create_dir_all(root.path().join(".git/worktrees/web")).expect("root git dir");
         std::fs::create_dir_all(root.path().join("services/api/.git")).expect("api git dir");
         std::fs::create_dir_all(root.path().join("apps/web")).expect("web dir");
         std::fs::write(
@@ -330,29 +451,149 @@ mod tests {
             report.repos[0],
             DiscoveredRepo {
                 rel_path: String::new(),
+                path: root.path().to_path_buf(),
                 name: dir_display_name(root.path()),
                 is_root: true,
                 is_worktree: false,
+                trusted_for_auto_status: true,
             }
         );
         assert_eq!(
             report.repos[1],
             DiscoveredRepo {
                 rel_path: "apps/web".to_string(),
+                path: root.path().join("apps/web"),
                 name: "web".to_string(),
                 is_root: false,
                 is_worktree: true,
+                trusted_for_auto_status: true,
             }
         );
         assert_eq!(
             report.repos[2],
             DiscoveredRepo {
                 rel_path: "services/api".to_string(),
+                path: root.path().join("services/api"),
                 name: "api".to_string(),
                 is_root: false,
                 is_worktree: false,
+                trusted_for_auto_status: false,
             }
         );
+
+        let wire = serde_json::to_value(&report.repos[1]).expect("serialize DiscoveredRepo");
+        assert!(wire.get("path").is_none());
+        assert_eq!(wire["trustedForAutoStatus"], true);
+    }
+
+    #[test]
+    fn trusts_only_root_and_git_pointers_strictly_inside_root_git_dir() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let root = workspace.path().join("root");
+        let outside = workspace.path().join("evil-gitdir");
+        std::fs::create_dir_all(&outside).expect("outside gitdir");
+        std::fs::create_dir_all(root.join(".git/worktrees/wt-a")).expect("worktree gitdir");
+        std::fs::create_dir_all(root.join(".git/modules/sub-a")).expect("submodule gitdir");
+
+        std::fs::create_dir_all(root.join("worktrees/wt-a")).expect("wt dir");
+        std::fs::write(
+            root.join("worktrees/wt-a/.git"),
+            "gitdir: ../../.git/worktrees/wt-a\n",
+        )
+        .expect("wt pointer");
+
+        std::fs::create_dir_all(root.join("deps/sub-a")).expect("sub dir");
+        std::fs::write(
+            root.join("deps/sub-a/.git"),
+            "gitdir: ../../.git/modules/sub-a\n",
+        )
+        .expect("sub pointer");
+
+        std::fs::create_dir_all(root.join("nested/independent/.git"))
+            .expect("independent nested git dir");
+
+        std::fs::create_dir_all(root.join("crafted/rel-escape")).expect("rel escape dir");
+        std::fs::write(
+            root.join("crafted/rel-escape/.git"),
+            "gitdir: ../../../evil-gitdir\n",
+        )
+        .expect("rel escape pointer");
+
+        std::fs::create_dir_all(root.join("crafted/abs-escape")).expect("abs escape dir");
+        std::fs::write(
+            root.join("crafted/abs-escape/.git"),
+            format!("gitdir: {}\n", outside.display()),
+        )
+        .expect("abs escape pointer");
+
+        std::fs::create_dir_all(root.join("crafted/self-root")).expect("self root dir");
+        std::fs::write(root.join("crafted/self-root/.git"), "gitdir: ../../.git\n")
+            .expect("self root pointer");
+
+        let report = discover_nested_repos(&root, &RepoScanPolicy::default());
+        let trust_by_rel: std::collections::BTreeMap<&str, bool> = report
+            .repos
+            .iter()
+            .map(|repo| (repo.rel_path.as_str(), repo.trusted_for_auto_status))
+            .collect();
+
+        assert_eq!(trust_by_rel.get(""), Some(&true));
+        assert_eq!(trust_by_rel.get("worktrees/wt-a"), Some(&true));
+        assert_eq!(trust_by_rel.get("deps/sub-a"), Some(&true));
+        assert_eq!(trust_by_rel.get("nested/independent"), Some(&false));
+        assert_eq!(trust_by_rel.get("crafted/rel-escape"), Some(&false));
+        assert_eq!(trust_by_rel.get("crafted/abs-escape"), Some(&false));
+        assert_eq!(trust_by_rel.get("crafted/self-root"), Some(&false));
+    }
+
+    #[test]
+    fn non_git_container_root_never_trusts_child_repos() {
+        let container = tempfile::tempdir().expect("temp container");
+        std::fs::create_dir_all(container.path().join("repo-a/.git/worktrees/wt"))
+            .expect("repo-a git dir");
+        std::fs::create_dir_all(container.path().join("wt-b")).expect("wt-b dir");
+        std::fs::write(
+            container.path().join("wt-b/.git"),
+            "gitdir: ../repo-a/.git/worktrees/wt\n",
+        )
+        .expect("wt-b pointer");
+
+        let report = discover_nested_repos(container.path(), &RepoScanPolicy::default());
+        assert_eq!(report.repos.len(), 2);
+        assert!(
+            report
+                .repos
+                .iter()
+                .all(|repo| !repo.trusted_for_auto_status)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_inside_root_gitdir_pointing_outside_is_untrusted() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let root = workspace.path().join("root");
+        let outside = workspace.path().join("outside-gitdir");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::create_dir_all(root.join(".git/worktrees")).expect("root worktrees");
+        symlink(&outside, root.join(".git/worktrees/escaped")).expect("escape symlink");
+
+        std::fs::create_dir_all(root.join("wt-sym")).expect("wt-sym");
+        std::fs::write(
+            root.join("wt-sym/.git"),
+            "gitdir: ../.git/worktrees/escaped\n",
+        )
+        .expect("wt-sym pointer");
+
+        let report = discover_nested_repos(&root, &RepoScanPolicy::default());
+        let wt_sym = report
+            .repos
+            .iter()
+            .find(|repo| repo.rel_path == "wt-sym")
+            .expect("wt-sym discovered");
+        assert!(!wt_sym.trusted_for_auto_status);
     }
 
     #[test]
@@ -570,6 +811,7 @@ u UU N... 100644 100644 100644 100644 1111 2222 3333 src/conflict.rs
                     ..RepoStatusCounts::default()
                 }),
                 error: None,
+                status_skipped_untrusted: false,
             }],
             limit_hit: Some(ScanLimitKind::MaxVisitedDirs),
             visited_dirs: 12,
@@ -582,5 +824,6 @@ u UU N... 100644 100644 100644 100644 1111 2222 3333 src/conflict.rs
         assert_eq!(value["repos"][0]["relPath"], "apps/api");
         assert_eq!(value["repos"][0]["isRoot"], false);
         assert_eq!(value["repos"][0]["isWorktree"], true);
+        assert_eq!(value["repos"][0]["statusSkippedUntrusted"], false);
     }
 }
