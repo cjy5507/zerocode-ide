@@ -3739,6 +3739,10 @@ async function refreshProviderUsage(provider, force) {
   if (provider.id === "claude" && !fetching && typeof refreshClaudeAccountUsage === "function") {
     void refreshClaudeAccountUsage(false);
   }
+  if (provider.id === "codex" && !fetching && typeof refreshCodexAccounts === "function" &&
+      !settingsView.hidden && settingsPane === "provider-accounts") {
+    void refreshCodexAccounts({ verify: false });
+  }
   // While the backend scans, keep asking — its answer changes once, and the
   // backend's own floor makes the asking free. One timer per provider: two
   // scans run against two different CLIs, and a shared timer would let the

@@ -401,6 +401,11 @@ function applyAgentSettingsSnapshot(snapshot) {
     claudeAutoSwitchMode = snapshot.claude_autoswitch_mode ?? "ask";
     el("account-autoswitch").value = claudeAutoSwitchMode;
   }
+  if (hasSetting(snapshot, "codex_autoswitch_mode")) {
+    codexAutoSwitchMode = snapshot.codex_autoswitch_mode ?? "ask";
+    el("codex-autoswitch").value = codexAutoSwitchMode;
+    paintCodexSwitchNote();
+  }
   if (hasSetting(snapshot, "antigravity_usage_enabled")) {
     antigravityUsageEnabled = snapshot.antigravity_usage_enabled === true;
     const toggle = el("antigravity-usage-enabled");
@@ -6282,8 +6287,16 @@ function offerAccountSwitch() {
 function switchReasonWords(reason) {
   if (!reason) return "";
   if (reason === "walled") return t("settings.accounts.reasonWalled", "판이 사용 한도에 닿았습니다");
+  const windowName = reason.near_limit?.window;
+  const windowLabel = windowName === "session"
+    ? t("settings.accounts.gaugeSession", "세션")
+    : windowName === "weekly"
+      ? t("settings.accounts.gaugeWeekly", "주")
+      : windowName === "fable_weekly"
+        ? t("settings.accounts.gaugeFable", "Fable")
+        : (windowName ?? "");
   return t("settings.accounts.reasonNearLimit", "{{window}} {{used}}% 사용", {
-    window: reason.near_limit?.window ?? "",
+    window: windowLabel,
     used: reason.near_limit?.used_percent ?? "",
   });
 }
@@ -6649,8 +6662,109 @@ el("account-add").addEventListener("click", async () => {
  * row a person can pick, not as the absence of one. */
 let codexAccountReport = { accounts: [], can_add: false };
 let addingCodexAccount = false;
+let codexAutoSwitchMode = "ask";
+let codexSwitchPlan = null;
+let codexSwitchPlanError = false;
+let codexPlanSeq = 0;
+let applyingCodexSwitch = false;
+let appliedCodexSwitchToken = null;
+let offeredCodexSwitchToken = null;
+let dismissedCodexSwitchToken = null;
 
-async function refreshCodexAccounts() {
+function codexShortId(id) {
+  return shortAccountId(id, (codexAccountReport.accounts ?? []).map((row) => row.id));
+}
+
+function codexAccountBadge(id) {
+  const row = (codexAccountReport.accounts ?? []).find((one) => one.id === id);
+  const short = codexShortId(id);
+  return [row?.workspace_label, short].filter(Boolean).join(" ") || short;
+}
+
+function codexSwitchPlanValid(plan) {
+  const decision = plan?.decision;
+  if (!plan || !decision || codexSwitchPlanError) return false;
+  if (plan.mode !== "ask" || codexAutoSwitchMode !== "ask" || decision.kind !== "switch") return false;
+  if (!plan.token || (plan.active ?? null) !== (codexAccountReport.active ?? null)) return false;
+  if (decision.from !== plan.active || !decision.to || decision.to === decision.from) return false;
+  const rows = codexAccountReport.accounts ?? [];
+  if (rows.length > 0) {
+    const target = rows.find((row) => row.id === decision.to);
+    if (!target || !target.signed_in || target.login_expired) return false;
+  }
+  const sourceFitness = (plan.fitness ?? []).find((row) => row.id === decision.from);
+  if (sourceFitness && ["stale", "unknown", "future_read"].includes(sourceFitness.unfit)) return false;
+  const targetFitness = (plan.fitness ?? []).find((row) => row.id === decision.to);
+  if (targetFitness?.unfit) return false;
+  return true;
+}
+
+function paintCodexSwitchNote() {
+  const note = el("codex-switch-note");
+  const said = el("codex-switch-said");
+  const nowBtn = el("codex-switch-now");
+  const dismissBtn = el("codex-switch-dismiss");
+  const plan = codexSwitchPlan;
+  const decision = plan?.decision ?? null;
+  const paint = (shown, offered, words = "") => {
+    if (note.hidden !== !shown) note.hidden = !shown;
+    if (!shown) {
+      offeredCodexSwitchToken = null;
+      return;
+    }
+    if (nowBtn.hidden !== !offered) nowBtn.hidden = !offered;
+    if (dismissBtn.hidden !== !offered) dismissBtn.hidden = !offered;
+    if (said.textContent !== words) said.textContent = words;
+    if (!offered) {
+      offeredCodexSwitchToken = null;
+      return;
+    }
+    offeredCodexSwitchToken = plan.token;
+    if (nowBtn.disabled !== applyingCodexSwitch) nowBtn.disabled = applyingCodexSwitch;
+    if (dismissBtn.disabled !== applyingCodexSwitch) dismissBtn.disabled = applyingCodexSwitch;
+  };
+  if (codexSwitchPlanError || !plan || !decision || plan.mode === "off" || codexAutoSwitchMode === "off") {
+    paint(false, false);
+    return;
+  }
+  if (decision.kind === "wait") {
+    paint(true, false, t("settings.accounts.switchWait", "리셋까지 {{minutes}}분 — 기다립니다", {
+      minutes: decision.minutes,
+    }));
+    return;
+  }
+  if (decision.why === "picked") {
+    paint(true, false, t("settings.accounts.switchPicked", "직접 고른 계정이라 한도에 닿을 때까지 자동으로 바꾸지 않습니다"));
+    return;
+  }
+  if (!codexSwitchPlanValid(plan) || plan.token === dismissedCodexSwitchToken) {
+    paint(false, false);
+    return;
+  }
+  paint(true, true, t("settings.accounts.switchAsk", "계정을 {{to}}(으)로 바꿀까요? {{why}}", {
+    to: codexAccountBadge(decision.to),
+    why: switchReasonWords(decision.reason),
+  }));
+}
+
+async function refreshCodexSwitchPlan() {
+  const seq = ++codexPlanSeq;
+  try {
+    const plan = await invoke("codex_account_switch_plan");
+    if (seq !== codexPlanSeq) return null;
+    codexSwitchPlan = plan ?? null;
+    codexSwitchPlanError = false;
+  } catch (error) {
+    if (seq !== codexPlanSeq) return null;
+    codexSwitchPlan = null;
+    codexSwitchPlanError = true;
+    showError(String(error));
+  }
+  paintCodexSwitchNote();
+  return codexSwitchPlan;
+}
+
+async function refreshCodexAccounts({ verify = true } = {}) {
   try {
     codexAccountReport = (await invoke("codex_account_list")) ?? { accounts: [], can_add: false };
   } catch (error) {
@@ -6658,7 +6772,8 @@ async function refreshCodexAccounts() {
     codexAccountReport = { accounts: [], can_add: false };
   }
   paintCodexAccounts();
-  if (codexAccountReport.accounts?.length) void verifyCodexAccounts();
+  await refreshCodexSwitchPlan();
+  if (verify && codexAccountReport.accounts?.length) void verifyCodexAccounts();
 }
 
 /* The truth about the TOKENS, asked of the CLI after the rows are on screen.
@@ -6705,6 +6820,7 @@ function paintCodexAccounts() {
   ]);
   paintCodexAccountAdd();
   say(el("codex-account-note"), () => codexAccountNote(rows));
+  paintCodexSwitchNote();
 }
 
 function paintCodexAccountAdd() {
@@ -6767,6 +6883,53 @@ function codexLoginMoved() {
   paintCodexAccounts();
   void refreshCodexUsage(true);
   void refreshAgents();
+  if (!settingsView.hidden && settingsPane === "provider-accounts") {
+    void refreshCodexSwitchPlan();
+  }
+}
+
+async function applyCodexAccountSwitch(token, hand = handNow()) {
+  if (!token || applyingCodexSwitch || token === appliedCodexSwitchToken) return;
+  if (token !== codexSwitchPlan?.token) {
+    showError(t("settings.accounts.switchStale", "제안이 바뀌어 그 제안으로는 바꾸지 않았습니다 — 지금 제안을 확인하세요"));
+    await refreshCodexSwitchPlan();
+    return;
+  }
+  applyingCodexSwitch = true;
+  paintCodexSwitchNote();
+  let nextPlan;
+  try {
+    nextPlan = await invoke("apply_codex_account_switch", { token }, { hand });
+  } catch (error) {
+    showError(String(error));
+    applyingCodexSwitch = false;
+    paintCodexSwitchNote();
+    await refreshCodexAccounts();
+    return;
+  }
+  applyingCodexSwitch = false;
+  appliedCodexSwitchToken = token;
+  dismissedCodexSwitchToken = null;
+  if (nextPlan && typeof nextPlan === "object") {
+    codexPlanSeq += 1;
+    codexSwitchPlan = nextPlan;
+    codexSwitchPlanError = false;
+  }
+  try {
+    codexAccountReport = (await invoke("codex_account_list")) ?? codexAccountReport;
+  } catch (error) {
+    showError(String(error));
+  }
+  codexLoginMoved();
+  const targetId = nextPlan?.active ?? codexAccountReport.active;
+  if (targetId) {
+    toast(
+      t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", {
+        to: codexAccountBadge(targetId),
+      }),
+      "",
+    );
+  }
 }
 
 /* Log the machine's own login in again — the same road `reloginCodexAccount`
@@ -6964,6 +7127,29 @@ el("codex-account-add").addEventListener("click", async () => {
     addingCodexAccount = false;
   }
   codexLoginMoved();
+});
+
+el("codex-autoswitch").addEventListener("change", async (event) => {
+  const hand = handNow();
+  const resolvedHand = hand === "none" && event.isTrusted ? "person" : hand;
+  codexAutoSwitchMode = event.target.value;
+  dismissedCodexSwitchToken = null;
+  paintCodexSwitchNote();
+  const snapshot = await commitSetting("codex_autoswitch_mode", "set_codex_autoswitch_mode", {
+    mode: codexAutoSwitchMode,
+  }, { hand: resolvedHand });
+  if (snapshot && !settingsView.hidden && settingsPane === "provider-accounts") {
+    void refreshCodexSwitchPlan();
+  }
+});
+
+el("codex-switch-now").addEventListener("click", () =>
+  void applyCodexAccountSwitch(offeredCodexSwitchToken, handNow()));
+
+el("codex-switch-dismiss").addEventListener("click", () => {
+  if (!offeredCodexSwitchToken) return;
+  dismissedCodexSwitchToken = offeredCodexSwitchToken;
+  paintCodexSwitchNote();
 });
 
 /* ---- and Antigravity (`agy`): single machine-wide slot, native swap ----

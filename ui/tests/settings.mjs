@@ -891,7 +891,7 @@ const SETTINGS_MUTATION_COMMANDS = new Set([
   "set_notification_preference", "set_finish_notification_mode", "set_browser_home_page", "set_browser_search_engine",
   "patch_browser_link_routing", "patch_browser_user_agents", "set_browser_restore_tabs", "set_browser_default_zoom", "set_browser_open_tabs",
   "set_terminal_opacity",
-  "set_window_blur", "set_agent_teams_mode", "set_claude_remote_control", "set_claude_autoswitch_mode", "set_antigravity_usage_enabled", "set_antigravity_autoswitch_mode", "set_harness_settings", "set_default_agent",
+  "set_window_blur", "set_agent_teams_mode", "set_claude_remote_control", "set_claude_autoswitch_mode", "set_antigravity_usage_enabled", "set_antigravity_autoswitch_mode", "set_codex_autoswitch_mode", "set_harness_settings", "set_default_agent",
   "set_shortcut_visibility", "set_task_source_visibility", "set_keybinding",
   "set_diff_side_by_side", "set_conversation_timeline_view", "set_agent_pane_first_view", "set_new_chat_engine", "set_confirm_close_pinned",
   "set_computer_live_reflex", "set_computer_generator_road", "set_computer_input_policy", "set_computer_share_required", "set_emulator_real_phone",
@@ -1846,6 +1846,11 @@ class StatefulBackend {
         this.settings.antigravity_autoswitch_mode = args.mode;
         keys = ["antigravity_autoswitch_mode"];
         break;
+      case "set_codex_autoswitch_mode":
+        if (!["off", "ask", "auto"].includes(args.mode)) throw new Error(`${args.mode}는 이 창이 아는 자동 전환 낱말이 아닙니다 (off|ask|auto)`);
+        this.settings.codex_autoswitch_mode = args.mode;
+        keys = ["codex_autoswitch_mode"];
+        break;
       case "set_harness_settings": {
         // The Rust contract (`HarnessSettings::parse`): a launch ceiling is a whole
         // number of launches or blank — anything else refuses the save, so a typo
@@ -2720,7 +2725,37 @@ class StatefulBackend {
       }
       case "verify_claude_accounts": return [];
       case "verify_codex_accounts": return [];
-      case "codex_account_list": return { accounts: [], can_add: true };
+      case "codex_account_list": return clone(this.codexAccounts ?? { accounts: [], can_add: true });
+      case "codex_account_switch_plan":
+        return clone(this.codexSwitchPlan ?? {
+          mode: this.settings.codex_autoswitch_mode ?? "ask",
+          active: this.codexAccounts?.active ?? null,
+          decision: { kind: "stay", why: "alone" },
+          fitness: [],
+          next: null,
+          last_switch_ms: null,
+          cooldown_until_ms: null,
+          picked_at_ms: null,
+          token: "codex-fixture-token",
+          now_ms: Date.now(),
+        });
+      case "apply_codex_account_switch": {
+        if (this.codexSwitchRefusal) throw new Error(this.codexSwitchRefusal);
+        const nextActive = this.codexSwitchPlan?.decision?.to ?? this.codexAccounts?.active ?? null;
+        if (this.codexAccounts) this.codexAccounts = { ...this.codexAccounts, active: nextActive };
+        return clone(this.codexSwitchAppliedPlan ?? {
+          mode: this.settings.codex_autoswitch_mode ?? "ask",
+          active: nextActive,
+          decision: { kind: "stay", why: "cooldown" },
+          fitness: [],
+          next: null,
+          last_switch_ms: Date.now(),
+          cooldown_until_ms: Date.now() + 300_000,
+          picked_at_ms: null,
+          token: "codex-applied-token",
+          now_ms: Date.now(),
+        });
+      }
       case "antigravity_accounts":
         return clone(this.antigravityAccounts ?? {
           isolation: "native_slot_swap",
@@ -4589,6 +4624,7 @@ const controlValue = async (page, kind) => page.evaluate((name) => {
       "#agent-remote-control-choice [aria-pressed='true']",
     )?.dataset.mode,
     claude_autoswitch: () => document.getElementById("account-autoswitch")?.value,
+    codex_autoswitch: () => document.getElementById("codex-autoswitch")?.value,
     harness_mode: () => document.getElementById("harness-gate-mode")?.value,
     setup_script_launch_mode: () => document.querySelector(
       "[data-setup-launch-mode][aria-pressed='true']",
@@ -4728,6 +4764,7 @@ const chooseControl = async (page, kind, value) => {
     case "teams": return page.selectOption("#orch-teams-mode", value);
     case "claude_remote_control": return page.click(`#agent-remote-control-choice [data-mode="${value}"]`);
     case "claude_autoswitch": return page.selectOption("#account-autoswitch", value);
+    case "codex_autoswitch": return page.selectOption("#codex-autoswitch", value);
     case "harness_mode": return page.selectOption("#harness-gate-mode", value);
     case "setup_script_launch_mode": return page.click(
       `[data-setup-launch-mode="${value}"]`,
@@ -12664,6 +12701,7 @@ await test("non-default writes become canonical state before the second window b
     ["teams", "set_agent_teams_mode", "off", "orchestration"],
     ["claude_remote_control", "set_claude_remote_control", "off", "agents"],
     ["claude_autoswitch", "set_claude_autoswitch_mode", "auto", "provider-accounts"],
+    ["codex_autoswitch", "set_codex_autoswitch_mode", "auto", "provider-accounts"],
     ["setup_script_launch_mode", "set_setup_script_launch_mode", "split-horizontal", "terminal"],
     ["agent_pane_first_view", "set_agent_pane_first_view", "terminal", "terminal"],
     ["new_chat_engine", "set_new_chat_engine", "wire", "terminal"],
@@ -13404,6 +13442,7 @@ const ROLLBACKS = [
   { kind: "teams", command: "set_agent_teams_mode", pane: "orchestration", asked: "panes", canonical: "off" },
   { kind: "claude_remote_control", command: "set_claude_remote_control", pane: "agents", asked: "mine", canonical: "off" },
   { kind: "claude_autoswitch", command: "set_claude_autoswitch_mode", pane: "provider-accounts", asked: "off", canonical: "auto" },
+  { kind: "codex_autoswitch", command: "set_codex_autoswitch_mode", pane: "provider-accounts", asked: "off", canonical: "auto" },
   { kind: "harness_mode", command: "set_harness_settings", pane: "provider-accounts", asked: "off", canonical: "stop" },
   {
     kind: "setup_script_launch_mode", command: "set_setup_script_launch_mode", pane: "terminal",
@@ -13500,6 +13539,7 @@ for (const row of ROLLBACKS) {
           delete_automation_confirm: () => document.getElementById("ask-before-delete-automation")?.checked,
     artifacts_retention: () => Number(document.getElementById("artifacts-retention-days")?.value),
           claude_autoswitch: () => document.getElementById("account-autoswitch")?.value,
+          codex_autoswitch: () => document.getElementById("codex-autoswitch")?.value,
           harness_mode: () => document.getElementById("harness-gate-mode")?.value,
           default_agent: () => ({ auto: pressed("auto"), blank: pressed("blank"), codex: pressed("codex") }),
         }[kind]();

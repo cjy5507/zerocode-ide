@@ -837,5 +837,403 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     JSON.stringify(ending),
   );
 
+  // ---- 6. Codex auto-switch setting + proposal banner --------------------
+  const codexAccounts = {
+    can_add: true,
+    active: "codex-alpha-1111",
+    system_label: "system@example.com",
+    system_kind: "oauth",
+    accounts: [
+      {
+        id: "codex-alpha-1111",
+        label: "alpha@example.com · Work",
+        email: "alpha@example.com",
+        workspace_label: "Work",
+        added_at: 1,
+        signed_in: true,
+      },
+      {
+        id: "codex-beta-2222",
+        label: "beta@example.com · Personal",
+        email: "beta@example.com",
+        workspace_label: "Personal",
+        added_at: 2,
+        signed_in: true,
+      },
+    ],
+  };
+  const codexPlan = (mode, decision, token, extra = {}) => ({
+    mode,
+    active: extra.active ?? "codex-alpha-1111",
+    decision,
+    fitness: extra.fitness ?? [
+      { id: "codex-alpha-1111", room_percent: 7, unfit: null, next_reset_ms: Date.now() + 3_600_000 },
+      { id: "codex-beta-2222", room_percent: 90, unfit: null, next_reset_ms: null },
+    ],
+    next: extra.next ?? { id: "codex-beta-2222", room_percent: 90, unfit: null, next_reset_ms: null },
+    last_switch_ms: extra.lastSwitchMs ?? null,
+    cooldown_until_ms: extra.cooldownUntilMs ?? null,
+    picked_at_ms: extra.pickedAtMs ?? null,
+    token,
+    now_ms: Date.now(),
+  });
+  const codexSwitchDecision = {
+    kind: "switch",
+    from: "codex-alpha-1111",
+    to: "codex-beta-2222",
+    reason: { near_limit: { window: "session", used_percent: 93 } },
+  };
+
+  await page.evaluate(({ accounts, plan }) => {
+    window.__CODEX_ACCOUNTS__ = JSON.parse(JSON.stringify(accounts));
+    window.__CODEX_SWITCH_PLAN__ = plan;
+    window.__CODEX_AUTOSWITCH_MODE__ = "ask";
+    window.__CODEX_USAGE__ = {
+      provider: "codex",
+      session: { used_percent: 93, window_minutes: 300, resets_at: Date.now() + 3_600_000 },
+      weekly: { used_percent: 40, window_minutes: 10080, resets_at: Date.now() + 5 * 86_400_000 },
+      fable_weekly: null,
+      updated_at: Date.now(),
+      error: null,
+      status: "ok",
+      account: "codex-alpha-1111",
+    };
+    window.__CODEX_HAND_LOG__ = [];
+    window.__ANSWER__.settings_snapshot = () => ({
+      revision: 1,
+      codex_autoswitch_mode: window.__CODEX_AUTOSWITCH_MODE__ ?? "ask",
+    });
+    window.__ANSWER__.set_codex_autoswitch_mode = (args, options) => {
+      const hand = options?.headers?.["zerocode-hand"] ?? null;
+      window.__CODEX_HAND_LOG__.push(["set_codex_autoswitch_mode", args?.mode, hand]);
+      if (hand === "agent") throw new Error("person-only: set_codex_autoswitch_mode");
+      window.__CODEX_AUTOSWITCH_MODE__ = args.mode;
+      return { revision: 1, codex_autoswitch_mode: args.mode };
+    };
+    window.__ANSWER__.apply_codex_account_switch = (args, options) => {
+      const hand = options?.headers?.["zerocode-hand"] ?? null;
+      window.__CODEX_HAND_LOG__.push(["apply_codex_account_switch", args?.token, hand]);
+      if (hand !== "person") throw new Error("person-only: apply_codex_account_switch");
+      window.__CODEX_SWITCH_APPLIES__ = [...(window.__CODEX_SWITCH_APPLIES__ ?? []), args];
+      if (window.__CODEX_SWITCH_REFUSES__) throw new Error(window.__CODEX_SWITCH_REFUSES__);
+      window.__CODEX_ACCOUNTS__ = { ...window.__CODEX_ACCOUNTS__, active: "codex-beta-2222" };
+      const applied = window.__CODEX_SWITCH_APPLIED_PLAN__ ?? {
+        mode: window.__CODEX_AUTOSWITCH_MODE__ ?? "ask",
+        active: "codex-beta-2222",
+        decision: { kind: "stay", why: "cooldown" },
+        fitness: [],
+        next: null,
+        last_switch_ms: Date.now(),
+        cooldown_until_ms: Date.now() + 300_000,
+        picked_at_ms: null,
+        token: "codex-applied-token",
+        now_ms: Date.now(),
+      };
+      window.__CODEX_SWITCH_PLAN__ = applied;
+      return applied;
+    };
+    setSettingsOpen(true);
+    showSettingsPane("provider-accounts");
+  }, {
+    accounts: codexAccounts,
+    plan: codexPlan("ask", codexSwitchDecision, "tok-codex-secret-1"),
+  });
+
+  await page.waitForFunction(
+    () => Boolean(document.getElementById("codex-autoswitch")) &&
+      Boolean(document.getElementById("codex-switch-note")) &&
+      !document.getElementById("codex-switch-note").hidden,
+    undefined,
+    { timeout: 5000 },
+  );
+
+  const codexInitial = await page.evaluate(() => {
+    const select = document.getElementById("codex-autoswitch");
+    const note = document.getElementById("codex-switch-note");
+    const said = document.getElementById("codex-switch-said");
+    const nowBtn = document.getElementById("codex-switch-now");
+    const dismissBtn = document.getElementById("codex-switch-dismiss");
+    return {
+      value: select?.value ?? null,
+      options: [...(select?.options ?? [])].map((o) => o.value),
+      noteShown: note ? !note.hidden : false,
+      nowShown: nowBtn ? !nowBtn.hidden : false,
+      dismissShown: dismissBtn ? !dismissBtn.hidden : false,
+      said: said?.textContent ?? "",
+      domHtml: note?.outerHTML ?? "",
+      applies: (window.__CODEX_SWITCH_APPLIES__ ?? []).length,
+    };
+  });
+  ok(
+    "Codex autoswitch defaults to ask, shows compact localized proposal from codex_account_switch_plan, and discloses no email, full id, or backend token",
+    codexInitial.value === "ask" &&
+      JSON.stringify(codexInitial.options) === JSON.stringify(["off", "ask", "auto"]) &&
+      codexInitial.noteShown && codexInitial.nowShown && codexInitial.dismissShown &&
+      codexInitial.said.length > 0 &&
+      !codexInitial.said.includes("@") &&
+      !codexInitial.said.includes("codex-beta-2222") &&
+      !codexInitial.said.includes("codex-alpha-1111") &&
+      !codexInitial.domHtml.includes("tok-codex-secret-1") &&
+      codexInitial.applies === 0,
+    JSON.stringify(codexInitial),
+  );
+
+  // Synthetic / non-person actions must NOT bypass person_only gate.
+  await page.evaluate(() => {
+    document.getElementById("codex-switch-now").click();
+    const select = document.getElementById("codex-autoswitch");
+    asAgentPress(() => {
+      select.value = "auto";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  });
+  await page.waitForTimeout(80);
+  const nonPerson = await page.evaluate(() => ({
+    handLog: [...(window.__CODEX_HAND_LOG__ ?? [])],
+    applies: (window.__CODEX_SWITCH_APPLIES__ ?? []).length,
+    active: window.__CODEX_ACCOUNTS__?.active,
+    selectValue: document.getElementById("codex-autoswitch")?.value,
+    selectDisabled: document.getElementById("codex-autoswitch")?.disabled,
+    nowDisabled: document.getElementById("codex-switch-now")?.disabled,
+  }));
+  ok(
+    "agent select change and non-person click do not send person hand and keep controls operational after refusal",
+    nonPerson.applies === 0 &&
+      nonPerson.active === "codex-alpha-1111" &&
+      nonPerson.selectValue === "ask" &&
+      nonPerson.handLog.some(([cmd, , hand]) => cmd === "set_codex_autoswitch_mode" && hand === "agent") &&
+      nonPerson.handLog.some(([cmd, , hand]) => cmd === "apply_codex_account_switch" && hand === "none") &&
+      nonPerson.handLog.every(([, , hand]) => hand !== "person") &&
+      !nonPerson.selectDisabled && !nonPerson.nowDisabled,
+    JSON.stringify(nonPerson),
+  );
+
+  // Mode change via selectOption uses set_codex_autoswitch_mode and respects off / auto.
+  await page.evaluate(() => { window.__CODEX_HAND_LOG__ = []; });
+  await page.selectOption("#codex-autoswitch", "off");
+  await page.waitForTimeout(60);
+  const codexOff = await page.evaluate(() => ({
+    handLog: [...(window.__CODEX_HAND_LOG__ ?? [])],
+    noteShown: !document.getElementById("codex-switch-note").hidden,
+    value: document.getElementById("codex-autoswitch").value,
+  }));
+  await page.selectOption("#codex-autoswitch", "auto");
+  await page.waitForTimeout(60);
+  const codexAuto = await page.evaluate(async ({ plan }) => {
+    window.__CODEX_SWITCH_PLAN__ = plan;
+    await refreshCodexAccounts();
+    return {
+      noteShown: !document.getElementById("codex-switch-note").hidden,
+      applies: (window.__CODEX_SWITCH_APPLIES__ ?? []).length,
+      value: document.getElementById("codex-autoswitch").value,
+    };
+  }, { plan: codexPlan("auto", codexSwitchDecision, "tok-codex-auto-1") });
+  ok(
+    "mode select commits via set_codex_autoswitch_mode, and off/auto modes show no ask proposal and apply nothing from UI",
+    codexOff.handLog[0]?.[0] === "set_codex_autoswitch_mode" &&
+      codexOff.handLog[0]?.[1] === "off" &&
+      !codexOff.noteShown && codexOff.value === "off" &&
+      !codexAuto.noteShown && codexAuto.applies === 0 && codexAuto.value === "auto",
+    JSON.stringify({ codexOff, codexAuto }),
+  );
+
+  // Back to ask mode: dismissal hides the current token, keeps hidden on re-read, and reappears on a new token.
+  await page.selectOption("#codex-autoswitch", "ask");
+  await page.evaluate(({ plan }) => {
+    window.__CODEX_SWITCH_PLAN__ = plan;
+    return refreshCodexAccounts();
+  }, { plan: codexPlan("ask", codexSwitchDecision, "tok-codex-dismiss-1") });
+  await page.waitForFunction(() => !document.getElementById("codex-switch-note").hidden);
+  await page.click("#codex-switch-dismiss");
+  await page.waitForFunction(() => document.getElementById("codex-switch-note").hidden);
+  const afterDismissReread = await page.evaluate(async ({ samePlan, freshPlan }) => {
+    window.__CODEX_SWITCH_PLAN__ = samePlan;
+    await refreshCodexAccounts();
+    const sameHidden = document.getElementById("codex-switch-note").hidden;
+    window.__CODEX_SWITCH_PLAN__ = freshPlan;
+    await refreshCodexAccounts();
+    const freshShown = !document.getElementById("codex-switch-note").hidden;
+    return { sameHidden, freshShown, applies: (window.__CODEX_SWITCH_APPLIES__ ?? []).length };
+  }, {
+    samePlan: codexPlan("ask", codexSwitchDecision, "tok-codex-dismiss-1"),
+    freshPlan: codexPlan("ask", codexSwitchDecision, "tok-codex-accept-2"),
+  });
+  ok(
+    "dismissing hides the current token across re-reads and reappears only when a new token arrives",
+    afterDismissReread.sameHidden && afterDismissReread.freshShown && afterDismissReread.applies === 0,
+    JSON.stringify(afterDismissReread),
+  );
+
+  // Real person click on #codex-switch-now applies with current token + person hand, refreshes list & bar & agents.
+  const forcedBefore = await page.evaluate(() => {
+    window.__CODEX_HAND_LOG__ = [];
+    window.__AGENTS_REFRESHES__ = 0;
+    const prevAgents = window.__ANSWER__.list_agents;
+    window.__ANSWER__.list_agents = () => {
+      window.__AGENTS_REFRESHES__ += 1;
+      return prevAgents ? prevAgents() : [];
+    };
+    return window.__CODEX_USAGE_FORCED__ ?? 0;
+  });
+  await page.click("#codex-switch-now");
+  await page.waitForFunction(() => window.__CODEX_ACCOUNTS__?.active === "codex-beta-2222");
+  await page.waitForTimeout(60);
+  const accepted = await page.evaluate((before) => ({
+    handLog: [...(window.__CODEX_HAND_LOG__ ?? [])],
+    active: codexAccountReport.active,
+    noteHidden: document.getElementById("codex-switch-note").hidden,
+    forcedDelta: (window.__CODEX_USAGE_FORCED__ ?? 0) - before,
+    agentRefreshes: window.__AGENTS_REFRESHES__ ?? 0,
+    toastText: document.querySelector(".toast:last-of-type")?.textContent ?? "",
+  }), forcedBefore);
+  ok(
+    "explicit real-person click applies current backend token via apply_codex_account_switch, updates active account, forces codex_usage & agents refresh, and never discloses email/token",
+    accepted.handLog[0]?.[0] === "apply_codex_account_switch" &&
+      accepted.handLog[0]?.[1] === "tok-codex-accept-2" &&
+      accepted.handLog[0]?.[2] === "person" &&
+      accepted.active === "codex-beta-2222" &&
+      accepted.noteHidden &&
+      accepted.forcedDelta >= 1 &&
+      accepted.agentRefreshes >= 1 &&
+      !accepted.toastText.includes("@") &&
+      !accepted.toastText.includes("tok-codex-accept-2"),
+    JSON.stringify(accepted),
+  );
+
+  // Apply failure keeps controls operational and refreshes plan.
+  await page.evaluate(({ accounts, plan }) => {
+    window.__CODEX_ACCOUNTS__ = JSON.parse(JSON.stringify(accounts));
+    window.__CODEX_SWITCH_PLAN__ = plan;
+    window.__CODEX_SWITCH_REFUSES__ = "전환 제안이 이미 변경되었습니다. 최신 사용량을 확인해 주세요.";
+    return refreshCodexAccounts();
+  }, {
+    accounts: codexAccounts,
+    plan: codexPlan("ask", codexSwitchDecision, "tok-codex-fail-1"),
+  });
+  await page.waitForFunction(() => !document.getElementById("codex-switch-note").hidden);
+  await page.evaluate(({ freshPlan }) => {
+    window.__CODEX_SWITCH_PLAN__ = freshPlan;
+  }, { freshPlan: codexPlan("ask", codexSwitchDecision, "tok-codex-recovered-2") });
+  await page.click("#codex-switch-now");
+  await page.waitForTimeout(80);
+  const afterApplyFailure = await page.evaluate(() => {
+    window.__CODEX_SWITCH_REFUSES__ = null;
+    return {
+      active: codexAccountReport.active,
+      selectEnabled: !document.getElementById("codex-autoswitch").disabled,
+      nowEnabled: !document.getElementById("codex-switch-now").disabled,
+      dismissEnabled: !document.getElementById("codex-switch-dismiss").disabled,
+      noteShown: !document.getElementById("codex-switch-note").hidden,
+    };
+  });
+  ok(
+    "apply_codex_account_switch failure leaves account unchanged, refreshes plan, and keeps all user controls operational",
+    afterApplyFailure.active === "codex-alpha-1111" &&
+      afterApplyFailure.selectEnabled &&
+      afterApplyFailure.nowEnabled &&
+      afterApplyFailure.dismissEnabled &&
+      afterApplyFailure.noteShown,
+    JSON.stringify(afterApplyFailure),
+  );
+
+  // Stale / error / wait / picked states & failure recovery + narrow keyboard + i18n.
+  const statesAndNarrow = await page.evaluate(async ({ accounts, waitPlan, pickedPlan, staleActivePlan }) => {
+    window.__CODEX_ACCOUNTS__ = accounts;
+    window.__CODEX_SWITCH_PLAN__ = waitPlan;
+    await refreshCodexAccounts();
+    const waitSeen = {
+      shown: !document.getElementById("codex-switch-note").hidden,
+      nowHidden: document.getElementById("codex-switch-now").hidden,
+      dismissHidden: document.getElementById("codex-switch-dismiss").hidden,
+      said: document.getElementById("codex-switch-said").textContent,
+    };
+    window.__CODEX_SWITCH_PLAN__ = pickedPlan;
+    await refreshCodexAccounts();
+    const pickedSeen = {
+      shown: !document.getElementById("codex-switch-note").hidden,
+      nowHidden: document.getElementById("codex-switch-now").hidden,
+      said: document.getElementById("codex-switch-said").textContent,
+    };
+    window.__CODEX_SWITCH_PLAN__ = staleActivePlan;
+    await refreshCodexAccounts();
+    const staleHidden = document.getElementById("codex-switch-note").hidden;
+
+    const prevPlanAnswer = window.__ANSWER__.codex_account_switch_plan;
+    window.__ANSWER__.codex_account_switch_plan = () => { throw new Error("plan read failed"); };
+    await refreshCodexAccounts();
+    const errorState = {
+      noteHidden: document.getElementById("codex-switch-note").hidden,
+      selectEnabled: !document.getElementById("codex-autoswitch").disabled,
+    };
+    if (prevPlanAnswer) window.__ANSWER__.codex_account_switch_plan = prevPlanAnswer;
+    else delete window.__ANSWER__.codex_account_switch_plan;
+    return { waitSeen, pickedSeen, staleHidden, errorState };
+  }, {
+    accounts: codexAccounts,
+    waitPlan: codexPlan("ask", { kind: "wait", until_ms: Date.now() + 420_000, minutes: 7 }, "tok-wait"),
+    pickedPlan: codexPlan("ask", { kind: "stay", why: "picked" }, "tok-picked", { pickedAtMs: Date.now() - 60_000 }),
+    staleActivePlan: codexPlan("ask", codexSwitchDecision, "tok-stale", { active: "codex-other-9999" }),
+  });
+  ok(
+    "wait, picked, stale-active, and plan-error states behave safely and keep user controls operational",
+    statesAndNarrow.waitSeen.shown && statesAndNarrow.waitSeen.nowHidden &&
+      statesAndNarrow.waitSeen.dismissHidden && statesAndNarrow.waitSeen.said.includes("7") &&
+      statesAndNarrow.pickedSeen.shown && statesAndNarrow.pickedSeen.nowHidden &&
+      /한도/.test(statesAndNarrow.pickedSeen.said) && !/벽/.test(statesAndNarrow.pickedSeen.said) &&
+      statesAndNarrow.staleHidden &&
+      statesAndNarrow.errorState.noteHidden && statesAndNarrow.errorState.selectEnabled,
+    JSON.stringify(statesAndNarrow),
+  );
+
+  // Narrow viewport (320px) + keyboard interaction + 5-locale translations.
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.evaluate(({ accounts, plan }) => {
+    window.__CODEX_ACCOUNTS__ = accounts;
+    window.__CODEX_SWITCH_PLAN__ = plan;
+    return refreshCodexAccounts();
+  }, { accounts: codexAccounts, plan: codexPlan("ask", codexSwitchDecision, "tok-codex-narrow-1") });
+  await page.waitForFunction(() => !document.getElementById("codex-switch-note").hidden);
+  await page.focus("#codex-switch-dismiss");
+  const narrow = await page.evaluate(() => {
+    const selectEl = document.getElementById("codex-autoswitch");
+    const noteEl = document.getElementById("codex-switch-note");
+    const select = selectEl.getBoundingClientRect();
+    const note = noteEl.getBoundingClientRect();
+    const now = document.getElementById("codex-switch-now").getBoundingClientRect();
+    const dismiss = document.getElementById("codex-switch-dismiss").getBoundingClientRect();
+    const locales = {};
+    const saved = locale;
+    for (const code of ["ko", "en", "ja", "zh", "es"]) {
+      setLocale(code, { refresh: false, persist: false });
+      locales[code] = {
+        hint: document.querySelector('[data-i18n="settings.codexAccounts.autoSwitchHint"]')?.textContent ?? "",
+        dismiss: document.getElementById("codex-switch-dismiss")?.textContent ?? "",
+        said: document.getElementById("codex-switch-said")?.textContent ?? "",
+      };
+    }
+    setLocale(saved, { refresh: false, persist: false });
+    return {
+      selectOverflow: selectEl.scrollWidth > selectEl.clientWidth + 1,
+      noteOverflow: noteEl.scrollWidth > noteEl.clientWidth + 1,
+      selectVisible: select.width > 0 && select.height > 0 && select.right <= window.innerWidth + 1,
+      noteVisible: note.width > 0 && note.height > 0 && note.right <= window.innerWidth + 1,
+      nowVisible: now.width > 0 && now.height > 0 && now.right <= window.innerWidth + 1,
+      dismissVisible: dismiss.width > 0 && dismiss.height > 0 && dismiss.right <= window.innerWidth + 1,
+      focusedId: document.activeElement?.id ?? null,
+      locales,
+    };
+  });
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.getElementById("codex-switch-note").hidden);
+  ok(
+    "narrow 320px keeps controls unwrapped-clipped, keyboard focus/Enter dismisses, and all 5 locales translate Codex auto-switch copy",
+    !narrow.selectOverflow && !narrow.noteOverflow &&
+      narrow.selectVisible && narrow.noteVisible && narrow.nowVisible && narrow.dismissVisible &&
+      narrow.focusedId === "codex-switch-dismiss" &&
+      new Set(Object.values(narrow.locales).map((l) => l.hint)).size === 5 &&
+      new Set(Object.values(narrow.locales).map((l) => l.dismiss)).size === 5,
+    JSON.stringify(narrow),
+  );
+
   await page.close();
 }

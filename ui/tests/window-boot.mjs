@@ -1688,6 +1688,47 @@ const stubBackend = ({ boot, pollers }) => {
       window.__CODEX_ACCOUNTS__ = { ...window.__CODEX_ACCOUNTS__, accounts: left, active: undefined };
       return window.__CODEX_ACCOUNTS__;
     },
+    codex_account_switch_plan: () => window.__CODEX_SWITCH_PLAN__ ?? {
+      mode: window.__CODEX_AUTOSWITCH_MODE__ ?? "ask",
+      active: window.__CODEX_ACCOUNTS__?.active ?? null,
+      decision: { kind: "stay", why: "alone" },
+      fitness: [],
+      next: null,
+      last_switch_ms: null,
+      cooldown_until_ms: null,
+      picked_at_ms: null,
+      token: "codex-fixture-token",
+      now_ms: Date.now(),
+    },
+    set_codex_autoswitch_mode: (args) => {
+      if (!["off", "ask", "auto"].includes(args?.mode)) {
+        throw new Error(`${args?.mode}는 이 창이 아는 자동 전환 낱말이 아닙니다 (off|ask|auto)`);
+      }
+      window.__CODEX_AUTOSWITCH_MODE__ = args.mode;
+      return { revision: 1, codex_autoswitch_mode: args.mode };
+    },
+    apply_codex_account_switch: (args) => {
+      window.__CODEX_SWITCH_APPLIES__ = [...(window.__CODEX_SWITCH_APPLIES__ ?? []), args];
+      if (window.__CODEX_SWITCH_REFUSES__) throw new Error(window.__CODEX_SWITCH_REFUSES__);
+      const nextActive = window.__CODEX_SWITCH_TARGET__ ?? "codex-beta-2222";
+      if (window.__CODEX_ACCOUNTS__) {
+        window.__CODEX_ACCOUNTS__ = { ...window.__CODEX_ACCOUNTS__, active: nextActive };
+      }
+      const nextPlan = window.__CODEX_SWITCH_APPLIED_PLAN__ ?? {
+        mode: window.__CODEX_AUTOSWITCH_MODE__ ?? "ask",
+        active: nextActive,
+        decision: { kind: "stay", why: "cooldown" },
+        fitness: [],
+        next: null,
+        last_switch_ms: Date.now(),
+        cooldown_until_ms: Date.now() + 300_000,
+        picked_at_ms: null,
+        token: "codex-applied-token",
+        now_ms: Date.now(),
+      };
+      window.__CODEX_SWITCH_PLAN__ = nextPlan;
+      return nextPlan;
+    },
     // Counted forced, like the other two gauges: a login that moved has to be
     // re-read past the backend's own floor.
     antigravity_usage: (args) => {
