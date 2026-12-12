@@ -42,7 +42,7 @@ fn receipt_gate_child() {
     assert!(ui.status.success(), "actual UI report fixture failed");
     println!("{}", String::from_utf8_lossy(&ui.stdout));
     assert!(ui.stderr.is_empty());
-    let output = Command::new("python3")
+    let output = Command::new(python3())
         .args([
             "-I",
             "-S",
@@ -170,6 +170,28 @@ fn native_bootstrap_binary() -> PathBuf {
         path.display()
     );
     path
+}
+
+/// The fixture needs Python 3.11+ (`hashlib.file_digest`) started by an
+/// absolute path, so that `sys.orig_argv[0]` names the image it runs: the
+/// first `python3` on PATH that is one, never the name alone.
+fn python3() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("python3"))
+        .filter(|path| path.is_absolute() && path.is_file())
+        .find(|path| {
+            Command::new(path)
+                .args([
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    "import sys; sys.exit(sys.version_info < (3, 11))",
+                ])
+                .output()
+                .is_ok_and(|output| output.status.success())
+        })
+        .expect("no python3 of 3.11 or later on PATH")
 }
 
 fn assert_no_inherited_gate_authority() {
@@ -745,7 +767,7 @@ impl CliFixture {
         ui_zero: bool,
     ) -> Output {
         if action == "run" && self.policy.lock().unwrap().is_none() {
-            let mut prepare = Command::new("python3");
+            let mut prepare = Command::new(python3());
             prepare
                 .args(["-I", "-S", "-B"])
                 .arg(self.script.parent().unwrap().join("tests/gate_fixture.py"))
