@@ -22317,13 +22317,15 @@ function paintStagePlaceholder() {
  * It shows only while no agent works in the checkout, and each word in it is one the ledger or git holds:
  * the task and its id, the stage (`worktreeStageOf`), git's landing word, the commit the worker handed in
  * (only a commit id — a report's own id is not one) and the next step the stage implies. */
+const STAGE_NEXT_RECOVER = { key: "stage.card.next.failed", word: "다시 맡기거나 버리세요" };
 const STAGE_NEXT = Object.freeze({
   handedIn: { key: "stage.card.next.review", word: "코디네이터의 검토를 기다립니다" },
   reviewing: { key: "stage.card.next.reviewing", word: "검토가 끝나기를 기다립니다" },
   landWait: { key: "stage.card.next.land", word: "병합을 기다리는 중" },
   landed: { key: "stage.card.next.landed", word: "착지됐습니다" },
   nothing: { key: "stage.card.next.nothing", word: "착지할 것이 없는 작업입니다" },
-  failed: { key: "stage.card.next.failed", word: "다시 맡기거나 버리세요" },
+  failed: STAGE_NEXT_RECOVER,
+  stopped: STAGE_NEXT_RECOVER,
   closed: { key: "stage.card.next.closed", word: "닫힌 과업입니다" },
 });
 const STAGE_NEXT_START = { key: "stage.card.next.start", word: "에이전트를 열어 작업을 시작하세요" };
@@ -22355,7 +22357,7 @@ function paintStageCard() {
   put(".stage-card-landing", landing?.word ?? "");
   put(".stage-card-unseated", t("worktree.unseated", "에이전트 창 없음"));
   put(".stage-card-commit", COMMIT_ID.test(handedIn) ? t("stage.card.lastCommit", "마지막 커밋 {{sha}}", { sha: handedIn.slice(0, SHORT_COMMIT_LENGTH) }) : "");
-  put(".stage-card-next", t(next.key, next.word));
+  put(".stage-card-next", next ? t(next.key, next.word) : "");
   card.hidden = false;
 }
 
