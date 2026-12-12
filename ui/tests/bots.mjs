@@ -5154,6 +5154,7 @@ async function checkBots208Fixes(page, baseUrl) {
       await page.locator("#btn-room-confirm-delete").click();
       const modalHint = page.locator("#room-modal-hint");
       await modalHint.waitFor();
+      expect((await modalHint.textContent()).includes("방을 삭제할 수 있습니다"), "channel_busy on delete must keep the room deletion notice");
       const hintVisibleInBody = await page.evaluate(() => {
         const body = document.querySelector("#room-modal-form .bots-modal-body");
         const hint = document.getElementById("room-modal-hint");
@@ -5238,6 +5239,22 @@ async function checkBots208Fixes(page, baseUrl) {
 
 async function checkBotsV3Phase1(page, baseUrl) {
   const frames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+  await stageB2Case(page, baseUrl, "room becomes busy during rewind confirmation", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="2"] .bots-msg-rewind-btn').click();
+    const panel = page.locator("#room-rewind-panel");
+    await panel.waitFor();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.rewindGate = () => { throw "channel_busy"; };
+    });
+    await page.click("#btn-confirm-rewind");
+    await panel.waitFor({ state: "hidden" });
+    const notice = (await page.locator("#last-compile-info").innerText()).trim();
+    expect(
+      notice.includes("대화") && notice.includes("승인 대기") && notice.includes("되감") && !notice.includes("삭제"),
+      `channel_busy on rewind must explain when to rewind: ${notice}`,
+    );
+  }, "&v3-phase1");
 
   await stageB2Case(page, baseUrl, "v3 phase 1: #6D persisted saved_memory_seqs, #6C usage rollup, #3 fork/rewind/undo/edit-resend, #5 ACP bot", async () => {
     await page.evaluate(() => sessionStorage.removeItem("bots_v3_saved_memory"));
