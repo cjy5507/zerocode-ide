@@ -53,6 +53,14 @@ pub(crate) fn create_managed_session_handle_at(
     Ok(SessionHandle { id, path })
 }
 
+pub(crate) fn ephemeral_session_handle_in(session_id: &str, root: &Path) -> SessionHandle {
+    let id = session_id.to_string();
+    let path = root
+        .join("sessions")
+        .join(format!("{id}.{PRIMARY_SESSION_EXTENSION}"));
+    SessionHandle { id, path }
+}
+
 pub(crate) fn resolve_session_reference(
     reference: &str,
 ) -> Result<SessionHandle, Box<dyn std::error::Error>> {
