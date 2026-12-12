@@ -8908,6 +8908,7 @@ registerI18nCatalog("es", {
     "bots.rewindConfirmTitle": "¿Rebobinar hasta este punto?",
     "bots.rewindConfirmDesc": "Se eliminarán {{count}} mensaje(s) posteriores. Puedes deshacerlo justo después.",
     "bots.rewindConfirmBtn": "Rebobinar",
+    "bots.rewindBusy": "Podrás rebobinar cuando termine la conversación en curso o se resuelva la aprobación pendiente.",
     "bots.undoRewindBanner": "Se rebobinó la conversación a un punto anterior.",
     "bots.undoRewindBannerCount": "Se rebobinaron {{count}} mensaje(s).",
     "bots.undoRewindBtn": "Deshacer rebobinado",

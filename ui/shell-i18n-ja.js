@@ -8902,6 +8902,7 @@ registerI18nCatalog("ja", {
     "bots.rewindConfirmTitle": "この時点まで巻き戻しますか？",
     "bots.rewindConfirmDesc": "後続のメッセージ {{count}} 件を削除します。直後であれば取り消せます。",
     "bots.rewindConfirmBtn": "巻き戻す",
+    "bots.rewindBusy": "進行中の会話や承認待ちが終わると、巻き戻せます。",
     "bots.undoRewindBanner": "会話を前の時点に巻き戻しました。",
     "bots.undoRewindBannerCount": "メッセージ {{count}} 件を巻き戻しました。",
     "bots.undoRewindBtn": "巻き戻しを取り消す",
