@@ -225,7 +225,9 @@ body {
 }
 
 .phone-dot {
-  align-self: center;
+  align-self: start;
+  /* Optical vertical center against the first line of `.phone-row-title` (`--type-heading-14`, 20px line-height). */
+  margin-top: calc((20px - var(--status-dot-size)) / 2);
   width: var(--status-dot-size);
   height: var(--status-dot-size);
   border-radius: var(--radius-pill);

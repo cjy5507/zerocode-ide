@@ -200,6 +200,22 @@ function applyAppearanceSettingsSnapshot(snapshot, first) {
     applyTheme();
     paintThemePicker();
   }
+  if (hasSetting(snapshot, "custom_theme") || hasSetting(snapshot, "schema_version") || first) {
+    const nextCustom = typeof snapshot.custom_theme === "string" && snapshot.custom_theme.trim()
+      ? snapshot.custom_theme.trim()
+      : null;
+    if (nextCustom !== customTheme || (first && nextCustom !== null)) {
+      customTheme = nextCustom;
+      paintCustomThemePicker();
+      if (nextCustom !== null && !ideThemeCatalogLoaded) {
+        void refreshIdeThemeCatalog();
+      } else {
+        applyTheme();
+      }
+    } else if (first) {
+      paintCustomThemePicker();
+    }
+  }
   if (hasSetting(snapshot, "ui_zoom_spec")) {
     uiZoomSpec = snapshot.ui_zoom_spec ?? null;
     repaintUiZoom = true;
@@ -1116,6 +1132,9 @@ function showSettingsPane(pane) {
   } else {
     leaveDesignPage();
   }
+  if (pane === "appearance" && arriving) {
+    void refreshIdeThemeCatalog({ force: true });
+  }
   if (pane === "agents" && arriving) {
     refreshAgents();
     refreshHooks();
@@ -1745,8 +1764,14 @@ function digitRow() {
  * the moment somebody who wants dark on a light desktop picks `다크` and
  * expects it to stay. */
 const themePicker = el("app-theme");
+const customThemePicker = el("app-custom-theme");
 
 let theme = "system";
+let customTheme = null;
+let ideThemeCatalog = [];
+let ideThemeCatalogLoaded = false;
+let ideThemeLoadGeneration = 0;
+let customThemeStyleRule = null;
 let uiZoomSpec = null;
 let uiZoomLevel = 0;
 let appliedUiZoomLevel = null;
@@ -2305,15 +2330,62 @@ function setAgentActivityDisplay(mode) {
 /* Whether the machine is asking for light right now. */
 const asksForLight = window.matchMedia("(prefers-color-scheme: light)");
 
+function ensureCustomThemeStyleRule() {
+  if (customThemeStyleRule) return customThemeStyleRule;
+  let styleEl = document.getElementById("ide-custom-theme-style");
+  if (!styleEl) {
+    styleEl = document.createElement("style");
+    styleEl.id = "ide-custom-theme-style";
+    // Higher specificity than `:root[data-theme="light"]` in ui/tokens.css (0,2,0),
+    // while lower than inline styles set on `document.documentElement.style` by
+    // sidebar tint, terminal palette, font size, and zoom owners.
+    styleEl.textContent = ':root:root, :root:root[data-theme="light"] {}';
+    document.head.appendChild(styleEl);
+  }
+  const sheet = styleEl.sheet;
+  if (sheet && sheet.cssRules.length === 0) {
+    sheet.insertRule(':root:root, :root:root[data-theme="light"] {}', 0);
+  }
+  customThemeStyleRule = sheet?.cssRules?.[0] ?? null;
+  return customThemeStyleRule;
+}
+
+function clearAppliedCustomThemeTokens() {
+  if (customThemeStyleRule) {
+    customThemeStyleRule.style.cssText = "";
+  }
+}
+
+function findSelectedIdeTheme() {
+  return customTheme
+    ? (ideThemeCatalog.find((entry) => entry.id === customTheme) ?? null)
+    : null;
+}
+
 /* Put the resolved treatment on the root, where the tokens are bound.
  *
  * Dark removes the attribute rather than setting `data-theme="dark"`: dark is
  * what `:root` already binds, and a second selector saying the same thing is
  * a second place to keep in step. */
 function applyTheme() {
-  const resolved = theme === "system" ? (asksForLight.matches ? "light" : "dark") : theme;
-  if (resolved === "light") document.documentElement.dataset.theme = "light";
-  else delete document.documentElement.dataset.theme;
+  clearAppliedCustomThemeTokens();
+  const activeCustom = findSelectedIdeTheme();
+  if (activeCustom) {
+    if (activeCustom.appearance === "light") document.documentElement.dataset.theme = "light";
+    else delete document.documentElement.dataset.theme;
+    const rule = ensureCustomThemeStyleRule();
+    if (rule) {
+      for (const [token, value] of Object.entries(activeCustom.tokens ?? {})) {
+        if (typeof token === "string" && token.startsWith("--") && typeof value === "string") {
+          rule.style.setProperty(token, value);
+        }
+      }
+    }
+  } else {
+    const resolved = theme === "system" ? (asksForLight.matches ? "light" : "dark") : theme;
+    if (resolved === "light") document.documentElement.dataset.theme = "light";
+    else delete document.documentElement.dataset.theme;
+  }
   // The terminal palette flips with the treatment too, and a colour the
   // contrast lift rewrote is a literal that stopped following its token — so
   // the screens repaint from their models rather than holding the old palette
@@ -2339,6 +2411,44 @@ function paintThemePicker() {
   }
 }
 
+function paintCustomThemePicker() {
+  if (!customThemePicker) return;
+  customThemePicker.replaceChildren();
+  const fallback = document.createElement("option");
+  fallback.value = "";
+  fallback.textContent = t("settings.appearance.customTheme.default", "기본값");
+  customThemePicker.appendChild(fallback);
+  for (const entry of ideThemeCatalog) {
+    const option = document.createElement("option");
+    option.value = entry.id;
+    option.textContent = entry.name;
+    customThemePicker.appendChild(option);
+  }
+  if (customTheme && !ideThemeCatalog.some((entry) => entry.id === customTheme)) {
+    const pending = document.createElement("option");
+    pending.value = customTheme;
+    pending.textContent = customTheme;
+    customThemePicker.appendChild(pending);
+  }
+  customThemePicker.value = customTheme ?? "";
+}
+
+async function refreshIdeThemeCatalog({ force = false } = {}) {
+  if (!force && ideThemeCatalogLoaded) return ideThemeCatalog;
+  const generation = ++ideThemeLoadGeneration;
+  try {
+    const report = await invoke("list_ide_themes");
+    if (generation !== ideThemeLoadGeneration) return ideThemeCatalog;
+    ideThemeCatalog = Array.isArray(report?.themes) ? report.themes : [];
+    ideThemeCatalogLoaded = true;
+    paintCustomThemePicker();
+    if (customTheme !== null) applyTheme();
+  } catch {
+    // Non-fatal: retain the existing catalog when theme listing fails.
+  }
+  return ideThemeCatalog;
+}
+
 function setTheme(code) {
   theme = code;
   applyTheme();
@@ -2346,7 +2456,16 @@ function setTheme(code) {
   void commitSetting("theme", "set_theme", { code });
 }
 
+function setCustomTheme(themeId) {
+  const next = typeof themeId === "string" && themeId.trim() ? themeId.trim() : null;
+  customTheme = next;
+  applyTheme();
+  paintCustomThemePicker();
+  void commitSetting("custom_theme", "set_ide_theme", { themeId: next });
+}
+
 themePicker.addEventListener("change", () => setTheme(themePicker.value));
+customThemePicker?.addEventListener("change", () => setCustomTheme(customThemePicker.value || null));
 
 /* ---- the window's own material (Orca's Settings ▸ Window) ----
  *
@@ -9777,6 +9896,7 @@ function paintLocaleChoice(code, { refresh = true, persist = true } = {}) {
   // The treatment names are translated, unlike the language names — so this
   // picker's own labels change with the language.
   paintThemePicker();
+  paintCustomThemePicker();
   paintSettingsKeys();
   paintSettingsHealth();
   invalidateSettingsSearchIndex();

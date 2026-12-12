@@ -7351,6 +7351,8 @@ registerI18nCatalog("en", {
     "settings.appearance.theme.system": "System setting",
     "settings.appearance.theme.dark": "Dark",
     "settings.appearance.theme.light": "Light",
+    "settings.appearance.customTheme.title": "Color theme",
+    "settings.appearance.customTheme.default": "Default",
     "view.sidebarResize": "Thread panel width",
     "view.asideResize": "File panel width",
     "settings.laneDigits": "Go to lane 1–9",

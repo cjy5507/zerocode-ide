@@ -326,7 +326,9 @@ test("verify cargo shard skips npm cache, quality-baseline skips just, and insta
   );
 
   for (const [name, job] of Object.entries(jobs)) {
-    for (const step of job.steps ?? []) {
+    const steps = job.steps ?? [];
+    const installedTools = [];
+    for (const step of steps) {
       const uses = String(step.uses ?? "");
       if (!uses.startsWith("taiki-e/install-action@")) continue;
       assert.match(uses, /^taiki-e\/install-action@[0-9a-f]{40}$/, `${name}: taiki-e/install-action must be pinned to a 40-char SHA`);
@@ -335,7 +337,17 @@ test("verify cargo shard skips npm cache, quality-baseline skips just, and insta
         "9d3c324c3d96aa345b0602e11b7ca196bcd2d282",
         `${name}: must not use the old taiki-e/install-action SHA that fails on Windows without unzip`,
       );
-      assert.equal(step.with?.tool, "just", `${name}: taiki-e/install-action must explicitly specify tool: just`);
+      assert(
+        typeof step.with?.tool === "string" && step.with.tool.trim().length > 0,
+        `${name}: taiki-e/install-action must specify a non-empty tool`,
+      );
+      installedTools.push(...step.with.tool.split(/[\s,]+/).filter(Boolean));
+    }
+    if (name !== "quality-baseline" && steps.some(step => /\bjust\b/.test(String(step.run ?? "")))) {
+      assert(
+        installedTools.includes("just"),
+        `${name}: job invokes just and must install tool: just via taiki-e/install-action`,
+      );
     }
   }
 });

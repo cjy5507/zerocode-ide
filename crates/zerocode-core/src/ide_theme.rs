@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +87,9 @@ pub struct ThemeLoadReport {
 /// Validation and parsing failures for declarative IDE themes.
 #[derive(Debug)]
 pub enum ThemeError {
+    Io(std::io::Error),
+    NotRegularFile,
+    InvalidUtf8,
     JsonTooLarge { size: usize, max: usize },
     InvalidJson(serde_json::Error),
     InvalidId(String),
@@ -99,6 +103,9 @@ pub enum ThemeError {
 impl std::fmt::Display for ThemeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Io(err) => write!(f, "failed to read theme file: {err}"),
+            Self::NotRegularFile => f.write_str("theme path is not a regular file"),
+            Self::InvalidUtf8 => f.write_str("theme file is not valid UTF-8"),
             Self::JsonTooLarge { size, max } => {
                 write!(
                     f,
@@ -141,6 +148,7 @@ impl std::fmt::Display for ThemeError {
 impl std::error::Error for ThemeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Io(err) => Some(err),
             Self::InvalidJson(err) => Some(err),
             _ => None,
         }
@@ -458,16 +466,22 @@ pub fn parse_theme_json(raw: &str, source: ThemeSource) -> Result<IdeTheme, Them
     })
 }
 
+static BUILTIN_THEMES: OnceLock<Vec<IdeTheme>> = OnceLock::new();
+
 /// Return the curated built-in IDE themes, parsed through [`parse_theme_json`].
 #[must_use]
 pub fn builtin_themes() -> Vec<IdeTheme> {
-    BUILTIN_THEME_SPECS
-        .iter()
-        .map(|spec| {
-            parse_theme_json(spec, ThemeSource::Builtin)
-                .expect("built-in IDE theme specs must satisfy the IdeTheme schema")
+    BUILTIN_THEMES
+        .get_or_init(|| {
+            BUILTIN_THEME_SPECS
+                .iter()
+                .map(|spec| {
+                    parse_theme_json(spec, ThemeSource::Builtin)
+                        .expect("built-in IDE theme specs must satisfy the IdeTheme schema")
+                })
+                .collect()
         })
-        .collect()
+        .clone()
 }
 
 /// Load built-in themes merged with validated user JSON files in `user_dir`.
@@ -541,20 +555,22 @@ pub fn load_themes(user_dir: &Path) -> ThemeLoadReport {
 }
 
 fn read_bounded_theme_file(path: &Path) -> Result<String, ThemeError> {
-    let file = fs::File::open(path)
-        .map_err(|err| ThemeError::InvalidName(format!("cannot open file: {err}")))?;
+    let file = crate::orchestration::text_file::open_plain(path).map_err(ThemeError::Io)?;
+    let meta = file.metadata().map_err(ThemeError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(ThemeError::NotRegularFile);
+    }
     let mut buf = Vec::new();
     file.take((MAX_THEME_JSON_BYTES + 1) as u64)
         .read_to_end(&mut buf)
-        .map_err(|err| ThemeError::InvalidName(format!("cannot read file: {err}")))?;
+        .map_err(ThemeError::Io)?;
     if buf.len() > MAX_THEME_JSON_BYTES {
         return Err(ThemeError::JsonTooLarge {
             size: buf.len(),
             max: MAX_THEME_JSON_BYTES,
         });
     }
-    String::from_utf8(buf)
-        .map_err(|_| ThemeError::InvalidName("file is not valid UTF-8".to_string()))
+    String::from_utf8(buf).map_err(|_| ThemeError::InvalidUtf8)
 }
 
 #[cfg(test)]
@@ -771,5 +787,43 @@ mod tests {
         let report = load_themes(temp.path());
         assert_eq!(report.themes.len(), 3 + MAX_USER_THEMES);
         assert_eq!(report.warnings.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_theme_file_rejects_fifo_without_blocking() {
+        let temp = tempfile::tempdir().expect("temp themes dir");
+        let fifo_path = temp.path().join("fifo.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed with {status}");
+
+        assert!(matches!(
+            read_bounded_theme_file(&fifo_path),
+            Err(ThemeError::NotRegularFile)
+        ));
+
+        let report = load_themes(temp.path());
+        assert_eq!(report.themes.len(), 3);
+        assert_eq!(report.warnings.len(), 1);
+    }
+
+    #[test]
+    fn read_bounded_theme_file_reports_io_and_invalid_utf8_variants() {
+        let temp = tempfile::tempdir().expect("temp themes dir");
+        let missing = temp.path().join("missing.json");
+        assert!(matches!(
+            read_bounded_theme_file(&missing),
+            Err(ThemeError::Io(_))
+        ));
+
+        let invalid_utf8 = temp.path().join("bad-utf8.json");
+        fs::write(&invalid_utf8, [0xff, 0xfe]).expect("write invalid utf8");
+        assert!(matches!(
+            read_bounded_theme_file(&invalid_utf8),
+            Err(ThemeError::InvalidUtf8)
+        ));
     }
 }
