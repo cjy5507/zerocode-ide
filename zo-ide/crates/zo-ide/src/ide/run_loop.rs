@@ -249,6 +249,7 @@ async fn run_frontend(
     }
 
     let options = render_options(flags, &session);
+    let input_source = options.input;
     let mut renderer = Renderer::new(std::io::stdout(), options);
     // What the catalog layer learned before there was a renderer to say it
     // on — an alias that moved, a settings pin. Once each.
@@ -307,6 +308,19 @@ async fn run_frontend(
     }
     let mut headless_loop = headless_loop.map(HeadlessLoopRun::new);
     let mut input_open = true;
+    let cancel_policy = if headless_loop.is_some() {
+        CancelPolicy::HeadlessLoop
+    } else if flags.json
+        || literal_prompt
+        || session.invocation.schema.is_some()
+        || input_source == InputSource::Pipe
+        || last_message.is_some()
+    {
+        CancelPolicy::FailOnCancel
+    } else {
+        CancelPolicy::InteractivePlain
+    };
+    let mut last_turn_cancelled = false;
 
     // 유휴로 들어간다 — 배너 직후가 첫 마커 자리다.
     renderer.idle_marker();
@@ -358,20 +372,30 @@ async fn run_frontend(
                             SlashOutcome::Continue => {}
                             SlashOutcome::Exit => break ExitReason::UserExit,
                             SlashOutcome::Turn(prompt) => {
-                                if run_one_turn(&mut session, &prompt, &mut renderer, &mut input_rx, reporter.as_ref(), None).await.exit
-                                    == TurnExit::ExitAfter
-                                {
-                                    break ExitReason::UserExit;
+                                let completion = run_one_turn(&mut session, &prompt, &mut renderer, &mut input_rx, reporter.as_ref(), None).await;
+                                last_turn_cancelled = completion.outcome.cancelled;
+                                if completion.exit == TurnExit::ExitAfter {
+                                    break if completion.outcome.cancelled {
+                                        ExitReason::Interrupted
+                                    } else {
+                                        ExitReason::UserExit
+                                    };
                                 }
                             }
                             SlashOutcome::Compact(focus) => {
                                 run_compaction(&mut session, focus, &mut renderer).await;
                             }
                         }
-                    } else if run_one_turn(&mut session, trimmed, &mut renderer, &mut input_rx, reporter.as_ref(), None).await.exit
-                        == TurnExit::ExitAfter
-                    {
-                        break ExitReason::UserExit;
+                    } else {
+                        let completion = run_one_turn(&mut session, trimmed, &mut renderer, &mut input_rx, reporter.as_ref(), None).await;
+                        last_turn_cancelled = completion.outcome.cancelled;
+                        if completion.exit == TurnExit::ExitAfter {
+                            break if completion.outcome.cancelled {
+                                ExitReason::Interrupted
+                            } else {
+                                ExitReason::UserExit
+                            };
+                        }
                     }
                     if drive_autonomy(
                         &mut session,
@@ -397,7 +421,11 @@ async fn run_frontend(
                         if headless_loop.is_some() {
                             return Err("headless loop requires a non-empty prompt on stdin".into());
                         }
-                        break ExitReason::UserExit;
+                        break if last_turn_cancelled && cancel_policy == CancelPolicy::FailOnCancel {
+                            ExitReason::Interrupted
+                        } else {
+                            ExitReason::UserExit
+                        };
                     }
                 }
             },
@@ -431,10 +459,14 @@ async fn run_frontend(
                 // The window's mail notice opens the next turn (t-75726).
                 Command::Notice { text } => {
                     session.mark_notice_turn();
-                    if run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, reporter.as_ref(), None).await.exit
-                        == TurnExit::ExitAfter
-                    {
-                        break ExitReason::UserExit;
+                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, reporter.as_ref(), None).await;
+                    last_turn_cancelled = completion.outcome.cancelled;
+                    if completion.exit == TurnExit::ExitAfter {
+                        break if completion.outcome.cancelled {
+                            ExitReason::Interrupted
+                        } else {
+                            ExitReason::UserExit
+                        };
                     }
                     if drive_autonomy(
                         &mut session,
@@ -454,10 +486,14 @@ async fn run_frontend(
                     renderer.idle_marker();
                 }
                 Command::Steer { text } => {
-                    if run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, reporter.as_ref(), None).await.exit
-                        == TurnExit::ExitAfter
-                    {
-                        break ExitReason::UserExit;
+                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, reporter.as_ref(), None).await;
+                    last_turn_cancelled = completion.outcome.cancelled;
+                    if completion.exit == TurnExit::ExitAfter {
+                        break if completion.outcome.cancelled {
+                            ExitReason::Interrupted
+                        } else {
+                            ExitReason::UserExit
+                        };
                     }
                     if drive_autonomy(
                         &mut session,
@@ -500,30 +536,83 @@ async fn run_frontend(
             .await;
     }
     let _ = session.persist();
-    let mut failure = session.invocation_failure().map(str::to_string);
-    if failure.is_none() && session.invocation.schema.is_some() && renderer.last_assistant_message().trim().is_empty() {
-        failure = Some("no final JSON output was produced".into());
-    }
-    if failure.is_none() {
-        if let Some(path) = last_message.as_deref() {
-            if let Err(error) = crate::write_atomic(path, renderer.last_assistant_message().as_bytes()) { failure = Some(format!("--last-message: {error}")); }
-        }
-    }
-    let stopped = matches!(reason, ExitReason::AutonomousLimit | ExitReason::Interrupted).then(|| format!("run ended: {reason:?}"));
-    renderer.completion(failure.as_deref().or(stopped.as_deref()), session.invocation.schema.is_some());
-    if let Some(failure) = failure { return Err(failure.into()); }
+    let outcome = finalize_run(
+        &mut renderer,
+        last_message.as_deref(),
+        RunExitInput {
+            reason,
+            invocation_failure: session.invocation_failure().map(str::to_string),
+            last_turn_cancelled,
+            has_schema: session.invocation.schema.is_some(),
+            cancel_policy,
+        },
+    )?;
     if !flags.json {
         let _ = stdout.write_all(PASTE_MODE_OFF.as_bytes());
     }
     let _ = stdout.flush();
-    let exit_code = match reason {
+    Ok(outcome)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelPolicy {
+    InteractivePlain,
+    FailOnCancel,
+    HeadlessLoop,
+}
+
+struct RunExitInput {
+    reason: ExitReason,
+    invocation_failure: Option<String>,
+    last_turn_cancelled: bool,
+    has_schema: bool,
+    cancel_policy: CancelPolicy,
+}
+
+fn finalize_run<W: Write>(
+    renderer: &mut Renderer<W>,
+    last_message: Option<&std::path::Path>,
+    input: RunExitInput,
+) -> Result<HeadlessRunOutcome, String> {
+    let cancelled = input.last_turn_cancelled || input.reason == ExitReason::Interrupted;
+    let mut failure = input.invocation_failure;
+    if failure.is_none() && input.cancel_policy == CancelPolicy::FailOnCancel && cancelled {
+        failure = Some(TurnAborted::UserCancelled.to_string());
+    }
+    let stopped = matches!(input.reason, ExitReason::AutonomousLimit | ExitReason::Interrupted)
+        .then(|| format!("run ended: {:?}", input.reason));
+    if failure.is_none()
+        && stopped.is_none()
+        && !cancelled
+        && input.has_schema
+        && renderer.last_assistant_message().trim().is_empty()
+    {
+        failure = Some("no final JSON output was produced".into());
+    }
+    if failure.is_none() && stopped.is_none() && !cancelled {
+        if let Some(path) = last_message {
+            if let Err(error) =
+                crate::write_atomic(path, renderer.last_assistant_message().as_bytes())
+            {
+                failure = Some(format!("--last-message: {error}"));
+            }
+        }
+    }
+    renderer.completion(failure.as_deref().or(stopped.as_deref()), input.has_schema);
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    let exit_code = match input.reason {
         ExitReason::AutonomousLimit => crate::autonomy::limits::HEADLESS_LOOP_EXIT_LIMIT,
         ExitReason::Interrupted => crate::autonomy::limits::HEADLESS_LOOP_EXIT_INTERRUPTED,
         ExitReason::UserExit | ExitReason::OutputClosed | ExitReason::LoopCompleted => {
             crate::autonomy::limits::HEADLESS_LOOP_EXIT_DONE
         }
     };
-    Ok(HeadlessRunOutcome { reason, exit_code })
+    Ok(HeadlessRunOutcome {
+        reason: input.reason,
+        exit_code,
+    })
 }
 
 struct HeadlessLoopRun {
@@ -1989,5 +2078,94 @@ mod tests {
         invocation.observe_turn(&Err("loop provider boom".into()));
         assert_eq!(invocation.failure.as_deref(), Some("loop provider boom"));
         assert_eq!(invocation.blocked.as_deref(), Some("loop provider boom"));
+    }
+
+    #[test]
+    fn finalize_run_rejects_cancelled_single_shot_without_writing_last_message_and_keeps_interactive_open() {
+        use runtime::message_stream::{BlockIdGen, RenderBlock};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let last_path = dir.path().join("last.json");
+        let json_opts = super::RenderOptions { json: true, ..super::RenderOptions::default() };
+        let ids = BlockIdGen::default();
+        let exit_input = |reason, last_turn_cancelled, has_schema, cancel_policy| super::RunExitInput {
+            reason,
+            invocation_failure: None,
+            last_turn_cancelled,
+            has_schema,
+            cancel_policy,
+        };
+        let run_case = |opts: super::RenderOptions,
+                        answer: Option<&str>,
+                        path: Option<&std::path::Path>,
+                        input: super::RunExitInput| {
+            let mut buf = Vec::new();
+            let result = {
+                let mut renderer = super::Renderer::new(&mut buf, opts);
+                if let Some(text) = answer {
+                    let _ = renderer.push(RenderBlock::TextDelta { id: ids.next(), text: text.into(), done: true });
+                    renderer.finish_turn();
+                }
+                super::finalize_run(&mut renderer, path, input)
+            };
+            let events: Vec<Value> = String::from_utf8_lossy(&buf)
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            (result, events)
+        };
+
+        // 1. One-shot JSON + schema cancelled after preamble (Interrupted or trailing EOF UserExit).
+        for reason in [super::ExitReason::Interrupted, super::ExitReason::UserExit] {
+            std::fs::write(&last_path, "prior").expect("seed prior last-message");
+            let (result, events) = run_case(
+                json_opts.clone(),
+                Some("작업 안내"),
+                Some(&last_path),
+                exit_input(reason, true, true, super::CancelPolicy::FailOnCancel),
+            );
+            assert_eq!(result.expect_err("cancelled one-shot must fail"), "turn cancelled by user");
+            assert_eq!(std::fs::read_to_string(&last_path).expect("read"), "prior");
+            assert!(events.iter().any(|event| {
+                event["type"] == "result"
+                    && event["status"] == "failed"
+                    && event["error"] == "turn cancelled by user"
+                    && event["output_validated"] == false
+            }));
+            assert!(!events.iter().any(|event| event["type"] == "result" && event["status"] == "succeeded"));
+        }
+
+        // 2. Follow-up recovery turn that succeeds publishes the validated answer.
+        let (ok, ok_events) = run_case(
+            json_opts.clone(),
+            Some(r#"{"count":2}"#),
+            Some(&last_path),
+            exit_input(super::ExitReason::UserExit, false, true, super::CancelPolicy::FailOnCancel),
+        );
+        assert_eq!(ok.expect("recovered turn").exit_code, crate::autonomy::limits::HEADLESS_LOOP_EXIT_DONE);
+        assert_eq!(std::fs::read_to_string(&last_path).expect("read"), r#"{"count":2}"#);
+        assert!(ok_events.iter().any(|event| {
+            event["type"] == "result" && event["status"] == "succeeded" && event["output_validated"] == true
+        }));
+
+        // 3. Interactive TTY plain REPL exits cleanly after cancelling a turn; headless loop keeps exit 3.
+        let (interactive, _) = run_case(
+            super::RenderOptions::default(),
+            None,
+            None,
+            exit_input(super::ExitReason::UserExit, true, false, super::CancelPolicy::InteractivePlain),
+        );
+        assert_eq!(interactive.expect("interactive exit").exit_code, crate::autonomy::limits::HEADLESS_LOOP_EXIT_DONE);
+
+        std::fs::write(&last_path, "prior").expect("reseed");
+        let (loop_res, loop_events) = run_case(
+            json_opts,
+            Some("작업 안내"),
+            Some(&last_path),
+            exit_input(super::ExitReason::Interrupted, true, false, super::CancelPolicy::HeadlessLoop),
+        );
+        assert_eq!(loop_res.expect("headless loop exit").exit_code, crate::autonomy::limits::HEADLESS_LOOP_EXIT_INTERRUPTED);
+        assert_eq!(std::fs::read_to_string(&last_path).expect("read"), "prior");
+        assert!(loop_events.iter().any(|event| event["type"] == "result" && event["status"] == "failed"));
     }
 }

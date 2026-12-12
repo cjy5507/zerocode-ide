@@ -660,6 +660,7 @@ impl<W: Write> Renderer<W> {
     /// 턴을 닫는다: 열린 텍스트 세그먼트를 flush 하고, 본 적 있는 `Usage` 로
     /// `tokens used` 푸터를 찍는다. `Usage` 가 없었으면 푸터도 없다.
     pub fn finish_turn(&mut self) {
+        self.answer_so_far.clear();
         // JSON 모드의 사용량은 이미 `{"type":"usage"}` 로 나갔다. 그 위에 산문
         // 푸터를 얹으면 파싱되지 않는 줄이 턴마다 하나씩 생긴다.
         if self.options.json {
