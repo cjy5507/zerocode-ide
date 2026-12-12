@@ -6724,6 +6724,255 @@ async function checkBots210Fixes(page, baseUrl) {
     const lastRetry = await page.evaluate(() => window.__TEST_STATE__.retryCalls.at(-1));
     expect(lastRetry?.trigger_seq === 940, `persisted edit-and-rewind Retry must target confirmed human seq 940, got ${JSON.stringify(lastRetry)}`);
   }, "&v3-phase1");
+
+  await stageB2Case(page, baseUrl, "210: edit rewind and fork pin click-time bot, @mention, and destination room across switches", async () => {
+    const composer = page.locator("#composer-input");
+    const send = page.locator("#btn-send");
+    const strip = page.locator("#failed-turn-strip");
+    const openRoom = async (roomId) => {
+      const before = await page.evaluate(() => ({
+        active: document.querySelector('.bots-channel-btn[aria-selected="true"]')?.dataset.channelId,
+        pages: window.__TEST_STATE__.counts.bots_channel_page || 0,
+      }));
+      if (before.active === roomId) return;
+      await switchRoom(roomId);
+      await page.waitForFunction((n) => (window.__TEST_STATE__.counts.bots_channel_page || 0) >= n, before.pages + 1);
+      await frames();
+    };
+    const setRoomMembers = async (roomId, botIds) => {
+      await openRoom(roomId);
+      await page.click("#btn-room-settings");
+      await page.locator("#room-modal").waitFor({ state: "visible" });
+      while (await page.locator('#room-modal-picks .bots-room-chip[aria-pressed="true"]').count() > 0) {
+        await page.locator('#room-modal-picks .bots-room-chip[aria-pressed="true"]').first().click();
+      }
+      for (const botId of botIds) {
+        await page.locator(`#room-modal-picks .bots-room-chip[data-bot-id="${botId}"]`).click();
+      }
+      await page.click("#btn-room-modal-save");
+      await page.locator("#room-modal").waitFor({ state: "hidden" });
+    };
+    const startDelayedEdit = async (seq, mode, text) => {
+      const gateName = mode === "fork" ? "forkGate" : "rewindGate";
+      const countKey = mode === "fork" ? "bots_fork_channel" : "bots_rewind_channel";
+      const prevCount = await page.evaluate(({ gateName: g, countKey: k }) => {
+        window.__TEST_STATE__[g] = new Promise((resolve) => {
+          window.__TEST_STATE__.resolveEditGate = resolve;
+        });
+        window.__TEST_STATE__.lastSendArgs = null;
+        return window.__TEST_STATE__.counts[k] || 0;
+      }, { gateName, countKey });
+      const msg = page.locator(`#transcript-items .bots-msg[data-seq="${seq}"]`);
+      await msg.locator(".bots-msg-edit-btn").click();
+      await msg.locator(".bots-msg-edit-input").fill(text);
+      await msg.locator(`.bots-msg-edit-${mode}-send`).click();
+      await page.waitForFunction(
+        ({ countKey: k, expected }) => (window.__TEST_STATE__.counts[k] || 0) === expected,
+        { countKey, expected: prevCount + 1 },
+      );
+    };
+    const finishDelayedEdit = async (expectedText) => {
+      await page.evaluate(() => window.__TEST_STATE__.resolveEditGate?.());
+      await page.waitForFunction((text) => window.__TEST_STATE__.lastSendArgs?.text === text, expectedText);
+      await page.locator("#btn-send:not([disabled])").waitFor();
+      return page.evaluate(() => window.__TEST_STATE__.lastSendArgs);
+    };
+
+    // 1. Normal room A (bot-research selected) -> delayed rewind -> switch to discussion room B (chair bot-reviewer)
+    await setRoomMembers("ch-main", ["bot-reviewer", "bot-research"]);
+    await openRoom("ch-design");
+    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    await composer.fill("일반 방 씨앗 질문");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    const designSeq1 = await page.evaluate(() => window.__TEST_STATE__.channelMessages["ch-design"].findLast((m) => m.kind === "human")?.seq);
+    await startDelayedEdit(designSeq1, "rewind", "일반 A 되감기 중 B로 이동");
+    await openRoom("ch-main");
+    const req1 = await finishDelayedEdit("일반 A 되감기 중 B로 이동");
+    expect(req1?.channel_id === "ch-design" && req1?.bot_id === "bot-research", `rewind normal A -> discussion B must send to A's selected bot-research, got ${JSON.stringify(req1)}`);
+    expect(await composer.inputValue() === "" && await strip.isHidden(), "room B must stay clean after delayed rewind in room A");
+
+    // 2. Opposite: discussion room A (chair bot-reviewer) while bot-research is active -> delayed rewind -> normal room B + persisted retry seq
+    await setRoomMembers("ch-design", []);
+    await openRoom("ch-main");
+    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    await startDelayedEdit(3, "rewind", "토론 A 되감기 후 저장 실패 질문");
+    await page.evaluate(() => {
+      window.__TEST_STATE__.emitHumanDeltaOnSend = 955;
+      window.__TEST_STATE__.emitTurnFailedOnSend = true;
+      window.__TEST_STATE__.nextSendError = "execution_failed";
+    });
+    await openRoom("ch-design");
+    const req2 = await finishDelayedEdit("토론 A 되감기 후 저장 실패 질문");
+    expect(req2?.channel_id === "ch-main" && req2?.bot_id === "bot-reviewer", `rewind discussion A -> normal B must send to A's chair bot-reviewer, got ${JSON.stringify(req2)}`);
+    expect(await strip.isHidden(), "room B must not show room A's Retry strip");
+    await openRoom("ch-main");
+    await strip.waitFor({ state: "visible" });
+    expect((await strip.textContent()).includes("디자이너"), `persisted rewind Retry must name owning chair bot-reviewer, got ${await strip.textContent()}`);
+    const retryBefore = await page.evaluate(() => window.__TEST_STATE__.retryCalls?.length || 0);
+    await strip.getByRole("button", { name: "다시 시도" }).click();
+    await page.waitForFunction((prev) => (window.__TEST_STATE__.retryCalls?.length || 0) === prev + 1, retryBefore);
+    const retryCall = await page.evaluate(() => window.__TEST_STATE__.retryCalls.at(-1));
+    expect(
+      retryCall?.channel_id === "ch-main" && retryCall?.bot_id === "bot-reviewer" && retryCall?.trigger_seq === 955,
+      `persisted rewind Retry must keep destination channel, chair bot, and confirmed seq 955, got ${JSON.stringify(retryCall)}`,
+    );
+
+    // 3. Normal room bot-selection change while rewind awaits keeps click-time recipient without clobbering new selection
+    await openRoom("ch-design");
+    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    await composer.fill("봇 변경 시험 씨앗");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    const designSeq2 = await page.evaluate(() => window.__TEST_STATE__.channelMessages["ch-design"].findLast((m) => m.kind === "human")?.seq);
+    await startDelayedEdit(designSeq2, "rewind", "일반 방 봇 변경 중 되감기");
+    await page.locator('#bots-rail .bots-item', { hasText: "디자이너" }).click();
+    const req3 = await finishDelayedEdit("일반 방 봇 변경 중 되감기");
+    expect(req3?.channel_id === "ch-design" && req3?.bot_id === "bot-research", `changing bot during rewind wait must keep click-time bot-research, got ${JSON.stringify(req3)}`);
+    expect((await page.locator('#bots-rail .bots-item[aria-selected="true"]').textContent()).includes("디자이너"), "delayed edit send must not overwrite the bot the user switched to while waiting");
+
+    // 4. @mention wins over destination discussion chair and switched room/bot during delayed fork
+    await openRoom("ch-main");
+    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    await page.evaluate(() => { window.__TEST_STATE__.nextForkMemberBotIds = ["bot-reviewer", "bot-research"]; });
+    await startDelayedEdit(1, "fork", "@Studio Bot 멘션 우선 분기 질문");
+    await openRoom("ch-design");
+    const req4 = await finishDelayedEdit("@Studio Bot 멘션 우선 분기 질문");
+    expect(req4?.channel_id === "ch-fork-1" && req4?.bot_id === "studio", `@mention must beat destination chair and switched room, got ${JSON.stringify(req4)}`);
+
+    // 5. Fork destination room members decide chair (non-discussion fork vs discussion fork across switches)
+    await openRoom("ch-design");
+    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    const designSeq3 = await page.evaluate(() => window.__TEST_STATE__.channelMessages["ch-design"].findLast((m) => m.kind === "human")?.seq);
+    await page.evaluate(() => { window.__TEST_STATE__.nextForkMemberBotIds = ["bot-research"]; });
+    await startDelayedEdit(designSeq3, "fork", "일반 분기 방으로 전송");
+    await openRoom("ch-main");
+    const req5 = await finishDelayedEdit("일반 분기 방으로 전송");
+    expect(req5?.channel_id === "ch-fork-2" && req5?.bot_id === "bot-research", `non-discussion fork destination must keep click-time bot-research, got ${JSON.stringify(req5)}`);
+
+    await setRoomMembers("ch-main", ["bot-research", "bot-reviewer"]);
+    await openRoom("ch-design");
+    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    await page.evaluate(() => { window.__TEST_STATE__.nextForkMemberBotIds = ["bot-reviewer", "bot-research"]; });
+    await startDelayedEdit(designSeq3, "fork", "토론 분기 방 진행자로 전송");
+    await openRoom("ch-main");
+    const req6 = await finishDelayedEdit("토론 분기 방 진행자로 전송");
+    expect(req6?.channel_id === "ch-fork-3" && req6?.bot_id === "bot-reviewer", `discussion fork destination must pick returned chair bot-reviewer, got ${JSON.stringify(req6)}`);
+
+    // 6. Deleted pinned bot must never be reassigned to another bot
+    await openRoom("ch-design");
+    await page.locator('#bots-rail .bots-item', { hasText: "Studio Bot" }).click();
+    const sendsBeforeMissing = await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message || 0);
+    await startDelayedEdit(designSeq3, "rewind", "사라진 봇 확인 수정문");
+    await page.click("#btn-edit-bot");
+    await page.click("#btn-modal-delete-bot");
+    await page.click("#btn-modal-confirm-delete-bot");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    await page.evaluate(() => window.__TEST_STATE__.resolveEditGate?.());
+    await frames();
+    const sendsAfterMissing = await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message || 0);
+    expect(sendsAfterMissing === sendsBeforeMissing, `deleted pinned bot must not trigger bots_send_message to a fallback bot (${sendsBeforeMissing} -> ${sendsAfterMissing})`);
+    expect(await strip.isVisible() && (await strip.textContent()).includes("사라진 봇 확인 수정문"), "deleted pinned bot edit must remain preserved in failed-edit strip rather than reassigned");
+  }, "&v3-phase1");
+
+  await stageB2Case(page, baseUrl, "210: consecutive pre-persist edit rejections preserve all edits, normal draft, files, and notes", async () => {
+    const composer = page.locator("#composer-input");
+    const send = page.locator("#btn-send");
+    const strip = page.locator("#failed-turn-strip");
+    const preview = strip.locator(".bots-failed-edit-text");
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+
+    const rejectRewindEdit = async (seq, text, error = "runtime_budget") => {
+      const msg = page.locator(`#transcript-items .bots-msg[data-seq="${seq}"]`);
+      await msg.locator(".bots-msg-edit-btn").click();
+      await msg.locator(".bots-msg-edit-input").fill(text);
+      await page.evaluate((err) => { window.__TEST_STATE__.nextSendError = err; }, error);
+      await msg.locator(".bots-msg-edit-rewind-send").click();
+      await page.locator("#btn-send:not([disabled])").waitFor();
+      await frames();
+    };
+
+    // 1. Keep normal draft + file + vault note while rejecting seq 3 then seq 1 in ch-main
+    await attachFileAndVault("wiki/architecture", {
+      path: "/Users/dev/acme/src/keep-both.js",
+      display_path: "src/keep-both.js",
+      line_start: null,
+      line_end: null,
+      byte_len: 48,
+      truncated: false,
+    });
+    await composer.fill("작성 중인 다른 초안");
+    await rejectRewindEdit(3, "첫 번째 수정문을 보존해 주세요.", "runtime_budget");
+    expect(await composer.inputValue() === "작성 중인 다른 초안", "first rejected edit must preserve normal draft");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "first rejected edit must preserve file");
+    expect(await page.locator('#composer-attachments .bots-vault-chip[data-vault-slug="wiki/architecture"]').count() === 1, "first rejected edit must preserve vault note");
+    expect((await preview.allTextContents()).includes("첫 번째 수정문을 보존해 주세요."), "strip must show first rejected edit");
+
+    await rejectRewindEdit(1, "두 번째 수정문도 보존해 주세요.", "rate_limit");
+    expect(await composer.inputValue() === "작성 중인 다른 초안", "second rejected edit must preserve normal draft");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "second rejected edit must preserve file");
+    expect(await page.locator('#composer-attachments .bots-vault-chip[data-vault-slug="wiki/architecture"]').count() === 1, "second rejected edit must preserve vault note");
+
+    await switchRoom("ch-design");
+    await switchRoom("ch-main");
+    await frames();
+    const beforeDismiss = await preview.allTextContents();
+    expect(beforeDismiss.length === 1 && beforeDismiss[0] === "두 번째 수정문도 보존해 주세요.", `strip must show latest rejected edit before dismiss, got ${JSON.stringify(beforeDismiss)}`);
+
+    // 2. Dismissing one reveals the earlier stored edit across room switches, then normal send + restore recovers it
+    await strip.locator(".bots-failed-edit-dismiss").click();
+    await frames();
+    await switchRoom("ch-design");
+    await switchRoom("ch-main");
+    await frames();
+    const afterDismiss = await preview.allTextContents();
+    expect(afterDismiss.length === 1 && afterDismiss[0] === "첫 번째 수정문을 보존해 주세요.", `dismissing second edit must reveal first edit, got ${JSON.stringify(afterDismiss)}`);
+    expect(await composer.inputValue() === "작성 중인 다른 초안", "dismissing second edit must still preserve normal draft");
+
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    const normalSent = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs);
+    expect(normalSent?.text === "[[wiki/architecture]]\n작성 중인 다른 초안" && normalSent?.attachments?.length === 1, `ordinary send must keep its own attachments and text, got ${JSON.stringify(normalSent)}`);
+    expect(await composer.inputValue() === "", "composer must empty after ordinary send");
+    expect((await preview.allTextContents())[0] === "첫 번째 수정문을 보존해 주세요.", "first edit must still remain after ordinary send");
+
+    await strip.locator(".bots-failed-edit-restore").click();
+    await frames();
+    expect(await composer.inputValue() === "첫 번째 수정문을 보존해 주세요.", "restore must recover remaining first edit");
+    expect(await strip.isHidden(), "strip must hide after restoring final edit");
+
+    // 3. Restoring one from two consecutive rejections also reveals and preserves the remaining edit
+    await composer.fill("씨앗 질문 가");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    const seqA = await page.evaluate(() => window.__TEST_STATE__.channelMessages["ch-main"].findLast((m) => m.kind === "human")?.seq);
+    await composer.fill("씨앗 질문 나");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    const seqB = await page.evaluate(() => window.__TEST_STATE__.channelMessages["ch-main"].findLast((m) => m.kind === "human")?.seq);
+
+    await composer.fill("보존할 일반 글");
+    await rejectRewindEdit(seqB, "연속 거절 나", "runtime_budget");
+    await rejectRewindEdit(seqA, "연속 거절 가", "runtime_budget");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    expect(await composer.inputValue() === "", "composer must empty after sending normal text");
+    await strip.locator(".bots-failed-edit-restore").click();
+    await frames();
+    expect(await composer.inputValue() === "연속 거절 가", "restore must bring back the latest rejected edit first");
+    expect((await preview.allTextContents())[0] === "연속 거절 나", "restoring one rejected edit must immediately reveal the earlier preserved edit");
+
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    expect((await preview.allTextContents())[0] === "연속 거절 나", "sending restored edit must not discard or revive the earlier preserved edit");
+    await strip.locator(".bots-failed-edit-restore").click();
+    await frames();
+    expect(await composer.inputValue() === "연속 거절 나", "second restore must recover the earlier preserved edit");
+    expect(await strip.isHidden(), "strip must hide after restoring both edits");
+  }, "&v3-phase1");
 }
 
 async function main() {
@@ -8032,6 +8281,11 @@ async function main() {
           case "bots_fork_channel": {
             if (hand !== "person") throw "human_hand_required";
             (state.forkCalls ??= []).push({ ...args, hand });
+            if (state.forkGate) {
+              const gate = state.forkGate;
+              state.forkGate = null;
+              await (typeof gate === "function" ? gate(args) : gate);
+            }
             const sourceId = args.source_channel_id;
             const upToSeq = Number(args.up_to_seq ?? 0);
             const sourceInfo = (state.bootstrap.channel_infos ?? []).find((r) => r.id === sourceId);
@@ -8043,11 +8297,13 @@ async function main() {
             state.channelMessages ??= {};
             state.channelMessages[forkedId] = copied;
             if (!state.bootstrap.channels.includes(forkedId)) state.bootstrap.channels.push(forkedId);
+            const forkMembers = state.nextForkMemberBotIds ?? sourceInfo?.member_bot_ids ?? [];
+            state.nextForkMemberBotIds = null;
             const info = makeChannelInfo({
               id: forkedId,
               display_name: args.name?.trim() || `분기 #${state.nextForkId}`,
               topic: sourceInfo?.topic ?? null,
-              member_bot_ids: [...(sourceInfo?.member_bot_ids ?? [])],
+              member_bot_ids: [...forkMembers],
               saved_memory_seqs: [],
               forked_from: { channel_id: sourceId, seq: upToSeq },
             });
@@ -8058,6 +8314,11 @@ async function main() {
           case "bots_rewind_channel": {
             if (hand !== "person") throw "human_hand_required";
             (state.rewindCalls ??= []).push({ ...args, hand });
+            if (state.rewindGate) {
+              const gate = state.rewindGate;
+              state.rewindGate = null;
+              await (typeof gate === "function" ? gate(args) : gate);
+            }
             const ch = args.channel_id;
             const upToSeq = Number(args.up_to_seq ?? 0);
             state.channelMessages ??= {};

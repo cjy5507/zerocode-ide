@@ -169,6 +169,7 @@
   let lastRehydrateAt = 0;
   let rehydrateDebounceTimer = null;
   let sendComposerMessageImpl = null;
+  let failedOverrideSeq = 0;
   /* The saved API connection the form was filled from, while the form still holds its address. */
   let modalSavedApiId = "";
   let savedApiKeyProbes = new Map();
@@ -3420,21 +3421,43 @@
     }
   }
 
+  function captureEditSendIntent(editedText) {
+    return {
+      explicitBotId: mentionedBots(editedText)[0]?.id ?? null,
+      selectedBotId: activeBot()?.id ?? null,
+      activeBotId: state.activeBotId ?? null,
+    };
+  }
+
+  function resolvePinnedSendBotId(targetChannelId, pinnedIntent) {
+    if (pinnedIntent?.explicitBotId) return pinnedIntent.explicitBotId;
+    if (isDiscussionRoom(targetChannelId)) return roomMembers(targetChannelId)[0]?.id ?? null;
+    return pinnedIntent?.selectedBotId ?? null;
+  }
+
   async function editAndForkSend(sourceChannelId, prevSeq, editedText, ev) {
     if (!sourceChannelId || isChannelLocked(sourceChannelId) || !sendComposerMessageImpl) return;
+    const pinnedIntent = captureEditSendIntent(editedText);
     try {
       const forked = await invokePerson("bots_fork_channel", {
         source_channel_id: sourceChannelId,
         up_to_seq: prevSeq,
       }, ev);
-      state.editingHumanMsg = null;
+      if (state.editingHumanMsg?.channelId === sourceChannelId) state.editingHumanMsg = null;
       if (forked?.id) {
         rememberChannel(forked);
         renderChannels();
-        if (state.activeChannelId === sourceChannelId) {
+        if (!deletedChannelIds.has(forked.id) && state.activeChannelId === sourceChannelId) {
           await switchChannel(forked.id);
         }
-        await sendComposerMessageImpl(ev, { discuss: false, overrideText: editedText, channelId: forked.id });
+        const targetBotId = resolvePinnedSendBotId(forked.id, pinnedIntent);
+        await sendComposerMessageImpl(ev, {
+          discuss: false,
+          overrideText: editedText,
+          channelId: forked.id,
+          targetBotId,
+          preserveActiveBot: state.activeBotId !== pinnedIntent.activeBotId,
+        });
       }
     } catch (err) {
       if (state.activeChannelId === sourceChannelId) {
@@ -3445,17 +3468,25 @@
 
   async function editAndRewindSend(channelId, prevSeq, editedText, ev) {
     if (!channelId || isChannelLocked(channelId) || !sendComposerMessageImpl) return;
+    const pinnedIntent = captureEditSendIntent(editedText);
     try {
       bumpChannelClearGen(channelId);
       await invokePerson("bots_rewind_channel", {
         channel_id: channelId,
         up_to_seq: prevSeq,
       }, ev);
-      state.editingHumanMsg = null;
+      if (state.editingHumanMsg?.channelId === channelId) state.editingHumanMsg = null;
       state.undoRewindChannels.delete(channelId);
       if (state.activeChannelId === channelId) renderUndoRewindBar();
       await loadChannelTranscript(channelId);
-      await sendComposerMessageImpl(ev, { discuss: false, overrideText: editedText, channelId });
+      const targetBotId = resolvePinnedSendBotId(channelId, pinnedIntent);
+      await sendComposerMessageImpl(ev, {
+        discuss: false,
+        overrideText: editedText,
+        channelId,
+        targetBotId,
+        preserveActiveBot: state.activeBotId !== pinnedIntent.activeBotId,
+      });
     } catch (err) {
       if (state.activeChannelId === channelId) {
         dom.compileInfo.textContent = plainError(err);
@@ -4388,6 +4419,7 @@
   function clearAllDraftState() {
     state.channelDrafts.clear();
     state.failedDrafts.clear();
+    failedOverrideSeq = 0;
     state.composerAttachments = [];
     state.composerVaultNotes = [];
     if (dom.composerInput) dom.composerInput.value = "";
@@ -5020,14 +5052,13 @@
     return `${channelId}::${botId}`;
   }
 
-  function failedOverrideDraftKey(channelId, botId) {
-    return `${channelId}::${botId}::override`;
+  function failedOverrideDraftKey(channelId, botId, attemptId = ++failedOverrideSeq) {
+    return `${channelId}::${botId}::override::${attemptId}`;
   }
 
   function saveFailedOverrideDraft(channelId, botId, text, errorKind = "execution_failed") {
     if (!channelId || !botId || typeof text !== "string" || !text || deletedChannelIds.has(channelId)) return;
     const key = failedOverrideDraftKey(channelId, botId);
-    state.failedDrafts.delete(key);
     state.failedDrafts.set(key, {
       channelId,
       botId,
@@ -5041,19 +5072,18 @@
 
   function findFailedOverrideDraft(channelId, preferredBotId = state.activeBotId) {
     if (!channelId || deletedChannelIds.has(channelId)) return null;
-    if (preferredBotId) {
-      const exactKey = failedOverrideDraftKey(channelId, preferredBotId);
-      const exact = state.failedDrafts.get(exactKey);
-      if (exact?.fromOverride) return { key: exactKey, draft: exact };
-    }
     const prefix = `${channelId}::`;
-    let latest = null;
+    let latestPreferred = null;
+    let latestAny = null;
     for (const [key, draft] of state.failedDrafts.entries()) {
-      if (key.startsWith(prefix) && draft?.fromOverride) {
-        latest = { key, draft };
+      if (!key.startsWith(prefix) || !draft?.fromOverride) continue;
+      const entry = { key, draft };
+      latestAny = entry;
+      if (preferredBotId && draft.botId === preferredBotId) {
+        latestPreferred = entry;
       }
     }
-    return latest;
+    return latestPreferred ?? latestAny;
   }
 
   function restoreFailedDraft() {
@@ -5073,11 +5103,19 @@
       renderComposerAttachments();
       return;
     }
-    const overrideKey = failedOverrideDraftKey(channelId, state.activeBotId);
-    const overrideDraft = state.failedDrafts.get(overrideKey);
-    if (overrideDraft?.fromOverride) {
-      state.failedDrafts.delete(overrideKey);
-      dom.composerInput.value = overrideDraft.text ?? "";
+    const prefix = `${channelId}::${state.activeBotId}::override::`;
+    let latestOverride = null;
+    for (const [overrideKey, overrideDraft] of state.failedDrafts.entries()) {
+      if (overrideKey.startsWith(prefix)
+        && overrideDraft?.fromOverride
+        && overrideDraft.channelId === channelId
+        && overrideDraft.botId === state.activeBotId) {
+        latestOverride = { key: overrideKey, draft: overrideDraft };
+      }
+    }
+    if (latestOverride) {
+      state.failedDrafts.delete(latestOverride.key);
+      dom.composerInput.value = latestOverride.draft.text ?? "";
       renderComposerAttachments();
     }
   }
@@ -6525,7 +6563,10 @@
         }
       }
     });
-    async function sendComposerMessage(triggerEvent, { discuss = false, overrideText = null, channelId = null } = {}) {
+    async function sendComposerMessage(
+      triggerEvent,
+      { discuss = false, overrideText = null, channelId = null, targetBotId = undefined, preserveActiveBot = false } = {},
+    ) {
       const fromOverride = typeof overrideText === "string";
       const rawDraft = fromOverride ? "" : dom.composerInput.value;
       const text = (fromOverride ? overrideText : rawDraft).trim();
@@ -6535,12 +6576,18 @@
         return;
       }
       if (deletedChannelIds.has(targetChannelId)) return;
-      const bot = composerTarget(text);
-      if (isChannelLocked(targetChannelId) || !bot || canQueueFor(bot) || state.queueActions.has(bot.id)) {
+      const hasPinnedBot = targetBotId !== undefined;
+      const bot = hasPinnedBot
+        ? (targetBotId ? state.registry.bots.find((b) => b.id === targetBotId) || null : null)
+        : composerTarget(text);
+      const targetBusy = hasPinnedBot
+        ? Boolean(bot && isBotBusy(bot))
+        : canQueueFor(bot);
+      if (isChannelLocked(targetChannelId) || !bot || targetBusy || state.queueActions.has(bot.id)) {
         if (fromOverride) {
-          const ownerBotId = bot?.id || state.activeBotId;
+          const ownerBotId = bot?.id ?? (hasPinnedBot ? targetBotId : state.activeBotId);
           if (ownerBotId) {
-            saveFailedOverrideDraft(targetChannelId, ownerBotId, text, canQueueFor(bot) ? "rate_limited" : "execution_failed");
+            saveFailedOverrideDraft(targetChannelId, ownerBotId, text, targetBusy ? "rate_limited" : "execution_failed");
           }
           if (state.activeChannelId === targetChannelId) {
             if (ownerBotId && state.activeBotId === ownerBotId && !composerHasDraftContent()) {
@@ -6549,7 +6596,9 @@
             } else {
               renderFailedTurnStrip();
             }
-            dom.compileInfo.textContent = plainError("already has a turn in progress");
+            dom.compileInfo.textContent = !bot
+              ? plainError("bot not found")
+              : plainError("already has a turn in progress");
           }
         }
         return;
@@ -6571,7 +6620,7 @@
       const deltaVersion = relayDeltaVersion(targetChannelId);
       const turn = { botId: bot.id, ended: false, humanSeq: null, failedErrorKind: null };
       state.sendingTurns.set(targetChannelId, turn);
-      if (state.activeChannelId === targetChannelId && bot.id !== state.activeBotId) {
+      if (state.activeChannelId === targetChannelId && bot.id !== state.activeBotId && !preserveActiveBot) {
         void selectBot(bot.id, { restoreDraft: false });
       }
       const savedAttachments = fromOverride ? [] : [...state.composerAttachments];
