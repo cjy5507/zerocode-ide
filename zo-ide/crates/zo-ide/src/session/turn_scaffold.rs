@@ -92,6 +92,8 @@ pub(crate) struct TurnLaunch {
     abort: HookAbortSignal,
     cancel: Arc<AtomicBool>,
     handoff: RenderDrainHandoff,
+    #[cfg(all(test, unix))]
+    decided: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl TurnScaffold<'_> {
@@ -142,6 +144,8 @@ impl TurnScaffold<'_> {
                 abort,
                 cancel,
                 handoff: handoff.clone(),
+                #[cfg(all(test, unix))]
+                decided: None,
             }),
             handoff,
             held_notice: None,
@@ -334,11 +338,18 @@ impl TurnLaunch {
         session: &mut PlainSession,
         input: &str,
     ) -> Result<TurnSummary, TurnAborted> {
+        let sink = RenderSink::with_handoff(self.blocks, self.handoff);
+        #[cfg(all(test, unix))]
+        let sink = if let Some(decided) = self.decided {
+            sink.with_decided_signal(decided)
+        } else {
+            sink
+        };
         let outcome = Box::pin(catch_lifeline_panic(
             session.run_turn_with_images_outcome_to(
                 input,
                 Vec::new(),
-                RenderSink::with_handoff(self.blocks, self.handoff),
+                sink,
                 self.prompter,
                 self.abort,
                 self.cancel,
@@ -364,11 +375,18 @@ impl TurnLaunch {
         images: Vec<(String, String)>,
     ) -> JoinHandle<(PlainSession, Result<TurnSummary, TurnAborted>)> {
         tokio::spawn(async move {
+            let sink = RenderSink::with_handoff(self.blocks, self.handoff);
+            #[cfg(all(test, unix))]
+            let sink = if let Some(decided) = self.decided {
+                sink.with_decided_signal(decided)
+            } else {
+                sink
+            };
             let guarded = Box::pin(catch_lifeline_panic(
                 session.run_turn_with_images_outcome_to(
                     &input,
                     images,
-                    RenderSink::with_handoff(self.blocks, self.handoff),
+                    sink,
                     self.prompter,
                     self.abort,
                     self.cancel,
@@ -457,6 +475,13 @@ impl TurnScaffold<'_> {
 impl TurnLaunch {
     pub(crate) fn set_blocks_for_test(&mut self, blocks: mpsc::Sender<RenderBlock>) {
         self.blocks = blocks;
+    }
+
+    pub(crate) fn set_decided_signal_for_test(
+        &mut self,
+        decided: tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.decided = Some(decided);
     }
 }
 

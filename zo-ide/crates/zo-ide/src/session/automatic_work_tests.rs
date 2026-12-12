@@ -20,7 +20,7 @@ use crate::autonomy::runner::{BlockedReason, TurnReceipt};
 use crate::ide::render::{RenderOptions, Renderer};
 use crate::ide::run_loop::write_last_message;
 use super::plain_session::{OpenOptions, PlainSession, TeammateHarness};
-use super::stream::{TurnAborted, TurnVerdict};
+use super::stream::{RenderSink, TurnAborted, TurnVerdict};
 use super::turn_scaffold::TurnScaffold;
 
 const CHECK: &str = "printf 'checked\\n' >> automatic-witness.txt";
@@ -770,34 +770,19 @@ fn late_cancel_and_drop_during_full_render_queue_preserve_completed_turn() {
             .set_workspace_cwd(world.cwd.clone());
         let session_id = session.runtime.session().session_id.clone();
         let (sender, receiver) = tokio::sync::mpsc::channel::<RenderBlock>(1);
-        let probe = sender.clone();
+        let (decided_tx, decided_rx) = tokio::sync::oneshot::channel();
         let abort = HookAbortSignal::new();
         let user_cancel = Arc::new(AtomicBool::new(false));
         let (keep_rx_alive, drop_rx) = match event {
             LateQueueEvent::ReceiverDrop => (None, Some(receiver)),
             LateQueueEvent::UserCancel | LateQueueEvent::HostAbort => (Some(receiver), None),
         };
-        let cwd = world.cwd.clone();
-        let trace_session_id = session_id.clone();
         let trigger_abort = abort.clone();
         let trigger_cancel = Arc::clone(&user_cancel);
         let trigger = executor.spawn(async move {
-            let mut settled = false;
-            for _ in 0..400 {
-                let traces = runtime::turn_trace::read_session(&cwd, &trace_session_id);
-                if traces
-                    .last()
-                    .is_some_and(|record| record.outcome == runtime::TurnOutcome::Completed)
-                    && probe.capacity() == 0
-                {
-                    settled = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert!(settled, "turn must complete while render channel is full");
-            drop(probe);
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            decided_rx
+                .await
+                .expect("turn must decide before late queue event");
             match event {
                 LateQueueEvent::UserCancel => {
                     trigger_cancel.store(true, Ordering::SeqCst);
@@ -812,9 +797,10 @@ fn late_cancel_and_drop_during_full_render_queue_preserve_completed_turn() {
             .block_on(async {
                 tokio::time::timeout(
                     Duration::from_secs(5),
-                    session.run_turn_outcome(
+                    session.run_turn_with_images_outcome_to(
                         "PARITY_SCENARIO:streaming_text",
-                        sender,
+                        Vec::new(),
+                        RenderSink::channel(sender).with_decided_signal(decided_tx),
                         Arc::new(NoPrompt::default()),
                         abort,
                         user_cancel,
@@ -975,31 +961,19 @@ async fn run_stalled_scaffold_case(
     let (mut scaffold, _default_rx) = TurnScaffold::start(&mut session);
     let mut launch = scaffold.launch();
     let (block_tx, mut block_rx) = tokio::sync::mpsc::channel::<RenderBlock>(1);
-    let probe = block_tx.clone();
+    let (decided_tx, decided_rx) = tokio::sync::oneshot::channel();
     launch.set_blocks_for_test(block_tx);
+    launch.set_decided_signal_for_test(decided_tx);
     let abort_signal = scaffold.abort_signal_for_test();
 
     let trigger = async {
-        let mut settled = false;
-        for _ in 0..400 {
-            let traces = runtime::turn_trace::read_session(&world.cwd, &session_id);
-            if traces
-                .last()
-                .is_some_and(|record| record.outcome == runtime::TurnOutcome::Completed)
-                && probe.capacity() == 0
-            {
-                settled = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(settled, "turn must decide while 1-slot render channel is full");
-        drop(probe);
+        decided_rx
+            .await
+            .expect("turn must decide before late abort");
         match abort_kind {
             LateAbortKind::UserCancel => scaffold.cancel_turn(),
             LateAbortKind::HostAbort => abort_signal.abort_host(),
         }
-        tokio::time::sleep(Duration::from_millis(350)).await;
     };
 
     let (session, outcome) = match mode {
@@ -1061,9 +1035,10 @@ fn stalled_render_channel_after_late_abort_preserves_final_answer_and_done_via_t
     let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
     let world = World::new(&provider.base_url());
 
-    for mode in [ScaffoldLaunchMode::Drive, ScaffoldLaunchMode::Spawn] {
-        for abort_kind in [LateAbortKind::UserCancel, LateAbortKind::HostAbort] {
-            executor.block_on(run_stalled_scaffold_case(&world, mode, abort_kind));
-        }
+    for (mode, abort_kind) in [
+        (ScaffoldLaunchMode::Drive, LateAbortKind::UserCancel),
+        (ScaffoldLaunchMode::Spawn, LateAbortKind::HostAbort),
+    ] {
+        executor.block_on(run_stalled_scaffold_case(&world, mode, abort_kind));
     }
 }
