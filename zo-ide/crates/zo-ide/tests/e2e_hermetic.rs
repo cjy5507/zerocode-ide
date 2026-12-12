@@ -15005,3 +15005,243 @@ async fn e2e_plain_pipe_keeps_unattended_approval_and_question_dismissal() {
         "non-TTY pipe must finish the turn cleanly:\n{screen}"
     );
 }
+
+/// Closing TTY input while a bracketed paste is still open on a parked
+/// `AllowOnce` approval must discard the unfinished paste and deny the call
+/// rather than flushing `o` as an approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_incomplete_paste_does_not_approve_tool() {
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch incomplete-paste-should-not-run.txt && printf should-not-run"
+    });
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call)],
+        "Incomplete paste approval denied.",
+    )
+    .await
+    .expect("start scripted incomplete-paste approval provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Run bash with incomplete paste\r")
+        .expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let _choices = run.wait_for_after(" — [", parked, TEST_TIMEOUT);
+
+    run.send(b"\x1b[200~o\n")
+        .expect("send unclosed bracketed paste");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY after unclosed paste must exit 0 cleanly:\n{shown}"
+    );
+    assert!(
+        !layout.cwd.join("incomplete-paste-should-not-run.txt").exists(),
+        "TTY EOF must not flush unclosed paste into tool approval:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never auto-approve:\n{shown}"
+    );
+    let denied_note = format!(
+        "input closed: {} denied",
+        core_types::tool_names::CoreTool::Bash.wire()
+    );
+    assert!(
+        shown.contains(&denied_note),
+        "closed TTY must record denied approval:\n{shown}"
+    );
+    assert!(
+        shown.contains("Incomplete paste approval denied."),
+        "turn must finish after denying parked approval:\n{shown}"
+    );
+    assert_eq!(
+        service.request_bodies().await.len(),
+        2,
+        "expected bash request and final response after denial"
+    );
+}
+
+/// Closing TTY input while a bracketed paste is still open on a parked
+/// `AskUserQuestion` must discard the unfinished paste and dismiss the
+/// question rather than submitting partial text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_incomplete_paste_does_not_answer_question() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Which branch should be tagged?", "header": "Tag", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question)],
+        "Incomplete paste question dismissed.",
+    )
+    .await
+    .expect("start scripted incomplete-paste question provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask me a question\r")
+        .expect("send initial prompt");
+    let _asked = run.wait_for_after("[1]-[2] or free text", initial_idle, TEST_TIMEOUT);
+
+    run.send(b"\x1b[200~partial-paste-answer\n")
+        .expect("send unclosed bracketed paste");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY after unclosed question paste must exit 0 cleanly:\n{shown}"
+    );
+    assert!(
+        shown.contains("input closed: question dismissed"),
+        "closed TTY must dismiss question instead of submitting unclosed paste:\n{shown}"
+    );
+    assert!(
+        shown.contains("Incomplete paste question dismissed."),
+        "turn must finish after dismissing parked question:\n{shown}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        2,
+        "expected question request and final response after dismissal"
+    );
+    let follow_up = parse_body(&bodies[1]);
+    assert!(
+        !e2e::scripted::body_text_contains(&follow_up, "partial-paste-answer"),
+        "unclosed paste must not be submitted as question answer: {}",
+        bodies[1]
+    );
+}
+
+/// Completed bracketed pastes on a TTY before EOF still submit their answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_completed_tty_paste_before_eof_submits_answers() {
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch completed-paste-approved.txt && printf completed-ran"
+    });
+    let question = serde_json::json!({ "questions": [
+        { "question": "Confirm paste answer?", "header": "Confirm", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call), ("AskUserQuestion", question)],
+        "Completed paste turn finished.",
+    )
+    .await
+    .expect("start scripted completed-paste provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Approve then answer with paste\r")
+        .expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let choices = run.wait_for_after(" — [", parked, TEST_TIMEOUT);
+    run.send(b"\x1b[200~o\x1b[201~\n")
+        .expect("send completed paste approval");
+    let _asked = run.wait_for_after("[1]-[2] or free text", choices, TEST_TIMEOUT);
+    run.send(b"\x1b[200~completed-paste-answer\x1b[201~\n")
+        .expect("send completed paste question answer");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "completed TTY paste before EOF must exit 0:\n{shown}"
+    );
+    assert!(
+        layout.cwd.join("completed-paste-approved.txt").exists(),
+        "completed paste `o` must approve and run bash:\n{shown}"
+    );
+    assert!(
+        shown.contains("Completed paste turn finished."),
+        "turn must complete after completed paste answers:\n{shown}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        3,
+        "expected bash request, question request, and final response"
+    );
+    let answer_request = parse_body(&bodies[2]);
+    assert!(
+        e2e::scripted::body_text_contains(&answer_request, "completed-paste-answer"),
+        "completed paste answer must reach the model: {}",
+        bodies[2]
+    );
+}
+
+/// Non-TTY pipes keep flushing an unterminated bracketed paste on EOF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_pipe_flushes_open_paste_on_eof() {
+    let pipe_layout = Layout::new();
+    pipe_layout.model_led();
+    let pipe_service = ScriptedAnthropicService::text("Piped paste finished.")
+        .await
+        .expect("start scripted piped-paste provider");
+    let pipe_output = run_pipe(
+        &pipe_layout.cwd,
+        &pipe_layout.home,
+        &pipe_layout.sessions,
+        &pipe_layout.state,
+        pipe_service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+        b"\x1b[200~piped open paste\n",
+    )
+    .expect("run plain pipe with open paste");
+    let pipe_screen = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pipe_output.stdout),
+        String::from_utf8_lossy(&pipe_output.stderr)
+    );
+    assert!(
+        pipe_output.status.success(),
+        "non-TTY pipe with open paste at EOF must succeed:\n{pipe_screen}"
+    );
+    assert!(
+        pipe_screen.contains("Piped paste finished."),
+        "non-TTY pipe must flush open paste on EOF:\n{pipe_screen}"
+    );
+    let pipe_bodies = pipe_service.request_bodies().await;
+    assert_eq!(pipe_bodies.len(), 1, "expected one piped turn request");
+    let pipe_request = parse_body(&pipe_bodies[0]);
+    assert!(
+        user_text_contains(&pipe_request, "piped open paste"),
+        "non-TTY pipe must keep flushing unclosed paste on EOF: {}",
+        pipe_bodies[0]
+    );
+}
