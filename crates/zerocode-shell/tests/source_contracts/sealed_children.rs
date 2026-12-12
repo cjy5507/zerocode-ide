@@ -12,7 +12,7 @@ use std::path::Path;
 const SEALED_SITES: &[(&str, &[&str], &str)] = &[
     (
         "wire_runtime.rs",
-        &["impl WireRuntime {", "    pub(crate) fn start_with_road("],
+        &["impl WireRuntime {", "    fn spawn_and_handshake_wire("],
         "SealedCommand::from(",
     ),
     ("emulator/wda.rs", &["fn phone("], "runner::sealed_runner("),

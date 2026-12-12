@@ -21,14 +21,14 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use zerocode_core::ProviderSession;
 use zerocode_core::transcript::{TranscriptEdit, TranscriptTool, TranscriptTurn};
+use zerocode_core::{AgentKind, ProviderSession};
 
 use crate::proc::{Io, SealedChild, SealedCommand, SealedStdin};
 
@@ -94,7 +94,7 @@ pub(crate) const AGY_STREAM_WIRE_ROAD: zerocode_core::agent::WireRoad =
     };
 
 impl Protocol {
-    fn named(protocol: &str) -> Option<Self> {
+    pub(crate) fn named(protocol: &str) -> Option<Self> {
         PROTOCOL_NAMES
             .iter()
             .find(|(name, _)| *name == protocol)
@@ -248,6 +248,7 @@ pub(crate) struct WireState {
     /// catalog is still the one place the fact is written.
     pub(crate) plan_tool: Option<&'static str>,
     pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
     pub(crate) models: Vec<WireModel>,
     pub(crate) mode: Option<String>,
     pub(crate) modes: Vec<WireMode>,
@@ -300,6 +301,15 @@ pub(crate) struct WireState {
     /// the wire ended for it (`WireRuntime::supersede`), and its page says
     /// where the conversation goes on.
     pub(crate) continued_in: Option<crate::TermId>,
+    /// Which account id this wire session was started with (`None` = system default).
+    pub(crate) account: Option<String>,
+    /// Whether this wire belongs to an interactive chat tab eligible for live account switches
+    /// (false for ephemeral bot-window wires).
+    pub(crate) follow_account_switch: bool,
+    /// True while `reload_claude_session` is swapping the underlying CLI process.
+    pub(crate) switching: bool,
+    /// Target account queued while a turn is active, applied when the wire settles.
+    pub(crate) pending_account_switch: Option<Option<String>>,
 }
 
 /// The most activities a session holds untold. The session tells its window
@@ -1535,6 +1545,12 @@ fn claude_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoi
                 {
                     state.version = Some(version.to_string());
                 }
+                if let Some(effort) = message.get("effort").and_then(serde_json::Value::as_str) {
+                    let trimmed = effort.trim();
+                    if !trimmed.is_empty() {
+                        state.effort = Some(trimmed.to_string());
+                    }
+                }
                 state.commands = message
                     .get("slash_commands")
                     .and_then(serde_json::Value::as_array)
@@ -1606,6 +1622,9 @@ fn claude_take(state: &mut WireState, message: &serde_json::Value) -> Vec<Outgoi
                 }
             }
             if kind == Some("assistant") {
+                if let Some(effort) = zerocode_core::transcript::session_effort_in(&line) {
+                    state.effort = Some(effort);
+                }
                 // Only words where the answer goes say what the turn
                 // answered: a line that only calls a tool, or only thinks,
                 // leaves the words before it the newest (review 1.1.200,
@@ -2420,6 +2439,13 @@ impl WireSession {
         self.tell_tools();
     }
 
+    fn ensure_not_switching(state: &WireState) -> Result<(), String> {
+        if state.switching {
+            return Err("wire session is switching accounts; try again in a moment".to_string());
+        }
+        Ok(())
+    }
+
     pub(crate) fn send_with_images(
         &self,
         text: &str,
@@ -2430,6 +2456,7 @@ impl WireSession {
                 .state
                 .lock()
                 .map_err(|_| "wire state lock".to_string())?;
+            Self::ensure_not_switching(&state)?;
             (
                 state.thread.clone(),
                 self.protocol,
@@ -2464,6 +2491,7 @@ impl WireSession {
                     .state
                     .lock()
                     .map_err(|_| "wire state lock".to_string())?;
+                Self::ensure_not_switching(&state)?;
                 state.last_turn_usage = None;
                 state.say("user", text);
                 state.becomes("working");
@@ -2491,6 +2519,7 @@ impl WireSession {
                     .state
                     .lock()
                     .map_err(|_| "wire state lock".to_string())?;
+                Self::ensure_not_switching(&state)?;
                 state.last_turn_usage = None;
                 state.say("user", text);
                 state.becomes("working");
@@ -2516,6 +2545,7 @@ impl WireSession {
                     .state
                     .lock()
                     .map_err(|_| "wire state lock".to_string())?;
+                Self::ensure_not_switching(&state)?;
                 state.last_turn_usage = None;
                 state.say("user", text);
                 state.becomes("working");
@@ -2574,6 +2604,7 @@ impl WireSession {
                 .state
                 .lock()
                 .map_err(|_| "wire state lock".to_string())?;
+            Self::ensure_not_switching(&state)?;
             (
                 state.thread.clone(),
                 state.turn.clone(),
@@ -2663,6 +2694,7 @@ impl WireSession {
                 .state
                 .lock()
                 .map_err(|_| "wire state lock".to_string())?;
+            Self::ensure_not_switching(&state)?;
             let at = state
                 .asks
                 .iter()
@@ -2734,6 +2766,13 @@ impl WireSession {
     }
 
     pub(crate) fn set_model(&self, model: &str) -> Result<(), String> {
+        {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "wire state lock".to_string())?;
+            Self::ensure_not_switching(&state)?;
+        }
         match self.protocol {
             Protocol::AppServer => {
                 // The model rides the next `turn/start`; the thread keeps it.
@@ -2777,6 +2816,17 @@ impl WireSession {
     }
 
     pub(crate) fn set_mode(&self, mode: &str) -> Result<(), String> {
+        {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| "wire state lock".to_string())?;
+            Self::ensure_not_switching(&state)?;
+        }
+        self.apply_mode(mode)
+    }
+
+    fn apply_mode(&self, mode: &str) -> Result<(), String> {
         match self.protocol {
             Protocol::AppServer => {
                 if let Ok(mut state) = self.state.lock() {
@@ -3001,13 +3051,253 @@ pub(crate) struct WireLog {
     pub(crate) continued_in: Option<crate::TermId>,
 }
 
+pub(crate) struct WireSwitchTarget {
+    pub(crate) id: WireId,
+    pub(crate) agent: String,
+    pub(crate) account: Option<String>,
+    pub(crate) pending_account_switch: Option<Option<String>>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) status: &'static str,
+    pub(crate) has_asks: bool,
+    pub(crate) has_tasks: bool,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct WireRuntime {
     sessions: Mutex<HashMap<WireId, Arc<WireSession>>>,
     next: AtomicU32,
+    pending_switches: AtomicUsize,
 }
 
 impl WireRuntime {
+    pub(crate) fn set_account(&self, id: WireId, account: Option<String>) {
+        if let Ok(session) = self.get(id)
+            && let Ok(mut state) = session.state.lock()
+        {
+            state.account = account;
+            state.follow_account_switch = true;
+            if state.pending_account_switch.take().is_some() {
+                self.pending_switches.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn live_sessions_for_agent(&self, agent: AgentKind) -> Vec<WireSwitchTarget> {
+        let slug = agent.slug();
+        self.held()
+            .into_iter()
+            .filter(|session| session.agent == slug && session.running() && !session.superseded())
+            .filter_map(|session| {
+                let state = session.state.lock().ok()?;
+                if !state.follow_account_switch || state.cli_gone || state.switching {
+                    return None;
+                }
+                Some(WireSwitchTarget {
+                    id: session.id,
+                    agent: session.agent.clone(),
+                    account: state.account.clone(),
+                    pending_account_switch: state.pending_account_switch.clone(),
+                    session_id: state.thread.clone().or_else(|| session.resumed.clone()),
+                    status: state.status,
+                    has_asks: !state.asks.is_empty(),
+                    has_tasks: !state.tasks.is_empty(),
+                    model: state.model.clone(),
+                    effort: state.effort.clone(),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn set_pending_account_switch(&self, id: WireId, target: Option<Option<String>>) {
+        if let Ok(session) = self.get(id)
+            && let Ok(mut state) = session.state.lock()
+        {
+            let had = state.pending_account_switch.is_some();
+            let has = target.is_some();
+            state.pending_account_switch = target;
+            match (had, has) {
+                (false, true) => {
+                    self.pending_switches.fetch_add(1, Ordering::Release);
+                }
+                (true, false) => {
+                    self.pending_switches.fetch_sub(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn pending_account_switch_for(&self, id: WireId) -> Option<WireSwitchTarget> {
+        if self.pending_switches.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let session = self.get(id).ok()?;
+        let target = {
+            let state = session.state.lock().ok()?;
+            state.pending_account_switch.as_ref()?;
+            if !state.follow_account_switch
+                || state.continued_in.is_some()
+                || state.cli_gone
+                || state.switching
+            {
+                return None;
+            }
+            WireSwitchTarget {
+                id: session.id,
+                agent: session.agent.clone(),
+                account: state.account.clone(),
+                pending_account_switch: state.pending_account_switch.clone(),
+                session_id: state.thread.clone().or_else(|| session.resumed.clone()),
+                status: state.status,
+                has_asks: !state.asks.is_empty(),
+                has_tasks: !state.tasks.is_empty(),
+                model: state.model.clone(),
+                effort: state.effort.clone(),
+            }
+        };
+        if !session.running() {
+            return None;
+        }
+        Some(target)
+    }
+
+    pub(crate) fn reload_claude_session(
+        &self,
+        id: WireId,
+        binary: &Path,
+        tuning: &[String],
+        env: &[(String, String)],
+        resolved_account: Option<&str>,
+        news: WireNews,
+    ) -> Result<(), String> {
+        let existing = self.get(id)?;
+        if existing.protocol != Protocol::ClaudeStream {
+            return Ok(());
+        }
+        let claude_slug = AgentKind::Claude.slug();
+        let road = zerocode_core::agent::wire_road(claude_slug)
+            .ok_or_else(|| format!("{claude_slug} has no wire"))?;
+        let (
+            session_id,
+            cwd_str,
+            from_pane,
+            turns,
+            next_seq,
+            history,
+            model,
+            effort,
+            mode,
+            modes,
+            commands,
+            version,
+            follow_account_switch,
+        ) = {
+            let mut state = existing
+                .state
+                .lock()
+                .map_err(|_| "wire state lock".to_string())?;
+            if state.continued_in.is_some() || state.cli_gone || state.status == "ended" {
+                return Ok(());
+            }
+            if state.switching {
+                return Err("wire session is already switching accounts".to_string());
+            }
+            if state.status != "idle" || !state.asks.is_empty() || !state.tasks.is_empty() {
+                return Err("wire session is not idle for live account switch".to_string());
+            }
+            let Some(session_id) = state.thread.clone().or_else(|| existing.resumed.clone()) else {
+                return Err("claude wire has no session id to resume".to_string());
+            };
+            let Some(cwd_str) = state.cwd.clone() else {
+                return Err("claude wire has no working directory".to_string());
+            };
+            state.switching = true;
+            if state.pending_account_switch.take().is_some() {
+                self.pending_switches.fetch_sub(1, Ordering::Relaxed);
+            }
+            (
+                session_id,
+                cwd_str,
+                existing.from_pane,
+                state.turns.clone(),
+                state.next_seq,
+                state.history.clone(),
+                state.model.clone(),
+                state.effort.clone(),
+                state.mode.clone(),
+                state.modes.clone(),
+                state.commands.clone(),
+                state.version.clone(),
+                state.follow_account_switch,
+            )
+        };
+        if !existing.running() {
+            if let Ok(mut state) = existing.state.lock() {
+                state.switching = false;
+            }
+            return Ok(());
+        }
+        // Terminate the old CLI before spawning its resumed replacement so two
+        // processes never write to the same conversation transcript concurrently.
+        existing.kill();
+
+        let cwd = Path::new(&cwd_str);
+        let initial_state = WireState {
+            turns,
+            next_seq,
+            status: "starting",
+            plan_tool: zerocode_core::agent::agent_voice(claude_slug).plan_tool,
+            model,
+            effort,
+            mode: mode.clone(),
+            modes,
+            commands,
+            version,
+            thread: Some(session_id.clone()),
+            history,
+            cwd: Some(cwd_str.clone()),
+            account: resolved_account.map(str::to_string),
+            follow_account_switch,
+            switching: true,
+            pending_account_switch: None,
+            ..WireState::default()
+        };
+        let session = match self.spawn_and_handshake_wire(
+            id,
+            claude_slug,
+            Protocol::ClaudeStream,
+            &road,
+            binary,
+            cwd,
+            env!("CARGO_PKG_VERSION"),
+            Some(&session_id),
+            from_pane,
+            tuning,
+            env,
+            initial_state,
+            news,
+        ) {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = self.stop(id);
+                return Err(error);
+            }
+        };
+        if let Some(saved_mode) = mode.as_deref()
+            && let Err(error) = session.apply_mode(saved_mode)
+        {
+            let _ = self.stop(id);
+            return Err(error);
+        }
+        if let Ok(mut state) = session.state.lock() {
+            state.switching = false;
+        }
+        session.settled();
+        Ok(())
+    }
+
     pub(crate) fn get(&self, id: WireId) -> Result<Arc<WireSession>, String> {
         self.sessions
             .lock()
@@ -3029,7 +3319,11 @@ impl WireRuntime {
             if let Ok(mut state) = session.state.lock() {
                 state.asks.clear();
                 state.status = "ended";
+                state.switching = false;
                 state.tasks.clear();
+                if state.pending_account_switch.take().is_some() {
+                    self.pending_switches.fetch_sub(1, Ordering::Relaxed);
+                }
             }
         }
         Ok(())
@@ -3169,6 +3463,49 @@ impl WireRuntime {
     ) -> Result<Arc<WireSession>, String> {
         let protocol = Protocol::named(road.protocol)
             .ok_or_else(|| format!("unknown wire {}", road.protocol))?;
+        let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let initial_state = WireState {
+            status: "starting",
+            // The one place an agent fact enters the adapter: the
+            // catalog's, read here where the agent is still named.
+            plan_tool: zerocode_core::agent::agent_voice(agent).plan_tool,
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            ..WireState::default()
+        };
+        self.spawn_and_handshake_wire(
+            id,
+            agent,
+            protocol,
+            road,
+            binary,
+            cwd,
+            version,
+            resume,
+            from_pane,
+            tuning,
+            env,
+            initial_state,
+            news,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_and_handshake_wire(
+        &self,
+        id: WireId,
+        agent: &str,
+        protocol: Protocol,
+        road: &zerocode_core::agent::WireRoad,
+        binary: &Path,
+        cwd: &Path,
+        version: &str,
+        resume: Option<&str>,
+        from_pane: Option<crate::TermId>,
+        tuning: &[String],
+        env: &[(String, String)],
+        initial_state: WireState,
+        news: WireNews,
+    ) -> Result<Arc<WireSession>, String> {
         let mut command =
             crate::proc::quiet_command_on_path(binary, crate::shell_path::launch_path());
         command
@@ -3204,7 +3541,6 @@ impl WireRuntime {
             .map_err(|error| format!("{}: {error}", binary.display()))?;
         let stdin = child.stdin.take().ok_or("no stdin on the wire")?;
         let stdout = child.stdout.take().ok_or("no stdout on the wire")?;
-        let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let session = Arc::new(WireSession {
             id,
             agent: agent.to_string(),
@@ -3214,14 +3550,7 @@ impl WireRuntime {
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
             next_request: AtomicI64::new(1),
-            state: Mutex::new(WireState {
-                status: "starting",
-                // The one place an agent fact enters the adapter: the
-                // catalog's, read here where the agent is still named.
-                plan_tool: zerocode_core::agent::agent_voice(agent).plan_tool,
-                cwd: Some(cwd.to_string_lossy().into_owned()),
-                ..WireState::default()
-            }),
+            state: Mutex::new(initial_state),
             replies: Mutex::new(HashMap::new()),
             news,
             last_live_notice: Mutex::new(Instant::now()),
@@ -3561,6 +3890,65 @@ pub(crate) fn remember_history(session: &WireSession, path: std::path::PathBuf) 
 /// where the turns above its page's first stand (t-82901).
 pub(crate) fn history_of(session: &WireSession) -> Option<std::path::PathBuf> {
     session.state.lock().ok()?.history.clone()
+}
+
+/// Snapshot of a wire's working directory, active tuning, and settled turns,
+/// taken under one short lock before any mid-chat agent switch I/O begins.
+pub(crate) struct WireSwitchSnapshot {
+    pub(crate) cwd: String,
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<String>,
+    pub(crate) turns: Vec<TranscriptTurn>,
+}
+
+pub(crate) fn snapshot_for_switch(session: &WireSession) -> Result<WireSwitchSnapshot, String> {
+    let state = session
+        .state
+        .lock()
+        .map_err(|_| "wire state lock".to_string())?;
+    let cwd = state
+        .cwd
+        .clone()
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| format!("wire {} has no working directory", session.id))?;
+    let (turns, _, _) = state.log_from(0);
+    Ok(WireSwitchSnapshot {
+        cwd,
+        model: state.model.clone(),
+        effort: state.effort.clone(),
+        turns,
+    })
+}
+
+/// Record requested startup model/effort on a newly stood wire without
+/// overwriting a model or effort already reported by the protocol handshake.
+pub(crate) fn remember_tuning(session: &WireSession, model: Option<&str>, effort: Option<&str>) {
+    if let Ok(mut state) = session.state.lock() {
+        if state.model.is_none() {
+            state.model = model
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(level) = effort.map(str::trim).filter(|value| !value.is_empty()) {
+            state.effort = Some(level.to_string());
+        }
+    }
+}
+
+/// Read `(version, model, protocol)` from a wire session in a single lock.
+pub(crate) fn started_details(
+    session: &WireSession,
+) -> Result<(Option<String>, Option<String>, &'static str), String> {
+    let state = session
+        .state
+        .lock()
+        .map_err(|_| "wire state lock".to_string())?;
+    Ok((
+        state.version.clone(),
+        state.model.clone(),
+        session.protocol.name(),
+    ))
 }
 
 /// The window log's line for a pane handing its conversation to a wire —

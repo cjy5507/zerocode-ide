@@ -123,6 +123,9 @@ pub const POLICY_WORD: &str = "CLAUDE_ACCOUNT_AUTOSWITCH.v1";
 /// The policy word for Antigravity (`agy`) multi-profile switching.
 pub const ANTIGRAVITY_POLICY_WORD: &str = "ANTIGRAVITY_ACCOUNT_AUTOSWITCH.v1";
 
+/// The policy word for Codex multi-account switching.
+pub const CODEX_POLICY_WORD: &str = "codex-account-autoswitch-v1";
+
 /// The policy as it stands (2026-09-25, t-7538).
 pub const CLAUDE_ACCOUNT_AUTOSWITCH: AutoSwitchPolicy = AutoSwitchPolicy {
     default_moves_at_percent: QUOTA_POLICY.warn_percent,
@@ -137,6 +140,18 @@ pub const CLAUDE_ACCOUNT_AUTOSWITCH: AutoSwitchPolicy = AutoSwitchPolicy {
 /// Antigravity multi-profile switch policy: uses the same summons thresholds
 /// with no plan-tier preference (`org_type_order` empty).
 pub const ANTIGRAVITY_ACCOUNT_AUTOSWITCH: AutoSwitchPolicy = AutoSwitchPolicy {
+    default_moves_at_percent: QUOTA_POLICY.warn_percent,
+    blocked_at_percent: QUOTA_POLICY.wall_percent,
+    gauge_max_age_ms: QUOTA_POLICY.snapshot_max_age_ms,
+    near_reset_ms: QUOTA_POLICY.reset_soon_ms,
+    cooldown_ms: QUOTA_WAIT_POLICY.lift_read_ms,
+    org_type_order: &[],
+    picked_moves_at_percent: 100,
+};
+
+/// Codex multi-account switch policy: uses the summons thresholds for Codex
+/// session and weekly usage windows with no plan-tier preference.
+pub const CODEX_ACCOUNT_AUTOSWITCH: AutoSwitchPolicy = AutoSwitchPolicy {
     default_moves_at_percent: QUOTA_POLICY.warn_percent,
     blocked_at_percent: QUOTA_POLICY.wall_percent,
     gauge_max_age_ms: QUOTA_POLICY.snapshot_max_age_ms,
@@ -1619,6 +1634,143 @@ mod tests {
                 reason: SwitchReason::NearLimit {
                     window: "session".into(),
                     used_percent: 95,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn codex_policy_constants_and_modes_match_contract() {
+        assert_eq!(CODEX_POLICY_WORD, "codex-account-autoswitch-v1");
+        assert_eq!(
+            CODEX_ACCOUNT_AUTOSWITCH.default_moves_at_percent,
+            QUOTA_POLICY.warn_percent
+        );
+        assert_eq!(
+            CODEX_ACCOUNT_AUTOSWITCH.blocked_at_percent,
+            QUOTA_POLICY.wall_percent
+        );
+        assert_eq!(
+            CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms,
+            QUOTA_WAIT_POLICY.lift_read_ms
+        );
+        assert_eq!(CODEX_ACCOUNT_AUTOSWITCH.picked_moves_at_percent, 100);
+        assert!(CODEX_ACCOUNT_AUTOSWITCH.org_type_order.is_empty());
+
+        assert!(!AutoSwitchMode::Off.acts());
+        assert!(AutoSwitchMode::Ask.acts());
+        assert!(AutoSwitchMode::Auto.acts());
+        assert_eq!(AutoSwitchMode::of("off"), Some(AutoSwitchMode::Off));
+        assert_eq!(AutoSwitchMode::of("ask"), Some(AutoSwitchMode::Ask));
+        assert_eq!(AutoSwitchMode::of("auto"), Some(AutoSwitchMode::Auto));
+    }
+
+    #[test]
+    fn codex_policy_picks_healthier_candidate_across_session_and_weekly_windows() {
+        let gauges = [
+            gauge(
+                "codex-a",
+                "",
+                &[("session", 92, HOUR), ("weekly", 40, DAYS6)],
+            ),
+            gauge(
+                "codex-b",
+                "",
+                &[("session", 20, HOUR), ("weekly", 60, DAYS6)],
+            ),
+            gauge(
+                "codex-c",
+                "",
+                &[("session", 15, HOUR), ("weekly", 25, DAYS6)],
+            ),
+        ];
+        assert_eq!(
+            decide_with(&CODEX_ACCOUNT_AUTOSWITCH, &ask("codex-a", &gauges)),
+            Decision::Switch {
+                from: "codex-a".into(),
+                to: "codex-c".into(),
+                reason: SwitchReason::NearLimit {
+                    window: "session".into(),
+                    used_percent: 92,
+                },
+            }
+        );
+
+        let weekly_gauges = [
+            gauge(
+                "codex-a",
+                "",
+                &[("session", 20, HOUR), ("weekly", 91, DAYS6)],
+            ),
+            gauge(
+                "codex-b",
+                "",
+                &[("session", 10, HOUR), ("weekly", 30, DAYS6)],
+            ),
+        ];
+        assert_eq!(
+            decide_with(&CODEX_ACCOUNT_AUTOSWITCH, &ask("codex-a", &weekly_gauges)),
+            Decision::Switch {
+                from: "codex-a".into(),
+                to: "codex-b".into(),
+                reason: SwitchReason::NearLimit {
+                    window: "weekly".into(),
+                    used_percent: 91,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn codex_policy_respects_cooldown_and_person_pick_until_wall() {
+        let gauges = [
+            gauge(
+                "codex-a",
+                "",
+                &[("session", 95, HOUR), ("weekly", 20, DAYS6)],
+            ),
+            gauge(
+                "codex-b",
+                "",
+                &[("session", 10, HOUR), ("weekly", 10, DAYS6)],
+            ),
+        ];
+        let mut cooled = ask("codex-a", &gauges);
+        cooled.last_switch_ms = Some(NOW - CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms + 1_000);
+        assert_eq!(
+            decide_with(&CODEX_ACCOUNT_AUTOSWITCH, &cooled),
+            Decision::Stay { why: "cooldown" }
+        );
+
+        let mut picked = ask("codex-a", &gauges);
+        picked.picked = true;
+        assert_eq!(
+            decide_with(&CODEX_ACCOUNT_AUTOSWITCH, &picked),
+            Decision::Stay { why: "picked" }
+        );
+
+        let walled_gauges = [
+            gauge(
+                "codex-a",
+                "",
+                &[("session", 100, HOUR), ("weekly", 20, DAYS6)],
+            ),
+            gauge(
+                "codex-b",
+                "",
+                &[("session", 10, HOUR), ("weekly", 10, DAYS6)],
+            ),
+        ];
+        let mut walled_pick = ask("codex-a", &walled_gauges);
+        walled_pick.picked = true;
+        assert_eq!(
+            decide_with(&CODEX_ACCOUNT_AUTOSWITCH, &walled_pick),
+            Decision::Switch {
+                from: "codex-a".into(),
+                to: "codex-b".into(),
+                reason: SwitchReason::NearLimit {
+                    window: "session".into(),
+                    used_percent: 100,
                 },
             }
         );

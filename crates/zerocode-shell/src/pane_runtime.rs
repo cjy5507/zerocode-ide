@@ -1991,6 +1991,12 @@ pub(super) fn note_pane_state(
     {
         schedule_completed_worker_cleanup(app, report.term, cleanup);
     }
+    if matches!(
+        report.state,
+        zerocode_core::hook::HookState::Done | zerocode_core::hook::HookState::Idle
+    ) {
+        crate::live_account_switch::on_pane_turn_finished(app, report.term);
+    }
 }
 
 /// A pane's bound session file as its size and time, its bytes unread — what

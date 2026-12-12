@@ -1751,6 +1751,7 @@ pub(crate) fn resume_session(
         restore,
         root,
         road: WakeRoad::named(road.as_deref()),
+        preserved_team_env: None,
     };
     let term = state.take_term_id();
     wake_conversation(&door, term, &agent, session, rows, cols)
@@ -2340,6 +2341,26 @@ pub(crate) struct ResumeDoor<'a> {
     root: PathBuf,
     /// The road the door named (t-57717).
     road: WakeRoad,
+    /// Existing team environment carried forward on a live in-place relaunch.
+    preserved_team_env: Option<Vec<(String, String)>>,
+}
+
+impl<'a> ResumeDoor<'a> {
+    pub(crate) fn for_live_relaunch(
+        app: &'a AppHandle,
+        state: &'a AppState,
+        root: PathBuf,
+        preserved_team_env: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            app,
+            state,
+            restore: None,
+            root,
+            road: WakeRoad::Unnamed,
+            preserved_team_env: Some(preserved_team_env),
+        }
+    }
 }
 
 /// One resume's launch, built and seated and not yet started: the program,
@@ -2359,6 +2380,14 @@ pub(crate) struct ResumeLaunch {
     /// This pane's line in the folder book (t-68069), taken back with the
     /// launch unless it starts.
     opening: crate::conversation_wake::OpeningPane<'static>,
+}
+
+impl ResumeLaunch {
+    /// Keep an existing pane's `PANE_LAUNCHES` entry when a live relaunch aborts
+    /// before removing the running terminal.
+    pub(crate) fn keep_existing_open(self) {
+        self.opening.opened();
+    }
 }
 
 /// A started zo pane's private channel, published once the pane is recorded.
@@ -2472,13 +2501,16 @@ impl WakeWindow for ResumeDoor<'_> {
         // Where the conversation was born outranks the account and the
         // launch both: it is the only home it can be found in (t-94962).
         env.extend(born);
-        let team_env = agent_teams::open_team(
-            state.local_data_root(),
-            term,
-            teams_mode,
-            &pty_path_of(&env),
-            &program,
-        );
+        let team_env = match self.preserved_team_env.as_deref() {
+            Some(existing) => existing.to_vec(),
+            None => agent_teams::open_team(
+                state.local_data_root(),
+                term,
+                teams_mode,
+                &pty_path_of(&env),
+                &program,
+            ),
+        };
         env.extend(team_env.iter().cloned());
         // The same pre-mark the launch road makes, for the same menu: a
         // resumed agent in a workspace it has never trusted asks the same

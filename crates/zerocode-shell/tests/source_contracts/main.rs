@@ -493,6 +493,9 @@ mod tests {
                             // t-3005: the update notice's pure judgement is
                             // tested beside its one table of shapes.
                             | "update_runtime.rs"
+                            // Codex autoswitch plan, evaluation, and token
+                            // validation are tested beside the runtime.
+                            | "usage_runtime.rs"
                             // 2026-09-11: the evidence writer's order and its
                             // one frame per burst are tested beside the writer.
                             | "evidence_runtime.rs"
@@ -27515,9 +27518,20 @@ mod tests {
                 "pub(crate) async fn use_system_claude_login(",
                 "person_switched(app, None)",
             ),
+            // The Codex doors walk one road too — the person's pick, an
+            // accepted proposal and the gauge's own move — checked after
+            // this loop.
             (
-                "pub(crate) fn select_codex_account(",
-                "announce_account_switch(&state, zerocode_core::account::Provider::OpenAi)",
+                "pub(crate) async fn select_codex_account(",
+                "codex_account_switched(&app, &state,",
+            ),
+            (
+                "pub(crate) fn apply_codex_account_switch(",
+                "codex_account_switched(&app, &state,",
+            ),
+            (
+                "pub(crate) fn codex_usage(",
+                "codex_account_switched(&app, &state,",
             ),
             (
                 "pub(crate) async fn google_login_finish(",
@@ -27537,6 +27551,25 @@ mod tests {
                 "announce_account_switch(self.state, zerocode_core::account::Provider::Anthropic)"
             ),
             "the switch road changes the Claude account without telling the running panes:\n{door}"
+        );
+        let codex = block_after(usage, "fn codex_account_switched(");
+        assert!(
+            codex.contains("announce_account_switch(state, Provider::OpenAi)")
+                && codex.contains("crate::live_account_switch::on_account_switched(")
+                && codex.contains("emit_bots_accounts_changed(app)"),
+            "the Codex road changes the account without telling the panes, live sessions, and bots:\n{codex}"
+        );
+        // The gauge switches before its read, from what the last read landed:
+        // a switch inside the read would be followed by that read's own figure
+        // for the account it left, landing in the cache the switch cleared.
+        let gauge = block_after(usage, "pub(crate) fn codex_usage(");
+        let (deciding, reading) = gauge
+            .split_once("usage_report(")
+            .expect("the Codex gauge reads through usage_report");
+        assert!(
+            deciding.contains("evaluate_codex_autoswitch(")
+                && !reading.contains("evaluate_codex_autoswitch("),
+            "the Codex gauge switches accounts inside its background read:\n{gauge}"
         );
 
         // And the fan-out is the one the pane's own wire names — sent by the

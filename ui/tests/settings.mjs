@@ -441,6 +441,7 @@ const RUST_DEFAULT_DOCUMENT_JSON = String.raw`{
   "claude_autoswitch_mode": "ask",
   "antigravity_usage_enabled": false,
   "antigravity_autoswitch_mode": "ask",
+  "codex_autoswitch_mode": "ask",
   "harness": {
     "gate": { "mode": "notify", "task_usd": null, "day_usd": null },
     "launches": { "concurrent": 4, "per_hour": 300, "per_day": 2000 },

@@ -19,6 +19,18 @@ pub(crate) struct WireStarted {
     pub(crate) session: Option<String>,
 }
 
+/// Result returned when an open wire conversation switches to another agent.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireSwitched {
+    pub(crate) old_id: wire_runtime::WireId,
+    pub(crate) started: WireStarted,
+    pub(crate) included_turns: usize,
+    pub(crate) dropped_turns: usize,
+    pub(crate) truncated: bool,
+    pub(crate) handoff_prompt: String,
+}
+
 /// `wire:update` — the session whose state the page should read now.
 #[derive(Serialize, Clone)]
 struct WireUpdate {
@@ -124,14 +136,8 @@ pub(crate) fn wire_start(
             return Err(reason);
         }
     }
-    let (version, model, protocol) = {
-        let held = session
-            .state
-            .lock()
-            .map_err(|_| "wire state lock".to_string())?;
-        let log = wire_runtime::log_of(&session, 0)?;
-        (held.version.clone(), held.model.clone(), log.protocol)
-    };
+    wire_runtime::remember_tuning(&session, model.as_deref(), effort.as_deref());
+    let (version, model, protocol) = wire_runtime::started_details(&session)?;
     Ok(WireStarted {
         id: session.id,
         agent,
@@ -459,7 +465,7 @@ pub(crate) fn transcript_in_store_of(transcript: &Path, cwd: &Path) -> bool {
 /// them as flags, Claude's stream-json; app-server (Codex) takes its model per
 /// turn (`wire_set_model`) and names no effort at its start, so asking it for
 /// either is refused rather than dropped. Neither, and there are no words.
-fn wire_tuning(
+pub(crate) fn wire_tuning(
     agent: &str,
     model: Option<&str>,
     effort: Option<&str>,
@@ -477,6 +483,35 @@ fn wire_tuning(
         ));
     }
     zerocode_core::orchestration::tuning_words(agent, model, effort)
+}
+
+pub(crate) fn wire_binary(agent: &str) -> Result<std::path::PathBuf, String> {
+    let found = scm_runtime::detected_agents(false)
+        .into_iter()
+        .find(|row| row.id == agent)
+        .ok_or_else(|| format!("{agent} is not in the catalog"))?;
+    let name = found
+        .found_as
+        .ok_or_else(|| format!("{} is not installed here", found.name))?;
+    let path = shell_path::launch_path();
+    zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
+        .ok_or_else(|| format!("{name} is not on the shell's PATH"))
+}
+
+pub(crate) fn wire_news(app: &AppHandle) -> wire_runtime::WireNews {
+    let page = app.clone();
+    let app = app.clone();
+    wire_runtime::WireNews {
+        changed: Box::new(move |id| {
+            let _ = page.emit("wire:update", WireUpdate { id });
+            crate::live_account_switch::on_wire_settled(&page, id);
+        }),
+        // The tool calls the session said, on the road every pane's
+        // travel — the file tree hears a wire session's writes (t-31715).
+        acted: Box::new(move |id, activities| {
+            pane_runtime::note_wire_activities(&app, id, activities);
+        }),
+    }
 }
 
 fn stand_wire(
@@ -508,21 +543,13 @@ fn stand_wire(
     {
         return Err(reason.into());
     }
-    let found = scm_runtime::detected_agents(false)
-        .into_iter()
-        .find(|row| row.id == agent)
-        .ok_or_else(|| format!("{agent} is not in the catalog"))?;
-    let name = found
-        .found_as
-        .ok_or_else(|| format!("{} is not installed here", found.name))?;
-    let path = shell_path::launch_path();
-    let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
-        .ok_or_else(|| format!("{name} is not on the shell's PATH"))?;
+    let binary = wire_binary(agent)?;
     // Which account it runs as — the door every launch of this agent takes.
     let launch_env = account_env_for(state.config_root(), agent)?;
-    let page = app.clone();
-    let app = app.clone();
-    state.shell_runtime().wires.start(
+    let launched_account = zerocode_core::AgentKind::from_slug(agent).and_then(|kind| {
+        crate::live_account_switch::resolved_account_for_env(state.config_root(), kind, &launch_env)
+    });
+    let session = state.shell_runtime().wires.start(
         agent,
         &binary,
         Path::new(cwd),
@@ -531,17 +558,13 @@ fn stand_wire(
         from_pane,
         tuning,
         &launch_env,
-        wire_runtime::WireNews {
-            changed: Box::new(move |id| {
-                let _ = page.emit("wire:update", WireUpdate { id });
-            }),
-            // The tool calls the session said, on the road every pane's
-            // travel — the file tree hears a wire session's writes (t-31715).
-            acted: Box::new(move |id, activities| {
-                pane_runtime::note_wire_activities(&app, id, activities);
-            }),
-        },
-    )
+        wire_news(app),
+    )?;
+    state
+        .shell_runtime()
+        .wires
+        .set_account(session.id, launched_account);
+    Ok(session)
 }
 
 /// Why a conversation is not continued on a wire (152): another live pane,
@@ -927,4 +950,155 @@ pub(crate) fn wire_stop(
     // (t-31715): a card nothing forgets is a leak wearing a feature's clothes.
     state.activities().remove(&hooks::activity_wire(id));
     Ok(())
+}
+
+fn normalize_tuning_value(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+pub(crate) fn is_noop_switch(
+    current_agent: &str,
+    current_model: Option<&str>,
+    current_effort: Option<&str>,
+    to_agent: &str,
+    to_model: Option<&str>,
+    to_effort: Option<&str>,
+) -> bool {
+    current_agent == to_agent
+        && normalize_tuning_value(current_model) == normalize_tuning_value(to_model)
+        && normalize_tuning_value(current_effort) == normalize_tuning_value(to_effort)
+}
+
+pub(crate) fn handoff_turns_from_transcript(
+    turns: &[zerocode_core::transcript::TranscriptTurn],
+) -> Vec<zerocode_core::conversation_handoff::HandoffTurn<'_>> {
+    use std::borrow::Cow;
+    use zerocode_core::conversation_handoff::{HandoffRole, HandoffTurn};
+
+    turns
+        .iter()
+        .filter_map(|turn| {
+            let role = match turn.role.as_str() {
+                "user" => HandoffRole::User,
+                "assistant" => HandoffRole::Assistant,
+                "system" => HandoffRole::System,
+                _ => return None,
+            };
+            Some(HandoffTurn {
+                role,
+                text: Cow::Borrowed(turn.text.as_str()),
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_wire_switch<W>(
+    from_id: wire_runtime::WireId,
+    from_agent: &str,
+    from_turns: &[zerocode_core::transcript::TranscriptTurn],
+    to_agent: &str,
+    send_handoff: bool,
+    mut stand_new: impl FnMut() -> Result<(wire_runtime::WireId, W), String>,
+    mut send_prompt: impl FnMut(&W, &str) -> Result<(), String>,
+    mut stop_wire: impl FnMut(wire_runtime::WireId) -> Result<(), String>,
+) -> Result<(W, zerocode_core::conversation_handoff::HandoffBundle), String> {
+    let (new_id, new_wire) = stand_new()?;
+    let handoff_turns = handoff_turns_from_transcript(from_turns);
+    let bundle = match zerocode_core::conversation_handoff::build_handoff_bundle(
+        from_agent,
+        to_agent,
+        &handoff_turns,
+        &zerocode_core::conversation_handoff::HandoffPolicy::default(),
+    ) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            let _ = stop_wire(new_id);
+            return Err(error.to_string());
+        }
+    };
+    if send_handoff
+        && bundle.included_turns > 0
+        && let Err(error) = send_prompt(&new_wire, &bundle.prompt)
+    {
+        let _ = stop_wire(new_id);
+        return Err(error);
+    }
+    let _ = stop_wire(from_id);
+    Ok((new_wire, bundle))
+}
+
+#[tauri::command(async)]
+pub(crate) fn wire_switch_agent(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    from_id: wire_runtime::WireId,
+    to_agent: String,
+    model: Option<String>,
+    effort: Option<String>,
+    send_handoff: Option<bool>,
+) -> Result<WireSwitched, String> {
+    let old_session = state.shell_runtime().wires.get(from_id)?;
+    let target_agent = to_agent.trim();
+    if target_agent.is_empty() {
+        return Err("target agent id cannot be empty".to_string());
+    }
+    let tuning = wire_tuning(target_agent, model.as_deref(), effort.as_deref())?;
+    let snapshot = wire_runtime::snapshot_for_switch(&old_session)?;
+    if is_noop_switch(
+        &old_session.agent,
+        snapshot.model.as_deref(),
+        snapshot.effort.as_deref(),
+        target_agent,
+        model.as_deref(),
+        effort.as_deref(),
+    ) {
+        return Err(
+            "wire is already running with the requested agent, model, and effort".to_string(),
+        );
+    }
+
+    let (new_session, bundle) = execute_wire_switch(
+        from_id,
+        &old_session.agent,
+        &snapshot.turns,
+        target_agent,
+        send_handoff.unwrap_or(false),
+        || {
+            let session = stand_wire(
+                &app,
+                &state,
+                target_agent,
+                &snapshot.cwd,
+                None,
+                &tuning,
+                None,
+            )?;
+            wire_runtime::remember_tuning(&session, model.as_deref(), effort.as_deref());
+            Ok((session.id, session))
+        },
+        |session, prompt| session.send(prompt),
+        |id| {
+            state.shell_runtime().wires.stop(id)?;
+            state.activities().remove(&hooks::activity_wire(id));
+            Ok(())
+        },
+    )?;
+
+    let (version, resolved_model, protocol) = wire_runtime::started_details(&new_session)?;
+    Ok(WireSwitched {
+        old_id: from_id,
+        started: WireStarted {
+            id: new_session.id,
+            agent: target_agent.to_string(),
+            protocol,
+            version,
+            model: resolved_model,
+            session: None,
+        },
+        included_turns: bundle.included_turns,
+        dropped_turns: bundle.dropped_turns,
+        truncated: bundle.truncated,
+        handoff_prompt: bundle.prompt,
+    })
 }

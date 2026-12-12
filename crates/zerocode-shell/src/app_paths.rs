@@ -71,6 +71,8 @@ pub(crate) mod artifact_file {
     /// default.
     pub(crate) const CLAUDE_ACCOUNT_PICK: &str = "claude-account-pick.json";
     pub(crate) const CODEX_USAGE: &str = "codex-usage.json";
+    pub(crate) const CODEX_ACCOUNT_USAGE: &str = "codex-account-usage.json";
+    pub(crate) const CODEX_ACCOUNT_PICK: &str = "codex-account-pick.json";
     pub(crate) const ANTIGRAVITY_USAGE: &str = "antigravity-usage.json";
     pub(crate) const ANTIGRAVITY_ACCOUNT_USAGE: &str = "antigravity-account-usage.json";
     pub(crate) const ANTIGRAVITY_ACCOUNT_PICK: &str = "antigravity-account-pick.json";
