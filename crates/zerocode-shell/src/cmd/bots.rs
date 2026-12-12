@@ -4800,7 +4800,7 @@ pub(crate) fn resolve_composer_attachments_with_images(
         inputs,
         workspace_root,
         is_picked,
-        |canonical, _fmt, _raw_bytes| Ok(canonical.to_path_buf()),
+        |canonical, _raw_bytes| Ok(canonical.to_path_buf()),
     )
 }
 
@@ -4810,11 +4810,7 @@ fn resolve_composer_attachments_inner(
     inputs: &[ComposerAttachmentInput],
     workspace_root: Option<&Path>,
     is_picked: impl Fn(&Path) -> bool,
-    mut on_image: impl FnMut(
-        &Path,
-        crate::bots_attachments::ImageFormat,
-        &[u8],
-    ) -> Result<PathBuf, String>,
+    mut on_image: impl FnMut(&Path, &[u8]) -> Result<PathBuf, String>,
 ) -> Result<(String, Vec<BotMessageAttachmentMeta>, Vec<PathBuf>), String> {
     if inputs.is_empty() {
         return Ok((String::new(), Vec::new(), Vec::new()));
@@ -4906,7 +4902,7 @@ fn resolve_composer_attachments_inner(
                 None
             };
             let display_path = display_path_for_attachment(&canonical, canon_root.as_deref());
-            let resolved_image_path = on_image(&canonical, fmt, &raw_bytes)?;
+            let resolved_image_path = on_image(&canonical, &raw_bytes)?;
             image_paths.push(resolved_image_path);
             metas.push(BotMessageAttachmentMeta {
                 display_path,
@@ -7723,81 +7719,45 @@ pub(crate) fn resolve_retry_prompt(
 
 pub(crate) const ATTACHMENT_RETRY_RESELECT_ERROR: &str = "attachment_retry_reselect";
 
-fn sanitize_retry_image_stem(source_path: &Path) -> String {
-    let raw_stem = source_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("image");
-    let mut out = String::new();
-    for ch in raw_stem.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
-            out.push(ch);
-        } else if !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
-        }
-        if out.len() >= 32 {
-            break;
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
-        "image".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct RetryAttachmentGuard {
-    files: Vec<tempfile::TempPath>,
-    _dir: Option<tempfile::TempDir>,
+    dirs: Vec<tempfile::TempDir>,
 }
 
 impl RetryAttachmentGuard {
-    fn ensure_dir(&mut self) -> Result<&Path, String> {
-        if self._dir.is_none() {
-            let mut builder = tempfile::Builder::new();
-            builder.prefix("zc-retry-img-");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                builder.permissions(std::fs::Permissions::from_mode(0o700));
-            }
-            let dir = builder
-                .tempdir()
-                .map_err(|err| format!("failed creating retry image temp dir: {err}"))?;
-            self._dir = Some(dir);
+    fn snapshot_image(&mut self, source_path: &Path, raw_bytes: &[u8]) -> Result<PathBuf, String> {
+        let file_name = source_path
+            .file_name()
+            .ok_or_else(|| "failed resolving retry image file name".to_string())?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("zc-retry-img-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        self._dir
-            .as_ref()
-            .map(tempfile::TempDir::path)
-            .ok_or_else(|| "retry_temp_dir_missing".to_string())
-    }
-
-    fn snapshot_image(
-        &mut self,
-        source_path: &Path,
-        fmt: crate::bots_attachments::ImageFormat,
-        raw_bytes: &[u8],
-    ) -> Result<PathBuf, String> {
-        use std::io::Write as _;
-
-        let dir = self.ensure_dir()?;
-        let stem = sanitize_retry_image_stem(source_path);
-        let prefix = format!("{stem}-");
-        let suffix = format!(".{}", fmt.ext());
-        let mut file = tempfile::Builder::new()
-            .prefix(&prefix)
-            .suffix(&suffix)
-            .tempfile_in(dir)
-            .map_err(|err| format!("failed creating retry image snapshot: {err}"))?;
-        file.write_all(raw_bytes)
-            .and_then(|()| file.flush())
-            .map_err(|err| format!("failed writing retry image snapshot: {err}"))?;
-        let temp_path = file.into_temp_path();
-        let path = temp_path.to_path_buf();
-        self.files.push(temp_path);
-        Ok(path)
+        let dir = builder
+            .tempdir()
+            .map_err(|err| format!("failed creating retry image temp dir: {err}"))?;
+        let snapshot_path = dir.path().join(file_name);
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            open_opts.mode(0o600);
+        }
+        {
+            use std::io::Write as _;
+            let mut file = open_opts
+                .open(&snapshot_path)
+                .map_err(|err| format!("failed creating retry image snapshot: {err}"))?;
+            file.write_all(raw_bytes)
+                .and_then(|()| file.flush())
+                .map_err(|err| format!("failed writing retry image snapshot: {err}"))?;
+        }
+        self.dirs.push(dir);
+        Ok(snapshot_path)
     }
 }
 
@@ -7858,12 +7818,10 @@ pub(crate) fn rehydrate_retry_attachments(
         &inputs,
         workspace_root,
         |_| false,
-        |canonical, fmt, raw_bytes| {
-            guard
-                .snapshot_image(canonical, fmt, raw_bytes)
-                .inspect_err(|_| {
-                    snapshot_failed = true;
-                })
+        |canonical, raw_bytes| {
+            guard.snapshot_image(canonical, raw_bytes).inspect_err(|_| {
+                snapshot_failed = true;
+            })
         },
     )
     .map_err(|err| {
