@@ -1414,6 +1414,82 @@ async function checkRoomActivity(page, baseUrl) {
     expect(await stopped() && await page.evaluate(() => document.getElementById("btn-stop-turn").hidden), "an authoritative idle snapshot clears the last Stop");
   }, "&delegation");
 
+  for (const [when, empty] of [["before", false], ["before", true], ["during", false], ["during", true]]) {
+    const overlap = `${empty ? "empty" : "live"} snapshot requested ${when} Stop`;
+    await stageB2Case(page, baseUrl, `Antigravity ignores an overlapping ${overlap}`, async () => {
+      const stream = { channel_id: "ch-main", bot_id: "bot-research", mood: "working" };
+      const peer = { ...stream, bot_id: "bot-reviewer", live_text: "동료 응답" };
+      const approval = { id: "peer", bot_id: "bot-writer", channel_id: "ch-main", status: "pending", kind: "approval", tool: "Read" };
+      const stale = { streams: empty ? [] : [{ ...stream, live_text: "이전 상태" }, peer], pending_approvals: [approval] };
+      const stop = page.locator("#btn-stop-turn");
+      const banner = page.locator("#live-stream-banner");
+      await snapshot({ streams: [{ ...stream, live_text: "중지 전" }] });
+      if (when === "before") await snapshot(stale, true);
+      await page.evaluate(() => {
+        Object.assign(window.__TEST_STATE__, { pendingPeer: {}, antigravityStillRunning: true, holdCancel: true });
+      });
+      await stop.click();
+      await page.waitForFunction(() => !!window.__TEST_STATE__.releaseCancel);
+      if (when === "before") {
+        await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+        await frames();
+      } else {
+        await snapshot(stale);
+      }
+      expect(await stop.isVisible() && await stop.isDisabled() && (await banner.textContent()).includes("중지 전"),
+        `${overlap} must not replace the pending turn`);
+      expect(await page.locator('[data-approval-id="peer"]').isVisible() && (empty || (await banner.textContent()).includes(peer.live_text)),
+        `${overlap} must still update other bots and approvals`);
+      if (!empty) await snapshot({ streams: [stream, { ...peer, live_text: "동료 응답 계속" }] }, true);
+      await page.evaluate(() => window.__TEST_STATE__.releaseCancel());
+      await frames();
+      if (!empty) {
+        await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+        await frames();
+        expect((await banner.textContent()).includes("동료 응답 계속"), `Stop must not discard a later peer update after the ${overlap}`);
+      }
+      await page.evaluate((stream) => {
+        const tell = window.__TEST_STATE__.deltaListener;
+        tell({ ...stream, kind: "turn_streaming", activity: "thinking" });
+        tell({ ...stream, kind: "turn_streaming", live_text: "늦은 응답" });
+      }, stream);
+      await frames();
+      expect(await stop.isVisible() && await stop.isDisabled() && await stop.getAttribute("aria-busy") === "true",
+        `${overlap} must keep Stop pending until the real finish`);
+      expect(empty ? await streamIsGone(banner) : await banner.locator(".bots-live-slot").count() === 1 && (await banner.textContent()).includes(peer.live_text),
+        `${overlap} must not bring back the cancelled reply`);
+      await page.evaluate((stream) => window.__TEST_STATE__.deltaListener({ ...stream, kind: "bot_mood", mood: "idle" }), stream);
+      await frames();
+      await snapshot({ streams: [{ ...stream, live_text: "새 작업" }] });
+      expect(await stop.isVisible() && await stop.isEnabled() && (await banner.textContent()).includes("새 작업"),
+        `a fresh routine must resume after finish despite the ${overlap}`);
+    }, "&delegation&past&antigravity-chair");
+  }
+
+  await stageB2Case(page, baseUrl, "+1 round resumes a peer but not a stopping Antigravity bot", async () => {
+    const stream = { channel_id: "ch-main", bot_id: "bot-research", mood: "working" };
+    const peer = { ...stream, bot_id: "bot-reviewer" };
+    await page.locator('.bots-item[data-bot-id="bot-reviewer"]').click();
+    await snapshot({ streams: [{ ...stream, stopping: true }] });
+    await page.evaluate((peer) => {
+      window.__TEST_STATE__.holdRound = true;
+      window.__TEST_STATE__.deltaListener({ ...peer, kind: "turn_cancelled", mood: "idle" });
+    }, peer);
+    await frames();
+    await page.locator("#btn-more-round").click();
+    await page.waitForFunction(() => !!window.__TEST_STATE__.releaseRound);
+    await page.evaluate(({ stream, peer }) => {
+      const tell = window.__TEST_STATE__.deltaListener;
+      tell({ ...peer, kind: "turn_streaming", live_text: "동료 응답" });
+      tell({ ...stream, kind: "turn_streaming", live_text: "늦은 응답" });
+    }, { stream, peer });
+    await frames();
+    const banner = page.locator("#live-stream-banner");
+    expect(await banner.locator(".bots-live-slot").count() === 1 && (await banner.textContent()).includes("동료 응답"),
+      "+1 round must show only the resumed peer, not the cancelled reply of the unselected bot");
+    await page.evaluate(() => window.__TEST_STATE__.releaseRound());
+  }, "&discussion&antigravity-chair");
+
   await stageB2Case(page, baseUrl, "Antigravity stays busy without a reply across focus and room changes until finish", async () => {
     const stream = { channel_id: "ch-main", bot_id: "bot-research", mood: "working" };
     const stopping = { channel_id: "ch-main", streams: [{ ...stream, stopping: true }], background_active: true };
@@ -7833,6 +7909,10 @@ async function main() {
         { id: "ch-design", display_name: "디자인 리뷰" },
       ];
     }
+    if (stageB2 && query.has("antigravity-chair")) {
+      const chair = state.bootstrap.registry.bots.find((bot) => bot.id === "bot-research");
+      if (chair) chair.binding.provider = "antigravity";
+    }
     if (stageB2 && query.has("discussion")) {
       // The discussion scene (1.1.202 slice 2): a room of three bots with a topic, a question each of them answered in
       // turn, the chair's conclusion card, and a room of one bot beside it.
@@ -7921,10 +8001,6 @@ async function main() {
       if (query.has("past")) {
         state.bootstrap.recent_page.messages = state.bootstrap.recent_page.messages.slice(0, 5);
         state.bootstrap.approvals = [];
-      }
-      if (query.has("antigravity-chair")) {
-        const chair = state.bootstrap.registry.bots.find((bot) => bot.id === "bot-research");
-        if (chair) chair.binding.provider = "antigravity";
       }
       state.bootstrap.queued_messages = [];
       state.bootstrap.pending_relays = [];
@@ -8806,6 +8882,7 @@ async function main() {
           // carried it ends as an error the window reads as a stop (`turn_cancelled`).
           case "bots_cancel_turn": {
             (state.cancelCalls ??= []).push({ ...args, hand });
+            if (state.holdCancel) await new Promise((resolve) => { state.releaseCancel = resolve; });
             const held = state.pendingSend ?? state.pendingPeer;
             if (!held) return false;
             const at = Date.now();

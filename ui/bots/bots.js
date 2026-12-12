@@ -2855,6 +2855,10 @@
   async function rehydrateActiveChannelSnapshot(channelId = state.activeChannelId) {
     if (!channelId) return;
     const request = { channelId, updatedBots: new Set() };
+    // A snapshot taken during Stop may still list the old turn or omit it before it finishes.
+    for (const botId of state.stopActions) {
+      if (matchesTurnChannel(botId, channelId)) request.updatedBots.add(botId);
+    }
     activeSnapshot = request;
     lastRehydrateAt = Date.now();
     const snap = await invokeCmd("bots_active_turns_snapshot", { channel_id: channelId }).catch(() => null);
@@ -4306,14 +4310,15 @@
       : null;
     state.stopActions.add(bot.id);
     state.stoppingBots.add(bot.id);
+    if (activeSnapshot?.channelId === channelId) activeSnapshot.updatedBots.add(bot.id);
     syncStopButton();
     try {
       if (await invokePerson("bots_cancel_turn", { channel_id: channelId, bot_id: bot.id }, ev)) {
-        if (activeSnapshot?.channelId === channelId) activeSnapshot = null;
         const note = runningAgy
           ? t("bots.delegationStopQueuedAntigravity", "남은 분담 턴을 취소했습니다. 실행 중인 {{bot}} 호출은 끝날 때까지 유지되며 응답은 저장하지 않습니다", { bot: runningAgy.name })
           : turnStoppedNote(bot);
         if (roomWide) {
+          if (activeSnapshot?.channelId === channelId) activeSnapshot = null;
           if (plan) state.stoppedPlans.set(channelId, plan.seq);
           if (matchesTurnChannel(bot.id, channelId)) state.stoppingBots.delete(bot.id);
           for (const member of [bot, ...roomMembers(channelId), ...activeTurnBotsInChannel(channelId)]) {
@@ -4423,7 +4428,8 @@
     if (!channelId) return;
     if (activeSnapshot?.channelId === channelId) activeSnapshot = null;
     state.stoppedPlans.delete(channelId);
-    if (deletedChannelIds.has(channelId)) {
+    const deleted = deletedChannelIds.has(channelId);
+    if (deleted) {
       state.activeDiscussionChannels.delete(channelId);
       for (const [botId, room] of state.turnChannels) {
         if (room !== channelId) continue;
@@ -4433,7 +4439,8 @@
     }
     const prefix = `${channelId}:`;
     for (const key of [...state.cancelledStreams]) {
-      if (key.startsWith(prefix)) state.cancelledStreams.delete(key);
+      if (!key.startsWith(prefix)) continue;
+      if (deleted || !state.stoppingBots.has(key.slice(prefix.length))) state.cancelledStreams.delete(key);
     }
   }
 
