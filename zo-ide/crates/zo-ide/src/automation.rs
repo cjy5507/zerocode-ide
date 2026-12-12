@@ -120,8 +120,49 @@ pub fn canonical_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, St
 
 #[cfg(test)]
 mod tests {
-    use super::Invocation;
+    use std::sync::Arc;
+
+    use runtime::BudgetExhausted;
+
+    use super::{Invocation, OutputSchema};
     use crate::session::stream::{tests::test_summary, TurnAborted};
+
+    const ALL_BUDGET_KINDS: [BudgetExhausted; 7] = [
+        BudgetExhausted::Iterations,
+        BudgetExhausted::Deadline,
+        BudgetExhausted::ToolCalls,
+        BudgetExhausted::OutputTokens,
+        BudgetExhausted::InputTokens,
+        BudgetExhausted::VerificationTreadmill,
+        BudgetExhausted::ToolRepetition,
+    ];
+
+    fn summary_with_budget(
+        iterations: usize,
+        turn_output_tokens: u32,
+        budget_exhausted: Option<BudgetExhausted>,
+    ) -> runtime::TurnSummary {
+        let mut summary = test_summary(turn_output_tokens);
+        summary.iterations = iterations;
+        summary.budget_exhausted = budget_exhausted;
+        summary
+    }
+
+    fn record_and_observe(
+        invocation: &mut Invocation,
+        summary: &runtime::TurnSummary,
+    ) -> Result<(), TurnAborted> {
+        let outcome = invocation.record(summary).map_err(TurnAborted::Failed);
+        invocation.observe_turn_outcome(outcome.as_ref().copied());
+        outcome
+    }
+
+    fn sample_output_schema() -> Arc<OutputSchema> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("schema.json");
+        std::fs::write(&path, r#"{"type":"object"}"#).expect("write schema");
+        Arc::new(OutputSchema::load(&path).expect("load schema"))
+    }
 
     #[test]
     fn user_cancel_leaves_failure_and_blocked_unchanged_unlike_real_failure() {
@@ -163,5 +204,160 @@ mod tests {
         invocation.observe_turn(&Ok(test_summary(2)));
         assert_eq!(invocation.failure, None);
         assert_eq!(invocation.blocked.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn unconstrained_budget_exhausted_allows_followup_and_clears_failure_after_success() {
+        for kind in ALL_BUDGET_KINDS {
+            let mut invocation = Invocation::default();
+            let expected = format!("runtime budget exhausted: {kind:?}");
+            let exhausted = summary_with_budget(2, 15, Some(kind));
+
+            let err = record_and_observe(&mut invocation, &exhausted)
+                .expect_err("budget exhaustion reports turn failure");
+            assert_eq!(err, TurnAborted::Failed(expected.clone()));
+            assert_eq!((invocation.used_turns, invocation.used_output_tokens), (2, 15));
+            assert_eq!(invocation.failure.as_deref(), Some(expected.as_str()));
+            assert_eq!(invocation.blocked, None);
+            assert!(
+                invocation.check_remaining().is_ok(),
+                "unconstrained conversation must allow next input after {kind:?}"
+            );
+
+            let followup = summary_with_budget(1, 5, None);
+            record_and_observe(&mut invocation, &followup).expect("follow-up turn succeeds");
+            assert_eq!((invocation.used_turns, invocation.used_output_tokens), (3, 20));
+            assert_eq!(invocation.failure, None);
+            assert_eq!(invocation.blocked, None);
+            assert!(invocation.check_remaining().is_ok());
+        }
+    }
+
+    #[test]
+    fn explicit_constraints_still_block_after_budget_exhausted() {
+        let schema = sample_output_schema();
+        for kind in ALL_BUDGET_KINDS {
+            let expected = format!("runtime budget exhausted: {kind:?}");
+            let exhausted = summary_with_budget(2, 15, Some(kind));
+            let cases = [
+                (
+                    "max_turns",
+                    Invocation {
+                        max_turns: Some(5),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "max_output_tokens",
+                    Invocation {
+                        max_output_tokens: Some(100),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "review",
+                    Invocation {
+                        review: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "schema",
+                    Invocation {
+                        schema: Some(Arc::clone(&schema)),
+                        ..Default::default()
+                    },
+                ),
+            ];
+            for (label, mut invocation) in cases {
+                let err = record_and_observe(&mut invocation, &exhausted)
+                    .expect_err("constrained invocation reports budget exhaustion");
+                assert_eq!(err, TurnAborted::Failed(expected.clone()), "{label} ({kind:?})");
+                assert_eq!(
+                    invocation.failure.as_deref(),
+                    Some(expected.as_str()),
+                    "{label} ({kind:?})"
+                );
+                assert_eq!(
+                    invocation.blocked.as_deref(),
+                    Some(expected.as_str()),
+                    "{label} ({kind:?})"
+                );
+                assert_eq!(
+                    invocation.check_remaining(),
+                    Err(expected.clone()),
+                    "{label} ({kind:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invocation_budget_limits_still_block_after_exceeding_max() {
+        let mut turn_limited = Invocation {
+            max_turns: Some(2),
+            ..Default::default()
+        };
+        let over_turns = summary_with_budget(3, 10, None);
+        let turn_err = record_and_observe(&mut turn_limited, &over_turns)
+            .expect_err("exceeding max_turns fails");
+        assert_eq!(
+            turn_err,
+            TurnAborted::Failed("invocation turn budget exhausted".to_string())
+        );
+        assert_eq!(
+            turn_limited.failure.as_deref(),
+            Some("invocation turn budget exhausted")
+        );
+        assert_eq!(
+            turn_limited.blocked.as_deref(),
+            Some("invocation turn budget exhausted")
+        );
+        assert_eq!(
+            turn_limited.check_remaining(),
+            Err("invocation turn budget exhausted".to_string())
+        );
+
+        let mut token_limited = Invocation {
+            max_output_tokens: Some(10),
+            ..Default::default()
+        };
+        let over_tokens = summary_with_budget(1, 15, None);
+        let token_err = record_and_observe(&mut token_limited, &over_tokens)
+            .expect_err("exceeding max_output_tokens fails");
+        assert_eq!(
+            token_err,
+            TurnAborted::Failed("invocation output-token budget exhausted".to_string())
+        );
+        assert_eq!(
+            token_limited.failure.as_deref(),
+            Some("invocation output-token budget exhausted")
+        );
+        assert_eq!(
+            token_limited.blocked.as_deref(),
+            Some("invocation output-token budget exhausted")
+        );
+        assert_eq!(
+            token_limited.check_remaining(),
+            Err("invocation output-token budget exhausted".to_string())
+        );
+    }
+
+    #[test]
+    fn already_blocked_unconstrained_invocation_stays_blocked_on_budget_exhausted() {
+        for kind in ALL_BUDGET_KINDS {
+            let mut invocation = Invocation {
+                blocked: Some("prior block".to_string()),
+                ..Default::default()
+            };
+            let expected = format!("runtime budget exhausted: {kind:?}");
+            let exhausted = summary_with_budget(1, 5, Some(kind));
+            let err = record_and_observe(&mut invocation, &exhausted)
+                .expect_err("budget exhaustion reports turn failure");
+            assert_eq!(err, TurnAborted::Failed(expected.clone()));
+            assert_eq!(invocation.failure.as_deref(), Some(expected.as_str()));
+            assert_eq!(invocation.blocked.as_deref(), Some("prior block"));
+            assert_eq!(invocation.check_remaining(), Err("prior block".to_string()));
+        }
     }
 }

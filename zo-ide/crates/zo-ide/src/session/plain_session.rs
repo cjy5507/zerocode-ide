@@ -1460,28 +1460,6 @@ impl PlainSession {
             .map(ConversationRuntime::agent_notification_inbox)
     }
 
-    /// 스트리밍 턴 하나. 블록은 `block_tx` 로 흘러가고, 권한 프롬프트는
-    /// `prompter` 가 답한다. Ctrl-C 는 호출자가 `user_cancel_requested` 를
-    /// 세우고 `hook_abort_signal.abort()` 를 부르는 것으로 전달한다.
-    pub(crate) async fn run_turn(
-        &mut self,
-        input: &str,
-        block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
-        prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
-        hook_abort_signal: HookAbortSignal,
-        user_cancel_requested: Arc<AtomicBool>,
-    ) -> Result<runtime::TurnSummary, String> {
-        self.run_turn_with_images(
-            input,
-            Vec::new(),
-            block_tx,
-            prompter,
-            hook_abort_signal,
-            user_cancel_requested,
-        )
-        .await
-    }
-
     pub(crate) async fn run_turn_outcome(
         &mut self,
         input: &str,
@@ -1519,26 +1497,6 @@ impl PlainSession {
             }).await;
         }
         Ok(())
-    }
-
-    /// 스트리밍 턴 하나를 이미지 첨부와 함께 실행한다. 이미지 쌍은 엔진의
-    /// `push_user_with_images` 입력과 같은 `(media_type, base64)` 모양이다.
-    pub(crate) async fn run_turn_with_images(
-        &mut self, input: &str, images: Vec<(String, String)>,
-        block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
-        prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
-        hook_abort_signal: HookAbortSignal, user_cancel_requested: Arc<AtomicBool>,
-    ) -> Result<runtime::TurnSummary, String> {
-        self.run_turn_with_images_outcome(
-            input,
-            images,
-            block_tx,
-            prompter,
-            hook_abort_signal,
-            user_cancel_requested,
-        )
-        .await
-        .map_err(|aborted| aborted.to_string())
     }
 
     pub(crate) async fn run_turn_with_images_outcome(
@@ -5136,8 +5094,57 @@ mod opening_tool_list_tests {
 }
 
 #[cfg(test)]
+impl PlainSession {
+    /// 스트리밍 턴 하나. 블록은 `block_tx` 로 흘러가고, 권한 프롬프트는
+    /// `prompter` 가 답한다. Ctrl-C 는 호출자가 `user_cancel_requested` 를
+    /// 세우고 `hook_abort_signal.abort()` 를 부르는 것으로 전달한다.
+    pub(crate) async fn run_turn(
+        &mut self,
+        input: &str,
+        block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
+        prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
+        hook_abort_signal: HookAbortSignal,
+        user_cancel_requested: Arc<AtomicBool>,
+    ) -> Result<runtime::TurnSummary, String> {
+        self.run_turn_with_images(
+            input,
+            Vec::new(),
+            block_tx,
+            prompter,
+            hook_abort_signal,
+            user_cancel_requested,
+        )
+        .await
+    }
+
+    /// 스트리밍 턴 하나를 이미지 첨부와 함께 실행한다. 이미지 쌍은 엔진의
+    /// `push_user_with_images` 입력과 같은 `(media_type, base64)` 모양이다.
+    pub(crate) async fn run_turn_with_images(
+        &mut self,
+        input: &str,
+        images: Vec<(String, String)>,
+        block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
+        prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
+        hook_abort_signal: HookAbortSignal,
+        user_cancel_requested: Arc<AtomicBool>,
+    ) -> Result<runtime::TurnSummary, String> {
+        self.run_turn_with_images_outcome(
+            input,
+            images,
+            block_tx,
+            prompter,
+            hook_abort_signal,
+            user_cancel_requested,
+        )
+        .await
+        .map_err(|aborted| aborted.to_string())
+    }
+}
+
+#[cfg(test)]
 mod turn_cancel_tests {
     use super::TurnAborted;
+    use crate::session::stream::tests::{test_runtime, test_summary};
     use runtime::HookAbortSignal;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -5154,7 +5161,7 @@ mod turn_cancel_tests {
     fn resolve_turn_drive_result_preserves_completed_and_real_failure_on_late_user_cancel() {
         let dir = tempfile::tempdir().expect("temp dir");
         let run_none = |signal: &HookAbortSignal, flag: &AtomicBool| {
-            let (mut rt, id) = super::stream::tests::test_runtime(dir.path(), signal);
+            let (mut rt, id) = test_runtime(dir.path(), signal);
             let outcome = super::resolve_turn_drive_result(&mut rt, None, signal, flag);
             let trace = runtime::turn_trace::read_session(dir.path(), &id)
                 .last()
@@ -5165,10 +5172,10 @@ mod turn_cancel_tests {
         let late_signal = HookAbortSignal::new();
         late_signal.abort();
         let late_flag = Arc::new(AtomicBool::new(true));
-        let (mut rt_ok, _) = super::stream::tests::test_runtime(dir.path(), &late_signal);
+        let (mut rt_ok, _) = test_runtime(dir.path(), &late_signal);
         let ok = super::resolve_turn_drive_result(
             &mut rt_ok,
-            Some(Ok(super::stream::tests::test_summary(7))),
+            Some(Ok(test_summary(7))),
             &late_signal,
             &late_flag,
         )
@@ -5184,7 +5191,7 @@ mod turn_cancel_tests {
         assert_eq!((invocation.used_turns, invocation.used_output_tokens), (1, 7));
         assert_eq!(invocation.failure, None);
 
-        let (mut rt_err, _) = super::stream::tests::test_runtime(dir.path(), &late_signal);
+        let (mut rt_err, _) = test_runtime(dir.path(), &late_signal);
         let real_err = super::resolve_turn_drive_result(
             &mut rt_err,
             Some(Err(TurnAborted::Failed("provider 500".to_string()))),
@@ -5197,8 +5204,7 @@ mod turn_cancel_tests {
         assert_eq!(invocation.failure.as_deref(), Some("provider 500"));
         assert_eq!(invocation.blocked.as_deref(), Some("provider 500"));
 
-        let (mut rt_stream_cancel, stream_cancel_id) =
-            super::stream::tests::test_runtime(dir.path(), &late_signal);
+        let (mut rt_stream_cancel, stream_cancel_id) = test_runtime(dir.path(), &late_signal);
         let stream_cancel = super::resolve_turn_drive_result(
             &mut rt_stream_cancel,
             Some(Err(TurnAborted::UserCancelled)),
@@ -5249,6 +5255,188 @@ mod turn_cancel_tests {
                 Err(TurnAborted::UserCancelled),
                 Some(runtime::TurnOutcome::Cancelled),
             )
+        );
+    }
+}
+
+#[cfg(test)]
+mod preflight_notice_tests {
+    use std::future::Future;
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    use runtime::permission::{
+        PermissionDecision, PermissionError, PermissionPrompter, PermissionRequest,
+    };
+    use runtime::{HookAbortSignal, PermissionMode};
+
+    use super::{
+        Autonomy, BuiltRuntime, PlainSession, SelectionScope, SendWords, SessionHandle,
+        TaskContinuity, TurnAborted,
+    };
+
+    struct DenyPrompter;
+
+    impl PermissionPrompter for DenyPrompter {
+        fn decide<'a>(
+            &'a self,
+            _request: PermissionRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<PermissionDecision, PermissionError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(PermissionDecision::Deny) })
+        }
+    }
+
+    struct ResetRuntimeCaches;
+
+    impl Drop for ResetRuntimeCaches {
+        fn drop(&mut self) {
+            crate::runtime_support::forget_cached_claude_auth();
+            runtime::model_home::forget_session();
+            api::managed_account::clear();
+        }
+    }
+
+    fn preflight_blocked_session(dir: &Path, blocked_reason: &str) -> PlainSession {
+        let session_state = core_types::Session::new();
+        let session_id = session_state.session_id.clone();
+        let transcript = dir.join(format!("{session_id}.jsonl"));
+        let tool_registry = tools::GlobalToolRegistry::builtin();
+        let client = crate::AnthropicRuntimeClient::new(
+            &session_id,
+            "claude-sonnet-4-6".to_string(),
+            false,
+            None,
+            tool_registry.clone(),
+            PermissionMode::ReadOnly,
+            None,
+            None,
+            None,
+        )
+        .expect("test runtime client");
+        let executor = crate::CliToolExecutor::new(None, None, tool_registry, None);
+        let mut conversation = runtime::ConversationRuntime::new(
+            session_state,
+            client,
+            executor,
+            runtime::PermissionPolicy::new(PermissionMode::ReadOnly),
+            vec!["test".to_string()],
+        );
+        conversation.set_workspace_cwd(dir.to_path_buf());
+        let tasks = Arc::new(runtime::task_registry::TaskRegistry::new_in_memory());
+        PlainSession {
+            _held_bash_output: tasks.held_bash_output_guard(),
+            invocation: crate::automation::Invocation {
+                blocked: Some(blocked_reason.to_string()),
+                ..Default::default()
+            },
+            selection_origins: ("test", "test"),
+            selection_scope: SelectionScope::NewSessions,
+            model_selection: crate::session::plan_execution::ModelSelection::Pinned,
+            cwd: dir.to_path_buf(),
+            model: "claude-sonnet-4-6".to_string(),
+            permission_mode: PermissionMode::ReadOnly,
+            named_permission_mode: Some(PermissionMode::ReadOnly),
+            allowed_tools: None,
+            launch_allowed_tools: None,
+            system_prompt: vec!["test".to_string()],
+            runtime: BuiltRuntime::new(
+                conversation,
+                plugins::PluginRegistry::default(),
+                None,
+                None,
+            ),
+            tasks,
+            handle: SessionHandle {
+                id: session_id.clone(),
+                path: transcript.clone(),
+            },
+            _ephemeral_root: None,
+            registry: tools::AgentRegistry::at_root_for_tests(&session_id, &dir.join("agents")),
+            effort: None,
+            mcp_config: None,
+            remote_mcp: None,
+            disable_spawn_family: false,
+            resumed: false,
+            autonomy: Autonomy::load(&transcript, None, false),
+            tool_cancel: runtime::ToolCancelSignal::new(),
+            agent_completion_receiver: None,
+            headless: true,
+            autonomy_notices: Vec::new(),
+            route_fact: crate::session::route_fact::channel(),
+            active_effort: tokio::sync::watch::channel(None).0,
+            continuity: TaskContinuity::default(),
+            send_words: SendWords::default(),
+            pending_scheduled_workflow: None,
+            last_scheduled_workflow_status: None,
+        }
+    }
+
+    #[test]
+    fn preflight_blocked_turn_clears_notice_mark_before_next_user_input() {
+        let _lock = crate::test_env_lock();
+        let home = crate::support::IsolatedHome::new();
+        let _userprofile = crate::support::EnvVarGuard::set(
+            "USERPROFILE",
+            home.zo_home.parent().and_then(Path::to_str),
+        );
+        let _keychain = crate::support::EnvVarGuard::set("ZO_DISABLE_KEYCHAIN", Some("1"));
+        let _ext_cred =
+            crate::support::EnvVarGuard::set("ZO_DISABLE_EXTERNAL_CREDENTIALS", Some("1"));
+        let _discovery =
+            crate::support::EnvVarGuard::set("ZO_DISABLE_MODEL_DISCOVERY", Some("1"));
+        let _api_key =
+            crate::support::EnvVarGuard::set("ANTHROPIC_API_KEY", Some("test-dummy-key"));
+        let _auth_token = crate::support::EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", None);
+        let _base_url = crate::support::EnvVarGuard::set("ANTHROPIC_BASE_URL", None);
+        let _custom = crate::support::EnvVarGuard::set("ZO_CUSTOM_PROVIDERS", None);
+        api::managed_account::clear();
+        api::invalidate_claude_code_keychain_cache();
+        crate::runtime_support::forget_cached_claude_auth();
+        let _reset = ResetRuntimeCaches;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut session = preflight_blocked_session(dir.path(), "prior invocation block");
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        session.mark_notice_turn();
+        assert!(session.notice_marked());
+        let (block_sender, _block_receiver) = tokio::sync::mpsc::channel(4);
+        let outcome = executor.block_on(session.run_turn_outcome(
+            "window notice",
+            block_sender,
+            Arc::new(DenyPrompter),
+            HookAbortSignal::new(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        assert_eq!(
+            outcome,
+            Err(TurnAborted::Failed("prior invocation block".to_string()))
+        );
+        assert!(
+            !session.notice_marked(),
+            "preflight check_remaining block must clear notice mark"
+        );
+
+        session.mark_notice_turn();
+        assert!(session.notice_marked());
+        let (legacy_sender, _legacy_receiver) = tokio::sync::mpsc::channel(4);
+        let legacy = executor.block_on(session.run_turn(
+            "window notice again",
+            legacy_sender,
+            Arc::new(DenyPrompter),
+            HookAbortSignal::new(),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        assert_eq!(legacy, Err("prior invocation block".to_string()));
+        assert!(
+            !session.notice_marked(),
+            "legacy test run_turn wrapper must also clear notice mark on preflight block"
         );
     }
 }
