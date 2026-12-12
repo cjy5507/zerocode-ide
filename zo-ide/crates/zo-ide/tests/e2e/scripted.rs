@@ -1910,7 +1910,7 @@ pub fn validate_tool_call_pairs(body: &Value) -> Result<Vec<String>, String> {
     while index < messages.len() {
         let message = &messages[index];
         let role = message["role"].as_str().unwrap_or("");
-        let blocks = message["content"].as_array().map_or(&[], Vec::as_slice);
+        let blocks: &[Value] = message["content"].as_array().map_or(&[], Vec::as_slice);
         if role == "assistant" {
             let mut use_ids = Vec::new();
             let mut seen_in_message = BTreeSet::new();
@@ -1944,7 +1944,7 @@ pub fn validate_tool_call_pairs(body: &Value) -> Result<Vec<String>, String> {
                         next["role"]
                     ));
                 }
-                let next_blocks = next["content"].as_array().map_or(&[], Vec::as_slice);
+                let next_blocks: &[Value] = next["content"].as_array().map_or(&[], Vec::as_slice);
                 let mut result_ids = Vec::new();
                 let mut seen_results = BTreeSet::new();
                 let mut saw_non_result = false;

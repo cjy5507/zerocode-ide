@@ -16959,7 +16959,7 @@ fn streaming_withdraw_protects_settled_tool_results_and_skips_noop_rewrite() {
     );
 
     let noop_sink = Arc::new(MemoryTelemetrySink::default());
-    let noop_tracer = SessionTracer::new("withdraw-noop", Arc::clone(&noop_sink));
+    let noop_tracer = SessionTracer::new("withdraw-noop", noop_sink.clone());
     let mut noop_rt = ConversationRuntime::new(
         settled_rt.session().clone(),
         NoopApiClient,
@@ -16994,7 +16994,7 @@ fn streaming_withdraw_persist_failure_preserves_warning_feedback_and_original_er
     let conflict_path = path.clone();
     let session = overflow_guard_long_session(MARKER).with_persistence_path(path.clone());
     let sink = Arc::new(MemoryTelemetrySink::default());
-    let tracer = SessionTracer::new("withdraw-persist-conflict", Arc::clone(&sink));
+    let tracer = SessionTracer::new("withdraw-persist-conflict", sink.clone());
     let calls = Arc::new(AtomicUsize::new(0));
     let mut runtime = preflight_async_runtime(
         session,
