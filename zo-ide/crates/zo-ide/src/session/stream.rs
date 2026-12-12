@@ -646,7 +646,7 @@ pub(crate) mod tests {
         sink: RenderSink,
     ) -> Result<runtime::TurnSummary, TurnAborted> {
         let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient { behavior });
-        let completed = drive_render_stream_with(
+        let completed = Box::pin(drive_render_stream_with(
             rt,
             client,
             "run".to_string(),
@@ -654,7 +654,7 @@ pub(crate) mod tests {
             "claude-sonnet-4-6",
             sink,
             Arc::new(DenyPrompter),
-        )
+        ))
         .await;
         let user_cancel_requested = std::sync::atomic::AtomicBool::new(false);
         crate::session::plain_session::resolve_turn_drive_result(
