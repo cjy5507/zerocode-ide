@@ -456,3 +456,22 @@ fn conversation_legacy_rewind_retires_the_same_message_anchors() {
     assert_eq!(preview["files_available"], false);
     assert_eq!(fs::read_to_string(file).unwrap(), "after", "the legacy conversation rewind keeps files");
 }
+
+#[test]
+fn preflight_blocked_turn_clears_notice_mark_before_next_user_input() {
+    if isolated_process("preflight_blocked_turn_clears_notice_mark_before_next_user_input") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::ReadOnly);
+    session.invocation.blocked = Some("prior invocation block".to_string());
+    session.mark_notice_turn();
+    assert!(session.notice_marked());
+    let err = executor.block_on(execute_scheduled(&mut session, "window notice")).unwrap_err();
+    assert_eq!(err, "prior invocation block");
+    assert!(!session.notice_marked(), "preflight check_remaining block must clear notice mark");
+    assert_eq!(session.invocation.blocked.as_deref(), Some("prior invocation block"));
+    assert_eq!(session.invocation.failure.as_deref(), Some("prior invocation block"));
+    assert!(executor.block_on(provider.captured_requests()).is_empty());
+}
