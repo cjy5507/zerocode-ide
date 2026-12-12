@@ -1542,34 +1542,18 @@
 
   /* ---- A room's delegation: the chair's plan, how each member stands, and the result card ---- */
 
-  /* The chair's first turn, when the work is to be split, holds a line `DELEGATE:` and under it one line per member:
-   * `<id>: <share>` or `<id>: SKIP <reason>`. This reads those lines for display (the backend decided that the reply
-   * was a plan, by the same grammar); the words around them are the chair's own and are shown with the card. */
-  function parseDelegationPlan(text) {
-    const lines = String(text ?? "").split("\n");
-    const head = lines.findIndex((line) => /^[\s\-*#>_`]*(?:\*\*|__)?DELEGATE(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?\s*$/i.test(line));
-    if (head < 0) return null;
-    const shares = [];
-    let end = lines.length;
-    for (let at = head + 1; at < lines.length; at += 1) {
-      const line = lines[at].trim();
-      if (!line) {
-        if (!shares.length) continue;
-        end = at;
-        break;
-      }
-      const entry = /^[\s\-*•]*(?:\d+[.)]\s*)?[@`*_]*([A-Za-z0-9_-]+)[`*_]*\s*[:：]\s*(.*)$/.exec(line);
-      if (!entry) return null;
-      const body = entry[2].replace(/^[*_`]+|[*_`]+$/g, "").trim();
-      const skip = /^skip(?![\p{L}\p{N}])[\s:：\-—()]*(.*?)[\s()]*$/iu.exec(body);
-      shares.push({ id: entry[1], skipped: Boolean(skip), text: skip ? skip[1] : body });
+  /* Only Rust reads the chair's words. Without a complete card, show the original message. */
+  function confirmedDelegationPlan(plan) {
+    if (typeof plan?.lead !== "string" || typeof plan.tail !== "string" || !Array.isArray(plan.shares)) return null;
+    const ids = new Set();
+    for (const share of plan.shares) {
+      if (typeof share?.id !== "string" || !share.id.trim() || typeof share.skipped !== "boolean" || typeof share.text !== "string") return null;
+      if (!share.skipped && !share.text.trim()) return null;
+      const id = share.id.toLowerCase();
+      if (ids.has(id)) return null;
+      ids.add(id);
     }
-    if (!shares.some((share) => !share.skipped)) return null;
-    return {
-      lead: lines.slice(0, head).join("\n").trim(),
-      tail: lines.slice(end).join("\n").trim(),
-      shares,
-    };
+    return plan.shares.some((share) => !share.skipped) ? plan : null;
   }
 
   /* The plan at the end of the room that has no result card yet and no message of the person's after it: the
@@ -1588,28 +1572,31 @@
    * person's, still to come, or — when nothing runs any more — stopped. Nothing here is kept: it is read again from the
    * room's lines whenever a row is drawn. */
   function delegationView(planMsg) {
-    const plan = parseDelegationPlan(planMsg.text);
+    const plan = confirmedDelegationPlan(planMsg.delegation_plan);
     if (!plan) return null;
     const channelId = planMsg.channel_id ?? state.activeChannelId;
-    const replies = [];
+    const replies = new Map();
     let result = null;
     for (let at = indexOfMessage(planMsg) + 1; at > 0 && at < state.messages.length; at += 1) {
       const line = state.messages[at];
       if (line.kind === "human") break;
       if (line.reply_to_seq !== planMsg.seq) continue;
       if (line.kind === "delegation_result") result = line;
-      else replies.push(line);
+      else replies.set(line.sender_id, line);
     }
-    const bots = plan.shares.map((share) => state.registry.bots.find((bot) => bot.id.toLowerCase() === share.id.toLowerCase()));
+    const bots = new Map(state.registry.bots.map((bot) => [bot.id.toLowerCase(), bot]));
+    const memberBot = (share) => bots.get(share.id.toLowerCase());
     const turnOn = (bot) => isBotRunningInChannel(bot, channelId);
-    const live = !result && (isChannelLocked(channelId) || bots.some(turnOn));
-    const members = plan.shares.map((share, at) => {
-      const bot = bots[at];
+    const live = !result && (isChannelLocked(channelId) || plan.shares.some((share) => turnOn(memberBot(share))));
+    const members = plan.shares.map((share) => {
+      const bot = memberBot(share);
       const base = { ...share, bot, name: bot?.name ?? share.id };
       if (share.skipped) return { ...base, state: "skipped" };
-      const reply = replies.find((line) => line.sender_id === bot?.id);
+      const reply = replies.get(bot?.id ?? share.id);
       if (reply) {
-        return { ...base, state: reply.kind === "turn_failed" ? "failed" : reply.kind === "bot" ? "done" : "waiting_person" };
+        const done = reply.kind === "bot" || reply.kind === "peer_relay";
+        const waiting = reply.kind === "delegation_waiting" || reply.kind === "system_handoff";
+        return { ...base, state: done ? "done" : waiting ? "waiting_person" : "failed" };
       }
       if (bot && state.approvals.some((card) => card.status === "pending" && card.bot_id === bot.id && card.channel_id === channelId)) {
         return { ...base, state: "waiting_person" };

@@ -1218,6 +1218,20 @@ fn clean_share(text: &str) -> String {
     format!("{}…", kept.trim_end())
 }
 
+#[derive(Serialize)]
+pub(super) struct DelegationPlanView<'a> {
+    lead: &'a str,
+    tail: &'a str,
+    shares: Vec<ShareView>,
+}
+
+#[derive(Serialize)]
+struct ShareView {
+    id: String,
+    skipped: bool,
+    text: String,
+}
+
 /// Reads the plan the chair's first turn wrote: a line `DELEGATE:` and under it
 /// one line per member, `<bot_id>: <share>` or `<bot_id>: SKIP <reason>`, the
 /// block ending at the first blank line after it.
@@ -1230,58 +1244,92 @@ fn clean_share(text: &str) -> String {
 /// with a blank line, and reads the same way.
 #[must_use]
 pub fn parse_delegation_plan(reply: &str, member_ids: &[String]) -> Option<DelegationPlan> {
-    let mut lines = reply.lines();
+    let view = delegation_plan_view(reply, Some(member_ids))?;
+    let shares = view
+        .shares
+        .into_iter()
+        .map(|line| {
+            if line.skipped {
+                PlannedShare::Skipped {
+                    bot_id: line.id,
+                    reason: line.text,
+                }
+            } else {
+                PlannedShare::Assigned {
+                    bot_id: line.id,
+                    share: line.text,
+                }
+            }
+        })
+        .collect();
+    Some(DelegationPlan { shares })
+}
+
+/// Only an already confirmed transcript entry can be read without the original roster.
+pub(super) fn delegation_plan_view<'a>(
+    reply: &'a str,
+    member_ids: Option<&[String]>,
+) -> Option<DelegationPlanView<'a>> {
+    // Retain byte boundaries, including the opening fence when it ends the plan.
+    let mut offset = 0;
+    let mut lines = reply.split_inclusive('\n').map(|line| {
+        let start = offset;
+        offset += line.len();
+        (start, line)
+    });
     let mut fence = None;
-    lines.find(|line| {
+    let (header, _) = lines.find(|(_, line)| {
         !advance_code_fence(&mut fence, line)
             && after_label(line, "DELEGATE").is_some_and(str::is_empty)
     })?;
-    let mut shares: Vec<PlannedShare> = Vec::new();
-    for line in lines.by_ref() {
-        if advance_code_fence(&mut fence, line) {
-            if shares.is_empty() {
-                return None;
-            }
-            break;
-        }
+    let mut shares: Vec<ShareView> = Vec::new();
+    let mut end = reply.len();
+    for (start, line) in lines.by_ref() {
         let line = line.trim();
-        if line.is_empty() {
-            if shares.is_empty() {
-                continue;
-            }
+        if line.is_empty() && shares.is_empty() {
+            continue;
+        }
+        if line.is_empty() || advance_code_fence(&mut fence, line) {
+            end = start;
             break;
         }
         let (id, body) = plan_entry(line)?;
-        let bot_id = member_ids
-            .iter()
-            .find(|member| member.eq_ignore_ascii_case(id))?;
-        if shares.iter().any(|seen| seen.bot_id() == bot_id) {
+        let id = if let Some(members) = member_ids {
+            members
+                .iter()
+                .find(|member| member.eq_ignore_ascii_case(id))?
+                .clone()
+        } else {
+            let id = id.to_ascii_lowercase();
+            super::model::validate_bot_id(&id).ok()?;
+            id
+        };
+        if body.is_empty() || shares.iter().any(|seen| seen.id == id) {
             return None;
         }
-        let planned = match skip_reason(body) {
-            Some(reason) => PlannedShare::Skipped {
-                bot_id: bot_id.clone(),
-                reason: clean_share(reason),
-            },
-            None if body.is_empty() => return None,
-            None => PlannedShare::Assigned {
-                bot_id: bot_id.clone(),
-                share: clean_share(body),
-            },
-        };
-        shares.push(planned);
+        let reason = skip_reason(body);
+        shares.push(ShareView {
+            id,
+            skipped: reason.is_some(),
+            text: clean_share(reason.unwrap_or(body)),
+        });
     }
-    let split_in_two = lines.any(|line| {
+    let split_in_two = lines.any(|(_, line)| {
         !advance_code_fence(&mut fence, line)
             && plan_entry(line.trim()).is_some_and(|(id, _)| {
-                member_ids
-                    .iter()
-                    .any(|member| member.eq_ignore_ascii_case(id))
+                if let Some(members) = member_ids {
+                    members.iter().any(|member| member.eq_ignore_ascii_case(id))
+                } else {
+                    shares.iter().any(|share| share.id.eq_ignore_ascii_case(id))
+                }
             })
     });
-    let plan = DelegationPlan { shares };
-    let has_work = plan.assigned().next().is_some();
-    (has_work && !split_in_two).then_some(plan)
+    let has_work = shares.iter().any(|share| !share.skipped);
+    (has_work && !split_in_two).then_some(DelegationPlanView {
+        lead: reply[..header].trim(),
+        tail: reply[end..].trim(),
+        shares,
+    })
 }
 
 /// Where one member's share stands, in the four words the room keeps it by.

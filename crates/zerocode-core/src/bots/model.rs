@@ -421,8 +421,7 @@ pub enum ChannelMessageKind {
     /// lines `relay::CONCLUSION_DIRECTIVE` asks for.
     DiscussionConclusion,
     /// The chair's first turn of a delegation: the plan that hands each member
-    /// a share, written as the `DELEGATE:` lines the window reads into the
-    /// delegation card.
+    /// a share, written as the `DELEGATE:` lines behind the delegation card.
     DelegationPlan,
     /// A member's answer to its share whose turn went on to ask the person for
     /// something that was not granted: the words stand, and the member is
@@ -732,6 +731,30 @@ pub struct ChannelMessage {
     pub metrics: Option<BotTurnMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<BotMessageAttachmentMeta>>,
+}
+
+impl ChannelMessage {
+    /// Adds the card for a confirmed plan at transport time only. The transcript
+    /// keeps the original words, even after members have left the room.
+    #[must_use]
+    pub fn for_window(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        struct WindowMessage<'a> {
+            #[serde(flatten)]
+            message: &'a ChannelMessage,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            delegation_plan: Option<super::relay::DelegationPlanView<'a>>,
+        }
+
+        WindowMessage {
+            message: self,
+            delegation_plan: if self.kind == ChannelMessageKind::DelegationPlan {
+                super::relay::delegation_plan_view(&self.text, None)
+            } else {
+                None
+            },
+        }
+    }
 }
 
 /// Normalizes reported `input_tokens` into uncached input tokens for offline pricing.
@@ -1245,6 +1268,61 @@ mod tests {
             BotTurnErrorKind::classify("exit code 1", false),
             BotTurnErrorKind::ExecutionFailed
         );
+    }
+
+    #[test]
+    fn old_confirmed_plan_shows_the_executed_shares_only_on_the_wire() {
+        let lead = "Example:\n```\nDELEGATE:\nbot-a: example only\n\n```";
+        let tail = "~~~\nbot-a: another example\n~~~";
+        let text = format!(
+            "{lead}\n\n`DELEGATE:`\n1. @BOT-B：real\twork\n2) `bot-gone`: SKIP — (busy)\n{tail}"
+        );
+        let old = serde_json::json!({
+            "seq": 7, "channel_id": "room-1", "sender_id": "chair", "kind": "delegation_plan",
+            "text": text, "reply_to_seq": 6, "created_at_ms": 123456,
+        });
+        let message: ChannelMessage = serde_json::from_value(old.clone()).expect("old transcript");
+        assert_eq!(serde_json::to_value(&message).unwrap(), old, "disk format");
+        let mut expected = old;
+        expected["delegation_plan"] = serde_json::json!({
+            "lead": lead, "tail": tail,
+            "shares": [
+                { "id": "bot-b", "skipped": false, "text": "real work" },
+                { "id": "bot-gone", "skipped": true, "text": "busy" },
+            ],
+        });
+        let wire = serde_json::to_value(message.for_window()).expect("window message");
+        assert_eq!(wire, expected, "raw text and metadata survive transport");
+
+        let members = ["bot-a".into(), "bot-b".into(), "bot-gone".into()];
+        let plan = crate::bots::parse_delegation_plan(&text, &members).expect("original room");
+        assert_eq!(
+            plan.assigned().collect::<Vec<_>>(),
+            [("bot-b", "real work")]
+        );
+        assert!(crate::bots::parse_delegation_plan(&text, &members[..2]).is_none());
+    }
+
+    #[test]
+    fn ordinary_messages_and_unreadable_plans_keep_only_the_original_words() {
+        for (kind, text) in [
+            ("bot", "DELEGATE:\nbot-a: work"),
+            ("human", "DELEGATE:\nbot-a: work"),
+            ("delegation_plan", "~~~\nDELEGATE:\nbot-a: example\n~~~"),
+            ("delegation_plan", "DELEGATE:\nbot-a: work\nBOT-A: skip"),
+            ("delegation_plan", "DELEGATE:\nbot-a: work\n\nBOT-A: again"),
+            ("delegation_plan", "DELEGATE:\nbot-a: SKIP"),
+            ("delegation_plan", "DELEGATE:\nbad id: work"),
+        ] {
+            let message: ChannelMessage = serde_json::from_value(serde_json::json!({
+                "seq": 1, "channel_id": "room-1", "sender_id": "chair", "kind": kind,
+                "text": text, "created_at_ms": 123456,
+            }))
+            .unwrap();
+            let wire = serde_json::to_value(message.for_window()).unwrap();
+            assert!(wire.get("delegation_plan").is_none(), "{kind}: {text}");
+            assert_eq!(wire["text"], text);
+        }
     }
 
     #[test]
