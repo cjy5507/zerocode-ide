@@ -22217,7 +22217,8 @@ function detachedWorktreeAgents(path) {
   for (const [term, worktree] of detachedAgents) {
     if (worktree !== path) continue;
     const agent = paneSessions.get(term)?.agent ?? paneAgents.get(term) ?? null;
-    rows.push({ term, agent });
+    const name = agent ? agentName(agent) : t("board.agent", "에이전트");
+    rows.push({ term, agent, name });
   }
   return rows;
 }
@@ -22242,12 +22243,11 @@ function paintDetachedStagePlaceholder(rows) {
   doors.className = "stage-agent-doors";
   const worktree = activeWorktreePath;
   for (const row of rows) {
-    const name = row.agent ? agentName(row.agent) : t("board.agent", "에이전트");
     const door = document.createElement("button");
     setStageButtonAction(door, `agent-${row.term}`);
     door.className = "stage-door";
     door.dataset.stageAgent = String(row.term);
-    door.textContent = t("stage.openAgent", "{{agent}} 열기", { agent: name });
+    door.textContent = t("stage.openAgent", "{{agent}} 열기", { agent: row.name });
     door.addEventListener("click", () => {
       void focusAgentPane(worktree, null, row.term, row.agent);
     });
@@ -22255,6 +22255,8 @@ function paintDetachedStagePlaceholder(rows) {
   }
   placeholder.append(message, doors);
 }
+
+let stageButtonState = null;
 
 /* What the empty stage says, which is one of three things.
  *
@@ -22270,21 +22272,33 @@ function paintStagePlaceholder() {
   const active = document.activeElement;
   const action = placeholder.contains(active) ? active.dataset.stageAction : null;
   const detached = detachedWorktreeAgents(activeWorktreePath);
+  // Space clicks on keyup. Even restoring focus to an identical replacement
+  // loses the press. Keep the focused controls while their labels and click
+  // targets (including the checkout captured by the agent buttons) match.
+  const keepButtons = (...content) => {
+    const next = JSON.stringify([activeWorktreePath, activeLocaleCode(), ...content]);
+    const keep = action && stageButtonState === next;
+    stageButtonState = next;
+    return keep;
+  };
   // 프로젝트가 하나도 없으면 이 화면이 할 말은 터미널이 아니다. Orca의
   // Landing이 리포 개수로 갈리는 그 자리이고(0개면 "프로젝트를 추가하면
   // 시작합니다", 1개 이상이면 사이드바에서 고르라는 안내), 여기서는 그
   // 갈림을 이 창이 이미 가진 빈-무대 자리에 얹었다 — 빈 화면을 하나 더 만들면
   // 둘 중 어느 것이 뜰지 아무도 모르는 상태가 생긴다. */
   if (projectsRead && !projects.length) {
+    if (keepButtons("add-project")) return;
     paintStageLanding();
   } else if (stageError !== null) {
     // As text, and with the key off: this is what a server sent back, it is
     // not one of this window's sentences, and nothing translates it. No door
     // under it either — a window reporting that the last attempt failed is not
     // a window that should be offering the same attempt as its main gesture.
+    stageButtonState = null;
     delete placeholder.dataset.i18nHtml;
     placeholder.textContent = stageError;
   } else if (detached.length > 0) {
+    if (keepButtons("agents", detached)) return;
     paintDetachedStagePlaceholder(detached);
   } else if (zoAvailable) {
     // Re-keyed AND redrawn. `applyLocale` has already swept the document by
@@ -22293,6 +22307,7 @@ function paintStagePlaceholder() {
     // which is exactly what a window whose language changed before
     // `boot_report` landed would have shown, permanently.
     const hint = optionalShortcutLabel("terminal.newTab");
+    if (keepButtons("open-terminal", hint)) return;
     if (hint === null) {
       // Nothing opens a terminal from the keyboard right now, so the sentence
       // that tells you which key to press is the wrong sentence — the tab
@@ -22311,6 +22326,7 @@ function paintStagePlaceholder() {
       seatStageDoor();
     }
   } else {
+    if (keepButtons("no-zo")) return;
     delete placeholder.dataset.i18nHtml;
     placeholder.innerHTML = t("stage.noZo", "<code>zo</code>를 PATH에서 찾지 못했습니다 — 레인 없이 계속 쓸 수 있고, 설치하면 여기에서 바로 세션이 열립니다.");
     seatStageDoor();

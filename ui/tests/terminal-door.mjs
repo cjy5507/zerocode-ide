@@ -1,15 +1,48 @@
+import { standImeHands } from "./ime-stage-switch.mjs";
+
 // Simulate a native terminal open that takes longer than the former 800 ms nap.
 const TERMINAL_OPEN_DELAY_MS = 1200;
 const TERMINAL_OPEN_TIMEOUT_MS = 5000;
 
-const STAGE_PRESSES = [{ key: "Enter" }, { key: "Space" }, { key: "Enter", refresh: true }];
+const STAGE_PRESSES = [
+  { key: "Enter" }, { key: "Space" }, { key: "Enter", refresh: true }, { key: "Space", refresh: true },
+];
 
-async function pressStageButton(page, selector, { key, refresh }) {
-  await page.locator(`#placeholder ${selector}`).focus();
-  if (refresh) await page.evaluate(() => refreshWorktrees());
+async function pressButton(page, selector, { key, refresh }) {
+  await page.locator(selector).focus();
   // A locator press would refocus the replacement and hide a lost focus.
-  await page.keyboard.press(key);
-  return refresh ? `${key} after a refresh` : key;
+  if (refresh && key === "Enter") await page.evaluate(() => refreshWorktrees());
+  const at = await page.evaluate(() => performance.now());
+  if (refresh && key === "Space") {
+    // The browser clicks on keyup only if the original button is still there.
+    await page.keyboard.down(key);
+    await page.evaluate(() => refreshWorktrees());
+    await page.keyboard.up(key);
+  } else {
+    await page.keyboard.press(key);
+  }
+  const label = key === "Space" ? "Space held across a refresh" : "Enter after a refresh";
+  return { at, label: refresh ? label : key };
+}
+
+async function checkImmediateKorean(page, ok, label, at, expectedTerm) {
+  const seen = await page.evaluate((at) => {
+    const { sink, rec, fire, syllable, toasts } = window.__IME_HANDS__;
+    const tab = currentTab();
+    const term = tab?.kind === "term" ? activePaneOf(tab) : null;
+    const from = rec.texts.length;
+    // Never give the sink focus here. The button must have done so itself.
+    const focused = document.activeElement === sink;
+    if (focused) {
+      for (const [kind, data] of syllable("ㅎ", "한", ["ㅏ", "ㄴ"])) fire(kind, data);
+    }
+    const unsent = toasts(t("term.typingNotSent", "화면이 바뀌어 친 글자를 보내지 않았습니다"));
+    return { term, focused, ms: performance.now() - at, texts: rec.texts.slice(from), unsent };
+  }, at);
+  ok(`${label} delivers the first Korean syllable to the focused terminal within one second`,
+    seen.focused && seen.ms < 1000 && seen.term != null && (expectedTerm === undefined || seen.term === expectedTerm) &&
+    seen.texts.length === 1 && seen.texts[0].term === seen.term && seen.texts[0].text === "한" && !seen.unsent,
+    JSON.stringify(seen));
 }
 
 /* The new-terminal door opens a TAB, not a second pane in the tab in front.
@@ -38,7 +71,7 @@ export async function testTerminalDoor(browser, origin, standBackend, ok) {
     window.__OPENED__ = 0;
     window.__TAURI__.core.invoke = (name, args) => {
       if (name === "open_term_tab") window.__OPENED__ += 1;
-      if (name === "open_term_tab") {
+      if (name === "open_term_tab" && !window.__FAST_OPEN__) {
         return new Promise((resolve) => setTimeout(resolve, openDelayMs)).then(() => base(name, args));
       }
       return base(name, args);
@@ -88,6 +121,9 @@ export async function testTerminalDoor(browser, origin, standBackend, ok) {
       && opened.every((step) => step.after.panes.every((count) => count === 1)),
     shown,
   );
+  // The slow-open fixture above would outlast the one-second typing run.
+  await page.evaluate(() => { window.__FAST_OPEN__ = true; });
+  await page.evaluate(standImeHands, { paceMs: 0 });
   // A scripted click would miss the key sink taking focus before the button activates.
   for (const press of STAGE_PRESSES) {
     const opening = await page.evaluate(() => {
@@ -95,7 +131,7 @@ export async function testTerminalDoor(browser, origin, standBackend, ok) {
       flushAgentPaint();
       return window.__OPENED__;
     });
-    const key = await pressStageButton(page, ".stage-door", press);
+    const { label: key, at } = await pressButton(page, "#placeholder .stage-door", press);
     const count = (await page.evaluate(() => window.__OPENED__)) - opening;
     if (count > 0) await page.waitForFunction(() => tabs.length > 0, null, { timeout: TERMINAL_OPEN_TIMEOUT_MS });
     const seen = await page.evaluate(() => ({
@@ -104,53 +140,74 @@ export async function testTerminalDoor(browser, origin, standBackend, ok) {
     ok(`${key} on the empty stage button opens one terminal and hides the placeholder`,
       count === 1 && seen.tabs.length === 1 && seen.tabs[0] === "term" && seen.hidden,
       JSON.stringify({ count, ...seen }));
+    if (!press.refresh) await checkImmediateKorean(page, ok, `${key} on Open Terminal`, at);
   }
-  await testEmptyStageButtons(page, ok);
+  await testAgentButtons(page, ok);
+  await testAddProject(page, ok);
   ok("the terminal doors raise no script errors", faults.length === 0, faults.join("\n"));
   await page.close();
   await testTerminalBesideBrowser(browser, origin, standBackend, ok);
   await testTreeTerminal(browser, origin, standBackend, ok);
 }
 
-async function testEmptyStageButtons(page, ok) {
+async function testAgentButtons(page, ok) {
   // Focus the second agent so restoring focus to the first button fails the test.
   for (const press of STAGE_PRESSES) {
     await page.evaluate(() => {
       for (const tab of [...tabs]) dropTab(tab.id);
+      // Settle the previous tab's card paint before introducing live agents.
+      flushAgentPaint();
       for (const term of [13503, 13504]) {
         paneAgents.set(term, "codex");
         detachedAgents.set(term, activeWorktreePath);
       }
-      // Closing the previous tab queued a card paint that can refresh the project list.
-      flushAgentPaint();
       updateStage();
     });
-    const key = await pressStageButton(page, '[data-stage-agent="13504"]', press);
+    const { label: key, at } = await pressButton(page, '#placeholder [data-stage-agent="13504"]', press);
     const seen = await page.evaluate(() => ({
       active: currentTab()?.id ?? null, detached: detachedAgents.has(13504),
       hidden: placeholder.hidden, focus: document.activeElement.id,
     }));
     ok(`${key} on the detached agent button restores its tab`,
       seen.active === "term:13504" && !seen.detached && seen.hidden, JSON.stringify(seen));
+    if (!press.refresh) await checkImmediateKorean(page, ok, `${key} on the detached agent`, at, 13504);
   }
 
-  const keptFocus = await page.evaluate(async () => {
-    for (const tab of [...tabs]) dropTab(tab.id);
-    flushAgentPaint();
-    keySink.focus();
-    window.__ANSWER__.project_catalog = () => [];
+  // The sidebar already owned the keyboard before the stage buttons did.
+  await page.evaluate(async () => {
+    closedProjects.delete(activeProjectPath);
     await refreshWorktrees();
-    return document.activeElement === keySink;
   });
-  ok("a stage refresh leaves focus outside the placeholder alone", keptFocus);
+  const { at } = await pressButton(page, '.wt-agents .wt-agent[data-term="13503"]', { key: "Enter" });
+  await checkImmediateKorean(page, ok, "Enter on the sidebar agent", at, 13503);
+}
+
+async function testAddProject(page, ok) {
+  await page.evaluate(() => {
+    const root = activeProjectPath;
+    window.__ANSWER__.choose_paths = () => [root];
+    window.__ANSWER__.open_project = ({ path }) => {
+      delete window.__ANSWER__.project_catalog;
+      return path;
+    };
+  });
   for (const press of STAGE_PRESSES) {
-    const before = await page.evaluate(() => window.__COUNTS__.choose_paths ?? 0);
-    const key = await pressStageButton(page, ".landing-doors button:enabled", press);
+    const before = await page.evaluate(async () => {
+      for (const tab of [...tabs]) dropTab(tab.id);
+      flushAgentPaint();
+      keySink.focus();
+      window.__ANSWER__.project_catalog = () => [];
+      await refreshWorktrees();
+      return { keptFocus: document.activeElement === keySink, requests: window.__COUNTS__.choose_paths ?? 0 };
+    });
+    const { label: key, at } = await pressButton(page, "#placeholder .landing-doors button:enabled", press);
+    ok(`a stage refresh before ${key} leaves focus outside the placeholder alone`, before.keptFocus);
     const seen = await page.evaluate(async (before) => {
       await switchingProject;
       return { requests: (window.__COUNTS__.choose_paths ?? 0) - before, focus: document.activeElement.id };
-    }, before);
+    }, before.requests);
     ok(`${key} on Add Project requests the folder picker once`, seen.requests === 1, JSON.stringify(seen));
+    if (!press.refresh) await checkImmediateKorean(page, ok, `${key} on Add Project`, at);
   }
 }
 
