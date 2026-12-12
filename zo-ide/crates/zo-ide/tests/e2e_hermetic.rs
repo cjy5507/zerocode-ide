@@ -14823,3 +14823,185 @@ async fn e2e_plain_shared_pipe_keeps_reading_after_mid_turn_ignored_exit() {
         String::from_utf8_lossy(&unread)
     );
 }
+
+/// Closing TTY input while an `AllowOnce`-capable approval is parked must deny
+/// that approval rather than auto-approving it, and a later `AskUserQuestion`
+/// arriving after the TTY closed must dismiss without hanging the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_denies_parked_approval_and_dismisses_late_question() {
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch tty-eof-should-not-run.txt && printf should-not-run"
+    });
+    let question = serde_json::json!({ "questions": [
+        { "question": "Pick an option after TTY closed?", "header": "Closed", "options": [
+            { "label": "alpha", "description": "First option." },
+            { "label": "beta", "description": "Second option." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call), ("AskUserQuestion", question)],
+        "Closed TTY turn finished.",
+    )
+    .await
+    .expect("start scripted closed-tty provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Run bash then ask\r").expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let _choices = run.wait_for_after(" — [", parked, TEST_TIMEOUT);
+
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY must not hang on parked approval or late question:\n{shown}"
+    );
+    assert!(
+        !layout.cwd.join("tty-eof-should-not-run.txt").exists(),
+        "TTY EOF must deny parked AllowOnce approval rather than executing bash:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never emit unattended approval:\n{shown}"
+    );
+    assert!(
+        shown.contains("Closed TTY turn finished."),
+        "turn must complete after denying parked approval and dismissing late question:\n{shown}"
+    );
+    assert_eq!(
+        service.request_bodies().await.len(),
+        3,
+        "expected bash request, late question request, and final response"
+    );
+}
+
+/// Closing TTY input while a question is parked must dismiss the question and
+/// deny a later `AllowOnce`-capable approval without parking or executing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_dismisses_parked_question_and_denies_late_approval() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Pick before TTY closes?", "header": "First", "options": [
+            { "label": "one", "description": "Option one." },
+            { "label": "two", "description": "Option two." }
+        ]}
+    ]});
+    let bash_call = serde_json::json!({
+        "command": "touch late-tty-should-not-run.txt && printf late-should-not-run"
+    });
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question), ("bash", bash_call)],
+        "Late approval denied cleanly.",
+    )
+    .await
+    .expect("start scripted late-approval provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask then run bash\r").expect("send initial prompt");
+    let _asked = run.wait_for_after("[1]-[2] or free text", initial_idle, TEST_TIMEOUT);
+
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY must not hang on a late AllowOnce approval:\n{shown}"
+    );
+    assert!(
+        !layout.cwd.join("late-tty-should-not-run.txt").exists(),
+        "late bash approval after TTY closed must be denied, not executed:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never auto-approve late tools:\n{shown}"
+    );
+    assert!(
+        shown.contains("Late approval denied cleanly."),
+        "turn must complete after dismissing question and denying late approval:\n{shown}"
+    );
+    assert_eq!(
+        service.request_bodies().await.len(),
+        3,
+        "expected question request, late bash request, and final response"
+    );
+}
+
+/// Non-TTY pipe runs keep the existing unattended policy: dismiss questions
+/// and approve `AllowOnce`-capable calls once under `workspace-write`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_pipe_keeps_unattended_approval_and_question_dismissal() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Pipe question?", "header": "Pipe", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let bash_call = serde_json::json!({
+        "command": "touch pipe-approved.txt && printf pipe-ran"
+    });
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question), ("bash", bash_call)],
+        "Pipe policy kept.",
+    )
+    .await
+    .expect("start scripted pipe provider");
+
+    let output = run_pipe(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+        b"Ask then run bash\n/exit\n",
+    )
+    .expect("run plain pipe");
+    let screen = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "pipe run must succeed:\n{screen}");
+    assert!(
+        layout.cwd.join("pipe-approved.txt").exists(),
+        "non-TTY pipe under workspace-write must still approve once and run bash:\n{screen}"
+    );
+    assert!(
+        screen.contains("unattended: a question had nobody to answer it"),
+        "non-TTY pipe must still note dismissed question:\n{screen}"
+    );
+    let approved_note = format!(
+        "unattended: {} approved once",
+        core_types::tool_names::CoreTool::Bash.wire()
+    );
+    assert!(
+        screen.contains(&approved_note),
+        "non-TTY pipe must still emit unattended allow-once note:\n{screen}"
+    );
+    assert!(
+        screen.contains("Pipe policy kept."),
+        "non-TTY pipe must finish the turn cleanly:\n{screen}"
+    );
+}

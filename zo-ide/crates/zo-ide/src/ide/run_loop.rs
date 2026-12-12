@@ -80,8 +80,8 @@ impl Drop for PasteModeGuard {
 struct CtrlC {
     #[cfg(unix)]
     signal: Option<tokio::signal::unix::Signal>,
-    #[cfg(not(unix))]
-    pending: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>,
+    #[cfg(windows)]
+    signal: Option<tokio::signal::windows::CtrlC>,
 }
 
 impl CtrlC {
@@ -89,13 +89,21 @@ impl CtrlC {
         Self {
             #[cfg(unix)]
             signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
-            #[cfg(not(unix))]
-            pending: Box::pin(tokio::signal::ctrl_c()),
+            #[cfg(windows)]
+            signal: tokio::signal::windows::ctrl_c().ok(),
+        }
+    }
+
+    #[cfg(test)]
+    const fn disabled() -> Self {
+        Self {
+            #[cfg(any(unix, windows))]
+            signal: None,
         }
     }
 
     async fn wait(&mut self) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             if let Some(signal) = self.signal.as_mut() {
                 if signal.recv().await.is_some() {
@@ -103,16 +111,36 @@ impl CtrlC {
                 }
                 self.signal = None;
             }
-            std::future::pending::<()>().await;
         }
-        #[cfg(not(unix))]
-        {
-            if self.pending.as_mut().await.is_ok() {
-                self.pending = Box::pin(tokio::signal::ctrl_c());
-            } else {
-                std::future::pending::<()>().await;
-            }
-        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = self;
+        std::future::pending::<()>().await;
+    }
+}
+
+enum IdleEvent {
+    Interrupt,
+    Input(Option<InputEvent>),
+    Wakeup,
+    Command(Command),
+}
+
+/// Idle `select!` order: consume an already-ready Ctrl-C before starting a
+/// new input turn so an interrupt delivered while idle cannot cancel the
+/// next prompt.
+async fn next_idle_event<F: std::future::Future<Output = ()>>(
+    ctrl_c: F,
+    input_rx: &mut mpsc::Receiver<InputEvent>,
+    input_open: bool,
+    next_wakeup: Option<u64>,
+    ide: Option<&events::EventsChannel>,
+) -> IdleEvent {
+    tokio::select! {
+        biased;
+        () = ctrl_c => IdleEvent::Interrupt,
+        event = input_rx.recv(), if input_open => IdleEvent::Input(event),
+        () = wait_for_wakeup(next_wakeup) => IdleEvent::Wakeup,
+        command = events::next_command(ide) => IdleEvent::Command(command),
     }
 }
 
@@ -244,6 +272,61 @@ fn decide_unattended<W: Write>(
             note(renderer, "unattended: a question had nobody to answer it; the turn goes on");
             None
         }
+    }
+}
+
+/// Dismiss a prompt on a closed interactive TTY without ever auto-approving:
+/// once the person's terminal input is closed (mid-turn `/exit` or TTY EOF),
+/// no new tool approval may be granted and no prompt may stay parked.
+fn dismiss_closed_tty_prompt<W: Write>(
+    prompt: PendingPrompt,
+    prompt_id: Option<u64>,
+    renderer: &mut Renderer<W>,
+) {
+    let message = match &prompt {
+        PendingPrompt::Permission(inner) => {
+            let subject = inner.question.as_ref().map_or_else(
+                || core_types::tool_names::wire_tool_name(&inner.tool_name).to_string(),
+                |asked| asked.title.clone(),
+            );
+            format!("input closed: {subject} denied")
+        }
+        PendingPrompt::Question(_) => {
+            "input closed: question dismissed; the turn goes on".to_string()
+        }
+    };
+    prompt.dismiss();
+    events::retire_prompt(prompt_id, ResolvedBy::Dismissed);
+    note(renderer, &message);
+}
+
+fn settle_or_park_prompt<W: Write>(
+    prompt: PendingPrompt,
+    prompt_id: Option<u64>,
+    unattended: bool,
+    input_open: bool,
+    permission_mode: core_types::PermissionMode,
+    renderer: &mut Renderer<W>,
+) -> (Option<PendingPrompt>, Option<u64>) {
+    if unattended && (!input_open || prompt.only_a_person_may_answer()) {
+        // Nobody will type an answer: decide now, note it,
+        // and let the turn continue. A prompt only a person
+        // may answer is decided — refused — while the pipe is
+        // still open too: a line a program writes into it is
+        // no person's answer (t-105031).
+        let parked = decide_unattended(prompt, permission_mode, renderer);
+        let parked_id = if parked.is_some() {
+            prompt_id
+        } else {
+            events::retire_prompt(prompt_id, ResolvedBy::Pane);
+            None
+        };
+        (parked, parked_id)
+    } else if input_open {
+        (Some(prompt), prompt_id)
+    } else {
+        dismiss_closed_tty_prompt(prompt, prompt_id, renderer);
+        (None, None)
     }
 }
 
@@ -398,10 +481,12 @@ async fn run_frontend(
     };
     let mut last_turn_cancelled = false;
 
+    // 첫 idle 표시 전에 지속 수신기를 등록해 유휴 Ctrl-C 가 기본 시그널로
+    // 프로세스를 죽이거나 유실되지 않게 한다.
+    let mut ctrl_c = CtrlC::new();
     // 유휴로 들어간다 — 배너 직후가 첫 마커 자리다.
     renderer.idle_marker();
     let mut last_interrupt: Option<Instant> = None;
-    let mut ctrl_c = CtrlC::new();
     let reason = loop {
         if renderer.write_failed() {
             break ExitReason::OutputClosed;
@@ -412,9 +497,28 @@ async fn run_frontend(
             channel.shells_left(session.background_shells().load());
         }
         let next_wakeup = session.next_autonomy_wakeup();
-        tokio::select! {
-            biased;
-            event = input_rx.recv(), if input_open => match event {
+        match next_idle_event(
+            ctrl_c.wait(),
+            &mut input_rx,
+            input_open,
+            next_wakeup,
+            events::channel(),
+        )
+        .await
+        {
+            IdleEvent::Interrupt => {
+                if headless_loop.is_some() {
+                    break ExitReason::Interrupted;
+                }
+                let now = Instant::now();
+                if last_interrupt.is_some_and(|previous| now.duration_since(previous) <= DOUBLE_INTERRUPT_WINDOW) {
+                    break ExitReason::UserExit;
+                }
+                last_interrupt = Some(now);
+                note(&mut renderer, "Ctrl-C 한 번 더 누르면 종료합니다 (또는 /exit)");
+                renderer.idle_marker();
+            }
+            IdleEvent::Input(event) => match event {
                 Some(InputEvent::Submit {
                     text: line,
                     continue_reading,
@@ -511,7 +615,7 @@ async fn run_frontend(
                     }
                 }
             },
-            () = wait_for_wakeup(next_wakeup) => {
+            IdleEvent::Wakeup => {
                 if drive_autonomy(
                     &mut session,
                     &mut renderer,
@@ -529,8 +633,8 @@ async fn run_frontend(
                     break reason;
                 }
                 renderer.idle_marker();
-            },
-            command = events::next_command(events::channel()) => match command {
+            }
+            IdleEvent::Command(command) => match command {
                 Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {
                     note(
@@ -591,18 +695,6 @@ async fn run_frontend(
                 }
                 _ => {}
             },
-            () = ctrl_c.wait() => {
-                if headless_loop.is_some() {
-                    break ExitReason::Interrupted;
-                }
-                let now = Instant::now();
-                if last_interrupt.is_some_and(|previous| now.duration_since(previous) <= DOUBLE_INTERRUPT_WINDOW) {
-                    break ExitReason::UserExit;
-                }
-                last_interrupt = Some(now);
-                note(&mut renderer, "Ctrl-C 한 번 더 누르면 종료합니다 (또는 /exit)");
-                renderer.idle_marker();
-            }
         }
     };
 
@@ -1222,20 +1314,15 @@ async fn run_one_turn<W: Write>(
                                 "autonomous turn stopped: a question requires a person"
                             },
                         );
-                    } else if unattended && (!input_open || prompt.only_a_person_may_answer()) {
-                        // Nobody will type an answer: decide now, note it,
-                        // and let the turn continue. A prompt only a person
-                        // may answer is decided — refused — while the pipe is
-                        // still open too: a line a program writes into it is
-                        // no person's answer (t-105031).
-                        pending = decide_unattended(prompt, permission_mode, renderer);
-                        pending_id = if pending.is_some() { published } else {
-                            events::retire_prompt(published, ResolvedBy::Pane);
-                            None
-                        };
                     } else {
-                        pending = Some(prompt);
-                        pending_id = published;
+                        (pending, pending_id) = settle_or_park_prompt(
+                            prompt,
+                            published,
+                            unattended,
+                            input_open,
+                            permission_mode,
+                            renderer,
+                        );
                     }
                 }
             }
@@ -1304,10 +1391,14 @@ async fn run_one_turn<W: Write>(
                     // A prompt already parked can no longer be answered by a
                     // person; policy answers it so the turn does not hang.
                     if let Some(prompt) = pending.take() {
-                        pending = decide_unattended(prompt, permission_mode, renderer);
-                        if pending.is_none() {
-                            events::retire_prompt(pending_id.take(), ResolvedBy::Pane);
-                        }
+                        (pending, pending_id) = settle_or_park_prompt(
+                            prompt,
+                            pending_id.take(),
+                            unattended,
+                            input_open,
+                            permission_mode,
+                            renderer,
+                        );
                     }
                 }
             },
@@ -2483,5 +2574,254 @@ mod tests {
             },
         ));
         assert_eq!(steered, vec!["//exit".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn idle_select_handles_ready_ctrl_c_before_ready_input_and_preserves_prompt() {
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        input_tx
+            .send(super::InputEvent::submit("next question".to_string()))
+            .await
+            .expect("queue follow-up prompt");
+
+        assert!(matches!(
+            super::next_idle_event(std::future::ready(()), &mut input_rx, true, Some(0), None)
+                .await,
+            super::IdleEvent::Interrupt
+        ));
+
+        match super::next_idle_event(std::future::pending(), &mut input_rx, true, None, None).await
+        {
+            super::IdleEvent::Input(Some(super::InputEvent::Submit {
+                text,
+                continue_reading,
+            })) => {
+                assert_eq!(text, "next question");
+                assert!(continue_reading.is_none());
+            }
+            _ => panic!("expected queued follow-up prompt after handling idle Ctrl-C"),
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_ctrl_c_stays_pending_without_repoll_or_busy_loop() {
+        let mut ctrl_c = super::CtrlC::disabled();
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        input_tx
+            .send(super::InputEvent::submit("first".to_string()))
+            .await
+            .expect("queue first");
+        input_tx
+            .send(super::InputEvent::submit("second".to_string()))
+            .await
+            .expect("queue second");
+
+        for expected in ["first", "second"] {
+            match super::next_idle_event(ctrl_c.wait(), &mut input_rx, true, None, None).await {
+                super::IdleEvent::Input(Some(super::InputEvent::Submit { text, .. })) => {
+                    assert_eq!(text, expected);
+                }
+                _ => panic!("disabled CtrlC must not fire ahead of ready input"),
+            }
+        }
+    }
+
+    fn test_permission_prompt(
+        person_only: bool,
+    ) -> (
+        super::PendingPrompt,
+        tokio::sync::oneshot::Receiver<runtime::message_stream::PermissionDecision>,
+    ) {
+        use runtime::message_stream::{
+            BlockId, PermissionChoice, PermissionDecision, PermissionPrompt, ToolCallId,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let prompt = super::PendingPrompt::Permission(PermissionPrompt {
+            id: BlockId(10),
+            tool_call_id: ToolCallId(String::new()),
+            file_target: None,
+            tool_name: "bash".to_string(),
+            reasoning: "touch file".to_string(),
+            audit_hint: None,
+            risk_level: None,
+            choices: vec![
+                PermissionChoice {
+                    key: 'y',
+                    label: "allow always".to_string(),
+                    decision: PermissionDecision::AllowAlways,
+                },
+                PermissionChoice {
+                    key: 'o',
+                    label: "allow once".to_string(),
+                    decision: PermissionDecision::AllowOnce,
+                },
+                PermissionChoice {
+                    key: 'n',
+                    label: "deny".to_string(),
+                    decision: PermissionDecision::Deny,
+                },
+            ],
+            person_only,
+            question: None,
+            responder: tx,
+        });
+        (prompt, rx)
+    }
+
+    fn test_question_prompt(
+    ) -> (super::PendingPrompt, tokio::sync::oneshot::Receiver<Vec<String>>) {
+        use runtime::message_stream::{BlockId, QuestionOption, UserQuestionPrompt};
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let prompt = super::PendingPrompt::Question(UserQuestionPrompt {
+            id: BlockId(11),
+            question: "Continue?".to_string(),
+            header: None,
+            options: vec![QuestionOption {
+                label: "yes".to_string(),
+                description: None,
+                preview: None,
+            }],
+            multi_select: false,
+            step: None,
+            moves: None,
+            responder: tx,
+        });
+        (prompt, rx)
+    }
+
+    #[test]
+    fn closed_tty_after_mid_turn_exit_dismisses_late_question_and_denies_allow_once() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let opts = super::RenderOptions {
+            color: false,
+            ..super::RenderOptions::default()
+        };
+        let mut tty_buf = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut tty_buf, opts);
+            let mut pending = None;
+            let mut pending_id = None;
+            let (gate, mut continue_rx) = super::ContinueReading::pair();
+            assert!(super::handle_turn_submission(
+                "/exit".to_string(),
+                Some(gate),
+                &mut pending,
+                &mut pending_id,
+                &mut renderer,
+                |_| unreachable!("bare /exit must not steer"),
+            ));
+            assert_eq!(continue_rx.try_recv(), Err(TryRecvError::Closed));
+
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            let (parked, parked_id) = super::settle_or_park_prompt(
+                perm_prompt,
+                Some(1),
+                false,
+                false,
+                core_types::PermissionMode::WorkspaceWrite,
+                &mut renderer,
+            );
+            assert!(parked.is_none() && parked_id.is_none());
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+
+            let (question_prompt, mut question_rx) = test_question_prompt();
+            let (parked, parked_id) = super::settle_or_park_prompt(
+                question_prompt,
+                Some(2),
+                false,
+                false,
+                core_types::PermissionMode::WorkspaceWrite,
+                &mut renderer,
+            );
+            assert!(parked.is_none() && parked_id.is_none());
+            assert_eq!(question_rx.try_recv(), Err(TryRecvError::Closed));
+        }
+        let tty_notes = String::from_utf8_lossy(&tty_buf);
+        let denied_note = format!(
+            "input closed: {} denied",
+            core_types::tool_names::CoreTool::Bash.wire()
+        );
+        assert!(tty_notes.contains(&denied_note), "{tty_notes}");
+        assert!(!tty_notes.contains("approved once"), "{tty_notes}");
+        assert!(
+            tty_notes.contains("input closed: question dismissed"),
+            "{tty_notes}"
+        );
+    }
+
+    #[test]
+    fn settle_or_park_prompt_keeps_open_tty_and_pipe_policies() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let opts = super::RenderOptions {
+            color: false,
+            ..super::RenderOptions::default()
+        };
+        let mut open_buf = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut open_buf, opts.clone());
+            let (open_perm, mut open_perm_rx) = test_permission_prompt(true);
+            let (parked, parked_id) = super::settle_or_park_prompt(
+                open_perm,
+                Some(3),
+                false,
+                true,
+                core_types::PermissionMode::WorkspaceWrite,
+                &mut renderer,
+            );
+            assert!(parked.is_some() && parked_id == Some(3));
+            assert_eq!(open_perm_rx.try_recv(), Err(TryRecvError::Empty));
+            drop(parked);
+
+            let (open_question, mut open_question_rx) = test_question_prompt();
+            let (parked, parked_id) = super::settle_or_park_prompt(
+                open_question,
+                Some(4),
+                false,
+                true,
+                core_types::PermissionMode::WorkspaceWrite,
+                &mut renderer,
+            );
+            assert!(parked.is_some() && parked_id == Some(4));
+            assert_eq!(open_question_rx.try_recv(), Err(TryRecvError::Empty));
+            drop(parked);
+        }
+
+        let mut pipe_buf = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut pipe_buf, opts);
+            let (pipe_perm, mut pipe_perm_rx) = test_permission_prompt(false);
+            let (parked, parked_id) = super::settle_or_park_prompt(
+                pipe_perm,
+                Some(5),
+                true,
+                false,
+                core_types::PermissionMode::WorkspaceWrite,
+                &mut renderer,
+            );
+            assert!(parked.is_none() && parked_id.is_none());
+            assert_eq!(pipe_perm_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
+
+            let (pipe_question, mut pipe_question_rx) = test_question_prompt();
+            let (parked, parked_id) = super::settle_or_park_prompt(
+                pipe_question,
+                Some(6),
+                true,
+                false,
+                core_types::PermissionMode::WorkspaceWrite,
+                &mut renderer,
+            );
+            assert!(parked.is_none() && parked_id.is_none());
+            assert_eq!(pipe_question_rx.try_recv(), Err(TryRecvError::Closed));
+        }
+        let pipe_notes = String::from_utf8_lossy(&pipe_buf);
+        assert!(pipe_notes.contains("approved once"), "{pipe_notes}");
+        assert!(
+            pipe_notes.contains("unattended: a question had nobody to answer it"),
+            "{pipe_notes}"
+        );
     }
 }
