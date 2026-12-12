@@ -2,9 +2,7 @@
 
 use std::fmt::Write as _;
 
-use runtime::message_stream::{
-    BashResult, DiffLineKind, DiffView, TodoResultItem, TodoResultStatus, ToolResultBody,
-};
+use runtime::message_stream::{DiffLineKind, DiffView, TodoResultStatus, ToolResultBody};
 
 /// True when `NO_COLOR` is set to a non-empty value (see <https://no-color.org>).
 /// When it holds, the `-p` text and the TUI print no colour.
@@ -39,7 +37,19 @@ pub fn colour_off() -> bool {
 #[must_use]
 pub(crate) fn tool_result_body_text(body: &ToolResultBody, truncation_note: &str) -> String {
     match body {
-        ToolResultBody::Bash(result) => bash_body_text(result, truncation_note),
+        ToolResultBody::Bash(result) => {
+            let stdout = result.stdout.trim_end_matches('\n');
+            let stderr = result.stderr.trim_end_matches('\n');
+            let mut out = stdout.to_string();
+            if !stderr.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(stderr);
+            }
+            append_truncation_note(&mut out, result.truncated, truncation_note);
+            out
+        }
         ToolResultBody::Text { content, truncated }
         | ToolResultBody::Generic {
             content, truncated, ..
@@ -47,86 +57,42 @@ pub(crate) fn tool_result_body_text(body: &ToolResultBody, truncation_note: &str
         | ToolResultBody::Read {
             content, truncated, ..
         } => {
-            let trimmed = content.trim_end_matches('\n');
-            if !*truncated {
-                return trimmed.to_string();
-            }
-            let mut out = String::with_capacity(
-                trimmed.len() + usize::from(!trimmed.is_empty()) + truncation_note.len(),
-            );
-            out.push_str(trimmed);
-            append_truncation_note(&mut out, truncation_note);
+            let mut out = content.trim_end_matches('\n').to_string();
+            append_truncation_note(&mut out, *truncated, truncation_note);
             out
         }
         ToolResultBody::Listing { entries, truncated } => {
-            listing_body_text(entries, *truncated, truncation_note)
+            let mut out = entries.join("\n");
+            let trimmed_len = out.trim_end_matches('\n').len();
+            out.truncate(trimmed_len);
+            append_truncation_note(&mut out, *truncated, truncation_note);
+            out
         }
         ToolResultBody::Diff(diff) => diff_body_text(diff),
-        ToolResultBody::Todos(items) => todos_body_text(items),
+        ToolResultBody::Todos(items) => {
+            let mut out = String::new();
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push('\n');
+                }
+                let (prefix, text) = match item.status {
+                    TodoResultStatus::Pending => ("[ ] ", item.content.as_str()),
+                    TodoResultStatus::InProgress => ("[~] ", item.active_form.as_str()),
+                    TodoResultStatus::Completed => ("[x] ", item.content.as_str()),
+                };
+                out.push_str(prefix);
+                out.push_str(text);
+            }
+            out
+        }
         ToolResultBody::Declined { reason } | ToolResultBody::NotRun { reason } => {
             reason.trim_end_matches('\n').to_string()
         }
     }
 }
 
-fn bash_body_text(result: &BashResult, truncation_note: &str) -> String {
-    let stdout = result.stdout.trim_end_matches('\n');
-    let stderr = result.stderr.trim_end_matches('\n');
-    let note_cap = if result.truncated {
-        1 + truncation_note.len()
-    } else {
-        0
-    };
-    let sep_len = usize::from(!stdout.is_empty() && !stderr.is_empty());
-    let mut out = String::with_capacity(stdout.len() + sep_len + stderr.len() + note_cap);
-    if !stdout.is_empty() {
-        out.push_str(stdout);
-    }
-    if !stderr.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(stderr);
-    }
-    if result.truncated {
-        append_truncation_note(&mut out, truncation_note);
-    }
-    out
-}
-
-fn listing_body_text(entries: &[String], truncated: bool, truncation_note: &str) -> String {
-    let entries_len: usize = entries.iter().map(String::len).sum();
-    let sep_len = entries.len().saturating_sub(1);
-    let note_cap = if truncated {
-        1 + truncation_note.len()
-    } else {
-        0
-    };
-    let mut out = String::with_capacity(entries_len + sep_len + note_cap);
-    for (index, entry) in entries.iter().enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        out.push_str(entry);
-    }
-    let trimmed_len = out.trim_end_matches('\n').len();
-    out.truncate(trimmed_len);
-    if truncated {
-        append_truncation_note(&mut out, truncation_note);
-    }
-    out
-}
-
 fn diff_body_text(diff: &DiffView) -> String {
-    let cap = diff
-        .hunks
-        .iter()
-        .map(|hunk| {
-            let lines_len: usize = hunk.lines.iter().map(|line| 2 + line.text.len()).sum();
-            24 + lines_len
-        })
-        .sum();
-    let mut out = String::with_capacity(cap);
+    let mut out = String::new();
     for hunk in &diff.hunks {
         if !out.is_empty() {
             out.push('\n');
@@ -150,36 +116,281 @@ fn diff_body_text(diff: &DiffView) -> String {
     out
 }
 
-fn todos_body_text(items: &[TodoResultItem]) -> String {
-    let cap = items
-        .iter()
-        .map(|item| {
-            let text_len = match item.status {
-                TodoResultStatus::InProgress => item.active_form.len(),
-                TodoResultStatus::Pending | TodoResultStatus::Completed => item.content.len(),
-            };
-            5 + text_len
-        })
-        .sum();
-    let mut out = String::with_capacity(cap);
-    for (index, item) in items.iter().enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        let (prefix, text) = match item.status {
-            TodoResultStatus::Pending => ("[ ] ", item.content.as_str()),
-            TodoResultStatus::InProgress => ("[~] ", item.active_form.as_str()),
-            TodoResultStatus::Completed => ("[x] ", item.content.as_str()),
-        };
-        out.push_str(prefix);
-        out.push_str(text);
+fn append_truncation_note(out: &mut String, truncated: bool, note: &str) {
+    if !truncated {
+        return;
     }
-    out
-}
-
-fn append_truncation_note(out: &mut String, note: &str) {
     if !out.is_empty() {
         out.push('\n');
     }
     out.push_str(note);
+}
+
+#[cfg(test)]
+mod tests {
+    use runtime::message_stream::{
+        BashResult, DiffHunk, DiffLine, DiffLineKind, DiffView, TodoResultItem, TodoResultStatus,
+        ToolResultBody,
+    };
+
+    use super::tool_result_body_text;
+
+    #[test]
+    fn tool_result_body_text_handles_empty_stderr_and_truncation() {
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Text {
+                    content: String::new(),
+                    truncated: false,
+                },
+                "NOTE",
+            ),
+            ""
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Text {
+                    content: "\n\n".to_string(),
+                    truncated: true,
+                },
+                "NOTE",
+            ),
+            "NOTE"
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Text {
+                    content: "out\n".to_string(),
+                    truncated: true,
+                },
+                "NOTE",
+            ),
+            "out\nNOTE"
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Read {
+                    path: "a.rs".to_string(),
+                    content: "fn main() {}\n".to_string(),
+                    language: Some("rust".to_string()),
+                    truncated: true,
+                },
+                "NOTE",
+            ),
+            "fn main() {}\nNOTE"
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Generic {
+                    name: "tool".to_string(),
+                    content: "ok\n".to_string(),
+                    truncated: false,
+                },
+                "NOTE",
+            ),
+            "ok"
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Declined {
+                    reason: "policy\n".to_string(),
+                },
+                "NOTE",
+            ),
+            "policy"
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::NotRun {
+                    reason: "denied\n".to_string(),
+                },
+                "NOTE",
+            ),
+            "denied"
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Bash(BashResult {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    truncated: false,
+                }),
+                "NOTE",
+            ),
+            ""
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Bash(BashResult {
+                    exit_code: 1,
+                    stdout: "\n".to_string(),
+                    stderr: "\n\n".to_string(),
+                    truncated: true,
+                }),
+                "NOTE",
+            ),
+            "NOTE"
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Bash(BashResult {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "boom\n\n".to_string(),
+                    truncated: false,
+                }),
+                "NOTE",
+            ),
+            "boom"
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Bash(BashResult {
+                    exit_code: 0,
+                    stdout: "out\n".to_string(),
+                    stderr: "warn\n".to_string(),
+                    truncated: true,
+                }),
+                "NOTE",
+            ),
+            "out\nwarn\nNOTE"
+        );
+    }
+
+    #[test]
+    fn tool_result_body_text_formats_lists_diffs_and_todos() {
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Listing {
+                    entries: Vec::new(),
+                    truncated: false,
+                },
+                "NOTE",
+            ),
+            ""
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Listing {
+                    entries: Vec::new(),
+                    truncated: true,
+                },
+                "NOTE",
+            ),
+            "NOTE"
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Listing {
+                    entries: vec!["a.rs".to_string(), String::new()],
+                    truncated: true,
+                },
+                "NOTE",
+            ),
+            "a.rs\nNOTE"
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Listing {
+                    entries: vec!["a.rs".to_string(), "b.rs".to_string()],
+                    truncated: false,
+                },
+                "NOTE",
+            ),
+            "a.rs\nb.rs"
+        );
+        assert_eq!(
+            tool_result_body_text(
+                &ToolResultBody::Diff(DiffView {
+                    old_path: None,
+                    new_path: None,
+                    language: None,
+                    hunks: Vec::new(),
+                }),
+                "NOTE",
+            ),
+            ""
+        );
+        let diff = DiffView {
+            old_path: Some("src/lib.rs".to_string()),
+            new_path: Some("src/lib.rs".to_string()),
+            language: Some("rust".to_string()),
+            hunks: vec![
+                DiffHunk {
+                    old_start: 1,
+                    old_lines: 3,
+                    new_start: 1,
+                    new_lines: 3,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Context,
+                            text: "fn a() {}".to_string(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Removed,
+                            text: "old".to_string(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Added,
+                            text: "new".to_string(),
+                        },
+                    ],
+                },
+                DiffHunk {
+                    old_start: 5,
+                    old_lines: 0,
+                    new_start: 5,
+                    new_lines: 0,
+                    lines: Vec::new(),
+                },
+                DiffHunk {
+                    old_start: 10,
+                    old_lines: 1,
+                    new_start: 10,
+                    new_lines: 2,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Context,
+                            text: "keep".to_string(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Added,
+                            text: "extra".to_string(),
+                        },
+                    ],
+                },
+            ],
+        };
+        assert_eq!(
+            tool_result_body_text(&ToolResultBody::Diff(diff), "NOTE"),
+            "@@ -1,3 +1,3 @@\n fn a() {}\n-old\n+new\n@@ -5,0 +5,0 @@\n@@ -10,1 +10,2 @@\n keep\n+extra"
+        );
+
+        assert_eq!(
+            tool_result_body_text(&ToolResultBody::Todos(Vec::new()), "NOTE"),
+            ""
+        );
+        let todos = vec![
+            TodoResultItem {
+                content: "first".to_string(),
+                active_form: "doing first".to_string(),
+                status: TodoResultStatus::Pending,
+            },
+            TodoResultItem {
+                content: "second".to_string(),
+                active_form: "doing second".to_string(),
+                status: TodoResultStatus::InProgress,
+            },
+            TodoResultItem {
+                content: "third".to_string(),
+                active_form: "doing third".to_string(),
+                status: TodoResultStatus::Completed,
+            },
+        ];
+        assert_eq!(
+            tool_result_body_text(&ToolResultBody::Todos(todos), "NOTE"),
+            "[ ] first\n[~] doing second\n[x] third"
+        );
+    }
 }
