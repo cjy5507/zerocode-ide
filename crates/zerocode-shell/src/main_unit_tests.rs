@@ -45474,7 +45474,7 @@ mod scm_git_blame_tests {
                 resolve_retry_prompt(&messages, &members, Some("Room"), "bot-b", trigger_seq)
                     .expect("resolve retry prompt");
             assert_eq!((seq, is_disc), (expect_seq, expect_disc));
-            let (block, images) = rehydrate_retry_attachments(
+            let (block, images, _retry_guard) = rehydrate_retry_attachments(
                 cfg.path(),
                 "ch-retry",
                 &messages,
@@ -45488,7 +45488,12 @@ mod scm_git_blame_tests {
                 assert!(text.contains("focus line"));
                 assert!(!text.contains("header line") && !text.contains("trailer line"));
                 assert!(!text.contains(&fake_tok));
-                assert_eq!(images, orig_images);
+                assert_eq!(images.len(), orig_images.len());
+                assert_ne!(images, orig_images);
+                assert_eq!(
+                    std::fs::read(&images[0]).expect("read retry snapshot"),
+                    std::fs::read(&orig_images[0]).expect("read orig image")
+                );
             } else {
                 assert_eq!(block, None);
                 assert!(images.is_empty());
@@ -45501,11 +45506,16 @@ mod scm_git_blame_tests {
             format!("CHANGED header\ntoken={fake_tok}\nfocus line\nCHANGED trailer\n"),
         )
         .expect("edit outside range");
-        let (block, images) =
+        let (block, images, _outside_edit_guard) =
             rehydrate_retry_attachments(cfg.path(), "ch-retry", &messages, 10, Some(ws.path()))
                 .expect("retry after outside-range edit");
         assert!(block.is_some());
-        assert_eq!(images, orig_images);
+        assert_eq!(images.len(), orig_images.len());
+        assert_ne!(images, orig_images);
+        assert_eq!(
+            std::fs::read(&images[0]).expect("read retry snapshot after outside-range edit"),
+            std::fs::read(&orig_images[0]).expect("read orig image")
+        );
 
         // Staged image fingerprints are not bound to channel_id, so forked copies retry cleanly.
         let rel = staged.stored_rel_path.as_deref().expect("stored rel");
@@ -45518,14 +45528,19 @@ mod scm_git_blame_tests {
             fork_dir.join(rel),
         )
         .expect("copy staged image");
-        let (_, fork_images) =
+        let (_, fork_images, _fork_guard) =
             rehydrate_retry_attachments(cfg.path(), "ch-fork", &messages, 10, Some(ws.path()))
                 .expect("forked channel retry");
         assert_eq!(fork_images.len(), 1);
+        assert_ne!(fork_images, orig_images);
+        assert_eq!(
+            std::fs::read(&fork_images[0]).expect("read fork snapshot"),
+            png
+        );
 
         // No attachments on resolved human performs no filesystem I/O.
         let temp = tempfile::tempdir().expect("temp");
-        let (empty_block, empty_images) = rehydrate_retry_attachments(
+        let (empty_block, empty_images, _empty_guard) = rehydrate_retry_attachments(
             &temp.path().join("missing-cfg"),
             "ch-retry",
             &messages,
@@ -45767,6 +45782,199 @@ mod scm_git_blame_tests {
                 "symlink escape",
             );
         }
+    }
+
+    #[test]
+    fn retry_image_paths_survive_source_mutation_and_removal_after_validation() {
+        use std::collections::HashSet;
+
+        use crate::bots_attachments::{channel_attachments_dir, stage_image_bytes};
+        use crate::cmd::bots::{
+            ATTACHMENT_RETRY_RESELECT_ERROR, rehydrate_retry_attachments,
+            resolve_composer_attachments_with_images,
+        };
+        use crate::computer_use::screenshot_png::RgbaImage;
+        use zerocode_core::bots::{ChannelMessage, ChannelMessageKind, ComposerAttachmentInput};
+
+        let solid_png = |width: u32, height: u32, fill: u8| -> Vec<u8> {
+            RgbaImage::new(
+                width,
+                height,
+                vec![fill; (width as usize) * (height as usize) * 4],
+            )
+            .expect("rgba")
+            .encode()
+            .expect("png")
+        };
+        let attachment = |path: String| ComposerAttachmentInput {
+            path,
+            line_start: None,
+            line_end: None,
+        };
+
+        let cfg = tempfile::tempdir().expect("cfg");
+        let ws = tempfile::tempdir().expect("ws");
+        let channel_id = "ch-retry";
+        let note_name = "note.txt";
+        let unicode_image_name = "화면.png";
+
+        let ws_note = ws.path().join(note_name);
+        std::fs::write(&ws_note, "keep me\n").expect("write note");
+
+        let png_a = solid_png(16, 16, 10);
+        let png_b = solid_png(16, 16, 90);
+        let png_staged = solid_png(24, 16, 170);
+        let png_mutated = solid_png(16, 16, 240);
+
+        let mut ws_image_paths = Vec::new();
+        let mut inputs = vec![attachment(note_name.to_string())];
+        for (sub_dir, bytes) in [("a", &png_a), ("b", &png_b)] {
+            let rel_dir = Path::new("assets").join(sub_dir);
+            let abs_dir = ws.path().join(&rel_dir);
+            std::fs::create_dir_all(&abs_dir).expect("mkdir asset dir");
+            let abs_img = abs_dir.join(unicode_image_name);
+            std::fs::write(&abs_img, bytes).expect("write workspace image");
+            ws_image_paths.push(abs_img);
+            inputs.push(attachment(
+                rel_dir
+                    .join(unicode_image_name)
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
+        }
+        let staged =
+            stage_image_bytes(cfg.path(), channel_id, &png_staged, "clip.png").expect("stage");
+        inputs.push(attachment(staged.path.clone()));
+
+        let (_, orig_metas, orig_images) = resolve_composer_attachments_with_images(
+            cfg.path(),
+            channel_id,
+            &inputs,
+            Some(ws.path()),
+            |_| false,
+        )
+        .expect("resolve original attachments");
+
+        let messages = vec![ChannelMessage {
+            seq: 10,
+            channel_id: channel_id.to_string(),
+            sender_id: "person".to_string(),
+            kind: ChannelMessageKind::Human,
+            text: "Inspect images".to_string(),
+            reply_to_seq: None,
+            created_at_ms: 1_000,
+            metrics: None,
+            attachments: Some(orig_metas),
+        }];
+
+        // Changing a source image BEFORE validation must still be rejected.
+        std::fs::write(&ws_image_paths[1], &png_mutated).expect("mutate second image before retry");
+        assert_eq!(
+            rehydrate_retry_attachments(cfg.path(), channel_id, &messages, 10, Some(ws.path()))
+                .unwrap_err(),
+            ATTACHMENT_RETRY_RESELECT_ERROR
+        );
+        std::fs::write(&ws_image_paths[1], &png_b).expect("restore second image");
+
+        let (block, retry_images, guard) =
+            rehydrate_retry_attachments(cfg.path(), channel_id, &messages, 10, Some(ws.path()))
+                .expect("rehydrate retry");
+        assert!(block.as_deref().is_some_and(|b| b.contains("keep me")));
+        assert_eq!(retry_images.len(), orig_images.len());
+        let unique_paths: HashSet<&PathBuf> = retry_images.iter().collect();
+        assert_eq!(unique_paths.len(), orig_images.len());
+        let snapshot_dirs: Vec<PathBuf> = retry_images
+            .iter()
+            .map(|snapshot| {
+                snapshot
+                    .parent()
+                    .expect("snapshot parent dir")
+                    .to_path_buf()
+            })
+            .collect();
+        let unique_dirs: HashSet<&PathBuf> = snapshot_dirs.iter().collect();
+        assert_eq!(unique_dirs.len(), orig_images.len());
+
+        for (snapshot, orig) in retry_images.iter().zip(orig_images.iter()) {
+            assert_ne!(snapshot, orig);
+            assert!(!snapshot.starts_with(ws.path()));
+            assert!(!snapshot.starts_with(cfg.path()));
+            assert_eq!(snapshot.file_name(), orig.file_name());
+            assert_eq!(snapshot.extension().and_then(|e| e.to_str()), Some("png"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let file_mode = std::fs::metadata(snapshot)
+                    .expect("snapshot meta")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(file_mode, 0o600);
+                let dir_mode = std::fs::metadata(snapshot.parent().expect("snapshot parent"))
+                    .expect("dir meta")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(dir_mode, 0o700);
+            }
+        }
+
+        // Mutate and remove sources AFTER validation, before wire/provider reads.
+        std::fs::write(&ws_image_paths[0], &png_mutated).expect("mutate first image");
+        std::fs::remove_file(&ws_image_paths[1]).expect("remove second image");
+        let staged_file = channel_attachments_dir(cfg.path(), channel_id)
+            .expect("attach dir")
+            .join(staged.stored_rel_path.as_deref().expect("rel"));
+        std::fs::remove_file(&staged_file).expect("remove staged image");
+
+        for (snapshot, expected_bytes) in retry_images.iter().zip([&png_a, &png_b, &png_staged]) {
+            assert_eq!(
+                std::fs::read(snapshot).expect("read snapshot after mutation/removal"),
+                *expected_bytes
+            );
+        }
+
+        drop(guard);
+        for path in retry_images.iter().chain(snapshot_dirs.iter()) {
+            assert!(
+                !path.exists(),
+                "snapshot entry {} must vanish on drop",
+                path.display()
+            );
+        }
+
+        // Text-only retries continue to rehydrate without creating image paths.
+        let (text_orig_block, text_orig_metas, text_orig_images) =
+            resolve_composer_attachments_with_images(
+                cfg.path(),
+                channel_id,
+                &[attachment(note_name.to_string())],
+                Some(ws.path()),
+                |_| false,
+            )
+            .expect("resolve text-only attachment");
+        assert!(text_orig_images.is_empty());
+        let text_messages = vec![ChannelMessage {
+            seq: 11,
+            channel_id: channel_id.to_string(),
+            sender_id: "person".to_string(),
+            kind: ChannelMessageKind::Human,
+            text: "Inspect note".to_string(),
+            reply_to_seq: None,
+            created_at_ms: 1_001,
+            metrics: None,
+            attachments: Some(text_orig_metas),
+        }];
+        let (text_block, text_retry_images, _text_guard) = rehydrate_retry_attachments(
+            cfg.path(),
+            channel_id,
+            &text_messages,
+            11,
+            Some(ws.path()),
+        )
+        .expect("rehydrate text-only retry");
+        assert_eq!(text_block.as_deref(), Some(text_orig_block.as_str()));
+        assert!(text_retry_images.is_empty());
     }
 }
 
