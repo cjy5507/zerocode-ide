@@ -1056,7 +1056,7 @@ pub(crate) fn pane_activities(
 /// column order, the sort inside a column, what search matches. The window
 /// The dock badge, fed by the window with the SAME number the board's door
 /// badge shows — the length of the attention column, counted once by
-/// `board_columns`. This command draws it and adds nothing: a badge doing its
+/// `board_snapshot`. This command draws it and adds nothing: a badge doing its
 /// own arithmetic is a badge that can disagree with the list behind it.
 ///
 /// Orca clamps the label at "99+" (out/main/index.js:104431-104434) — a dock
@@ -1387,25 +1387,6 @@ pub(crate) fn continuation_source(state: State<'_, AppState>, term: TermId) -> C
         said: held.and_then(|one| one.said.clone()),
         summary,
     }
-}
-
-/// Group the board's cards into its columns.
-///
-/// The rules live in `zerocode_core::board` — which column a state means, the
-/// column order, the sort inside a column, what search matches. The window
-/// assembles the cards because that is where the tabs and the workspace names
-/// are, and hands them here so no second copy of those rules exists in
-/// JavaScript.
-#[tauri::command]
-pub(crate) fn board_columns(
-    cards: Vec<zerocode_core::board::BoardCard>,
-    query: zerocode_core::board::BoardQuery,
-) -> Vec<zerocode_core::board::BoardColumn> {
-    let _crumb = crate::crumbs::Command::enter("board_columns");
-    // This process's clock, not the webview's: the decay rule compares against
-    // the same stamps this process wrote, and two clocks make a card that is
-    // stale on one side and fresh on the other.
-    zerocode_core::board::columns(&cards, &query, epoch_ms_now())
 }
 
 /// Classify the graph and its closed-door attention badge on one clock.

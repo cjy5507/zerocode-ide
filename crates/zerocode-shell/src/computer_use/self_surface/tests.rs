@@ -638,8 +638,8 @@ fn the_invoke_gate_refuses_only_the_persons_commands_made_by_another_hand() {
     assert!(refused("set_computer_input_policy", None));
     assert!(!refused("computer_take_control", Some("person")));
     assert!(!refused("answer_ask", Some("person")));
-    assert!(!refused("board_columns", Some("agent")));
-    assert!(!refused("board_columns", None));
+    assert!(!refused("board_snapshot", Some("agent")));
+    assert!(!refused("board_snapshot", None));
 }
 
 /// A command is the person's or an agent may run it — never both.

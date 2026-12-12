@@ -1967,7 +1967,7 @@ export function mainNameFixture({ held = false, scheduledNamed = false } = {}) {
   }));
   window.__LEDGER__ = [];
   window.__OVERLAYS__ = { latest: null, mail: [], dependencies: [], task_dependencies: [], merge: [] };
-  window.__ANSWER__.board_columns = ({ cards }) => ["attention", "working", "done", "idle"].map((bucket) => ({
+  window.__BOARD_COLUMNS__ = ({ cards }) => ["attention", "working", "done", "idle"].map((bucket) => ({
     bucket,
     cards: cards.filter((card) => card.state === bucket).map((card) => ({
       lineage: { depth: 0, is_first_sibling: true, is_last_sibling: true, child_count: 0 }, ...card,

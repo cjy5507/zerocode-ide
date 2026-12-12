@@ -551,23 +551,6 @@ pub(crate) fn save_worktree_prefs(
     )
 }
 
-/// 창이 고급 칸에 적은 이름을 물어보는 문. 만들기와 **같은 함수**를 부른다.
-#[tauri::command]
-pub(crate) async fn validate_branch_name(
-    state: State<'_, AppState>,
-    project: Option<String>,
-    name: String,
-) -> Result<(), String> {
-    let orchestrator =
-        known_project_orchestrator(state.config_root(), &project.unwrap_or_default())?;
-    let repo_root = orchestrator.repo_root().to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || {
-        check_branch_name(&Host::for_workspace(&repo_root), &repo_root, &name)
-    })
-    .await
-    .map_err(|join| join.to_string())?
-}
-
 /// 이 저장소의 로컬 브랜치들, 최근에 손댄 것부터.
 ///
 /// 브랜치 탭이 읽는 목록이다. 상한이 있는 이유는 화면이 아니라 왕복이다 —

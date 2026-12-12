@@ -1510,10 +1510,10 @@ function cardsFromPanes(panes) {
       ask: pane.ask ?? "",
       // The question's choices and the permission request, when the backend
       // parsed them. Spelled the wire's way because this card round-trips
-      // through `board_columns`, whose `BoardCard` carries both as fields.
+      // through `board_snapshot`, whose `BoardCard` carries both as fields.
       ask_prompt: pane.ask_prompt ?? null,
       approval: pane.approval ?? null,
-      // zo의 session_status가 말한 목표/루프 전문. `board_columns`의
+      // zo의 session_status가 말한 목표/루프 전문. `board_snapshot`의
       // BoardCard가 이 필드를 알아야 왕복 뒤에도 남는다.
       autonomy: paneAutonomyValue(pane.term, pane.autonomy ?? null),
       // Which pane started this one, in the ONE spelling a card id has: the
@@ -3754,7 +3754,7 @@ function agentCardTerm(card) {
  * 이 창은 진작부터 알고 있었다 — `hook:agent`가 이벤트마다 싣고 `paneModels`가
  * 붙들어 둔다 — 그런데 그 값을 읽는 것은 사이드바 행 하나뿐이었고, 보드의 칩은
  * 그동안 벤더 이름을 모델이라 적었다. 카드에 얹어 보낼 수는 없다: 카드는
- * `board_columns`를 지나 Rust `BoardCard`로 왕복하고, 그 구조체가 이름을
+ * `board_snapshot`을 지나 Rust `BoardCard`로 왕복하고, 그 구조체가 이름을
  * 모르는 필드는 돌아오는 길에 사라진다(`checkout`이 `places`를 타고 따로
  * 오는 이유와 같다). 그래서 카드가 아니라 **판**에 묻는다 — Rust 변경 0. */
 function agentCardModel(card) {
@@ -23985,7 +23985,7 @@ async function boot() {
  * 보드는 `paintBoardView`가, 카드는 `boardCardNode`가, 미리보기는
  * `openBoardPeek`이 그린다 — 메인 창이 쓰는 바로 그것들이다.
  *
- * 스냅샷 릴레이도 없다. 이 창은 `pane_agents`·`board_columns`를 직접 부르고
+ * 스냅샷 릴레이도 없다. 이 창은 `pane_agents`·`board_snapshot`을 직접 부르고
  * `hook:agent`·`term:exited`를 직접 듣는다(Tauri의 `emit`은 모든 웹뷰에
  * 닿는다). 그래서 두 창은 같은 백엔드를 각자 읽을 뿐, 한쪽이 다른 쪽에게
  * 보드를 먹여 주지 않는다 — 이것이 릴레이 계층 전체를 안 만든 이유다. */

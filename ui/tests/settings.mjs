@@ -886,7 +886,7 @@ const IDE_THEME_CATALOG = Object.freeze({
 });
 
 const SETTINGS_MUTATION_COMMANDS = new Set([
-  "set_crash_watchdog", "set_theme", "set_ide_theme", "set_locale", "set_ui_zoom", "set_app_font_family", "set_chat_font_size", "set_chat_wide_blocks", "set_chat_list_sidebar", "set_show_titlebar_app_name", "set_show_menu_bar_icon", "set_minimize_to_tray_on_close", "set_compact_worktree_cards", "set_show_git_ignored_files", "set_source_control_group_order", "set_source_control_compare_base", "set_refresh_local_base_ref_on_worktree_create", "patch_left_sidebar_appearance", "set_status_bar_item", "set_usage_percentage_display", "set_status_bar_usage_mode", "set_usage_analytics_enabled", "set_source_control_view_mode", "set_terminal_command", "set_setup_script_launch_mode", "set_terminal_shortcut_policy", "set_terminal_prefs",
+  "set_crash_watchdog", "set_theme", "set_ide_theme", "set_locale", "set_ui_zoom", "set_app_font_family", "set_chat_font_size", "set_chat_wide_blocks", "set_chat_list_sidebar", "set_show_titlebar_app_name", "set_show_menu_bar_icon", "set_minimize_to_tray_on_close", "set_compact_worktree_cards", "set_show_git_ignored_files", "set_source_control_group_order", "set_source_control_compare_base", "set_refresh_local_base_ref_on_worktree_create", "patch_left_sidebar_appearance", "set_status_bar_item", "set_usage_percentage_display", "set_status_bar_usage_mode", "set_usage_analytics_enabled", "set_source_control_view_mode", "set_terminal_command", "set_setup_script_launch_mode", "set_terminal_shortcut_policy",
   "patch_terminal_prefs", "patch_editing_prefs", "patch_update_prefs", "apply_ghostty_import", "set_panel_width",
   "set_notification_preference", "set_finish_notification_mode", "set_browser_home_page", "set_browser_search_engine",
   "patch_browser_link_routing", "patch_browser_user_agents", "set_browser_restore_tabs", "set_browser_default_zoom", "set_browser_open_tabs",
@@ -1442,10 +1442,6 @@ class StatefulBackend {
         }
         this.settings.terminal_shortcut_policy = args.policy;
         keys = ["terminal_shortcut_policy"];
-        break;
-      case "set_terminal_prefs":
-        this.settings.terminal_prefs = { ...this.settings.terminal_prefs, ...clone(args.prefs) };
-        keys = ["terminal_prefs"];
         break;
       case "apply_ghostty_import": {
         const patch = clone(args.patch ?? {});
@@ -2349,7 +2345,6 @@ class StatefulBackend {
       // 런마다 코디 자리(t-45938: 역할 칩) — 런이 없는 창은 실제 백엔드가 빈
       // 목록으로 답한다(`cmd::board::coordinator_seats`).
       case "coordinator_seats": return [];
-      case "board_columns": return [];
       // 그래프 보드가 묻는 스냅샷 — 열 없음·주의 0·전체 0은 실제 백엔드가 카드
       // 없는 창에 답하는 그대로(`zerocode_core::board::snapshot`).
       case "board_snapshot": return { columns: [], attention_count: 0, total_count: 0 };
@@ -2760,17 +2755,6 @@ class StatefulBackend {
           fetching: false,
           usage_enabled: this.settings.antigravity_usage_enabled === true,
         });
-      case "antigravity_read_current_account":
-        return clone(this.antigravityAccounts ?? {
-          isolation: "native_slot_swap",
-          accounts: [],
-          active: null,
-          current: { signed_in: false, unread: false, email: null, account_id: null, saved: false },
-          can_add: true,
-          usage_enabled: this.settings.antigravity_usage_enabled === true,
-          autoswitch_mode: this.settings.antigravity_autoswitch_mode ?? "ask",
-          vault_error: null,
-        });
       case "antigravity_save_current_account": {
         const held = this.antigravityAccounts ?? {
           isolation: "native_slot_swap",
@@ -2924,7 +2908,6 @@ class StatefulBackend {
       case "relogin_codex_login": return { accounts: [], can_add: true };
       case "logout_codex_login": return { accounts: [], can_add: true };
       case "hooks_report": return { enabled: true, listening: true, agents: [] };
-      case "list_skills": return { skills: [], sources: [] };
       case "skills_list":
       case "skills_rescan": return { families: [], sources: [], agents: [], required: [], policy: { terminal_rows: 24, terminal_cols: 96 }, evidence_scope: "hooks-only" };
       // The Skills·MCP page's keeper: an empty store, nothing to say.
