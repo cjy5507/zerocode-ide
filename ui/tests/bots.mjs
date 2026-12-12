@@ -5617,8 +5617,8 @@ async function checkBots208Fixes(page, baseUrl) {
   }, "&turn-channels");
 
   // (e) Bug #1: Stop UX clickable immediately on send startup & stays stopping until terminal delta
-  await stageB2Case(page, baseUrl, "bots-208 #1: Stop is clickable during startup and waits for terminal delta to set idle", async () => {
-    const stop = page.locator("#btn-stop-turn");
+  const stop = page.locator("#btn-stop-turn");
+  const startHeldSend = async () => {
     await page.evaluate(() => {
       window.__TEST_STATE__.holdSendForBot = "bot-research";
       window.__TEST_STATE__.deferCancelDelta = true;
@@ -5626,6 +5626,9 @@ async function checkBots208Fixes(page, baseUrl) {
     await page.fill("#composer-input", "시작 직후 중지 테스트");
     await page.click("#btn-send");
     await stop.waitFor();
+  };
+  const checkStop = async (idleSource) => {
+    await startHeldSend();
     expect(await stop.isEnabled(), "bots-208 #1: #btn-stop-turn must be clickable immediately on send startup before turn_streaming arrives");
 
     await page.evaluate(() => {
@@ -5639,13 +5642,36 @@ async function checkBots208Fixes(page, baseUrl) {
     const moodDuringCancel = await page.locator('.bots-item[aria-current="true"] [data-mood]').getAttribute("data-mood");
     expect(moodDuringCancel === "working", `bots-208 #1: bot mood must not prematurely flip to idle before terminal delta, got ${moodDuringCancel}`);
 
-    await page.evaluate(() => {
-      window.__TEST_STATE__.deltaListener({ kind: "turn_cancelled", channel_id: "ch-main", bot_id: "bot-research", mood: "idle" });
-      window.__TEST_STATE__.pendingSend?.reject("turn_cancelled");
-    });
+    await stop.evaluate((button, idleSource) => {
+      const state = window.__TEST_STATE__;
+      // A later frame can hide the mismatch before waitFor returns.
+      const observer = new MutationObserver(() => {
+        if (!button.hidden) return;
+        observer.disconnect();
+        state.moodWhenStopHid = document.querySelector('.bots-item[aria-current="true"] [data-mood]')?.dataset.mood;
+      });
+      observer.observe(button, { attributeFilter: ["hidden"] });
+      if (idleSource === "turn_cancelled") {
+        state.deltaListener({ kind: "turn_cancelled", channel_id: "ch-main", bot_id: "bot-research", mood: "idle" });
+      }
+      state.pendingSend.reject("turn_cancelled");
+    }, idleSource);
     await stop.waitFor({ state: "hidden" });
     const moodAfterCancel = await page.locator('.bots-item[aria-current="true"] [data-mood]').getAttribute("data-mood");
-    expect(moodAfterCancel === "idle", `bots-208 #1: bot mood must become idle after turn_cancelled delta, got ${moodAfterCancel}`);
+    expect(moodAfterCancel === "idle", `bots-208 #1: bot mood must become idle after ${idleSource} delta, got ${moodAfterCancel}`);
+    const moodWhenStopHid = await page.evaluate(() => window.__TEST_STATE__.moodWhenStopHid);
+    expect(moodWhenStopHid === "idle", `bots-208 #1: Stop hid with mood ${moodWhenStopHid} instead of idle (${idleSource})`);
+  };
+  await stageB2Case(page, baseUrl, "bots-208 #1: Stop is clickable during startup and waits for terminal delta to set idle", () => checkStop("turn_cancelled"));
+  await stageB2Case(page, baseUrl, "bots-208 #1: Stop waits for the idle fallback when rejection comes first", () => checkStop("fallback"));
+  await stageB2Case(page, baseUrl, "bots-208 #1: Stop works again after a cancellation before streaming", async () => {
+    await startHeldSend();
+    await stop.click();
+    await page.waitForFunction(() => (window.__TEST_STATE__.cancelCalls?.length || 0) === 1);
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject("turn_cancelled"));
+    await stop.waitFor({ state: "hidden" });
+    await startHeldSend();
+    expect(await stop.isEnabled(), "bots-208 #1: cancelling before streaming without a delta must not disable Stop on the next send");
   });
 }
 

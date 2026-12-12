@@ -6995,7 +6995,8 @@
           handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: bot.id, mood: "idle" });
         }
         if (isTurnCancelled(err)) {
-          state.stoppingBots.delete(bot.id);
+          // A running bot clears Stop with its idle frame. Before streaming, that frame may never come.
+          if (!isBotRunningInChannel(bot, targetChannelId)) state.stoppingBots.delete(bot.id);
           state.cancelledStreams.add(streamKey(targetChannelId, bot.id));
           if (state.activeChannelId === targetChannelId) dom.compileInfo.textContent = turnStoppedNote(bot);
           clearBotStream(targetChannelId, bot.id, turnStoppedNote(bot));
