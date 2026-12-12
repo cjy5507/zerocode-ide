@@ -4087,7 +4087,7 @@ impl WireTurnPort for LiveWire<'_> {
         // YOLO mode auto-approves tool/plan permissions via live registry state
         // so disabling YOLO mid-turn takes effect immediately; clarifying
         // questions still reach the person because wire CLIs stay interactive.
-        if decide_yolo_auto_allow(live_bot_yolo(self.state, self.bot), &ask.kind) {
+        if decide_yolo_auto_allow(live_bot_yolo(self.state, self.bot), ask.kind) {
             return PersonReply::Allowed(Vec::new());
         }
         let now_ms = epoch_ms_now();
