@@ -16103,10 +16103,6 @@ fn assert_persisted_transcript_matches<C: ApiClient, T: ToolExecutor>(
     runtime: &ConversationRuntime<C, T>,
     path: &std::path::Path,
 ) {
-    runtime
-        .session()
-        .persist_appended_state_to_path(path)
-        .expect("dirty transcript must heal cleanly");
     let reloaded = Session::load_from_path(path).expect("reload persisted transcript");
     assert_eq!(reloaded.messages, runtime.session().messages);
     let _ = fs::remove_file(path);
@@ -16556,9 +16552,53 @@ fn streaming_later_iteration_failure_preserves_delivered_work_and_steering() {
     );
 }
 
+fn run_streaming_turn_aborting_on_retry<C: ApiClient, T: ToolExecutor>(
+    runtime: &mut ConversationRuntime<C, T>,
+    prompt: &str,
+    abort: crate::hooks::HookAbortSignal,
+    host_abort: bool,
+) -> Result<TurnSummary, super::StreamingTurnError> {
+    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    tokio_runtime.block_on(async {
+        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(256);
+        let watcher = tokio::spawn(async move {
+            let mut triggered = false;
+            while let Some(block) = render_rx.recv().await {
+                if !triggered
+                    && matches!(
+                        block,
+                        crate::message_stream::types::RenderBlock::StreamPhase(
+                            crate::message_stream::types::StreamPhase::Retrying { .. }
+                        )
+                    )
+                {
+                    triggered = true;
+                    if host_abort {
+                        abort.abort_host();
+                    } else {
+                        abort.abort();
+                    }
+                }
+            }
+        });
+        let prompter: Arc<dyn crate::permission::PermissionPrompter> =
+            Arc::new(AllowAsyncPrompterForOverflow);
+        let result = runtime
+            .run_turn_streaming_with_images(prompt, Vec::new(), render_tx, prompter)
+            .await;
+        watcher.await.expect("retry abort watcher should finish");
+        result
+    })
+}
+
 #[test]
 fn streaming_preflight_compaction_retry_recovery_and_abort_preserve_session_work() {
     const RECOVER_MARKER: &str = "preflight-retry-succeeds";
+    const ABORT_MARKER: &str = "preflight-abort-keeps-user";
+
     let session = overflow_guard_long_session(RECOVER_MARKER);
     let messages_before = session.messages.len();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -16593,7 +16633,6 @@ fn streaming_preflight_compaction_retry_recovery_and_abort_preserve_session_work
         .any(|message| message_contains_text(message, "recovered answer")));
 
     for host_abort in [false, true] {
-        const ABORT_MARKER: &str = "preflight-abort-keeps-user";
         let session = overflow_guard_long_session(ABORT_MARKER);
         let messages_before = session.messages.len();
         let aborted_runtime = ConversationRuntime::new(
@@ -16607,24 +16646,24 @@ fn streaming_preflight_compaction_retry_recovery_and_abort_preserve_session_work
         let abort = aborted_runtime.hook_abort_signal();
         let abort_calls = Arc::new(AtomicUsize::new(0));
         let mut aborted_runtime = aborted_runtime.with_async_api_client(Arc::new(
-            ScriptedAsyncApi::new(abort_calls, move |_call, request| {
-                let abort = abort.clone();
+            ScriptedAsyncApi::new(Arc::clone(&abort_calls), move |_call, request| {
                 Box::pin(async move {
                     if is_compaction_request(&request) {
                         return Ok(compaction_summary_events());
                     }
-                    if host_abort {
-                        abort.abort_host();
-                    } else {
-                        abort.abort();
-                    }
-                    Err(RuntimeError::new("aborted"))
+                    Err(RuntimeError::new("HTTP 429 Too Many Requests"))
                 })
             }),
         ));
-        let err = run_streaming_test_turn(&mut aborted_runtime, ABORT_MARKER)
-            .expect_err("abort must return Cancelled");
+        let err = run_streaming_turn_aborting_on_retry(
+            &mut aborted_runtime,
+            ABORT_MARKER,
+            abort,
+            host_abort,
+        )
+        .expect_err("abort during retry backoff wait must return Cancelled");
         assert!(matches!(err, super::StreamingTurnError::Cancelled));
+        assert_eq!(abort_calls.load(Ordering::SeqCst), 2);
         assert!(aborted_runtime.session().messages.len() < messages_before);
         assert!(
             aborted_runtime
@@ -16633,6 +16672,587 @@ fn streaming_preflight_compaction_retry_recovery_and_abort_preserve_session_work
                 .iter()
                 .any(|message| message_contains_text(message, ABORT_MARKER)),
             "user/host abort must keep settled transcript (host_abort={host_abort})"
+        );
+    }
+}
+
+#[test]
+fn streaming_concurrent_provider_error_returns_original_failure_on_async_path() {
+    let cases = [
+        (false, RuntimeError::new("provider 500 boom")),
+        (
+            true,
+            RuntimeError::with_provider_error_class(
+                "context length exceeded",
+                crate::ProviderErrorClass::ContextOverflow,
+            ),
+        ),
+    ];
+
+    for (host_abort, expected_error) in cases {
+        let runtime = ConversationRuntime::new(
+            Session::new(),
+            NoopApiClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+        let abort = runtime.hook_abort_signal();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let scripted_error = expected_error.clone();
+        let mut runtime = runtime.with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+            Arc::clone(&calls),
+            move |_call, _request| {
+                let abort = abort.clone();
+                let err = scripted_error.clone();
+                Box::pin(async move {
+                    if host_abort {
+                        abort.abort_host();
+                    } else {
+                        abort.abort();
+                    }
+                    Err(err)
+                })
+            },
+        )));
+        let err = run_streaming_test_turn(&mut runtime, "concurrent async error")
+            .expect_err("concurrent provider failure must remain an error");
+        match err {
+            super::StreamingTurnError::Runtime(actual) => {
+                assert_eq!(actual.to_string(), expected_error.to_string());
+                assert_eq!(
+                    actual.provider_error_class(),
+                    expected_error.provider_error_class()
+                );
+            }
+            other => panic!("expected original Runtime error on async path, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(runtime.session().messages.is_empty());
+    }
+}
+
+#[test]
+fn streaming_concurrent_provider_error_returns_original_failure_on_legacy_path() {
+    struct SyncAbortAndFailApi {
+        calls: Arc<AtomicUsize>,
+        abort: crate::hooks::HookAbortSignal,
+        host_abort: bool,
+        error: RuntimeError,
+    }
+
+    impl ApiClient for SyncAbortAndFailApi {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.host_abort {
+                self.abort.abort_host();
+            } else {
+                self.abort.abort();
+            }
+            Err(self.error.clone())
+        }
+    }
+
+    let cases = [
+        (false, RuntimeError::new("provider 500 boom")),
+        (
+            true,
+            RuntimeError::with_provider_error_class(
+                "context length exceeded",
+                crate::ProviderErrorClass::ContextOverflow,
+            ),
+        ),
+    ];
+
+    for (host_abort, expected_error) in cases {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let abort = crate::hooks::HookAbortSignal::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SyncAbortAndFailApi {
+                calls: Arc::clone(&calls),
+                abort: abort.clone(),
+                host_abort,
+                error: expected_error.clone(),
+            },
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+        runtime.set_hook_abort_signal(abort);
+        let err = run_streaming_test_turn(&mut runtime, "concurrent legacy error")
+            .expect_err("concurrent legacy provider failure must remain an error");
+        match err {
+            super::StreamingTurnError::Runtime(actual) => {
+                assert_eq!(actual.to_string(), expected_error.to_string());
+                assert_eq!(
+                    actual.provider_error_class(),
+                    expected_error.provider_error_class()
+                );
+            }
+            other => panic!("expected original Runtime error on legacy path, got {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(runtime.session().messages.is_empty());
+    }
+}
+
+#[test]
+fn streaming_transient_error_still_retries_and_recovers_without_abort() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&calls),
+        |call, _request| {
+            Box::pin(async move {
+                match call {
+                    0 => Err(RuntimeError::new("HTTP 500 Internal Server Error")),
+                    1 => Ok(vec![
+                        AssistantEvent::TextDelta("recovered after retry".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]),
+                    other => panic!("unexpected call {other}"),
+                }
+            })
+        },
+    )));
+
+    let summary = run_streaming_test_turn(&mut runtime, "retry without abort")
+        .expect("transient error without abort must retry and succeed");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(summary.iterations, 1);
+    assert!(runtime
+        .session()
+        .messages
+        .iter()
+        .any(|message| message_contains_text(message, "recovered after retry")));
+}
+
+#[test]
+fn streaming_withdraw_persists_secure_bound_session_without_extra_files() {
+    const SECURE_MARKER: &str = "parser bugs secure-withdraw";
+
+    let secure_transcript = temp_transcript_path("withdraw-secure-first-fail");
+    let secure_path = secure_transcript.to_path_buf();
+    let parent_dir = secure_path.parent().expect("parent dir").to_path_buf();
+    let entries_before = Arc::new(Mutex::new(std::collections::BTreeSet::<OsString>::new()));
+    let entries_before_capture = Arc::clone(&entries_before);
+    let capture_dir = parent_dir.clone();
+    let secure_session = overflow_guard_long_session(SECURE_MARKER)
+        .with_secure_persistence_path(secure_path.clone());
+    let secure_calls = Arc::new(AtomicUsize::new(0));
+    let mut secure_rt = preflight_async_runtime(
+        secure_session,
+        StaticToolExecutor::new(),
+        Arc::clone(&secure_calls),
+        move |call, request| {
+            let entries_before_capture = Arc::clone(&entries_before_capture);
+            let capture_dir = capture_dir.clone();
+            Box::pin(async move {
+                if call == 0 {
+                    assert!(is_compaction_request(&request), "first call must compact");
+                    return Ok(compaction_summary_events());
+                }
+                let snapshot: std::collections::BTreeSet<OsString> = fs::read_dir(&capture_dir)
+                    .expect("read dir before withdraw")
+                    .map(|entry| entry.expect("dir entry").file_name())
+                    .collect();
+                *entries_before_capture.lock().expect("entries lock") = snapshot;
+                Err(RuntimeError::new("400 bad request"))
+            })
+        },
+    );
+    let err = run_streaming_test_turn(&mut secure_rt, SECURE_MARKER).expect_err("must fail");
+    assert!(err.to_string().contains("400 bad request"));
+    let reloaded_secure =
+        Session::load_from_secure_path(&secure_path).expect("reload secure transcript directly");
+    assert_eq!(reloaded_secure.messages, secure_rt.session().messages);
+    assert!(
+        !reloaded_secure.messages.iter().any(|message| {
+            message_contains_text(message, SECURE_MARKER) || message_contains_text(message, "[zo:")
+        }),
+        "withdrawn input and reminders must not survive on disk"
+    );
+    let entries_after: std::collections::BTreeSet<OsString> = fs::read_dir(&parent_dir)
+        .expect("read dir after withdraw")
+        .map(|entry| entry.expect("dir entry").file_name())
+        .collect();
+    let expected_entries = entries_before.lock().expect("entries lock").clone();
+    assert_eq!(
+        entries_after, expected_entries,
+        "withdraw must not create extra metadata files"
+    );
+}
+
+#[test]
+fn streaming_withdraw_protects_settled_tool_results_and_skips_noop_rewrite() {
+    const SETTLED_MARKER: &str = "parser bugs settled-tool-protect";
+
+    let settled_transcript = temp_transcript_path("withdraw-settled-tool-protect");
+    let settled_path = settled_transcript.to_path_buf();
+    let mut settled_session = Session::new().with_persistence_path(settled_path.clone());
+    settled_session
+        .push_user_text("prior completed question")
+        .expect("prior user");
+    settled_session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "prior completed answer".to_string(),
+        }]))
+        .expect("prior assistant");
+    let settled_calls = Arc::new(AtomicUsize::new(0));
+    let mut settled_rt = ConversationRuntime::new(
+        settled_session,
+        NoopApiClient,
+        StaticToolExecutor::new().register("work", |_| Ok("acknowledged tool output".to_string())),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&settled_calls),
+        |call, _request| {
+            Box::pin(async move {
+                match call {
+                    0 => Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-keep".to_string(),
+                            name: "work".to_string(),
+                            input: "go".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]),
+                    1 => Ok(vec![AssistantEvent::MessageStop]),
+                    2 => Err(RuntimeError::new("400 bad request")),
+                    other => panic!("unexpected call {other}"),
+                }
+            })
+        },
+    )));
+    settled_rt.set_memory_retriever(Some(recalling_parsers()));
+    let err = run_streaming_test_turn(&mut settled_rt, SETTLED_MARKER).expect_err("must fail");
+    assert!(err.to_string().contains("400 bad request"));
+    let reloaded_settled =
+        Session::load_from_path(&settled_path).expect("reload settled transcript directly");
+    assert_eq!(reloaded_settled.messages, settled_rt.session().messages);
+    assert!(reloaded_settled
+        .messages
+        .iter()
+        .any(|message| message_contains_text(message, "prior completed question")));
+    assert!(reloaded_settled
+        .messages
+        .iter()
+        .any(|message| message_contains_text(message, SETTLED_MARKER)));
+    assert!(reloaded_settled.messages.iter().any(|message| {
+        message.blocks.iter().any(|block| {
+            matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "tool-keep")
+        })
+    }));
+    let last_settled = reloaded_settled.messages.last().expect("settled tail");
+    assert!(
+        !message_contains_text(last_settled, super::EMPTY_STREAM_RETRY_REMINDER_PREFIX),
+        "trailing undispatched reminder must be withdrawn on disk too"
+    );
+
+    let noop_sink = Arc::new(MemoryTelemetrySink::default());
+    let noop_tracer = SessionTracer::new("withdraw-noop", Arc::clone(&noop_sink));
+    let mut noop_rt = ConversationRuntime::new(
+        settled_rt.session().clone(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_session_tracer(noop_tracer);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&settled_path)
+        .expect("open settled path");
+    std::io::Write::write_all(&mut file, b"\n").expect("simulate peer modification");
+    drop(file);
+    let noop_keep = noop_rt.session().messages.len();
+    noop_rt.withdraw_undispatched_reminders(noop_keep);
+    assert!(
+        !noop_sink.events().iter().any(|event| matches!(
+            event,
+            TelemetryEvent::SessionTrace(trace) if trace.name == "withdraw_persist_failed"
+        )),
+        "no-op withdraw must not rewrite the bound session file"
+    );
+}
+
+#[test]
+fn streaming_withdraw_persist_failure_preserves_warning_feedback_and_original_error() {
+    const MARKER: &str = "parser bugs persist-conflict-feedback";
+
+    let transcript = temp_transcript_path("withdraw-persist-conflict");
+    let path = transcript.to_path_buf();
+    let conflict_path = path.clone();
+    let session = overflow_guard_long_session(MARKER).with_persistence_path(path.clone());
+    let sink = Arc::new(MemoryTelemetrySink::default());
+    let tracer = SessionTracer::new("withdraw-persist-conflict", Arc::clone(&sink));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = preflight_async_runtime(
+        session,
+        StaticToolExecutor::new(),
+        Arc::clone(&calls),
+        move |call, request| {
+            let conflict_path = conflict_path.clone();
+            Box::pin(async move {
+                if call == 0 {
+                    assert!(is_compaction_request(&request), "first call must compact");
+                    return Ok(compaction_summary_events());
+                }
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&conflict_path)
+                    .expect("open bound transcript for peer conflict");
+                std::io::Write::write_all(&mut file, b"\n").expect("append peer byte");
+                Err(RuntimeError::new("400 bad request"))
+            })
+        },
+    )
+    .with_session_tracer(tracer);
+
+    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (result, blocks) = tokio_runtime.block_on(async {
+        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(256);
+        let prompter: Arc<dyn crate::permission::PermissionPrompter> =
+            Arc::new(AllowAsyncPrompterForOverflow);
+        let result = runtime
+            .run_turn_streaming_with_images(MARKER, Vec::new(), render_tx, prompter)
+            .await;
+        let mut collected = Vec::new();
+        while let Ok(block) = render_rx.try_recv() {
+            collected.push(block);
+        }
+        (result, collected)
+    });
+
+    let err = result.expect_err("provider failure must propagate");
+    assert!(err.to_string().contains("400 bad request"));
+    assert!(
+        !runtime
+            .session()
+            .messages
+            .iter()
+            .any(|message| message_contains_text(message, MARKER)),
+        "in-memory transcript still withdraws the undispatched input"
+    );
+    assert!(
+        blocks.iter().any(|block| matches!(
+            block,
+            crate::message_stream::types::RenderBlock::System {
+                level: crate::message_stream::types::SystemLevel::Warn,
+                text,
+                ..
+            } if text.contains("persist")
+        )),
+        "persist failure must surface a warning block instead of swallowing the error: {blocks:?}"
+    );
+    assert!(
+        sink.events().iter().any(|event| matches!(
+            event,
+            TelemetryEvent::SessionTrace(trace) if trace.name == "withdraw_persist_failed"
+        )),
+        "persist failure must record telemetry feedback"
+    );
+    let raw = fs::read_to_string(&path).expect("read conflicted transcript");
+    assert!(
+        raw.ends_with("\n\n"),
+        "conflict guard must refuse to clobber the peer-modified file"
+    );
+}
+
+struct RecordingPromptApiClient {
+    requests: Arc<Mutex<Vec<ApiRequest>>>,
+}
+
+impl ApiClient for RecordingPromptApiClient {
+    fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        self.requests.lock().expect("requests lock").push(request);
+        Ok(vec![
+            AssistantEvent::TextDelta("ok".to_string()),
+            AssistantEvent::MessageStop,
+        ])
+    }
+}
+
+fn seed_compacted_runtime_with_notices(
+    dir: &std::path::Path,
+    recorded: Arc<Mutex<Vec<ApiRequest>>>,
+    general_reminder: &str,
+    general_notice_prefix: &str,
+    general_notice: &str,
+) -> ConversationRuntime<RecordingPromptApiClient, StaticToolExecutor> {
+    let mut session_a = Session::new();
+    for idx in 0..6 {
+        session_a
+            .push_user_text(format!("session a prompt {idx}"))
+            .expect("session a user");
+        session_a
+            .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+                text: format!("session a answer {idx}"),
+            }]))
+            .expect("session a assistant");
+    }
+    crate::turn_trace::append(
+        dir,
+        &crate::turn_trace::TurnRecord {
+            session_id: session_a.session_id.clone(),
+            seq: 0,
+            ts_ms: 1,
+            outcome: crate::turn_trace::TurnOutcome::Completed,
+            iterations: 1,
+            tools_used: vec!["edit_file".to_string(), "bash".to_string()],
+            tool_result_count: 2,
+            tool_error_count: 0,
+            error_tools: Vec::new(),
+            files_edited: vec!["src/old_session_only.rs".to_string()],
+            head_transitions: vec![crate::commit_ledger::HeadTransition {
+                old: Some("a".repeat(40)),
+                new: "b".repeat(40),
+                subject: "bbbbbbbb feat: old session commit".to_string(),
+            }],
+            output_tokens: 10,
+            goal: None,
+            refusal_compaction: None,
+        },
+    )
+    .expect("append turn record");
+
+    let mut runtime = ConversationRuntime::new(
+        session_a,
+        RecordingPromptApiClient { requests: recorded },
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    runtime.set_workspace_cwd(dir.to_path_buf());
+    runtime.set_transient_system_reminder(general_reminder, true);
+    runtime.set_turn_notice(general_notice_prefix, Some(general_notice));
+
+    let compact = crate::compact::compact_session(
+        runtime.session(),
+        CompactionConfig {
+            preserve_recent_messages: 2,
+            max_estimated_tokens: 1,
+            summary_shape: SummaryShape::ContinueLive,
+        },
+    );
+    assert!(compact.removed_message_count > 0);
+    runtime.apply_manual_compaction(compact);
+    runtime.replace_transient_system_reminder_by_prefix(
+        super::reminders::POST_COMPACT_HOOK_CONTEXT_REMINDER_PREFIX,
+        Some("[zo:post-compact-hook-context] stale hook context"),
+    );
+    runtime.replace_transient_system_reminder_by_prefix(
+        STATE_DISTILL_REMINDER_PREFIX,
+        Some("[zo:state-distill] stale distill state"),
+    );
+    runtime.replace_transient_system_reminder_by_prefix(
+        TODO_PROGRESS_REMINDER_PREFIX,
+        Some("[zo:todo-progress] stale session a todo"),
+    );
+    runtime.state_distill_deferred_precompaction = true;
+    runtime
+}
+
+#[test]
+fn replace_session_clears_prior_compaction_notices_from_next_prompt() {
+    const GENERAL_REMINDER: &str = "[zo:general-host-reminder] keep across swap";
+    const GENERAL_NOTICE_PREFIX: &str = "[zo:general-turn-notice]";
+    const GENERAL_NOTICE: &str = "[zo:general-turn-notice] keep notice";
+
+    let dir = tempfile::tempdir().expect("temp workspace");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = seed_compacted_runtime_with_notices(
+        dir.path(),
+        Arc::clone(&recorded),
+        GENERAL_REMINDER,
+        GENERAL_NOTICE_PREFIX,
+        GENERAL_NOTICE,
+    );
+    assert!(runtime
+        .transient_reminders()
+        .iter()
+        .any(|reminder| reminder.starts_with(crate::turn_trace::EDITED_FILES_REMINDER_PREFIX)));
+    assert!(runtime.transient_reminders().iter().any(|reminder| {
+        reminder.starts_with(crate::turn_trace::HISTORY_ATTRIBUTION_REMINDER_PREFIX)
+    }));
+
+    let mut session_b = Session::new();
+    let session_b_id = session_b.session_id.clone();
+    session_b
+        .push_user_text("session b existing context")
+        .expect("session b user");
+    session_b
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "session b existing answer".to_string(),
+        }]))
+        .expect("session b assistant");
+    runtime.replace_session(session_b);
+
+    assert_eq!(runtime.session().session_id, session_b_id);
+    assert!(!runtime.state_distill_deferred_precompaction);
+    assert!(!runtime.has_turn_notice_with_prefix(crate::turn_trace::EDITED_FILES_REMINDER_PREFIX));
+    assert!(!runtime
+        .has_turn_notice_with_prefix(crate::turn_trace::HISTORY_ATTRIBUTION_REMINDER_PREFIX));
+    assert!(runtime.transient_reminders().iter().all(|reminder| {
+        !reminder.starts_with(crate::turn_trace::EDITED_FILES_REMINDER_PREFIX)
+            && !reminder.starts_with(crate::turn_trace::HISTORY_ATTRIBUTION_REMINDER_PREFIX)
+            && !reminder.starts_with(super::reminders::POST_COMPACT_HOOK_CONTEXT_REMINDER_PREFIX)
+            && !reminder.starts_with(STATE_DISTILL_REMINDER_PREFIX)
+            && !reminder.starts_with(TODO_PROGRESS_REMINDER_PREFIX)
+            && !reminder.contains("compacted")
+    }));
+    assert!(runtime.has_turn_notice_with_prefix(GENERAL_NOTICE_PREFIX));
+
+    runtime
+        .run_turn("fresh prompt for session b", None)
+        .expect("new session turn must succeed");
+
+    let requests = recorded.lock().expect("requests lock");
+    assert_eq!(requests.len(), 1);
+    let sent = &requests[0].messages;
+    assert!(sent
+        .iter()
+        .any(|message| message_contains_text(message, "session b existing context")));
+    assert!(sent
+        .iter()
+        .any(|message| message_contains_text(message, "session b existing answer")));
+    assert!(sent
+        .iter()
+        .any(|message| message_contains_text(message, "fresh prompt for session b")));
+    assert!(sent
+        .iter()
+        .any(|message| message_contains_text(message, GENERAL_REMINDER)));
+    assert!(sent
+        .iter()
+        .any(|message| message_contains_text(message, GENERAL_NOTICE)));
+    for leaked in [
+        crate::turn_trace::EDITED_FILES_REMINDER_PREFIX,
+        "src/old_session_only.rs",
+        crate::turn_trace::HISTORY_ATTRIBUTION_REMINDER_PREFIX,
+        "old session commit",
+        super::reminders::POST_COMPACT_HOOK_CONTEXT_REMINDER_PREFIX,
+        "stale hook context",
+        STATE_DISTILL_REMINDER_PREFIX,
+        TODO_PROGRESS_REMINDER_PREFIX,
+        "compacted",
+    ] {
+        assert!(
+            !sent
+                .iter()
+                .any(|message| message_contains_text(message, leaked)),
+            "replaced session prompt must not carry prior compaction notice `{leaked}`"
         );
     }
 }

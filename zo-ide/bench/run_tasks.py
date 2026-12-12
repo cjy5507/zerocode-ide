@@ -98,6 +98,51 @@ def arms_of(specs):
     return arms
 
 
+def _reject_symlink_path(raw, label):
+    raw_path = Path(raw)
+    if not raw_path.is_absolute():
+        cur = Path.cwd()
+        for part in raw_path.parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                cur = cur.parent
+                continue
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"{label} must not traverse a symlink: {raw}")
+    abs_path = Path(os.path.abspath(raw_path))
+    if abs_path.is_symlink():
+        raise ValueError(f"{label} must not be a symlink: {raw}")
+    return abs_path
+
+
+def _ensure_within(path, root, label):
+    if path.is_symlink():
+        raise ValueError(f"{label} must not be a symlink: {path}")
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"{label} not found: {path}") from exc
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"{label} escapes root {root}: {path}") from exc
+    return resolved
+
+
+def _check_optional_entry(path, root, label):
+    if path.is_symlink() or path.exists():
+        _ensure_within(path, root, label)
+
+
+def _resolve_task_dir(task):
+    abs_task = _reject_symlink_path(task, "task directory")
+    if not abs_task.is_dir():
+        raise ValueError(f"task directory not found: {task}")
+    return abs_task.resolve(strict=True)
+
+
 def tasks_in(root, only):
     wanted = None
     if only is not None:
@@ -106,15 +151,30 @@ def tasks_in(root, only):
             raise ValueError(f"invalid --only list: {only!r}")
         wanted = set(parts)
 
-    root_path = Path(root)
-    if not root_path.is_dir():
+    abs_root = _reject_symlink_path(root, "tasks directory")
+    if not abs_root.is_dir():
         raise ValueError(f"tasks directory not found: {root}")
+    root_path = abs_root.resolve(strict=True)
 
     available = []
     for task in sorted(root_path.iterdir()):
-        meta_path = task / "meta.json"
-        if task.is_dir() and (task / "prompt.txt").is_file() and meta_path.is_file():
-            available.append((task, json.loads(meta_path.read_text(encoding="utf-8"))))
+        if task.is_symlink():
+            raise ValueError(f"task entry must not be a symlink: {task}")
+        if not task.is_dir():
+            continue
+        task_path = _ensure_within(task, root_path, "task directory")
+        meta_path = task_path / "meta.json"
+        prompt_path = task_path / "prompt.txt"
+        _check_optional_entry(meta_path, task_path, "task meta.json")
+        _check_optional_entry(prompt_path, task_path, "task prompt.txt")
+        if prompt_path.is_file() and meta_path.is_file():
+            _check_optional_entry(task_path / "repo", task_path, "task repo")
+            _check_optional_entry(task_path / "check.sh", task_path, "task check.sh")
+            hidden_dir = task_path / "hidden"
+            _check_optional_entry(hidden_dir, task_path, "task hidden directory")
+            if hidden_dir.is_dir():
+                _check_optional_entry(hidden_dir / "verify.sh", task_path, "task hidden/verify.sh")
+            available.append((task_path, json.loads(meta_path.read_text(encoding="utf-8"))))
 
     if wanted is not None:
         unknown = sorted(wanted - {meta.get("id") for _, meta in available})
@@ -128,9 +188,11 @@ def tasks_in(root, only):
 
 
 def prepare_workdir(task, dest=None):
-    work = Path(tempfile.mkdtemp(prefix=f"zo-bench-{task.name}-")) if dest is None else Path(dest)
+    task_path = _resolve_task_dir(task)
+    repo_path = _ensure_within(task_path / "repo", task_path, "task repo")
+    work = Path(tempfile.mkdtemp(prefix=f"zo-bench-{task_path.name}-")) if dest is None else Path(dest)
     try:
-        shutil.copytree(task / "repo", work, dirs_exist_ok=True)
+        shutil.copytree(repo_path, work, dirs_exist_ok=True)
         for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "task"]):
             subprocess.run(["git", *GIT_IDENTITY, *GIT_NO_UPKEEP, *args], cwd=work, check=True, capture_output=True)
         return work
@@ -225,11 +287,12 @@ def read_events(stdout):
     by_tool = {}
     for name in calls.values():
         by_tool[name] = by_tool.get(name, 0) + 1
+    complete = status is not None
     return {
         "total_tokens": total_tokens,
-        "requests": requests,
-        "tool_calls": len(calls),
-        "tool_errors": tool_errors,
+        "requests": requests if (complete or requests > 0) else None,
+        "tool_calls": len(calls) if (complete or calls) else None,
+        "tool_errors": tool_errors if (complete or tool_errors > 0) else None,
         "by_tool": by_tool,
         "models": models,
         "status": status,
@@ -243,17 +306,22 @@ def judge(task, work, answer):
     the verifier reads. `answer` is the file the model's last message was
     written to — the last argument either script is given, and one a task
     that judges the tree alone never reads."""
-    check = task / "check.sh"
+    task_path = _resolve_task_dir(task)
+    check = task_path / "check.sh"
+    _check_optional_entry(check, task_path, "task check.sh")
     if check.is_file():
         done = subprocess.run(
             ["sh", str(check), str(work), str(answer)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
     else:
-        with tempfile.TemporaryDirectory(prefix=f"zo-judge-{task.name}-") as scratch:
+        hidden_dir = _ensure_within(task_path / "hidden", task_path, "task hidden directory")
+        verify_sh = _ensure_within(hidden_dir / "verify.sh", task_path, "task hidden/verify.sh")
+        repo_path = _ensure_within(task_path / "repo", task_path, "task repo")
+        with tempfile.TemporaryDirectory(prefix=f"zo-judge-{task_path.name}-") as scratch:
             shutil.copytree(work, scratch, symlinks=True, dirs_exist_ok=True)
             done = subprocess.run(
-                ["sh", str(task / "hidden" / "verify.sh"), scratch, str(task / "repo"), str(answer)],
+                ["sh", str(verify_sh), scratch, str(repo_path), str(answer)],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
             )
     return done.returncode == 0, ((done.stdout or "") + (done.stderr or "")).strip()[-600:]
@@ -268,9 +336,15 @@ def wilson_lower(passed, total, z=1.96):
     return (centre - spread) / (1 + z * z / total)
 
 
-def _valid_tokens(row):
-    tok = row.get("total_tokens")
-    return tok if isinstance(tok, int) and not isinstance(tok, bool) and tok >= 0 else None
+def _valid_count(row, key):
+    val = row.get(key)
+    return val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else None
+
+
+def _session_incomplete(row):
+    if row.get("timed_out") or row.get("tokens_partial"):
+        return True
+    return "status" in row and row.get("status") is None
 
 
 def summarize(rows):
@@ -288,16 +362,32 @@ def summarize(rows):
         art_ok = sum(1 for row in group if row.get("artifact_passed", row["passed"]))
         complete_tokens = []
         partial_tokens = 0
+        complete_requests = []
+        complete_calls = []
+        complete_errors = []
         for row in group:
-            tok = _valid_tokens(row)
-            if tok is None:
-                continue
-            if row.get("tokens_partial") or row.get("timed_out"):
-                partial_tokens += 1
-            else:
-                complete_tokens.append(tok)
+            incomplete = _session_incomplete(row)
+            tok = _valid_count(row, "total_tokens")
+            if tok is not None:
+                if incomplete:
+                    partial_tokens += 1
+                else:
+                    complete_tokens.append(tok)
+            if not incomplete:
+                req = _valid_count(row, "requests")
+                if req is not None:
+                    complete_requests.append(req)
+                calls = _valid_count(row, "tool_calls")
+                if calls is not None:
+                    complete_calls.append(calls)
+                errs = _valid_count(row, "tool_errors")
+                if errs is not None:
+                    complete_errors.append(errs)
         tok_str = f"{statistics.median(complete_tokens):.0f}" if complete_tokens else "unobs"
         tok_n = f"{len(complete_tokens)}/{total}"
+        req_str = f"{statistics.mean(complete_requests):.1f}" if complete_requests else "unobs"
+        calls_str = f"{statistics.mean(complete_calls):.1f}" if complete_calls else "unobs"
+        err_str = f"{statistics.mean(complete_errors):.1f}" if complete_errors else "unobs"
         wire_models = list(dict.fromkeys(wm for row in group for wm in (row.get("models") or ())))
         wire_str = "unobs" if not wire_models else (",".join(wire_models) if any(wm != model for wm in wire_models) else "=")
         print(
@@ -305,9 +395,9 @@ def summarize(rows):
             f"{wilson_lower(passed, total):>9.2f} "
             f"{statistics.median(row['wall_s'] for row in group):>7.0f} "
             f"{tok_str:>8} {tok_n:>7} {partial_tokens:>7} "
-            f"{statistics.mean(row.get('requests', 0) for row in group):>5.1f} "
-            f"{statistics.mean(row['tool_calls'] for row in group):>6.1f} "
-            f"{statistics.mean(row['tool_errors'] for row in group):>8.1f} "
+            f"{req_str:>5} "
+            f"{calls_str:>6} "
+            f"{err_str:>8} "
             f"{wire_str}"
         )
 

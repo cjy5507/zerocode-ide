@@ -869,4 +869,109 @@ mod attached_tools_tests {
             "ReadOnly and Session must expose identical tool schemas"
         );
     }
+
+    fn sorted_files(root: &Path) -> Vec<std::path::PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(root, &mut files);
+        files.sort();
+        files
+    }
+
+    fn plugin_tool_defs(state: &super::RuntimePluginState) -> Vec<plugins::PluginToolDefinition> {
+        state
+            .plugin_registry
+            .aggregated_tools()
+            .expect("plugin tools")
+            .into_iter()
+            .map(|tool| tool.definition().clone())
+            .collect()
+    }
+
+    #[test]
+    fn person_attached_tools_detects_secondary_home_bundled_plugin_without_writes() {
+        let _lock = crate::test_env_lock();
+        let home = crate::support::IsolatedHome::new();
+        let secondary_home = tempfile::tempdir().expect("secondary home");
+        let _zo_home = crate::support::EnvVarGuard::set("ZO_HOME", secondary_home.path().to_str());
+        let workspace = tempfile::tempdir().expect("workspace");
+        let secondary_bundled_root = tempfile::tempdir().expect("secondary bundled root");
+        let primary_bundled_root = tempfile::tempdir().expect("primary bundled root");
+        let marker = workspace.path().join("secondary-lifecycle-init.marker");
+        write_bundled_tool_with_lifecycle(
+            &secondary_bundled_root.path().join("bundled-demo"),
+            &marker,
+        );
+
+        let mut secondary_config = plugins::PluginManagerConfig::new(secondary_home.path());
+        secondary_config.bundled_root = Some(secondary_bundled_root.path().to_path_buf());
+        plugins::PluginManager::new(secondary_config)
+            .plugin_registry()
+            .expect("sync secondary bundled plugin");
+
+        fs::write(
+            home.zo_home.join("settings.json"),
+            serde_json::json!({
+                "plugins": { "bundledRoot": primary_bundled_root.path() }
+            })
+            .to_string(),
+        )
+        .expect("settings");
+
+        let secondary_files_before = sorted_files(secondary_home.path());
+        assert!(
+            person_attached_tools(workspace.path(), None),
+            "bundled plugin tool installed only in secondary config home must count as attached"
+        );
+        assert!(!home.zo_home.join("plugins").exists());
+        assert_eq!(sorted_files(secondary_home.path()), secondary_files_before);
+
+        let loader = ConfigLoader::default_for(workspace.path());
+        let config = loader.load().expect("load config");
+        let ro_state = build_runtime_plugin_state_with_loader(
+            workspace.path(),
+            &loader,
+            &config,
+            None,
+            None,
+            RuntimeConfigLoad::ReadOnly,
+        )
+        .expect("read-only plugin state");
+        assert!(!home.zo_home.join("plugins").exists());
+        assert_eq!(sorted_files(secondary_home.path()), secondary_files_before);
+        assert!(!marker.exists());
+        assert!(ro_state.plugin_registry.contains("bundled-demo@bundled"));
+
+        let rw_state = build_runtime_plugin_state_with_loader(
+            workspace.path(),
+            &loader,
+            &config,
+            None,
+            None,
+            RuntimeConfigLoad::Session,
+        )
+        .expect("session plugin state");
+        assert_eq!(
+            ro_state.tool_registry.definitions(None),
+            rw_state.tool_registry.definitions(None),
+            "ReadOnly and Session must expose identical wire tool schemas"
+        );
+        let ro_plugin_tools = plugin_tool_defs(&ro_state);
+        assert_eq!(ro_plugin_tools, plugin_tool_defs(&rw_state));
+        assert!(ro_plugin_tools
+            .iter()
+            .any(|tool| tool.name == "bundled_demo_tool"));
+    }
 }

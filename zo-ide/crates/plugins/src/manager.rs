@@ -470,18 +470,14 @@ impl PluginManager {
                     }
                 }
                 Err(error) => {
+                    if let Some(record) = matched_record {
+                        seen_ids.insert(record.id.clone());
+                    }
                     seen_paths.insert(install_path);
                     discovery.push_failure(PluginLoadFailure::new(tree, kind, source, error));
                 }
             }
         }
-
-        self.discover_secondary_installed_plugins(
-            mode,
-            &mut discovery,
-            &mut seen_ids,
-            &mut seen_paths,
-        )?;
 
         for record in registry.plugins.values() {
             if seen_paths.contains(&record.install_path)
@@ -520,6 +516,7 @@ impl PluginManager {
                     }
                 }
                 Err(error) => {
+                    seen_ids.insert(record.id.clone());
                     discovery.push_failure(PluginLoadFailure::new(tree, record.kind, source, error));
                 }
             }
@@ -531,6 +528,13 @@ impl PluginManager {
             }
             self.store_registry(&registry)?;
         }
+
+        self.discover_secondary_installed_plugins(
+            mode,
+            &mut discovery,
+            &mut seen_ids,
+            &mut seen_paths,
+        )?;
 
         Ok(discovery)
     }
@@ -558,10 +562,6 @@ impl PluginManager {
                     .values()
                     .find(|record| record.install_path == install_path);
                 let kind = matched_record.map_or(PluginKind::External, |record| record.kind);
-                if mode == DiscoveryMode::ReadOnly && kind == PluginKind::Bundled {
-                    seen_paths.insert(install_path);
-                    continue;
-                }
                 let source = matched_record.map_or_else(
                     || install_path.display().to_string(),
                     |record| describe_install_source(&record.source),
@@ -606,9 +606,7 @@ impl PluginManager {
             }
 
             for record in registry.plugins.values() {
-                if seen_paths.contains(&record.install_path)
-                    || (mode == DiscoveryMode::ReadOnly && record.kind == PluginKind::Bundled)
-                {
+                if seen_paths.contains(&record.install_path) {
                     continue;
                 }
                 let tree = resolve_installed_tree(

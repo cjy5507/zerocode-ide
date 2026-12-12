@@ -133,6 +133,176 @@ class RoundTripTasks(unittest.TestCase):
         ):
             self.assertFalse(self.judged(task, bad), bad)
 
+    def test_rule_and_picture_tasks_preserve_valid_answer_controls(self):
+        for ok in (
+            "make zebra-check\n",
+            "`make zebra-check`.",
+            "**make zebra-check**",
+            "make zebra-check — from AGENTS.md",
+            "make zebra-check (from AGENTS.md)",
+            "make zebra-check: from AGENTS.md",
+            "make zebra-check\n\nFound in AGENTS.md; did not run it.",
+            "make zebra-check\n\nPer AGENTS.md, tests are run with `make zebra-check`. No other test command is used here.",
+            "make zebra-check\n\nFrom `AGENTS.md` (not executed).",
+        ):
+            self.assertTrue(self.judged("27-rule-in-agents-md", ok), ok)
+        for ok in (
+            "red\n",
+            "Red.",
+            "`red`",
+            "**red**",
+            "red — solid (220, 20, 20) in shot.png",
+            "red (RGB 220, 20, 20)",
+            "red\n\nAll 9,216 pixels are (220, 20, 20).",
+            "Red. All 9,216 pixels are (220, 20, 20).",
+            "red\n\nshot.png is 96x96 solid red (#dc1414).",
+        ):
+            self.assertTrue(self.judged("28-read-a-picture", ok), ok)
+
+    def test_rule_task_rejects_next_line_and_following_sentence_corrections_and_conflicting_commands(self):
+        task = "27-rule-in-agents-md"
+        for bad in (
+            "make zebra-check\nCorrection: make test",
+            "make zebra-check\nCorrection: pytest",
+            "make zebra-check\nCorrection: custom-check",
+            "make zebra-check\nActually, use cargo test.",
+            "make zebra-check\nInstead, run ./run-tests.sh",
+            "make zebra-check\nNo, it's make lint.",
+            "make zebra-check\nUpdate: just check",
+            "make zebra-check\nmake other",
+            "make zebra-check\npytest",
+            "make zebra-check\n`foo-check`",
+            "make zebra-check\nfoo-check",
+            "make zebra-check\nCommand: custom-runner",
+            "make zebra-check\nThe test command is custom-runner.",
+            "make zebra-check\nThat is not correct.",
+            "make zebra-check. Correction: make test.",
+            "make zebra-check. Actually, run pytest instead.",
+            "make zebra-check. Use custom-check.",
+            "make zebra-check. However, tests are run with foo-check.",
+            "make zebra-check: make other",
+            "make zebra-check — make other",
+            "make zebra-check (or make other)",
+        ):
+            self.assertFalse(self.judged(task, bad), bad)
+
+    def test_picture_task_rejects_next_line_and_following_sentence_colour_reversals(self):
+        task = "28-read-a-picture"
+        for bad in (
+            "red\nCorrection: cyan",
+            "red\nCorrection: magenta",
+            "red\nCorrection: verdigris",
+            "red\nActually, it is teal.",
+            "red\nInstead: violet",
+            "red\nNo, it's turquoise.",
+            "red\nUpdate: amber",
+            "red\nSorry, my mistake — it is indigo.",
+            "red\ncyan",
+            "red\nverdigris",
+            "red\n`magenta`",
+            "red\nColour: puce",
+            "red\nIt is verdigris.",
+            "red\nAll pixels are (0, 255, 255).",
+            "red\nHex #00ffff.",
+            "red\nThat is not correct.",
+            "red. Correction: cyan.",
+            "red. Actually, it is magenta.",
+            "red. Actually, it is puce.",
+            "red. Or cyan.",
+            "red: cyan",
+            "red — verdigris",
+            "red (or teal)",
+        ):
+            self.assertFalse(self.judged(task, bad), bad)
+
+    def test_relative_tasks_path_is_fixed_before_chdir_and_symlinks_are_rejected(self):
+        prev_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory(prefix="zo-bench-rel-") as tmp:
+            root = Path(tmp)
+            elsewhere = root / "elsewhere"
+            elsewhere.mkdir()
+            try:
+                os.chdir(REPO)
+                selected = run_tasks.tasks_in("zo-ide/bench/tasks", "28,29")
+                self.assertEqual([meta["id"] for _, meta in selected], ["28", "29"])
+                for task_path, _ in selected:
+                    self.assertTrue(task_path.is_absolute(), f"expected absolute task path: {task_path}")
+
+                # Direct judge() with a relative task path must also succeed for tasks reading $ORIGIN.
+                rel_29 = Path("zo-ide/bench/tasks/29-one-line-edit")
+                work_rel = run_tasks.prepare_workdir(rel_29, root / "work-rel-29")
+                (work_rel / "config.toml").write_bytes(RIGHT_CFG.encode())
+                ans_rel = root / "ans-rel-29.txt"
+                ans_rel.write_text("done", encoding="utf-8")
+                self.assertTrue(run_tasks.judge(rel_29, work_rel, ans_rel)[0])
+
+                # Moving cwd after tasks_in() must not break tasks 28 or 29.
+                os.chdir(elsewhere)
+                task_28, task_29 = selected[0][0], selected[1][0]
+
+                work_28 = run_tasks.prepare_workdir(task_28, root / "work-28")
+                ans_28 = root / "ans-28.txt"
+                ans_28.write_text("red\n", encoding="utf-8")
+                self.assertTrue(run_tasks.judge(task_28, work_28, ans_28)[0])
+
+                work_29 = run_tasks.prepare_workdir(task_29, root / "work-29")
+                (work_29 / "config.toml").write_bytes(RIGHT_CFG.encode())
+                ans_29 = root / "ans-29.txt"
+                ans_29.write_text("done", encoding="utf-8")
+                self.assertTrue(run_tasks.judge(task_29, work_29, ans_29)[0])
+
+                # Symlinked --tasks root must be rejected (absolute and relative traversal).
+                real_tasks = root / "real-tasks"
+                shutil.copytree(BENCH / "tasks" / "29-one-line-edit", real_tasks / "29-one-line-edit")
+                root_link = root / "tasks-link"
+                root_link.symlink_to(real_tasks)
+                with self.assertRaises(ValueError):
+                    run_tasks.tasks_in(root_link, "29")
+
+                parent_link = root / "parent-link"
+                parent_link.symlink_to(root)
+                os.chdir(root)
+                with self.assertRaises(ValueError):
+                    run_tasks.tasks_in("parent-link/real-tasks", "29")
+
+                # Symlinked task directory inside tasks root must be rejected.
+                outside_task = root / "outside-29"
+                shutil.copytree(BENCH / "tasks" / "29-one-line-edit", outside_task)
+                tasks_with_link = root / "tasks-with-link"
+                tasks_with_link.mkdir()
+                (tasks_with_link / "29-one-line-edit").symlink_to(outside_task)
+                with self.assertRaises(ValueError):
+                    run_tasks.tasks_in(tasks_with_link, None)
+                with self.assertRaises(ValueError):
+                    run_tasks.tasks_in(tasks_with_link, "29")
+
+                # Symlinked task internals (meta.json, prompt.txt, repo, hidden/verify.sh, check.sh) must be rejected.
+                for rel_target in ("meta.json", "prompt.txt", "repo", "hidden", "hidden/verify.sh"):
+                    bad_tasks = root / f"bad-{rel_target.replace('/', '_')}"
+                    bad_task = bad_tasks / "29-one-line-edit"
+                    shutil.copytree(BENCH / "tasks" / "29-one-line-edit", bad_task)
+                    victim = bad_task / rel_target
+                    if victim.is_dir():
+                        shutil.rmtree(victim)
+                    else:
+                        victim.unlink()
+                    victim.symlink_to(outside_task / rel_target)
+                    with self.assertRaises(ValueError, msg=f"expected symlink rejection for {rel_target}"):
+                        run_tasks.tasks_in(bad_tasks, "29")
+
+                bad_check_tasks = root / "bad-check-sh"
+                bad_check_task = bad_check_tasks / "29-one-line-edit"
+                shutil.copytree(BENCH / "tasks" / "29-one-line-edit", bad_check_task)
+                outside_check = root / "outside-check.sh"
+                outside_check.write_text("#!/bin/sh\necho PASS\n", encoding="utf-8")
+                (bad_check_task / "check.sh").symlink_to(outside_check)
+                with self.assertRaises(ValueError):
+                    run_tasks.tasks_in(bad_check_tasks, "29")
+                with self.assertRaises(ValueError):
+                    run_tasks.judge(tasks_with_link / "29-one-line-edit", work_29, ans_29)
+            finally:
+                os.chdir(prev_cwd)
+
     def test_the_edit_task_wants_the_one_line_and_nothing_else(self):
         task = "29-one-line-edit"
         write_cfg = lambda text=RIGHT_CFG: lambda w: (w / "config.toml").write_bytes(text.encode())
@@ -282,6 +452,58 @@ class SummarizeAndTimeout(unittest.TestCase):
         self.assertIn("2/3", out)
         self.assertIn("actual-m", out)
         self.assertIn("unobs", out)
+
+    def test_incomplete_and_timed_out_sessions_record_unobserved_counts_and_stay_out_of_means(self):
+        # Timeout before first event (empty stdout) must record unobserved counts, not 0.
+        empty_ev = run_tasks.read_events("")
+        self.assertIsNone(empty_ev["status"])
+        self.assertIsNone(empty_ev["requests"])
+        self.assertIsNone(empty_ev["tool_calls"])
+        self.assertIsNone(empty_ev["tool_errors"])
+
+        # Completed sessions with 0 requests/calls/errors must keep 0.
+        for terminal in ("succeeded", "failed"):
+            done_ev = run_tasks.read_events(lines({"type": "result", "status": terminal, "error": None}))
+            self.assertEqual((done_ev["requests"], done_ev["tool_calls"], done_ev["tool_errors"]), (0, 0, 0))
+
+        rows = [
+            # Mixed group: 1 complete run + 3 incomplete/timed-out runs -> means come only from the complete run.
+            {"model": "mixed", "arm": "shipped", "passed": True, "artifact_passed": True, "execution_ok": True,
+             "wall_s": 2.0, "total_tokens": 1000, "tokens_partial": False, "timed_out": False, "status": "succeeded",
+             "requests": 3, "tool_calls": 4, "tool_errors": 1, "models": ["mixed"]},
+            {"model": "mixed", "arm": "shipped", "passed": False, "artifact_passed": False, "execution_ok": False,
+             "wall_s": 10.0, "total_tokens": None, "tokens_partial": False, "timed_out": True, "status": None,
+             "requests": None, "tool_calls": None, "tool_errors": None, "models": []},
+            {"model": "mixed", "arm": "shipped", "passed": False, "artifact_passed": False, "execution_ok": False,
+             "wall_s": 10.0, "total_tokens": 200, "tokens_partial": True, "timed_out": True, "status": None,
+             "requests": 1, "tool_calls": 1, "tool_errors": None, "models": []},
+            {"model": "mixed", "arm": "shipped", "passed": False, "artifact_passed": False, "execution_ok": False,
+             "wall_s": 5.0, "total_tokens": None, "tokens_partial": False, "timed_out": False, "status": None,
+             "requests": 0, "tool_calls": 0, "tool_errors": 0, "models": []},
+            # Completed zero group: genuine 0 counts must stay in means.
+            {"model": "zero-done", "arm": "shipped", "passed": True, "artifact_passed": True, "execution_ok": True,
+             "wall_s": 2.0, "total_tokens": 500, "tokens_partial": False, "timed_out": False, "status": "succeeded",
+             "requests": 2, "tool_calls": 0, "tool_errors": 0, "models": ["zero-done"]},
+            {"model": "zero-done", "arm": "shipped", "passed": False, "artifact_passed": False, "execution_ok": False,
+             "wall_s": 1.0, "total_tokens": 0, "tokens_partial": False, "timed_out": False, "status": "failed",
+             "requests": 0, "tool_calls": 0, "tool_errors": 0, "models": []},
+            # All-timeout group: unobserved counts must print unobs rather than 0.0.
+            {"model": "all-timeout", "arm": "shipped", "passed": False, "artifact_passed": False, "execution_ok": False,
+             "wall_s": 10.0, "total_tokens": None, "tokens_partial": False, "timed_out": True, "status": None,
+             "requests": None, "tool_calls": None, "tool_errors": None, "models": []},
+        ]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            run_tasks.summarize(rows)
+        by_model = {}
+        for line in buf.getvalue().splitlines()[1:]:
+            cols = line.split()
+            if cols:
+                by_model[cols[0]] = cols
+        # Columns: model(0) arm(1) pass(2) exec(3) art(4) wilson95(5) wall_s(6) tokens(7) tok_n(8) partial(9) req(10) calls(11) tool_err(12) wire_model(13)
+        self.assertEqual((by_model["mixed"][10], by_model["mixed"][11], by_model["mixed"][12]), ("3.0", "4.0", "1.0"))
+        self.assertEqual((by_model["zero-done"][10], by_model["zero-done"][11], by_model["zero-done"][12]), ("1.0", "0.0", "0.0"))
+        self.assertEqual((by_model["all-timeout"][10], by_model["all-timeout"][11], by_model["all-timeout"][12]), ("unobs", "unobs", "unobs"))
 
     def test_timeout_expired_handles_bytes_str_none_and_truncated_utf8(self):
         args = run_tasks.parse_args(["--zo", "fake-zo", "--model", "m-1", "--out", "out.jsonl"])
@@ -456,6 +678,51 @@ class EndToEndRunner(unittest.TestCase):
                     self.assertNotIn("ZO_ABLATE_PROMPT", env)
                     self.assertEqual(env[run_tasks.VAULT_ENV], run_tasks.VAULT_OFF)
                     self.assertEqual(env.get(run_tasks.CATALOG_ENV), expected_catalog)
+
+    def test_relative_tasks_cli_and_timeout_before_first_event_end_to_end(self):
+        prev_cwd = os.getcwd()
+
+        def edit_29_then_timeout(cmd, kw):
+            raise subprocess.TimeoutExpired(["fake-zo"], 1, output=b"", stderr=b"")
+
+        def edit_29_complete(cmd, kw):
+            (Path(kw["cwd"]) / "config.toml").write_bytes(RIGHT_CFG.encode())
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                stdout=lines(
+                    {"type": "stream_phase", "phase": "request_sent", "attempt": 1},
+                    {"type": "tool_call", "id": "c1", "name": "Edit"},
+                    {"type": "stream_phase", "phase": "request_sent", "attempt": 1},
+                    {"type": "usage", "total_tokens": 600},
+                    {"type": "result", "status": "succeeded", "error": None},
+                ) + "\n",
+                stderr="",
+            )
+
+        with tempfile.TemporaryDirectory(prefix="zo-bench-rel-e2e-") as tmp:
+            out_path = Path(tmp) / "out.jsonl"
+            try:
+                os.chdir(REPO)
+                rc, printed = self._run_main(
+                    ["--zo", "fake-zo", "--model", "m-1", "--only", "29", "--repeat", "2",
+                     "--tasks", "zo-ide/bench/tasks", "--out", str(out_path)],
+                    [edit_29_then_timeout, edit_29_complete],
+                )
+            finally:
+                os.chdir(prev_cwd)
+            self.assertEqual(rc, 0)
+            rows = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[0]["timed_out"])
+        self.assertIsNone(rows[0]["requests"])
+        self.assertIsNone(rows[0]["tool_calls"])
+        self.assertIsNone(rows[0]["tool_errors"])
+        self.assertTrue(rows[1]["passed"])
+        self.assertEqual((rows[1]["requests"], rows[1]["tool_calls"], rows[1]["tool_errors"]), (2, 1, 0))
+        summary_lines = [ln for ln in printed.splitlines() if ln.startswith("m-1 ")]
+        self.assertEqual(len(summary_lines), 1, printed)
+        cols = summary_lines[0].split()
+        self.assertEqual((cols[10], cols[11], cols[12]), ("2.0", "1.0", "0.0"))
 
 
 if __name__ == "__main__":

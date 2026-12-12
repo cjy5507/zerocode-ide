@@ -1308,7 +1308,7 @@ async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
             )
         })
         .collect();
-    let service = ScriptedAnthropicService::tool_calls(&calls, AFTER_TREADMILL_ANSWER)
+    let service = ScriptedAnthropicService::tool_calls_strict(&calls, AFTER_TREADMILL_ANSWER)
         .await
         .expect("start provider");
     let address = layout.root.path().join("treadmill-notice.addr");
@@ -1353,31 +1353,251 @@ async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
     wait_for_turn_ends(&frames, 3).await;
 
     let bodies = service.request_bodies().await;
+    let expected_ids: Vec<String> = (0..calls.len())
+        .map(|index| format!("toolu_scheduled_{index}"))
+        .collect();
+    assert_eq!(
+        expected_ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        calls.len(),
+        "all five scheduled tool call ids must be unique"
+    );
+    assert_eq!(
+        bodies.len(),
+        calls.len() + 2,
+        "expected five treadmill requests plus notice and user requests: {bodies:?}"
+    );
+
+    let message_texts = |message: &serde_json::Value| -> Vec<String> {
+        match &message["content"] {
+            serde_json::Value::String(text) => vec![text.clone()],
+            serde_json::Value::Array(blocks) => blocks
+                .iter()
+                .filter(|block| block["type"] == "text")
+                .filter_map(|block| block["text"].as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let has_tool_blocks = |message: &serde_json::Value| -> bool {
+        message["content"].as_array().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| matches!(block["type"].as_str(), Some("tool_use" | "tool_result")))
+        })
+    };
+
+    for (request_index, raw_body) in bodies.iter().enumerate() {
+        let body = parse_body(raw_body);
+        let paired = e2e::scripted::validate_tool_call_pairs(&body)
+            .unwrap_or_else(|error| panic!("request {request_index} broke tool pairing ({error}): {body}"));
+        let expected_slice = &expected_ids[..request_index.min(calls.len())];
+        assert_eq!(
+            paired.as_slice(),
+            expected_slice,
+            "request {request_index} paired tool ids did not match expected order/count: {body}"
+        );
+        let messages = body["messages"].as_array().expect("messages array");
+        assert!(!messages.is_empty(), "request {request_index} must not be empty");
+        let mut tool_use_ids = Vec::new();
+        let mut tool_result_ids = Vec::new();
+        for message in messages {
+            for block in message["content"].as_array().into_iter().flatten() {
+                match block["type"].as_str() {
+                    Some("tool_use") => {
+                        assert_eq!(
+                            block["name"].as_str(),
+                            Some("WorkflowValidate"),
+                            "request {request_index} carried unexpected tool_use: {block}"
+                        );
+                        tool_use_ids.push(block["id"].as_str().expect("tool_use id").to_string());
+                    }
+                    Some("tool_result") => {
+                        assert_ne!(
+                            block.get("is_error").and_then(serde_json::Value::as_bool),
+                            Some(true),
+                            "request {request_index} carried error or synthetic tool_result: {block}"
+                        );
+                        tool_result_ids.push(
+                            block["tool_use_id"].as_str().expect("tool_result tool_use_id").to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(tool_use_ids.as_slice(), expected_slice, "request {request_index} tool_use ids: {body}");
+        assert_eq!(tool_result_ids.as_slice(), expected_slice, "request {request_index} tool_result ids: {body}");
+        assert_eq!(
+            tool_use_ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            expected_slice.len(),
+            "request {request_index} duplicated a tool_use id: {tool_use_ids:?}"
+        );
+        assert_eq!(
+            tool_result_ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            expected_slice.len(),
+            "request {request_index} duplicated a tool_result id: {tool_result_ids:?}"
+        );
+        assert_eq!(messages[0]["role"].as_str(), Some("user"), "request {request_index} must open with user");
+        assert_eq!(
+            message_texts(&messages[0]),
+            [FIRST_PROMPT],
+            "request {request_index} must preserve the opening user prompt: {body}"
+        );
+        if request_index < calls.len() {
+            assert!(
+                !user_text_contains(&body, NOTICE_POINTER),
+                "treadmill request {request_index} unexpectedly carried notice: {body}"
+            );
+            assert!(
+                !user_text_contains(&body, FOLLOWUP),
+                "treadmill request {request_index} unexpectedly carried follow-up: {body}"
+            );
+        }
+    }
+
+    let trailing_user_turn = |body: &serde_json::Value| -> (usize, Vec<String>, Vec<String>, Vec<String>) {
+        let messages = body["messages"].as_array().expect("messages array");
+        assert_eq!(
+            messages.last().and_then(|message| message["role"].as_str()),
+            Some("user"),
+            "request must end with a user-role message: {body}"
+        );
+        let last_assistant = messages
+            .iter()
+            .rposition(|message| message["role"] == "assistant")
+            .unwrap_or_else(|| panic!("request must contain a preceding assistant turn: {body}"));
+        let assistant_texts = message_texts(&messages[last_assistant]);
+        assert!(
+            !has_tool_blocks(&messages[last_assistant]),
+            "preceding assistant boundary must be a settled text reply, not a tool call: {body}"
+        );
+        let tail = &messages[last_assistant + 1..];
+        assert!(!tail.is_empty(), "trailing user turn must not be empty: {body}");
+        let mut user_inputs = Vec::new();
+        let mut reminders = Vec::new();
+        for message in tail {
+            assert_eq!(
+                message["role"].as_str(),
+                Some("user"),
+                "every message after the last assistant turn must have role user: {body}"
+            );
+            assert!(!has_tool_blocks(message), "new turn tail must not carry tool blocks: {body}");
+            for text in message_texts(message) {
+                if text.contains("<system-reminder>") {
+                    reminders.push(text);
+                } else {
+                    user_inputs.push(text);
+                }
+            }
+        }
+        (last_assistant, assistant_texts, user_inputs, reminders)
+    };
+
     let post_treadmill = &bodies[requests_after_treadmill..];
     assert_eq!(post_treadmill.len(), 2, "expected notice and user provider requests: {post_treadmill:?}");
-    let last_user_text_contains = |body: &serde_json::Value, needle: &str| {
-        user_texts(body).last().is_some_and(|blocks| blocks.iter().any(|text| text.contains(needle)))
-    };
     let notice_body = parse_body(&post_treadmill[0]);
-    assert!(last_user_text_contains(&notice_body, NOTICE_POINTER), "notice request body: {notice_body}");
+    let (notice_boundary, notice_prev_assistant, notice_inputs, notice_reminders) =
+        trailing_user_turn(&notice_body);
+    assert!(
+        notice_prev_assistant.iter().any(|text| text.contains("self-verification loop")),
+        "notice turn must follow the verification-treadmill closer: {notice_prev_assistant:?}"
+    );
+    assert_eq!(
+        notice_inputs,
+        [NOTICE_POINTER],
+        "notice turn's latest user input must be only the notice pointer: {notice_body}"
+    );
+    assert!(
+        notice_reminders.iter().any(|text| {
+            text.contains("[zo:task-continuity]") && text.contains("<system-reminder>")
+        }),
+        "notice turn's trailing user role must carry its task-continuity reminder wrapper: {notice_reminders:?}"
+    );
+    assert!(
+        notice_reminders.iter().any(|text| {
+            text.contains("[zo:turn-budget-continuation]") && text.contains("<system-reminder>")
+        }),
+        "notice turn's trailing user role must carry the post-treadmill continuation wrapper: {notice_reminders:?}"
+    );
     assert!(!user_text_contains(&notice_body, FOLLOWUP), "notice request carried follow-up: {notice_body}");
-    let followup_body = parse_body(&post_treadmill[1]);
-    assert!(last_user_text_contains(&followup_body, FOLLOWUP), "follow-up request body: {followup_body}");
-    assert!(!last_user_text_contains(&followup_body, NOTICE_POINTER), "follow-up latest user was notice: {followup_body}");
 
+    let followup_body = parse_body(&post_treadmill[1]);
+    let (followup_boundary, followup_prev_assistant, followup_inputs, followup_reminders) =
+        trailing_user_turn(&followup_body);
+    assert!(
+        followup_boundary > notice_boundary,
+        "follow-up turn must open after the notice turn's assistant reply ({followup_boundary} <= {notice_boundary})"
+    );
+    assert_eq!(
+        followup_prev_assistant,
+        [AFTER_TREADMILL_ANSWER],
+        "follow-up turn must directly follow the notice turn's assistant answer: {followup_body}"
+    );
+    assert!(
+        followup_body["messages"].as_array().expect("messages array")[notice_boundary + 1..followup_boundary]
+            .iter()
+            .any(|message| {
+                message["role"] == "user"
+                    && message_texts(message).iter().any(|text| text.as_str() == NOTICE_POINTER)
+            }),
+        "notice input must stay in the turn before the notice assistant reply: {followup_body}"
+    );
+    assert_eq!(
+        followup_inputs,
+        [FOLLOWUP],
+        "follow-up turn's latest user input must be only the fresh person input: {followup_body}"
+    );
+    assert!(
+        followup_reminders.iter().all(|text| !text.contains(NOTICE_POINTER)),
+        "follow-up trailing reminders must not repeat the notice pointer: {followup_reminders:?}"
+    );
+    assert!(
+        followup_reminders.iter().all(|text| !text.contains("[zo:task-continuity]")),
+        "follow-up person turn should not carry a mail-pointer continuity wrapper: {followup_reminders:?}"
+    );
+
+    let turn_events: Vec<(String, u64, Option<String>)> = frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame["type"] == "turn")
+        .map(|frame| {
+            (
+                frame["phase"].as_str().unwrap_or_default().to_string(),
+                frame["turn_id"].as_u64().expect("turn frame carries turn_id"),
+                frame["origin"].as_str().map(str::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        turn_events.len(),
+        6,
+        "expected three non-overlapping start/end turn boundaries: {turn_events:?}"
+    );
+    let phases: Vec<&str> = turn_events.iter().map(|(phase, _, _)| phase.as_str()).collect();
+    assert_eq!(
+        phases,
+        ["start", "end", "start", "end", "start", "end"],
+        "turn phases must alternate start/end: {turn_events:?}"
+    );
+    assert_eq!(turn_events[0].1, turn_events[1].1, "first turn start/end id mismatch: {turn_events:?}");
+    assert_eq!(turn_events[2].1, turn_events[3].1, "notice turn start/end id mismatch: {turn_events:?}");
+    assert_eq!(turn_events[4].1, turn_events[5].1, "follow-up turn start/end id mismatch: {turn_events:?}");
+    assert!(
+        turn_events[0].1 < turn_events[2].1 && turn_events[2].1 < turn_events[4].1,
+        "turn ids must advance across distinct turns: {turn_events:?}"
+    );
     assert_eq!(turn_starts(&frames), vec![None, Some("notice".to_string()), None], "turn origins");
     let records = user_records(&layout.sessions);
-    let origin_of = |words: &str| {
-        records
-            .iter()
-            .find(|(said, _)| said.contains(words))
-            .unwrap_or_else(|| panic!("no user record holds {words:?}: {records:?}"))
-            .1
-            .clone()
-    };
-    assert_eq!(origin_of(FIRST_PROMPT), None, "{records:?}");
-    assert_eq!(origin_of(NOTICE_POINTER), Some("notice".to_string()), "{records:?}");
-    assert_eq!(origin_of(FOLLOWUP), None, "{records:?}");
+    assert_eq!(
+        records,
+        vec![
+            (FIRST_PROMPT.to_string(), None),
+            (NOTICE_POINTER.to_string(), Some("notice".to_string())),
+            (FOLLOWUP.to_string(), None),
+        ],
+        "stored user records must preserve all three turns and their origins"
+    );
     watcher.abort();
     let _ = run.finish();
 }

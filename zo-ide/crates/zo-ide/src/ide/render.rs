@@ -660,6 +660,7 @@ impl<W: Write> Renderer<W> {
     /// 턴을 닫는다: 열린 텍스트 세그먼트를 flush 하고, 본 적 있는 `Usage` 로
     /// `tokens used` 푸터를 찍는다. `Usage` 가 없었으면 푸터도 없다.
     pub fn finish_turn(&mut self) {
+        self.answer_so_far.clear();
         // JSON 모드의 사용량은 이미 `{"type":"usage"}` 로 나갔다. 그 위에 산문
         // 푸터를 얹으면 파싱되지 않는 줄이 턴마다 하나씩 생긴다.
         if self.options.json {
@@ -1147,6 +1148,72 @@ mod tests {
         for fetch in [false, true] {
             let preview = ToolPreview::Search { query: "https://example.com/models/zq".to_string(), fetch };
             assert_eq!(super::preview_summary(&preview, "fallback"), "https://example.com/models/zq");
+        }
+    }
+
+    #[test]
+    fn unfinished_text_buffer_clears_at_turn_boundary_without_merging_across_turns() {
+        use runtime::message_stream::{BlockIdGen, RenderBlock};
+
+        let assistant_texts = |output: &str| -> Vec<String> {
+            output
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json line"))
+                .filter(|event| event["type"] == "assistant")
+                .map(|event| event["text"].as_str().expect("assistant text").to_string())
+                .collect()
+        };
+
+        for json in [false, true] {
+            let ids = BlockIdGen::default();
+            let options = RenderOptions { json, color: false, ..RenderOptions::default() };
+
+            // Interrupted before any completed answer.
+            let mut before_out = Vec::new();
+            let mut before = Renderer::new(&mut before_out, options.clone());
+            let _ = before.push(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: false });
+            before.finish_turn();
+            assert_eq!(before.last_assistant_message(), "");
+            let _ = before.push(RenderBlock::TextDelta { id: ids.next(), text: "나".into(), done: true });
+            before.finish_turn();
+            assert_eq!(before.last_assistant_message(), "나");
+            drop(before);
+            let before_text = String::from_utf8_lossy(&before_out);
+            assert!(before_text.contains('가') && before_text.contains('나'), "{before_text}");
+            if json {
+                assert_eq!(assistant_texts(&before_text), vec!["나"]);
+            }
+
+            // Interrupted after a completed answer keeps the prior done result and screen output.
+            let mut after_out = Vec::new();
+            let mut after = Renderer::new(&mut after_out, options.clone());
+            let _ = after.push(RenderBlock::TextDelta { id: ids.next(), text: "이전".into(), done: true });
+            after.finish_turn();
+            assert_eq!(after.last_assistant_message(), "이전");
+            let _ = after.push(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: false });
+            after.finish_turn();
+            assert_eq!(after.last_assistant_message(), "이전");
+            let _ = after.push(RenderBlock::TextDelta { id: ids.next(), text: "나".into(), done: true });
+            after.finish_turn();
+            assert_eq!(after.last_assistant_message(), "나");
+            drop(after);
+            let after_text = String::from_utf8_lossy(&after_out);
+            assert!(
+                after_text.contains("이전") && after_text.contains('가') && after_text.contains('나'),
+                "{after_text}"
+            );
+            if json {
+                assert_eq!(assistant_texts(&after_text), vec!["이전", "나"]);
+            }
+
+            // Multi-chunk done:true within one turn still joins.
+            let mut joined_out = Vec::new();
+            let mut joined = Renderer::new(&mut joined_out, options);
+            let same = ids.next();
+            let _ = joined.push(RenderBlock::TextDelta { id: same, text: "가".into(), done: false });
+            let _ = joined.push(RenderBlock::TextDelta { id: same, text: "나".into(), done: true });
+            joined.finish_turn();
+            assert_eq!(joined.last_assistant_message(), "가나");
         }
     }
 }

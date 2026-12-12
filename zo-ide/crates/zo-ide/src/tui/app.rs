@@ -6692,6 +6692,8 @@ impl Ui {
             self.say_stream(&tail);
             self.segment = Segment::None;
         self.segment_drawn = 0;
+            self.transcript_answer.clear();
+            self.passport_gate = PassportGate::default();
                 return;
         }
         self.segment = Segment::None;
@@ -9180,6 +9182,7 @@ impl App {
                         permission_blocked: &mut permission_blocked,
                         question_blocked: &mut question_blocked,
                         last_draw,
+                        now: None,
                     };
                     let should_draw = process_turn_block_batch(
                         ui,
@@ -9619,6 +9622,7 @@ struct TurnBlockBatchContext<'a> {
     permission_blocked: &'a mut bool,
     question_blocked: &'a mut bool,
     last_draw: Instant,
+    now: Option<Instant>,
 }
 
 /// Absorbs up to `BLOCK_COALESCE_BATCH` queued `RenderBlock` items in one wake.
@@ -9711,7 +9715,10 @@ fn process_turn_block_batch(
     if ui.text_ready_for_first_draw() {
         first_visible_text = true;
     }
-    urgent || first_visible_text || ctx.last_draw.elapsed() >= STREAM_FRAME_INTERVAL
+    let elapsed = ctx
+        .now
+        .map_or_else(|| ctx.last_draw.elapsed(), |now| now.saturating_duration_since(ctx.last_draw));
+    urgent || first_visible_text || elapsed >= STREAM_FRAME_INTERVAL
 }
 
 const AGENT_RESULT_ID: &str = "agent-result";
@@ -12739,6 +12746,17 @@ mod tests {
         autonomous_writes: bool,
         last_draw: std::time::Instant,
     ) -> BatchProbe {
+        run_block_batch_at(ui, rx, last_assistant, autonomous_writes, last_draw, None)
+    }
+
+    fn run_block_batch_at(
+        ui: &mut super::Ui,
+        rx: &mut tokio::sync::mpsc::Receiver<RenderBlock>,
+        last_assistant: &mut String,
+        autonomous_writes: bool,
+        last_draw: std::time::Instant,
+        now: Option<std::time::Instant>,
+    ) -> BatchProbe {
         let first_block = rx.try_recv().expect("at least one block queued");
         let mut published = Vec::new();
         let mut cancelled = 0usize;
@@ -12752,6 +12770,7 @@ mod tests {
                 permission_blocked: &mut permission_blocked,
                 question_blocked: &mut question_blocked,
                 last_draw,
+                now,
             };
             super::process_turn_block_batch(
                 ui,
@@ -12815,6 +12834,16 @@ mod tests {
             last_draw: std::time::Instant,
         ) -> BatchProbe {
             run_block_batch(&mut self.ui, rx, &mut self.assistant, autonomous_writes, last_draw)
+        }
+
+        fn run_batch_at(
+            &mut self,
+            rx: &mut tokio::sync::mpsc::Receiver<RenderBlock>,
+            autonomous_writes: bool,
+            last_draw: std::time::Instant,
+            now: std::time::Instant,
+        ) -> BatchProbe {
+            run_block_batch_at(&mut self.ui, rx, &mut self.assistant, autonomous_writes, last_draw, Some(now))
         }
     }
 
@@ -12893,54 +12922,146 @@ mod tests {
 
     #[test]
     fn first_visible_text_exempts_last_draw_gate_only_until_first_draw() {
-        let mut fixture = StreamFixture::new(test_ui());
         let ids = BlockIdGen::default();
-        let id = ids.next();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         let label = runtime::REASONING_PASSPORT_LABEL;
+        let t0 = std::time::Instant::now();
+        let before_gate = t0 + Duration::from_millis(15);
+        let at_gate = t0 + super::STREAM_FRAME_INTERVAL;
 
-        // Invisible prefixes (empty, spaces, newline, passport label prefix) do not bypass 16ms gate.
-        for piece in ["", "   ", "\n", &label[..8]] {
-            tx.try_send(RenderBlock::TextDelta { id, text: piece.to_string(), done: false })
-                .expect("queue invisible piece");
-            let probe = fixture.run_batch(&mut rx, false, std::time::Instant::now());
+        // Invisible spaces do not bypass the 16ms gate; first visible text after spaces does.
+        let mut spaces = StreamFixture::new(test_ui());
+        let spaces_id = ids.next();
+        let (stx, mut srx) = tokio::sync::mpsc::channel(16);
+        for (piece, now) in [("", t0), ("   ", before_gate)] {
+            stx.try_send(RenderBlock::TextDelta { id: spaces_id, text: piece.into(), done: false }).unwrap();
+            let probe = spaces.run_batch_at(&mut srx, false, t0, now);
             assert!(!probe.should_draw, "{piece:?} is invisible and must not bypass last_draw");
         }
+        stx.try_send(RenderBlock::TextDelta { id: spaces_id, text: "첫 글".into(), done: false }).unwrap();
+        assert!(spaces.run_batch_at(&mut srx, false, t0, t0).should_draw);
+        assert!(spaces.painted().iter().any(|row| row.contains("첫 글")));
 
-        // First visible text after passport label draws immediately even with 0ms elapsed.
+        // Label only strips at the exact start: after spaces, a label prefix is visible text.
+        let mut after_spaces = StreamFixture::new(test_ui());
+        let after_spaces_id = ids.next();
+        let (atx, mut arx) = tokio::sync::mpsc::channel(8);
+        atx.try_send(RenderBlock::TextDelta { id: after_spaces_id, text: "   ".into(), done: false }).unwrap();
+        assert!(!after_spaces.run_batch_at(&mut arx, false, t0, t0).should_draw);
+        atx.try_send(RenderBlock::TextDelta { id: after_spaces_id, text: label[..8].into(), done: false }).unwrap();
+        assert!(after_spaces.run_batch_at(&mut arx, false, t0, t0).should_draw);
+        assert!(after_spaces.painted().iter().any(|row| row.contains(&label[..8])));
+
+        // Invisible newline in a fresh StreamFixture does not bypass the 16ms gate.
+        let mut newline = StreamFixture::new(test_ui());
+        let newline_id = ids.next();
+        let (ntx, mut nrx) = tokio::sync::mpsc::channel(8);
+        ntx.try_send(RenderBlock::TextDelta { id: newline_id, text: "\n".into(), done: false }).unwrap();
+        assert!(!newline.run_batch_at(&mut nrx, false, t0, before_gate).should_draw);
+        ntx.try_send(RenderBlock::TextDelta { id: newline_id, text: "개행 뒤".into(), done: false }).unwrap();
+        assert!(newline.run_batch_at(&mut nrx, false, t0, t0).should_draw);
+        assert!(newline.painted().iter().any(|row| row.contains("개행 뒤")));
+
+        // Split leading passport label in a fresh StreamFixture stays hidden, then first visible text draws at 0ms.
+        let mut fixture = StreamFixture::new(test_ui());
+        let id = ids.next();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        tx.try_send(RenderBlock::TextDelta { id, text: label[..8].into(), done: false }).unwrap();
+        assert!(!fixture.run_batch_at(&mut rx, false, t0, before_gate).should_draw);
         tx.try_send(RenderBlock::TextDelta {
             id,
             text: format!("{}첫 보이는 글", &label[8..]),
             done: false,
         })
-        .expect("queue first visible text");
-        let first = fixture.run_batch(&mut rx, false, std::time::Instant::now());
-        assert!(first.should_draw, "first visible text bypasses 16ms gate");
+        .unwrap();
+        assert!(fixture.run_batch_at(&mut rx, false, t0, t0).should_draw);
         let rows = fixture.painted();
         assert!(rows.iter().any(|row| row.contains("첫 보이는 글")), "{rows:#?}");
         assert!(!rows.iter().any(|row| row.contains(label)), "passport label stripped: {rows:#?}");
 
-        // Subsequent deltas of the same drawn segment obey the 16ms gate.
-        tx.try_send(RenderBlock::TextDelta { id, text: " 후속".to_string(), done: false })
-            .expect("queue followup");
-        let gated = fixture.run_batch(&mut rx, false, std::time::Instant::now());
-        assert!(!gated.should_draw, "subsequent delta obeys 16ms last_draw gate");
-
-        tx.try_send(RenderBlock::TextDelta { id, text: " 끝".to_string(), done: true })
-            .expect("queue done after interval");
-        let elapsed_ok = fixture.run_batch(&mut rx, false, past_stream_interval());
-        assert!(elapsed_ok.should_draw);
+        // Subsequent deltas of the drawn segment obey the deterministic 16ms gate (0ms/15ms blocked, 16ms draws).
+        tx.try_send(RenderBlock::TextDelta { id, text: " 후속".into(), done: false }).unwrap();
+        assert!(!fixture.run_batch_at(&mut rx, false, t0, t0).should_draw);
+        tx.try_send(RenderBlock::TextDelta { id, text: " 대기".into(), done: false }).unwrap();
+        assert!(!fixture.run_batch_at(&mut rx, false, t0, before_gate).should_draw);
+        tx.try_send(RenderBlock::TextDelta { id, text: " 끝".into(), done: true }).unwrap();
+        assert!(fixture.run_batch_at(&mut rx, false, t0, at_gate).should_draw);
 
         // Single-chunk done:true answer also bypasses 16ms gate on first visible text.
         let mut single = StreamFixture::new(test_ui());
         let mut single_batch = QueuedBatch::new(
             4,
-            [RenderBlock::TextDelta { id: ids.next(), text: "단답.".to_string(), done: true }],
+            [RenderBlock::TextDelta { id: ids.next(), text: "단답.".into(), done: true }],
         );
-        let single_probe = single.run_batch(&mut single_batch.rx, false, std::time::Instant::now());
-        assert!(single_probe.should_draw, "single-chunk done:true first answer draws immediately");
+        assert!(single.run_batch_at(&mut single_batch.rx, false, t0, t0).should_draw);
         let single_rows = single.full_rows();
         assert!(single_rows.iter().any(|row| row.contains("단답.")), "{single_rows:#?}");
+    }
+
+    #[test]
+    fn unfinished_text_buffer_clears_at_turn_boundary_without_merging_across_turns() {
+        let assistant_entries = |ui: &super::Ui| -> Vec<String> {
+            ui.transcript_items
+                .iter()
+                .filter_map(|entry| match entry {
+                    transcript::Entry::Replay(ReplayItem::Assistant(text)) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let end_turn = |fixture: &mut StreamFixture| {
+            fixture.ui.close_segment();
+            fixture.ui.flush_transcript_reasoning();
+        };
+
+        // Interrupted before any completed answer.
+        let ids = BlockIdGen::default();
+        let mut before = StreamFixture::new(test_ui());
+        before.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: false });
+        end_turn(&mut before);
+        assert_eq!(before.ui.last_answer, "");
+        assert!(assistant_entries(&before.ui).is_empty());
+        let after_cut = before.full_rows();
+        assert!(after_cut.iter().any(|row| row.contains('가')), "{after_cut:#?}");
+
+        before.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "나".into(), done: true });
+        end_turn(&mut before);
+        assert_eq!(before.ui.last_answer, "나");
+        assert_eq!(assistant_entries(&before.ui), vec!["나"]);
+        let after_next = before.full_rows();
+        assert!(after_next.iter().any(|row| row.contains('가')), "{after_next:#?}");
+        assert!(after_next.iter().any(|row| row.contains('나')), "{after_next:#?}");
+
+        // Interrupted after a completed answer keeps the prior done result and screen output.
+        let mut after = StreamFixture::new(test_ui());
+        after.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "이전".into(), done: true });
+        end_turn(&mut after);
+        assert_eq!(after.ui.last_answer, "이전");
+
+        after.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: false });
+        end_turn(&mut after);
+        assert_eq!(after.ui.last_answer, "이전");
+        assert_eq!(assistant_entries(&after.ui), vec!["이전"]);
+
+        after.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "나".into(), done: true });
+        end_turn(&mut after);
+        assert_eq!(after.ui.last_answer, "나");
+        assert_eq!(assistant_entries(&after.ui), vec!["이전", "나"]);
+        let rows = after.full_rows();
+        assert!(rows.iter().any(|row| row.contains("이전")), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains('가')), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains('나')), "{rows:#?}");
+
+        // Interrupted split passport label does not leak into the next turn,
+        // and normal multi-chunk done:true within one turn still joins.
+        let label = runtime::REASONING_PASSPORT_LABEL;
+        let mut passport = StreamFixture::new(test_ui());
+        passport.ui.block(RenderBlock::TextDelta { id: ids.next(), text: label[..8].into(), done: false });
+        end_turn(&mut passport);
+        let multi = ids.next();
+        passport.ui.block(RenderBlock::TextDelta { id: multi, text: format!("{label}\n가"), done: false });
+        passport.ui.block(RenderBlock::TextDelta { id: multi, text: "나".into(), done: true });
+        end_turn(&mut passport);
+        assert_eq!(passport.ui.last_answer, "가나");
     }
 
     #[test]

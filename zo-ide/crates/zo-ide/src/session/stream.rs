@@ -71,11 +71,38 @@ impl std::fmt::Display for TurnAborted {
     }
 }
 
+/// How often a stop is looked for while a turn or a `/compact` is in flight.
+/// The stop is a flag with no waker ([`runtime::HookAbortSignal`]), so it is polled.
+const ABORT_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+pub(in crate::session) async fn wait_for_abort(abort: &runtime::HookAbortSignal) {
+    while !abort.is_aborted() {
+        tokio::time::sleep(ABORT_POLL).await;
+    }
+}
+
+enum StreamRace {
+    Decided(Result<runtime::TurnSummary, runtime::StreamingTurnError>),
+    DecidedNoDrain(Result<runtime::TurnSummary, runtime::StreamingTurnError>),
+    ReceiverDropped,
+    Aborted,
+}
+
+enum StreamOutcome {
+    Decided(
+        Result<runtime::TurnSummary, runtime::StreamingTurnError>,
+        Option<runtime::HookAbortOrigin>,
+    ),
+    ReceiverDropped,
+    Aborted,
+}
+
 /// 턴을 스트리밍 런타임으로 돌리며 모든 블록을 `block_tx` 로 전달한다.
 ///
-/// 포워딩 루프는 턴이 내부 sender 를 놓으면 끝난다. 호출자의 receiver 가
-/// 먼저 끊기면 진행 중 턴을 취소해, 사라진 소비자를 위해 비싼 모델 요청이
-/// 끝까지 돌지 않게 한다.
+/// 취소 감시는 런타임 턴이 결정되는 순간까지만 경합한다. 일단 턴이 성공 또는
+/// 실패로 결정되면, 화면 채널 전송 대기 중 늦은 취소나 receiver drop 이 그
+/// 결과를 바꾸지 않는다. 아직 미완료인 상태에서 호출자의 receiver 가 끊기면
+/// 진행 중 턴을 호스트 중단으로 취소한다.
 pub(crate) async fn drive_render_stream(
     rt: &mut runtime::ConversationRuntime<crate::AnthropicRuntimeClient, crate::CliToolExecutor>,
     live_client: Arc<dyn runtime::AsyncApiClient>,
@@ -86,7 +113,7 @@ pub(crate) async fn drive_render_stream(
     model: &str,
     block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
     prompter: Arc<dyn runtime::permission::PermissionPrompter>,
-) -> Result<runtime::TurnSummary, TurnAborted> {
+) -> Option<Result<runtime::TurnSummary, TurnAborted>> {
     rt.tool_executor_mut()
         .tool_registry_mut()
         .context()
@@ -102,11 +129,15 @@ async fn drive_render_stream_with<C, E>(
     model: &str,
     block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
     prompter: Arc<dyn runtime::permission::PermissionPrompter>,
-) -> Result<runtime::TurnSummary, TurnAborted>
+) -> Option<Result<runtime::TurnSummary, TurnAborted>>
 where
     C: runtime::ApiClient,
     E: runtime::ToolExecutor,
 {
+    let abort = rt.hook_abort_signal();
+    if abort.is_aborted() {
+        return None;
+    }
     rt.set_async_api_client(live_client);
     rt.set_context_model(model);
     let (render_tx, mut render_rx) = tokio::sync::mpsc::channel::<RenderBlock>(64);
@@ -114,7 +145,7 @@ where
     // 턴 시작을 알리는 `· session start · model …` System 블록이 여기 있었다.
     // codex 패인에는 그런 줄이 없다 — 배너가 이미 모델을 말했고, 턴마다
     // 되풀이할 이유도 없다. 렌더러에서 문자열로 숨기는 대신 근원에서 뺀다.
-    let turn_result = {
+    let stream_outcome = {
         let turn = rt.run_turn_streaming_maybe_deep(input, images, render_tx, prompter);
         let forward = async {
             while let Some(block) = render_rx.recv().await {
@@ -122,25 +153,54 @@ where
             }
             Ok::<(), ()>(())
         };
+        let abort_wait = wait_for_abort(&abort);
         tokio::pin!(turn);
         tokio::pin!(forward);
-        tokio::select! {
+        tokio::pin!(abort_wait);
+        let raced = tokio::select! {
             biased;
-            turn_result = &mut turn => {
-                let _ = (&mut forward).await;
-                Ok(turn_result)
-            }
+            turn_result = &mut turn => StreamRace::Decided(turn_result),
             forward_result = &mut forward => match forward_result {
-                Ok(()) => Ok((&mut turn).await),
-                Err(()) => Err(()),
+                Ok(()) => tokio::select! {
+                    biased;
+                    turn_result = &mut turn => StreamRace::DecidedNoDrain(turn_result),
+                    () = &mut abort_wait => StreamRace::Aborted,
+                },
+                Err(()) => StreamRace::ReceiverDropped,
             },
+            () = &mut abort_wait => StreamRace::Aborted,
+        };
+        match raced {
+            StreamRace::Decided(turn_result) => {
+                let origin = abort.origin();
+                tokio::select! {
+                    biased;
+                    _ = &mut forward => {}
+                    () = &mut abort_wait => {}
+                }
+                StreamOutcome::Decided(turn_result, origin)
+            }
+            StreamRace::DecidedNoDrain(turn_result) => {
+                StreamOutcome::Decided(turn_result, abort.origin())
+            }
+            StreamRace::ReceiverDropped => StreamOutcome::ReceiverDropped,
+            StreamRace::Aborted => StreamOutcome::Aborted,
         }
     };
 
-    if turn_result.is_err() && !rt.hook_abort_signal().is_handled() {
-        let _ = rt.cancel_streaming_turn_by_host("render stream receiver dropped");
+    match stream_outcome {
+        StreamOutcome::Decided(result, origin) => Some(classify_stream_outcome(Ok(result), origin)),
+        StreamOutcome::ReceiverDropped => {
+            if !rt.hook_abort_signal().is_handled() {
+                let _ = rt.cancel_streaming_turn_by_host("render stream receiver dropped");
+            }
+            Some(classify_stream_outcome(
+                Err(()),
+                rt.hook_abort_signal().origin(),
+            ))
+        }
+        StreamOutcome::Aborted => None,
     }
-    classify_stream_outcome(turn_result, rt.hook_abort_signal().origin())
 }
 
 fn classify_stream_outcome(
@@ -251,6 +311,10 @@ pub(crate) mod tests {
             error: &'static str,
         },
         EmitAndComplete(&'static [&'static str]),
+        EmitAndFail {
+            chunks: &'static [&'static str],
+            error: &'static str,
+        },
         HangUntilDropped,
     }
 
@@ -292,6 +356,18 @@ pub(crate) mod tests {
                         events.push(AssistantEvent::MessageStop);
                         Ok(events)
                     }
+                    ScriptedBehavior::EmitAndFail { chunks, error } => {
+                        for chunk in *chunks {
+                            let _ = render_tx
+                                .send(RenderBlock::TextDelta {
+                                    id: text_block_id,
+                                    text: (*chunk).to_string(),
+                                    done: false,
+                                })
+                                .await;
+                        }
+                        Err(RuntimeError::new(*error))
+                    }
                     ScriptedBehavior::HangUntilDropped => {
                         let _ = render_tx
                             .send(RenderBlock::TextDelta {
@@ -308,6 +384,32 @@ pub(crate) mod tests {
         }
     }
 
+    async fn drive_scripted(
+        rt: &mut ConversationRuntime<UnusedSyncClient, StaticToolExecutor>,
+        signal: &HookAbortSignal,
+        behavior: ScriptedBehavior,
+        block_tx: mpsc::Sender<RenderBlock>,
+    ) -> Result<runtime::TurnSummary, TurnAborted> {
+        let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient { behavior });
+        let completed = drive_render_stream_with(
+            rt,
+            client,
+            "run".to_string(),
+            Vec::new(),
+            "claude-sonnet-4-6",
+            block_tx,
+            Arc::new(DenyPrompter),
+        )
+        .await;
+        let user_cancel_requested = std::sync::atomic::AtomicBool::new(false);
+        crate::session::plain_session::resolve_turn_drive_result(
+            rt,
+            completed,
+            signal,
+            &user_cancel_requested,
+        )
+    }
+
     async fn run_scripted(
         signal: &HookAbortSignal,
         behavior: ScriptedBehavior,
@@ -320,19 +422,9 @@ pub(crate) mod tests {
     ) {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut rt, session_id) = test_runtime(dir.path(), signal);
-        let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient { behavior });
         let (block_tx, block_rx) = mpsc::channel(64);
         let mut block_rx = (!drop_rx).then_some(block_rx);
-        let outcome = drive_render_stream_with(
-            &mut rt,
-            client,
-            "run".to_string(),
-            Vec::new(),
-            "claude-sonnet-4-6",
-            block_tx,
-            Arc::new(DenyPrompter),
-        )
-        .await;
+        let outcome = drive_scripted(&mut rt, signal, behavior, block_tx).await;
         let mut texts = Vec::new();
         if let Some(rx) = block_rx.as_mut() {
             while let Ok(block) = rx.try_recv() {
@@ -402,8 +494,12 @@ pub(crate) mod tests {
                     }
                 }
             });
-            let (dir, session_id, outcome, _) =
-                run_scripted(&signal, ScriptedBehavior::WaitForAbort(entered), false).await;
+            let (dir, session_id, outcome, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                run_scripted(&signal, ScriptedBehavior::WaitForAbort(entered), false),
+            )
+            .await
+            .expect("scripted cancel wait must not hang");
             trigger.await.expect("trigger");
             let traces = runtime::turn_trace::read_session(dir.path(), &session_id);
             assert_eq!(traces.len(), 1);
@@ -459,5 +555,129 @@ pub(crate) mod tests {
         .await;
         assert_eq!(ok_outcome.expect("turn completes").iterations, 1);
         assert_eq!(texts, vec!["alpha ".to_string(), "beta".to_string()]);
+    }
+
+    #[derive(Clone, Copy)]
+    enum QueueAction {
+        DrainInOrder,
+        LateUserCancel,
+        LateHostAbort,
+        LateReceiverDrop,
+    }
+
+    async fn run_full_queue_case(
+        fail_error: Option<&'static str>,
+        action: QueueAction,
+    ) -> (
+        Result<runtime::TurnSummary, TurnAborted>,
+        Vec<String>,
+        Vec<runtime::TurnOutcome>,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let signal = HookAbortSignal::new();
+        let (mut rt, session_id) = test_runtime(dir.path(), &signal);
+        let (block_tx, block_rx) = mpsc::channel(1);
+        let probe = block_tx.clone();
+        let expected_trace = if fail_error.is_some() {
+            runtime::TurnOutcome::Failed
+        } else {
+            runtime::TurnOutcome::Completed
+        };
+        let behavior = match fail_error {
+            Some(error) => ScriptedBehavior::EmitAndFail {
+                chunks: &["first ", "second ", "third"],
+                error,
+            },
+            None => ScriptedBehavior::EmitAndComplete(&["first ", "second ", "third"]),
+        };
+        let trace_dir = dir.path().to_path_buf();
+        let trace_session = session_id.clone();
+        let trigger_signal = signal.clone();
+        let (keep_rx_alive, moved_rx) = match action {
+            QueueAction::DrainInOrder | QueueAction::LateReceiverDrop => (None, Some(block_rx)),
+            QueueAction::LateUserCancel | QueueAction::LateHostAbort => (Some(block_rx), None),
+        };
+        let trigger = tokio::spawn(async move {
+            let mut ready = false;
+            for _ in 0..200 {
+                let traces = runtime::turn_trace::read_session(&trace_dir, &trace_session);
+                if traces
+                    .last()
+                    .is_some_and(|record| record.outcome == expected_trace)
+                    && probe.capacity() == 0
+                {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(ready, "turn must decide while bounded channel is full");
+            drop(probe);
+            tokio::task::yield_now().await;
+            let mut texts = Vec::new();
+            match action {
+                QueueAction::DrainInOrder => {
+                    let mut rx = moved_rx.expect("receiver for normal drain");
+                    while let Some(block) = rx.recv().await {
+                        if let RenderBlock::TextDelta { text, .. } = block {
+                            texts.push(text);
+                        }
+                    }
+                }
+                QueueAction::LateUserCancel => trigger_signal.abort(),
+                QueueAction::LateHostAbort => trigger_signal.abort_host(),
+                QueueAction::LateReceiverDrop => drop(moved_rx),
+            }
+            texts
+        });
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drive_scripted(&mut rt, &signal, behavior, block_tx),
+        )
+        .await
+        .expect("decided full-queue stream must not hang");
+        drop(keep_rx_alive);
+        let texts = trigger.await.expect("trigger task");
+        let traces = runtime::turn_trace::read_session(dir.path(), &session_id)
+            .into_iter()
+            .map(|record| record.outcome)
+            .collect();
+        (outcome, texts, traces)
+    }
+
+    #[tokio::test]
+    async fn full_queue_preserves_decided_completion_and_failure_across_late_cancels_and_normal_drain()
+    {
+        let (drained_ok, drained_texts, drained_traces) =
+            run_full_queue_case(None, QueueAction::DrainInOrder).await;
+        assert_eq!(drained_ok.expect("normal drain completes").iterations, 1);
+        assert_eq!(
+            drained_texts,
+            vec![
+                "first ".to_string(),
+                "second ".to_string(),
+                "third".to_string()
+            ]
+        );
+        assert_eq!(drained_traces, vec![runtime::TurnOutcome::Completed]);
+
+        for action in [
+            QueueAction::LateUserCancel,
+            QueueAction::LateHostAbort,
+            QueueAction::LateReceiverDrop,
+        ] {
+            let (ok_outcome, _, ok_traces) = run_full_queue_case(None, action).await;
+            assert_eq!(ok_outcome.expect("decided completion survives").iterations, 1);
+            assert_eq!(ok_traces, vec![runtime::TurnOutcome::Completed]);
+
+            let (err_outcome, _, err_traces) =
+                run_full_queue_case(Some("provider 500 boom"), action).await;
+            assert_eq!(
+                err_outcome.expect_err("decided failure survives"),
+                TurnAborted::Failed("runtime: provider 500 boom".to_string())
+            );
+            assert_eq!(err_traces, vec![runtime::TurnOutcome::Failed]);
+        }
     }
 }
