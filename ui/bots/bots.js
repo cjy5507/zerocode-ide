@@ -93,6 +93,7 @@
     dirtyWhileHidden: false,
     liveStreams: new Map(),
     cancelledStreams: new Set(),
+    stoppedPlans: new Map(),
     channelClearGen: new Map(),
     discussionProgressByChannel: new Map(),
     activeDiscussionChannels: new Set(),
@@ -764,6 +765,7 @@
       case "running_command": base = t("bots.activityRunningCommand", "명령 실행 중"); break;
       case "waiting_approval": base = t("bots.activityWaitingApproval", "승인 대기 중"); break;
       case "writing_reply": base = t("bots.activityWritingReply", "응답 작성 중"); break;
+      case "browser_complete": base = t("bots.activityBrowserComplete", "브라우저 작업 완료"); break;
       default: return "";
     }
     return target ? `${base} · ${target}` : base;
@@ -773,8 +775,42 @@
     const el = slot?.querySelector(".bots-live-activity");
     if (!el) return;
     const label = activityLabel(msg.activity, msg.activity_target);
-    el.hidden = !label;
+    if (el.hidden !== !label) el.hidden = !label;
     if (el.textContent !== label) el.textContent = label;
+  }
+
+  // Only a literal line in a top-level paragraph is a status. The markdown renderer has already
+  // separated code, quotations and lists. Keep the original line available without changing the stream.
+  function syncCodexStatus(slot, text) {
+    if (!text.includes('::browser-complete{title="') && !slot.querySelector(".bots-live-status")) return;
+    const rows = slot.querySelectorAll(".bots-live-status");
+    const lines = new Set(text.match(/^::browser-complete\{title="[^"\\\r\n]+"\}$/gm));
+    let index = 0;
+    if (lines.size) {
+      for (const p of slot.querySelectorAll(".bots-msg-text > p.bots-md-p")) {
+        for (const node of [...p.childNodes]) {
+          if (!lines.has(node.data)) continue;
+          const prev = node.previousSibling;
+          const next = node.nextSibling;
+          if ((prev && prev.nodeName !== "BR") || (next && next.nodeName !== "BR")) continue;
+          let row = rows[index++];
+          if (!row) {
+            row = document.createElement("details");
+            row.className = "bots-live-status";
+            row.append(document.createElement("summary"), document.createElement("code"));
+            slot.querySelector(".bots-msg-row").before(row);
+          }
+          if (row.lastChild.textContent !== node.data) {
+            row.firstChild.textContent = activityLabel("browser_complete", node.data.slice('::browser-complete{title="'.length, -2));
+            row.lastChild.textContent = node.data;
+          }
+          (next || prev)?.remove();
+          node.remove();
+        }
+        if (!p.firstChild) p.remove();
+      }
+    }
+    for (; index < rows.length; index += 1) rows[index].remove();
   }
 
   function formatAttachmentLabel(att) {
@@ -2754,27 +2790,51 @@
 
   function renderBackgroundIndicator() {
     if (!dom.roomBgIndicator) return;
-    dom.roomBgIndicator.hidden = !Boolean(state.backgroundActiveByChannel.get(state.activeChannelId));
+    const channelId = state.activeChannelId;
+    const pending = state.approvals.filter((a) => a.status === "pending" && (a.channel_id || "ch-main") === channelId);
+    const streams = channelStreamEntries(channelId).filter(([, stream]) => !stream.rested);
+    const working = streams.some(([, stream]) => stream.activity !== "waiting_approval"
+      && state.moods[stream.botId] !== "waiting" && !pending.some((a) => a.bot_id === stream.botId));
+    const betweenTurns = !streams.length && !pending.length
+      && (state.discussionProgressByChannel.has(channelId) || state.backgroundActiveByChannel.get(channelId));
+    dom.roomBgIndicator.hidden = !working && !betweenTurns;
   }
 
+  // A live event can arrive before an earlier snapshot returns, even before the frame that paints it.
+  let activeSnapshot = null;
   async function rehydrateActiveChannelSnapshot(channelId = state.activeChannelId) {
     if (!channelId) return;
+    const request = { channelId, updatedBots: new Set() };
+    activeSnapshot = request;
     lastRehydrateAt = Date.now();
     const snap = await invokeCmd("bots_active_turns_snapshot", { channel_id: channelId }).catch(() => null);
-    if (!snap || typeof snap !== "object" || state.activeChannelId !== channelId) return;
+    if (activeSnapshot !== request) return;
+    activeSnapshot = null;
+    if (!snap || typeof snap !== "object" || state.activeChannelId !== channelId
+      || (snap.channel_id && snap.channel_id !== channelId) || deletedChannelIds.has(channelId)) return;
 
     if (Array.isArray(snap.streams)) {
-      deleteChannelStreams(channelId);
+      for (const [key, stream] of channelStreamEntries(channelId)) {
+        if (!request.updatedBots.has(stream.botId)) state.liveStreams.delete(key);
+      }
+      for (const [botId, room] of state.turnChannels) {
+        if (room !== channelId || request.updatedBots.has(botId) || snap.streams.some((s) => s?.bot_id === botId)) continue;
+        state.turnChannels.delete(botId);
+        state.stoppingBots.delete(botId);
+        if (isTurnMood(state.moods[botId])) state.moods[botId] = "idle";
+      }
       for (const s of snap.streams) {
-        if (!s?.bot_id) continue;
-        const ch = s.channel_id || channelId;
+        if (!s?.bot_id || (s.channel_id && s.channel_id !== channelId) || request.updatedBots.has(s.bot_id)) continue;
+        const key = streamKey(channelId, s.bot_id);
+        // The runtime omits cancelled calls. A snapshot requested after Stop can contain a new routine.
+        if (state.cancelledStreams.delete(key)) state.stoppingBots.delete(s.bot_id);
         if (s.mood) {
           state.moods[s.bot_id] = s.mood;
-          if (isTurnMood(s.mood)) state.turnChannels.set(s.bot_id, ch);
+          if (isTurnMood(s.mood)) state.turnChannels.set(s.bot_id, channelId);
           else state.turnChannels.delete(s.bot_id);
         }
-        state.liveStreams.set(streamKey(ch, s.bot_id), {
-          channelId: ch,
+        state.liveStreams.set(key, {
+          channelId,
           botId: s.bot_id,
           text: s.live_text || "",
           activity: s.activity || null,
@@ -2784,13 +2844,14 @@
       }
     }
 
-    if ("discussion_progress" in snap) {
+    if ("discussion_progress" in snap || Array.isArray(snap.streams)) {
       const dp = snap.discussion_progress;
-      if (dp?.discussion_phase && !["done", "stopped"].includes(dp.discussion_phase)) {
+      const phase = dp?.phase ?? dp?.discussion_phase;
+      if (phase && !["done", "stopped"].includes(phase)) {
         state.discussionProgressByChannel.set(channelId, {
-          phase: dp.discussion_phase,
-          completed: dp.discussion_completed ?? 0,
-          total: dp.discussion_total ?? 0,
+          phase,
+          completed: dp.completed ?? dp.discussion_completed ?? 0,
+          total: dp.total ?? dp.discussion_total ?? 0,
           activeBotIds: dp.active_bot_ids ?? [],
         });
       } else {
@@ -2798,14 +2859,14 @@
       }
     }
 
-    if (Array.isArray(snap.pending_approvals)) {
+    if (Array.isArray(snap.pending_approvals) && !request.approvalsChanged) {
       const others = state.approvals.filter((a) => (a.channel_id || "ch-main") !== channelId);
       state.approvals = [...others, ...snap.pending_approvals];
     }
 
-    if ("background_active" in snap) {
-      state.backgroundActiveByChannel.set(channelId, Boolean(snap.background_active));
-    }
+    // Streams and discussion progress are live facts. Only a relay between turns needs the snapshot flag.
+    state.backgroundActiveByChannel.set(channelId, Boolean(snap.background_active && !snap.streams?.length
+      && !snap.discussion_progress && !snap.pending_approvals?.length && !request.updatedBots.size));
     state.seenUsageSeqsByChannel.delete(channelId);
     saveChannelDraft(channelId);
 
@@ -3767,16 +3828,20 @@
         kept.delete(id);
       }
     }
-    let cursor = dom.approvalsStrip.firstElementChild;
     for (const appr of pending) {
       let card = kept.get(appr.id);
       if (!card) {
         card = appr.kind === "question" ? buildQuestionCard(appr) : buildApprovalCard(appr);
         card.dataset.approvalId = appr.id;
         card.dataset.lang = lang;
+        dom.approvalsStrip.appendChild(card);
       }
-      if (card === cursor) cursor = cursor.nextElementSibling;
-      else dom.approvalsStrip.insertBefore(card, cursor);
+      // A snapshot can list another room first. Moving a mounted card would blur its input.
+      const room = channelLabel(appr.channel_id || "ch-main");
+      const bot = botName(appr.bot_id);
+      const title = card.querySelector(".bots-request-title");
+      const label = `#${room} · ${appr.kind === "question" ? t("bots.questionTitle", "{{bot}}의 질문", { bot }) : bot}`;
+      if (title.textContent !== label) title.textContent = label;
     }
   }
 
@@ -3785,6 +3850,10 @@
       const args = { approval_id: appr.id, decision };
       if (answers) args.answers = answers;
       const updated = await invokePerson("bots_resolve_approval", args, ev);
+      if (activeSnapshot?.channelId === (appr.channel_id || "ch-main")) {
+        activeSnapshot.approvalsChanged = true;
+        activeSnapshot.updatedBots.add(appr.bot_id);
+      }
       const idx = state.approvals.findIndex((x) => x.id === appr.id);
       if (idx >= 0) state.approvals[idx] = updated;
       if (decision === "take_control") state.takeoverByBot.add(appr.bot_id);
@@ -3799,10 +3868,15 @@
   function buildApprovalCard(appr) {
     const card = document.createElement("div");
     card.className = "bots-approval-card";
+    const title = document.createElement("strong");
+    title.className = "bots-request-title";
+    title.id = `approval-title-${appr.id}`;
+    card.setAttribute("role", "group");
+    card.setAttribute("aria-labelledby", title.id);
     const text = document.createElement("span");
     const toolLabel = typeof appr.tool === "string" ? appr.tool.trim() : "";
     const summaryLabel = typeof appr.summary === "string" ? appr.summary : "";
-    text.textContent = `[${appr.bot_id}] ${toolLabel ? `${toolLabel}: ` : ""}${summaryLabel}`;
+    text.append(title, ` ${toolLabel ? `${toolLabel}: ` : ""}${summaryLabel}`);
     const actions = document.createElement("div");
     actions.className = "bots-approval-actions";
 
@@ -3830,11 +3904,9 @@
     const card = document.createElement("div");
     card.className = "bots-approval-card bots-question-card";
     card.setAttribute("role", "group");
-    const botName = state.registry.bots.find((bot) => bot.id === appr.bot_id)?.name || appr.bot_id;
     const title = document.createElement("p");
-    title.className = "bots-question-title";
+    title.className = "bots-request-title bots-question-title";
     title.id = `question-title-${appr.id}`;
-    title.textContent = t("bots.questionTitle", "{{bot}}의 질문", { bot: botName });
     card.setAttribute("aria-labelledby", title.id);
     card.appendChild(title);
 
@@ -4088,8 +4160,13 @@
   function isActiveRoomDiscussion(channelId) {
     return state.activeDiscussionChannels.has(channelId)
       || state.discussionProgressByChannel.has(channelId)
-      || state.roundActions.has(channelId)
-      || (isDiscussionRoom(channelId) && activeTurnBotsInChannel(channelId).length > 1);
+      || state.roundActions.has(channelId);
+  }
+
+  // A stopped plan stays in the transcript. A later routine does not belong to it.
+  function stoppablePlan(channelId) {
+    const plan = openDelegationPlan();
+    return plan?.channel_id === channelId && state.stoppedPlans.get(channelId) !== plan.seq ? plan : null;
   }
 
   /* The turn the Stop button ends: the active bot's when it runs in this room, else another bot's turn running here.
@@ -4097,20 +4174,21 @@
    * and the backend says whether anything was running there. */
   function stoppableTurn(channelId = state.activeChannelId) {
     const active = activeBot();
-    const running = activeTurnBotsInChannel(channelId);
+    const running = activeTurnBotsInChannel(channelId).filter((bot) => state.stoppingBots.has(bot.id)
+      || !state.cancelledStreams.has(streamKey(channelId, bot.id)));
     const bot = (active && running.find((candidate) => candidate.id === active.id)) || running[0];
     if (bot) return { bot, channelId };
     const pendingSend = state.sendingTurns.get(channelId);
-    if (pendingSend && !pendingSend.ended) {
+    if (pendingSend && !pendingSend.ended && !state.cancelledStreams.has(streamKey(channelId, pendingSend.botId))) {
       const sendingBot = state.registry.bots.find((candidate) => candidate.id === pendingSend.botId);
       if (sendingBot) return { bot: sendingBot, channelId };
     }
     // Between two turns of a delegation or discussion nothing runs, yet the chain is open: the person's Stop
     // stays available, naming the chair, and ends the remaining hops.
-    const plan = isChannelLocked(channelId) ? openDelegationPlan() : null;
+    const plan = isChannelLocked(channelId) ? stoppablePlan(channelId) : null;
     const chair = plan && state.registry.bots.find((candidate) => candidate.id === plan.sender_id);
     if (chair) return { bot: chair, channelId };
-    if (isChannelLocked(channelId) && state.discussionProgressByChannel.has(channelId)) {
+    if (state.discussionProgressByChannel.has(channelId)) {
       const discChair = roomMembers(channelId)[0];
       if (discChair) return { bot: discChair, channelId };
     }
@@ -4125,16 +4203,16 @@
     dom.btnStopTurn.disabled = stopping;
     dom.btnStopTurn.setAttribute("aria-busy", String(stopping));
     // In a delegation the one Stop ends all of it, whichever bot is at work, and its words say so.
-    const delegating = Boolean(openDelegationPlan());
+    const delegating = Boolean(stoppablePlan(turn.channelId));
     const discussing = !delegating && isActiveRoomDiscussion(turn.channelId);
-    dom.btnStopTurn.textContent = discussing
-      ? t("bots.stopDiscussion", "토론 중지")
-      : t("bots.stopTurn", "중지");
-    dom.btnStopTurn.setAttribute("aria-label", delegating
+    dom.btnStopTurn.textContent = delegating
       ? t("bots.stopDelegation", "분담 전체 중지")
       : discussing
         ? t("bots.stopDiscussion", "토론 중지")
-        : t("bots.stopTurnNamed", "{{bot}}의 응답 중지", { bot: turn.bot.name }));
+        : t("bots.stopTurn", "중지");
+    dom.btnStopTurn.setAttribute("aria-label", delegating || discussing
+      ? dom.btnStopTurn.textContent
+      : t("bots.stopTurnNamed", "{{bot}}의 응답 중지", { bot: turn.bot.name }));
     dom.btnStopTurn.title = delegating
       ? t("bots.stopDelegationHelp", "분담 전체를 지금 멈춥니다. 남은 봇과 결과 카드는 실행하지 않고, 하던 말은 남기지 않습니다")
       : discussing
@@ -4148,8 +4226,9 @@
     const turn = stoppableTurn();
     if (!turn || state.stopActions.has(turn.bot.id) || state.stoppingBots.has(turn.bot.id)) return;
     const { bot, channelId } = turn;
-    const delegating = Boolean(openDelegationPlan());
-    const runningAgy = delegating
+    const plan = stoppablePlan(channelId);
+    const roomWide = plan || isActiveRoomDiscussion(channelId);
+    const runningAgy = plan
       ? activeTurnBotsInChannel(channelId).find((candidate) => candidate.binding?.provider === "antigravity")
       : null;
     state.stopActions.add(bot.id);
@@ -4157,15 +4236,27 @@
     syncStopButton();
     try {
       if (await invokePerson("bots_cancel_turn", { channel_id: channelId, bot_id: bot.id }, ev)) {
+        if (activeSnapshot?.channelId === channelId) activeSnapshot = null;
         const note = runningAgy
           ? t("bots.delegationStopQueuedAntigravity", "남은 분담 턴을 취소했습니다. 실행 중인 {{bot}} 호출은 끝날 때까지 유지되며 응답은 저장하지 않습니다", { bot: runningAgy.name })
           : turnStoppedNote(bot);
-        state.cancelledStreams.add(streamKey(channelId, bot.id));
-        clearBotStream(channelId, bot.id, note);
-        if (runningAgy && runningAgy.id !== bot.id) {
-          state.cancelledStreams.add(streamKey(channelId, runningAgy.id));
-          clearBotStream(channelId, runningAgy.id, note);
+        if (roomWide) {
+          if (plan) state.stoppedPlans.set(channelId, plan.seq);
+          state.stoppingBots.delete(bot.id);
+          for (const member of [bot, ...roomMembers(channelId), ...activeTurnBotsInChannel(channelId)]) {
+            state.cancelledStreams.add(streamKey(channelId, member.id));
+          }
+          for (const [key] of channelStreamEntries(channelId)) state.cancelledStreams.add(key);
+          state.discussionProgressByChannel.delete(channelId);
+          state.activeDiscussionChannels.delete(channelId);
+          clearChannelStream(channelId, note);
+          renderDiscussionProgress();
+        } else {
+          state.cancelledStreams.add(streamKey(channelId, bot.id));
+          clearBotStream(channelId, bot.id, note);
         }
+        state.backgroundActiveByChannel.delete(channelId);
+        renderBackgroundIndicator();
         if (state.activeChannelId === channelId) dom.compileInfo.textContent = note;
       } else {
         state.stoppingBots.delete(bot.id);
@@ -4253,6 +4344,16 @@
 
   function clearCancelledStreamsForChannel(channelId) {
     if (!channelId) return;
+    if (activeSnapshot?.channelId === channelId) activeSnapshot = null;
+    state.stoppedPlans.delete(channelId);
+    if (deletedChannelIds.has(channelId)) {
+      state.activeDiscussionChannels.delete(channelId);
+      for (const [botId, room] of state.turnChannels) {
+        if (room !== channelId) continue;
+        state.turnChannels.delete(botId);
+        state.stoppingBots.delete(botId);
+      }
+    }
     const prefix = `${channelId}:`;
     for (const key of [...state.cancelledStreams]) {
       if (key.startsWith(prefix)) state.cancelledStreams.delete(key);
@@ -6008,21 +6109,20 @@
       if (!slot) {
         slot = document.createElement("div");
         slot.dataset.streamBotId = stream.botId;
+      }
+      const rebuild = slot._liveShell !== shell || !slot.firstChild;
+      if (rebuild) {
         renderMessageRow(slot, msg);
         slot._liveShell = shell;
-        slot._liveText = stream.text;
-      } else if (slot._liveShell !== shell || !slot.firstChild) {
-        renderMessageRow(slot, msg);
-        slot._liveShell = shell;
-        slot._liveText = stream.text;
       } else {
         if (slot._liveText !== stream.text) {
           const textEl = slot.querySelector(".bots-msg-text");
           if (textEl) window.BOTS_MARKDOWN.render(textEl, stream.text, markdownWords());
-          slot._liveText = stream.text;
         }
         updateLiveSlotActivity(slot, msg);
       }
+      if (provider === "codex" && (rebuild || slot._liveText !== stream.text)) syncCodexStatus(slot, stream.text);
+      slot._liveText = stream.text;
       if (slot === cursor) cursor = cursor.nextElementSibling;
       else live.insertBefore(slot, cursor);
     });
@@ -6088,15 +6188,21 @@
     if ((delta.kind === "channel_cleared" || delta.kind === "channel_rewound") && delta.channel_id) {
       bumpChannelClearGen(delta.channel_id);
     }
-    if (delta.kind === "human_message") {
-      const ch = delta.channel_id ?? delta.message?.channel_id;
-      if (ch) clearCancelledStreamsForChannel(ch);
+    const channelId = delta.channel_id ?? delta.message?.channel_id ?? delta.approval?.channel_id;
+    if (delta.kind === "human_message" || delta.kind === "queued_turn_started") {
+      clearCancelledStreamsForChannel(channelId);
+    }
+    if (activeSnapshot && activeSnapshot.channelId === channelId) {
+      if (delta.approval) activeSnapshot.approvalsChanged = true;
+      if (delta.bot_id) activeSnapshot.updatedBots.add(delta.bot_id);
+      if (delta.kind === "discussion_progress" || delta.kind === "turn_cancelled") activeSnapshot = null;
     }
     if (delta.kind === "turn_streaming" && delta.bot_id && delta.channel_id) {
       const key = streamKey(delta.channel_id, delta.bot_id);
       if (state.cancelledStreams.has(key)) {
         if (!isFreshStreamStart(delta)) return;
         state.cancelledStreams.delete(key);
+        state.stoppingBots.delete(delta.bot_id);
       }
     }
     // Track ownership at receipt, even if the failed invoke settles before the next frame.
@@ -6125,10 +6231,29 @@
       let appended = false;
       let standingChanged = false;
       let progressChanged = false;
+      let approvalsChanged = false;
+      let textOnly = !afterDraws.length;
       let failedStripChanged = false;
       let undoBarChanged = false;
       while (queuedDeltas.length) {
         const ev = queuedDeltas.shift();
+        if (deletedChannelIds.has(ev.channel_id)) continue;
+        // Only an existing stream with unchanged ownership and mood can skip the rest of the room.
+        if (ev.kind === "turn_streaming" && ev.channel_id === state.activeChannelId && ev.live_text
+          && !ev.approval && !ev.message && (!ev.mood || ev.mood === state.moods[ev.bot_id])
+          && state.turnChannels.get(ev.bot_id) === ev.channel_id) {
+          const key = streamKey(ev.channel_id, ev.bot_id);
+          const stream = state.liveStreams.get(key);
+          if (stream && !stream.rested && !state.cancelledStreams.has(key)
+            && (!ev.activity || (stream.activity === ev.activity && stream.activityTarget === (ev.activity_target || null)))) {
+            stream.text = ev.live_text;
+            continue;
+          }
+        }
+        textOnly = false;
+        if (ev.channel_id && (ev.mood || ev.approval || ev.kind === "discussion_progress" || ev.kind?.startsWith("turn_"))) {
+          state.backgroundActiveByChannel.delete(ev.channel_id);
+        }
         if (ev.kind === "channel_deleted" && ev.channel_id) {
           if (removeChannelLocally(ev.channel_id)) deletedActiveChanged = true;
           channelsChanged = true;
@@ -6180,7 +6305,7 @@
         if (ev.kind === "human_message" || ev.kind === "queued_turn_started" || (ev.kind === "turn_cancelled" && ev.message?.kind === "human")) {
           const ch = ev.channel_id ?? ev.message?.channel_id;
           if (ch) {
-            if (ev.kind === "human_message") clearCancelledStreamsForChannel(ch);
+            if (ev.kind === "human_message" || ev.kind === "queued_turn_started") clearCancelledStreamsForChannel(ch);
             if (state.undoRewindChannels.delete(ch) && ch === state.activeChannelId) {
               undoBarChanged = true;
             }
@@ -6215,6 +6340,7 @@
           channelsChanged = true;
         }
         if (ev.approval) {
+          approvalsChanged = true;
           const idx = state.approvals.findIndex((a) => a.id === ev.approval.id);
           if (idx >= 0) state.approvals[idx] = ev.approval;
           else state.approvals.push(ev.approval);
@@ -6299,7 +6425,7 @@
         }
         const atRest = ev.kind === "bot_mood" && ev.mood && !isBusyMood(ev.mood);
         if (atRest || ev.kind === "turn_completed" || ev.kind === "turn_cancelled" || ev.kind === "turn_failed" || ev.kind === "peer_reply" || ev.kind === "routine_completed" || ev.kind === "take_control") {
-          const botId = ev.message?.sender_id ?? ev.bot_id;
+          const botId = ev.kind === "turn_cancelled" ? ev.bot_id : ev.message?.sender_id ?? ev.bot_id;
           const channelId = ev.message?.channel_id ?? ev.channel_id ?? state.activeChannelId;
           if (botId && (ev.kind === "turn_cancelled" || ev.kind === "turn_completed" || ev.kind === "turn_failed" || (atRest && !isTurnMood(ev.mood)))) {
             state.stoppingBots.delete(botId);
@@ -6350,6 +6476,10 @@
       }
       // The reply is drawn before its bubble goes, in this same frame: no look at the page sees neither of them. A
       // delegation's card is drawn again when a member's standing changes, though no line was added.
+      if (textOnly) {
+        syncLiveStreamBanner();
+        return;
+      }
       if (appended || (standingChanged && openDelegationPlan())) vlist.refreshNow();
       syncLiveStreamBanner();
       if (progressChanged) renderDiscussionProgress();
@@ -6370,7 +6500,7 @@
         refreshUsageForCompletionSeqs(state.activeChannelId, usageSeqs, seqlessUsageDelta);
       }
       renderStageBanner();
-      renderApprovals();
+      if (approvalsChanged || channelsChanged) renderApprovals();
       syncSendButtonState();
       if (queueChanged) renderQueueTray();
       if (!dom.mentionPopup.hidden) renderMentionPopup(true);

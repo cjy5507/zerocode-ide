@@ -8858,6 +8858,7 @@ registerI18nCatalog("en", {
     "bots.activityRunningCommand": "Running command",
     "bots.activityWaitingApproval": "Waiting for approval",
     "bots.activityWritingReply": "Writing reply",
+    "bots.activityBrowserComplete": "Browser task complete",
     "bots.discussionOpening": "Discussing · {{done}}/{{total}} replied",
     "bots.discussionRebuttal": "Reconciling views · {{done}}/{{total}}",
     "bots.discussionSynthesizing": "Synthesizing conclusion…",

@@ -8858,6 +8858,7 @@ registerI18nCatalog("ja", {
     "bots.activityRunningCommand": "コマンドを実行中",
     "bots.activityWaitingApproval": "承認待ち",
     "bots.activityWritingReply": "返信を作成中",
+    "bots.activityBrowserComplete": "ブラウザー操作完了",
     "bots.discussionOpening": "議論中 · {{done}}/{{total}}体応答",
     "bots.discussionRebuttal": "意見を調整中 · {{done}}/{{total}}",
     "bots.discussionSynthesizing": "結論をまとめ中…",
