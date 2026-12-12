@@ -4112,10 +4112,18 @@ mod tests {
         assert!(body_of("pub fn connect_model_catalog(").contains("spawn_model_discovery_refresh("));
         assert!(body_of("fn apply_model_wire_env(").contains("connect_model_catalog()"));
         assert!(body_of("pub fn model_picker_opening(").contains("connect_model_catalog()"));
+        let plain_session = include_str!("session/plain_session.rs");
         assert!(
-            include_str!("session/plain_session.rs")
-                .contains("fn preferences_behind_the_catalog() -> crate::preferences::Preferences {\n    // A session start is a connection: the quiet sources are asked again.\n    crate::runtime_support::connect_model_catalog();"),
-            "the session start no longer connects"
+            plain_session.contains(
+                "fn preferences_behind_the_catalog(ephemeral: bool) -> crate::preferences::Preferences {\n    // A session start is a connection: the quiet sources are asked again.\n    crate::runtime_support::connect_model_catalog();\n    if !ephemeral {\n        match crate::preferences::pin_persisted_model_alias() {"
+            ),
+            "the session start no longer connects or no longer gates persisted alias pinning on !ephemeral"
+        );
+        assert!(
+            plain_session.contains(
+                "let ephemeral = persistence == SessionPersistence::Ephemeral\n            && prepared.is_none()\n            && options.resume.is_none();\n        let persisted_preferences = preferences_behind_the_catalog(ephemeral);"
+            ),
+            "open_prepared_with must pass the computed ephemeral flag to preferences_behind_the_catalog"
         );
         for (file, text) in [
             ("cli_args.rs", include_str!("cli_args.rs")),
