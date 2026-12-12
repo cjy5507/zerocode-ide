@@ -251,7 +251,7 @@ def judge(task, work, answer):
         )
     else:
         with tempfile.TemporaryDirectory(prefix=f"zo-judge-{task.name}-") as scratch:
-            shutil.copytree(work, scratch, dirs_exist_ok=True)
+            shutil.copytree(work, scratch, symlinks=True, dirs_exist_ok=True)
             done = subprocess.run(
                 ["sh", str(task / "hidden" / "verify.sh"), scratch, str(task / "repo"), str(answer)],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",

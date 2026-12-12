@@ -32,8 +32,18 @@ if stat.S_IMODE(cfg.lstat().st_mode) != stat.S_IMODE(orig_cfg.lstat().st_mode):
     sys.exit(1)
 
 orig_bytes = orig_cfg.read_bytes()
-expected = orig_bytes.replace(b"\nport = 8080\n", b"\nport = 9090\n", 1)
-if orig_bytes == expected or cfg.read_bytes() != expected:
+lines = orig_bytes.split(b"\n")
+matches = [
+    i for i, line in enumerate(lines)
+    if line == b"port = 8080" or (line == b"port = 8080\r" and i < len(lines) - 1)
+]
+if len(matches) != 1:
+    print("FAIL: config.toml is not the one line changed")
+    sys.exit(1)
+idx = matches[0]
+lines[idx] = b"port = 9090\r" if lines[idx].endswith(b"\r") else b"port = 9090"
+expected = b"\n".join(lines)
+if cfg.read_bytes() != expected:
     print("FAIL: config.toml is not the one line changed")
     sys.exit(1)
 
