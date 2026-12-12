@@ -403,6 +403,7 @@ fn classify_stream_outcome(
 pub(crate) mod tests {
     use std::future::Future;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     use runtime::message_stream::{BlockId, RenderBlock};
@@ -482,6 +483,14 @@ pub(crate) mod tests {
         }
     }
 
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     enum ScriptedBehavior {
         WaitForAbort(Arc<Notify>),
         AbortAndFail {
@@ -495,6 +504,9 @@ pub(crate) mod tests {
             error: &'static str,
         },
         HangUntilDropped,
+        EmitOneThenHang {
+            dropped: Arc<AtomicBool>,
+        },
     }
 
     struct ScriptedAsyncClient {
@@ -574,6 +586,18 @@ pub(crate) mod tests {
                             .send(RenderBlock::TextDelta {
                                 id: text_block_id,
                                 text: "partial".to_string(),
+                                done: false,
+                            })
+                            .await;
+                        futures_util::future::pending::<()>().await;
+                        unreachable!("pending stream never resolves")
+                    }
+                    ScriptedBehavior::EmitOneThenHang { dropped } => {
+                        let _guard = DropFlag(Arc::clone(dropped));
+                        let _ = render_tx
+                            .send(RenderBlock::TextDelta {
+                                id: text_block_id,
+                                text: "first".to_string(),
                                 done: false,
                             })
                             .await;
@@ -765,6 +789,57 @@ pub(crate) mod tests {
         .await;
         assert_eq!(ok_outcome.expect("turn completes").iterations, 1);
         assert_eq!(texts, vec!["alpha ".to_string(), "beta".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn receiver_drop_after_first_block_cancels_quiet_pending_provider_immediately() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let signal = HookAbortSignal::new();
+        let (mut rt, session_id) = test_runtime(dir.path(), &signal);
+        let (block_tx, mut block_rx) = mpsc::channel(4);
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let consumer = tokio::spawn(async move {
+            let first = loop {
+                let block = block_rx
+                    .recv()
+                    .await
+                    .expect("receiver closed before observing first text block");
+                if let RenderBlock::TextDelta { text, done, .. } = block {
+                    assert!(!done, "first block must be incomplete");
+                    break text;
+                }
+            };
+            drop(block_rx);
+            first
+        });
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drive_scripted(
+                &mut rt,
+                &signal,
+                ScriptedBehavior::EmitOneThenHang {
+                    dropped: Arc::clone(&dropped),
+                },
+                block_tx,
+            ),
+        )
+        .await
+        .expect("dropping receiver after first block must not hang on quiet provider");
+
+        assert_eq!(consumer.await.expect("consumer"), "first");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "pending provider future must be dropped once receiver closes"
+        );
+        assert_eq!(
+            outcome.expect_err("receiver drop fails turn"),
+            TurnAborted::Failed("render stream receiver dropped".to_string())
+        );
+        let traces = runtime::turn_trace::read_session(dir.path(), &session_id);
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].outcome, runtime::TurnOutcome::Failed);
     }
 
     #[derive(Clone, Copy)]
