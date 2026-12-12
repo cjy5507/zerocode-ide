@@ -1444,8 +1444,6 @@ where
                 break 'outer;
             }
 
-            if let Some(remaining) = &mut self.invocation_iterations_remaining { *remaining = remaining.saturating_sub(1); }
-
             if render_tx.is_closed() {
                 self.clear_empty_retry_reminder(empty_retries);
                 return Err(self.cancel_streaming_turn(
@@ -1453,6 +1451,13 @@ where
                     "render channel closed before request",
                     message_count_before,
                 ));
+            }
+            if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
+                iterations,
+                "turn cancelled before request preparation",
+            ) {
+                self.clear_empty_retry_reminder(empty_retries);
+                return Err(cancelled);
             }
 
             // This turn pre-armed onto the quota fallback from the session
@@ -1562,15 +1567,24 @@ where
             // `&self` borrow across it (the runtime is `Send` but not `Sync`).
             // The seat is asked once per reading of the turn, not per request
             // (`SettledOnce`). `assemble_request` itself is pure (Arc clones only).
-            let recall_section = Self::recall_reminder_section(
+            let recall_abort = self.hook_abort_signal.clone();
+            let recall_future = Self::recall_reminder_section(
                 self.memory_retriever.clone(),
                 self.recall_query().into_owned(),
                 self.session_tracer.clone(),
                 self.turn_recall_seat(),
                 self.attempt().to_string(),
                 self.user_preference_source.clone(),
-            )
-            .await;
+            );
+            let Some(recall_section) =
+                until_answered_or_aborted(recall_future, &recall_abort).await
+            else {
+                self.clear_empty_retry_reminder(empty_retries);
+                return Err(self.settle_streaming_abort(
+                    iterations,
+                    "turn cancelled during memory recall",
+                ));
+            };
             let recall_attached = !recall_section.is_empty();
             self.collect_turn_start_notes();
             let mut wire_reminders = self.transient_reminders.clone();
@@ -1639,6 +1653,19 @@ where
                     __req_t.elapsed().as_millis()
                 );
             }
+            if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
+                iterations,
+                "turn cancelled before provider request",
+            ) {
+                self.clear_empty_retry_reminder(empty_retries);
+                self.withdraw_undispatched_reminders_with_feedback(
+                    undispatched_from,
+                    &render_tx,
+                    &id_gen,
+                )
+                .await;
+                return Err(cancelled);
+            }
             let text_block_id = id_gen.next();
             // The live-ledger fact the footer keys on: which model this request
             // goes out on, and why — announced before the stream opens, so a
@@ -1653,7 +1680,29 @@ where
                     }))
                     .await;
             }
+            if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
+                iterations,
+                "turn cancelled before provider request",
+            ) {
+                self.clear_empty_retry_reminder(empty_retries);
+                self.withdraw_undispatched_reminders_with_feedback(
+                    undispatched_from,
+                    &render_tx,
+                    &id_gen,
+                )
+                .await;
+                return Err(cancelled);
+            }
+            if render_tx.is_closed() {
+                self.clear_empty_retry_reminder(empty_retries);
+                return Err(self.cancel_streaming_turn(
+                    iterations,
+                    "render channel closed before request",
+                    rollback_boundary.rollback_index(),
+                ));
+            }
             self.sent_to = self.request_destination(super::fallback::TurnLoop::Streaming);
+            self.consume_invocation_iteration();
             let events_for_build: Vec<AssistantEvent> =
                 if let Some(async_client) = self.active_async_client() {
                     // Live async path (L7c seam) with retry on transient errors.
@@ -2266,8 +2315,12 @@ where
             // context-cleaning retry, or surface — each with its warn line.
             // Anthropic-only; a non-Anthropic active model yields `Proceed` and
             // falls through unchanged.
+            let mut usage_recorded = false;
             if is_refusal_stop_reason(__ba_result.stop_reason().unwrap_or_default()) {
-                let refused_usage = __ba_result.usage();
+                if let Some(usage) = __ba_result.usage() {
+                    self.usage_tracker.record(usage);
+                    usage_recorded = true;
+                }
                 let category = refusal_category.as_deref();
                 let from_model = self
                     .effective_request_model()
@@ -2299,9 +2352,6 @@ where
                             AsyncPermissionDecision::Allow | AsyncPermissionDecision::AllowOnce,
                         ) => {
                             let withheld = self.withhold_declined_request_images();
-                            if let Some(usage) = refused_usage {
-                                self.usage_tracker.record(usage);
-                            }
                             let _ = render_tx
                                 .send(RenderBlock::System {
                                     id: id_gen.next(),
@@ -2404,9 +2454,6 @@ where
                                     &self.session.messages,
                                     event.removed_message_count,
                                 );
-                                if let Some(usage) = refused_usage {
-                                    self.usage_tracker.record(usage);
-                                }
                                 self.note_refusal_compaction(event);
                                 auto_compaction.get_or_insert(event);
                                 continue 'outer;
@@ -2456,9 +2503,6 @@ where
                     | RefusalDecision::RetryCompacted(_) => None,
                 };
                 if let Some((level, text)) = retry_notice {
-                    if let Some(usage) = refused_usage {
-                        self.usage_tracker.record(usage);
-                    }
                     let _ = render_tx
                         .send(RenderBlock::System { id: id_gen.next(), level, text })
                         .await;
@@ -2473,9 +2517,6 @@ where
                     | RefusalDecision::RetryCompacted(_)
                     | RefusalDecision::Ask { .. } => unreachable!("handled above"),
                     RefusalDecision::Surface | RefusalDecision::Standing => {
-                        if let Some(usage) = refused_usage {
-                            self.usage_tracker.record(usage);
-                        }
                         let _ = render_tx
                             .send(RenderBlock::System {
                                 id: id_gen.next(),
@@ -2558,7 +2599,7 @@ where
                     // doesn't discard the turn's work.
                     AssistantTurn::Empty { usage, stop_reason } => {
                         match self.handle_empty_assistant_turn(
-                            usage,
+                            usage.filter(|_| !usage_recorded),
                             stop_reason.as_deref(),
                             &mut empty_retries,
                             &mut empty_recovery_attempted,
@@ -2642,7 +2683,7 @@ where
                         break 'outer;
                     }
                 };
-            if let Some(usage) = usage {
+            if let Some(usage) = usage.filter(|_| !usage_recorded) {
                 self.usage_tracker.record(usage);
             }
             // Forward a real usage snapshot so the HUD shows accurate ctx/cost
