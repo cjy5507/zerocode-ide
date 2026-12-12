@@ -14525,3 +14525,301 @@ async fn e2e_plain_shared_pipe_preserves_paste_mode_before_exit() {
         String::from_utf8_lossy(&unread)
     );
 }
+
+struct SharedPipePlain {
+    child: tokio::process::Child,
+    pipe_read: std::io::PipeReader,
+    pipe_write: std::io::PipeWriter,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+}
+
+impl SharedPipePlain {
+    fn spawn(layout: &Layout, base_url: &str) -> Self {
+        use std::process::Stdio;
+
+        let (pipe_read, pipe_write) = std::io::pipe().expect("open shared pipe");
+        let child_stdin = pipe_read.try_clone().expect("clone shared pipe read end");
+        let stdout_path = layout.state.join("shared-pipe-stdout.log");
+        let stderr_path = layout.state.join("shared-pipe-stderr.log");
+        let stdout_file = fs::File::create(&stdout_path).expect("create stdout log");
+        let stderr_file = fs::File::create(&stderr_path).expect("create stderr log");
+
+        let binary = std::env::var_os("ZO_E2E_BIN")
+            .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_zo")), PathBuf::from);
+        let mut command = tokio::process::Command::new(binary);
+        configure_hermetic_zo_command(
+            &mut command,
+            layout,
+            base_url,
+            &["--plain", "--permission-mode", "danger-full-access"],
+        );
+        let child = command
+            .stdin(Stdio::from(child_stdin))
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn zo --plain on shared pipe");
+        drop(command);
+
+        Self {
+            child,
+            pipe_read,
+            pipe_write,
+            stdout_path,
+            stderr_path,
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        use std::io::Write as _;
+
+        self.pipe_write.write_all(bytes).expect("write shared pipe");
+        self.pipe_write.flush().expect("flush shared pipe");
+    }
+
+    async fn wait_for_stdout_count(&mut self, needle: &str, expected: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+            if stdout.matches(needle).count() >= expected {
+                return;
+            }
+            if let Some(status) = self.child.try_wait().expect("poll zo --plain status") {
+                let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+                if stdout.matches(needle).count() >= expected {
+                    return;
+                }
+                let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+                panic!(
+                    "zo --plain exited early ({status:?}) before stdout showed {needle:?} {expected} time(s);\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill().await;
+                let _ = self.child.wait().await;
+                let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+                panic!(
+                    "timed out waiting for stdout to show {needle:?} {expected} time(s);\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_exit_and_read_remaining(
+        mut self,
+        timeout: Duration,
+    ) -> (std::process::ExitStatus, Vec<u8>, String, String) {
+        use std::process::Stdio;
+
+        let Ok(result) = tokio::time::timeout(timeout, self.child.wait()).await else {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+            let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+            let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+            panic!(
+                "zo --plain did not exit within {timeout:?} while pipe writer stayed open;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        };
+        let status = result.expect("wait for zo --plain");
+
+        drop(self.pipe_write);
+
+        let next_reader = tokio::time::timeout(
+            timeout,
+            tokio::process::Command::new("cat")
+                .stdin(Stdio::from(self.pipe_read))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .expect("second reader timed out reading shared pipe")
+        .expect("run second reader on shared pipe");
+        assert!(
+            next_reader.status.success(),
+            "second reader exited with {:?}: {}",
+            next_reader.status,
+            String::from_utf8_lossy(&next_reader.stderr)
+        );
+
+        let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+        let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+        (status, next_reader.stdout, stdout, stderr)
+    }
+}
+
+/// Idle `/exit <arg>` and `/quit <arg>` actually exit via `handle_slash`, so
+/// the stdin pump must stop after them and leave the next reader's bytes
+/// unread in the shared pipe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_plain_shared_pipe_preserves_next_reader_bytes_on_idle_exit_with_arg() {
+    for (label, input, expected_unread) in [
+        ("exit-arg", b"/exit foo\nnext\n".as_slice(), b"next\n".as_slice()),
+        (
+            "quit-arg-crlf",
+            b"  /quit bar \r\nnext\r\n".as_slice(),
+            b"next\r\n".as_slice(),
+        ),
+    ] {
+        let layout = Layout::new();
+        let service = ScriptedAnthropicService::text("unused")
+            .await
+            .expect("start unused provider");
+        let (status, unread, stdout, stderr) = run_plain_on_shared_pipe(
+            &layout,
+            service.base_url(),
+            input,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            status.success(),
+            "case {label}: zo --plain exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            service.request_bodies().await.is_empty(),
+            "case {label}: idle exit with arg must not send a model request"
+        );
+        assert_eq!(
+            unread.as_slice(),
+            expected_unread,
+            "case {label}: next reader got {:?}, expected {:?}",
+            String::from_utf8_lossy(&unread),
+            String::from_utf8_lossy(expected_unread)
+        );
+    }
+}
+
+/// Answering a parked `AskUserQuestion` prompt with `/exit` in `--plain` mode
+/// must resolve the question and keep reading subsequent input rather than
+/// stopping the stdin pump early; only a later real `/exit` exits 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_pty_keeps_reading_after_exit_answers_question() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Which command should be logged?", "header": "Command", "options": [
+            { "label": "status", "description": "Log the status command." },
+            { "label": "help", "description": "Log the help command." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question)],
+        "Question turn done.",
+    )
+    .await
+    .expect("start scripted question provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "danger-full-access"],
+    );
+    let idle0 = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask me which command to log\r")
+        .expect("send initial prompt");
+    let asked = run.wait_for_after("[1]-[2] or free text", idle0, TEST_TIMEOUT);
+
+    run.send(b"/exit\r").expect("answer question with /exit");
+    let done1 = run.wait_for_after("Question turn done.", asked, TEST_TIMEOUT);
+    let idle1 = run.wait_for_after("❯ ", done1, TEST_TIMEOUT);
+
+    run.send(b"Follow up after question\r")
+        .expect("send follow-up prompt");
+    let done2 = run.wait_for_after("Question turn done.", idle1, TEST_TIMEOUT);
+    let _idle2 = run.wait_for_after("❯ ", done2, TEST_TIMEOUT);
+
+    run.send(b"/exit\r").expect("send real /exit");
+    let code = run.exit_code(Duration::from_secs(5));
+    assert_eq!(
+        code,
+        Some(0),
+        "zo --plain did not exit 0 on final /exit; output:\n{}",
+        String::from_utf8_lossy(&run.snapshot_output())
+    );
+    let _ = run.finish();
+
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        3,
+        "expected question request, question-answer continuation, and follow-up turn: {bodies:?}"
+    );
+    let answer_request = parse_body(&bodies[1]);
+    assert!(
+        e2e::scripted::body_text_contains(
+            &answer_request,
+            "\"Which command should be logged?\": \"/exit\"",
+        ),
+        "question answer must carry literal /exit: {}",
+        bodies[1]
+    );
+    let followup_request = parse_body(&bodies[2]);
+    assert!(
+        user_text_contains(&followup_request, "Follow up after question"),
+        "follow-up turn must reach the model after /exit answered the question: {}",
+        bodies[2]
+    );
+}
+
+/// An ignored `/exit <arg>` during a running turn must keep reading follow-up
+/// input; only an idle `/exit <arg>` actually exits and preserves trailing
+/// bytes for the next reader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_shared_pipe_keeps_reading_after_mid_turn_ignored_exit() {
+    let layout = Layout::new();
+    layout.model_led();
+    let hold = layout.root.path().join("hold");
+    fs::create_dir(&hold).expect("create held-tool folder");
+    let service = ScriptedAnthropicService::held_tool(&hold, "Held turn finished.")
+        .await
+        .expect("start held-tool provider");
+
+    let mut run = SharedPipePlain::spawn(&layout, service.base_url());
+    run.write_bytes(b"Run held tool\n");
+    wait_for_path(&hold.join("started"), TEST_TIMEOUT);
+
+    run.write_bytes(b"/exit foo\n");
+    run.wait_for_stdout_count("턴이 끝난 뒤 실행하세요 (지금 입력은 무시)", 1, TEST_TIMEOUT)
+        .await;
+
+    fs::write(hold.join("release"), "").expect("release held tool");
+    run.wait_for_stdout_count("Held turn finished.", 1, TEST_TIMEOUT)
+        .await;
+    run.wait_for_stdout_count("tokens used", 1, TEST_TIMEOUT)
+        .await;
+
+    run.write_bytes(b"Follow up after ignored exit\n");
+    run.wait_for_stdout_count("Held turn finished.", 2, TEST_TIMEOUT)
+        .await;
+    run.wait_for_stdout_count("tokens used", 2, TEST_TIMEOUT)
+        .await;
+
+    run.write_bytes(b"/exit done\nnext\n");
+    let (status, unread, stdout, stderr) = run.wait_exit_and_read_remaining(TEST_TIMEOUT).await;
+    assert!(
+        status.success(),
+        "zo --plain exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        3,
+        "expected held-tool request, tool-result completion, and follow-up turn: {bodies:?}"
+    );
+    let followup_request = parse_body(&bodies[2]);
+    assert!(
+        user_text_contains(&followup_request, "Follow up after ignored exit"),
+        "follow-up turn must reach the model after ignored mid-turn /exit foo: {}",
+        bodies[2]
+    );
+    assert_eq!(
+        unread.as_slice(),
+        b"next\n".as_slice(),
+        "next reader got {:?}, expected \"next\\n\"",
+        String::from_utf8_lossy(&unread)
+    );
+}
