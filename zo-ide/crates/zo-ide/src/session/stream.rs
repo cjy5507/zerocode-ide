@@ -148,12 +148,18 @@ impl RenderDrainHandoff {
 pub(in crate::session) struct RenderSink {
     pub(in crate::session) tx: tokio::sync::mpsc::Sender<RenderBlock>,
     pub(in crate::session) handoff: Option<RenderDrainHandoff>,
+    #[cfg(test)]
+    pub(in crate::session) decided: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl RenderSink {
     #[cfg(test)]
     pub(in crate::session) fn channel(tx: tokio::sync::mpsc::Sender<RenderBlock>) -> Self {
-        Self { tx, handoff: None }
+        Self {
+            tx,
+            handoff: None,
+            decided: None,
+        }
     }
 
     pub(in crate::session) fn with_handoff(
@@ -163,7 +169,18 @@ impl RenderSink {
         Self {
             tx,
             handoff: Some(handoff),
+            #[cfg(test)]
+            decided: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::session) fn with_decided_signal(
+        mut self,
+        decided: tokio::sync::oneshot::Sender<()>,
+    ) -> Self {
+        self.decided = Some(decided);
+        self
     }
 }
 
@@ -301,6 +318,8 @@ where
     let RenderSink {
         tx: block_tx,
         handoff,
+        #[cfg(test)]
+        decided,
     } = sink;
     let abort = rt.hook_abort_signal();
     if abort.is_aborted() {
@@ -328,9 +347,11 @@ where
             Ok::<(), ()>(())
         };
         let abort_wait = wait_for_abort(&abort);
+        let receiver_closed = block_tx.closed();
         tokio::pin!(turn);
         tokio::pin!(forward);
         tokio::pin!(abort_wait);
+        tokio::pin!(receiver_closed);
         tokio::select! {
             biased;
             turn_result = &mut turn => StreamRace::Decided(turn_result, abort.origin()),
@@ -341,12 +362,21 @@ where
                         StreamRace::DecidedNoDrain(turn_result, abort.origin())
                     }
                     () = &mut abort_wait => StreamRace::Aborted,
+                    () = &mut receiver_closed => StreamRace::ReceiverDropped,
                 },
                 Err(()) => StreamRace::ReceiverDropped,
             },
             () = &mut abort_wait => StreamRace::Aborted,
+            () = &mut receiver_closed => StreamRace::ReceiverDropped,
         }
     };
+
+    #[cfg(test)]
+    if let (StreamRace::Decided(..) | StreamRace::DecidedNoDrain(..), Some(decided)) =
+        (&raced, decided)
+    {
+        let _ = decided.send(());
+    }
 
     match raced {
         StreamRace::Decided(result, origin) => {
@@ -403,6 +433,7 @@ fn classify_stream_outcome(
 pub(crate) mod tests {
     use std::future::Future;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     use runtime::message_stream::{BlockId, RenderBlock};
@@ -412,7 +443,7 @@ pub(crate) mod tests {
         HookAbortOrigin, HookAbortSignal, PermissionMode, PermissionPolicy, RuntimeError,
         StaticToolExecutor, StreamingTurnError,
     };
-    use tokio::sync::{mpsc, Notify};
+    use tokio::sync::{mpsc, oneshot, Notify};
 
     use super::{
         classify_stream_outcome, drain_after_decision, drive_render_stream_with,
@@ -482,6 +513,14 @@ pub(crate) mod tests {
         }
     }
 
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
     enum ScriptedBehavior {
         WaitForAbort(Arc<Notify>),
         AbortAndFail {
@@ -495,6 +534,9 @@ pub(crate) mod tests {
             error: &'static str,
         },
         HangUntilDropped,
+        EmitOneThenHang {
+            dropped: Arc<AtomicBool>,
+        },
     }
 
     struct ScriptedAsyncClient {
@@ -574,6 +616,18 @@ pub(crate) mod tests {
                             .send(RenderBlock::TextDelta {
                                 id: text_block_id,
                                 text: "partial".to_string(),
+                                done: false,
+                            })
+                            .await;
+                        futures_util::future::pending::<()>().await;
+                        unreachable!("pending stream never resolves")
+                    }
+                    ScriptedBehavior::EmitOneThenHang { dropped } => {
+                        let _guard = DropFlag(Arc::clone(dropped));
+                        let _ = render_tx
+                            .send(RenderBlock::TextDelta {
+                                id: text_block_id,
+                                text: "first".to_string(),
                                 done: false,
                             })
                             .await;
@@ -767,6 +821,57 @@ pub(crate) mod tests {
         assert_eq!(texts, vec!["alpha ".to_string(), "beta".to_string()]);
     }
 
+    #[tokio::test]
+    async fn receiver_drop_after_first_block_cancels_quiet_pending_provider_immediately() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let signal = HookAbortSignal::new();
+        let (mut rt, session_id) = test_runtime(dir.path(), &signal);
+        let (block_tx, mut block_rx) = mpsc::channel(4);
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let consumer = tokio::spawn(async move {
+            let first = loop {
+                let block = block_rx
+                    .recv()
+                    .await
+                    .expect("receiver closed before observing first text block");
+                if let RenderBlock::TextDelta { text, done, .. } = block {
+                    assert!(!done, "first block must be incomplete");
+                    break text;
+                }
+            };
+            drop(block_rx);
+            first
+        });
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drive_scripted(
+                &mut rt,
+                &signal,
+                ScriptedBehavior::EmitOneThenHang {
+                    dropped: Arc::clone(&dropped),
+                },
+                block_tx,
+            ),
+        )
+        .await
+        .expect("dropping receiver after first block must not hang on quiet provider");
+
+        assert_eq!(consumer.await.expect("consumer"), "first");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "pending provider future must be dropped once receiver closes"
+        );
+        assert_eq!(
+            outcome.expect_err("receiver drop fails turn"),
+            TurnAborted::Failed("render stream receiver dropped".to_string())
+        );
+        let traces = runtime::turn_trace::read_session(dir.path(), &session_id);
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].outcome, runtime::TurnOutcome::Failed);
+    }
+
     #[derive(Clone, Copy)]
     enum QueueAction {
         DrainInOrder,
@@ -789,12 +894,7 @@ pub(crate) mod tests {
         let signal = HookAbortSignal::new();
         let (mut rt, session_id) = test_runtime(dir.path(), &signal);
         let (block_tx, block_rx) = mpsc::channel(1);
-        let probe = block_tx.clone();
-        let expected_trace = if fail_error.is_some() {
-            runtime::TurnOutcome::Failed
-        } else {
-            runtime::TurnOutcome::Completed
-        };
+        let (decided_tx, decided_rx) = oneshot::channel();
         let behavior = match fail_error {
             Some(error) => ScriptedBehavior::EmitAndFail {
                 chunks: &["first ", "second ", "third"],
@@ -802,8 +902,6 @@ pub(crate) mod tests {
             },
             None => ScriptedBehavior::EmitAndComplete(&["first ", "second ", "third"]),
         };
-        let trace_dir = dir.path().to_path_buf();
-        let trace_session = session_id.clone();
         let trigger_signal = signal.clone();
         let (keep_rx_alive, moved_rx) = match action {
             QueueAction::DrainInOrder
@@ -813,22 +911,9 @@ pub(crate) mod tests {
             QueueAction::LateUserCancel | QueueAction::LateHostAbort => (Some(block_rx), None),
         };
         let trigger = tokio::spawn(async move {
-            let mut ready = false;
-            for _ in 0..200 {
-                let traces = runtime::turn_trace::read_session(&trace_dir, &trace_session);
-                if traces
-                    .last()
-                    .is_some_and(|record| record.outcome == expected_trace)
-                    && probe.capacity() == 0
-                {
-                    ready = true;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            assert!(ready, "turn must decide while bounded channel is full");
-            drop(probe);
-            tokio::task::yield_now().await;
+            decided_rx
+                .await
+                .expect("turn must decide before full-queue action");
             let mut blocks = Vec::new();
             match action {
                 QueueAction::DrainInOrder => {
@@ -862,7 +947,12 @@ pub(crate) mod tests {
 
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            drive_scripted(&mut rt, &signal, behavior, block_tx),
+            drive_scripted_to(
+                &mut rt,
+                &signal,
+                behavior,
+                RenderSink::channel(block_tx).with_decided_signal(decided_tx),
+            ),
         )
         .await
         .expect("decided full-queue stream must not hang");
@@ -1223,13 +1313,8 @@ pub(crate) mod tests {
         let signal = HookAbortSignal::new();
         let (mut rt, session_id) = test_runtime(dir.path(), &signal);
         let (block_tx, mut block_rx) = mpsc::channel(1);
-        let probe = block_tx.clone();
+        let (decided_tx, decided_rx) = oneshot::channel();
         let handoff = RenderDrainHandoff::new();
-        let expected_trace = if fail_error.is_some() {
-            runtime::TurnOutcome::Failed
-        } else {
-            runtime::TurnOutcome::Completed
-        };
         let behavior = match fail_error {
             Some(error) => ScriptedBehavior::EmitAndFail {
                 chunks: &["first ", "remaining"],
@@ -1237,31 +1322,16 @@ pub(crate) mod tests {
             },
             None => ScriptedBehavior::EmitWithSeparateDone(&["first ", "remaining"]),
         };
-        let trace_dir = dir.path().to_path_buf();
-        let trace_session = session_id.clone();
         let trigger_signal = signal.clone();
         let trigger = tokio::spawn(async move {
-            let mut ready = false;
-            for _ in 0..200 {
-                let traces = runtime::turn_trace::read_session(&trace_dir, &trace_session);
-                if traces
-                    .last()
-                    .is_some_and(|record| record.outcome == expected_trace)
-                    && probe.capacity() == 0
-                {
-                    ready = true;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            assert!(ready, "turn must decide while 1-slot channel is full");
-            drop(probe);
+            decided_rx
+                .await
+                .expect("turn must decide before late abort stall");
             if host_abort {
                 trigger_signal.abort_host();
             } else {
                 trigger_signal.abort();
             }
-            tokio::time::sleep(LATE_ABORT_DRAIN_INACTIVITY * 2).await;
         });
 
         let outcome = tokio::time::timeout(
@@ -1270,7 +1340,7 @@ pub(crate) mod tests {
                 &mut rt,
                 &signal,
                 behavior,
-                RenderSink::with_handoff(block_tx, handoff.clone()),
+                RenderSink::with_handoff(block_tx, handoff.clone()).with_decided_signal(decided_tx),
             ),
         )
         .await
