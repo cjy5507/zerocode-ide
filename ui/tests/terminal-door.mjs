@@ -78,6 +78,22 @@ export async function testTerminalDoor(browser, origin, standBackend, ok) {
       && opened.every((step) => step.after.panes.every((count) => count === 1)),
     shown,
   );
+  // A scripted click would miss the key sink taking focus before the button activates.
+  for (const key of ["Enter", "Space"]) {
+    const opening = await page.evaluate(() => {
+      for (const tab of [...tabs]) dropTab(tab.id);
+      return window.__OPENED__;
+    });
+    await page.locator("#placeholder .stage-door").press(key);
+    const count = (await page.evaluate(() => window.__OPENED__)) - opening;
+    if (count > 0) await page.waitForFunction(() => tabs.length > 0, null, { timeout: TERMINAL_OPEN_TIMEOUT_MS });
+    const seen = await page.evaluate(() => ({
+      tabs: tabs.map((tab) => tab.kind), hidden: placeholder.hidden, focus: document.activeElement.id,
+    }));
+    ok(`${key} on the empty stage button opens one terminal and hides the placeholder`,
+      count === 1 && seen.tabs.length === 1 && seen.tabs[0] === "term" && seen.hidden,
+      JSON.stringify({ count, ...seen }));
+  }
   ok("the terminal doors raise no script errors", faults.length === 0, faults.join("\n"));
   await page.close();
   await testTerminalBesideBrowser(browser, origin, standBackend, ok);
