@@ -225,6 +225,13 @@ async fn until_answered_or_aborted<F: std::future::Future>(
     }
 }
 
+fn response_usage(events: &[AssistantEvent]) -> Option<TokenUsage> {
+    events.iter().rev().find_map(|event| match event {
+        AssistantEvent::Usage(usage) => Some(*usage),
+        _ => None,
+    })
+}
+
 // ============================================================================
 // Mid-generation steering re-issue (gen-abort)
 // ============================================================================
@@ -1642,11 +1649,6 @@ where
                 Arc::make_mut(&mut request.messages).push(message.clone());
             }
             self.note_request_pictures();
-            // The compaction/resume status reminder has now ridden this request;
-            // drop it so it does not re-instruct `session_recall` on every later
-            // turn (a re-orientation loop). A fresh compaction re-seeds it, so it
-            // still surfaces once per compaction event.
-            self.drop_compaction_status_reminder();
             if __req_t.elapsed().as_millis() >= 50 && crate::turn_profiling_enabled() {
                 eprintln!(
                     "[TURN-SEG] request_system_prompt+assemble = {}ms (recall off-thread)",
@@ -1672,13 +1674,16 @@ where
             // swap (refusal fallback, quota fallback, a deep-gate leg) shows as
             // it happens instead of after the reply. Each swap's explanation is
             // already a `System` row above; this adds no transcript row.
-            if let Some((model, source)) = self.wire_model() {
-                let _ = render_tx
-                    .send(RenderBlock::WireModel(WireModel {
-                        model: model.to_string(),
-                        source,
-                    }))
-                    .await;
+            if let Some(wire_model) = self.wire_model().map(|(model, source)| WireModel {
+                model: model.to_string(),
+                source,
+            }) {
+                let wire_abort = self.hook_abort_signal.clone();
+                let _ = until_answered_or_aborted(
+                    render_tx.send(RenderBlock::WireModel(wire_model)),
+                    &wire_abort,
+                )
+                .await;
             }
             if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
                 iterations,
@@ -1702,7 +1707,12 @@ where
                 ));
             }
             self.sent_to = self.request_destination(super::fallback::TurnLoop::Streaming);
+            // Drop the one-shot compaction/resume status reminder only once
+            // this request crosses the actual dispatch boundary so pre-send
+            // cancellations keep it for the next real request.
+            self.drop_compaction_status_reminder();
             self.consume_invocation_iteration();
+            let mut usage_recorded = false;
             let events_for_build: Vec<AssistantEvent> =
                 if let Some(async_client) = self.active_async_client() {
                     // Live async path (L7c seam) with retry on transient errors.
@@ -1829,6 +1839,11 @@ where
                     drop(stream_fut);
                     let stream_result = match race {
                         StreamRace::Completed(outcome) => {
+                            let completed_ok = outcome.is_ok();
+                            if let Some(usage) = outcome.as_deref().ok().and_then(response_usage) {
+                                self.usage_tracker.record(usage);
+                                usage_recorded = true;
+                            }
                             // Blocks the provider produced before the race
                             // resolved but that had not been forwarded yet. Best
                             // effort: if the render consumer is gone the stream
@@ -1836,9 +1851,37 @@ where
                             // reads them too: a stream fast enough to resolve
                             // before its first block was observed still had a
                             // first byte — at completion, not never.
-                            while let Some(block) = probe_rx.recv().await {
+                            let flush_abort = self.hook_abort_signal.clone();
+                            loop {
+                                let Some(next) =
+                                    until_answered_or_aborted(probe_rx.recv(), &flush_abort).await
+                                else {
+                                    if completed_ok {
+                                        self.clear_empty_retry_reminder(empty_retries);
+                                        return Err(self.settle_streaming_abort(
+                                            iterations,
+                                            "turn cancelled while flushing provider output",
+                                        ));
+                                    }
+                                    break;
+                                };
+                                let Some(block) = next else {
+                                    break;
+                                };
                                 stream_stamps.observe(&block);
-                                let _ = render_tx.send(block).await;
+                                if until_answered_or_aborted(render_tx.send(block), &flush_abort)
+                                    .await
+                                    .is_none()
+                                {
+                                    if completed_ok {
+                                        self.clear_empty_retry_reminder(empty_retries);
+                                        return Err(self.settle_streaming_abort(
+                                            iterations,
+                                            "turn cancelled while flushing provider output",
+                                        ));
+                                    }
+                                    break;
+                                }
                             }
                             outcome
                         }
@@ -2242,47 +2285,76 @@ where
                         }
                     };
 
+                    if let Some(usage) = response_usage(&events) {
+                        self.usage_tracker.record(usage);
+                        usage_recorded = true;
+                    }
+
                     // Replay events into RenderBlocks while preserving
                     // them for `build_assistant_message`, which remains
                     // the source of truth for the session bookkeeping.
+                    let replay_abort = self.hook_abort_signal.clone();
                     let mut text_emitted = false;
                     for event in &events {
-                        if let AssistantEvent::TextDelta(delta) = &event {
+                        if let AssistantEvent::TextDelta(delta) = event {
                             text_emitted = true;
-                            if render_tx
-                                .send(RenderBlock::TextDelta {
+                            match until_answered_or_aborted(
+                                render_tx.send(RenderBlock::TextDelta {
                                     id: text_block_id,
                                     text: delta.clone(),
                                     done: false,
-                                })
-                                .await
-                                .is_err()
+                                }),
+                                &replay_abort,
+                            )
+                            .await
                             {
-                                self.clear_empty_retry_reminder(empty_retries);
-                                return Err(self.cancel_streaming_turn(
-                                    iterations,
-                                    "render channel closed during text streaming",
-                                    message_count_before,
-                                ));
+                                None => {
+                                    self.clear_empty_retry_reminder(empty_retries);
+                                    return Err(self.settle_streaming_abort(
+                                        iterations,
+                                        "turn cancelled during text streaming",
+                                    ));
+                                }
+                                Some(Err(_)) => {
+                                    self.clear_empty_retry_reminder(empty_retries);
+                                    return Err(self.cancel_streaming_turn(
+                                        iterations,
+                                        "render channel closed during text streaming",
+                                        message_count_before,
+                                    ));
+                                }
+                                Some(Ok(())) => {}
                             }
                         }
                     }
-                    if text_emitted
-                        && render_tx
-                            .send(RenderBlock::TextDelta {
+                    if text_emitted {
+                        match until_answered_or_aborted(
+                            render_tx.send(RenderBlock::TextDelta {
                                 id: text_block_id,
                                 text: String::new(),
                                 done: true,
-                            })
-                            .await
-                            .is_err()
-                    {
-                        self.clear_empty_retry_reminder(empty_retries);
-                        return Err(self.cancel_streaming_turn(
-                            iterations,
-                            "render channel closed finalizing text",
-                            message_count_before,
-                        ));
+                            }),
+                            &replay_abort,
+                        )
+                        .await
+                        {
+                            None => {
+                                self.clear_empty_retry_reminder(empty_retries);
+                                return Err(self.settle_streaming_abort(
+                                    iterations,
+                                    "turn cancelled finalizing text",
+                                ));
+                            }
+                            Some(Err(_)) => {
+                                self.clear_empty_retry_reminder(empty_retries);
+                                return Err(self.cancel_streaming_turn(
+                                    iterations,
+                                    "render channel closed finalizing text",
+                                    message_count_before,
+                                ));
+                            }
+                            Some(Ok(())) => {}
+                        }
                     }
                     events
                 };
@@ -2315,9 +2387,8 @@ where
             // context-cleaning retry, or surface — each with its warn line.
             // Anthropic-only; a non-Anthropic active model yields `Proceed` and
             // falls through unchanged.
-            let mut usage_recorded = false;
             if is_refusal_stop_reason(__ba_result.stop_reason().unwrap_or_default()) {
-                if let Some(usage) = __ba_result.usage() {
+                if let Some(usage) = __ba_result.usage().filter(|_| !usage_recorded) {
                     self.usage_tracker.record(usage);
                     usage_recorded = true;
                 }
