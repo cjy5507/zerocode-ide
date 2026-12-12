@@ -8938,4 +8938,7 @@ registerI18nCatalog("ja", {
     "bots.vaultLimitReached": "Vault ノートは最大{{max}}件まで参照できます。",
     "bots.removeVaultNote": "Vault ノート {{name}} を削除",
     "bots.backgroundActive": "バックグラウンド実行中",
+    "bots.failedEditDraftNote": "送信前に拒否された編集文を別枠で保持しています（{{reason}}）。",
+    "bots.restoreFailedEdit": "入力欄に復元",
+    "bots.restoreFailedEditOccupied": "入力欄に作成中の下書きがあるため上書きしませんでした。現在の下書きを送信または消去してから復元してください。",
   });

@@ -8944,4 +8944,7 @@ registerI18nCatalog("es", {
     "bots.vaultLimitReached": "Puedes referenciar hasta {{max}} notas de la bóveda.",
     "bots.removeVaultNote": "Quitar nota de la bóveda {{name}}",
     "bots.backgroundActive": "En segundo plano",
+    "bots.failedEditDraftNote": "Se guardó aparte la edición rechazada ({{reason}}).",
+    "bots.restoreFailedEdit": "Restaurar en la entrada",
+    "bots.restoreFailedEditOccupied": "Ya hay un borrador en la entrada, así que no se sobrescribió. Envía o vacía el borrador actual para restaurar.",
   });

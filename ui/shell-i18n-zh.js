@@ -8937,4 +8937,7 @@ registerI18nCatalog("zh", {
     "bots.vaultLimitReached": "最多可引用 {{max}} 篇知识库笔记。",
     "bots.removeVaultNote": "移除知识库笔记 {{name}}",
     "bots.backgroundActive": "后台运行中",
+    "bots.failedEditDraftNote": "已单独保留发送前被拒绝的编辑内容（{{reason}}）。",
+    "bots.restoreFailedEdit": "恢复到输入框",
+    "bots.restoreFailedEditOccupied": "输入框中已有草稿，因此未覆盖。请先发送或清空当前草稿后再恢复。",
   });

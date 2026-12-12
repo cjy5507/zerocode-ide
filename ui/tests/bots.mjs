@@ -5790,6 +5790,7 @@ async function checkBots210Fixes(page, baseUrl) {
     await page.locator("#btn-send:not([disabled])").waitFor();
     await frames();
     expect(await composer.inputValue() === "작성 중이던 초안", "failed overrideText send must not steal or overwrite composer input");
+    expect(await page.locator("#failed-turn-strip").isVisible() && (await page.locator("#failed-turn-strip").textContent()).includes("수정 재전송 텍스트"), "failed overrideText send with occupied composer must keep edited text recoverable in strip");
   }, "&v3-phase1");
 
   await stageB2Case(page, baseUrl, "210: queue blocks attachments and vault notes with notice while keeping text queue", async () => {
@@ -6515,6 +6516,213 @@ async function checkBots210Fixes(page, baseUrl) {
 
     await page.evaluate(() => window.__TEST_STATE__.pendingSend?.resolve());
     await page.locator("#btn-send:not([disabled])").waitFor();
+  }, "&v3-phase1");
+
+  await stageB2Case(page, baseUrl, "210: edit rewind and fork pre-persist rejection preserves edits separately from drafts and rooms", async () => {
+    const composer = page.locator("#composer-input");
+    const send = page.locator("#btn-send");
+    const strip = page.locator("#failed-turn-strip");
+    const info = page.locator("#last-compile-info");
+
+    // 1. Empty rewind pre-persistence rejection restores edited text to composer with no ghost Retry
+    await page.locator('#transcript-items .bots-msg[data-seq="3"] .bots-msg-edit-btn').click();
+    const editBox3 = page.locator('#transcript-items .bots-msg[data-seq="3"] .bots-msg-edit-box');
+    await editBox3.waitFor({ state: "visible" });
+    await page.evaluate(() => { window.__TEST_STATE__.nextSendError = "override_send_failed"; });
+    await editBox3.locator(".bots-msg-edit-input").fill("빈 입력창 되감기 수정문");
+    await editBox3.locator(".bots-msg-edit-rewind-send").click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    expect(await page.locator('#transcript-items .bots-msg[data-seq="3"]').count() === 0, "empty rewind must have trimmed seq 3");
+    expect(await composer.inputValue() === "빈 입력창 되감기 수정문", "empty rewind pre-persist rejection must restore edited text into composer");
+    expect(await strip.isHidden(), "empty rewind pre-persist rejection must not show ghost Retry strip");
+    expect((await info.textContent()).trim().length > 0, "empty rewind pre-persist rejection must keep error notice");
+
+    // Empty rewind while switching away before rejection must not leak into other room and must restore on return
+    await clearComposerAndAttachments();
+    await page.locator('#transcript-items .bots-msg[data-seq="1"] .bots-msg-edit-btn').click();
+    const editBox1 = page.locator('#transcript-items .bots-msg[data-seq="1"] .bots-msg-edit-box');
+    await editBox1.waitFor({ state: "visible" });
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+    await editBox1.locator(".bots-msg-edit-input").fill("전환 중 되감기 수정문");
+    await editBox1.locator(".bots-msg-edit-rewind-send").click();
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
+    await switchRoom("ch-design");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend?.reject(new Error("runtime_budget")));
+    await frames();
+    expect(await composer.inputValue() === "", "switching away during rewind must never leak edited text into active room ch-design");
+    expect(await strip.isHidden(), "ch-design must not show ch-main failed edit strip");
+    await switchRoom("ch-main");
+    await frames();
+    expect(await composer.inputValue() === "전환 중 되감기 수정문", "returning to empty ch-main must restore rejected rewind edit");
+    expect(await strip.isHidden(), "returning to empty ch-main must not show ghost Retry");
+
+    // 2. Occupied rewind (text + file + vault note): preserve normal draft, keep edited text separately across switch & ordinary send, recover BOTH
+    await clearComposerAndAttachments();
+    await composer.fill("씨앗 질문");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    const seededHumanSeq = await page.evaluate(() => window.__TEST_STATE__.channelMessages["ch-main"].findLast((m) => m.kind === "human")?.seq);
+    expect(typeof seededHumanSeq === "number", "seeded human seq must exist for occupied rewind test");
+
+    await attachFileAndVault("wiki/architecture", {
+      path: "/Users/dev/acme/src/occupied.js",
+      display_path: "src/occupied.js",
+      line_start: null,
+      line_end: null,
+      byte_len: 64,
+      truncated: false,
+    });
+    await composer.fill("작성 중이던 일반 초안");
+    await page.locator(`#transcript-items .bots-msg[data-seq="${seededHumanSeq}"] .bots-msg-edit-btn`).click();
+    const seededEditBox = page.locator(`#transcript-items .bots-msg[data-seq="${seededHumanSeq}"] .bots-msg-edit-box`);
+    await seededEditBox.waitFor({ state: "visible" });
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+    await seededEditBox.locator(".bots-msg-edit-input").fill("보존될 되감기 수정문");
+    await seededEditBox.locator(".bots-msg-edit-rewind-send").click();
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
+    await switchRoom("ch-design");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend?.reject(new Error("rate_limit")));
+    await frames();
+    expect(await composer.inputValue() === "", "occupied rewind rejection while in ch-design must not touch ch-design composer");
+    expect(await strip.isHidden(), "ch-design must not show ch-main failed edit recovery strip");
+
+    await switchRoom("ch-main");
+    await frames();
+    expect(await composer.inputValue() === "작성 중이던 일반 초안", "occupied rewind must preserve existing normal draft text");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "occupied rewind must preserve existing file attachment");
+    expect(await page.locator('#composer-attachments .bots-vault-chip[data-vault-slug="wiki/architecture"]').count() === 1, "occupied rewind must preserve existing vault note");
+    expect(await strip.isVisible(), "occupied rewind pre-persist failure must expose visible recovery strip");
+    expect((await strip.textContent()).includes("보존될 되감기 수정문"), "occupied rewind recovery strip must display the exact rejected edit text");
+    expect(await strip.getByRole("button", { name: "다시 시도" }).count() === 0, "occupied rewind pre-persist failure must not show ghost Retry button");
+
+    // Non-destructive restore click while occupied must refuse overwrite
+    await strip.locator(".bots-failed-edit-restore").click();
+    await frames();
+    expect(await composer.inputValue() === "작성 중이던 일반 초안", "restore while occupied must not overwrite normal draft");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "restore while occupied must preserve file attachment");
+    expect(await strip.isVisible() && (await strip.textContent()).includes("보존될 되감기 수정문"), "restore while occupied must keep failed edit recoverable");
+
+    // Ordinary send of the normal draft must NOT lose the kept failed edit, then restore recovers the second text cleanly
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    const ordinarySent = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs);
+    expect(
+      ordinarySent?.text === "[[wiki/architecture]]\n작성 중이던 일반 초안" && ordinarySent?.attachments?.length === 1,
+      `ordinary draft send must keep its own text, vault note, and attachment: ${JSON.stringify(ordinarySent)}`,
+    );
+    expect(await composer.inputValue() === "", "ordinary send must clear composer after succeeding");
+    expect(await strip.isVisible() && (await strip.textContent()).includes("보존될 되감기 수정문"), "ordinary send must not silently discard kept failed edit");
+
+    await strip.locator(".bots-failed-edit-restore").click();
+    await frames();
+    expect(await composer.inputValue() === "보존될 되감기 수정문", "restore after composer empties must recover the exact failed edit text");
+    expect(await strip.isHidden(), "recovery strip must hide once failed edit is restored");
+
+    // 3. Fork destination vs source room isolation and room-deletion cleanup
+    await composer.fill("포크 기준 질문");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    const forkSourceSeq = await page.evaluate(() => window.__TEST_STATE__.channelMessages["ch-main"].findLast((m) => m.kind === "human")?.seq);
+
+    await attachFileAndVault("wiki/security", {
+      path: "/Users/dev/acme/src/source-keep.js",
+      display_path: "src/source-keep.js",
+      line_start: null,
+      line_end: null,
+      byte_len: 42,
+      truncated: false,
+    });
+    await composer.fill("원본 방 유지 초안");
+    await page.locator(`#transcript-items .bots-msg[data-seq="${forkSourceSeq}"] .bots-msg-edit-btn`).click();
+    const forkEditBox = page.locator(`#transcript-items .bots-msg[data-seq="${forkSourceSeq}"] .bots-msg-edit-box`);
+    await forkEditBox.waitFor({ state: "visible" });
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+    await forkEditBox.locator(".bots-msg-edit-input").fill("분기 방 수정 질문");
+    await forkEditBox.locator(".bots-msg-edit-fork-send").click();
+    await page.locator("#room-fork-badge").waitFor({ state: "visible" });
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
+    const forkedId = await page.locator('.bots-channel-btn[aria-selected="true"]').getAttribute("data-channel-id");
+    expect(Boolean(forkedId && forkedId !== "ch-main"), `fork must open destination room, got ${forkedId}`);
+
+    await switchRoom("ch-main");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend?.reject(new Error("fork_prepersist_failed")));
+    await frames();
+    expect(await composer.inputValue() === "원본 방 유지 초안", "fork pre-persist failure must keep source room normal draft");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "fork pre-persist failure must keep source room file");
+    expect(await page.locator('#composer-attachments .bots-vault-chip[data-vault-slug="wiki/security"]').count() === 1, "fork pre-persist failure must keep source room vault note");
+    expect(await strip.isHidden(), "fork pre-persist failure must not leak recovery strip into source room");
+
+    await switchRoom(forkedId);
+    await page.locator("#room-fork-badge").waitFor({ state: "visible" });
+    await page.waitForFunction(() => document.querySelectorAll("#transcript-items .bots-msg").length === 2);
+    await frames();
+    expect(await composer.inputValue() === "분기 방 수정 질문", "switching to empty fork destination room must restore rejected fork edit");
+    expect(await strip.isHidden(), "empty fork destination room must not show ghost Retry");
+
+    // Occupied fork room + room deletion cleanup must clear only the deleted room
+    await composer.fill("분기 방 새 초안");
+    const forkHumanSeq = await page.evaluate((id) => window.__TEST_STATE__.channelMessages[id]?.findLast((m) => m.kind === "human")?.seq, forkedId);
+    await page.locator(`#transcript-items .bots-msg[data-seq="${forkHumanSeq}"] .bots-msg-edit-btn`).click();
+    const forkDestEditBox = page.locator(`#transcript-items .bots-msg[data-seq="${forkHumanSeq}"] .bots-msg-edit-box`);
+    await forkDestEditBox.waitFor({ state: "visible" });
+    await page.evaluate(() => { window.__TEST_STATE__.nextSendError = "override_send_failed"; });
+    await forkDestEditBox.locator(".bots-msg-edit-input").fill("분기 방 보류 수정문");
+    await forkDestEditBox.locator(".bots-msg-edit-rewind-send").click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    expect(await composer.inputValue() === "분기 방 새 초안", "occupied fork rewind must preserve fork destination draft");
+    expect(await strip.isVisible() && (await strip.textContent()).includes("분기 방 보류 수정문"), "occupied fork rewind must show recovery strip in fork room");
+
+    await page.locator(`.bots-row-delete[data-channel-delete="${forkedId}"]`).click();
+    await page.locator("#btn-room-confirm-delete").click();
+    await page.locator(`.bots-channel-btn[data-channel-id="${forkedId}"]`).waitFor({ state: "hidden" });
+    expect(await composer.inputValue() === "원본 방 유지 초안", "deleting fork room must restore ch-main without losing ch-main draft");
+    expect(await strip.isHidden(), "deleting fork room must clear only fork room failed edit, never leak to ch-main");
+
+    // Dismissing a failed-edit recovery strip drops only that room's pending edit without altering composer
+    await composer.fill("닫기 확인용 초안");
+    const dismissSeq = await page.evaluate(() => window.__TEST_STATE__.channelMessages["ch-main"].findLast((m) => m.kind === "human")?.seq);
+    await page.locator(`#transcript-items .bots-msg[data-seq="${dismissSeq}"] .bots-msg-edit-btn`).click();
+    const dismissEditBox = page.locator(`#transcript-items .bots-msg[data-seq="${dismissSeq}"] .bots-msg-edit-box`);
+    await dismissEditBox.waitFor({ state: "visible" });
+    await page.evaluate(() => { window.__TEST_STATE__.nextSendError = "override_send_failed"; });
+    await dismissEditBox.locator(".bots-msg-edit-input").fill("닫힐 수정문");
+    await dismissEditBox.locator(".bots-msg-edit-rewind-send").click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await strip.waitFor({ state: "visible" });
+    await strip.locator(".bots-failed-edit-dismiss").click();
+    await strip.waitFor({ state: "hidden" });
+    expect(await composer.inputValue() === "닫기 확인용 초안", "dismissing failed-edit strip must preserve occupied composer draft");
+
+    // 4. Ordinary post-persistence failure after edit-and-rewind uses normal retry with confirmed human seq only
+    await clearComposerAndAttachments();
+    await composer.fill("재시도 기준 질문");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    const retryTargetSeq = await page.evaluate(() => window.__TEST_STATE__.channelMessages["ch-main"].findLast((m) => m.kind === "human")?.seq);
+    await page.locator(`#transcript-items .bots-msg[data-seq="${retryTargetSeq}"] .bots-msg-edit-btn`).click();
+    const postPersistBox = page.locator(`#transcript-items .bots-msg[data-seq="${retryTargetSeq}"] .bots-msg-edit-box`);
+    await postPersistBox.waitFor({ state: "visible" });
+    await page.evaluate(() => {
+      window.__TEST_STATE__.emitHumanDeltaOnSend = 940;
+      window.__TEST_STATE__.emitTurnFailedOnSend = true;
+      window.__TEST_STATE__.nextSendError = "execution_failed";
+    });
+    await postPersistBox.locator(".bots-msg-edit-input").fill("저장 후 실패할 수정문");
+    await postPersistBox.locator(".bots-msg-edit-rewind-send").click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await strip.waitFor({ state: "visible" });
+    expect(await composer.inputValue() === "", "persisted edit-and-rewind must not restore into composer");
+    expect(await strip.locator(".bots-failed-edit-restore").count() === 0, "persisted edit-and-rewind must not show pre-persist edit recovery");
+    const retryBtn = strip.getByRole("button", { name: "다시 시도" });
+    expect(await retryBtn.count() === 1, "persisted edit-and-rewind failure must offer normal Retry");
+    const retriesBefore = await page.evaluate(() => window.__TEST_STATE__.retryCalls?.length || 0);
+    await retryBtn.click();
+    await page.waitForFunction((prev) => (window.__TEST_STATE__.retryCalls?.length || 0) === prev + 1, retriesBefore);
+    const lastRetry = await page.evaluate(() => window.__TEST_STATE__.retryCalls.at(-1));
+    expect(lastRetry?.trigger_seq === 940, `persisted edit-and-rewind Retry must target confirmed human seq 940, got ${JSON.stringify(lastRetry)}`);
   }, "&v3-phase1");
 }
 

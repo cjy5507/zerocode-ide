@@ -8938,4 +8938,7 @@ registerI18nCatalog("en", {
     "bots.vaultLimitReached": "You can reference up to {{max}} vault notes.",
     "bots.removeVaultNote": "Remove vault note {{name}}",
     "bots.backgroundActive": "Running in background",
+    "bots.failedEditDraftNote": "Kept the rejected edit separately ({{reason}}).",
+    "bots.restoreFailedEdit": "Restore to input",
+    "bots.restoreFailedEditOccupied": "A draft is already in the input, so it was not overwritten. Send or clear the current draft first to restore.",
   });
