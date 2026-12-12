@@ -22728,6 +22728,383 @@ fn refusal_usage_is_never_double_counted_across_retry_accept_deny_normal_and_cha
     );
 }
 
+#[derive(Clone, Copy)]
+enum BackpressurePayload {
+    Normal,
+    Refusal,
+}
+
+#[derive(Clone, Copy)]
+enum BackpressureStop {
+    Abort,
+    SelectDrop,
+}
+
+#[derive(Clone, Copy)]
+enum BackpressureTransport {
+    Async,
+    Legacy,
+}
+
+fn seventy_output_usage_events(payload: BackpressurePayload) -> Vec<AssistantEvent> {
+    let mut events = Vec::with_capacity(75);
+    if matches!(payload, BackpressurePayload::Refusal) {
+        events.push(AssistantEvent::StopReason("refusal".to_string()));
+        events.push(AssistantEvent::RefusalCategory("cyber".to_string()));
+    }
+    for _ in 0..70 {
+        events.push(AssistantEvent::TextDelta("a".to_string()));
+    }
+    events.push(AssistantEvent::Usage(TokenUsage {
+        output_tokens: 12,
+        ..TokenUsage::default()
+    }));
+    events.push(AssistantEvent::Usage(TokenUsage {
+        output_tokens: 70,
+        ..TokenUsage::default()
+    }));
+    events.push(AssistantEvent::MessageStop);
+    events
+}
+
+struct BackpressureNotifyingAsyncApi {
+    calls: Arc<AtomicUsize>,
+    provider_done: Arc<tokio::sync::Notify>,
+    first_events: Vec<AssistantEvent>,
+}
+
+impl AsyncApiClient for BackpressureNotifyingAsyncApi {
+    fn stream_async<'a>(
+        &'a self,
+        _request: ApiRequest,
+        render_tx: tokio::sync::mpsc::Sender<crate::message_stream::types::RenderBlock>,
+        text_block_id: crate::message_stream::types::BlockId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>,
+    > {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let events = if call == 0 {
+            self.first_events.clone()
+        } else {
+            text_usage_events("allowed", 1)
+        };
+        let provider_done = Arc::clone(&self.provider_done);
+        Box::pin(async move {
+            if call == 0 {
+                for event in &events {
+                    if let AssistantEvent::TextDelta(delta) = event {
+                        let _ = render_tx.try_send(
+                            crate::message_stream::types::RenderBlock::TextDelta {
+                                id: text_block_id,
+                                text: delta.clone(),
+                                done: false,
+                            },
+                        );
+                    }
+                }
+                provider_done.notify_one();
+            }
+            Ok(events)
+        })
+    }
+}
+
+fn build_backpressure_usage_runtime(
+    transport: BackpressureTransport,
+    payload: BackpressurePayload,
+    abort: &crate::hooks::HookAbortSignal,
+    calls: &Arc<AtomicUsize>,
+    provider_done: &Arc<tokio::sync::Notify>,
+    budget: u32,
+) -> ConversationRuntime<ScriptedLegacyApi, StaticToolExecutor> {
+    let first_events = seventy_output_usage_events(payload);
+    let legacy_done = Arc::clone(provider_done);
+    let legacy_first = first_events.clone();
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        ScriptedLegacyApi {
+            calls: Arc::clone(calls),
+            handler: Box::new(move |call| {
+                if call == 0 {
+                    legacy_done.notify_one();
+                    Ok(legacy_first.clone())
+                } else {
+                    Ok(text_usage_events("allowed", 1))
+                }
+            }),
+        },
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_hook_abort_signal(abort.clone());
+    if matches!(transport, BackpressureTransport::Async) {
+        runtime = runtime.with_async_api_client(Arc::new(BackpressureNotifyingAsyncApi {
+            calls: Arc::clone(calls),
+            provider_done: Arc::clone(provider_done),
+            first_events,
+        }));
+    }
+    runtime.set_context_model("claude-fable-5-1");
+    runtime.set_attendance(crate::Attendance::Attended);
+    runtime.set_classifier_fallback(crate::ClassifierFallback::Ask);
+    runtime.set_invocation_limits(None, Some(budget));
+    runtime
+}
+
+fn assert_backpressure_followup_budget<C: ApiClient, T: ToolExecutor>(
+    runtime: &mut ConversationRuntime<C, T>,
+    rt: &tokio::runtime::Runtime,
+    calls: &AtomicUsize,
+    budget: u32,
+) {
+    let calls_before = calls.load(Ordering::SeqCst);
+    runtime.set_hook_abort_signal(crate::hooks::HookAbortSignal::new());
+    let followup = rt
+        .block_on(async {
+            let (render_tx, _render_rx) = tokio::sync::mpsc::channel(64);
+            let deny = Arc::new(RecordingPrompter {
+                answer: crate::permission::PermissionDecision::Deny,
+                asked: std::sync::Mutex::new(Vec::new()),
+            });
+            runtime
+                .run_turn_streaming_maybe_deep("follow up", Vec::new(), render_tx, deny)
+                .await
+        })
+        .expect("follow-up turn resolves within invocation budget");
+    if budget == 70 {
+        assert_eq!(followup.budget_exhausted, Some(BudgetExhausted::OutputTokens));
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before);
+        assert_eq!(runtime.invocation_usage(), (None, Some(70)));
+    } else {
+        assert_eq!(followup.budget_exhausted, None);
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
+        assert_eq!(runtime.invocation_usage(), (None, Some(71)));
+    }
+}
+
+fn run_backpressure_usage_case(
+    transport: BackpressureTransport,
+    payload: BackpressurePayload,
+    stop: BackpressureStop,
+    budget: u32,
+) {
+    let abort = crate::hooks::HookAbortSignal::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider_done = Arc::new(tokio::sync::Notify::new());
+    let mut runtime = build_backpressure_usage_runtime(
+        transport,
+        payload,
+        &abort,
+        &calls,
+        &provider_done,
+        budget,
+    );
+    let prompter = Arc::new(RecordingPrompter {
+        answer: crate::permission::PermissionDecision::AllowOnce,
+        asked: std::sync::Mutex::new(Vec::new()),
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("tokio runtime");
+    match stop {
+        BackpressureStop::SelectDrop => {
+            rt.block_on(async {
+                let (render_tx, _render_rx) = tokio::sync::mpsc::channel(1);
+                let turn = runtime.run_turn_streaming_maybe_deep(
+                    "say hello",
+                    Vec::new(),
+                    render_tx,
+                    prompter.clone(),
+                );
+                tokio::select! {
+                    biased;
+                    outcome = turn => panic!("turn must stay blocked on 1-slot render backpressure: {outcome:?}"),
+                    () = provider_done.notified() => {}
+                }
+            });
+        }
+        BackpressureStop::Abort => {
+            let ended = rt.block_on(async {
+                let (render_tx, _render_rx) = tokio::sync::mpsc::channel(1);
+                let turn = runtime.run_turn_streaming_maybe_deep(
+                    "say hello",
+                    Vec::new(),
+                    render_tx,
+                    prompter.clone(),
+                );
+                let trigger = async {
+                    provider_done.notified().await;
+                    abort.abort();
+                };
+                let (ended, ()) = tokio::join!(
+                    tokio::time::timeout(Duration::from_secs(1), turn),
+                    trigger,
+                );
+                ended.expect("backpressure cancel must finish without draining 1-slot render channel")
+            });
+            assert!(matches!(ended, Err(super::StreamingTurnError::Cancelled)));
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        prompter.asked.lock().expect("lock").is_empty(),
+        "cancellation under render backpressure must happen before any refusal prompt"
+    );
+    assert_eq!(runtime.invocation_usage(), (None, Some(70)));
+    assert_eq!(runtime.usage().cumulative_usage().output_tokens, 70);
+    assert_backpressure_followup_budget(&mut runtime, &rt, &calls, budget);
+}
+
+#[test]
+fn backpressure_cancel_and_select_drop_account_seventy_output_tokens_once_at_budget_boundary() {
+    let _todo_store = HermeticTodoStore::pin();
+    for transport in [BackpressureTransport::Async, BackpressureTransport::Legacy] {
+        for payload in [BackpressurePayload::Normal, BackpressurePayload::Refusal] {
+            for stop in [BackpressureStop::Abort, BackpressureStop::SelectDrop] {
+                for budget in [70, 71] {
+                    run_backpressure_usage_case(transport, payload, stop, budget);
+                }
+            }
+        }
+    }
+}
+
+fn run_completed_single_usage_case(
+    transport: BackpressureTransport,
+    model: &str,
+    answer: crate::permission::PermissionDecision,
+    responses: Vec<Vec<AssistantEvent>>,
+) -> (u32, Option<u32>, usize) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let legacy_responses = responses.clone();
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        ScriptedLegacyApi {
+            calls: Arc::clone(&calls),
+            handler: Box::new(move |call| {
+                let Some(events) = legacy_responses.get(call).cloned() else {
+                    panic!("unexpected legacy call {call}");
+                };
+                Ok(events)
+            }),
+        },
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    if matches!(transport, BackpressureTransport::Async) {
+        runtime = runtime.with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+            Arc::clone(&calls),
+            move |call, _| {
+                let Some(events) = responses.get(call).cloned() else {
+                    panic!("unexpected async call {call}");
+                };
+                Box::pin(async move { Ok(events) })
+            },
+        )));
+    }
+    runtime.set_context_model(model);
+    runtime.set_attendance(crate::Attendance::Attended);
+    runtime.set_classifier_fallback(crate::ClassifierFallback::Ask);
+    runtime.set_invocation_limits(None, Some(500));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let summary = rt.block_on(async {
+        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(8);
+        let drain = tokio::spawn(async move {
+            while render_rx.recv().await.is_some() {}
+        });
+        let prompter = Arc::new(RecordingPrompter {
+            answer,
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let outcome = runtime
+            .run_turn_streaming_maybe_deep("say hello", Vec::new(), render_tx, prompter)
+            .await
+            .expect("turn should complete");
+        drain.await.expect("render drain");
+        outcome
+    });
+    (
+        summary.turn_output_tokens,
+        runtime.invocation_usage().1,
+        calls.load(Ordering::SeqCst),
+    )
+}
+
+#[test]
+fn completed_seventy_token_turns_never_double_count_usage_across_normal_refusal_and_empty() {
+    use crate::permission::PermissionDecision;
+
+    let _todo_store = HermeticTodoStore::pin();
+    let empty_seventy = vec![
+        AssistantEvent::Usage(TokenUsage {
+            output_tokens: 70,
+            ..TokenUsage::default()
+        }),
+        AssistantEvent::MessageStop,
+    ];
+    for transport in [BackpressureTransport::Async, BackpressureTransport::Legacy] {
+        assert_eq!(
+            run_completed_single_usage_case(
+                transport,
+                "claude-fable-5-1",
+                PermissionDecision::Deny,
+                vec![seventy_output_usage_events(BackpressurePayload::Normal)],
+            ),
+            (70, Some(70), 1)
+        );
+        assert_eq!(
+            run_completed_single_usage_case(
+                transport,
+                "claude-fable-5-1",
+                PermissionDecision::AllowOnce,
+                vec![
+                    seventy_output_usage_events(BackpressurePayload::Refusal),
+                    seventy_output_usage_events(BackpressurePayload::Refusal),
+                    text_usage_events("switched", 3),
+                ],
+            ),
+            (143, Some(143), 3)
+        );
+        assert_eq!(
+            run_completed_single_usage_case(
+                transport,
+                "gpt-5.6-sol",
+                PermissionDecision::Deny,
+                vec![plain_refusal_usage_events(Some("kept"), 70)],
+            ),
+            (70, Some(70), 1)
+        );
+        assert_eq!(
+            run_completed_single_usage_case(
+                transport,
+                "gpt-5.6-sol",
+                PermissionDecision::Deny,
+                vec![
+                    plain_refusal_usage_events(None, 70),
+                    text_usage_events("recovered", 3),
+                ],
+            ),
+            (73, Some(73), 2)
+        );
+        assert_eq!(
+            run_completed_single_usage_case(
+                transport,
+                "claude-fable-5-1",
+                PermissionDecision::Deny,
+                vec![empty_seventy.clone(), text_usage_events("recovered", 3)],
+            ),
+            (73, Some(73), 2)
+        );
+    }
+}
+
 /// A picture of a declined screen is sent again only if the person keeps it
 /// (t-6747): the declined request's images are asked about once, a person
 /// at the keyboard, and on the yes they leave the conversation for good —
@@ -25460,6 +25837,219 @@ fn streaming_dispatch_boundary_contrasts_in_flight_post_response_cancel_and_retr
     assert_post_response_tool_prompt_cancel_consumes_invocation_iteration(true);
     assert_post_response_tool_prompt_cancel_consumes_invocation_iteration(false);
     assert_retry_consistency_and_no_outer_retry_limit_bypass();
+}
+
+#[derive(Clone, Copy)]
+enum WireModelCancelMode {
+    DrainOccupant,
+    KeepBackpressured,
+}
+
+struct RecordingLegacyApi {
+    calls: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<ApiRequest>>>,
+}
+
+impl ApiClient for RecordingLegacyApi {
+    fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests.lock().expect("requests lock").push(request);
+        Ok(text_usage_events(&format!("legacy answer {call}"), 1))
+    }
+}
+
+fn count_compaction_notice_in_current_turn(request: &ApiRequest) -> usize {
+    let current_turn_start = request
+        .messages
+        .iter()
+        .rposition(|message| message.role == MessageRole::User)
+        .expect("request must include a user turn")
+        + 1;
+    request
+        .messages
+        .iter()
+        .skip(current_turn_start)
+        .filter(|message| message.role == MessageRole::System)
+        .flat_map(|message| message.blocks.iter())
+        .filter(|block| {
+            matches!(
+                block,
+                ContentBlock::Text { text } if text.contains(COMPACTION_RESUME_REMINDER)
+            )
+        })
+        .count()
+}
+
+fn count_compaction_notice_in_request(request: &ApiRequest) -> usize {
+    request
+        .messages
+        .iter()
+        .filter(|message| message.role == MessageRole::System)
+        .flat_map(|message| message.blocks.iter())
+        .filter(|block| {
+            matches!(
+                block,
+                ContentBlock::Text { text } if text.contains(COMPACTION_RESUME_REMINDER)
+            )
+        })
+        .count()
+}
+
+fn build_compacted_wire_model_runtime(
+    transport: BackpressureTransport,
+    abort: &crate::hooks::HookAbortSignal,
+    calls: &Arc<AtomicUsize>,
+    requests: &Arc<Mutex<Vec<ApiRequest>>>,
+) -> ConversationRuntime<RecordingLegacyApi, StaticToolExecutor> {
+    let mut session = Session::new();
+    session
+        .push_user_text("earlier question")
+        .expect("seed user message");
+    session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "earlier answer".to_string(),
+        }]))
+        .expect("seed assistant message");
+    let mut runtime = ConversationRuntime::new(
+        session,
+        RecordingLegacyApi {
+            calls: Arc::clone(calls),
+            requests: Arc::clone(requests),
+        },
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_hook_abort_signal(abort.clone());
+    if matches!(transport, BackpressureTransport::Async) {
+        let async_requests = Arc::clone(requests);
+        runtime = runtime.with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+            Arc::clone(calls),
+            move |call, request| {
+                async_requests.lock().expect("requests lock").push(request);
+                Box::pin(async move { Ok(text_usage_events(&format!("async answer {call}"), 1)) })
+            },
+        )));
+    }
+    runtime.set_context_model("claude-fable-5-1");
+    runtime.set_invocation_limits(Some(2), None);
+    runtime.apply_manual_compaction(CompactionResult {
+        cleared_tool_results: 0,
+        summary: "compacted state".to_string(),
+        formatted_summary: "compacted state".to_string(),
+        compacted_session: runtime.session.clone(),
+        removed_message_count: 1,
+    });
+    assert!(
+        runtime
+            .transient_reminders
+            .iter()
+            .any(|reminder| reminder == COMPACTION_RESUME_REMINDER),
+        "manual compaction must seed the one-shot recovery notice"
+    );
+    runtime
+}
+
+fn run_wire_model_cancel_compaction_notice_case(
+    transport: BackpressureTransport,
+    mode: WireModelCancelMode,
+) {
+    let abort = crate::hooks::HookAbortSignal::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime = build_compacted_wire_model_runtime(transport, &abort, &calls, &requests);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("tokio runtime");
+    let cancelled = rt.block_on(async {
+        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(1);
+        render_tx
+            .try_send(crate::message_stream::types::RenderBlock::System {
+                id: crate::message_stream::types::BlockId(0),
+                level: crate::message_stream::types::SystemLevel::Info,
+                text: "hold 1-slot render channel".to_string(),
+            })
+            .expect("pre-fill 1-slot render channel");
+        let prompter: Arc<dyn crate::permission::PermissionPrompter> =
+            Arc::new(AllowAsyncPrompterForOverflow);
+        let turn = runtime.run_turn_streaming_with_images(
+            "cancelled during wire model send",
+            Vec::new(),
+            render_tx,
+            prompter,
+        );
+        tokio::pin!(turn);
+        tokio::select! {
+            biased;
+            outcome = &mut turn => panic!("turn must block on WireModel send: {outcome:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        abort.abort();
+        if matches!(mode, WireModelCancelMode::DrainOccupant) {
+            let held = render_rx.recv().await.expect("pre-filled block");
+            assert!(matches!(
+                held,
+                crate::message_stream::types::RenderBlock::System { text, .. }
+                    if text == "hold 1-slot render channel"
+            ));
+        }
+        tokio::time::timeout(Duration::from_secs(1), &mut turn)
+            .await
+            .expect("cancelled turn during WireModel backpressure must end")
+    });
+    assert!(matches!(cancelled, Err(super::StreamingTurnError::Cancelled)));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime.invocation_usage(), (Some(0), None));
+    assert!(
+        runtime
+            .transient_reminders
+            .iter()
+            .any(|reminder| reminder == COMPACTION_RESUME_REMINDER),
+        "pre-dispatch cancel during WireModel send must keep pending compaction notice"
+    );
+
+    runtime.set_hook_abort_signal(crate::hooks::HookAbortSignal::new());
+    let first = run_streaming_test_turn(&mut runtime, "first real request after cancel")
+        .expect("first real request must succeed");
+    assert_eq!(first.budget_exhausted, None);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.invocation_usage(), (Some(1), None));
+    assert!(
+        !runtime
+            .transient_reminders
+            .iter()
+            .any(|reminder| reminder == COMPACTION_RESUME_REMINDER),
+        "actual dispatch must consume the one-shot compaction notice"
+    );
+
+    let second = run_streaming_test_turn(&mut runtime, "second real request after delivery")
+        .expect("second real request must succeed");
+    assert_eq!(second.budget_exhausted, None);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime.invocation_usage(), (Some(2), None));
+
+    let captured = requests.lock().expect("requests lock");
+    assert_eq!(captured.len(), 2);
+    assert_eq!(count_compaction_notice_in_current_turn(&captured[0]), 1);
+    assert_eq!(count_compaction_notice_in_request(&captured[0]), 1);
+    assert_eq!(count_compaction_notice_in_current_turn(&captured[1]), 0);
+    assert_eq!(count_compaction_notice_in_request(&captured[1]), 1);
+}
+
+#[test]
+fn wire_model_backpressure_cancel_preserves_compaction_notice_for_next_real_request_once() {
+    let _todo_store = HermeticTodoStore::pin();
+    for transport in [BackpressureTransport::Async, BackpressureTransport::Legacy] {
+        for mode in [
+            WireModelCancelMode::DrainOccupant,
+            WireModelCancelMode::KeepBackpressured,
+        ] {
+            run_wire_model_cancel_compaction_notice_case(transport, mode);
+        }
+    }
 }
 
 /// The preamble rides every steer into the history that each later request
