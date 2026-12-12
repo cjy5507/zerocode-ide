@@ -428,6 +428,20 @@ const fn is_prompt(block: &RenderBlock) -> bool {
     )
 }
 
+#[cfg(all(test, unix))]
+impl TurnScaffold<'_> {
+    pub(crate) fn abort_signal_for_test(&self) -> HookAbortSignal {
+        self.abort.clone()
+    }
+}
+
+#[cfg(all(test, unix))]
+impl TurnLaunch {
+    pub(crate) fn set_blocks_for_test(&mut self, blocks: mpsc::Sender<RenderBlock>) {
+        self.blocks = blocks;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::TurnScaffold;

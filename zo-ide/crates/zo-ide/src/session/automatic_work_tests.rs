@@ -17,8 +17,11 @@ use serde_json::{json, Value};
 
 use crate::automation::Invocation;
 use crate::autonomy::runner::{BlockedReason, TurnReceipt};
+use crate::ide::render::{RenderOptions, Renderer};
+use crate::ide::run_loop::write_last_message;
 use super::plain_session::{OpenOptions, PlainSession, TeammateHarness};
-use super::stream::TurnAborted;
+use super::stream::{TurnAborted, TurnVerdict};
+use super::turn_scaffold::TurnScaffold;
 
 const CHECK: &str = "printf 'checked\\n' >> automatic-witness.txt";
 
@@ -833,5 +836,234 @@ fn late_cancel_and_drop_during_full_render_queue_preserve_completed_turn() {
         let traces = runtime::turn_trace::read_session(&world.cwd, &session_id);
         assert_eq!(traces.len(), 1);
         assert_eq!(traces[0].outcome, runtime::TurnOutcome::Completed);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScaffoldLaunchMode {
+    Drive,
+    Spawn,
+}
+
+#[derive(Clone, Copy)]
+enum LateAbortKind {
+    UserCancel,
+    HostAbort,
+}
+
+struct DrainedScaffold {
+    deltas: Vec<(String, bool)>,
+    observed: String,
+    final_answer: String,
+    rendered_bytes: Vec<u8>,
+}
+
+fn drain_scaffold_through_renderer(
+    scaffold: &TurnScaffold<'_>,
+    block_rx: &mut tokio::sync::mpsc::Receiver<RenderBlock>,
+    last_path: &std::path::Path,
+) -> DrainedScaffold {
+    let mut rendered_bytes = Vec::new();
+    let mut deltas = Vec::new();
+    let mut observed = String::new();
+    fs::write(last_path, "prior answer").expect("seed prior last-message");
+    let final_answer = {
+        let mut renderer = Renderer::new(
+            &mut rendered_bytes,
+            RenderOptions { json: true, ..RenderOptions::default() },
+        );
+        let _ = renderer.push(RenderBlock::TextDelta {
+            id: scaffold.ids.next(),
+            text: "prior answer".to_string(),
+            done: true,
+        });
+        renderer.finish_turn();
+        assert_eq!(renderer.last_assistant_message(), "prior answer");
+
+        scaffold.drain(block_rx, |block| {
+            if let RenderBlock::TextDelta { text, done, .. } = &block {
+                deltas.push((text.clone(), *done));
+                observed.push_str(text);
+            }
+            if let Some(prompt) = renderer.push(block) {
+                prompt.dismiss();
+            }
+        });
+        scaffold.drain(block_rx, |block| {
+            if let RenderBlock::TextDelta { text, done, .. } = &block {
+                deltas.push((text.clone(), *done));
+            }
+        });
+        renderer.finish_turn();
+        let answer = renderer.last_assistant_message().to_string();
+        write_last_message(Some(last_path), &answer);
+        answer
+    };
+    DrainedScaffold {
+        deltas,
+        observed,
+        final_answer,
+        rendered_bytes,
+    }
+}
+
+const STALLED_EXPECTED_ANSWER: &str = "Mock streaming says hello from the parity harness.";
+
+fn assert_stalled_scaffold_result(
+    session: &PlainSession,
+    cwd: &std::path::Path,
+    session_id: &str,
+    summary: &runtime::TurnSummary,
+    last_path: &std::path::Path,
+    drained: &DrainedScaffold,
+) {
+    assert_eq!((summary.iterations, summary.turn_output_tokens), (1, 8));
+    assert_eq!(
+        (session.invocation.used_turns, session.invocation.used_output_tokens),
+        (1, 8)
+    );
+    assert_eq!(
+        (session.invocation.failure.as_deref(), session.invocation.blocked.as_deref()),
+        (None, None)
+    );
+    let traces = runtime::turn_trace::read_session(cwd, session_id);
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].outcome, runtime::TurnOutcome::Completed);
+    assert_eq!(
+        drained.deltas,
+        vec![
+            ("Mock streaming ".to_string(), false),
+            ("says hello from the parity harness.".to_string(), false),
+            (String::new(), true),
+        ]
+    );
+    assert_eq!(drained.observed, STALLED_EXPECTED_ANSWER);
+    assert_eq!(drained.final_answer, STALLED_EXPECTED_ANSWER);
+    assert_eq!(
+        fs::read_to_string(last_path).expect("read last-message"),
+        STALLED_EXPECTED_ANSWER
+    );
+
+    let assistant_events: Vec<String> = String::from_utf8_lossy(&drained.rendered_bytes)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["type"] == "assistant")
+        .filter_map(|event| event["text"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        assistant_events,
+        vec![
+            "prior answer".to_string(),
+            STALLED_EXPECTED_ANSWER.to_string()
+        ]
+    );
+}
+
+async fn run_stalled_scaffold_case(
+    world: &World,
+    mode: ScaffoldLaunchMode,
+    abort_kind: LateAbortKind,
+) {
+    let mut session = world.open(PermissionMode::Prompt);
+    session
+        .runtime
+        .try_runtime_mut()
+        .unwrap()
+        .set_workspace_cwd(world.cwd.clone());
+    let session_id = session.runtime.session().session_id.clone();
+
+    let (mut scaffold, _default_rx) = TurnScaffold::start(&mut session);
+    let mut launch = scaffold.launch();
+    let (block_tx, mut block_rx) = tokio::sync::mpsc::channel::<RenderBlock>(1);
+    let probe = block_tx.clone();
+    launch.set_blocks_for_test(block_tx);
+    let abort_signal = scaffold.abort_signal_for_test();
+
+    let trigger = async {
+        let mut settled = false;
+        for _ in 0..400 {
+            let traces = runtime::turn_trace::read_session(&world.cwd, &session_id);
+            if traces
+                .last()
+                .is_some_and(|record| record.outcome == runtime::TurnOutcome::Completed)
+                && probe.capacity() == 0
+            {
+                settled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(settled, "turn must decide while 1-slot render channel is full");
+        drop(probe);
+        match abort_kind {
+            LateAbortKind::UserCancel => scaffold.cancel_turn(),
+            LateAbortKind::HostAbort => abort_signal.abort_host(),
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    };
+
+    let (session, outcome) = match mode {
+        ScaffoldLaunchMode::Drive => {
+            let drive = tokio::time::timeout(
+                Duration::from_secs(5),
+                launch.drive(&mut session, "PARITY_SCENARIO:streaming_text"),
+            );
+            let (outcome, ()) = tokio::join!(drive, trigger);
+            (
+                session,
+                outcome.expect("stalled receiver after late abort must not hang TurnLaunch::drive"),
+            )
+        }
+        ScaffoldLaunchMode::Spawn => {
+            let handle = launch.spawn(
+                session,
+                "PARITY_SCENARIO:streaming_text".to_string(),
+                Vec::new(),
+            );
+            let spawned = tokio::time::timeout(Duration::from_secs(5), handle);
+            let (joined, ()) = tokio::join!(spawned, trigger);
+            joined
+                .expect("stalled receiver after late abort must not hang TurnLaunch::spawn")
+                .expect("spawned turn task must not panic")
+        }
+    };
+
+    let last_path = world.cwd.join(format!("last-message-{session_id}.txt"));
+    let drained = drain_scaffold_through_renderer(&scaffold, &mut block_rx, &last_path);
+
+    let verdict = TurnVerdict::of(&outcome);
+    assert!(verdict.completed());
+    assert!(!verdict.cancelled);
+    assert!(!verdict.failed);
+    assert!(verdict.error_note.is_none());
+    scaffold.finish(&outcome);
+
+    let summary = outcome.expect("decided completion survives late abort and >250ms stall");
+    assert_stalled_scaffold_result(
+        &session,
+        &world.cwd,
+        &session_id,
+        &summary,
+        &last_path,
+        &drained,
+    );
+}
+
+#[test]
+fn stalled_render_channel_after_late_abort_preserves_final_answer_and_done_via_turn_scaffold() {
+    if isolated_process(
+        "stalled_render_channel_after_late_abort_preserves_final_answer_and_done_via_turn_scaffold",
+    ) {
+        return;
+    }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+
+    for mode in [ScaffoldLaunchMode::Drive, ScaffoldLaunchMode::Spawn] {
+        for abort_kind in [LateAbortKind::UserCancel, LateAbortKind::HostAbort] {
+            executor.block_on(run_stalled_scaffold_case(&world, mode, abort_kind));
+        }
     }
 }

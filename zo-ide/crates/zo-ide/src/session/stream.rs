@@ -765,10 +765,10 @@ pub(crate) mod tests {
             assert_eq!(ok_traces, vec![runtime::TurnOutcome::Completed]);
 
             let (err_outcome, _, err_traces) =
-                run_full_queue_case(Some("provider 500 boom"), action).await;
+                run_full_queue_case(Some("provider 400 invalid request"), action).await;
             assert_eq!(
                 err_outcome.expect_err("decided failure survives"),
-                TurnAborted::Failed("runtime: provider 500 boom".to_string())
+                TurnAborted::Failed("runtime: provider 400 invalid request".to_string())
             );
             assert_eq!(err_traces, vec![runtime::TurnOutcome::Failed]);
         }
@@ -802,10 +802,10 @@ pub(crate) mod tests {
             assert_eq!(ok_traces, vec![runtime::TurnOutcome::Completed]);
 
             let (err_outcome, err_blocks, err_traces) =
-                run_full_queue_case(Some("provider 500 boom"), action).await;
+                run_full_queue_case(Some("provider 400 invalid request"), action).await;
             assert_eq!(
                 err_outcome.expect_err("decided failure survives late cancel"),
-                TurnAborted::Failed("runtime: provider 500 boom".to_string())
+                TurnAborted::Failed("runtime: provider 400 invalid request".to_string())
             );
             assert_eq!(err_blocks, expected_failed);
             assert_eq!(err_traces, vec![runtime::TurnOutcome::Failed]);
