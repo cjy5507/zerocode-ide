@@ -4742,6 +4742,88 @@ fn display_path_for_attachment(canonical: &Path, canon_root: Option<&Path>) -> S
         .map_or_else(|| "file".to_string(), str::to_string)
 }
 
+fn normalized_relative_path_key(rel: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => parts.push(part.to_str()?),
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn is_safe_workspace_relative_path(path_str: &str) -> bool {
+    if path_str.is_empty()
+        || path_str.trim() != path_str
+        || path_str.contains('\0')
+        || path_str.starts_with('/')
+        || path_str.starts_with('\\')
+    {
+        return false;
+    }
+    #[cfg(not(windows))]
+    if path_str.contains('\\') {
+        return false;
+    }
+    let path = Path::new(path_str);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut normal_count = 0usize;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(_) => normal_count += 1,
+            std::path::Component::CurDir
+            | std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    normal_count > 0
+}
+
+fn workspace_retry_fingerprint(
+    canon_root: &Path,
+    canonical: &Path,
+    raw_bytes: &[u8],
+) -> Option<String> {
+    use sha2::{Digest as _, Sha256};
+
+    let rel = canonical.strip_prefix(canon_root).ok()?;
+    let rel_key = normalized_relative_path_key(rel)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"workspace-file-v1\0");
+    hasher.update(canon_root.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(rel_key.as_bytes());
+    hasher.update(b"\0");
+    hasher.update((raw_bytes.len() as u64).to_le_bytes());
+    hasher.update(raw_bytes);
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+fn channel_image_retry_fingerprint(stored_rel_path: &str, raw_bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"channel-image-v1\0");
+    hasher.update(stored_rel_path.as_bytes());
+    hasher.update(b"\0");
+    hasher.update((raw_bytes.len() as u64).to_le_bytes());
+    hasher.update(raw_bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn bot_workspace_root(bot: &BotSpec, state: &AppState) -> PathBuf {
+    bot.workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.active_root())
+}
+
 pub(crate) fn resolve_composer_attachments_with_images(
     config_root: &Path,
     channel_id: &str,
@@ -4841,8 +4923,19 @@ fn resolve_composer_attachments_inner(
                 canonical
                     .strip_prefix(dir)
                     .ok()
-                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .and_then(normalized_relative_path_key)
             });
+            let retry_fingerprint = if inside_channel_attach {
+                stored_rel_path
+                    .as_deref()
+                    .map(|rel| channel_image_retry_fingerprint(rel, &raw_bytes))
+            } else if inside_workspace {
+                canon_root
+                    .as_deref()
+                    .and_then(|root| workspace_retry_fingerprint(root, &canonical, &raw_bytes))
+            } else {
+                None
+            };
             let display_path = display_path_for_attachment(&canonical, canon_root.as_deref());
             image_paths.push(canonical);
             metas.push(BotMessageAttachmentMeta {
@@ -4856,6 +4949,7 @@ fn resolve_composer_attachments_inner(
                 is_image: true,
                 width: dims.map(|(w, _)| w),
                 height: dims.map(|(_, h)| h),
+                retry_fingerprint,
             });
             continue;
         }
@@ -4895,12 +4989,20 @@ fn resolve_composer_attachments_inner(
             block.push('\n');
         }
         has_text_blocks = true;
+        let retry_fingerprint = if !inside_channel_attach && inside_workspace {
+            canon_root
+                .as_deref()
+                .and_then(|root| workspace_retry_fingerprint(root, &canonical, &raw_bytes))
+        } else {
+            None
+        };
         metas.push(BotMessageAttachmentMeta {
             display_path,
             line_start: input.line_start,
             line_end: input.line_end,
             byte_len: capped.len(),
             truncated,
+            retry_fingerprint,
             ..BotMessageAttachmentMeta::default()
         });
     }
@@ -4993,19 +5095,13 @@ fn send_message_turn(
         .as_ref()
         .and_then(|run| registry.get(&run.members[0]))
         .unwrap_or(bot);
-    let workspace_root = bot
-        .workspace_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| Some(state.active_root()));
+    let workspace_root = bot_workspace_root(bot, &state);
     let (attachments_block, attachment_metas, image_paths) = match attachments.as_deref() {
         Some(inputs) if !inputs.is_empty() => resolve_composer_attachments_with_images(
             state.config_root(),
             &channel_id,
             inputs,
-            workspace_root.as_deref(),
+            Some(&workspace_root),
             |canon| state.bots().is_picked_context_file_allowed(canon),
         )?,
         _ => (String::new(), Vec::new(), Vec::new()),
@@ -7653,6 +7749,160 @@ pub(crate) fn resolve_retry_prompt(
     Ok((human_msg.seq, human_msg.text.clone(), false))
 }
 
+pub(crate) const ATTACHMENT_RETRY_RESELECT_ERROR: &str = "attachment_retry_reselect";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedRetryTurn {
+    pub(crate) trigger_seq: u64,
+    pub(crate) input_text: String,
+    pub(crate) is_discussion: bool,
+    pub(crate) attachments_block: Option<String>,
+    pub(crate) image_paths: Vec<PathBuf>,
+}
+
+fn rehydrate_retry_attachments(
+    config_root: &Path,
+    channel_id: &str,
+    saved_metas: &[BotMessageAttachmentMeta],
+    workspace_root: Option<&Path>,
+) -> Result<(Option<String>, Vec<PathBuf>), String> {
+    if saved_metas.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    if saved_metas.len() > MAX_COMPOSER_ATTACHMENTS {
+        return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string());
+    }
+
+    let mut inputs = Vec::with_capacity(saved_metas.len());
+    for meta in saved_metas {
+        if meta.retry_fingerprint.as_deref().is_none_or(str::is_empty) {
+            return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string());
+        }
+        if meta.is_image {
+            if meta.line_start.is_some() || meta.line_end.is_some() {
+                return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string());
+            }
+            if let Some(rel) = meta.stored_rel_path.as_deref() {
+                if rel.trim() != rel {
+                    return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string());
+                }
+                let validated = crate::bots_attachments::resolve_channel_attachment_path(
+                    config_root,
+                    channel_id,
+                    rel,
+                )
+                .map_err(|_| ATTACHMENT_RETRY_RESELECT_ERROR.to_string())?;
+                inputs.push(ComposerAttachmentInput {
+                    path: validated.to_string_lossy().into_owned(),
+                    line_start: None,
+                    line_end: None,
+                });
+            } else {
+                if workspace_root.is_none() || !is_safe_workspace_relative_path(&meta.display_path)
+                {
+                    return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string());
+                }
+                inputs.push(ComposerAttachmentInput {
+                    path: meta.display_path.clone(),
+                    line_start: None,
+                    line_end: None,
+                });
+            }
+        } else {
+            if meta.stored_rel_path.is_some()
+                || workspace_root.is_none()
+                || !is_safe_workspace_relative_path(&meta.display_path)
+            {
+                return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string());
+            }
+            inputs.push(ComposerAttachmentInput {
+                path: meta.display_path.clone(),
+                line_start: meta.line_start,
+                line_end: meta.line_end,
+            });
+        }
+    }
+
+    let (block, current_metas, image_paths) = resolve_composer_attachments_with_images(
+        config_root,
+        channel_id,
+        &inputs,
+        workspace_root,
+        |_| false,
+    )
+    .map_err(|_| ATTACHMENT_RETRY_RESELECT_ERROR.to_string())?;
+
+    if current_metas.len() != saved_metas.len() {
+        return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string());
+    }
+    for (saved, current) in saved_metas.iter().zip(current_metas.iter()) {
+        if saved.retry_fingerprint.is_none()
+            || current.retry_fingerprint != saved.retry_fingerprint
+            || current.display_path != saved.display_path
+            || current.line_start != saved.line_start
+            || current.line_end != saved.line_end
+            || current.byte_len != saved.byte_len
+            || current.truncated != saved.truncated
+            || current.stored_rel_path != saved.stored_rel_path
+            || current.mime_type != saved.mime_type
+            || current.is_image != saved.is_image
+            || current.width != saved.width
+            || current.height != saved.height
+        {
+            return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string());
+        }
+    }
+
+    Ok(((!block.is_empty()).then_some(block), image_paths))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_retry_turn(
+    config_root: &Path,
+    channel_id: &str,
+    messages: &[ChannelMessage],
+    members: &[String],
+    topic: Option<&str>,
+    bot_id: &str,
+    trigger_seq: Option<u64>,
+    workspace_root: Option<&Path>,
+) -> Result<ResolvedRetryTurn, String> {
+    let (resolved_seq, resolved_input, resolved_is_discussion) =
+        resolve_retry_prompt(messages, members, topic, bot_id, trigger_seq)?;
+    let saved_attachments = messages
+        .iter()
+        .find(|m| m.seq == resolved_seq && m.kind == ChannelMessageKind::Human)
+        .and_then(|m| m.attachments.as_deref())
+        .unwrap_or(&[]);
+    let (attachments_block, image_paths) = if saved_attachments.is_empty() {
+        (None, Vec::new())
+    } else {
+        rehydrate_retry_attachments(config_root, channel_id, saved_attachments, workspace_root)?
+    };
+    Ok(ResolvedRetryTurn {
+        trigger_seq: resolved_seq,
+        input_text: resolved_input,
+        is_discussion: resolved_is_discussion,
+        attachments_block,
+        image_paths,
+    })
+}
+
+pub(crate) fn retry_prompt_spec<'a>(
+    bots: &'a [BotSpec],
+    resolved: &'a ResolvedRetryTurn,
+) -> TurnPromptSpec<'a> {
+    TurnPromptSpec {
+        bots,
+        input_text: &resolved.input_text,
+        attachments_block: resolved.attachments_block.as_deref(),
+        image_paths: &resolved.image_paths,
+        force_reanchor: false,
+        exclude_seq: Some(resolved.trigger_seq),
+        is_discussion: resolved.is_discussion,
+    }
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub(crate) async fn bots_retry_turn(
     app: AppHandle,
@@ -7677,8 +7927,17 @@ pub(crate) async fn bots_retry_turn(
         if members.is_empty() {
             members = registry.bots.iter().map(|b| b.id.clone()).collect();
         }
-        let (resolved_seq, resolved_input, resolved_is_discussion) =
-            resolve_retry_prompt(&messages, &members, topic.as_deref(), &bot.id, trigger_seq)?;
+        let workspace_root = bot_workspace_root(bot, &state);
+        let resolved = resolve_retry_turn(
+            state.config_root(),
+            &channel_id,
+            &messages,
+            &members,
+            topic.as_deref(),
+            &bot.id,
+            trigger_seq,
+            Some(&workspace_root),
+        )?;
 
         let relay =
             state
@@ -7692,15 +7951,7 @@ pub(crate) async fn bots_retry_turn(
             final_mood: BotMood::Failed,
             primary_relay_generation: Some(relay.generation),
         };
-        let prompt_input = TurnPromptSpec {
-            bots: &registry.bots,
-            input_text: &resolved_input,
-            attachments_block: None,
-            image_paths: &[],
-            force_reanchor: false,
-            exclude_seq: Some(resolved_seq),
-            is_discussion: resolved_is_discussion,
-        };
+        let prompt_input = retry_prompt_spec(&registry.bots, &resolved);
         let turn_result =
             match execute_bot_turn_for_spec(&app, &state, bot, &channel_id, &prompt_input, None) {
                 Ok(result) => result,
@@ -7732,7 +7983,7 @@ pub(crate) async fn bots_retry_turn(
                             channel_id: Some(channel_id.clone()),
                             mood: Some(BotMood::Failed),
                             error_kind: Some(err_kind),
-                            trigger_seq: Some(resolved_seq),
+                            trigger_seq: Some(resolved.trigger_seq),
                             ..BotDeltaEvent::new("turn_failed", state.bots().budget_snapshot())
                         },
                         true,
@@ -7748,7 +7999,7 @@ pub(crate) async fn bots_retry_turn(
             sender_id: bot.id.clone(),
             kind: reply_kind(&turn_result.text, ChannelMessageKind::Bot),
             text: turn_result.text,
-            reply_to_seq: Some(resolved_seq),
+            reply_to_seq: Some(resolved.trigger_seq),
             created_at_ms: reply_now,
             metrics: Some(turn_result.metrics),
             attachments: None,

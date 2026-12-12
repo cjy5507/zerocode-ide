@@ -682,6 +682,8 @@ pub struct BotMessageAttachmentMeta {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_fingerprint: Option<String>,
 }
 
 /// Timing and token metrics recorded for a completed Bot turn.

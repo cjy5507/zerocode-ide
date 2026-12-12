@@ -393,13 +393,11 @@ pub(crate) fn stage_dropped_files_in(
     Ok(staged)
 }
 
-pub(crate) fn read_attachment_preview_in(
+pub(crate) fn resolve_channel_attachment_path(
     config_root: &Path,
     channel_id: &str,
     rel_path: &str,
-) -> Result<String, String> {
-    use base64::Engine as _;
-
+) -> Result<PathBuf, String> {
     let trimmed = rel_path.trim();
     if trimmed.is_empty() || trimmed.contains('\\') {
         return Err("invalid_attachment_path".to_string());
@@ -431,7 +429,17 @@ pub(crate) fn read_attachment_preview_in(
     if !canon_target.starts_with(&canon_dir) {
         return Err("invalid_attachment_path".to_string());
     }
+    Ok(canon_target)
+}
 
+pub(crate) fn read_attachment_preview_in(
+    config_root: &Path,
+    channel_id: &str,
+    rel_path: &str,
+) -> Result<String, String> {
+    use base64::Engine as _;
+
+    let canon_target = resolve_channel_attachment_path(config_root, channel_id, rel_path)?;
     let bytes = read_bounded_file(&canon_target, MAX_IMAGE_PREVIEW_BYTES)?;
     let fmt = sniff_image_format(&bytes).ok_or_else(|| "unsupported_image_format".to_string())?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);

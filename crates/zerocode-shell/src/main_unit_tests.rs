@@ -45344,6 +45344,711 @@ mod scm_git_blame_tests {
         assert_eq!(metas[0].width, Some(64));
         assert_eq!(metas[0].height, Some(48));
         assert_eq!(metas[0].stored_rel_path, staged.stored_rel_path);
+        assert!(metas[0].retry_fingerprint.is_some());
+    }
+
+    #[test]
+    fn retry_turn_rehydrates_line_range_attachment_and_staged_image_from_resolved_human_ancestor() {
+        use std::path::Path;
+
+        use crate::bots_attachments::stage_image_bytes;
+        use crate::cmd::bots::{
+            resolve_composer_attachments_with_images, resolve_retry_turn, retry_prompt_spec,
+        };
+        use crate::computer_use::screenshot_png::RgbaImage;
+        use zerocode_core::bots::{ChannelMessage, ChannelMessageKind, ComposerAttachmentInput};
+
+        let cfg = tempfile::tempdir().expect("cfg");
+        let ws = tempfile::tempdir().expect("ws");
+        let src_dir = ws.path().join("src");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        let fake_tok = format!("sk-ant-api03-{}", "B".repeat(32));
+        let ws_file = src_dir.join("notes.txt");
+        std::fs::write(
+            &ws_file,
+            format!("header line\ntoken={fake_tok}\nfocus line\ntrailer line\n"),
+        )
+        .expect("write notes.txt");
+
+        let png = RgbaImage::new(32, 24, vec![64u8; 32 * 24 * 4])
+            .expect("rgba")
+            .encode()
+            .expect("png");
+        let staged = stage_image_bytes(cfg.path(), "ch-retry", &png, "clip.png").expect("stage");
+
+        let expected_rel = Path::new("src")
+            .join("notes.txt")
+            .to_string_lossy()
+            .into_owned();
+        let (orig_block, orig_metas, orig_images) = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-retry",
+            &[
+                ComposerAttachmentInput {
+                    path: expected_rel.clone(),
+                    line_start: Some(2),
+                    line_end: Some(3),
+                },
+                ComposerAttachmentInput {
+                    path: staged.path.clone(),
+                    line_start: None,
+                    line_end: None,
+                },
+            ],
+            Some(ws.path()),
+            |_| false,
+        )
+        .expect("resolve original attachments");
+
+        assert_eq!(orig_metas.len(), 2);
+        assert_eq!(orig_metas[0].display_path, expected_rel);
+        assert_eq!(orig_metas[0].line_start, Some(2));
+        assert_eq!(orig_metas[0].line_end, Some(3));
+        assert!(orig_metas[0].retry_fingerprint.is_some());
+        assert_eq!(orig_metas[1].stored_rel_path, staged.stored_rel_path);
+        assert!(orig_metas[1].retry_fingerprint.is_some());
+        assert_eq!(orig_images.len(), 1);
+        assert!(!orig_block.contains(&fake_tok));
+
+        let human_with_attachments = ChannelMessage {
+            seq: 10,
+            channel_id: "ch-retry".to_string(),
+            sender_id: "person".to_string(),
+            kind: ChannelMessageKind::Human,
+            text: "Inspect the token line and screenshot".to_string(),
+            reply_to_seq: None,
+            created_at_ms: 1_000,
+            metrics: None,
+            attachments: Some(orig_metas),
+        };
+        let encoded = serde_json::to_string(&human_with_attachments).expect("serialize message");
+        assert!(
+            !encoded.contains(ws.path().to_string_lossy().as_ref())
+                && !encoded.contains(cfg.path().to_string_lossy().as_ref()),
+            "serialized message must never contain absolute workspace or config paths: {encoded}"
+        );
+        assert!(!encoded.contains(&fake_tok));
+
+        let messages = vec![
+            human_with_attachments,
+            ChannelMessage {
+                seq: 11,
+                channel_id: "ch-retry".to_string(),
+                sender_id: "bot-a".to_string(),
+                kind: ChannelMessageKind::DelegationPlan,
+                text: "DELEGATE:\nbot-b: inspect src/notes.txt".to_string(),
+                reply_to_seq: Some(10),
+                created_at_ms: 1_001,
+                metrics: None,
+                attachments: None,
+            },
+            ChannelMessage {
+                seq: 12,
+                channel_id: "ch-retry".to_string(),
+                sender_id: "bot-b".to_string(),
+                kind: ChannelMessageKind::PeerRelay,
+                text: "Done checking".to_string(),
+                reply_to_seq: Some(11),
+                created_at_ms: 1_002,
+                metrics: None,
+                attachments: None,
+            },
+            ChannelMessage {
+                seq: 20,
+                channel_id: "ch-retry".to_string(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "Latest message without attachments".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 2_000,
+                metrics: None,
+                attachments: None,
+            },
+        ];
+        let members = vec!["bot-a".to_string(), "bot-b".to_string()];
+        let bots = vec![
+            test_bot("bot-a", BotProvider::Claude),
+            test_bot("bot-b", BotProvider::Claude),
+        ];
+
+        // Direct human trigger (seq 10) rehydrates both line-range excerpt and image.
+        let direct = resolve_retry_turn(
+            cfg.path(),
+            "ch-retry",
+            &messages,
+            &members,
+            Some("Room"),
+            "bot-b",
+            Some(10),
+            Some(ws.path()),
+        )
+        .expect("direct retry");
+        assert_eq!(direct.trigger_seq, 10);
+        assert!(!direct.is_discussion);
+        let direct_block = direct.attachments_block.as_deref().expect("block");
+        assert!(direct_block.contains(&format!("--- {expected_rel} (lines 2-3) ---")));
+        assert!(direct_block.contains("focus line"));
+        assert!(!direct_block.contains("header line"));
+        assert!(!direct_block.contains("trailer line"));
+        assert!(!direct_block.contains(&fake_tok));
+        assert_eq!(direct.image_paths, orig_images);
+        let spec = retry_prompt_spec(&bots, &direct);
+        assert_eq!(spec.attachments_block, Some(direct_block));
+        assert_eq!(spec.image_paths, orig_images.as_slice());
+        assert_eq!(spec.exclude_seq, Some(10));
+
+        // DelegationPlan trigger (seq 11) resolves human ancestor seq 10, NOT latest seq 20.
+        let delegated = resolve_retry_turn(
+            cfg.path(),
+            "ch-retry",
+            &messages,
+            &members,
+            Some("Room"),
+            "bot-b",
+            Some(11),
+            Some(ws.path()),
+        )
+        .expect("delegated retry");
+        assert_eq!(delegated.trigger_seq, 10);
+        assert!(delegated.is_discussion);
+        assert!(delegated.input_text.contains("inspect src/notes.txt"));
+        assert_eq!(delegated.attachments_block.as_deref(), Some(direct_block));
+        assert_eq!(delegated.image_paths, orig_images);
+
+        // PeerRelay trigger (seq 12) walks back through DelegationPlan to human seq 10.
+        let peer = resolve_retry_turn(
+            cfg.path(),
+            "ch-retry",
+            &messages,
+            &members,
+            Some("Room"),
+            "bot-b",
+            Some(12),
+            Some(ws.path()),
+        )
+        .expect("peer relay retry");
+        assert_eq!(peer.trigger_seq, 10);
+        assert!(!peer.is_discussion);
+        assert_eq!(peer.input_text, "Inspect the token line and screenshot");
+        assert_eq!(peer.attachments_block.as_deref(), Some(direct_block));
+        assert_eq!(peer.image_paths, orig_images);
+
+        // Retrying latest human message (seq 20, no attachments) does not leak seq 10 attachments.
+        let latest = resolve_retry_turn(
+            cfg.path(),
+            "ch-retry",
+            &messages,
+            &members,
+            Some("Room"),
+            "bot-b",
+            None,
+            Some(ws.path()),
+        )
+        .expect("latest human retry");
+        assert_eq!(latest.trigger_seq, 20);
+        assert_eq!(latest.attachments_block, None);
+        assert!(latest.image_paths.is_empty());
+    }
+
+    #[test]
+    fn retry_turn_refuses_missing_altered_ambiguous_external_old_and_truncated_attachments() {
+        use crate::bots_attachments::{
+            MAX_COMPOSER_ATTACHMENTS, channel_attachments_dir, stage_image_bytes,
+        };
+        use crate::cmd::bots::{
+            ATTACHMENT_RETRY_RESELECT_ERROR, resolve_composer_attachments_with_images,
+            resolve_retry_turn,
+        };
+        use crate::computer_use::screenshot_png::RgbaImage;
+        use zerocode_core::bots::{ChannelMessage, ChannelMessageKind, ComposerAttachmentInput};
+
+        let cfg = tempfile::tempdir().expect("cfg");
+        let ws = tempfile::tempdir().expect("ws");
+        let outside = tempfile::tempdir().expect("outside");
+        let other_ws = tempfile::tempdir().expect("other_ws");
+        let members = vec!["bot-a".to_string()];
+
+        let ws_file = ws.path().join("notes.txt");
+        std::fs::write(&ws_file, "line1\nalpha\nline3\n").expect("write ws notes");
+        std::fs::write(other_ws.path().join("notes.txt"), "line1\nalpha\nline3\n")
+            .expect("write other_ws notes");
+
+        let png_a = RgbaImage::new(16, 16, vec![10u8; 16 * 16 * 4])
+            .expect("rgba")
+            .encode()
+            .expect("png");
+        let png_b = RgbaImage::new(16, 16, vec![200u8; 16 * 16 * 4])
+            .expect("rgba")
+            .encode()
+            .expect("png");
+        let staged = stage_image_bytes(cfg.path(), "ch-refuse", &png_a, "shot.png").expect("stage");
+
+        let (_, ws_metas, _) = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-refuse",
+            &[ComposerAttachmentInput {
+                path: "notes.txt".to_string(),
+                line_start: Some(2),
+                line_end: Some(2),
+            }],
+            Some(ws.path()),
+            |_| false,
+        )
+        .expect("resolve ws text");
+
+        let (_, img_metas, _) = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-refuse",
+            &[ComposerAttachmentInput {
+                path: staged.path.clone(),
+                line_start: None,
+                line_end: None,
+            }],
+            Some(ws.path()),
+            |_| false,
+        )
+        .expect("resolve img");
+
+        let make_msg = |attachments| {
+            vec![ChannelMessage {
+                seq: 1,
+                channel_id: "ch-refuse".to_string(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "retry me".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 1_000,
+                metrics: None,
+                attachments: Some(attachments),
+            }]
+        };
+
+        // Workspace root switched to another directory with identical file content: refused.
+        assert_eq!(
+            resolve_retry_turn(
+                cfg.path(),
+                "ch-refuse",
+                &make_msg(ws_metas.clone()),
+                &members,
+                None,
+                "bot-a",
+                Some(1),
+                Some(other_ws.path()),
+            )
+            .unwrap_err(),
+            ATTACHMENT_RETRY_RESELECT_ERROR
+        );
+
+        // Altered workspace file with exact same length (outside attached range and inside): refused.
+        std::fs::write(&ws_file, "LINE1\nalpha\nline3\n").expect("same-len edit outside range");
+        assert_eq!(
+            resolve_retry_turn(
+                cfg.path(),
+                "ch-refuse",
+                &make_msg(ws_metas.clone()),
+                &members,
+                None,
+                "bot-a",
+                Some(1),
+                Some(ws.path()),
+            )
+            .unwrap_err(),
+            ATTACHMENT_RETRY_RESELECT_ERROR
+        );
+        std::fs::write(&ws_file, "line1\nALPHA\nline3\n").expect("same-len edit inside range");
+        assert_eq!(
+            resolve_retry_turn(
+                cfg.path(),
+                "ch-refuse",
+                &make_msg(ws_metas.clone()),
+                &members,
+                None,
+                "bot-a",
+                Some(1),
+                Some(ws.path()),
+            )
+            .unwrap_err(),
+            ATTACHMENT_RETRY_RESELECT_ERROR
+        );
+
+        // Missing workspace file: refused.
+        std::fs::remove_file(&ws_file).expect("remove ws file");
+        assert_eq!(
+            resolve_retry_turn(
+                cfg.path(),
+                "ch-refuse",
+                &make_msg(ws_metas.clone()),
+                &members,
+                None,
+                "bot-a",
+                Some(1),
+                Some(ws.path()),
+            )
+            .unwrap_err(),
+            ATTACHMENT_RETRY_RESELECT_ERROR
+        );
+
+        // Altered staged image: refused.
+        let staged_file = channel_attachments_dir(cfg.path(), "ch-refuse")
+            .expect("attach dir")
+            .join(staged.stored_rel_path.as_deref().expect("rel"));
+        std::fs::write(&staged_file, &png_b).expect("overwrite staged image");
+        assert_eq!(
+            resolve_retry_turn(
+                cfg.path(),
+                "ch-refuse",
+                &make_msg(img_metas.clone()),
+                &members,
+                None,
+                "bot-a",
+                Some(1),
+                Some(ws.path()),
+            )
+            .unwrap_err(),
+            ATTACHMENT_RETRY_RESELECT_ERROR
+        );
+
+        // Missing staged image: refused.
+        std::fs::remove_file(&staged_file).expect("remove staged image");
+        assert_eq!(
+            resolve_retry_turn(
+                cfg.path(),
+                "ch-refuse",
+                &make_msg(img_metas),
+                &members,
+                None,
+                "bot-a",
+                Some(1),
+                Some(ws.path()),
+            )
+            .unwrap_err(),
+            ATTACHMENT_RETRY_RESELECT_ERROR
+        );
+
+        // Ambiguous hand-picked external file with same filename + identical content inside workspace: refused.
+        std::fs::write(ws.path().join("shared.txt"), "same content\n").expect("write ws shared");
+        let outside_shared = outside.path().join("shared.txt");
+        std::fs::write(&outside_shared, "same content\n").expect("write outside shared");
+        let (_, ext_metas, _) = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-refuse",
+            &[ComposerAttachmentInput {
+                path: outside_shared.to_string_lossy().into_owned(),
+                line_start: None,
+                line_end: None,
+            }],
+            Some(ws.path()),
+            |_| true,
+        )
+        .expect("resolve picked external file");
+        assert_eq!(ext_metas[0].display_path, "shared.txt");
+        assert_eq!(ext_metas[0].retry_fingerprint, None);
+        assert_eq!(
+            resolve_retry_turn(
+                cfg.path(),
+                "ch-refuse",
+                &make_msg(ext_metas),
+                &members,
+                None,
+                "bot-a",
+                Some(1),
+                Some(ws.path()),
+            )
+            .unwrap_err(),
+            ATTACHMENT_RETRY_RESELECT_ERROR
+        );
+
+        // Old metadata without retry_fingerprint even when workspace file exists: refused.
+        let (_, shared_metas, _) = resolve_composer_attachments_with_images(
+            cfg.path(),
+            "ch-refuse",
+            &[ComposerAttachmentInput {
+                path: "shared.txt".to_string(),
+                line_start: None,
+                line_end: None,
+            }],
+            Some(ws.path()),
+            |_| false,
+        )
+        .expect("resolve ws shared");
+        let mut legacy_meta = shared_metas[0].clone();
+        legacy_meta.retry_fingerprint = None;
+        assert_eq!(
+            resolve_retry_turn(
+                cfg.path(),
+                "ch-refuse",
+                &make_msg(vec![legacy_meta]),
+                &members,
+                None,
+                "bot-a",
+                Some(1),
+                Some(ws.path()),
+            )
+            .unwrap_err(),
+            ATTACHMENT_RETRY_RESELECT_ERROR
+        );
+
+        // Truncated attachment list (> MAX_COMPOSER_ATTACHMENTS): fails closed, never partial.
+        let too_many = vec![shared_metas[0].clone(); MAX_COMPOSER_ATTACHMENTS + 1];
+        assert_eq!(
+            resolve_retry_turn(
+                cfg.path(),
+                "ch-refuse",
+                &make_msg(too_many),
+                &members,
+                None,
+                "bot-a",
+                Some(1),
+                Some(ws.path()),
+            )
+            .unwrap_err(),
+            ATTACHMENT_RETRY_RESELECT_ERROR
+        );
+    }
+
+    #[test]
+    fn retry_turn_refuses_traversing_and_invalid_stored_attachment_paths() {
+        use crate::bots_attachments::stage_image_bytes;
+        use crate::cmd::bots::{ATTACHMENT_RETRY_RESELECT_ERROR, resolve_retry_turn};
+        use crate::computer_use::screenshot_png::RgbaImage;
+        use zerocode_core::bots::{BotMessageAttachmentMeta, ChannelMessage, ChannelMessageKind};
+
+        let cfg = tempfile::tempdir().expect("cfg");
+        let ws = tempfile::tempdir().expect("ws");
+        let members = vec!["bot-a".to_string()];
+
+        let png = RgbaImage::new(16, 16, vec![33u8; 16 * 16 * 4])
+            .expect("rgba")
+            .encode()
+            .expect("png");
+        let _staged = stage_image_bytes(cfg.path(), "ch-trav", &png, "ok.png").expect("stage");
+
+        let run_with = |meta: BotMessageAttachmentMeta| {
+            let messages = vec![ChannelMessage {
+                seq: 1,
+                channel_id: "ch-trav".to_string(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "retry".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 1_000,
+                metrics: None,
+                attachments: Some(vec![meta]),
+            }];
+            resolve_retry_turn(
+                cfg.path(),
+                "ch-trav",
+                &messages,
+                &members,
+                None,
+                "bot-a",
+                Some(1),
+                Some(ws.path()),
+            )
+        };
+
+        for bad_rel in [
+            "../secret.png",
+            "..\\secret.png",
+            "/etc/passwd",
+            "C:\\secret.png",
+            "sub/../secret.png",
+            "",
+            " shot.png ",
+        ] {
+            assert_eq!(
+                run_with(BotMessageAttachmentMeta {
+                    display_path: "shot.png".to_string(),
+                    stored_rel_path: Some(bad_rel.to_string()),
+                    is_image: true,
+                    retry_fingerprint: Some("deadbeef".to_string()),
+                    ..BotMessageAttachmentMeta::default()
+                })
+                .unwrap_err(),
+                ATTACHMENT_RETRY_RESELECT_ERROR,
+                "stored_rel_path `{bad_rel}` must be refused"
+            );
+        }
+
+        for bad_display in [
+            "../outside.txt",
+            "..\\outside.txt",
+            "/etc/passwd",
+            "C:\\secret.txt",
+            "./notes.txt",
+            "",
+            " notes.txt ",
+        ] {
+            assert_eq!(
+                run_with(BotMessageAttachmentMeta {
+                    display_path: bad_display.to_string(),
+                    retry_fingerprint: Some("deadbeef".to_string()),
+                    ..BotMessageAttachmentMeta::default()
+                })
+                .unwrap_err(),
+                ATTACHMENT_RETRY_RESELECT_ERROR,
+                "display_path `{bad_display}` must be refused"
+            );
+        }
+
+        // Non-image carrying stored_rel_path and image carrying line_start must be refused.
+        assert_eq!(
+            run_with(BotMessageAttachmentMeta {
+                display_path: "notes.txt".to_string(),
+                stored_rel_path: Some("shot.png".to_string()),
+                is_image: false,
+                retry_fingerprint: Some("deadbeef".to_string()),
+                ..BotMessageAttachmentMeta::default()
+            })
+            .unwrap_err(),
+            ATTACHMENT_RETRY_RESELECT_ERROR
+        );
+        assert_eq!(
+            run_with(BotMessageAttachmentMeta {
+                display_path: "shot.png".to_string(),
+                stored_rel_path: Some("shot.png".to_string()),
+                is_image: true,
+                line_start: Some(1),
+                retry_fingerprint: Some("deadbeef".to_string()),
+                ..BotMessageAttachmentMeta::default()
+            })
+            .unwrap_err(),
+            ATTACHMENT_RETRY_RESELECT_ERROR
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().expect("outside");
+            let ext_secret = outside.path().join("ext.txt");
+            std::fs::write(&ext_secret, "secret\n").expect("write ext");
+            std::os::unix::fs::symlink(&ext_secret, ws.path().join("link.txt")).expect("symlink");
+            assert_eq!(
+                run_with(BotMessageAttachmentMeta {
+                    display_path: "link.txt".to_string(),
+                    byte_len: 7,
+                    retry_fingerprint: Some("deadbeef".to_string()),
+                    ..BotMessageAttachmentMeta::default()
+                })
+                .unwrap_err(),
+                ATTACHMENT_RETRY_RESELECT_ERROR
+            );
+        }
+    }
+
+    #[test]
+    fn retry_turn_without_attachments_performs_no_filesystem_io_and_preserves_indirect_semantics() {
+        use crate::cmd::bots::resolve_retry_turn;
+        use zerocode_core::bots::{ChannelMessage, ChannelMessageKind};
+
+        let temp = tempfile::tempdir().expect("temp");
+        let missing_cfg = temp.path().join("missing-cfg");
+        let missing_ws = temp.path().join("missing-ws");
+        let members = vec!["bot-a".to_string(), "bot-b".to_string()];
+
+        let msg =
+            |seq: u64, sender_id: &str, kind: ChannelMessageKind, text: &str, reply_to_seq| {
+                ChannelMessage {
+                    seq,
+                    channel_id: "ch-room".to_string(),
+                    sender_id: sender_id.to_string(),
+                    kind,
+                    text: text.to_string(),
+                    reply_to_seq,
+                    created_at_ms: 1_000,
+                    metrics: None,
+                    attachments: None,
+                }
+            };
+        let messages = vec![
+            msg(
+                10,
+                "person",
+                ChannelMessageKind::Human,
+                "Audit the lock ordering",
+                None,
+            ),
+            msg(
+                11,
+                "bot-a",
+                ChannelMessageKind::DelegationPlan,
+                "DELEGATE:\nbot-b: inspect src/bots_runtime.rs",
+                Some(10),
+            ),
+            msg(
+                12,
+                "bot-b",
+                ChannelMessageKind::PeerRelay,
+                "I checked bots_runtime.rs",
+                Some(11),
+            ),
+            msg(13, "bot-b", ChannelMessageKind::Bot, "Orphan message", None),
+        ];
+
+        let direct = resolve_retry_turn(
+            &missing_cfg,
+            "ch-room",
+            &messages,
+            &members,
+            Some("Room"),
+            "bot-b",
+            Some(10),
+            Some(&missing_ws),
+        )
+        .expect("direct no-attachment retry");
+        assert_eq!(direct.trigger_seq, 10);
+        assert_eq!(direct.input_text, "Audit the lock ordering");
+        assert!(!direct.is_discussion);
+        assert_eq!(direct.attachments_block, None);
+        assert!(direct.image_paths.is_empty());
+
+        let delegated = resolve_retry_turn(
+            &missing_cfg,
+            "ch-room",
+            &messages,
+            &members,
+            Some("Room"),
+            "bot-b",
+            Some(11),
+            Some(&missing_ws),
+        )
+        .expect("delegated no-attachment retry");
+        assert_eq!(delegated.trigger_seq, 10);
+        assert!(delegated.is_discussion);
+        assert!(delegated.input_text.contains("inspect src/bots_runtime.rs"));
+        assert_eq!(delegated.attachments_block, None);
+        assert!(delegated.image_paths.is_empty());
+
+        let peer = resolve_retry_turn(
+            &missing_cfg,
+            "ch-room",
+            &messages,
+            &members,
+            Some("Room"),
+            "bot-b",
+            Some(12),
+            Some(&missing_ws),
+        )
+        .expect("peer relay no-attachment retry");
+        assert_eq!(peer.trigger_seq, 10);
+        assert!(!peer.is_discussion);
+        assert_eq!(peer.input_text, "Audit the lock ordering");
+        assert_eq!(peer.attachments_block, None);
+        assert!(peer.image_paths.is_empty());
+
+        assert_eq!(
+            resolve_retry_turn(
+                &missing_cfg,
+                "ch-room",
+                &messages,
+                &members,
+                Some("Room"),
+                "bot-b",
+                Some(13),
+                Some(&missing_ws),
+            )
+            .unwrap_err(),
+            "retry_requires_human_trigger"
+        );
     }
 }
 
