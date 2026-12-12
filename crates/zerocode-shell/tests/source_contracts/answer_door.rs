@@ -173,12 +173,15 @@ fn the_screen_is_read_only_where_a_pane_waits_or_an_answer_is_about_to_be_typed(
         // The secret watcher (t-26596) reads a pane once for each stretch of
         // output that has gone quiet — the moment the pane waits — and never per
         // chunk; its own tests pin that (`secret_watch::tests`).
+        // `live_account_switch.rs` only inspects rest/quiet state after an
+        // account switch or turn finish, never per output chunk.
         if ![
             "answer_door.rs",
             "cmd/terminal.rs",
             "cmd/board.rs",
             "cmd/wire.rs",
             "secret_watch.rs",
+            "live_account_switch.rs",
         ]
         .contains(&name.as_str())
         {

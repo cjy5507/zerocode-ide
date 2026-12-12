@@ -321,6 +321,9 @@ pub fn materialize_into(config_root: &Path, runtime: &Path) -> Result<(), String
         let account_home = Path::new(&account.home_dir);
         let stored = std::fs::read_to_string(account_home.join(AUTH_FILE))
             .map_err(|_| "계정의 자격 증명을 읽지 못했습니다".to_string())?;
+        if !signed_in_content(&stored) {
+            return Err("계정의 자격 증명이 유효하지 않습니다".to_string());
+        }
         // The runtime home may hold a NEWER copy of this same login — a pane
         // refreshed inside it a moment ago, and step 1 has just saved that copy
         // into the account's home. Writing the older one back over it would
@@ -395,7 +398,9 @@ pub(crate) fn write_store(config_root: &Path, store: &CodexAccountStore) -> Resu
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let text = serde_json::to_string_pretty(store).map_err(|error| error.to_string())?;
-    std::fs::write(&file, text).map_err(|error| error.to_string())
+    crate::durable_file::replace_bytes(&file, text.as_bytes())
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 /// Who is signed in inside this home, and how.
@@ -779,6 +784,7 @@ pub fn select_account(
     id: Option<&str>,
 ) -> Result<CodexAccountStore, String> {
     let mut store = read_store(config_root);
+    let previous_active = store.selection.active.clone();
     if let Some(id) = id {
         if !store.accounts.iter().any(|account| account.id == id) {
             return Err("그런 계정이 없습니다".into());
@@ -790,7 +796,11 @@ pub fn select_account(
         store.selection.active = None;
     }
     write_store(config_root, &store)?;
-    materialize(config_root, local_data_root)?;
+    if let Err(error) = materialize(config_root, local_data_root) {
+        store.selection.active = previous_active;
+        let _ = write_store(config_root, &store);
+        return Err(error);
+    }
     Ok(store)
 }
 

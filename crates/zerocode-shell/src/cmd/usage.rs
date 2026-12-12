@@ -948,11 +948,15 @@ pub(crate) async fn select_codex_account(
     let report =
         tauri::async_runtime::spawn_blocking(move || -> Result<CodexAccountsReport, String> {
             let state = moved.state::<AppState>();
+            let _guard = usage_runtime::lock_codex_switch_line();
             codex_accounts::select_account(
                 state.config_root(),
                 state.local_data_root(),
                 target_id.as_deref(),
             )?;
+            if let Some(ref account) = target_id {
+                usage_runtime::clear_codex_switch_failure(state.config_root(), account);
+            }
             let pick = target_id
                 .as_ref()
                 .map(|account| crate::account_switch::PersonPick {

@@ -2456,6 +2456,71 @@ fn record_codex_last_switch(config_root: &Path, now_ms: i64, account_id: String)
         .insert(config_root.to_path_buf(), (now_ms, account_id));
 }
 
+/// Process-global serialization for Codex account selection changes, switch
+/// plan evaluation, and materialization so manual selection, accepted proposals,
+/// and autoswitch cannot interleave.
+static CODEX_SWITCH_LINE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn lock_codex_switch_line() -> std::sync::MutexGuard<'static, ()> {
+    CODEX_SWITCH_LINE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+const MAX_CODEX_SWITCH_FAILURES: usize = 64;
+
+fn codex_switch_failures() -> &'static Mutex<HashMap<(PathBuf, String), i64>> {
+    static HELD: std::sync::OnceLock<Mutex<HashMap<(PathBuf, String), i64>>> =
+        std::sync::OnceLock::new();
+    HELD.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn record_codex_switch_failure(config_root: &Path, account_id: &str, now_ms: i64) {
+    let cooldown_ms = zerocode_core::account_autoswitch::CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms;
+    let mut map = codex_switch_failures()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.retain(|_, failed_at| now_ms < failed_at.saturating_add(cooldown_ms));
+    let key = (config_root.to_path_buf(), account_id.to_string());
+    if map.len() >= MAX_CODEX_SWITCH_FAILURES
+        && !map.contains_key(&key)
+        && let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, failed_at)| **failed_at)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
+    map.insert(key, now_ms);
+}
+
+pub(crate) fn clear_codex_switch_failure(config_root: &Path, account_id: &str) {
+    codex_switch_failures()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(config_root.to_path_buf(), account_id.to_string()));
+}
+
+pub(crate) fn codex_switch_failure_active(
+    config_root: &Path,
+    account_id: &str,
+    now_ms: i64,
+) -> bool {
+    let cooldown_ms = zerocode_core::account_autoswitch::CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms;
+    let mut map = codex_switch_failures()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (config_root.to_path_buf(), account_id.to_string());
+    match map.get(&key).copied() {
+        Some(failed_at_ms) if now_ms < failed_at_ms.saturating_add(cooldown_ms) => true,
+        Some(_) => {
+            map.remove(&key);
+            false
+        }
+        None => false,
+    }
+}
+
 pub(super) static CODEX_USAGE_SCANNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -3061,7 +3126,17 @@ pub(super) fn compute_codex_plan(
     let gauges: Vec<_> = store
         .accounts
         .iter()
-        .map(|account| codex_gauge_of(account, map.get(&account.id)))
+        .map(|account| {
+            let mut gauge = codex_gauge_of(account, map.get(&account.id));
+            if !codex_accounts::signed_in(Path::new(&account.home_dir)) {
+                gauge.status = "signed_out".to_string();
+            } else if active.as_deref() != Some(account.id.as_str())
+                && codex_switch_failure_active(config_root, &account.id, now_ms)
+            {
+                gauge.status = "cooldown".to_string();
+            }
+            gauge
+        })
         .collect();
     let last_switch_ms = codex_last_switch(config_root).map(|(at, _)| at);
     let cooldown_until_ms = last_switch_ms
@@ -3134,6 +3209,7 @@ fn switch_codex_account(
     now_ms: i64,
 ) -> Result<(), String> {
     codex_accounts::select_account(config_root, local_data_root, Some(to))?;
+    clear_codex_switch_failure(config_root, to);
     record_codex_last_switch(config_root, now_ms, to.to_string());
     remember_codex_pick(local_data_root, None);
     clear_codex_usage_cache(local_data_root);
@@ -3146,15 +3222,31 @@ pub(super) fn evaluate_codex_autoswitch(
     mode: zerocode_core::account_autoswitch::AutoSwitchMode,
     now_ms: i64,
 ) -> (CodexSwitchPlan, bool) {
+    let _guard = lock_codex_switch_line();
     let plan = compute_codex_plan(config_root, local_data_root, mode, now_ms);
     if mode == zerocode_core::account_autoswitch::AutoSwitchMode::Auto
         && let zerocode_core::account_autoswitch::Decision::Switch { ref to, .. } = plan.decision
-        && switch_codex_account(config_root, local_data_root, to, now_ms).is_ok()
     {
-        return (
-            compute_codex_plan(config_root, local_data_root, mode, now_ms),
-            true,
-        );
+        match switch_codex_account(config_root, local_data_root, to, now_ms) {
+            Ok(()) => {
+                clear_codex_switch_failure(config_root, to);
+                return (
+                    compute_codex_plan(config_root, local_data_root, mode, now_ms),
+                    true,
+                );
+            }
+            Err(err) => {
+                record_codex_switch_failure(config_root, to, now_ms);
+                note_window_event(
+                    local_data_root,
+                    &format!("codex autoswitch to {to} failed: {err}"),
+                );
+                return (
+                    compute_codex_plan(config_root, local_data_root, mode, now_ms),
+                    false,
+                );
+            }
+        }
     }
     (plan, false)
 }
@@ -3166,6 +3258,7 @@ pub(super) fn apply_codex_account_switch_at(
     token: &str,
     now_ms: i64,
 ) -> Result<CodexSwitchPlan, String> {
+    let _guard = lock_codex_switch_line();
     let plan = compute_codex_plan(config_root, local_data_root, mode, now_ms);
     if plan.token != token {
         return Err("전환 제안이 이미 변경되었습니다. 최신 사용량을 확인해 주세요.".to_string());
