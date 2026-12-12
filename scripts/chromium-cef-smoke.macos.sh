@@ -153,8 +153,16 @@ printf '[{"url":"%s","name":"synthetic","value":"first-profile","domain":"127.0.
 browser_cli="${ZEROCODE_BROWSER_BIN:-$(command -v zerocode-browser || true)}"
 [[ -n "$browser_cli" && -x "$browser_cli" ]] || { echo "zerocode-browser shim is unavailable; run this from a ZeroCode terminal or set ZEROCODE_BROWSER_BIN" >&2; exit 2; }
 
+# Every browser command names a pane the window holds (since v1.1.208): here the
+# terminal the isolated window opens itself, read from this launch's log lines.
+window_log="$state_root/window-errors.log"
+pane_key=""
+log_start=0
 launch_app() {
   printf '\n--- isolated app launch ---\n' >> "$app_log"
+  pane_key=""
+  log_start=0
+  if [[ -f "$window_log" ]]; then log_start=$(wc -c < "$window_log"); fi
   (
     cd "$sandbox"
     HOME="$home" CFFIXED_USER_HOME="$home" TMPDIR="$tmp" \
@@ -168,8 +176,13 @@ launch_app() {
 endpoint="$state_root/agent-hooks/endpoint.env"
 browser_token="$state_root/agent-hooks/browser-token"
 wait_for_bridge() {
+  local term
   for _ in {1..150}; do
-    if [[ -r "$endpoint" && -r "$browser_token" ]]; then
+    if [[ -z "$pane_key" ]]; then
+      term="$(tail -c "+$((log_start + 1))" "$window_log" 2>/dev/null | grep -Eo 'term [0-9]+ spawned' | head -n1 | awk '{print $2}' || true)"
+      [[ -z "$term" ]] || pane_key="term-$term"
+    fi
+    if [[ -n "$pane_key" && -r "$endpoint" && -r "$browser_token" ]]; then
       if browser tabs >/dev/null 2>&1; then
         return 0
       fi
@@ -177,6 +190,7 @@ wait_for_bridge() {
     kill -0 "$app_pid" 2>/dev/null || { echo "native app exited before its isolated browser bridge started" >&2; sed -n '1,160p' "$app_log" >&2; return 1; }
     sleep 0.1
   done
+  [[ -n "$pane_key" ]] || { echo "the isolated window opened no terminal (no 'term N spawned' in $window_log), so the browser commands have no pane key to send" >&2; return 1; }
   echo "isolated browser bridge did not become ready" >&2
   sed -n '1,160p' "$app_log" >&2
   return 1
@@ -184,7 +198,7 @@ wait_for_bridge() {
 
 browser() {
   ZEROCODE_HOOK_ENDPOINT="$endpoint" ZEROCODE_BROWSER_TOKEN_FILE="$browser_token" \
-    ZEROCODE_PANE_KEY= ZEROCODE_HOOK_PORT= ZEROCODE_HOOK_TOKEN= ZEROCODE_BROWSER_TOKEN= \
+    ZEROCODE_PANE_KEY="$pane_key" ZEROCODE_HOOK_PORT= ZEROCODE_HOOK_TOKEN= ZEROCODE_BROWSER_TOKEN= \
     ZEROCODE_RUN_EVIDENCE_DIR= "$browser_cli" "$@"
 }
 
@@ -255,14 +269,16 @@ PY
   return 1
 }
 
+# A work browser refuses `eval` (workspace_eval_refused); `read` is a look, and the
+# look `close_fixture`'s close is judged at.
 assert_page_proof() {
   local label="$1" expected="$2" proof
   for _ in {1..100}; do
-    proof="$(browser eval "$label" "document.querySelector('#proof')?.textContent.trim()" 2>&1 || true)"
+    proof="$(browser read "$label" "#proof" 2>&1 || true)"
     [[ "$proof" == *"$expected"* ]] && return
     sleep 0.1
   done
-  echo "embedded CEF eval did not report $expected" >&2
+  echo "embedded CEF read did not report $expected" >&2
   printf '%s\n' "$proof" >&2
   return 1
 }
@@ -300,4 +316,4 @@ close_fixture "$label_three"
 stop_app
 
 finished=true
-echo "passed: native CEF child pane, first-request import, isolated profiles, persistent/session cookies after restart, eval, and PNG: $out"
+echo "passed: native CEF child pane, first-request import, isolated profiles, persistent/session cookies after restart, page read, and PNG: $out"

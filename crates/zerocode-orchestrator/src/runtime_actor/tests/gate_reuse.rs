@@ -42,7 +42,7 @@ fn receipt_gate_child() {
     assert!(ui.status.success(), "actual UI report fixture failed");
     println!("{}", String::from_utf8_lossy(&ui.stdout));
     assert!(ui.stderr.is_empty());
-    let output = Command::new("python3")
+    let output = Command::new(zerocode_core::test_python::python3_3_11())
         .args([
             "-I",
             "-S",
@@ -745,7 +745,7 @@ impl CliFixture {
         ui_zero: bool,
     ) -> Output {
         if action == "run" && self.policy.lock().unwrap().is_none() {
-            let mut prepare = Command::new("python3");
+            let mut prepare = Command::new(zerocode_core::test_python::python3_3_11());
             prepare
                 .args(["-I", "-S", "-B"])
                 .arg(self.script.parent().unwrap().join("tests/gate_fixture.py"))

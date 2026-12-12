@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use zerocode_core::test_python::python3;
 use zerocode_hookd::codex_grant::{Grant, GrantError, GrantPlan, Invocation, VerifyClass};
 use zerocode_hookd::codex_install::{Landed, land};
 
@@ -35,8 +36,9 @@ const GAVE_UP_WITHIN: Duration = Duration::from_secs(20);
 /// How long this machine's python takes from spawn to the end of a one-line
 /// script, measured with the same interpreter and environment the fake runs in.
 fn interpreter_start() -> Duration {
+    let python3 = python3();
     let started = std::time::Instant::now();
-    let status = std::process::Command::new("python3")
+    let status = std::process::Command::new(python3)
         .args(["-c", "pass"])
         .status()
         .expect("python3 runs");
@@ -101,7 +103,7 @@ fn listing(key: &str, command: &str, hash: &str, status: &str) -> String {
 fn plan(script: &Path, log: &Path, keys: &[&str]) -> GrantPlan {
     // The fake is run through python, and the log path rides in the environment
     // so the script and the assertion agree on one file.
-    let mut invocation = Invocation::native("python3", Path::new("/h"), true);
+    let mut invocation = Invocation::native(&python3().to_string_lossy(), Path::new("/h"), true);
     invocation.args = vec![script.to_string_lossy().into_owned()];
     invocation
         .env
