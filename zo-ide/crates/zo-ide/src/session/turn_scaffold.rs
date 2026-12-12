@@ -249,10 +249,6 @@ impl TurnScaffold<'_> {
     }
 
     /// 턴이 끝났다 — 펌프를 끊고 IDE 에 결과를 알린다.
-    ///
-    /// 결과 판정은 한 벌이다: 완료된 턴/압축은 뒤늦은 취소 깃발이 서도
-    /// `Completed`, 실제 실패는 동시 취소 깃발이 서도 `Failed`, 명시적인
-    /// 사용자 취소만 `Cancelled` 다. 턴과 `/compact` 가 같은 판정을 지난다.
     pub(crate) fn finish<O: TurnFinishOutcome>(mut self, outcome: &O) {
         self.pump.abort();
         let unread = self.notices.as_ref().and_then(runtime::WindowNotices::take_unread);
@@ -263,7 +259,7 @@ impl TurnScaffold<'_> {
         let (Some(channel), Some(turn_id)) = (self.ide, self.turn_id) else {
             return;
         };
-        let (result, error) = outcome.turn_outcome(self.cancelled());
+        let (result, error) = outcome.turn_outcome();
         channel.end_turn_leaving(turn_id, result, error, self.shells, self.helpers);
     }
 
@@ -276,13 +272,12 @@ impl TurnScaffold<'_> {
     }
 }
 
-/// Maps a finished turn or compaction onto the IDE channel's terminal verdict.
 pub(crate) trait TurnFinishOutcome {
-    fn turn_outcome(&self, cancelled_flag: bool) -> (TurnOutcome, Option<&str>);
+    fn turn_outcome(&self) -> (TurnOutcome, Option<&str>);
 }
 
 impl TurnFinishOutcome for Result<TurnSummary, TurnAborted> {
-    fn turn_outcome(&self, _cancelled_flag: bool) -> (TurnOutcome, Option<&str>) {
+    fn turn_outcome(&self) -> (TurnOutcome, Option<&str>) {
         match self {
             Ok(_) => (TurnOutcome::Completed, None),
             Err(TurnAborted::UserCancelled) => (TurnOutcome::Cancelled, None),
@@ -292,7 +287,7 @@ impl TurnFinishOutcome for Result<TurnSummary, TurnAborted> {
 }
 
 impl TurnFinishOutcome for Result<CompactReport, String> {
-    fn turn_outcome(&self, _cancelled_flag: bool) -> (TurnOutcome, Option<&str>) {
+    fn turn_outcome(&self) -> (TurnOutcome, Option<&str>) {
         match self {
             Ok(CompactReport::Cancelled) => (TurnOutcome::Cancelled, None),
             Ok(_) => (TurnOutcome::Completed, None),
@@ -303,11 +298,10 @@ impl TurnFinishOutcome for Result<CompactReport, String> {
 
 #[cfg(test)]
 impl TurnFinishOutcome for Result<(), String> {
-    fn turn_outcome(&self, cancelled_flag: bool) -> (TurnOutcome, Option<&str>) {
+    fn turn_outcome(&self) -> (TurnOutcome, Option<&str>) {
         match self {
-            Err(error) => (TurnOutcome::Failed, Some(error.as_str())),
-            Ok(()) if cancelled_flag => (TurnOutcome::Cancelled, None),
             Ok(()) => (TurnOutcome::Completed, None),
+            Err(error) => (TurnOutcome::Failed, Some(error.as_str())),
         }
     }
 }
@@ -486,18 +480,22 @@ mod tests {
         scaffold.finish(&Ok(()));
     }
 
-    #[tokio::test]
-    async fn hook_review_cancel_restores_unread_notice_to_channel() {
-        use crate::ide::events::{Command, EventsChannel, EventsConfig};
-        let channel = EventsChannel::bind(&EventsConfig {
+    fn fixture_events_config() -> crate::ide::events::EventsConfig {
+        crate::ide::events::EventsConfig {
             bind: "127.0.0.1:0".into(),
             token: None,
             session_id: "fixture".into(),
             addr_file: None,
             discovery_file: None,
-        })
-        .await
-        .expect("fixture channel");
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_review_cancel_restores_unread_notice_to_channel() {
+        use crate::ide::events::{Command, EventsChannel};
+        let channel = EventsChannel::bind(&fixture_events_config())
+            .await
+            .expect("fixture channel");
         let queue = SteeringQueue::default();
         let mut scaffold = test_scaffold(Some(queue));
         scaffold.ide = Some(&channel);
@@ -518,16 +516,10 @@ mod tests {
     /// does.
     #[tokio::test]
     async fn a_completed_turn_restores_the_notice_it_never_read() {
-        use crate::ide::events::{Command, EventsChannel, EventsConfig};
-        let channel = EventsChannel::bind(&EventsConfig {
-            bind: "127.0.0.1:0".into(),
-            token: None,
-            session_id: "fixture".into(),
-            addr_file: None,
-            discovery_file: None,
-        })
-        .await
-        .expect("fixture channel");
+        use crate::ide::events::{Command, EventsChannel};
+        let channel = EventsChannel::bind(&fixture_events_config())
+            .await
+            .expect("fixture channel");
         let mut scaffold = test_scaffold(Some(SteeringQueue::default()));
         scaffold.ide = Some(&channel);
         scaffold.steer_notice("mail".into());
@@ -600,26 +592,26 @@ mod tests {
         use super::{CompactReport, TurnAborted, TurnFinishOutcome, TurnOutcome, TurnSummary};
 
         let ok_turn = Ok::<_, TurnAborted>(crate::session::stream::tests::test_summary(5));
-        assert_eq!(ok_turn.turn_outcome(true), (TurnOutcome::Completed, None));
+        assert_eq!(ok_turn.turn_outcome(), (TurnOutcome::Completed, None));
         assert_eq!(
-            Err::<TurnSummary, _>(TurnAborted::UserCancelled).turn_outcome(false),
+            Err::<TurnSummary, _>(TurnAborted::UserCancelled).turn_outcome(),
             (TurnOutcome::Cancelled, None)
         );
         assert_eq!(
-            Err::<TurnSummary, _>(TurnAborted::Failed("provider 500".into())).turn_outcome(true),
+            Err::<TurnSummary, _>(TurnAborted::Failed("provider 500".into())).turn_outcome(),
             (TurnOutcome::Failed, Some("provider 500"))
         );
 
         assert_eq!(
-            Ok::<_, String>(CompactReport::Cancelled).turn_outcome(false),
+            Ok::<_, String>(CompactReport::Cancelled).turn_outcome(),
             (TurnOutcome::Cancelled, None)
         );
         assert_eq!(
-            Ok::<_, String>(CompactReport::NothingToCompact { kept: 2 }).turn_outcome(true),
+            Ok::<_, String>(CompactReport::NothingToCompact { kept: 2 }).turn_outcome(),
             (TurnOutcome::Completed, None)
         );
         assert_eq!(
-            Err::<CompactReport, _>("compact boom".into()).turn_outcome(true),
+            Err::<CompactReport, _>("compact boom".into()).turn_outcome(),
             (TurnOutcome::Failed, Some("compact boom"))
         );
     }
@@ -630,13 +622,7 @@ mod tests {
         tokio::net::tcp::OwnedWriteHalf,
     ) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let config = crate::ide::events::EventsConfig {
-            bind: "127.0.0.1:0".into(),
-            token: None,
-            session_id: "fixture".into(),
-            addr_file: None,
-            discovery_file: None,
-        };
+        let config = fixture_events_config();
         let mut channel = crate::ide::events::EventsChannel::bind(&config)
             .await
             .expect("bind channel");

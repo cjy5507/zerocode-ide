@@ -28,7 +28,7 @@ use super::channel::wire::ResolvedBy;
 use super::events::{self, start_subagent_frame_relay, PromptKind};
 use super::render::{InputSource, RenderOptions, Renderer, SessionBanner};
 use crate::session::plain_session::{permission_label, PlainSession};
-use crate::session::stream::TurnAborted;
+use crate::session::stream::{TurnAborted, TurnVerdict};
 use crate::session::turn_scaffold::TurnScaffold;
 use crate::slash::Slash;
 use crate::autonomy::driver::{self, wait_for_wakeup, Drive, LoopTurnEnd, TurnOutcome};
@@ -900,32 +900,6 @@ struct TurnCompletion {
     outcome: TurnOutcome,
 }
 
-struct RunTurnVerdict {
-    cancelled: bool,
-    failed: bool,
-    error_note: Option<String>,
-}
-
-fn classify_run_turn_end(outcome: &Result<runtime::TurnSummary, TurnAborted>) -> RunTurnVerdict {
-    match outcome {
-        Ok(_) => RunTurnVerdict {
-            cancelled: false,
-            failed: false,
-            error_note: None,
-        },
-        Err(TurnAborted::UserCancelled) => RunTurnVerdict {
-            cancelled: true,
-            failed: false,
-            error_note: None,
-        },
-        Err(TurnAborted::Failed(error)) => RunTurnVerdict {
-            cancelled: false,
-            failed: true,
-            error_note: Some(format!("turn ended: {error}")),
-        },
-    }
-}
-
 /// 턴 하나: 권한 펌프·질문 채널을 렌더 채널에 물리고, 블록을 그리면서 stdin 도
 /// 계속 듣는다(파킹된 프롬프트의 답 / 스티어 / Ctrl-C 취소).
 #[allow(clippy::too_many_lines)] // 한 턴의 select! 상태기계 — 갈래마다 한 arm
@@ -1144,10 +1118,7 @@ async fn run_one_turn<W: Write>(
         prompt.dismiss();
     }
     renderer.finish_turn();
-    let verdict = classify_run_turn_end(&outcome);
-    if verdict.cancelled && session.invocation.blocked.is_none() {
-        session.invocation.failure = None;
-    }
+    let verdict = TurnVerdict::of(&outcome);
     // What the turn leaves running rides its end frame and its `Stop`
     // (t-158340), as the TUI's turns say it.
     let shells = crate::session::turn_scaffold::shells_to_wait_on(
@@ -1986,9 +1957,8 @@ mod tests {
     }
 
     #[test]
-    fn run_one_turn_verdict_and_renderer_preserve_completed_cancelled_and_failed() {
-        use crate::session::stream::{self, TurnAborted};
-        use crate::session::turn_scaffold::shells_to_wait_on;
+    fn run_one_turn_renderer_and_invocation_separate_cancel_from_real_failure() {
+        use crate::session::stream::{TurnAborted, TurnVerdict};
 
         let render_note = |note: Option<&str>| -> String {
             let mut buf = Vec::new();
@@ -2002,37 +1972,22 @@ mod tests {
             String::from_utf8_lossy(&buf).into_owned()
         };
 
-        let ok = Ok(stream::tests::test_summary(3));
-        let ok_verdict = super::classify_run_turn_end(&ok);
-        assert!(!ok_verdict.cancelled && !ok_verdict.failed);
-        assert!(ok_verdict.error_note.is_none());
-        assert_eq!(shells_to_wait_on(ok_verdict.cancelled, ok_verdict.failed, 2), 2);
-        let (summary, error) = TurnAborted::into_parts(ok);
-        assert_eq!(summary.expect("summary").turn_output_tokens, 3);
-        assert!(error.is_none());
-
-        let cancel_outcome = Err(TurnAborted::UserCancelled);
-        let cancel_verdict = super::classify_run_turn_end(&cancel_outcome);
-        assert!(cancel_verdict.cancelled && !cancel_verdict.failed);
-        assert!(cancel_verdict.error_note.is_none());
-        assert_eq!(shells_to_wait_on(cancel_verdict.cancelled, cancel_verdict.failed, 2), 0);
-        assert_eq!(TurnAborted::into_parts(cancel_outcome), (None, None));
+        let cancel_verdict = TurnVerdict::of(&Err::<runtime::TurnSummary, _>(TurnAborted::UserCancelled));
         assert!(render_note(cancel_verdict.error_note.as_deref()).is_empty());
 
-        let fail_outcome = Err(TurnAborted::Failed("loop provider boom".into()));
-        let fail_verdict = super::classify_run_turn_end(&fail_outcome);
-        assert!(!fail_verdict.cancelled && fail_verdict.failed);
-        assert_eq!(fail_verdict.error_note.as_deref(), Some("turn ended: loop provider boom"));
-        assert_eq!(shells_to_wait_on(fail_verdict.cancelled, fail_verdict.failed, 2), 0);
+        let fail_verdict = TurnVerdict::of(&Err::<runtime::TurnSummary, _>(TurnAborted::Failed(
+            "loop provider boom".into(),
+        )));
         assert!(render_note(fail_verdict.error_note.as_deref()).contains("turn ended: loop provider boom"));
-        assert_eq!(
-            TurnAborted::into_parts(fail_outcome),
-            (None, Some("loop provider boom".into()))
-        );
 
-        let mut invocation = crate::automation::Invocation::default();
+        let mut invocation = crate::automation::Invocation {
+            max_turns: Some(2),
+            ..Default::default()
+        };
+        invocation.observe_turn_outcome(Err(&TurnAborted::UserCancelled));
+        assert_eq!((invocation.failure.as_deref(), invocation.blocked.as_deref()), (None, None));
         invocation.observe_turn(&Err("loop provider boom".into()));
-        assert!(!fail_verdict.cancelled);
         assert_eq!(invocation.failure.as_deref(), Some("loop provider boom"));
+        assert_eq!(invocation.blocked.as_deref(), Some("loop provider boom"));
     }
 }

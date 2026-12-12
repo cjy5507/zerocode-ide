@@ -61,13 +61,34 @@ impl Invocation {
 
     pub fn observe_turn(&mut self, outcome: &Result<runtime::TurnSummary, String>) {
         match outcome {
-            Ok(_) => self.failure = None,
-            Err(error) => {
-                self.failure = Some(error.clone());
-                if self.max_turns.is_some() || self.max_output_tokens.is_some() || self.schema.is_some() || self.review {
-                    self.blocked = Some(error.clone());
-                }
-            }
+            Ok(_) => self.observe_completed(),
+            Err(error) => self.observe_failure(error),
+        }
+    }
+
+    pub(crate) fn observe_turn_outcome(
+        &mut self,
+        outcome: Result<(), &crate::session::stream::TurnAborted>,
+    ) {
+        match outcome {
+            Ok(()) => self.observe_completed(),
+            Err(crate::session::stream::TurnAborted::UserCancelled) => {}
+            Err(crate::session::stream::TurnAborted::Failed(error)) => self.observe_failure(error),
+        }
+    }
+
+    fn observe_completed(&mut self) {
+        self.failure = None;
+    }
+
+    fn observe_failure(&mut self, error: &str) {
+        self.failure = Some(error.to_owned());
+        if self.max_turns.is_some()
+            || self.max_output_tokens.is_some()
+            || self.schema.is_some()
+            || self.review
+        {
+            self.blocked = Some(error.to_owned());
         }
     }
 
@@ -95,4 +116,52 @@ pub fn canonical_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, St
         if !canonical.contains(&path) { canonical.push(path); }
     }
     Ok(canonical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Invocation;
+    use crate::session::stream::{tests::test_summary, TurnAborted};
+
+    #[test]
+    fn user_cancel_leaves_failure_and_blocked_unchanged_unlike_real_failure() {
+        let mut constrained = Invocation {
+            max_turns: Some(3),
+            ..Default::default()
+        };
+        constrained.observe_turn_outcome(Err(&TurnAborted::UserCancelled));
+        assert_eq!((constrained.failure.as_deref(), constrained.blocked.as_deref()), (None, None));
+        assert!(constrained.check_remaining().is_ok());
+
+        constrained.failure = Some("prior error".into());
+        constrained.observe_turn_outcome(Err(&TurnAborted::UserCancelled));
+        assert_eq!(constrained.failure.as_deref(), Some("prior error"));
+        assert_eq!(constrained.blocked.as_deref(), None);
+
+        constrained.observe_turn_outcome(Err(&TurnAborted::Failed("provider 500".into())));
+        assert_eq!(constrained.failure.as_deref(), Some("provider 500"));
+        assert_eq!(constrained.blocked.as_deref(), Some("provider 500"));
+
+        constrained.observe_turn_outcome(Err(&TurnAborted::UserCancelled));
+        assert_eq!(constrained.failure.as_deref(), Some("provider 500"));
+        assert_eq!(constrained.blocked.as_deref(), Some("provider 500"));
+
+        constrained.observe_turn_outcome(Ok(()));
+        assert_eq!(constrained.failure, None);
+        assert_eq!(constrained.blocked.as_deref(), Some("provider 500"));
+    }
+
+    #[test]
+    fn legacy_observe_turn_string_api_keeps_existing_contract() {
+        let mut invocation = Invocation {
+            review: true,
+            ..Default::default()
+        };
+        invocation.observe_turn(&Err("boom".into()));
+        assert_eq!(invocation.failure.as_deref(), Some("boom"));
+        assert_eq!(invocation.blocked.as_deref(), Some("boom"));
+        invocation.observe_turn(&Ok(test_summary(2)));
+        assert_eq!(invocation.failure, None);
+        assert_eq!(invocation.blocked.as_deref(), Some("boom"));
+    }
 }

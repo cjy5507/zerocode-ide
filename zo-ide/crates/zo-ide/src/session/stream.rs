@@ -11,17 +11,43 @@ use std::sync::Arc;
 use runtime::message_stream::RenderBlock;
 
 /// Typed non-completion outcome for a streaming turn.
-///
-/// Mirrors `openai/codex`'s typed abort boundary: explicit user cancellation
-/// (`StreamingTurnError::Cancelled` paired with `HookAbortOrigin::User`) stays
-/// distinct from real provider, host, or render-channel failures without
-/// matching error strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TurnAborted {
-    /// Explicitly cancelled by the user.
     UserCancelled,
-    /// Failed due to a provider, runtime, permission, host, or channel error.
     Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnVerdict {
+    pub(crate) cancelled: bool,
+    pub(crate) failed: bool,
+    pub(crate) error_note: Option<String>,
+}
+
+impl TurnVerdict {
+    pub(crate) const fn completed(&self) -> bool {
+        !self.cancelled && !self.failed
+    }
+
+    pub(crate) fn of<T>(outcome: &Result<T, TurnAborted>) -> Self {
+        match outcome {
+            Ok(_) => Self {
+                cancelled: false,
+                failed: false,
+                error_note: None,
+            },
+            Err(TurnAborted::UserCancelled) => Self {
+                cancelled: true,
+                failed: false,
+                error_note: None,
+            },
+            Err(TurnAborted::Failed(error)) => Self {
+                cancelled: false,
+                failed: true,
+                error_note: Some(format!("turn ended: {error}")),
+            },
+        }
+    }
 }
 
 impl TurnAborted {
@@ -154,9 +180,9 @@ pub(crate) mod tests {
     };
     use tokio::sync::{mpsc, Notify};
 
-    use super::{classify_stream_outcome, drive_render_stream_with, TurnAborted};
+    use super::{classify_stream_outcome, drive_render_stream_with, TurnAborted, TurnVerdict};
 
-    pub(crate) struct UnusedSyncClient;
+    struct UnusedSyncClient;
 
     impl ApiClient for UnusedSyncClient {
         fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
@@ -321,17 +347,20 @@ pub(crate) mod tests {
     #[test]
     fn classify_stream_outcome_and_into_parts_preserve_completed_and_real_failures() {
         let ok = classify_stream_outcome(Ok(Ok(test_summary(9))), Some(HookAbortOrigin::User));
+        let ok_verdict = TurnVerdict::of(&ok);
+        assert_eq!((ok_verdict.completed(), ok_verdict.cancelled, ok_verdict.failed), (true, false, false));
+        assert!(ok_verdict.error_note.is_none());
         assert_eq!(ok.as_ref().expect("completed").turn_output_tokens, 9);
         assert_eq!(TurnAborted::into_parts(ok).0.expect("summary").turn_output_tokens, 9);
 
-        assert_eq!(
-            classify_stream_outcome(Ok(Err(StreamingTurnError::Cancelled)), Some(HookAbortOrigin::User)),
-            Err(TurnAborted::UserCancelled)
-        );
-        assert_eq!(
-            TurnAborted::into_parts(Err(TurnAborted::UserCancelled)),
-            (None, None)
-        );
+        let user_cancel =
+            classify_stream_outcome(Ok(Err(StreamingTurnError::Cancelled)), Some(HookAbortOrigin::User));
+        assert_eq!(user_cancel, Err(TurnAborted::UserCancelled));
+        let cancel_verdict = TurnVerdict::of(&user_cancel);
+        assert_eq!((cancel_verdict.completed(), cancel_verdict.cancelled, cancel_verdict.failed), (false, true, false));
+        assert!(cancel_verdict.error_note.is_none());
+        assert_eq!(TurnAborted::into_parts(user_cancel), (None, None));
+
         assert_eq!(
             classify_stream_outcome(Ok(Err(StreamingTurnError::Cancelled)), Some(HookAbortOrigin::Host)),
             Err(TurnAborted::Failed("turn aborted by host".to_string()))
@@ -345,6 +374,9 @@ pub(crate) mod tests {
             Some(HookAbortOrigin::User),
         );
         assert_eq!(failed, Err(TurnAborted::Failed("runtime: provider 500".to_string())));
+        let fail_verdict = TurnVerdict::of(&failed);
+        assert_eq!((fail_verdict.completed(), fail_verdict.cancelled, fail_verdict.failed), (false, false, true));
+        assert_eq!(fail_verdict.error_note.as_deref(), Some("turn ended: runtime: provider 500"));
         assert_eq!(
             TurnAborted::into_parts(failed),
             (None, Some("runtime: provider 500".to_string()))
@@ -353,44 +385,41 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn user_cancel_and_host_abort_record_distinct_outcomes_and_traces() {
-        let user_signal = HookAbortSignal::new();
-        let entered = Arc::new(Notify::new());
-        let trigger = tokio::spawn({
-            let entered = Arc::clone(&entered);
-            let aborter = user_signal.clone();
-            async move {
-                entered.notified().await;
-                aborter.abort();
-            }
-        });
-        let (dir, session_id, outcome, _) =
-            run_scripted(&user_signal, ScriptedBehavior::WaitForAbort(entered), false).await;
-        trigger.await.expect("trigger");
-        assert_eq!(outcome.expect_err("user cancel"), TurnAborted::UserCancelled);
-        let traces = runtime::turn_trace::read_session(dir.path(), &session_id);
-        assert_eq!(traces.len(), 1);
-        assert_eq!(traces[0].outcome, runtime::TurnOutcome::Cancelled);
+        async fn run_abort_case(
+            host: bool,
+        ) -> (Result<runtime::TurnSummary, TurnAborted>, runtime::TurnOutcome) {
+            let signal = HookAbortSignal::new();
+            let entered = Arc::new(Notify::new());
+            let trigger = tokio::spawn({
+                let entered = Arc::clone(&entered);
+                let aborter = signal.clone();
+                async move {
+                    entered.notified().await;
+                    if host {
+                        aborter.abort_host();
+                    } else {
+                        aborter.abort();
+                    }
+                }
+            });
+            let (dir, session_id, outcome, _) =
+                run_scripted(&signal, ScriptedBehavior::WaitForAbort(entered), false).await;
+            trigger.await.expect("trigger");
+            let traces = runtime::turn_trace::read_session(dir.path(), &session_id);
+            assert_eq!(traces.len(), 1);
+            (outcome, traces[0].outcome)
+        }
 
-        let host_signal = HookAbortSignal::new();
-        let entered = Arc::new(Notify::new());
-        let trigger = tokio::spawn({
-            let entered = Arc::clone(&entered);
-            let aborter = host_signal.clone();
-            async move {
-                entered.notified().await;
-                aborter.abort_host();
-            }
-        });
-        let (dir, session_id, outcome, _) =
-            run_scripted(&host_signal, ScriptedBehavior::WaitForAbort(entered), false).await;
-        trigger.await.expect("trigger");
+        let (user_outcome, user_trace) = run_abort_case(false).await;
+        assert_eq!(user_outcome.expect_err("user cancel"), TurnAborted::UserCancelled);
+        assert_eq!(user_trace, runtime::TurnOutcome::Cancelled);
+
+        let (host_outcome, host_trace) = run_abort_case(true).await;
         assert_eq!(
-            outcome.expect_err("host abort"),
+            host_outcome.expect_err("host abort"),
             TurnAborted::Failed("turn aborted by host".to_string())
         );
-        let traces = runtime::turn_trace::read_session(dir.path(), &session_id);
-        assert_eq!(traces.len(), 1);
-        assert_eq!(traces[0].outcome, runtime::TurnOutcome::Failed);
+        assert_eq!(host_trace, runtime::TurnOutcome::Failed);
     }
 
     #[tokio::test]

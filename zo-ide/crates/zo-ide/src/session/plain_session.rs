@@ -1479,11 +1479,8 @@ impl PlainSession {
             user_cancel_requested,
         ))
         .await;
-        let observed = outcome
-            .as_ref()
-            .map(Clone::clone)
-            .map_err(TurnAborted::to_string);
-        self.invocation.observe_turn(&observed);
+        self.invocation
+            .observe_turn_outcome(outcome.as_ref().map(|_| ()));
         outcome
     }
 
@@ -1611,11 +1608,7 @@ impl PlainSession {
             || (result.is_err() && hook_abort_signal.is_aborted());
         self.label_jev_seats(installed.route_watch.taken(), turn_from, aborted);
         if let Some(plan) = plan_turn {
-            let plan_result = result
-                .as_ref()
-                .map(Clone::clone)
-                .map_err(TurnAborted::to_string);
-            plan.finish(&self.cwd, &self.handle.id, &plan_result);
+            plan.finish(&self.cwd, &self.handle.id, result.as_ref().ok());
         }
         self.clear_notice_mark();
         self.end_task_continuity(origin, matches!(&result, Err(TurnAborted::UserCancelled)));
@@ -3252,24 +3245,20 @@ where
             Err(TurnAborted::UserCancelled)
         }
         Some(Err(TurnAborted::Failed(error))) => Err(TurnAborted::Failed(error)),
-        None => match hook_abort_signal.origin() {
-            Some(runtime::HookAbortOrigin::User) => {
+        None => {
+            let user_cancelled = match hook_abort_signal.origin() {
+                Some(runtime::HookAbortOrigin::User) => true,
+                Some(runtime::HookAbortOrigin::Host) => false,
+                None => user_cancel_requested.load(Ordering::SeqCst),
+            };
+            if user_cancelled {
                 let _ = rt.cancel_streaming_turn_by_user("turn cancelled by user");
                 Err(TurnAborted::UserCancelled)
-            }
-            Some(runtime::HookAbortOrigin::Host) => {
+            } else {
                 let _ = rt.cancel_streaming_turn_by_host("turn aborted by host");
                 Err(TurnAborted::Failed("turn aborted by host".to_string()))
             }
-            None if user_cancel_requested.load(Ordering::SeqCst) => {
-                let _ = rt.cancel_streaming_turn_by_user("turn cancelled by user");
-                Err(TurnAborted::UserCancelled)
-            }
-            None => {
-                let _ = rt.cancel_streaming_turn_by_host("turn aborted by host");
-                Err(TurnAborted::Failed("turn aborted by host".to_string()))
-            }
-        },
+        }
     }
 }
 
@@ -3825,9 +3814,7 @@ mod tests {
     use super::{goal_reminder, permission_label, thinking_config_for, DEFAULT_EFFORT};
     use crate::effort::Effort;
     use crate::goal::GoalPhase;
-    use runtime::{HookAbortSignal, PermissionMode};
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
+    use runtime::PermissionMode;
 
     #[test]
     fn manual_retention_reports_the_cleared_results_without_claiming_a_summary() {
@@ -5030,6 +5017,14 @@ mod opening_tool_list_tests {
             "a list of this store's is written over"
         );
     }
+}
+
+#[cfg(test)]
+mod turn_cancel_tests {
+    use super::TurnAborted;
+    use runtime::HookAbortSignal;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn until_aborted_prefers_completion_over_abort_poll() {
@@ -5041,13 +5036,14 @@ mod opening_tool_list_tests {
 
     #[test]
     fn resolve_turn_drive_result_preserves_completed_and_real_failure_on_late_user_cancel() {
-        use super::TurnAborted;
-
         let dir = tempfile::tempdir().expect("temp dir");
-        let last_trace = |id: &str| {
-            runtime::turn_trace::read_session(dir.path(), id)
+        let run_none = |signal: &HookAbortSignal, flag: &AtomicBool| {
+            let (mut rt, id) = super::stream::tests::test_runtime(dir.path(), signal);
+            let outcome = super::resolve_turn_drive_result(&mut rt, None, signal, flag);
+            let trace = runtime::turn_trace::read_session(dir.path(), &id)
                 .last()
-                .map(|record| record.outcome)
+                .map(|record| record.outcome);
+            (outcome, trace)
         };
 
         let late_signal = HookAbortSignal::new();
@@ -5063,6 +5059,15 @@ mod opening_tool_list_tests {
         .expect("completed turn survives late cancel flag");
         assert_eq!(ok.turn_output_tokens, 7);
 
+        let mut invocation = crate::automation::Invocation {
+            max_turns: Some(2),
+            ..Default::default()
+        };
+        invocation.observe_turn_outcome(Ok(()));
+        invocation.record(&ok).expect("usage recorded");
+        assert_eq!((invocation.used_turns, invocation.used_output_tokens), (1, 7));
+        assert_eq!(invocation.failure, None);
+
         let (mut rt_err, _) = super::stream::tests::test_runtime(dir.path(), &late_signal);
         let real_err = super::resolve_turn_drive_result(
             &mut rt_err,
@@ -5072,57 +5077,62 @@ mod opening_tool_list_tests {
         )
         .expect_err("real provider failure survives concurrent cancel flag");
         assert_eq!(real_err, TurnAborted::Failed("provider 500".to_string()));
+        invocation.observe_turn_outcome(Err(&real_err));
+        assert_eq!(invocation.failure.as_deref(), Some("provider 500"));
+        assert_eq!(invocation.blocked.as_deref(), Some("provider 500"));
 
         let (mut rt_stream_cancel, stream_cancel_id) =
             super::stream::tests::test_runtime(dir.path(), &late_signal);
+        let stream_cancel = super::resolve_turn_drive_result(
+            &mut rt_stream_cancel,
+            Some(Err(TurnAborted::UserCancelled)),
+            &late_signal,
+            &late_flag,
+        )
+        .expect_err("stream user cancel");
+        assert_eq!(stream_cancel, TurnAborted::UserCancelled);
         assert_eq!(
-            super::resolve_turn_drive_result(
-                &mut rt_stream_cancel,
-                Some(Err(TurnAborted::UserCancelled)),
-                &late_signal,
-                &late_flag,
-            )
-            .expect_err("stream user cancel"),
-            TurnAborted::UserCancelled
+            runtime::turn_trace::read_session(dir.path(), &stream_cancel_id)
+                .last()
+                .map(|record| record.outcome),
+            Some(runtime::TurnOutcome::Cancelled)
         );
-        assert_eq!(last_trace(&stream_cancel_id), Some(runtime::TurnOutcome::Cancelled));
+        invocation.observe_turn_outcome(Err(&stream_cancel));
+        assert_eq!(invocation.failure.as_deref(), Some("provider 500"));
+        assert_eq!(invocation.blocked.as_deref(), Some("provider 500"));
 
         let host_signal = HookAbortSignal::new();
         host_signal.abort_host();
         let false_flag = Arc::new(AtomicBool::new(false));
-        let (mut rt_host, host_id) = super::stream::tests::test_runtime(dir.path(), &host_signal);
         assert_eq!(
-            super::resolve_turn_drive_result(&mut rt_host, None, &host_signal, &false_flag)
-                .expect_err("host abort stays failure"),
-            TurnAborted::Failed("turn aborted by host".to_string())
+            run_none(&host_signal, &false_flag),
+            (
+                Err(TurnAborted::Failed("turn aborted by host".to_string())),
+                Some(runtime::TurnOutcome::Failed),
+            )
         );
-        assert_eq!(last_trace(&host_id), Some(runtime::TurnOutcome::Failed));
-
-        let (mut rt_user, user_id) = super::stream::tests::test_runtime(dir.path(), &late_signal);
         assert_eq!(
-            super::resolve_turn_drive_result(&mut rt_user, None, &late_signal, &late_flag)
-                .expect_err("user abort returns UserCancelled"),
-            TurnAborted::UserCancelled
+            run_none(&late_signal, &late_flag),
+            (
+                Err(TurnAborted::UserCancelled),
+                Some(runtime::TurnOutcome::Cancelled),
+            )
         );
-        assert_eq!(last_trace(&user_id), Some(runtime::TurnOutcome::Cancelled));
 
         let bare_signal = HookAbortSignal::new();
-        let (mut rt_bare_host, bare_host_id) =
-            super::stream::tests::test_runtime(dir.path(), &bare_signal);
         assert_eq!(
-            super::resolve_turn_drive_result(&mut rt_bare_host, None, &bare_signal, &false_flag)
-                .expect_err("unattributed stop stays host failure"),
-            TurnAborted::Failed("turn aborted by host".to_string())
+            run_none(&bare_signal, &false_flag),
+            (
+                Err(TurnAborted::Failed("turn aborted by host".to_string())),
+                Some(runtime::TurnOutcome::Failed),
+            )
         );
-        assert_eq!(last_trace(&bare_host_id), Some(runtime::TurnOutcome::Failed));
-
-        let (mut rt_bare_user, bare_user_id) =
-            super::stream::tests::test_runtime(dir.path(), &bare_signal);
         assert_eq!(
-            super::resolve_turn_drive_result(&mut rt_bare_user, None, &bare_signal, &late_flag)
-                .expect_err("flag-only user stop"),
-            TurnAborted::UserCancelled
+            run_none(&bare_signal, &late_flag),
+            (
+                Err(TurnAborted::UserCancelled),
+                Some(runtime::TurnOutcome::Cancelled),
+            )
         );
-        assert_eq!(last_trace(&bare_user_id), Some(runtime::TurnOutcome::Cancelled));
     }
 }

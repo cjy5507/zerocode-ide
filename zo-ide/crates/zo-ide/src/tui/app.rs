@@ -87,7 +87,7 @@ use crate::session::plain_session::{
     CompactReport, HarnessDisplay, LaunchFlags, OpenOptions, PlainSession, ReplayCut, ReplayItem,
 };
 use crate::session::route_fact::{RouteFact, RouteFactReceiver};
-use crate::session::stream::TurnAborted;
+use crate::session::stream::{TurnAborted, TurnVerdict};
 use crate::session::file_search::{FileSearchManager, FileSearchResult};
 use tools::{MentionAnswer, MentionAsk, MentionCandidate, MentionRerank, MentionSurface};
 use crate::session::pulse::Pulse;
@@ -1194,45 +1194,14 @@ enum TurnEndKind {
     Error,
 }
 
-struct TurnEndVerdict {
-    cancelled: bool,
-    failed: bool,
-    end_kind: TurnEndKind,
-    answered: bool,
-    error_note: Option<String>,
-}
-
-fn classify_turn_end(
-    outcome: &Result<runtime::TurnSummary, TurnAborted>,
-    quiet_loop: bool,
-) -> TurnEndVerdict {
-    match outcome {
-        Ok(_) => TurnEndVerdict {
-            cancelled: false,
-            failed: false,
-            end_kind: TurnEndKind::Completed,
-            answered: !quiet_loop,
-            error_note: None,
-        },
-        Err(TurnAborted::UserCancelled) => TurnEndVerdict {
-            cancelled: true,
-            failed: false,
-            end_kind: TurnEndKind::Cancelled,
-            answered: false,
-            error_note: None,
-        },
-        Err(TurnAborted::Failed(error)) => TurnEndVerdict {
-            cancelled: false,
-            failed: true,
-            end_kind: TurnEndKind::Error,
-            answered: false,
-            error_note: Some(format!("turn ended: {error}")),
-        },
+const fn turn_end_kind(verdict: &TurnVerdict) -> TurnEndKind {
+    if verdict.cancelled {
+        TurnEndKind::Cancelled
+    } else if verdict.failed {
+        TurnEndKind::Error
+    } else {
+        TurnEndKind::Completed
     }
-}
-
-const fn compaction_cancelled(outcome: &Result<CompactReport, String>) -> bool {
-    matches!(outcome, Ok(CompactReport::Cancelled))
 }
 
 /// When and how a turn ended, as the line it ends on says it (t-165470).
@@ -9318,7 +9287,7 @@ impl App {
             ui.observe(&block, &session_id, &mut last_assistant);
             ui.block(block);
         });
-        let verdict = classify_turn_end(&outcome, ui.quiet_loop_cell.is_some());
+        let verdict = TurnVerdict::of(&outcome);
         // The answer's last words come out on frames of their own before the
         // turn's end row, within [`super::reveal::END_WAIT`] (t-165470).
         if !verdict.cancelled && !turn_scaffold.cancelled() {
@@ -9340,15 +9309,6 @@ impl App {
         ui.moving_keys = None;
         ui.give_back_question_aside();
         let cancelled = verdict.cancelled;
-        // Esc and pane closure are normal interactive shutdown, while a
-        // terminal budget/schema restriction remains a failure.
-        if let Some(session) = self
-            .session
-            .as_mut()
-            .filter(|session| cancelled && session.invocation.blocked.is_none())
-        {
-            session.invocation.failure = None;
-        }
         ui.status = None;
         ui.active_effort = None;
         ui.publish_working_activity(turn_scaffold.ide);
@@ -9374,13 +9334,13 @@ impl App {
         // an on-demand session scan, and the next turn clears before polling.
         ui.tools.clear();
         ui.unseated.clear();
-        if let Some(text) = verdict.error_note {
-            ui.note(SystemLevel::Error, &text);
+        if let Some(text) = verdict.error_note.as_deref() {
+            ui.note(SystemLevel::Error, text);
         }
-        let end_kind = verdict.end_kind;
+        let end_kind = turn_end_kind(&verdict);
         // Quiet autonomous cycles keep their compact counter, without a new
         // command row for each cycle. Ordinary terminals have no HookReporter.
-        let answered = verdict.answered;
+        let answered = verdict.completed() && ui.quiet_loop_cell.is_none();
         // Every answered turn ends on its one row, the actions riding in it,
         // a turn that only answered included: left to the row of actions,
         // such a turn ended on `/find search · /diff changes · /rewind
@@ -9576,7 +9536,7 @@ impl App {
         };
         let ui = &mut self.ui;
         scaffold.drain(&mut block_rx, |block| ui.block(block));
-        let cancelled = compaction_cancelled(&outcome);
+        let cancelled = matches!(outcome, Ok(CompactReport::Cancelled));
         ui.status = None;
         ui.publish_working_activity(scaffold.ide);
         scaffold.finish(&outcome);
@@ -17593,37 +17553,24 @@ mod model_window_tests {
     }
 
     #[test]
-    fn tui_turn_end_verdict_distinguishes_completed_cancelled_and_real_failure() {
-        let summary = crate::session::stream::tests::test_summary(4);
+    fn tui_turn_end_kind_maps_completed_cancelled_and_failed() {
+        use crate::session::stream::TurnVerdict;
 
-        let completed = super::classify_turn_end(&Ok(summary.clone()), false);
-        assert!(!completed.cancelled && !completed.failed);
-        assert_eq!(completed.end_kind, super::TurnEndKind::Completed);
-        assert!(completed.answered);
-        assert!(completed.error_note.is_none());
-        assert!(!super::classify_turn_end(&Ok(summary), true).answered);
+        let ok = TurnVerdict::of(&Ok(crate::session::stream::tests::test_summary(4)));
+        assert_eq!(super::turn_end_kind(&ok), super::TurnEndKind::Completed);
+        assert!(ok.completed());
 
-        let user_cancelled =
-            super::classify_turn_end(&Err(super::TurnAborted::UserCancelled), false);
-        assert!(user_cancelled.cancelled && !user_cancelled.failed);
-        assert_eq!(user_cancelled.end_kind, super::TurnEndKind::Cancelled);
-        assert!(!user_cancelled.answered);
-        assert!(user_cancelled.error_note.is_none());
+        let cancelled = TurnVerdict::of(&Err::<runtime::TurnSummary, _>(
+            super::TurnAborted::UserCancelled,
+        ));
+        assert_eq!(super::turn_end_kind(&cancelled), super::TurnEndKind::Cancelled);
+        assert!(!cancelled.completed());
 
-        let failed = super::classify_turn_end(
-            &Err(super::TurnAborted::Failed("provider 500".to_string())),
-            false,
-        );
-        assert!(!failed.cancelled && failed.failed);
-        assert_eq!(failed.end_kind, super::TurnEndKind::Error);
-        assert!(!failed.answered);
-        assert_eq!(failed.error_note.as_deref(), Some("turn ended: provider 500"));
-
-        assert!(super::compaction_cancelled(&Ok(super::CompactReport::Cancelled)));
-        assert!(!super::compaction_cancelled(&Ok(
-            super::CompactReport::NothingToCompact { kept: 2 }
-        )));
-        assert!(!super::compaction_cancelled(&Err("boom".to_string())));
+        let failed = TurnVerdict::of(&Err::<runtime::TurnSummary, _>(
+            super::TurnAborted::Failed("provider 500".to_string()),
+        ));
+        assert_eq!(super::turn_end_kind(&failed), super::TurnEndKind::Error);
+        assert!(!failed.completed());
     }
 }
 
