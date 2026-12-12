@@ -24,6 +24,7 @@ def write_program(folder, name, body):
 
 REPO = Path(__file__).resolve().parents[3]
 ZO_JUSTFILE = REPO / "zo-ide" / "justfile"
+RUST_GUARD = REPO / "zo-ide" / "crates" / "zo-ide" / "tests" / "stray_dot_zo.rs"
 JUST = shutil.which("just")
 
 
@@ -40,21 +41,20 @@ class StrayZoRecipeTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.calls_file = self.root / "cargo-calls"
-        write_program(
-            self.bin,
-            "cargo",
-            'printf "%s\\n" "$*" >> "$STRAY_ZO_CARGO_CALLS"\nexit 0\n',
-        )
+        write_program(self.bin, "cargo", 'printf "%s\\n" "$*" >> "$STRAY_ZO_CARGO_CALLS"\nexit 0\n')
 
-    def run_stray_zo(self, *, path_prefix=(), isolated_path=None):
+    def run_stray_zo(self, *, isolated_path=None, cwd=None, working_dir=None):
         env = dict(WINDOWS_ENV) if os.name == "nt" else {}
         base_path = isolated_path if isolated_path is not None else os.environ.get("PATH", "")
-        prefix = [str(p) for p in (*path_prefix, self.bin)]
-        env["PATH"] = os.pathsep.join([*prefix, base_path]) if base_path else os.pathsep.join(prefix)
+        env["PATH"] = os.pathsep.join([str(self.bin), base_path]) if base_path else str(self.bin)
         env["STRAY_ZO_CARGO_CALLS"] = str(self.calls_file)
+        cmd = [JUST, "--justfile", str(self.project / "justfile")]
+        if working_dir is not None:
+            cmd.extend(["--working-directory", str(working_dir)])
+        cmd.append("stray-zo")
         return subprocess.run(
-            [JUST, "--justfile", str(self.project / "justfile"), "stray-zo"],
-            cwd=self.project,
+            cmd,
+            cwd=cwd or self.project,
             env=env,
             text=True,
             stdout=subprocess.PIPE,
@@ -63,30 +63,11 @@ class StrayZoRecipeTests(unittest.TestCase):
         )
 
     def cargo_calls(self):
-        if not self.calls_file.exists():
-            return []
-        return self.calls_file.read_text(encoding="utf-8").splitlines()
+        return self.calls_file.read_text(encoding="utf-8").splitlines() if self.calls_file.exists() else []
 
-    def test_clean_tree_passes_without_invoking_cargo(self):
-        result = self.run_stray_zo()
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(self.cargo_calls(), [])
-
-    def test_dirty_empty_nested_and_hidden_dot_zo_fail_with_guidance_without_cargo(self):
-        (self.project / "crates" / "runtime" / ".zo").mkdir()
-        (self.project / "crates" / "tools" / ".hidden" / "nested" / ".zo" / "turns").mkdir(parents=True)
-        result = self.run_stray_zo()
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("crates/runtime/.zo", result.stdout)
-        self.assertIn("crates/tools/.hidden/nested/.zo", result.stdout)
-        self.assertNotIn("turns", result.stdout)
-        self.assertIn("ZO_ARTIFACT_STORE", result.stdout)
-        self.assertIn("ZO_TRACE_ROOT", result.stdout)
-        self.assertIn(".gitignore", result.stdout)
-        self.assertEqual(self.cargo_calls(), [])
-
-    def test_skipped_directories_are_ignored_without_cargo(self):
+    def test_clean_and_skipped_directories_pass_without_cargo(self):
         for rel in (
+            "crates/with space/src",
             "crates/zo-ide/target/debug/.zo/turns",
             "crates/ui/node_modules/pkg/.zo",
             "crates/api/.git/hooks/.zo",
@@ -94,21 +75,6 @@ class StrayZoRecipeTests(unittest.TestCase):
             (self.project / rel).mkdir(parents=True)
         result = self.run_stray_zo()
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(self.cargo_calls(), [])
-
-    def test_whitespace_in_paths_works_clean_and_dirty_without_cargo(self):
-        clean_dir = self.project / "crates" / "with space" / "src"
-        clean_dir.mkdir(parents=True)
-        (clean_dir / "lib.rs").write_text("", encoding="utf-8")
-        clean = self.run_stray_zo()
-        self.assertEqual(clean.returncode, 0, clean.stdout)
-        self.assertEqual(self.cargo_calls(), [])
-
-        dirty = self.project / "crates" / "with space" / "nested dir" / ".zo"
-        dirty.mkdir(parents=True)
-        failed = self.run_stray_zo()
-        self.assertNotEqual(failed.returncode, 0, failed.stdout)
-        self.assertIn("crates/with space/nested dir/.zo", failed.stdout)
         self.assertEqual(self.cargo_calls(), [])
 
     def test_symlinks_are_not_followed_and_dot_zo_symlink_is_ignored(self):
@@ -125,14 +91,25 @@ class StrayZoRecipeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(self.cargo_calls(), [])
 
-    def test_find_errors_never_pass_and_do_not_call_cargo(self):
-        bad_find = self.root / "bad-find"
-        bad_find.mkdir()
-        write_program(bad_find, "find", 'echo "find: simulated failure" >&2\nexit 2\n')
-        failing = self.run_stray_zo(path_prefix=[bad_find])
-        self.assertNotEqual(failing.returncode, 0, failing.stdout)
+    def test_dirty_dot_zo_variants_fail_with_guidance_without_cargo(self):
+        (self.project / "crates" / "runtime" / ".zo").mkdir()
+        (self.project / "crates" / "tools" / ".hidden" / "nested" / ".zo" / "turns").mkdir(parents=True)
+        (self.project / "crates" / "with space" / "nested dir" / ".zo").mkdir(parents=True)
+        result = self.run_stray_zo()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        for expected in (
+            "crates/runtime/.zo",
+            "crates/tools/.hidden/nested/.zo",
+            "crates/with space/nested dir/.zo",
+            "ZO_ARTIFACT_STORE",
+            "ZO_TRACE_ROOT",
+            ".gitignore",
+        ):
+            self.assertIn(expected, result.stdout)
+        self.assertNotIn("turns", result.stdout)
         self.assertEqual(self.cargo_calls(), [])
 
+    def test_scan_errors_fail_without_cargo(self):
         if os.name == "posix" and os.geteuid() != 0:
             locked = self.project / "crates" / "locked"
             locked.mkdir()
@@ -149,47 +126,33 @@ class StrayZoRecipeTests(unittest.TestCase):
         self.assertNotEqual(missing.returncode, 0, missing.stdout)
         self.assertEqual(self.cargo_calls(), [])
 
-    def test_fresh_scan_every_run_and_verify_order_preserved(self):
-        first = self.run_stray_zo()
-        self.assertEqual(first.returncode, 0, first.stdout)
+    def test_fresh_scan_standalone_cwd_and_verify_order_preserved(self):
+        outside = self.run_stray_zo(cwd=self.root, working_dir=self.root)
+        self.assertEqual(outside.returncode, 0, outside.stdout)
 
         stray = self.project / "crates" / "runtime" / ".zo"
         stray.mkdir()
-        second = self.run_stray_zo()
-        self.assertNotEqual(second.returncode, 0, second.stdout)
-        self.assertIn("crates/runtime/.zo", second.stdout)
+        dirty = self.run_stray_zo(cwd=self.root)
+        self.assertNotEqual(dirty.returncode, 0, dirty.stdout)
+        self.assertIn("crates/runtime/.zo", dirty.stdout)
 
         shutil.rmtree(stray)
-        third = self.run_stray_zo()
-        self.assertEqual(third.returncode, 0, third.stdout)
+        cleaned = self.run_stray_zo()
+        self.assertEqual(cleaned.returncode, 0, cleaned.stdout)
         self.assertEqual(self.cargo_calls(), [])
 
-        verify_lines = [line for line in ZO_JUSTFILE.read_text(encoding="utf-8").splitlines() if line.startswith("verify:")]
+        verify_lines = [l for l in ZO_JUSTFILE.read_text(encoding="utf-8").splitlines() if l.startswith("verify:")]
         self.assertEqual(verify_lines, ["verify: fmt-check doc clippy test stray-zo win-check-if-available"])
+        self.assertTrue(RUST_GUARD.is_file())
 
     @unittest.skipUnless(os.name == "posix", "uses POSIX sh and PATH isolation")
-    def test_missing_finder_falls_back_to_cargo_and_windows_find_exe_is_bypassed(self):
+    def test_missing_python3_falls_back_to_cargo(self):
         only_sh = self.root / "only-sh"
         only_sh.mkdir()
         (only_sh / "sh").symlink_to("/bin/sh")
         fallback = self.run_stray_zo(isolated_path=str(only_sh))
         self.assertEqual(fallback.returncode, 0, fallback.stdout)
         self.assertEqual(self.cargo_calls(), ["test --workspace --test stray_dot_zo"])
-
-        self.calls_file.unlink()
-        win_sys32 = self.root / "Windows" / "System32"
-        win_sys32.mkdir(parents=True)
-        write_program(win_sys32, "find", 'echo "FIND: Parameter format not correct" >&2\nexit 2\n')
-        write_program(win_sys32, "uname", 'echo "MINGW64_NT-10.0"\n')
-        bypass_clean = self.run_stray_zo(isolated_path=str(win_sys32), path_prefix=[only_sh])
-        self.assertEqual(bypass_clean.returncode, 0, bypass_clean.stdout)
-        self.assertEqual(self.cargo_calls(), [])
-
-        (self.project / "crates" / "runtime" / ".zo").mkdir()
-        bypass_dirty = self.run_stray_zo(isolated_path=str(win_sys32), path_prefix=[only_sh])
-        self.assertNotEqual(bypass_dirty.returncode, 0, bypass_dirty.stdout)
-        self.assertIn("crates/runtime/.zo", bypass_dirty.stdout)
-        self.assertEqual(self.cargo_calls(), [])
 
 
 if __name__ == "__main__":
