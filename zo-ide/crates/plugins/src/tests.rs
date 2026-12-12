@@ -1899,10 +1899,9 @@ fn plugin_registry_read_only_loads_all_sources_without_writes_or_cache_pollution
 }
 
 #[test]
-fn plugin_registry_read_only_validates_bundled_and_rejects_tampered_installed() {
-    let config_home = temp_dir("ro-validate-home");
-    let bundled_root = temp_dir("ro-validate-bundled");
-    let external_source = temp_dir("ro-validate-ext-src");
+fn plugin_registry_read_only_rejects_broken_bundled_manifest() {
+    let config_home = temp_dir("ro-broken-bundled-home");
+    let bundled_root = temp_dir("ro-broken-bundled");
 
     let broken_bundled = bundled_root.join("broken-bundled");
     write_broken_plugin(&broken_bundled, "broken-bundled");
@@ -1916,6 +1915,48 @@ fn plugin_registry_read_only_validates_bundled_and_rejects_tampered_installed() 
         &serde_json::to_string_pretty(&broken_manifest).expect("serialize broken manifest"),
     );
 
+    let mut files_before = walk_files(&config_home);
+    files_before.sort();
+
+    let mut config = PluginManagerConfig::new(&config_home);
+    config.bundled_root = Some(bundled_root.clone());
+    let manager = PluginManager::new(config);
+    let error = manager
+        .plugin_registry_report_read_only()
+        .expect_err("broken bundled manifest must be rejected before building a report");
+    match error {
+        PluginError::ManifestValidation(errors) => {
+            assert!(
+                errors.iter().any(|entry| matches!(
+                    entry,
+                    PluginManifestValidationError::MissingPath { kind, path }
+                        if *kind == "hook" && path.ends_with(Path::new("hooks/missing.sh"))
+                )),
+                "expected missing hook path validation error, got {errors:?}"
+            );
+        }
+        other => panic!("expected manifest validation error, got {other}"),
+    }
+
+    let mut files_after = walk_files(&config_home);
+    files_after.sort();
+    assert_eq!(files_after, files_before);
+    assert!(
+        !config_home.exists(),
+        "read-only discovery must not create or mutate config home"
+    );
+
+    let _ = fs::remove_dir_all(config_home);
+    let _ = fs::remove_dir_all(bundled_root);
+}
+
+#[test]
+fn plugin_registry_read_only_rejects_tampered_installed() {
+    let config_home = temp_dir("ro-tampered-home");
+    let bundled_root = temp_dir("ro-tampered-bundled");
+    let external_source = temp_dir("ro-tampered-ext-src");
+    fs::create_dir_all(&bundled_root).expect("empty bundled root");
+
     write_external_plugin(&external_source, "tampered-ext", "1.0.0");
     let mut installer = PluginManager::new(PluginManagerConfig::new(&config_home));
     let outcome = installer
@@ -1926,6 +1967,7 @@ fn plugin_registry_read_only_validates_bundled_and_rejects_tampered_installed() 
         "#!/bin/sh\necho tampered\n",
     );
 
+    let registry_bytes_before = fs::read(installer.registry_path()).expect("registry bytes");
     let mut files_before = walk_files(&config_home);
     files_before.sort();
 
@@ -1942,14 +1984,15 @@ fn plugin_registry_read_only_validates_bundled_and_rejects_tampered_installed() 
             .any(|failure| matches!(failure.error(), PluginError::IntegrityMismatch(_))),
         "tampered installed plugin must fail integrity check in read-only mode"
     );
-    assert!(
-        report.registry().aggregated_hooks().is_err(),
-        "broken bundled hook path must fail validation in read-only mode"
-    );
 
     let mut files_after = walk_files(&config_home);
     files_after.sort();
     assert_eq!(files_after, files_before);
+    assert_eq!(
+        fs::read(manager.registry_path()).expect("registry bytes after"),
+        registry_bytes_before,
+        "read-only discovery must not rewrite installed.json"
+    );
 
     let _ = fs::remove_dir_all(config_home);
     let _ = fs::remove_dir_all(bundled_root);
