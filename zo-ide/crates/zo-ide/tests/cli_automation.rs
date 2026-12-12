@@ -951,15 +951,41 @@ async fn spawn_cancel_sse_server(
     (address, requests, handle)
 }
 
-fn tool_result_text(block: &Value) -> String {
-    match &block["content"] {
-        Value::String(text) => text.clone(),
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|item| item["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
+fn tool_result_text(block: &Value) -> Result<String, String> {
+    let content = block
+        .get("content")
+        .ok_or_else(|| "tool_result missing content".to_string())?;
+    match content {
+        Value::String(text) => {
+            if text.trim().is_empty() {
+                return Err("tool_result content string is empty".to_string());
+            }
+            Ok(text.clone())
+        }
+        Value::Array(entries) => {
+            if entries.is_empty() {
+                return Err("tool_result content array is empty".to_string());
+            }
+            let mut combined = String::new();
+            for item in entries {
+                let obj = item
+                    .as_object()
+                    .ok_or_else(|| "tool_result content block must be an object".to_string())?;
+                if obj.get("type").and_then(Value::as_str) != Some("text") {
+                    return Err("tool_result content block must have type=\"text\"".to_string());
+                }
+                let part = obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "tool_result text block missing string text".to_string())?;
+                combined.push_str(part);
+            }
+            if combined.trim().is_empty() {
+                return Err("tool_result text content is empty".to_string());
+            }
+            Ok(combined)
+        }
+        _ => Err("tool_result content must be a string or array of text blocks".to_string()),
     }
 }
 
@@ -1000,10 +1026,17 @@ fn validate_interrupted_tool_wire(body: &Value, expected_ids: &[&str]) -> Result
                     if block.get("is_error").and_then(Value::as_bool) != Some(true) {
                         return Err(format!("interrupted tool_result {id:?} must set is_error=true"));
                     }
-                    let text = tool_result_text(block);
+                    let text = tool_result_text(block).map_err(|reason| {
+                        format!("interrupted tool_result {id:?} invalid content: {reason}")
+                    })?;
                     if !text.contains("Interrupted") {
                         return Err(format!(
                             "interrupted tool_result {id:?} missing Interrupted text: {text:?}"
+                        ));
+                    }
+                    if text.contains("held done") {
+                        return Err(format!(
+                            "interrupted tool_result {id:?} leaked cancelled tool output: {text:?}"
                         ));
                     }
                     result_ids.push(id.to_string());
@@ -1233,10 +1266,6 @@ async fn run_persistent_cancel_and_followup_round() {
     validate_interrupted_tool_wire(&second_req, &["toolu_cancel_bash"])
         .unwrap_or_else(|error| panic!("follow-up wire check failed ({error}): {second_req}"));
     assert!(bodies[1].contains("second prompt after cancel"));
-    assert!(
-        !bodies[1].contains("held done"),
-        "cancelled tool output must never reach follow-up request: {second_req}"
-    );
 }
 
 #[cfg(unix)]
@@ -1339,6 +1368,179 @@ fn interrupted_tool_wire_validation_rejects_missing_mismatched_reordered_duplica
         ]
     });
     assert!(validate_interrupted_tool_wire(&non_interrupted, &["toolu_a"]).is_err());
+
+    let valid_command_only = json!({"messages": [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_a", "name": "bash", "input": {"command": "printf 'held done'"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_a", "is_error": true, "content": "[Interrupted: cancelled]"}]}
+    ]});
+    assert!(validate_interrupted_tool_wire(&valid_command_only, &["toolu_a"]).is_ok());
+
+    let leaked_string = json!({"messages": [
+        {"role": "assistant", "content": [tool_use("toolu_a")]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_a", "is_error": true, "content": "[Interrupted: cancelled]\nheld done"}]}
+    ]});
+    assert!(validate_interrupted_tool_wire(&leaked_string, &["toolu_a"]).is_err());
+
+    let leaked_array = json!({"messages": [
+        {"role": "assistant", "content": [tool_use("toolu_a")]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_a", "is_error": true, "content": [{"type": "text", "text": "[Interrupted: cancelled]"}, {"type": "text", "text": "held done"}]}]}
+    ]});
+    assert!(validate_interrupted_tool_wire(&leaked_array, &["toolu_a"]).is_err());
+}
+
+#[test]
+fn interrupted_tool_wire_validation_rejects_split_leaked_output() {
+    let cases = [
+        (
+            "split_held_space_then_done",
+            json!({"messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_a", "name": "bash", "input": {}}]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_a",
+                    "is_error": true,
+                    "content": [
+                        {"type": "text", "text": "[Interrupted: cancelled]\n"},
+                        {"type": "text", "text": "held "},
+                        {"type": "text", "text": "done"}
+                    ]
+                }]}
+            ]}),
+        ),
+        (
+            "split_held_then_space_done_with_command",
+            json!({"messages": [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_a", "name": "bash", "input": {"command": "printf 'held done'"}}]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_a",
+                    "is_error": true,
+                    "content": [
+                        {"type": "text", "text": "[Interrupted: cancelled] held"},
+                        {"type": "text", "text": " done"}
+                    ]
+                }]}
+            ]}),
+        ),
+    ];
+    for (label, body) in cases {
+        assert!(
+            validate_interrupted_tool_wire(&body, &["toolu_a"]).is_err(),
+            "{label} must be rejected: {body}"
+        );
+    }
+}
+
+#[test]
+fn interrupted_tool_wire_validation_accepts_split_interrupted_and_command_input() {
+    let tool_use = || {
+        json!({
+            "type": "tool_use",
+            "id": "toolu_a",
+            "name": "bash",
+            "input": {"command": "printf 'held done'"}
+        })
+    };
+    let cases = [
+        (
+            "split_interrupted_word",
+            json!({"messages": [
+                {"role": "assistant", "content": [tool_use()]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_a",
+                    "is_error": true,
+                    "content": [
+                        {"type": "text", "text": "[Inter"},
+                        {"type": "text", "text": "rupted: cancelled]"}
+                    ]
+                }]}
+            ]}),
+        ),
+        (
+            "string_interrupted_with_held_done_command",
+            json!({"messages": [
+                {"role": "assistant", "content": [tool_use()]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_a",
+                    "is_error": true,
+                    "content": "[Interrupted: cancelled]"
+                }]}
+            ]}),
+        ),
+    ];
+    for (label, body) in cases {
+        assert!(
+            validate_interrupted_tool_wire(&body, &["toolu_a"]).is_ok(),
+            "{label} must be accepted: {body}"
+        );
+    }
+}
+
+#[test]
+fn interrupted_tool_wire_validation_rejects_empty_malformed_and_non_text_result_blocks() {
+    let tool_use = || json!({"type": "tool_use", "id": "toolu_a", "name": "bash", "input": {}});
+    let wrap = |block: Value| {
+        json!({"messages": [
+            {"role": "assistant", "content": [tool_use()]},
+            {"role": "user", "content": [block]}
+        ]})
+    };
+    let make_result = |content: Value| {
+        wrap(json!({
+            "type": "tool_result",
+            "tool_use_id": "toolu_a",
+            "is_error": true,
+            "content": content
+        }))
+    };
+    for (label, body) in [
+        (
+            "missing_content",
+            wrap(json!({"type": "tool_result", "tool_use_id": "toolu_a", "is_error": true})),
+        ),
+        ("empty_string_content", make_result(json!(""))),
+        ("whitespace_string_content", make_result(json!("   "))),
+        ("empty_array_content", make_result(json!([]))),
+        ("empty_text_block_only", make_result(json!([{"type": "text", "text": ""}]))),
+        (
+            "object_content",
+            make_result(json!({"type": "text", "text": "[Interrupted: cancelled]"})),
+        ),
+        (
+            "non_text_block_alongside_text",
+            make_result(json!([
+                {"type": "text", "text": "[Interrupted: cancelled]"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+            ])),
+        ),
+        (
+            "non_text_block_with_text_field",
+            make_result(json!([{"type": "image", "text": "[Interrupted: cancelled]"}])),
+        ),
+        (
+            "missing_block_type",
+            make_result(json!([{"text": "[Interrupted: cancelled]"}])),
+        ),
+        (
+            "text_block_missing_text",
+            make_result(json!([{"type": "text", "text": "[Interrupted: cancelled]"}, {"type": "text"}])),
+        ),
+        (
+            "text_block_non_string_text",
+            make_result(json!([{"type": "text", "text": "[Interrupted: cancelled]"}, {"type": "text", "text": 42}])),
+        ),
+        (
+            "non_object_content_item",
+            make_result(json!([{"type": "text", "text": "[Interrupted: cancelled]"}, "extra"])),
+        ),
+    ] {
+        assert!(
+            validate_interrupted_tool_wire(&body, &["toolu_a"]).is_err(),
+            "{label} must be rejected: {body}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
