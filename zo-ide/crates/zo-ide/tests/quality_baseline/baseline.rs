@@ -22,7 +22,7 @@ fields!(Tokens { r#in: u64, out: u64, cached: u64 });
 fields!(Fields {
     task: String, surface: String, build: Build, protocol: Protocol,
     model: Model, account: Account, host: Host, verified: bool,
-    interventions: u64, elapsed_ms: u64, first_visible_ms: Option<f64>,
+    interventions: Option<u64>, elapsed_ms: u64, first_visible_ms: Option<f64>,
     stream: Stream, tokens: Tokens, cost_usd: Option<f64>,
     rss_peak_mb: Option<f64>, disk_delta_mb: f64,
     lane: Lane, seed: u64, repeat: u64, reason: Option<String>
@@ -59,7 +59,7 @@ impl Fields {
             model: Model { requested: "claude-sonnet-4-6".into(), effective: "claude-sonnet-4-6".into(), effort: None },
             account: Account { provider: "scripted-anthropic".into(), label: "hermetic".into() },
             host: Host { os: std::env::consts::OS.into(), cpu: std::env::consts::ARCH.into(), mem: None },
-            verified: false, interventions: 0, elapsed_ms: 0, first_visible_ms: None,
+            verified: false, interventions: None, elapsed_ms: 0, first_visible_ms: None,
             stream: Stream { queue_max: None, paint_p95_ms: None }, tokens: Tokens { r#in: 0, out: 0, cached: 0 },
             cost_usd: Some(0.0), rss_peak_mb: None, disk_delta_mb: 0.0,
             lane: Lane::Deterministic, seed: table().limits.seed, repeat, reason: None,
@@ -94,7 +94,16 @@ pub fn schema_contract() {
     }
     let names: BTreeSet<_> = value.as_object().unwrap().keys().cloned().collect();
     assert_eq!(names, table().fields.into_iter().collect());
+    assert!(value.get("interventions").is_some_and(Value::is_null));
     validate(&value.to_string()).unwrap();
+    let mut observed_zero = value.clone(); observed_zero["interventions"] = json!(0);
+    validate(&observed_zero.to_string()).unwrap();
+    let mut missing_interventions = value.clone(); missing_interventions.as_object_mut().unwrap().remove("interventions");
+    assert!(validate(&missing_interventions.to_string()).is_err());
+    for bad in [json!("0"), json!(-1), json!(1.5), json!(false)] {
+        let mut bad_row = value.clone(); bad_row["interventions"] = bad;
+        assert!(validate(&bad_row.to_string()).is_err());
+    }
     let mut extra = value.clone(); extra["account"]["token"] = json!("unexpected");
     assert!(validate(&extra.to_string()).is_err());
     for secret in ["sk-live-canary", "Bearer canary", "session_cookie", "ghp_canary", "access_token", "xoxb-canary"] {

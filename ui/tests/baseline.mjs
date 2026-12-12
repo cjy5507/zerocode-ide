@@ -5,7 +5,7 @@ import { resolve, join } from "node:path";
 import { BOOT, chromium, standBackend, createWindowServer } from "./window-boot.mjs";
 import { browserEvidence, validResult, run } from "../../fixtures/quality-baseline/window-tools.mjs";
 import { paneProbe } from "./baseline-probes.mjs";
-import { BASE, table, options, newOutput, build, zo, execute, report } from "../../fixtures/quality-baseline/runner.mjs";
+import { BASE, table, options, newOutput, build, zo, execute, hasAcceptedInterventions, report } from "../../fixtures/quality-baseline/runner.mjs";
 
 async function diskBytes(path) {
   const info = await stat(path);
@@ -139,6 +139,6 @@ if (process.argv[2] === "--restore") {
   await writeFile(join(output, "runs.jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
   if (binary) await execute(binary, ["record_schema_is_closed_and_secret_free", "--test-threads=1"], { BASELINE_VALIDATE: join(output, "runs.jsonl") });
   await report(output);
-  assert(rows.every(row => row.verified && row.interventions === 0), "window judge failed");
+  assert(rows.every(row => row.verified === true && hasAcceptedInterventions(row)), "window judge failed");
   console.log(`PASS window baseline: ${output}`);
 }
