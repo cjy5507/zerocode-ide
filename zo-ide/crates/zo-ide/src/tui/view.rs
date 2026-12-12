@@ -982,6 +982,15 @@ impl PickerRow {
 /// ""
 /// "  Press enter to confirm or esc to go back"      dim
 /// ```
+/// Structured parts of a [`Picker::note`] line whose `effort` segment is
+/// rendered in rainbow colors when color output is enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerNoteEffort {
+    pub prefix: String,
+    pub effort: String,
+    pub suffix: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Picker {
     pub title: String,
@@ -991,6 +1000,7 @@ pub struct Picker {
     /// (`ESC[1mESC[38;5;6;49m`, resume-picker 캡처 29.19s의 1행).
     pub title_style: Style,
     pub note: String,
+    pub note_effort: Option<PickerNoteEffort>,
     pub rows: Vec<PickerRow>,
     pub selected: usize,
     pub footer: String,
@@ -1061,7 +1071,19 @@ impl Picker {
             ])
             .truncated(width),
         );
-        if !self.note.is_empty() {
+        if let Some(note_effort) = self
+            .note_effort
+            .as_ref()
+            .filter(|_| !crate::render::colour_off())
+        {
+            let mut spans = vec![Span::raw("  "), Span::dim(note_effort.prefix.clone())];
+            spans.extend(rainbow_effort_spans(
+                &note_effort.effort,
+                current_ground_is_light(),
+            ));
+            spans.push(Span::dim(note_effort.suffix.clone()));
+            out.push(Line::new(spans).truncated(width));
+        } else if !self.note.is_empty() {
             out.push(
                 Line::new(vec![Span::raw("  "), Span::dim(self.note.clone())]).truncated(width),
             );
@@ -1959,58 +1981,27 @@ const FOOTER_MARK_GAP: &str = "   ";
 const SMART_EFFORT_ARROW: &str = " → ";
 
 /// Formats the footer's live smart-effort label (`smart → <active>`).
-/// Paired with [`split_smart_active_effort`] so production formatting and
-/// rainbow span splitting share one definition.
 #[must_use]
 pub(crate) fn format_smart_active_effort(base: &str, active: &str) -> String {
     format!("{base}{SMART_EFFORT_ARROW}{active}")
 }
 
-fn split_smart_active_effort(label: &str) -> (Option<&str>, &str) {
-    let smart = crate::effort::Effort::Smart.canonical();
-    if let Some(after_smart) = label.strip_prefix(smart) {
-        if let Some(active) = after_smart.strip_prefix(SMART_EFFORT_ARROW) {
-            let prefix_len = smart.len() + SMART_EFFORT_ARROW.len();
-            return (Some(&label[..prefix_len]), active);
-        }
-    }
-    (None, label)
-}
-
 /// Renders an effort label (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`,
-/// `smart`, or `smart → xhigh`) as smooth Devin-style rainbow `Span`s while
-/// keeping exact plain text and display width. A live smart prefix and a
-/// [`super::fast::FOOTER_TOKEN`] suffix (or standalone fast token) stay subtle
-/// (`dim`) so the active effort pops.
+/// `smart`, or `auto`) as smooth Devin-style rainbow `Span`s while keeping
+/// exact plain text and display width.
 #[must_use]
 pub(crate) fn rainbow_effort_spans(label: &str, light_theme: bool) -> Vec<Span> {
     if label.is_empty() {
         return Vec::new();
     }
-    let mut spans = Vec::new();
-    let (smart_prefix, rest) = split_smart_active_effort(label);
-    if let Some(prefix) = smart_prefix {
-        spans.push(Span::dim(prefix));
-    }
-    let fast_token = super::fast::FOOTER_TOKEN;
-    if rest == fast_token {
-        spans.push(Span::dim(fast_token));
-        return spans;
-    }
-    let (core, fast_suffix) = match rest
-        .strip_suffix(fast_token)
-        .and_then(|before| before.strip_suffix(' '))
-    {
-        Some(core) if !core.is_empty() => (core, true),
-        _ => (rest, false),
-    };
+    let mut spans: Vec<Span> = Vec::new();
     let ground = super::ground::current();
-    let visible_total = core
+    let visible_total = label
         .chars()
         .filter(|ch| !ch.is_whitespace() && super::ansi::char_width(*ch) > 0)
         .count();
     let mut visible_index = 0usize;
-    for ch in core.chars() {
+    for ch in label.chars() {
         if super::ansi::char_width(ch) == 0 {
             if let Some(last) = spans.last_mut() {
                 last.text.push(ch);
@@ -2030,13 +2021,10 @@ pub(crate) fn rainbow_effort_spans(label: &str, light_theme: bool) -> Vec<Span> 
         spans.push(Span::new(ch.to_string(), Style::new().fg(fg)));
         visible_index += 1;
     }
-    if fast_suffix {
-        spans.push(Span::dim(format!(" {fast_token}")));
-    }
     spans
 }
 
-fn footer_is_light() -> bool {
+fn current_ground_is_light() -> bool {
     let ground = super::ground::current();
     match ground {
         Ground::Measured(_) | Ground::Lightness { .. } => ground.is_light(),
@@ -2066,28 +2054,16 @@ pub fn footer(
     );
     let mut spans = vec![Span::raw("  ")];
     spans.extend(permission_badge(permission));
-    let effort_spans = |label: &str| -> Vec<Span> {
-        if crate::render::colour_off() {
-            vec![Span::new(label.to_string(), model_style)]
-        } else {
-            rainbow_effort_spans(label, footer_is_light())
-        }
-    };
     // The composer's tier glyph stands beside the effort it means, so `◆`
     // reads as `◆ smart` wherever it appears.
     match effort_mark.filter(|_| !effort.is_empty()) {
         Some(mark) => {
             spans.push(Span::new(format!("{model} "), model_style));
             spans.push(mark);
-            spans.push(Span::raw(" "));
-            spans.extend(effort_spans(effort));
+            spans.push(Span::new(format!(" {effort}"), model_style));
         }
         None if effort.is_empty() => spans.push(Span::new(model.to_string(), model_style)),
-        None => {
-            spans.push(Span::new(model.to_string(), model_style));
-            spans.push(Span::raw(" "));
-            spans.extend(effort_spans(effort));
-        }
+        None => spans.push(Span::new(format!("{model} {effort}"), model_style)),
     }
     // A swap on the wire names itself right after the model it put there —
     // one warn-tinted word, so a reply another model wrote is never read as
@@ -3978,6 +3954,7 @@ mod tests {
             title: "Choose".to_string(),
             title_style: Style::new().bold(),
             note: String::new(),
+            note_effort: None,
             rows: (1..=4)
                 .map(|index| PickerRow {
                     label: format!("choice {index}"),
@@ -4078,6 +4055,7 @@ mod tests {
             title: "Choose".to_string(),
             title_style: Style::new().bold(),
             note: "Many choices".to_string(),
+            note_effort: None,
             rows: (1..=6)
                 .map(|index| PickerRow {
                     label: format!("choice {index}"),
@@ -4157,6 +4135,7 @@ mod tests {
             title: "Choose".to_string(),
             title_style: Style::new().bold(),
             note: "Many choices".to_string(),
+            note_effort: None,
             rows: (1..=31)
                 .map(|index| PickerRow {
                     label: format!("choice {index}"),
@@ -4782,7 +4761,7 @@ mod card_tests {
 /// an amber `▲ Full Access` first, and the composer's own `◆` beside `smart`.
 #[cfg(test)]
 mod footer_mark_tests {
-    use super::{footer, format_smart_active_effort, rainbow_effort_spans};
+    use super::{footer, rainbow_effort_spans, Picker, PickerNoteEffort, PickerRow};
     use crate::tui::composer::EffortTier;
     use crate::tui::palette;
 
@@ -4844,9 +4823,7 @@ mod footer_mark_tests {
                 "max",
                 "ultra",
                 "smart",
-                "smart → xhigh",
-                "smart → max fast",
-                "medium fast",
+                "auto",
                 "",
             ] {
                 let spans = rainbow_effort_spans(label, light);
@@ -4867,7 +4844,7 @@ mod footer_mark_tests {
         use crate::tui::ansi::Color;
 
         for light in [false, true] {
-            for label in ["low", "medium", "high", "xhigh", "max", "ultra", "smart", "smart → xhigh"] {
+            for label in ["low", "medium", "high", "xhigh", "max", "ultra", "smart", "auto"] {
                 let spans = rainbow_effort_spans(label, light);
                 let colors: BTreeSet<(u8, u8, u8)> = spans
                     .iter()
@@ -4882,11 +4859,6 @@ mod footer_mark_tests {
                 );
             }
         }
-
-        let smart_arrow = rainbow_effort_spans("smart → xhigh", false);
-        assert_eq!(smart_arrow[0].text, "smart → ");
-        assert!(smart_arrow[0].style.dim);
-        assert_eq!(smart_arrow[0].style.fg, None);
     }
 
     #[test]
@@ -4927,29 +4899,10 @@ mod footer_mark_tests {
     }
 
     #[test]
-    fn footer_renders_smart_arrow_xhigh_with_plain_parity_and_rainbow_active_tier() {
-        use std::collections::BTreeSet;
-        use crate::tui::ansi::Color;
-
-        let smart_label = format_smart_active_effort(crate::effort::Effort::Smart.canonical(), "xhigh");
-        let smart_fast_label = crate::tui::fast::display_effort(&smart_label, true);
-        let smart_fast_spans = rainbow_effort_spans(&smart_fast_label, false);
-        assert_eq!(
-            smart_fast_spans.iter().map(|s| s.text.as_str()).collect::<String>(),
-            smart_fast_label
-        );
-        assert!(smart_fast_spans.first().expect("prefix").style.dim);
-        assert!(smart_fast_spans.last().expect("fast suffix").style.dim);
-
-        let lone_fast = crate::tui::fast::display_effort("", true);
-        let lone_fast_spans = rainbow_effort_spans(&lone_fast, false);
-        assert_eq!(lone_fast_spans.len(), 1);
-        assert_eq!(lone_fast_spans[0].text, crate::tui::fast::FOOTER_TOKEN);
-        assert!(lone_fast_spans[0].style.dim, "standalone fast token must stay dim");
-
+    fn footer_keeps_plain_model_style_without_rainbow_rgb() {
         let line = footer(
             "example-model",
-            &smart_label,
+            "smart → xhigh",
             None,
             "/tmp",
             80,
@@ -4962,18 +4915,89 @@ mod footer_mark_tests {
             Some(EffortTier::Smart.caret_span()),
         );
         assert_eq!(line.plain(), "  example-model ◆ smart → xhigh · /tmp");
-        assert_eq!(line.width(), "  example-model ◆ smart → xhigh · /tmp".chars().count());
-        if !crate::render::colour_off() {
-            let colors: BTreeSet<(u8, u8, u8)> = line
+        let model_span = line
+            .spans
+            .iter()
+            .find(|span| span.text == "example-model ")
+            .expect("model span");
+        let effort_span = line
+            .spans
+            .iter()
+            .find(|span| span.text == " smart → xhigh")
+            .expect("effort span");
+        assert_eq!(effort_span.style, model_span.style);
+
+        let plain_line = footer(
+            "example-model",
+            "high",
+            None,
+            "/tmp",
+            80,
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(plain_line.plain(), "  example-model high · /tmp");
+        assert!(
+            plain_line
                 .spans
                 .iter()
-                .filter(|span| span.text.len() == 1 && "xhig".contains(&span.text))
+                .any(|span| span.text == "example-model high" && span.style == model_span.style),
+            "expected combined model + effort span in model_style: {:?}",
+            plain_line.spans
+        );
+    }
+
+    #[test]
+    fn picker_renders_note_effort_with_rainbow_rgb_and_preserves_plain_text() {
+        use std::collections::BTreeSet;
+        use crate::tui::ansi::{Color, Style};
+
+        let prefix = "/ type to search   ·   ‹ ".to_string();
+        let effort = "smart".to_string();
+        let suffix = " ›".to_string();
+        let picker = Picker {
+            title: "Lead".to_string(),
+            title_style: Style::new().bold(),
+            note: format!("{prefix}{effort}{suffix}"),
+            note_effort: Some(PickerNoteEffort {
+                prefix: prefix.clone(),
+                effort,
+                suffix: suffix.clone(),
+            }),
+            rows: vec![PickerRow {
+                label: "example-model".to_string(),
+                ..PickerRow::default()
+            }],
+            selected: 0,
+            footer: "Enter apply".to_string(),
+            preview: Vec::new(),
+            highlight_selected_row: false,
+        };
+        let lines = picker.lines(80, 20);
+        let note_line = &lines[3];
+        assert_eq!(note_line.plain(), "  / type to search   ·   ‹ smart ›");
+        if !crate::render::colour_off() {
+            assert_eq!(note_line.spans[1].text, prefix);
+            assert!(note_line.spans[1].style.dim);
+            let last = note_line.spans.last().expect("suffix span");
+            assert_eq!(last.text, suffix);
+            assert!(last.style.dim);
+            let colors: BTreeSet<(u8, u8, u8)> = note_line.spans[2..note_line.spans.len() - 1]
+                .iter()
                 .filter_map(|span| match span.style.fg {
                     Some(Color::Rgb(r, g, b)) => Some((r, g, b)),
                     _ => None,
                 })
                 .collect();
-            assert!(colors.len() >= 3, "expected rainbow colors on xhigh, got {colors:?}");
+            assert!(
+                colors.len() >= 3,
+                "expected rainbow colors on picker effort, got {colors:?}"
+            );
         }
     }
 }

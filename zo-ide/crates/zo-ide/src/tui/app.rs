@@ -4553,6 +4553,7 @@ impl Ui {
                 // Codex has no subtitle on this screen; retaining the empty
                 // note keeps the title/row spacing byte-compatible.
                 note: String::new(),
+                note_effort: None,
                 rows,
                 selected,
                 footer: PICKER_FOOTER.to_string(),
@@ -4611,6 +4612,7 @@ impl Ui {
                 title: super::strings::THEME_PICKER_TITLE.to_string(),
                 title_style: Style::new().bold(),
                 note: super::strings::theme_picker_note("", entries.len(), entries.len()),
+                note_effort: None,
                 rows,
                 selected,
                 footer: PICKER_FOOTER.to_string(),

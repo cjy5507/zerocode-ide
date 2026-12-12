@@ -960,10 +960,9 @@ fn the_r8_fast_footer_token_matches_codex_0150() {
     let mut rendered = String::new();
     write_spans(&line, &mut rendered);
     assert!(
-        rendered.contains("\u{1b}[38;2;246;226;183;49mgpt-5.4"),
-        "footer model was {rendered:?}"
+        rendered.contains("\u{1b}[38;2;246;226;183;49mgpt-5.4 medium fast"),
+        "footer was {rendered:?}"
     );
-    assert!(rendered.contains("fast"), "footer fast token was {rendered:?}");
 }
 
 #[test]
@@ -984,6 +983,7 @@ fn the_r8_permissions_picker_matches_codex_preset_copy() {
         title: permissions::TITLE.to_string(),
         title_style: Style::new().bold(),
         note: String::new(),
+        note_effort: None,
         rows: choices
             .iter()
             .map(|choice| PickerRow {

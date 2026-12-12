@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use super::ansi::{Line, Span, Style};
 use super::models::IndexedChoice;
-use super::view::{Picker, PickerRow};
+use super::view::{Picker, PickerNoteEffort, PickerRow};
 use crate::effort::Effort;
 use crate::session::model_setup::{ModelSetup, SelectionScope};
 
@@ -95,6 +95,7 @@ impl ModelMenu {
                 title: String::new(),
                 title_style: Style::new().bold(),
                 note: String::new(),
+                note_effort: None,
                 rows: Vec::new(),
                 selected: 0,
                 footer: String::new(),
@@ -341,7 +342,14 @@ impl ModelMenu {
         } else {
             self.query.as_str()
         };
-        self.view.note = format!("/ {filter}   ·   ‹ {effort} ›");
+        let prefix = format!("/ {filter}   ·   ‹ ");
+        let suffix = " ›".to_owned();
+        self.view.note = format!("{prefix}{effort}{suffix}");
+        self.view.note_effort = Some(PickerNoteEffort {
+            prefix,
+            effort: effort.to_owned(),
+            suffix,
+        });
         self.view.preview.clear();
         if self.width < 80 && self.details {
             self.view
@@ -350,6 +358,7 @@ impl ModelMenu {
         }
         let Some(row) = self.selected() else {
             self.view.note = format!("/ {}   ·   No matches", self.query);
+            self.view.note_effort = None;
             return;
         };
         if row == Row::Off {
@@ -937,5 +946,31 @@ mod tests {
         let m = menu(true).waiting_for(vec!["anthropic"]);
         assert!(m.view.title.ends_with("anthropic"), "{}", m.view.title);
         assert!(!menu(true).view.title.contains("anthropic"));
+    }
+
+    #[test]
+    fn note_effort_tracks_active_effort_and_clears_on_no_matches() {
+        let mut m = menu(true);
+        let initial = m.view.note_effort.as_ref().expect("initial note_effort");
+        assert_eq!(initial.prefix, "/ type to search   ·   ‹ ");
+        assert_eq!(initial.effort, "high");
+        assert_eq!(initial.suffix, " ›");
+
+        for expected in ["xhigh", "max", "ultra", "smart"] {
+            let _ = press(&mut m, KeyCode::Right);
+            assert_eq!(
+                m.view.note_effort.as_ref().map(|note| note.effort.as_str()),
+                Some(expected)
+            );
+        }
+        let _ = press(&mut m, KeyCode::Left);
+        assert_eq!(
+            m.view.note_effort.as_ref().map(|note| note.effort.as_str()),
+            Some("ultra")
+        );
+
+        type_query(&mut m, "no-such-model");
+        assert_eq!(m.view.note, "/ no-such-model   ·   No matches");
+        assert_eq!(m.view.note_effort, None);
     }
 }
