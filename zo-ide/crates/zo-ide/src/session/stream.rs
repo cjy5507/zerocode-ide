@@ -182,7 +182,7 @@ pub(crate) mod tests {
 
     use super::{classify_stream_outcome, drive_render_stream_with, TurnAborted, TurnVerdict};
 
-    struct UnusedSyncClient;
+    pub(in crate::session) struct UnusedSyncClient;
 
     impl ApiClient for UnusedSyncClient {
         fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
@@ -211,7 +211,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn test_runtime(
+    pub(in crate::session) fn test_runtime(
         cwd: &std::path::Path,
         signal: &HookAbortSignal,
     ) -> (
