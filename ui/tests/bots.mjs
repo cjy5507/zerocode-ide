@@ -2864,6 +2864,35 @@ async function checkDelegation(page, baseUrl) {
     expect(await card(11) === null && (await page.locator('#transcript-items .bots-msg[data-seq="11"] .bots-bubble').textContent()).includes("나누기 전에 먼저 이야기해 봐요."), "delegation: a plan with no lines to read is shown as the chair's words");
   }, scene);
 
+  const nextCases = [
+    ["flat bullets", "NEXT:\n- 일\n- 이\n- 삼", ["일", "이", "삼"]],
+    ["repeated plain lines", "NEXT:\n확인\n저장\n확인", ["확인", "저장", "확인"]],
+    ["indented bullets", "NEXT:\n  - 일\n  - 이\n  - 삼", ["일", "이", "삼"]],
+    ["indented bullets with children", "NEXT:\n\n  - 일\n    - 하위\n      설명\n\n    이어서\n  - 이\n  - 이",
+      ["일\n    - 하위\n      설명\n\n    이어서", "이", "이"]],
+    ["indented numbers", "NEXT:\n    1. 일\n       1) 하위\n          설명\n    2. 이\n    3. 삼",
+      ["일\n       1) 하위\n          설명", "이", "삼"]],
+    ["nested bullets", "NEXT:\n- 일\n  - 하위\n    - 세부\n- 이", ["일\n  - 하위\n    - 세부", "이"]],
+    ["inline first marker", "NEXT:  - 일\n  - 하위\n- 이", ["일\n  - 하위", "이"]],
+  ];
+  for (const [kind, label, query, replyTo] of [
+    ["delegation_result", "RESULT", scene, 7],
+    ["discussion_conclusion", "CONCLUSION", "&discussion", 1],
+  ]) {
+    for (const [name, next, expected] of nextCases) {
+      await stageB2Case(page, baseUrl, `IDE handoff: ${kind} ${name}`, async () => {
+        await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+        const message = bot(9, "bot-research", kind, `${label}: 결정\n${next}`, replyTo);
+        await tell({ kind: "peer_reply", bot_id: message.sender_id, channel_id: "ch-main", mood: "responded", message });
+        await page.locator('#transcript-items .bots-msg[data-seq="9"] .bots-btn-ide-handoff').click();
+        await page.waitForFunction(() => window.__TEST_STATE__.handoffCalls?.length === 1);
+        const first = await page.evaluate(() => window.__TEST_STATE__.handoffCalls[0]);
+        assert(first.source_seq === 9 && JSON.stringify(first.next_items) === JSON.stringify(expected),
+          `expected ${JSON.stringify(expected)}, got ${JSON.stringify(first.next_items)} from message ${first.source_seq}`);
+      }, query);
+    }
+  }
+
   await stageB2Case(page, baseUrl, "IDE handoff keeps the whole card, not just the memory proposal", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
     const steps = ["시안 확인\n   첫 화면에서", "시안 확인\n   설정에서", "초안 저장", "검수 요청", "초안 저장", "승인 요청", "공개하기"];
@@ -5515,6 +5544,23 @@ async function checkBotsV3Phase1(page, baseUrl) {
 
 async function checkBotsV3Phase2(page, baseUrl) {
   const frames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+  await stageB2Case(page, baseUrl, "IDE handoff: a new send clears only the previous request in this room", async () => {
+    const notice = page.locator("#last-compile-info");
+    await page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-ide-handoff').click();
+    await notice.filter({ hasText: "IDE" }).waitFor();
+    await page.locator("#composer-input").fill("다음 질문");
+    assert((await notice.textContent()).includes("IDE"), "typing must not clear the IDE request");
+    await notice.evaluate((node) => {
+      node.append("다른 알림");
+      window.__TEST_STATE__.sendStreamOnly = true;
+    });
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
+    const duringSend = await notice.textContent();
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    assert(duringSend === "다른 알림", `only the unrelated notice should remain during the send: ${duringSend}`);
+  }, "&v3-phase1");
 
   await stageB2Case(page, baseUrl, "IDE handoff reports refusal and keeps notices in their own room", async () => {
     const send = page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-ide-handoff');
