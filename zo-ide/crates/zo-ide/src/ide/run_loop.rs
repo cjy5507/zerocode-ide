@@ -1282,7 +1282,7 @@ impl TurnLoopHooks for LiveTurnHooks<'_, '_> {
 enum TurnEvent<R> {
     TurnDone(Box<R>),
     Interrupt,
-    Block(Box<RenderBlock>),
+    Block(RenderBlock),
     IdeAnswer(events::Answer),
     IdeCommand(Command),
     Input(Option<InputEvent>),
@@ -1306,7 +1306,7 @@ where
         biased;
         result = turn => TurnEvent::TurnDone(Box::new(result)),
         () = ctrl_c => TurnEvent::Interrupt,
-        Some(block) = block_rx.recv() => TurnEvent::Block(Box::new(block)),
+        Some(block) = block_rx.recv() => TurnEvent::Block(block),
         Some(answer) = events::wait_answer(ide, waiting) => TurnEvent::IdeAnswer(answer),
         command = events::next_command(ide) => TurnEvent::IdeCommand(command),
         event = input_rx.recv(), if input_open => TurnEvent::Input(event),
@@ -1598,7 +1598,7 @@ async fn run_one_turn<W: Write>(
                     last_assistant: &mut last_assistant,
                 };
                 match handle_turn_block(
-                    *block,
+                    block,
                     input_rx,
                     &mut state,
                     policy,
@@ -3157,7 +3157,7 @@ mod tests {
         {
             super::TurnEvent::Block(block) => {
                 assert!(super::handle_turn_block(
-                    *block,
+                    block,
                     input_rx,
                     state,
                     policy,
