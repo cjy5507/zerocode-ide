@@ -44397,14 +44397,18 @@ mod live_account_switch_tests {
 
     #[test]
     fn codex_live_switch_checks_codex_home_match() {
-        let system_home = PathBuf::from("/Users/dev/.codex");
-        let runtime_home = PathBuf::from("/Users/dev/zerocode/codex/runtime");
+        let root = tempfile::tempdir().expect("temp codex root");
+        let system_home = root.path().join(".codex");
+        let runtime_home = root.path().join("zerocode").join("codex").join("runtime");
         let session_id = "019a1111-2222-7333-8444-555566667777";
         let codex_session = |home: &Path| ProviderSession {
             key: SessionKey::SessionId,
             id: session_id.to_string(),
             transcript_path: Some(
-                home.join("sessions/2026/12/11")
+                home.join("sessions")
+                    .join("2026")
+                    .join("12")
+                    .join("11")
                     .join(format!("rollout-2026-12-11T10-00-00-{session_id}.jsonl"))
                     .to_string_lossy()
                     .into_owned(),
