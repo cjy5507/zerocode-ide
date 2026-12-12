@@ -1277,6 +1277,111 @@ async fn e2e_a_notice_wakes_an_idle_root_and_leaves_the_draft() {
     let _ = run.finish();
 }
 
+/// Hitting the verification-treadmill stop in an interactive session ends only
+/// that turn: a later window notice and a later user turn on the same PTY still
+/// run and reach the provider with their own inputs and origins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
+    const FIRST_PROMPT: &str = "run the workflow verification loop";
+    const FOLLOWUP: &str = "fresh user turn after verification treadmill";
+    const TREADMILL_ENDED: &str = "turn ended: runtime budget exhausted: VerificationTreadmill";
+    const AFTER_TREADMILL_ANSWER: &str = "Recovered after verification treadmill.";
+
+    let layout = Layout::new();
+    layout.model_led();
+    let calls: Vec<(&str, serde_json::Value)> = (1..=5)
+        .map(|round| {
+            (
+                "WorkflowValidate",
+                serde_json::json!({
+                    "name": format!("treadmill-round-{round}"),
+                    "description": "preview only",
+                    "mode": "phases",
+                    "budget": { "max_agents": 5 },
+                    "isolation": "none",
+                    "apply": "none",
+                    "phases": [
+                        { "id": "p", "prompt": "do it" },
+                        { "id": "review", "over": "p", "prompt": "review {item}", "schema": { "type": "object" } }
+                    ]
+                }),
+            )
+        })
+        .collect();
+    let service = ScriptedAnthropicService::tool_calls(&calls, AFTER_TREADMILL_ANSWER)
+        .await
+        .expect("start provider");
+    let address = layout.root.path().join("treadmill-notice.addr");
+    let address_text = address.to_string_lossy().into_owned();
+    let mut run = PtyRun::spawn_with_env(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &interactive_args(),
+        &[
+            ("ZO_EVENTS_ADDR_FILE", address_text.as_str()),
+            ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN),
+            ("ZO_VERIFY_TREADMILL_ROUNDS", "1"),
+        ],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+
+    let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
+    let info = client.call(method::INFO, serde_json::json!({})).await.expect("session.info");
+    let session = info["id"].as_str().expect("the channel names its session").to_string();
+    let (frames, watcher) = watch_frames(&address, &session).await;
+
+    run.send(format!("{FIRST_PROMPT}\r").as_bytes()).expect("send first prompt");
+    wait_for_turn_ends(&frames, 1).await;
+    run.wait_for_history_row(TREADMILL_ENDED, TEST_TIMEOUT);
+    let requests_after_treadmill = service.request_bodies().await.len();
+    assert_eq!(requests_after_treadmill, calls.len(), "treadmill must stop after five rounds");
+
+    let queued = client
+        .call(method::STEER, serde_json::json!({"id": session, "kind": "notice", "text": NOTICE_POINTER}))
+        .await
+        .expect("an idle root after verification treadmill takes a notice");
+    assert!(queued["turn_id"].is_null(), "{queued}");
+    assert_eq!(queued["receipt"], "queued", "{queued}");
+    assert_eq!(queued["merged"], 0, "{queued}");
+    wait_for_turn_ends(&frames, 2).await;
+
+    run.send(format!("{FOLLOWUP}\r").as_bytes()).expect("send follow-up user input");
+    wait_for_turn_ends(&frames, 3).await;
+
+    let bodies = service.request_bodies().await;
+    let post_treadmill = &bodies[requests_after_treadmill..];
+    assert_eq!(post_treadmill.len(), 2, "expected notice and user provider requests: {post_treadmill:?}");
+    let last_user_text_contains = |body: &serde_json::Value, needle: &str| {
+        user_texts(body).last().is_some_and(|blocks| blocks.iter().any(|text| text.contains(needle)))
+    };
+    let notice_body = parse_body(&post_treadmill[0]);
+    assert!(last_user_text_contains(&notice_body, NOTICE_POINTER), "notice request body: {notice_body}");
+    assert!(!user_text_contains(&notice_body, FOLLOWUP), "notice request carried follow-up: {notice_body}");
+    let followup_body = parse_body(&post_treadmill[1]);
+    assert!(last_user_text_contains(&followup_body, FOLLOWUP), "follow-up request body: {followup_body}");
+    assert!(!last_user_text_contains(&followup_body, NOTICE_POINTER), "follow-up latest user was notice: {followup_body}");
+
+    assert_eq!(turn_starts(&frames), vec![None, Some("notice".to_string()), None], "turn origins");
+    let records = user_records(&layout.sessions);
+    let origin_of = |words: &str| {
+        records
+            .iter()
+            .find(|(said, _)| said.contains(words))
+            .unwrap_or_else(|| panic!("no user record holds {words:?}: {records:?}"))
+            .1
+            .clone()
+    };
+    assert_eq!(origin_of(FIRST_PROMPT), None, "{records:?}");
+    assert_eq!(origin_of(NOTICE_POINTER), Some("notice".to_string()), "{records:?}");
+    assert_eq!(origin_of(FOLLOWUP), None, "{records:?}");
+    watcher.abort();
+    let _ = run.finish();
+}
+
 /// The plain front-end takes a notice between turns too (t-75726): the turn
 /// runs, its words show once, as the window's line and not as a prompt of
 /// the person's, and its record says `notice`.
