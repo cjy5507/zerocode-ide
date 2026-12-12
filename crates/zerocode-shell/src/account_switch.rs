@@ -428,7 +428,8 @@ pub(crate) fn blocked_ide_worker_accounts(
 }
 
 /// Rotates the shared runtime home to an opt-in backup account (or back to the
-/// primary after cooldown) for a Bot turn under [`SWITCH_LINE`], refusing if
+/// primary after cooldown) for a Bot turn under [`SWITCH_LINE`] (a Codex move
+/// also under the Codex switch line, see `select_codex_for_bot`), refusing if
 /// an active IDE worker for that provider holds the home.
 pub(crate) fn failover_for_bot(
     state: &AppState,
@@ -482,11 +483,19 @@ pub(crate) fn failover_for_bot(
 }
 
 /// Points the shared Codex runtime home at `to_account` for a bot's failover.
+///
+/// The settings picker and the Codex auto-switch write the same account
+/// store and runtime home under the Codex switch line, not [`SWITCH_LINE`];
+/// standing in it too keeps their read-back and write from interleaving with
+/// this one. A `try_lock`, as everywhere on this road: a switch in flight
+/// refuses rather than waits.
 fn select_codex_for_bot(
     config_root: &Path,
     local_data_root: &Path,
     to_account: &str,
 ) -> Result<(), String> {
+    let _codex_line = crate::usage_runtime::try_lock_codex_switch_line()
+        .ok_or_else(|| "account_switch_in_flight".to_string())?;
     codex_accounts::select_account(config_root, local_data_root, Some(to_account)).map(|_| ())
 }
 
