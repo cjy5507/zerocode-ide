@@ -251,6 +251,10 @@ pub(crate) mod tests {
             error: &'static str,
         },
         EmitAndComplete(&'static [&'static str]),
+        EmitAndFail {
+            chunks: &'static [&'static str],
+            error: &'static str,
+        },
         HangUntilDropped,
     }
 
@@ -292,6 +296,18 @@ pub(crate) mod tests {
                         events.push(AssistantEvent::MessageStop);
                         Ok(events)
                     }
+                    ScriptedBehavior::EmitAndFail { chunks, error } => {
+                        for chunk in *chunks {
+                            let _ = render_tx
+                                .send(RenderBlock::TextDelta {
+                                    id: text_block_id,
+                                    text: (*chunk).to_string(),
+                                    done: false,
+                                })
+                                .await;
+                        }
+                        Err(RuntimeError::new(*error))
+                    }
                     ScriptedBehavior::HangUntilDropped => {
                         let _ = render_tx
                             .send(RenderBlock::TextDelta {
@@ -308,6 +324,25 @@ pub(crate) mod tests {
         }
     }
 
+    async fn drive_scripted(
+        rt: &mut ConversationRuntime<UnusedSyncClient, StaticToolExecutor>,
+        _signal: &HookAbortSignal,
+        behavior: ScriptedBehavior,
+        block_tx: mpsc::Sender<RenderBlock>,
+    ) -> Result<runtime::TurnSummary, TurnAborted> {
+        let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient { behavior });
+        drive_render_stream_with(
+            rt,
+            client,
+            "run".to_string(),
+            Vec::new(),
+            "claude-sonnet-4-6",
+            block_tx,
+            Arc::new(DenyPrompter),
+        )
+        .await
+    }
+
     async fn run_scripted(
         signal: &HookAbortSignal,
         behavior: ScriptedBehavior,
@@ -320,19 +355,9 @@ pub(crate) mod tests {
     ) {
         let dir = tempfile::tempdir().expect("temp dir");
         let (mut rt, session_id) = test_runtime(dir.path(), signal);
-        let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient { behavior });
         let (block_tx, block_rx) = mpsc::channel(64);
         let mut block_rx = (!drop_rx).then_some(block_rx);
-        let outcome = drive_render_stream_with(
-            &mut rt,
-            client,
-            "run".to_string(),
-            Vec::new(),
-            "claude-sonnet-4-6",
-            block_tx,
-            Arc::new(DenyPrompter),
-        )
-        .await;
+        let outcome = drive_scripted(&mut rt, signal, behavior, block_tx).await;
         let mut texts = Vec::new();
         if let Some(rx) = block_rx.as_mut() {
             while let Ok(block) = rx.try_recv() {
@@ -402,8 +427,12 @@ pub(crate) mod tests {
                     }
                 }
             });
-            let (dir, session_id, outcome, _) =
-                run_scripted(&signal, ScriptedBehavior::WaitForAbort(entered), false).await;
+            let (dir, session_id, outcome, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                run_scripted(&signal, ScriptedBehavior::WaitForAbort(entered), false),
+            )
+            .await
+            .expect("scripted cancel wait must not hang");
             trigger.await.expect("trigger");
             let traces = runtime::turn_trace::read_session(dir.path(), &session_id);
             assert_eq!(traces.len(), 1);
@@ -459,5 +488,129 @@ pub(crate) mod tests {
         .await;
         assert_eq!(ok_outcome.expect("turn completes").iterations, 1);
         assert_eq!(texts, vec!["alpha ".to_string(), "beta".to_string()]);
+    }
+
+    #[derive(Clone, Copy)]
+    enum QueueAction {
+        DrainInOrder,
+        LateUserCancel,
+        LateHostAbort,
+        LateReceiverDrop,
+    }
+
+    async fn run_full_queue_case(
+        fail_error: Option<&'static str>,
+        action: QueueAction,
+    ) -> (
+        Result<runtime::TurnSummary, TurnAborted>,
+        Vec<String>,
+        Vec<runtime::TurnOutcome>,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let signal = HookAbortSignal::new();
+        let (mut rt, session_id) = test_runtime(dir.path(), &signal);
+        let (block_tx, block_rx) = mpsc::channel(1);
+        let probe = block_tx.clone();
+        let expected_trace = if fail_error.is_some() {
+            runtime::TurnOutcome::Failed
+        } else {
+            runtime::TurnOutcome::Completed
+        };
+        let behavior = match fail_error {
+            Some(error) => ScriptedBehavior::EmitAndFail {
+                chunks: &["first ", "second ", "third"],
+                error,
+            },
+            None => ScriptedBehavior::EmitAndComplete(&["first ", "second ", "third"]),
+        };
+        let trace_dir = dir.path().to_path_buf();
+        let trace_session = session_id.clone();
+        let trigger_signal = signal.clone();
+        let (keep_rx_alive, moved_rx) = match action {
+            QueueAction::DrainInOrder | QueueAction::LateReceiverDrop => (None, Some(block_rx)),
+            QueueAction::LateUserCancel | QueueAction::LateHostAbort => (Some(block_rx), None),
+        };
+        let trigger = tokio::spawn(async move {
+            let mut ready = false;
+            for _ in 0..200 {
+                let traces = runtime::turn_trace::read_session(&trace_dir, &trace_session);
+                if traces
+                    .last()
+                    .is_some_and(|record| record.outcome == expected_trace)
+                    && probe.capacity() == 0
+                {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(ready, "turn must decide while bounded channel is full");
+            drop(probe);
+            tokio::task::yield_now().await;
+            let mut texts = Vec::new();
+            match action {
+                QueueAction::DrainInOrder => {
+                    let mut rx = moved_rx.expect("receiver for normal drain");
+                    while let Some(block) = rx.recv().await {
+                        if let RenderBlock::TextDelta { text, .. } = block {
+                            texts.push(text);
+                        }
+                    }
+                }
+                QueueAction::LateUserCancel => trigger_signal.abort(),
+                QueueAction::LateHostAbort => trigger_signal.abort_host(),
+                QueueAction::LateReceiverDrop => drop(moved_rx),
+            }
+            texts
+        });
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drive_scripted(&mut rt, &signal, behavior, block_tx),
+        )
+        .await
+        .expect("decided full-queue stream must not hang");
+        drop(keep_rx_alive);
+        let texts = trigger.await.expect("trigger task");
+        let traces = runtime::turn_trace::read_session(dir.path(), &session_id)
+            .into_iter()
+            .map(|record| record.outcome)
+            .collect();
+        (outcome, texts, traces)
+    }
+
+    #[tokio::test]
+    async fn full_queue_preserves_decided_completion_and_failure_across_late_cancels_and_normal_drain()
+    {
+        let (drained_ok, drained_texts, drained_traces) =
+            run_full_queue_case(None, QueueAction::DrainInOrder).await;
+        assert_eq!(drained_ok.expect("normal drain completes").iterations, 1);
+        assert_eq!(
+            drained_texts,
+            vec![
+                "first ".to_string(),
+                "second ".to_string(),
+                "third".to_string()
+            ]
+        );
+        assert_eq!(drained_traces, vec![runtime::TurnOutcome::Completed]);
+
+        for action in [
+            QueueAction::LateUserCancel,
+            QueueAction::LateHostAbort,
+            QueueAction::LateReceiverDrop,
+        ] {
+            let (ok_outcome, _, ok_traces) = run_full_queue_case(None, action).await;
+            assert_eq!(ok_outcome.expect("decided completion survives").iterations, 1);
+            assert_eq!(ok_traces, vec![runtime::TurnOutcome::Completed]);
+
+            let (err_outcome, _, err_traces) =
+                run_full_queue_case(Some("provider 500 boom"), action).await;
+            assert_eq!(
+                err_outcome.expect_err("decided failure survives"),
+                TurnAborted::Failed("runtime: provider 500 boom".to_string())
+            );
+            assert_eq!(err_traces, vec![runtime::TurnOutcome::Failed]);
+        }
     }
 }
