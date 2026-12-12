@@ -16637,6 +16637,76 @@ fn streaming_preflight_compaction_retry_recovery_and_abort_preserve_session_work
     }
 }
 
+#[test]
+fn streaming_same_prompt_and_timestamp_preserves_prior_history_on_rollback() {
+    const SAME_PROMPT: &str = "parser bugs repeated-question";
+    let mut session = overflow_guard_long_session(SAME_PROMPT);
+    session
+        .push_user_text(SAME_PROMPT)
+        .expect("prior completed prompt");
+    session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: "earlier answer".to_string(),
+        }]))
+        .expect("prior answer");
+    session
+        .push_user_text(SAME_PROMPT)
+        .expect("prior cancelled prompt");
+    let prior_tail_stamp = session.messages.last().and_then(|msg| msg.updated_at_ms);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = preflight_async_runtime(
+        session,
+        StaticToolExecutor::new(),
+        Arc::clone(&calls),
+        |call, request| {
+            Box::pin(async move {
+                if call == 0 {
+                    assert!(is_compaction_request(&request), "first call must compact");
+                    return Ok(compaction_summary_events());
+                }
+                Err(RuntimeError::new("400 bad request"))
+            })
+        },
+    );
+
+    let error = run_streaming_test_turn(&mut runtime, SAME_PROMPT).expect_err("must fail");
+    assert!(error.to_string().contains("400 bad request"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let surviving_same_prompts: Vec<_> = runtime
+        .session()
+        .messages
+        .iter()
+        .filter(|message| {
+            message.role == MessageRole::User && message_contains_text(message, SAME_PROMPT)
+        })
+        .collect();
+    assert_eq!(
+        surviving_same_prompts.len(),
+        2,
+        "only this turn's undispatched copy may be withdrawn; both prior records must remain: {:?}",
+        runtime.session().messages
+    );
+    assert_eq!(surviving_same_prompts[1].updated_at_ms, prior_tail_stamp);
+    assert!(
+        runtime
+            .session()
+            .messages
+            .iter()
+            .any(|message| message_contains_text(message, "earlier answer")),
+        "earlier completed answer must remain"
+    );
+    assert!(
+        !runtime
+            .session()
+            .messages
+            .iter()
+            .any(|message| message_contains_text(message, "[zo:")),
+        "undispatched reminder must be withdrawn"
+    );
+    assert!(!runtime.recalled_memory_slugs.contains("parsers"));
+}
+
 /// A recall seat that settles nothing and remembers what the runtime told it
 /// (t-6264): how many recalls it saw, and at each boundary the messages the
 /// turn had appended, whether the request that carried the last recall was
