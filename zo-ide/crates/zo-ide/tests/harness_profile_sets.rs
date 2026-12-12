@@ -979,6 +979,66 @@ fn prompt_input_for_a_new_session_leaves_no_files_in_home_across_success_failure
     assert!(list_stdout.contains("(none found in the current workspace)"), "{list_stdout}");
 }
 
+fn run_prompt_input_ok(scene: &Scene, providers: &str, profile: &str, extra: &[&str]) -> String {
+    let model_arg = format!("Acme/{MODEL}");
+    let mut command = scene.command(Path::new(env!("CARGO_BIN_EXE_zo")));
+    command
+        .env(api::CUSTOM_PROVIDERS_ENV, providers)
+        .env(api::MODEL_CONTEXT_WINDOWS_ENV, profile)
+        .args(["--prompt-input", "--model", &model_arg])
+        .args(extra);
+    let output = finish(command);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    stdout
+}
+
+fn primary_transcripts(sessions_dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(sessions_dir)
+        .expect("sessions directory")
+        .map(|entry| entry.expect("session entry").path())
+        .filter(|path| {
+            runtime::session_control::is_managed_session_file(path)
+                && path.extension().and_then(std::ffi::OsStr::to_str)
+                    == Some(runtime::session_control::PRIMARY_SESSION_EXTENSION)
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn reload_same_primary_transcript(
+    sessions_dir: &Path,
+    expected_path: &Path,
+    expected_id: &str,
+    context: &str,
+) -> runtime::session::Session {
+    let transcripts = primary_transcripts(sessions_dir);
+    assert_eq!(
+        transcripts.len(),
+        1,
+        "{context} must keep one primary (.{}) transcript in {}: {transcripts:?}",
+        runtime::session_control::PRIMARY_SESSION_EXTENSION,
+        sessions_dir.display()
+    );
+    assert_eq!(
+        transcripts[0].as_path(),
+        expected_path,
+        "{context} must keep the same persisted transcript path"
+    );
+    let reloaded = runtime::session::Session::load_from_path(&transcripts[0])
+        .unwrap_or_else(|error| panic!("{context} transcript must reload: {error}"));
+    assert_eq!(
+        reloaded.session_id, expected_id,
+        "{context} must preserve the persisted session id"
+    );
+    reloaded
+}
+
 /// `--prompt-input` keeps real prompt/tool construction without writing to the
 /// session store, while normal runs still persist and `--prompt-input --continue`
 /// reads the stored session path.
@@ -990,36 +1050,13 @@ fn prompt_input_preserves_normal_execution_and_resume() {
     let headless_core = overlay(json!({"tool_set": "headless_core"}));
     let full = overlay(json!({"tool_set": "full"}));
     let providers = json!([{"name": "Acme", "base_url": server.base, "requires_auth": false, "models": [MODEL]}]).to_string();
-    let model_arg = format!("Acme/{MODEL}");
-
-    let run_prompt_input = |profile: &str, extra: &[&str]| -> std::process::Output {
-        let mut command = scene.command(Path::new(env!("CARGO_BIN_EXE_zo")));
-        command
-            .env(api::CUSTOM_PROVIDERS_ENV, &providers)
-            .env(overlay_env, profile)
-            .args(["--prompt-input", "--model", &model_arg])
-            .args(extra);
-        finish(command)
-    };
 
     assert!(files_ending(&scene.store, "").is_empty(), "scene store starts empty");
 
-    let ephemeral_core = run_prompt_input(&headless_core, &[]);
-    let core_stdout = String::from_utf8_lossy(&ephemeral_core.stdout).into_owned();
-    assert!(
-        ephemeral_core.status.success(),
-        "{core_stdout}\n{}",
-        String::from_utf8_lossy(&ephemeral_core.stderr)
-    );
+    let core_stdout = run_prompt_input_ok(&scene, &providers, &headless_core, &[]);
     assert_eq!(wire_schemas(&core_stdout), Some(4), "{core_stdout}");
 
-    let ephemeral_full = run_prompt_input(&full, &[]);
-    let full_stdout = String::from_utf8_lossy(&ephemeral_full.stdout).into_owned();
-    assert!(
-        ephemeral_full.status.success(),
-        "{full_stdout}\n{}",
-        String::from_utf8_lossy(&ephemeral_full.stderr)
-    );
+    let full_stdout = run_prompt_input_ok(&scene, &providers, &full, &[]);
     assert!(wire_schemas(&full_stdout).is_some_and(|count| count > 4), "{full_stdout}");
     assert!(
         files_ending(&scene.store, "").is_empty(),
@@ -1030,15 +1067,12 @@ fn prompt_input_preserves_normal_execution_and_resume() {
     let opened = scene.request(&server, &[(overlay_env, &headless_core)], &[]);
     assert_eq!(tool_names(&opened.1), ["Bash", "Read", "Write", "apply_patch"]);
     let sessions_dir = scene.store.join("sessions");
-    let transcripts: Vec<PathBuf> = std::fs::read_dir(&sessions_dir)
-        .expect("sessions directory")
-        .map(|entry| entry.expect("session entry").path())
-        .filter(|path| runtime::session_control::is_managed_session_file(path))
-        .collect();
+    let transcripts = primary_transcripts(&sessions_dir);
     assert_eq!(
         transcripts.len(),
         1,
-        "normal execution must persist one managed transcript in {}: {transcripts:?}",
+        "normal execution must persist one primary (.{}) transcript in {}: {transcripts:?}",
+        runtime::session_control::PRIMARY_SESSION_EXTENSION,
         sessions_dir.display()
     );
     let transcript = &transcripts[0];
@@ -1056,6 +1090,12 @@ fn prompt_input_preserves_normal_execution_and_resume() {
     );
     let reloaded = runtime::session::Session::load_from_path(transcript)
         .expect("stored transcript must reload");
+    assert_eq!(
+        transcript.file_stem().and_then(std::ffi::OsStr::to_str),
+        Some(reloaded.session_id.as_str()),
+        "stored transcript file stem must match its session id: {}",
+        transcript.display()
+    );
     assert!(
         !reloaded.messages.is_empty(),
         "reloaded transcript must contain messages: {}",
@@ -1071,18 +1111,15 @@ fn prompt_input_preserves_normal_execution_and_resume() {
         files_ending(&scene.store, "")
     );
 
-    let resumed = run_prompt_input(&full, &["--continue"]);
-    let resumed_stdout = String::from_utf8_lossy(&resumed.stdout).into_owned();
-    assert!(
-        resumed.status.success(),
-        "{resumed_stdout}\n{}",
-        String::from_utf8_lossy(&resumed.stderr)
-    );
-    assert_eq!(
-        wire_schemas(&resumed_stdout),
-        Some(4),
-        "--prompt-input --continue must read the resumed session's stored tool list:\n{resumed_stdout}"
-    );
+    let resumed_stdout = run_prompt_input_ok(&scene, &providers, &full, &["--continue"]);
+    assert_eq!(wire_schemas(&resumed_stdout), Some(4), "--prompt-input --continue must read the resumed session's stored tool list:\n{resumed_stdout}");
+    let after_prompt_resume = reload_same_primary_transcript(&sessions_dir, transcript, &reloaded.session_id, "--prompt-input --continue");
+    assert_eq!(after_prompt_resume.messages.len(), reloaded.messages.len(), "--prompt-input --continue must not alter persisted transcript messages");
+
+    let continued = scene.request(&server, &[(overlay_env, &full)], &["--continue"]);
+    assert_eq!(tool_names(&continued.1), ["Bash", "Read", "Write", "apply_patch"], "normal --continue must reopen on the stored headless_core tool list");
+    let after_continue = reload_same_primary_transcript(&sessions_dir, transcript, &reloaded.session_id, "normal --continue");
+    assert!(after_continue.messages.len() > reloaded.messages.len(), "normal --continue must append new messages to the resumed transcript");
 }
 
 /// Control condition for `allow-always-narrow`: a new `--prompt-input` reads
@@ -1184,20 +1221,10 @@ fn prompt_input_skips_allow_always_narrow_migration_while_normal_and_resumed_run
     );
 }
 
-#[test]
-fn prompt_input_discovers_enabled_plugins_without_writing_home_and_matches_normal_wire_schemas() {
-    let server = ChatServer::new();
-    let scene = Scene::new();
-    let overlay_env = api::MODEL_CONTEXT_WINDOWS_ENV;
-    let headless_core = overlay(json!({"tool_set": "headless_core"}));
-    let providers =
-        json!([{"name": "Acme", "base_url": server.base, "requires_auth": false, "models": [MODEL]}])
-            .to_string();
-    let model_arg = format!("Acme/{MODEL}");
-
-    let plugin_src = tempfile::tempdir().expect("plugin sources");
-    let bundled_plugin = plugin_src.path().join("bundled").join("bundled-probe");
-    let external_root = plugin_src.path().join("external");
+fn write_probe_plugins(root: &Path, permission_mode: &str) -> (PathBuf, PathBuf) {
+    let bundled_root = root.join("bundled");
+    let bundled_plugin = bundled_root.join("bundled-probe");
+    let external_root = root.join("external");
     let external_plugin = external_root.join("ext-probe");
     for (dir, name, tool_name) in [
         (&bundled_plugin, "bundled-probe", "bundled_probe_tool"),
@@ -1227,21 +1254,98 @@ fn prompt_input_discovers_enabled_plugins_without_writing_home_and_matches_norma
                     "description": format!("Tool from {name}"),
                     "inputSchema": { "type": "object" },
                     "command": format!("./tools/{script_name}"),
-                    "requiredPermission": "workspace-write"
+                    "requiredPermission": permission_mode
                 }]
             })
             .to_string(),
         )
         .expect("plugin.json");
     }
+    (bundled_root, external_root)
+}
 
+fn assert_tool_search_discovers(
+    bodies: &[Value],
+    told: &str,
+    opened_names: &[String],
+    expected_tools: &[&str],
+) {
+    let after_search = bodies
+        .iter()
+        .find(|body| body.get("tools").is_some() && tool_results(body) > 0)
+        .unwrap_or_else(|| panic!("no ToolSearch follow-up request reached the endpoint:\n{told}"));
+    assert_eq!(
+        tool_names(&after_search["tools"]),
+        opened_names,
+        "ToolSearch lookup must not lift deferral or change the wire tool list"
+    );
+    let search_message = after_search["messages"]
+        .as_array()
+        .expect("follow-up messages")
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap_or_else(|| panic!("no ToolSearch tool result reached the endpoint:\n{told}"));
+    let search_text = content_text(&search_message["content"]);
+    let search_output: Value = serde_json::from_str(&search_text)
+        .unwrap_or_else(|error| panic!("ToolSearch result must be JSON ({error}): {search_text}"));
+    let matched_names: Vec<&str> = search_output["matches"]
+        .as_array()
+        .expect("ToolSearch matches array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let schema_names: Vec<&str> = search_output["schemas"]
+        .as_array()
+        .expect("ToolSearch schemas array")
+        .iter()
+        .filter_map(|schema| schema["name"].as_str())
+        .collect();
+    for &plugin_tool in expected_tools {
+        assert!(
+            matched_names.contains(&plugin_tool),
+            "normal execution ToolSearch must discover enabled plugin tool {plugin_tool}: {search_output}"
+        );
+        assert!(
+            schema_names.contains(&plugin_tool),
+            "normal execution ToolSearch must return schema for enabled plugin tool {plugin_tool}: {search_output}"
+        );
+    }
+}
+
+#[test]
+fn prompt_input_discovers_enabled_plugins_without_writing_home_and_matches_normal_wire_schemas() {
+    let server = ChatServer::answering(
+        vec![(
+            "ToolSearch".to_string(),
+            json!({
+                "query": "select:bundled_probe_tool,ext_probe_tool",
+                "max_results": 5
+            })
+            .to_string(),
+        )],
+        false,
+    );
+    let scene = Scene::new();
+    let overlay_env = api::MODEL_CONTEXT_WINDOWS_ENV;
+    let headless_core = overlay(json!({"tool_set": "headless_core"}));
+    let providers =
+        json!([{"name": "Acme", "base_url": server.base, "requires_auth": false, "models": [MODEL]}])
+            .to_string();
+    let permission_mode = "workspace-write";
+    let mode_args = ["--permission-mode", permission_mode];
     let settings_path = scene.home.join("settings.json");
+
+    let baseline_stdout = run_prompt_input_ok(&scene, &providers, &headless_core, &mode_args);
+    assert_eq!(wire_schemas(&baseline_stdout), Some(4), "without enabled plugins, headless_core must use the 4-tool surface:\n{baseline_stdout}");
+
+    let plugin_src = tempfile::tempdir().expect("plugin sources");
+    let (bundled_root, external_root) = write_probe_plugins(plugin_src.path(), permission_mode);
     std::fs::write(
         &settings_path,
         json!({
             "smart": {"autoClassifier": "off", "orchestration": "model"},
             "plugins": {
-                "bundledRoot": plugin_src.path().join("bundled"),
+                "bundledRoot": bundled_root,
                 "externalDirectories": [external_root],
                 "enabled": {
                     "bundled-probe@bundled": true,
@@ -1253,48 +1357,29 @@ fn prompt_input_discovers_enabled_plugins_without_writing_home_and_matches_norma
     )
     .expect("settings");
 
-    let mut command = scene.command(Path::new(env!("CARGO_BIN_EXE_zo")));
-    command
-        .env(api::CUSTOM_PROVIDERS_ENV, &providers)
-        .env(overlay_env, &headless_core)
-        .args([
-            "--prompt-input",
-            "--permission-mode",
-            "workspace-write",
-            "--model",
-            &model_arg,
-        ]);
-    let output = finish(command);
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(
-        output.status.success(),
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
+    let stdout = run_prompt_input_ok(&scene, &providers, &headless_core, &mode_args);
     let mut home_files = files_ending(&scene.home, "");
     home_files.sort();
-    assert_eq!(
-        home_files,
-        vec![settings_path],
-        "--prompt-input with enabled plugins must not write to HOME: {home_files:?}"
-    );
-    assert!(
-        files_ending(&scene.store, "").is_empty(),
-        "--prompt-input must leave the session store empty: {:?}",
-        files_ending(&scene.store, "")
-    );
+    assert_eq!(home_files, vec![settings_path], "--prompt-input with enabled plugins must not write to HOME: {home_files:?}");
+    assert!(files_ending(&scene.store, "").is_empty(), "--prompt-input must leave the session store empty: {:?}", files_ending(&scene.store, ""));
+    assert!(wire_schemas(&stdout).is_some_and(|count| count > 4), "--prompt-input with enabled plugins must keep full tool surface instead of headless_core 4 tools:\n{stdout}");
 
-    let opened = scene.request(&server, &[(overlay_env, &headless_core)], &[]);
+    let (bodies, told) = scene.bodies(&server, &[(overlay_env, &headless_core)], &mode_args);
+    let opened = turn_of(bodies.clone()).unwrap_or_else(|| panic!("no turn request reached the endpoint:\n{told}"));
     let opened_names = tool_names(&opened.1);
+    assert!(opened_names.len() > 4, "enabled plugins must keep the full tool surface instead of headless_core 4 tools: {opened_names:?}");
+    for door in ["ToolSearch", "CapabilityInvoke"] {
+        assert!(opened_names.iter().any(|name| name == door), "normal execution must advertise deferred door {door}: {opened_names:?}");
+    }
+    let probe_tools = ["bundled_probe_tool", "ext_probe_tool"];
+    for plugin_tool in probe_tools {
+        assert!(!opened_names.iter().any(|name| name == plugin_tool), "deferred plugin tool {plugin_tool} must stay off the initial wire tool list: {opened_names:?}");
+    }
+    let opened_system = system_text(&opened.0);
     assert!(
-        opened_names.iter().any(|name| name == "bundled_probe_tool")
-            && opened_names.iter().any(|name| name == "ext_probe_tool"),
-        "normal execution must advertise enabled bundled and external plugin tools: {opened_names:?}"
+        opened_system.contains("# Deferred tools") && opened_system.contains("ToolSearch finds MCP/plugin tools."),
+        "normal execution must advertise deferred plugin discovery in the system prompt:\n{opened_system}"
     );
-    assert_eq!(
-        wire_schemas(&stdout),
-        Some(opened_names.len()),
-        "--prompt-input wire schema count must match normal execution:\n{stdout}"
-    );
+    assert_eq!(wire_schemas(&stdout), Some(opened_names.len()), "--prompt-input wire schema count must match normal execution:\n{stdout}");
+    assert_tool_search_discovers(&bodies, &told, &opened_names, &probe_tools);
 }
