@@ -16596,7 +16596,7 @@ fn streaming_preflight_compaction_retry_recovery_and_abort_preserve_session_work
         const ABORT_MARKER: &str = "preflight-abort-keeps-user";
         let session = overflow_guard_long_session(ABORT_MARKER);
         let messages_before = session.messages.len();
-        let mut aborted_runtime = ConversationRuntime::new(
+        let aborted_runtime = ConversationRuntime::new(
             session,
             NoopApiClient,
             StaticToolExecutor::new(),
