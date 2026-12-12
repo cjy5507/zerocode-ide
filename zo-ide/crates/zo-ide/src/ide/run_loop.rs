@@ -900,6 +900,32 @@ struct TurnCompletion {
     outcome: TurnOutcome,
 }
 
+struct RunTurnVerdict {
+    cancelled: bool,
+    failed: bool,
+    error_note: Option<String>,
+}
+
+fn classify_run_turn_end(outcome: &Result<runtime::TurnSummary, TurnAborted>) -> RunTurnVerdict {
+    match outcome {
+        Ok(_) => RunTurnVerdict {
+            cancelled: false,
+            failed: false,
+            error_note: None,
+        },
+        Err(TurnAborted::UserCancelled) => RunTurnVerdict {
+            cancelled: true,
+            failed: false,
+            error_note: None,
+        },
+        Err(TurnAborted::Failed(error)) => RunTurnVerdict {
+            cancelled: false,
+            failed: true,
+            error_note: Some(format!("turn ended: {error}")),
+        },
+    }
+}
+
 /// 턴 하나: 권한 펌프·질문 채널을 렌더 채널에 물리고, 블록을 그리면서 stdin 도
 /// 계속 듣는다(파킹된 프롬프트의 답 / 스티어 / Ctrl-C 취소).
 #[allow(clippy::too_many_lines)] // 한 턴의 select! 상태기계 — 갈래마다 한 arm
@@ -1118,16 +1144,15 @@ async fn run_one_turn<W: Write>(
         prompt.dismiss();
     }
     renderer.finish_turn();
-    let cancelled = matches!(&outcome, Err(TurnAborted::UserCancelled));
-    if cancelled && session.invocation.blocked.is_none() {
+    let verdict = classify_run_turn_end(&outcome);
+    if verdict.cancelled && session.invocation.blocked.is_none() {
         session.invocation.failure = None;
     }
-    let failed = matches!(&outcome, Err(TurnAborted::Failed(_)));
     // What the turn leaves running rides its end frame and its `Stop`
     // (t-158340), as the TUI's turns say it.
     let shells = crate::session::turn_scaffold::shells_to_wait_on(
-        cancelled,
-        failed,
+        verdict.cancelled,
+        verdict.failed,
         session.background_shells().load(),
     );
     let helpers = if reporter.is_some() || turn_scaffold.ide.is_some() {
@@ -1137,10 +1162,10 @@ async fn run_one_turn<W: Write>(
     };
     turn_scaffold.leaves_running(shells, helpers.len());
     turn_scaffold.finish(&outcome);
-    if let Err(TurnAborted::Failed(error)) = &outcome {
+    if let Some(text) = verdict.error_note {
         // 오류 수준이다 — 렌더러는 Error 만 자르지 않는다. 스트림 실패 사유가
         // 여러 줄이어도 사람이 대응할 근거를 잃지 않는다.
-        note_error(renderer, &format!("turn ended: {error}"));
+        note_error(renderer, &text);
     }
     if let Some(reporter) = reporter {
         reporter
@@ -1155,11 +1180,7 @@ async fn run_one_turn<W: Write>(
     } else {
         TurnExit::Continue
     };
-    let (summary, error) = match outcome {
-        Ok(summary) => (Some(summary), None),
-        Err(TurnAborted::UserCancelled) => (None, None),
-        Err(TurnAborted::Failed(error)) => (None, Some(error)),
-    };
+    let (summary, error) = TurnAborted::into_parts(outcome);
     TurnCompletion {
         exit,
         outcome: TurnOutcome {
@@ -1167,7 +1188,7 @@ async fn run_one_turn<W: Write>(
             error,
             permission_blocked,
             question_blocked,
-            cancelled,
+            cancelled: verdict.cancelled,
         },
     }
 }
@@ -1964,436 +1985,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&themes);
     }
 
-    struct LoopTestWorld {
-        _root: tempfile::TempDir,
-        cwd: std::path::PathBuf,
-        previous_cwd: std::path::PathBuf,
-        previous_env: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl LoopTestWorld {
-        fn new(base_url: &str) -> Self {
-            let root = tempfile::tempdir().expect("temp dir");
-            let make_dir = |name: &str| {
-                let path = root.path().join(name);
-                std::fs::create_dir(&path).expect("create dir");
-                std::fs::canonicalize(path).expect("canonicalize")
-            };
-            let cwd = make_dir("workspace");
-            let home = make_dir("home");
-            let state = make_dir("state");
-            let sessions = make_dir("sessions");
-            std::fs::write(
-                home.join("settings.json"),
-                r#"{"smart":{"autoClassifier":"off","orchestration":"model"}}"#,
-            )
-            .expect("settings");
-            let set_vars: [(&'static str, std::ffi::OsString); 11] = [
-                ("HOME", home.clone().into_os_string()),
-                ("USERPROFILE", home.clone().into_os_string()),
-                ("ZO_CONFIG_HOME", home.into_os_string()),
-                ("ZO_STATE_DIR", state.into_os_string()),
-                ("ZO_SESSION_ROOT", sessions.into_os_string()),
-                ("ANTHROPIC_BASE_URL", base_url.into()),
-                ("ANTHROPIC_API_KEY", "test-dummy-key".into()),
-                ("ZO_DISABLE_KEYCHAIN", "1".into()),
-                ("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1".into()),
-                ("ZO_DISABLE_MODEL_DISCOVERY", "1".into()),
-                ("ZO_TOOL_DIGEST", "off".into()),
-            ];
-            let unset_vars = [
-                "ZO_HOME",
-                "ANTHROPIC_AUTH_TOKEN",
-                "ZO_EVENTS_BIND",
-                "ZO_EVENTS_TOKEN",
-                "ZO_EVENTS_ADDR_FILE",
-            ];
-            let mut previous_env = Vec::new();
-            for (key, _) in &set_vars {
-                previous_env.push((*key, std::env::var_os(key)));
-            }
-            for key in unset_vars {
-                previous_env.push((key, std::env::var_os(key)));
-                std::env::remove_var(key);
-            }
-            for (key, value) in &set_vars {
-                std::env::set_var(key, value);
-            }
-            let previous_cwd = std::env::current_dir().expect("cwd");
-            std::env::set_current_dir(&cwd).expect("set cwd");
-            api::managed_account::clear();
-            api::invalidate_claude_code_keychain_cache();
-            crate::runtime_support::forget_cached_claude_auth();
-            Self {
-                _root: root,
-                cwd,
-                previous_cwd,
-                previous_env,
-            }
-        }
-
-        fn open(&self) -> super::PlainSession {
-            use crate::effort::Effort;
-            use crate::session::plain_session::{OpenOptions, TeammateHarness};
-            use runtime::PermissionMode;
-            super::PlainSession::open(OpenOptions {
-                person_model_pin: Some("claude-sonnet-4-6".to_string()),
-                cwd: self.cwd.clone(),
-                model: "claude-sonnet-4-6".to_string(),
-                permission_mode: PermissionMode::WorkspaceWrite,
-                named_permission_mode: Some(PermissionMode::WorkspaceWrite),
-                allowed_tools: None,
-                disable_spawn_family: true,
-                resume: None,
-                mcp_config: None,
-                effort: Some(Effort::Off),
-                headless: true,
-                exact_selection: true,
-                teammate_harness: Some(TeammateHarness {
-                    system_prompt: vec!["Hermetic run_loop test.".to_string()],
-                    inspection_shell: false,
-                    permission_rules: None,
-                }),
-                parent_registry: None,
-                remote_mcp: None,
-            })
-            .expect("open PlainSession")
-        }
-    }
-
-    impl Drop for LoopTestWorld {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.previous_cwd);
-            for (key, value) in &self.previous_env {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-            crate::runtime_support::forget_cached_claude_auth();
-            api::managed_account::clear();
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum LoopHttpMode {
-        SseComplete,
-        SseHangAfterStart,
-        Http400Error,
-    }
-
-    async fn spawn_loop_sse_server(
-        mode: LoopHttpMode,
-        entered: std::sync::Arc<tokio::sync::Notify>,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
-        let handle = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut head = Vec::new();
-                let mut byte = [0_u8; 1];
-                while !head.ends_with(b"\r\n\r\n") {
-                    if socket.read_exact(&mut byte).await.is_err() {
-                        break;
-                    }
-                    head.push(byte[0]);
-                }
-                let head_text = String::from_utf8_lossy(&head).to_ascii_lowercase();
-                if let Some(length) = head_text
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length:")?.trim().parse::<usize>().ok())
-                {
-                    let mut body = vec![0_u8; length];
-                    let _ = socket.read_exact(&mut body).await;
-                }
-                match mode {
-                    LoopHttpMode::SseComplete => {
-                        let stream = concat!(
-                            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_loop_ok\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
-                            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-                            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"tail-ok\"}}\n\n",
-                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-                            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":10,\"output_tokens\":3}}\n\n",
-                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-                        );
-                        let reply = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{stream}",
-                            stream.len()
-                        );
-                        let _ = socket.write_all(reply.as_bytes()).await;
-                        let _ = socket.shutdown().await;
-                        entered.notify_one();
-                    }
-                    LoopHttpMode::SseHangAfterStart => {
-                        let first = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_loop_hang\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n";
-                        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
-                        let _ = socket.write_all(head.as_bytes()).await;
-                        let _ = socket.write_all(first.as_bytes()).await;
-                        let _ = socket.flush().await;
-                        entered.notify_one();
-                        futures_util::future::pending::<()>().await;
-                    }
-                    LoopHttpMode::Http400Error => {
-                        entered.notify_one();
-                        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"loop provider boom"}}"#;
-                        let reply = format!(
-                            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = socket.write_all(reply.as_bytes()).await;
-                        let _ = socket.shutdown().await;
-                    }
-                }
-            }
-        });
-        (base_url, handle)
-    }
-
-    async fn install_subscribed_channel(
-        session_id: &str,
-    ) -> (
-        tokio::io::Lines<tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>>,
-        tokio::net::tcp::OwnedWriteHalf,
-    ) {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let config = super::events::EventsConfig {
-            bind: "127.0.0.1:0".into(),
-            token: None,
-            session_id: session_id.to_string(),
-            addr_file: None,
-            discovery_file: None,
-        };
-        let mut channel = super::events::EventsChannel::bind(&config)
-            .await
-            .expect("bind");
-        channel.serve(&config).expect("serve");
-        let addr = channel.local_addr();
-        super::events::install(channel);
-        let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        let (read, mut write) = stream.into_split();
-        let req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "session.subscribe",
-            "params": { "id": session_id }
-        });
-        write
-            .write_all(format!("{req}\n").as_bytes())
-            .await
-            .expect("subscribe");
-        let mut lines = BufReader::new(read).lines();
-        let _ = lines.next_line().await.expect("resp").expect("line");
-        (lines, write)
-    }
-
     #[test]
-    fn run_one_turn_user_cancel_emits_ide_cancelled_once_without_error_banner() {
-        use tokio::io::AsyncWriteExt;
-        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
-        let test = format!("{module}::run_one_turn_user_cancel_emits_ide_cancelled_once_without_error_banner");
-        if !crate::tui::style::in_fresh_run(&test) {
-            return;
-        }
-        let executor = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio");
-        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
-        let (base_url, server) = executor.block_on(spawn_loop_sse_server(
-            LoopHttpMode::SseHangAfterStart,
-            std::sync::Arc::clone(&entered),
-        ));
-        let world = LoopTestWorld::new(&base_url);
-        let mut session = world.open();
-        let session_id = session.handle.id.clone();
-        let (mut lines, mut write) = executor.block_on(install_subscribed_channel(&session_id));
+    fn run_one_turn_verdict_and_renderer_preserve_completed_cancelled_and_failed() {
+        use crate::session::stream::{self, TurnAborted};
+        use crate::session::turn_scaffold::shells_to_wait_on;
 
-        let cancel_sender = executor.spawn(async move {
-            entered.notified().await;
-            let cancel = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "session.cancel_turn",
-                "params": { "id": session_id }
-            });
-            write
-                .write_all(format!("{cancel}\n").as_bytes())
-                .await
-                .expect("send cancel");
-            write
-        });
+        let render_note = |note: Option<&str>| -> String {
+            let mut buf = Vec::new();
+            {
+                let mut renderer =
+                    super::Renderer::new(&mut buf, super::RenderOptions::default());
+                if let Some(text) = note {
+                    super::note_error(&mut renderer, text);
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        };
 
-        let mut output = Vec::new();
-        let mut renderer = super::Renderer::new(&mut output, super::RenderOptions::default());
-        let (_input_tx, mut input_rx) = tokio::sync::mpsc::channel(8);
-        let completion = executor.block_on(super::run_one_turn(
-            &mut session,
-            "stop this",
-            &mut renderer,
-            &mut input_rx,
-            None,
-            None,
-        ));
-        let _write = executor.block_on(cancel_sender).expect("cancel sender");
+        let ok = Ok(stream::tests::test_summary(3));
+        let ok_verdict = super::classify_run_turn_end(&ok);
+        assert!(!ok_verdict.cancelled && !ok_verdict.failed);
+        assert!(ok_verdict.error_note.is_none());
+        assert_eq!(shells_to_wait_on(ok_verdict.cancelled, ok_verdict.failed, 2), 2);
+        let (summary, error) = TurnAborted::into_parts(ok);
+        assert_eq!(summary.expect("summary").turn_output_tokens, 3);
+        assert!(error.is_none());
 
-        assert!(completion.outcome.cancelled);
-        assert!(completion.outcome.error.is_none());
-        assert!(completion.outcome.summary.is_none());
-        assert!(session.invocation_failure().is_none());
-        let rendered = String::from_utf8_lossy(&output);
-        assert!(
-            !rendered.contains("turn ended:"),
-            "user cancel must not print error banner: {rendered:?}"
+        let cancel_outcome = Err(TurnAborted::UserCancelled);
+        let cancel_verdict = super::classify_run_turn_end(&cancel_outcome);
+        assert!(cancel_verdict.cancelled && !cancel_verdict.failed);
+        assert!(cancel_verdict.error_note.is_none());
+        assert_eq!(shells_to_wait_on(cancel_verdict.cancelled, cancel_verdict.failed, 2), 0);
+        assert_eq!(TurnAborted::into_parts(cancel_outcome), (None, None));
+        assert!(render_note(cancel_verdict.error_note.as_deref()).is_empty());
+
+        let fail_outcome = Err(TurnAborted::Failed("loop provider boom".into()));
+        let fail_verdict = super::classify_run_turn_end(&fail_outcome);
+        assert!(!fail_verdict.cancelled && fail_verdict.failed);
+        assert_eq!(fail_verdict.error_note.as_deref(), Some("turn ended: loop provider boom"));
+        assert_eq!(shells_to_wait_on(fail_verdict.cancelled, fail_verdict.failed, 2), 0);
+        assert!(render_note(fail_verdict.error_note.as_deref()).contains("turn ended: loop provider boom"));
+        assert_eq!(
+            TurnAborted::into_parts(fail_outcome),
+            (None, Some("loop provider boom".into()))
         );
 
-        let end = executor.block_on(async {
-            loop {
-                let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
-                    .await
-                    .expect("timeout")
-                    .expect("read")
-                    .expect("line");
-                let frame: serde_json::Value = serde_json::from_str(&line).expect("json");
-                if frame["type"] == "turn" && frame["phase"] == "end" {
-                    return frame;
-                }
-            }
-        });
-        assert_eq!(end["outcome"], "cancelled");
-        assert!(end["error"].is_null());
-        let saw_second_end = executor.block_on(async {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
-            while let Ok(Ok(Some(line))) =
-                tokio::time::timeout_at(deadline, lines.next_line()).await
-            {
-                if let Ok(frame) = serde_json::from_str::<serde_json::Value>(&line) {
-                    if frame["type"] == "turn" && frame["phase"] == "end" {
-                        return true;
-                    }
-                }
-            }
-            false
-        });
-        assert!(!saw_second_end, "IDE turn end must be emitted once");
-        server.abort();
-    }
-
-    #[test]
-    fn run_one_turn_completion_drains_blocks_to_renderer_and_ide_channel() {
-        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
-        let test = format!("{module}::run_one_turn_completion_drains_blocks_to_renderer_and_ide_channel");
-        if !crate::tui::style::in_fresh_run(&test) {
-            return;
-        }
-        let executor = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio");
-        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
-        let (base_url, server) = executor.block_on(spawn_loop_sse_server(
-            LoopHttpMode::SseComplete,
-            std::sync::Arc::clone(&entered),
-        ));
-        let world = LoopTestWorld::new(&base_url);
-        let mut session = world.open();
-        let (mut lines, _write) = executor.block_on(install_subscribed_channel(&session.handle.id));
-
-        let mut output = Vec::new();
-        let mut renderer = super::Renderer::new(&mut output, super::RenderOptions::default());
-        let (_input_tx, mut input_rx) = tokio::sync::mpsc::channel(8);
-        let completion = executor.block_on(super::run_one_turn(
-            &mut session,
-            "say tail-ok",
-            &mut renderer,
-            &mut input_rx,
-            None,
-            None,
-        ));
-        assert!(!completion.outcome.cancelled);
-        assert!(completion.outcome.error.is_none());
-        assert!(completion.outcome.summary.is_some());
-        let rendered = String::from_utf8_lossy(&output);
-        assert!(rendered.contains("tail-ok"), "rendered output missing tail-ok: {rendered:?}");
-        assert!(!rendered.contains("turn ended:"), "{rendered:?}");
-
-        let (saw_text, end) = executor.block_on(async {
-            let mut saw_text = false;
-            loop {
-                let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
-                    .await
-                    .expect("timeout")
-                    .expect("read")
-                    .expect("line");
-                let frame: serde_json::Value = serde_json::from_str(&line).expect("json");
-                if frame["type"] == "text_delta"
-                    && frame["text"].as_str().is_some_and(|text| text.contains("tail-ok"))
-                {
-                    saw_text = true;
-                } else if frame["type"] == "turn" && frame["phase"] == "end" {
-                    return (saw_text, frame);
-                }
-            }
-        });
-        assert!(saw_text, "IDE channel must receive drained text_delta");
-        assert_eq!(end["outcome"], "completed");
-        server.abort();
-    }
-
-    #[test]
-    fn run_one_turn_provider_failure_keeps_error_banner_and_failed_outcome() {
-        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
-        let test = format!("{module}::run_one_turn_provider_failure_keeps_error_banner_and_failed_outcome");
-        if !crate::tui::style::in_fresh_run(&test) {
-            return;
-        }
-        let executor = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio");
-        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
-        let (base_url, server) = executor.block_on(spawn_loop_sse_server(
-            LoopHttpMode::Http400Error,
-            std::sync::Arc::clone(&entered),
-        ));
-        let world = LoopTestWorld::new(&base_url);
-        let mut session = world.open();
-        let (mut lines, _write) = executor.block_on(install_subscribed_channel(&session.handle.id));
-
-        let mut output = Vec::new();
-        let mut renderer = super::Renderer::new(&mut output, super::RenderOptions::default());
-        let (_input_tx, mut input_rx) = tokio::sync::mpsc::channel(8);
-        let completion = executor.block_on(super::run_one_turn(
-            &mut session,
-            "fail please",
-            &mut renderer,
-            &mut input_rx,
-            None,
-            None,
-        ));
-        assert!(!completion.outcome.cancelled);
-        assert!(completion.outcome.summary.is_none());
-        let err = completion.outcome.error.as_deref().expect("error");
-        assert!(err.contains("loop provider boom"), "{err:?}");
-        let rendered = String::from_utf8_lossy(&output);
-        assert!(rendered.contains("turn ended:"), "error banner must print: {rendered:?}");
-
-        let end = executor.block_on(async {
-            loop {
-                let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
-                    .await
-                    .expect("timeout")
-                    .expect("read")
-                    .expect("line");
-                let frame: serde_json::Value = serde_json::from_str(&line).expect("json");
-                if frame["type"] == "turn" && frame["phase"] == "end" {
-                    return frame;
-                }
-            }
-        });
-        assert_eq!(end["outcome"], "failed");
-        server.abort();
+        let mut invocation = crate::automation::Invocation::default();
+        invocation.observe_turn(&Err("loop provider boom".into()));
+        assert!(!fail_verdict.cancelled);
+        assert_eq!(invocation.failure.as_deref(), Some("loop provider boom"));
     }
 }

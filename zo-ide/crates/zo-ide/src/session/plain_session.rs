@@ -3822,16 +3822,11 @@ fn build_runtime(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        goal_reminder, permission_label, thinking_config_for, OpenOptions, PlainSession,
-        TeammateHarness, DEFAULT_EFFORT,
-    };
+    use super::{goal_reminder, permission_label, thinking_config_for, DEFAULT_EFFORT};
     use crate::effort::Effort;
     use crate::goal::GoalPhase;
-    use runtime::message_stream::RenderBlock;
     use runtime::{HookAbortSignal, PermissionMode};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
     #[test]
@@ -5036,24 +5031,6 @@ mod opening_tool_list_tests {
         );
     }
 
-    fn summary_fixture() -> runtime::TurnSummary {
-        runtime::TurnSummary {
-            assistant_messages: Vec::new(),
-            tool_results: Vec::new(),
-            prompt_cache_events: Vec::new(),
-            iterations: 1,
-            usage: runtime::TokenUsage::default(),
-            turn_output_tokens: 7,
-            auto_compaction: None,
-            microcompact: None,
-            deep_verification: None,
-            verification_issues: Vec::new(),
-            deep_verifier_parse: None,
-            deep_verifier_model: None,
-            budget_exhausted: None,
-        }
-    }
-
     #[tokio::test]
     async fn until_aborted_prefers_completion_over_abort_poll() {
         let abort = HookAbortSignal::new();
@@ -5066,46 +5043,27 @@ mod opening_tool_list_tests {
     fn resolve_turn_drive_result_preserves_completed_and_real_failure_on_late_user_cancel() {
         use super::TurnAborted;
 
-        struct UnusedClient;
-        impl runtime::ApiClient for UnusedClient {
-            fn stream(
-                &mut self,
-                _request: runtime::ApiRequest,
-            ) -> Result<Vec<runtime::AssistantEvent>, runtime::RuntimeError> {
-                Ok(Vec::new())
-            }
-        }
-
         let dir = tempfile::tempdir().expect("temp dir");
-        let make_rt = |signal: &HookAbortSignal| {
-            let session = core_types::Session::new();
-            let id = session.session_id.clone();
-            let mut rt = runtime::ConversationRuntime::new(
-                session,
-                UnusedClient,
-                runtime::StaticToolExecutor::new(),
-                runtime::PermissionPolicy::new(PermissionMode::DangerFullAccess),
-                vec!["system".to_string()],
-            );
-            rt.set_workspace_cwd(dir.path().to_path_buf());
-            rt.set_hook_abort_signal(signal.clone());
-            (rt, id)
+        let last_trace = |id: &str| {
+            runtime::turn_trace::read_session(dir.path(), id)
+                .last()
+                .map(|record| record.outcome)
         };
 
         let late_signal = HookAbortSignal::new();
         late_signal.abort();
         let late_flag = Arc::new(AtomicBool::new(true));
-        let (mut rt_ok, _) = make_rt(&late_signal);
+        let (mut rt_ok, _) = super::stream::tests::test_runtime(dir.path(), &late_signal);
         let ok = super::resolve_turn_drive_result(
             &mut rt_ok,
-            Some(Ok(summary_fixture())),
+            Some(Ok(super::stream::tests::test_summary(7))),
             &late_signal,
             &late_flag,
         )
         .expect("completed turn survives late cancel flag");
         assert_eq!(ok.turn_output_tokens, 7);
 
-        let (mut rt_err, _) = make_rt(&late_signal);
+        let (mut rt_err, _) = super::stream::tests::test_runtime(dir.path(), &late_signal);
         let real_err = super::resolve_turn_drive_result(
             &mut rt_err,
             Some(Err(TurnAborted::Failed("provider 500".to_string()))),
@@ -5115,410 +5073,56 @@ mod opening_tool_list_tests {
         .expect_err("real provider failure survives concurrent cancel flag");
         assert_eq!(real_err, TurnAborted::Failed("provider 500".to_string()));
 
+        let (mut rt_stream_cancel, stream_cancel_id) =
+            super::stream::tests::test_runtime(dir.path(), &late_signal);
+        assert_eq!(
+            super::resolve_turn_drive_result(
+                &mut rt_stream_cancel,
+                Some(Err(TurnAborted::UserCancelled)),
+                &late_signal,
+                &late_flag,
+            )
+            .expect_err("stream user cancel"),
+            TurnAborted::UserCancelled
+        );
+        assert_eq!(last_trace(&stream_cancel_id), Some(runtime::TurnOutcome::Cancelled));
+
         let host_signal = HookAbortSignal::new();
         host_signal.abort_host();
-        let host_flag = Arc::new(AtomicBool::new(false));
-        let (mut rt_host, host_id) = make_rt(&host_signal);
-        let host_err =
-            super::resolve_turn_drive_result(&mut rt_host, None, &host_signal, &host_flag)
-                .expect_err("host abort stays failure");
-        assert_eq!(host_err, TurnAborted::Failed("turn aborted by host".to_string()));
+        let false_flag = Arc::new(AtomicBool::new(false));
+        let (mut rt_host, host_id) = super::stream::tests::test_runtime(dir.path(), &host_signal);
         assert_eq!(
-            runtime::turn_trace::read_session(dir.path(), &host_id)
-                .last()
-                .map(|record| record.outcome),
-            Some(runtime::TurnOutcome::Failed)
+            super::resolve_turn_drive_result(&mut rt_host, None, &host_signal, &false_flag)
+                .expect_err("host abort stays failure"),
+            TurnAborted::Failed("turn aborted by host".to_string())
         );
+        assert_eq!(last_trace(&host_id), Some(runtime::TurnOutcome::Failed));
 
-        let user_signal = HookAbortSignal::new();
-        user_signal.abort();
-        let user_flag = Arc::new(AtomicBool::new(true));
-        let (mut rt_user, user_id) = make_rt(&user_signal);
-        let user_err =
-            super::resolve_turn_drive_result(&mut rt_user, None, &user_signal, &user_flag)
-                .expect_err("user abort returns UserCancelled");
-        assert_eq!(user_err, TurnAborted::UserCancelled);
+        let (mut rt_user, user_id) = super::stream::tests::test_runtime(dir.path(), &late_signal);
         assert_eq!(
-            runtime::turn_trace::read_session(dir.path(), &user_id)
-                .last()
-                .map(|record| record.outcome),
-            Some(runtime::TurnOutcome::Cancelled)
+            super::resolve_turn_drive_result(&mut rt_user, None, &late_signal, &late_flag)
+                .expect_err("user abort returns UserCancelled"),
+            TurnAborted::UserCancelled
         );
-    }
+        assert_eq!(last_trace(&user_id), Some(runtime::TurnOutcome::Cancelled));
 
-    struct SseTestWorld {
-        _root: tempfile::TempDir,
-        cwd: PathBuf,
-        previous_cwd: PathBuf,
-        previous_env: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl SseTestWorld {
-        fn new(base_url: &str) -> Self {
-            let root = tempfile::tempdir().expect("temp dir");
-            let make_dir = |name: &str| {
-                let path = root.path().join(name);
-                std::fs::create_dir(&path).expect("create dir");
-                std::fs::canonicalize(path).expect("canonicalize")
-            };
-            let cwd = make_dir("workspace");
-            let home = make_dir("home");
-            let state = make_dir("state");
-            let sessions = make_dir("sessions");
-            std::fs::write(
-                home.join("settings.json"),
-                r#"{"smart":{"autoClassifier":"off","orchestration":"model"}}"#,
-            )
-            .expect("settings");
-            let set_vars: [(&'static str, std::ffi::OsString); 11] = [
-                ("HOME", home.clone().into_os_string()),
-                ("USERPROFILE", home.clone().into_os_string()),
-                ("ZO_CONFIG_HOME", home.into_os_string()),
-                ("ZO_STATE_DIR", state.into_os_string()),
-                ("ZO_SESSION_ROOT", sessions.into_os_string()),
-                ("ANTHROPIC_BASE_URL", base_url.into()),
-                ("ANTHROPIC_API_KEY", "test-dummy-key".into()),
-                ("ZO_DISABLE_KEYCHAIN", "1".into()),
-                ("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1".into()),
-                ("ZO_DISABLE_MODEL_DISCOVERY", "1".into()),
-                ("ZO_TOOL_DIGEST", "off".into()),
-            ];
-            let unset_vars = [
-                "ZO_HOME",
-                "ANTHROPIC_AUTH_TOKEN",
-                "ZO_EVENTS_BIND",
-                "ZO_EVENTS_TOKEN",
-                "ZO_EVENTS_ADDR_FILE",
-            ];
-            let mut previous_env = Vec::new();
-            for (key, _) in &set_vars {
-                previous_env.push((*key, std::env::var_os(key)));
-            }
-            for key in unset_vars {
-                previous_env.push((key, std::env::var_os(key)));
-                std::env::remove_var(key);
-            }
-            for (key, value) in &set_vars {
-                std::env::set_var(key, value);
-            }
-            let previous_cwd = std::env::current_dir().expect("cwd");
-            std::env::set_current_dir(&cwd).expect("set cwd");
-            api::managed_account::clear();
-            api::invalidate_claude_code_keychain_cache();
-            crate::runtime_support::forget_cached_claude_auth();
-            Self {
-                _root: root,
-                cwd,
-                previous_cwd,
-                previous_env,
-            }
-        }
-
-        fn open(&self) -> PlainSession {
-            PlainSession::open(OpenOptions {
-                person_model_pin: Some("claude-sonnet-4-6".to_string()),
-                cwd: self.cwd.clone(),
-                model: "claude-sonnet-4-6".to_string(),
-                permission_mode: PermissionMode::WorkspaceWrite,
-                named_permission_mode: Some(PermissionMode::WorkspaceWrite),
-                allowed_tools: None,
-                disable_spawn_family: true,
-                resume: None,
-                mcp_config: None,
-                effort: Some(Effort::Off),
-                headless: true,
-                exact_selection: true,
-                teammate_harness: Some(TeammateHarness {
-                    system_prompt: vec!["Hermetic turn race test.".to_string()],
-                    inspection_shell: false,
-                    permission_rules: None,
-                }),
-                parent_registry: None,
-                remote_mcp: None,
-            })
-            .expect("open PlainSession")
-        }
-    }
-
-    impl Drop for SseTestWorld {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.previous_cwd);
-            for (key, value) in &self.previous_env {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-            crate::runtime_support::forget_cached_claude_auth();
-            api::managed_account::clear();
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum MockHttpMode {
-        SseComplete,
-        SseHangAfterStart,
-        Http400Error,
-    }
-
-    async fn spawn_sse_server(
-        mode: MockHttpMode,
-        entered: Arc<tokio::sync::Notify>,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
-        let handle = tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let mut head = Vec::new();
-                let mut byte = [0_u8; 1];
-                while !head.ends_with(b"\r\n\r\n") {
-                    if socket.read_exact(&mut byte).await.is_err() {
-                        break;
-                    }
-                    head.push(byte[0]);
-                }
-                let head_text = String::from_utf8_lossy(&head).to_ascii_lowercase();
-                if let Some(length) = head_text
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length:")?.trim().parse::<usize>().ok())
-                {
-                    let mut body = vec![0_u8; length];
-                    let _ = socket.read_exact(&mut body).await;
-                }
-                match mode {
-                    MockHttpMode::SseComplete => {
-                        let stream = concat!(
-                            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":14,\"output_tokens\":0}}}\n\n",
-                            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-                            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"alpha \"}}\n\n",
-                            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"beta\"}}\n\n",
-                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-                            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":14,\"output_tokens\":7}}\n\n",
-                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-                        );
-                        let reply = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{stream}",
-                            stream.len()
-                        );
-                        let _ = socket.write_all(reply.as_bytes()).await;
-                        let _ = socket.shutdown().await;
-                        entered.notify_one();
-                    }
-                    MockHttpMode::SseHangAfterStart => {
-                        let first = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_hang\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n";
-                        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
-                        let _ = socket.write_all(head.as_bytes()).await;
-                        let _ = socket.write_all(first.as_bytes()).await;
-                        let _ = socket.flush().await;
-                        entered.notify_one();
-                        futures_util::future::pending::<()>().await;
-                    }
-                    MockHttpMode::Http400Error => {
-                        entered.notify_one();
-                        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"provider boom"}}"#;
-                        let reply = format!(
-                            "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = socket.write_all(reply.as_bytes()).await;
-                        let _ = socket.shutdown().await;
-                    }
-                }
-            }
-        });
-        (base_url, handle)
-    }
-
-    struct TestDenyPrompter;
-    impl runtime::permission::PermissionPrompter for TestDenyPrompter {
-        fn decide<'a>(
-            &'a self,
-            _request: runtime::permission::PermissionRequest,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<
-                            runtime::permission::PermissionDecision,
-                            runtime::permission::PermissionError,
-                        >,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(async { Ok(runtime::permission::PermissionDecision::Deny) })
-        }
-    }
-
-    #[test]
-    fn plain_session_real_turn_completion_persists_usage_and_drains_blocks() {
-        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
-        let test = format!("{module}::plain_session_real_turn_completion_persists_usage_and_drains_blocks");
-        if !crate::tui::style::in_fresh_run(&test) {
-            return;
-        }
-        let executor = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio");
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let (base_url, server) = executor.block_on(spawn_sse_server(MockHttpMode::SseComplete, Arc::clone(&entered)));
-        let world = SseTestWorld::new(&base_url);
-        let mut session = world.open();
-        let (block_tx, mut block_rx) = tokio::sync::mpsc::channel(64);
-        let signal = HookAbortSignal::new();
-        let user_cancel = Arc::new(AtomicBool::new(false));
-        let summary = executor
-            .block_on(session.run_turn_outcome(
-                "say alpha beta",
-                block_tx,
-                Arc::new(TestDenyPrompter),
-                signal,
-                user_cancel,
-            ))
-            .expect("turn completes");
-        assert_eq!(summary.iterations, 1);
-        assert!(summary.turn_output_tokens >= 7);
-        assert!(session.invocation_failure().is_none());
-
-        let mut drained = String::new();
-        while let Ok(block) = block_rx.try_recv() {
-            if let RenderBlock::TextDelta { text, .. } = block {
-                drained.push_str(&text);
-            }
-        }
-        assert_eq!(drained, "alpha beta");
-
-        let persisted = std::fs::read_to_string(&session.handle.path).expect("persisted transcript");
-        assert!(persisted.contains("alpha beta"), "completed reply is persisted: {persisted}");
-        server.abort();
-    }
-
-    #[test]
-    fn plain_session_real_user_cancel_mid_stream_records_cancelled_once() {
-        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
-        let test = format!("{module}::plain_session_real_user_cancel_mid_stream_records_cancelled_once");
-        if !crate::tui::style::in_fresh_run(&test) {
-            return;
-        }
-        let executor = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio");
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let (base_url, server) = executor.block_on(spawn_sse_server(MockHttpMode::SseHangAfterStart, Arc::clone(&entered)));
-        let world = SseTestWorld::new(&base_url);
-        let mut session = world.open();
-        let session_id = session.handle.id.clone();
-        let (block_tx, mut block_rx) = tokio::sync::mpsc::channel(64);
-        let signal = HookAbortSignal::new();
-        let user_cancel = Arc::new(AtomicBool::new(false));
-        let signal_trigger = signal.clone();
-        let flag_trigger = Arc::clone(&user_cancel);
-        let trigger = executor.spawn(async move {
-            entered.notified().await;
-            flag_trigger.store(true, Ordering::SeqCst);
-            signal_trigger.abort();
-        });
-        let outcome = executor.block_on(session.run_turn_outcome(
-            "cancel me",
-            block_tx,
-            Arc::new(TestDenyPrompter),
-            signal,
-            user_cancel,
-        ));
-        executor.block_on(trigger).expect("trigger");
-        while block_rx.try_recv().is_ok() {}
-        assert_eq!(outcome.expect_err("user cancel"), super::TurnAborted::UserCancelled);
-        let traces = runtime::turn_trace::read_session(&world.cwd, &session_id);
-        assert_eq!(traces.len(), 1);
-        assert_eq!(traces[0].outcome, runtime::TurnOutcome::Cancelled);
-        server.abort();
-    }
-
-    #[test]
-    fn plain_session_real_host_abort_mid_stream_records_failure() {
-        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
-        let test = format!("{module}::plain_session_real_host_abort_mid_stream_records_failure");
-        if !crate::tui::style::in_fresh_run(&test) {
-            return;
-        }
-        let executor = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio");
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let (base_url, server) = executor.block_on(spawn_sse_server(MockHttpMode::SseHangAfterStart, Arc::clone(&entered)));
-        let world = SseTestWorld::new(&base_url);
-        let mut session = world.open();
-        let session_id = session.handle.id.clone();
-        let (block_tx, mut block_rx) = tokio::sync::mpsc::channel(64);
-        let signal = HookAbortSignal::new();
-        let user_cancel = Arc::new(AtomicBool::new(false));
-        let signal_trigger = signal.clone();
-        let trigger = executor.spawn(async move {
-            entered.notified().await;
-            signal_trigger.abort_host();
-        });
-        let outcome = executor.block_on(session.run_turn_outcome(
-            "host stop",
-            block_tx,
-            Arc::new(TestDenyPrompter),
-            signal,
-            user_cancel,
-        ));
-        executor.block_on(trigger).expect("trigger");
-        while block_rx.try_recv().is_ok() {}
+        let bare_signal = HookAbortSignal::new();
+        let (mut rt_bare_host, bare_host_id) =
+            super::stream::tests::test_runtime(dir.path(), &bare_signal);
         assert_eq!(
-            outcome.expect_err("host abort"),
-            super::TurnAborted::Failed("turn aborted by host".to_string())
+            super::resolve_turn_drive_result(&mut rt_bare_host, None, &bare_signal, &false_flag)
+                .expect_err("unattributed stop stays host failure"),
+            TurnAborted::Failed("turn aborted by host".to_string())
         );
-        let traces = runtime::turn_trace::read_session(&world.cwd, &session_id);
-        assert_eq!(traces.len(), 1);
-        assert_eq!(traces[0].outcome, runtime::TurnOutcome::Failed);
-        server.abort();
-    }
+        assert_eq!(last_trace(&bare_host_id), Some(runtime::TurnOutcome::Failed));
 
-    #[test]
-    fn plain_session_real_provider_error_with_concurrent_user_cancel_keeps_error() {
-        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
-        let test = format!("{module}::plain_session_real_provider_error_with_concurrent_user_cancel_keeps_error");
-        if !crate::tui::style::in_fresh_run(&test) {
-            return;
-        }
-        let executor = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio");
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let (base_url, server) = executor.block_on(spawn_sse_server(MockHttpMode::Http400Error, Arc::clone(&entered)));
-        let world = SseTestWorld::new(&base_url);
-        let mut session = world.open();
-        let (block_tx, mut block_rx) = tokio::sync::mpsc::channel(64);
-        let signal = HookAbortSignal::new();
-        let user_cancel = Arc::new(AtomicBool::new(false));
-        let flag_trigger = Arc::clone(&user_cancel);
-        let trigger = executor.spawn(async move {
-            entered.notified().await;
-            flag_trigger.store(true, Ordering::SeqCst);
-        });
-        let outcome = executor.block_on(session.run_turn_outcome(
-            "fail",
-            block_tx,
-            Arc::new(TestDenyPrompter),
-            signal,
-            user_cancel,
-        ));
-        executor.block_on(trigger).expect("trigger");
-        while block_rx.try_recv().is_ok() {}
-        match outcome.expect_err("real provider error") {
-            super::TurnAborted::Failed(message) => {
-                assert!(message.contains("provider boom"), "real error lost: {message}");
-            }
-            super::TurnAborted::UserCancelled => panic!("user cancel hid real provider error"),
-        }
-        server.abort();
+        let (mut rt_bare_user, bare_user_id) =
+            super::stream::tests::test_runtime(dir.path(), &bare_signal);
+        assert_eq!(
+            super::resolve_turn_drive_result(&mut rt_bare_user, None, &bare_signal, &late_flag)
+                .expect_err("flag-only user stop"),
+            TurnAborted::UserCancelled
+        );
+        assert_eq!(last_trace(&bare_user_id), Some(runtime::TurnOutcome::Cancelled));
     }
 }

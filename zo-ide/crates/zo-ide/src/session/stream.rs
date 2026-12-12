@@ -24,6 +24,18 @@ pub(crate) enum TurnAborted {
     Failed(String),
 }
 
+impl TurnAborted {
+    pub(crate) fn into_parts(
+        outcome: Result<runtime::TurnSummary, Self>,
+    ) -> (Option<runtime::TurnSummary>, Option<String>) {
+        match outcome {
+            Ok(summary) => (Some(summary), None),
+            Err(Self::UserCancelled) => (None, None),
+            Err(Self::Failed(error)) => (None, Some(error)),
+        }
+    }
+}
+
 impl std::fmt::Display for TurnAborted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -99,33 +111,36 @@ where
         }
     };
 
+    if turn_result.is_err() && !rt.hook_abort_signal().is_handled() {
+        let _ = rt.cancel_streaming_turn_by_host("render stream receiver dropped");
+    }
+    classify_stream_outcome(turn_result, rt.hook_abort_signal().origin())
+}
+
+fn classify_stream_outcome(
+    turn_result: Result<Result<runtime::TurnSummary, runtime::StreamingTurnError>, ()>,
+    origin: Option<runtime::HookAbortOrigin>,
+) -> Result<runtime::TurnSummary, TurnAborted> {
     match turn_result {
         Ok(Ok(summary)) => Ok(summary),
-        Ok(Err(runtime::StreamingTurnError::Cancelled)) => {
-            match rt.hook_abort_signal().origin() {
-                Some(runtime::HookAbortOrigin::User) => Err(TurnAborted::UserCancelled),
-                Some(runtime::HookAbortOrigin::Host) => {
-                    Err(TurnAborted::Failed("turn aborted by host".to_string()))
-                }
-                None => Err(TurnAborted::Failed(
-                    runtime::StreamingTurnError::Cancelled.to_string(),
-                )),
+        Ok(Err(runtime::StreamingTurnError::Cancelled)) => match origin {
+            Some(runtime::HookAbortOrigin::User) => Err(TurnAborted::UserCancelled),
+            Some(runtime::HookAbortOrigin::Host) => {
+                Err(TurnAborted::Failed("turn aborted by host".to_string()))
             }
-        }
+            None => Err(TurnAborted::Failed(
+                runtime::StreamingTurnError::Cancelled.to_string(),
+            )),
+        },
         Ok(Err(error)) => Err(TurnAborted::Failed(error.to_string())),
-        Err(()) => {
-            if !rt.hook_abort_signal().is_handled() {
-                let _ = rt.cancel_streaming_turn_by_host("render stream receiver dropped");
-            }
-            Err(TurnAborted::Failed(
-                "render stream receiver dropped".to_string(),
-            ))
-        }
+        Err(()) => Err(TurnAborted::Failed(
+            "render stream receiver dropped".to_string(),
+        )),
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -134,13 +149,14 @@ mod tests {
     use runtime::permission::{PermissionDecision, PermissionError, PermissionPrompter, PermissionRequest};
     use runtime::{
         ApiClient, ApiRequest, AssistantEvent, AsyncApiClient, ConversationRuntime,
-        HookAbortSignal, PermissionMode, PermissionPolicy, RuntimeError, StaticToolExecutor,
+        HookAbortOrigin, HookAbortSignal, PermissionMode, PermissionPolicy, RuntimeError,
+        StaticToolExecutor, StreamingTurnError,
     };
     use tokio::sync::{mpsc, Notify};
 
-    use super::{drive_render_stream_with, TurnAborted};
+    use super::{classify_stream_outcome, drive_render_stream_with, TurnAborted};
 
-    struct UnusedSyncClient;
+    pub(crate) struct UnusedSyncClient;
 
     impl ApiClient for UnusedSyncClient {
         fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
@@ -149,6 +165,45 @@ mod tests {
                 AssistantEvent::MessageStop,
             ])
         }
+    }
+
+    pub(crate) fn test_summary(turn_output_tokens: u32) -> runtime::TurnSummary {
+        runtime::TurnSummary {
+            assistant_messages: Vec::new(),
+            tool_results: Vec::new(),
+            prompt_cache_events: Vec::new(),
+            iterations: 1,
+            usage: runtime::TokenUsage::default(),
+            turn_output_tokens,
+            auto_compaction: None,
+            microcompact: None,
+            deep_verification: None,
+            verification_issues: Vec::new(),
+            deep_verifier_parse: None,
+            deep_verifier_model: None,
+            budget_exhausted: None,
+        }
+    }
+
+    pub(crate) fn test_runtime(
+        cwd: &std::path::Path,
+        signal: &HookAbortSignal,
+    ) -> (
+        ConversationRuntime<UnusedSyncClient, StaticToolExecutor>,
+        String,
+    ) {
+        let session = core_types::Session::new();
+        let session_id = session.session_id.clone();
+        let mut rt = ConversationRuntime::new(
+            session,
+            UnusedSyncClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+        rt.set_workspace_cwd(cwd.to_path_buf());
+        rt.set_hook_abort_signal(signal.clone());
+        (rt, session_id)
     }
 
     struct DenyPrompter;
@@ -169,7 +224,7 @@ mod tests {
             signal: HookAbortSignal,
             error: &'static str,
         },
-        EmitAndComplete(Vec<&'static str>),
+        EmitAndComplete(&'static [&'static str]),
         HangUntilDropped,
     }
 
@@ -199,12 +254,11 @@ mod tests {
                     ScriptedBehavior::EmitAndComplete(chunks) => {
                         let mut events = Vec::with_capacity(chunks.len() + 1);
                         for (index, chunk) in chunks.iter().enumerate() {
-                            let done = index + 1 == chunks.len();
                             let _ = render_tx
                                 .send(RenderBlock::TextDelta {
                                     id: text_block_id,
                                     text: (*chunk).to_string(),
-                                    done,
+                                    done: index + 1 == chunks.len(),
                                 })
                                 .await;
                             events.push(AssistantEvent::TextDelta((*chunk).to_string()));
@@ -228,91 +282,108 @@ mod tests {
         }
     }
 
-    fn test_runtime(
-        cwd: &std::path::Path,
+    async fn run_scripted(
         signal: &HookAbortSignal,
+        behavior: ScriptedBehavior,
+        drop_rx: bool,
     ) -> (
-        ConversationRuntime<UnusedSyncClient, StaticToolExecutor>,
+        tempfile::TempDir,
         String,
+        Result<runtime::TurnSummary, TurnAborted>,
+        Vec<String>,
     ) {
-        let session = core_types::Session::new();
-        let session_id = session.session_id.clone();
-        let mut rt = ConversationRuntime::new(
-            session,
-            UnusedSyncClient,
-            StaticToolExecutor::new(),
-            PermissionPolicy::new(PermissionMode::DangerFullAccess),
-            vec!["system".to_string()],
-        );
-        rt.set_workspace_cwd(cwd.to_path_buf());
-        rt.set_hook_abort_signal(signal.clone());
-        (rt, session_id)
-    }
-
-    #[tokio::test]
-    async fn user_cancel_returns_typed_user_cancelled_and_records_trace_once() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let signal = HookAbortSignal::new();
-        let (mut rt, session_id) = test_runtime(dir.path(), &signal);
-        let entered = Arc::new(Notify::new());
-        let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient {
-            behavior: ScriptedBehavior::WaitForAbort(Arc::clone(&entered)),
-        });
-        let (block_tx, mut block_rx) = mpsc::channel(64);
-        let aborter = signal.clone();
-        let trigger = tokio::spawn(async move {
-            entered.notified().await;
-            aborter.abort();
-        });
-
+        let (mut rt, session_id) = test_runtime(dir.path(), signal);
+        let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient { behavior });
+        let (block_tx, block_rx) = mpsc::channel(64);
+        let mut block_rx = (!drop_rx).then_some(block_rx);
         let outcome = drive_render_stream_with(
             &mut rt,
             client,
-            "stop this".to_string(),
+            "run".to_string(),
             Vec::new(),
             "claude-sonnet-4-6",
             block_tx,
             Arc::new(DenyPrompter),
         )
         .await;
-        trigger.await.expect("trigger");
-        while block_rx.try_recv().is_ok() {}
+        let mut texts = Vec::new();
+        if let Some(rx) = block_rx.as_mut() {
+            while let Ok(block) = rx.try_recv() {
+                if let RenderBlock::TextDelta { text, .. } = block {
+                    texts.push(text);
+                }
+            }
+        }
+        (dir, session_id, outcome, texts)
+    }
 
+    #[test]
+    fn classify_stream_outcome_and_into_parts_preserve_completed_and_real_failures() {
+        let ok = classify_stream_outcome(Ok(Ok(test_summary(9))), Some(HookAbortOrigin::User));
+        assert_eq!(ok.as_ref().expect("completed").turn_output_tokens, 9);
+        assert_eq!(TurnAborted::into_parts(ok).0.expect("summary").turn_output_tokens, 9);
+
+        assert_eq!(
+            classify_stream_outcome(Ok(Err(StreamingTurnError::Cancelled)), Some(HookAbortOrigin::User)),
+            Err(TurnAborted::UserCancelled)
+        );
+        assert_eq!(
+            TurnAborted::into_parts(Err(TurnAborted::UserCancelled)),
+            (None, None)
+        );
+        assert_eq!(
+            classify_stream_outcome(Ok(Err(StreamingTurnError::Cancelled)), Some(HookAbortOrigin::Host)),
+            Err(TurnAborted::Failed("turn aborted by host".to_string()))
+        );
+        assert_eq!(
+            classify_stream_outcome(Ok(Err(StreamingTurnError::Cancelled)), None),
+            Err(TurnAborted::Failed(StreamingTurnError::Cancelled.to_string()))
+        );
+        let failed = classify_stream_outcome(
+            Ok(Err(StreamingTurnError::Runtime(RuntimeError::new("provider 500")))),
+            Some(HookAbortOrigin::User),
+        );
+        assert_eq!(failed, Err(TurnAborted::Failed("runtime: provider 500".to_string())));
+        assert_eq!(
+            TurnAborted::into_parts(failed),
+            (None, Some("runtime: provider 500".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn user_cancel_and_host_abort_record_distinct_outcomes_and_traces() {
+        let user_signal = HookAbortSignal::new();
+        let entered = Arc::new(Notify::new());
+        let trigger = tokio::spawn({
+            let entered = Arc::clone(&entered);
+            let aborter = user_signal.clone();
+            async move {
+                entered.notified().await;
+                aborter.abort();
+            }
+        });
+        let (dir, session_id, outcome, _) =
+            run_scripted(&user_signal, ScriptedBehavior::WaitForAbort(entered), false).await;
+        trigger.await.expect("trigger");
         assert_eq!(outcome.expect_err("user cancel"), TurnAborted::UserCancelled);
         let traces = runtime::turn_trace::read_session(dir.path(), &session_id);
-        assert_eq!(traces.len(), 1, "cancelled trace is recorded once");
+        assert_eq!(traces.len(), 1);
         assert_eq!(traces[0].outcome, runtime::TurnOutcome::Cancelled);
-    }
 
-    #[tokio::test]
-    async fn host_abort_inside_stream_stays_failure_not_user_cancelled() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let signal = HookAbortSignal::new();
-        let (mut rt, session_id) = test_runtime(dir.path(), &signal);
+        let host_signal = HookAbortSignal::new();
         let entered = Arc::new(Notify::new());
-        let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient {
-            behavior: ScriptedBehavior::WaitForAbort(Arc::clone(&entered)),
+        let trigger = tokio::spawn({
+            let entered = Arc::clone(&entered);
+            let aborter = host_signal.clone();
+            async move {
+                entered.notified().await;
+                aborter.abort_host();
+            }
         });
-        let (block_tx, mut block_rx) = mpsc::channel(64);
-        let aborter = signal.clone();
-        let trigger = tokio::spawn(async move {
-            entered.notified().await;
-            aborter.abort_host();
-        });
-
-        let outcome = drive_render_stream_with(
-            &mut rt,
-            client,
-            "host stop".to_string(),
-            Vec::new(),
-            "claude-sonnet-4-6",
-            block_tx,
-            Arc::new(DenyPrompter),
-        )
-        .await;
+        let (dir, session_id, outcome, _) =
+            run_scripted(&host_signal, ScriptedBehavior::WaitForAbort(entered), false).await;
         trigger.await.expect("trigger");
-        while block_rx.try_recv().is_ok() {}
-
         assert_eq!(
             outcome.expect_err("host abort"),
             TurnAborted::Failed("turn aborted by host".to_string())
@@ -323,95 +394,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_provider_error_with_user_abort_never_turns_into_cancelled() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let signal = HookAbortSignal::new();
-        let (mut rt, _) = test_runtime(dir.path(), &signal);
-        let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient {
-            behavior: ScriptedBehavior::AbortAndFail {
-                signal: signal.clone(),
+    async fn concurrent_error_and_dropped_receiver_stay_failed_while_completion_drains_blocks() {
+        let err_signal = HookAbortSignal::new();
+        let (_, _, err_outcome, _) = run_scripted(
+            &err_signal,
+            ScriptedBehavior::AbortAndFail {
+                signal: err_signal.clone(),
                 error: "provider 500 boom",
             },
-        });
-        let (block_tx, _block_rx) = mpsc::channel(64);
-
-        let outcome = drive_render_stream_with(
-            &mut rt,
-            client,
-            "fail loudly".to_string(),
-            Vec::new(),
-            "claude-sonnet-4-6",
-            block_tx,
-            Arc::new(DenyPrompter),
+            false,
         )
         .await;
-
         assert_eq!(
-            outcome.expect_err("real runtime error"),
+            err_outcome.expect_err("real runtime error"),
             TurnAborted::Failed("runtime: provider 500 boom".to_string())
         );
-    }
 
-    #[tokio::test]
-    async fn dropped_render_receiver_reports_channel_failure_and_records_host_failure() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let signal = HookAbortSignal::new();
-        let (mut rt, session_id) = test_runtime(dir.path(), &signal);
-        let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient {
-            behavior: ScriptedBehavior::HangUntilDropped,
-        });
-        let (block_tx, block_rx) = mpsc::channel(64);
-        drop(block_rx);
-
-        let outcome = drive_render_stream_with(
-            &mut rt,
-            client,
-            "drop rx".to_string(),
-            Vec::new(),
-            "claude-sonnet-4-6",
-            block_tx,
-            Arc::new(DenyPrompter),
-        )
-        .await;
-
+        let drop_signal = HookAbortSignal::new();
+        let (dir, session_id, drop_outcome, _) =
+            run_scripted(&drop_signal, ScriptedBehavior::HangUntilDropped, true).await;
         assert_eq!(
-            outcome.expect_err("channel drop"),
+            drop_outcome.expect_err("channel drop"),
             TurnAborted::Failed("render stream receiver dropped".to_string())
         );
         let traces = runtime::turn_trace::read_session(dir.path(), &session_id);
         assert_eq!(traces.len(), 1);
         assert_eq!(traces[0].outcome, runtime::TurnOutcome::Failed);
-    }
 
-    #[tokio::test]
-    async fn completion_drains_remaining_render_blocks_before_returning() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let signal = HookAbortSignal::new();
-        let (mut rt, _) = test_runtime(dir.path(), &signal);
-        let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient {
-            behavior: ScriptedBehavior::EmitAndComplete(vec!["alpha ", "beta"]),
-        });
-        let (block_tx, mut block_rx) = mpsc::channel(64);
-
-        let summary = drive_render_stream_with(
-            &mut rt,
-            client,
-            "finish".to_string(),
-            Vec::new(),
-            "claude-sonnet-4-6",
-            block_tx,
-            Arc::new(DenyPrompter),
+        let ok_signal = HookAbortSignal::new();
+        let (_, _, ok_outcome, texts) = run_scripted(
+            &ok_signal,
+            ScriptedBehavior::EmitAndComplete(&["alpha ", "beta"]),
+            false,
         )
-        .await
-        .expect("turn completes");
-
-        assert_eq!(summary.iterations, 1);
-        let mut texts = Vec::new();
-        while let Ok(block) = block_rx.try_recv() {
-            if let RenderBlock::TextDelta { text, .. } = block {
-                texts.push(text);
-            }
-        }
+        .await;
+        assert_eq!(ok_outcome.expect("turn completes").iterations, 1);
         assert_eq!(texts, vec!["alpha ".to_string(), "beta".to_string()]);
     }
 }

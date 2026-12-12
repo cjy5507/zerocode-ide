@@ -9442,11 +9442,7 @@ impl App {
             self.redraw_in_chosen_theme();
             self.drain_deferred();
         }
-        let (summary, error) = match outcome {
-            Ok(summary) => (Some(summary), None),
-            Err(TurnAborted::UserCancelled) => (None, None),
-            Err(TurnAborted::Failed(error)) => (None, Some(error)),
-        };
+        let (summary, error) = TurnAborted::into_parts(outcome);
         let completion = TurnOutcome {
             summary,
             error,
@@ -17598,33 +17594,18 @@ mod model_window_tests {
 
     #[test]
     fn tui_turn_end_verdict_distinguishes_completed_cancelled_and_real_failure() {
-        let summary = runtime::TurnSummary {
-            assistant_messages: Vec::new(),
-            tool_results: Vec::new(),
-            prompt_cache_events: Vec::new(),
-            iterations: 1,
-            usage: runtime::TokenUsage::default(),
-            turn_output_tokens: 4,
-            auto_compaction: None,
-            microcompact: None,
-            deep_verification: None,
-            verification_issues: Vec::new(),
-            deep_verifier_parse: None,
-            deep_verifier_model: None,
-            budget_exhausted: None,
-        };
+        let summary = crate::session::stream::tests::test_summary(4);
 
-        let completed = super::classify_turn_end(&Ok(summary), false);
-        assert!(!completed.cancelled);
-        assert!(!completed.failed);
+        let completed = super::classify_turn_end(&Ok(summary.clone()), false);
+        assert!(!completed.cancelled && !completed.failed);
         assert_eq!(completed.end_kind, super::TurnEndKind::Completed);
         assert!(completed.answered);
         assert!(completed.error_note.is_none());
+        assert!(!super::classify_turn_end(&Ok(summary), true).answered);
 
         let user_cancelled =
             super::classify_turn_end(&Err(super::TurnAborted::UserCancelled), false);
-        assert!(user_cancelled.cancelled);
-        assert!(!user_cancelled.failed);
+        assert!(user_cancelled.cancelled && !user_cancelled.failed);
         assert_eq!(user_cancelled.end_kind, super::TurnEndKind::Cancelled);
         assert!(!user_cancelled.answered);
         assert!(user_cancelled.error_note.is_none());
@@ -17633,8 +17614,7 @@ mod model_window_tests {
             &Err(super::TurnAborted::Failed("provider 500".to_string())),
             false,
         );
-        assert!(!failed.cancelled);
-        assert!(failed.failed);
+        assert!(!failed.cancelled && failed.failed);
         assert_eq!(failed.end_kind, super::TurnEndKind::Error);
         assert!(!failed.answered);
         assert_eq!(failed.error_note.as_deref(), Some("turn ended: provider 500"));
@@ -17643,6 +17623,7 @@ mod model_window_tests {
         assert!(!super::compaction_cancelled(&Ok(
             super::CompactReport::NothingToCompact { kept: 2 }
         )));
+        assert!(!super::compaction_cancelled(&Err("boom".to_string())));
     }
 }
 
