@@ -1893,10 +1893,8 @@
     return known ? known[1]() : t("bots.errGeneric", "처리하지 못했습니다. 잠시 뒤에 다시 시도하세요.");
   }
 
-  function plainClearRoomError(err) {
-    return /^channel_busy$/i.test(errorWords(err).trim())
-      ? t("bots.clearRoomBusy", "진행 중인 차례나 승인이 끝난 뒤에 대화를 비울 수 있습니다.")
-      : plainError(err);
+  function plainRoomError(err, busyMessage) {
+    return /^channel_busy$/i.test(errorWords(err).trim()) ? busyMessage : plainError(err);
   }
 
   function providerMeta(provider) {
@@ -3405,7 +3403,7 @@
       syncSendButtonState();
     } catch (err) {
       closeRewindPanel();
-      dom.compileInfo.textContent = plainError(err);
+      dom.compileInfo.textContent = plainRoomError(err, t("bots.rewindBusy", "진행 중인 대화나 승인 대기가 끝나야 되감을 수 있습니다."));
     } finally {
       if (dom.btnConfirmRewind) {
         dom.btnConfirmRewind.disabled = false;
@@ -7222,7 +7220,7 @@
         await invokePerson("bots_clear_channel", { channel_id: targetId }, ev);
         applyChannelCleared(targetId);
       } catch (err) {
-        const msg = plainClearRoomError(err);
+        const msg = plainRoomError(err, t("bots.clearRoomBusy", "진행 중인 차례나 승인이 끝난 뒤에 대화를 비울 수 있습니다."));
         if (dom.roomClearError) {
           dom.roomClearError.textContent = msg;
           dom.roomClearError.hidden = false;

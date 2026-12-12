@@ -8902,6 +8902,7 @@ registerI18nCatalog("en", {
     "bots.rewindConfirmTitle": "Rewind to this point?",
     "bots.rewindConfirmDesc": "Removes {{count}} following message(s). You can undo this right after.",
     "bots.rewindConfirmBtn": "Rewind",
+    "bots.rewindBusy": "You can rewind once the current conversation ends or the pending approval is resolved.",
     "bots.undoRewindBanner": "Rewound conversation to an earlier point.",
     "bots.undoRewindBannerCount": "Rewound {{count}} message(s).",
     "bots.undoRewindBtn": "Undo rewind",

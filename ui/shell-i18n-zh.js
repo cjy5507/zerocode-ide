@@ -8901,6 +8901,7 @@ registerI18nCatalog("zh", {
     "bots.rewindConfirmTitle": "确定回退到此处吗？",
     "bots.rewindConfirmDesc": "将移除后续 {{count}} 条消息，操作后可立即撤销。",
     "bots.rewindConfirmBtn": "回退",
+    "bots.rewindBusy": "请等当前对话结束或待审批事项处理完毕后再回退。",
     "bots.undoRewindBanner": "已将对话回退到较早节点。",
     "bots.undoRewindBannerCount": "已回退 {{count}} 条消息。",
     "bots.undoRewindBtn": "撤销回退",
