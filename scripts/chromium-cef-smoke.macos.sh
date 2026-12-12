@@ -269,14 +269,16 @@ PY
   return 1
 }
 
+# A work browser refuses `eval` (workspace_eval_refused); `read` is a look, and the
+# look `close_fixture`'s close is judged at.
 assert_page_proof() {
   local label="$1" expected="$2" proof
   for _ in {1..100}; do
-    proof="$(browser eval "$label" "document.querySelector('#proof')?.textContent.trim()" 2>&1 || true)"
+    proof="$(browser read "$label" "#proof" 2>&1 || true)"
     [[ "$proof" == *"$expected"* ]] && return
     sleep 0.1
   done
-  echo "embedded CEF eval did not report $expected" >&2
+  echo "embedded CEF read did not report $expected" >&2
   printf '%s\n' "$proof" >&2
   return 1
 }
@@ -314,4 +316,4 @@ close_fixture "$label_three"
 stop_app
 
 finished=true
-echo "passed: native CEF child pane, first-request import, isolated profiles, persistent/session cookies after restart, eval, and PNG: $out"
+echo "passed: native CEF child pane, first-request import, isolated profiles, persistent/session cookies after restart, page read, and PNG: $out"
