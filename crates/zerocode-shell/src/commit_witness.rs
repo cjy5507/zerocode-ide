@@ -648,7 +648,7 @@ fn change_kept(vcs: &dyn Vcs, repo: &Path, commit: &str) -> Option<Change> {
         > = std::sync::OnceLock::new();
         KEPT.get_or_init(|| {
             std::sync::Mutex::new(zerocode_core::bounded_map::BoundedMap::new(
-                MAX_COMMIT_WITNESS_ENTRIES,
+                CHANGE_KEYS_KEPT,
             ))
         })
         .lock()
@@ -668,8 +668,10 @@ pub(crate) fn change_key_kept(vcs: &dyn Vcs, repo: &Path, commit: &str) -> Optio
     change_kept(vcs, repo, commit).map(|change| change.key)
 }
 
-/// Maximum commit change entries retained in the process-wide witness cache.
-const MAX_COMMIT_WITNESS_ENTRIES: usize = 256;
+/// How many changes a window keeps before evicting the oldest entries FIFO: every unlanded
+/// commit of every checkout it lists and every range it proves, many times over (178 unlanded on
+/// 11-20).
+const CHANGE_KEYS_KEPT: usize = 8_192;
 
 /// The commit `name` names in `repo`, in full: `Some(None)` when git knows no such commit, and
 /// `None` when git gave no answer at all.
