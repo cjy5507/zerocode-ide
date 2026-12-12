@@ -51,7 +51,10 @@ pub(crate) fn collect_multi_repo_status(
 
         let host = Host::for_workspace(&repo.path);
         let outcome = if let Some(ref git_dir) = repo.trusted_git_dir {
-            match (git_dir.to_str(), repo.path.to_str()) {
+            match (
+                dunce::simplified(git_dir).to_str(),
+                dunce::simplified(&repo.path).to_str(),
+            ) {
                 (Some(git_dir_str), Some(repo_path_str)) => host.vcs().try_within_max(
                     &repo.path,
                     &[

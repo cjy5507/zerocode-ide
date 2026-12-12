@@ -623,17 +623,19 @@ mod tests {
             ("evil-tab", "gitdir: p\t\n"),
             ("evil-multiline", "gitdir: p\nX\n"),
             ("evil-objects", "gitdir: ../.git/objects\n"),
+            #[cfg(unix)]
             ("evil-wt-space", "gitdir: ../.git/worktrees/wtx \n"),
             ("evil-wt-double-space", "gitdir:  ../.git/worktrees/wtx\n"),
             ("evil-wt-tab", "gitdir: ../.git/worktrees/wtx\t\n"),
             ("evil-wt-multiline", "gitdir: ../.git/worktrees/wtx\nX\n"),
         ];
 
-        for (dir_name, content) in payloads {
+        for (dir_name, content) in &payloads {
             let entry = root.join(dir_name);
             std::fs::create_dir_all(entry.join("p")).expect("decoy p dir");
             std::fs::write(entry.join(".git"), content).expect("write crafted .git");
         }
+        #[cfg(unix)]
         std::fs::write(
             root.join(".git/worktrees/wtx/gitdir"),
             format!("{}\n", root.join("evil-wt-space/.git").display()),
@@ -641,11 +643,11 @@ mod tests {
         .expect("back-pointer");
 
         let report = discover_nested_repos(&root, &RepoScanPolicy::default());
-        for (dir_name, _) in payloads {
+        for (dir_name, _) in &payloads {
             let entry = report
                 .repos
                 .iter()
-                .find(|repo| repo.rel_path == dir_name)
+                .find(|repo| repo.rel_path == *dir_name)
                 .unwrap_or_else(|| panic!("{dir_name} discovered"));
             assert!(
                 !entry.trusted_for_auto_status,
