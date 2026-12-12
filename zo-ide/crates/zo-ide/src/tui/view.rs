@@ -946,7 +946,13 @@ pub struct PickerRow {
     /// Named-theme colours to show beside the description.
     pub swatch: Vec<(u8, u8, u8)>,
     pub badge: Option<&'static str>,
+    /// A green ` ✔` right after the label: the answer a question was given
+    /// before (t-174220 명세 H5).
+    pub check: bool,
 }
+
+/// What follows the label of a row carrying [`PickerRow::check`].
+const CHECK_MARK: &str = " ✔";
 
 impl PickerRow {
     fn append_details(&self, line: &mut Line, show_swatches: bool) {
@@ -1181,7 +1187,10 @@ fn selection_rows(
             .min((width * 45 / 100).max(18))
     } else {
         rows.iter()
-            .map(|row| unicode_width::UnicodeWidthStr::width(row.label.as_str()))
+            .map(|row| {
+                let check = if row.check { CHECK_MARK } else { "" };
+                unicode_width::UnicodeWidthStr::width(row.label.as_str()) + unicode_width::UnicodeWidthStr::width(check)
+            })
             .max()
             .unwrap_or(0)
     };
@@ -1220,15 +1229,20 @@ fn selection_rows(
         let label = format!("{}. {}", index + 1, row.label);
         let active = index == selected;
         let marker = if active { "› " } else { "  " };
+        let check = if row.check { CHECK_MARK } else { "" };
         let mut line = two_column(
             marker,
             &label,
-            column + number,
+            (column + number).saturating_sub(unicode_width::UnicodeWidthStr::width(check)),
             &row.description,
             active,
             row.dim,
             focus,
         );
+        if row.check {
+            // Right after the label, in its own colour on every row.
+            line.spans.insert(2, Span::new(CHECK_MARK, Style::new().fg(palette::TOOL_OK)));
+        }
         row.append_details(&mut line, colors.swatches);
         let mut lines = wrap_line(&line, width, &continuation_indent);
         if let Some(band) = colors.selected_band.filter(|_| active) {
@@ -1469,6 +1483,9 @@ const PREVIEW_ROWS: usize = 12;
 /// The question overlay's left margin: its rows start two columns in.
 const QUESTION_MARGIN: &str = "  ";
 
+/// What stands between two tabs, as Claude Code spaces them (명세 H1).
+const TAB_GAP: &str = "   ";
+
 /// Columns between the longest label's colon and the answers on the `Submit`
 /// tab, as Claude Code lines them up (`Targets:  macOS`, 명세 H7).
 const REVIEW_ANSWER_GAP: usize = 2;
@@ -1564,6 +1581,9 @@ impl Question {
     pub fn toggle_at(&mut self, index: usize) {
         if let Some(slot) = self.checked.get_mut(index) {
             *slot = !*slot;
+            // The boxes are the answer (명세 K9): the answer kept follows
+            // them, so an Esc next leaves them in the scrollback as they stand.
+            self.call.answer = self.standing_answer();
         }
     }
 
@@ -1629,20 +1649,16 @@ impl Question {
             .enumerate()
             .map(|(index, row)| {
                 if self.other_index == Some(index) && !self.other_input && !self.draft.trim().is_empty() {
-                    let text = crate::util::ansi::sanitize_inline(self.draft.trim());
-                    let label = if chosen.is_some_and(|chosen| chosen.trim() == self.draft.trim()) {
-                        format!("{text} ✔")
-                    } else {
-                        text
-                    };
-                    return PickerRow { label, ..PickerRow::default() };
+                    let label = crate::util::ansi::sanitize_inline(self.draft.trim());
+                    let check = chosen.is_some_and(|chosen| chosen.trim() == self.draft.trim());
+                    return PickerRow { label, check, ..PickerRow::default() };
                 }
                 let label = match self.checked.get(index) {
                     Some(checked) => format!("[{}] {}", if *checked { "x" } else { " " }, row.label),
-                    None if self.other_index != Some(index) && chosen == Some(&row.label) => format!("{} ✔", row.label),
                     None => row.label.clone(),
                 };
-                PickerRow { label, description: row.description.clone(), dim: row.dim, ..PickerRow::default() }
+                let check = self.other_index != Some(index) && chosen == Some(&row.label);
+                PickerRow { label, description: row.description.clone(), dim: row.dim, check, ..PickerRow::default() }
             })
             .collect()
     }
@@ -1665,6 +1681,10 @@ impl Question {
         if self.is_review() {
             return out;
         }
+        // Claude Code leaves a row between its tabs and the question (명세 H3).
+        if !self.call.tabs.is_empty() {
+            out.push(Line::empty());
+        }
         // Each of the question's own lines wraps on its own: a line break
         // inside one row would start the next line where this one ended.
         for text in self.question.split('\n') {
@@ -1679,18 +1699,34 @@ impl Question {
 
     /// `Cache ✔   Checks   Targets   Submit` — Claude Code's tab row
     /// (명세 H1 · H2): a check on every question with an answer, the
-    /// `Submit` tab last, the one on screen bold in the focus colour.
+    /// `Submit` tab last, the one on screen bold in the focus colour. Where
+    /// the screen is too narrow for every tab, the first ones give way: the
+    /// tab on screen is never the one cut off.
     fn tab_row(&self, width: usize, focus: Color) -> Line {
-        let mut spans = vec![Span::raw("  ")];
         let tabs = self.call.tabs.iter().enumerate().map(|(index, tab)| {
             let answered = if index == self.call.index { self.has_answer() } else { tab.answered };
             let label = if answered { format!("{} ✔", tab.label) } else { tab.label.clone() };
             (label, index == self.call.index && !self.is_review())
         });
         let submit = std::iter::once(("Submit".to_string(), self.is_review()));
-        for (index, (label, current)) in tabs.chain(submit).enumerate() {
+        let tabs: Vec<(String, bool)> = tabs.chain(submit).collect();
+        let on_screen = tabs.iter().position(|(_, current)| *current).unwrap_or(0);
+        let row_width = |first: usize| {
+            let labels: usize =
+                tabs[first..=on_screen].iter().map(|(label, _)| unicode_width::UnicodeWidthStr::width(label.as_str())).sum();
+            QUESTION_MARGIN.len() + labels + TAB_GAP.len() * (on_screen - first)
+        };
+        // A row cut short ends in a `…`: with tabs after the one on screen,
+        // that cell is not the tab's to have.
+        let more = usize::from(on_screen + 1 < tabs.len());
+        let first = (0..on_screen).find(|first| row_width(*first) + more <= width).unwrap_or(on_screen);
+        // Where even the tab on screen alone leaves no cell for the `…`, the
+        // tabs after it are left off.
+        let last = if row_width(first) + more <= width { tabs.len() } else { on_screen + 1 };
+        let mut spans = vec![Span::raw(QUESTION_MARGIN)];
+        for (index, (label, current)) in tabs.into_iter().take(last).skip(first).enumerate() {
             if index > 0 {
-                spans.push(Span::raw("   "));
+                spans.push(Span::raw(TAB_GAP));
             }
             spans.push(if current { Span::new(label, Style::new().bold().fg(focus)) } else { Span::dim(label) });
         }
@@ -1731,16 +1767,22 @@ impl Question {
 
     /// The `Submit` tab's rows, as Claude Code lays them (명세 H7):
     /// `Cache:   Redis` per question — `Not answered` for one without —
-    /// then `Submit answers` and `Cancel` to choose between.
-    fn review_rows(&self, width: usize, max_rows: usize, focus: Color) -> Vec<Line> {
+    /// then `Submit answers` and `Cancel` to choose between. They keep to
+    /// `width` and to the `room` rows left them: the choices first, then
+    /// a blank row over them and one under, the answers in the rows over.
+    fn review_rows(&self, width: usize, room: usize, focus: Color) -> Vec<Line> {
         // The labels were made safe to print when the question was built
         // ([`super::question::label`]).
         let longest = self.call.each_row().map(|(label, _)| unicode_width::UnicodeWidthStr::width(label)).max().unwrap_or(0);
+        // The answers line up after the longest label while that column
+        // fits the screen; on a narrower one each follows its own label.
+        let aligned = QUESTION_MARGIN.len() + longest + ":".len() + REVIEW_ANSWER_GAP < width;
+        let longest = if aligned { longest } else { 0 };
         // A wrapped answer goes on under the first: margin, label, colon, gap.
         let under = Span::raw(" ".repeat(QUESTION_MARGIN.len() + longest + ":".len() + REVIEW_ANSWER_GAP));
         let mut out = vec![Line::empty()];
         for (label, answer) in self.call.each_row() {
-            let pad = longest - unicode_width::UnicodeWidthStr::width(label) + REVIEW_ANSWER_GAP;
+            let pad = longest.saturating_sub(unicode_width::UnicodeWidthStr::width(label)) + REVIEW_ANSWER_GAP;
             let mut spans = vec![Span::raw(QUESTION_MARGIN), Span::bold(format!("{label}:{:pad$}", ""))];
             spans.push(match answer {
                 Some(answer) => Span::new(crate::util::ansi::sanitize_inline(&answer.join(", ")), Style::new().fg(focus)),
@@ -1748,10 +1790,19 @@ impl Question {
             });
             out.extend(wrap_line(&Line::new(spans), width, &under));
         }
-        out.push(Line::empty());
         let focused = self.call.review.map_or(0, |row| row as usize);
-        out.extend(selection_rows(&*REVIEW_CHOICES, focused, width, max_rows, focus, None, PickerRowColors::default()));
-        out.push(Line::empty());
+        let picks = selection_rows(&*REVIEW_CHOICES, focused, width, room, focus, None, PickerRowColors::default());
+        let blanks = room.saturating_sub(picks.len()).min(2);
+        let mut choices = Vec::new();
+        if blanks > 0 {
+            choices.push(Line::empty());
+        }
+        choices.extend(picks);
+        if blanks > 1 {
+            choices.push(Line::empty());
+        }
+        out.truncate(room.saturating_sub(choices.len()));
+        out.extend(choices);
         out
     }
 
@@ -1765,7 +1816,8 @@ impl Question {
         let footer = self.footer_lines_with_focus(width, focus);
         if self.is_review() {
             let mut out = self.head_with_focus(width, focus);
-            out.extend(self.review_rows(width, max_rows, focus));
+            let room = max_rows.saturating_sub(out.len() + footer.len());
+            out.extend(self.review_rows(width, room, focus));
             out.extend(footer);
             return out;
         }
@@ -2358,8 +2410,12 @@ fn build_question(
     let footer = question.footer_lines_with_focus(frame.width, focus);
     let mut head = question.head_with_focus(frame.width, focus);
     // 컴포저의 몫은 화면이 줄 수 있는 높이에서 나머지를 뺀 것이다: 머리와 푸터, 그 앞뒤의 빈
-    // 줄 둘, 그리고 Other 는 목록의 앞뒤 빈 줄과 목록 한 줄까지. 긴 답은 그 안에서 스크롤된다.
-    let others = head.len() + footer.len() + if question.is_other_input() { 4 } else { 2 };
+    // 줄 둘, 그리고 Other 는 목록의 앞뒤 빈 줄과 목록 한 줄까지, 여러 개 고르기면 그 아래
+    // `Next` 줄까지. 긴 답은 그 안에서 스크롤된다.
+    let others = head.len()
+        + footer.len()
+        + usize::from(question.next_row.is_some())
+        + if question.is_other_input() { 4 } else { 2 };
     let (lines, (col, row)) = frame.composer.render_with_effort(
         frame.width,
         ANSWER_PLACEHOLDER,
@@ -3018,7 +3074,7 @@ mod tests {
         assert_eq!(compacting.header, "Checking the lexer");
     }
 
-    fn frame<'a>(composer: &'a Composer, status: Option<&'a Status>) -> Frame<'a> {
+    pub(super) fn frame<'a>(composer: &'a Composer, status: Option<&'a Status>) -> Frame<'a> {
         Frame {
             composer,
             effort_tier: None,
@@ -4937,5 +4993,170 @@ mod clip_tests {
         assert_eq!(plain(super::clip_newest(&rows, 10)).len(), 10, "a cell that fits is whole");
         assert_eq!(plain(super::clip_newest(&rows, 4)), [more_lines(7).as_str(), "row 7", "row 8", "row 9"]);
         assert_eq!(plain(super::clip_active(&rows, 4)), ["row 0", "row 1", "row 2", more_lines(7).as_str()]);
+    }
+}
+
+/// The question overlay's layout where Claude Code's stands apart from what
+/// zo drew in 1.1.209 (I-209-zoq-1).
+#[cfg(test)]
+mod question_tests {
+    use super::{build, palette, Question};
+    use crate::tui::ansi::{Color, Line};
+    use crate::tui::composer::Composer;
+    use runtime::message_stream::{BlockId, QuestionOption, QuestionStep, UserQuestionPrompt};
+
+    /// Question `index` of a call asking `questions` — `(chip, words,
+    /// answer)` each — as the overlay parks it.
+    fn asked(index: usize, questions: &[(&str, &str, Option<&str>)], options: &[&str], multi: bool) -> Question {
+        let (responder, _) = tokio::sync::oneshot::channel();
+        let (moves, _) = tokio::sync::oneshot::channel();
+        let answered: Vec<(String, Option<Vec<String>>)> = questions
+            .iter()
+            .map(|(_, words, answer)| ((*words).to_string(), answer.map(|answer| vec![answer.to_string()])))
+            .collect();
+        crate::tui::question::view(&UserQuestionPrompt {
+            id: BlockId(1),
+            question: questions[index].1.to_string(),
+            header: Some(questions[index].0.to_string()),
+            options: options.iter().map(|option| QuestionOption::plain(*option)).collect(),
+            multi_select: multi,
+            step: Some(QuestionStep {
+                index,
+                headers: questions.iter().map(|(chip, _, _)| (*chip).to_string()).collect(),
+                answered,
+                drafts: vec![String::new(); questions.len()],
+                again: false,
+            }),
+            moves: Some(moves),
+            responder,
+        })
+    }
+
+    const TWO: [(&str, &str, Option<&str>); 2] =
+        [("Cache", "Which store?", None), ("Checks", "Which checks?", None)];
+    const FOUR: [(&str, &str, Option<&str>); 4] = [
+        ("Cache", "Which store?", Some("Redis")),
+        ("Checks", "Which checks?", Some("Unit")),
+        ("Targets", "Which platforms?", Some("macOS")),
+        ("Owners", "Who signs?", Some("Release team")),
+    ];
+
+    fn plain(rows: &[Line]) -> Vec<String> {
+        rows.iter().map(Line::plain).collect()
+    }
+
+    /// 명세 H3: Claude Code leaves a blank row between its tabs and the
+    /// question.
+    #[test]
+    fn a_blank_row_stands_between_the_tabs_and_the_question() {
+        let rows = plain(&asked(0, &TWO, &["Redis", "Memory"], false).lines(80, 40));
+        assert_eq!(rows[2].trim_end(), "  Cache   Checks   Submit", "{rows:#?}");
+        assert_eq!(rows[3], "", "{rows:#?}");
+        assert_eq!(rows[4].trim_end(), "  Which store?", "{rows:#?}");
+    }
+
+    /// 명세 H5: the check after an answer chosen before is green — on an
+    /// option, and on the own-answer row that holds the words sent.
+    #[test]
+    fn the_check_on_an_answer_chosen_before_is_green() {
+        let check = |question: &Question, row: &str| -> Option<Option<Color>> {
+            question
+                .lines(80, 40)
+                .into_iter()
+                .find(|line| line.plain().contains(row))
+                .and_then(|line| line.spans.iter().find(|span| span.text.contains('✔')).map(|span| span.style.fg))
+        };
+        let option = asked(0, &[("Cache", "Which store?", Some("Memory")), TWO[1]], &["Redis", "Memory"], false);
+        assert_eq!(check(&option, "2. Memory ✔"), Some(Some(palette::TOOL_OK)), "under the cursor");
+        let own = asked(0, &[("Cache", "Which store?", Some("Valkey")), TWO[1]], &["Redis", "Memory"], false);
+        assert_eq!(check(&own, "3. Valkey ✔"), Some(Some(palette::TOOL_OK)), "the own-answer row");
+    }
+
+    /// A tab row wider than the screen keeps the tab on screen: the first
+    /// tabs give way, not the one the person is on.
+    #[test]
+    fn a_narrow_tab_row_keeps_the_tab_on_screen() {
+        let width = 30;
+        let mut question = asked(3, &FOUR, &["Release team", "Nobody"], false);
+        let tabs = plain(&question.lines(width, 40))[2].clone();
+        assert!(tabs.contains("Owners ✔"), "{tabs:?}");
+        question.open_review();
+        let tabs = plain(&question.lines(width, 40))[2].clone();
+        assert!(tabs.contains("Submit"), "{tabs:?}");
+        assert!(unicode_width::UnicodeWidthStr::width(tabs.as_str()) <= width, "{tabs:?}");
+    }
+
+    /// The `Submit` tab keeps to the screen's width — a label wider than
+    /// the room for its answers wraps them at the margin — and to the rows
+    /// it has: the answers give way before `Submit answers` and `Cancel`.
+    #[test]
+    fn the_submit_tab_keeps_to_the_width_and_the_rows_it_has() {
+        let width = 30;
+        let mut long = asked(1, &[("", "Which store keeps the session cache?", Some("Redis")), TWO[1]], &["Unit"], false);
+        long.open_review();
+        for row in plain(&long.lines(width, 40)) {
+            assert!(unicode_width::UnicodeWidthStr::width(row.as_str()) <= width, "{row:?} is wider than {width}");
+        }
+
+        let mut four = asked(3, &FOUR, &["Release team"], false);
+        four.open_review();
+        let rows = plain(&four.lines(80, 10));
+        assert!(rows.len() <= 10, "{} rows: {rows:#?}", rows.len());
+        assert!(rows.iter().any(|row| row.trim_end() == "› 1. Submit answers"), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.trim_end() == "  2. Cancel"), "{rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("esc to cancel")), "{rows:#?}");
+    }
+
+    /// A tab row cut short ends in `…`, and that cell is not the tab on
+    /// screen's: the four widths where the row of tabs up to it fits exactly.
+    #[test]
+    fn a_tab_row_cut_short_leaves_the_tab_on_screen_whole() {
+        let three = [("Cache", "Which store?", None), ("Checks", "Which checks?", None), ("Targets", "Which platforms?", None)];
+        let korean = [("캐시", "어느 저장소?", None), ("검사", "어떤 검사?", None)];
+        for (question, tab, width) in [
+            (asked(3, &FOUR, &["Release team"], false), "Owners ✔", 22),
+            (asked(1, &three, &["Unit"], false), "Checks", 16),
+            (asked(1, &korean, &["단위"], false), "검사", 13),
+            (asked(0, &TWO, &["Redis"], false), "Cache", 7),
+        ] {
+            let tabs = plain(&question.lines(width, 40))[2].clone();
+            assert!(tabs.contains(tab), "{tab:?} at {width}: {tabs:?}");
+            assert!(unicode_width::UnicodeWidthStr::width(tabs.as_str()) <= width, "{tabs:?} is wider than {width}");
+        }
+    }
+
+    /// A `Submit` tab with fewer than four rows to spare gives its blank
+    /// rows up before `Submit answers` and `Cancel`, and the help rows stay
+    /// on screen.
+    #[test]
+    fn a_short_submit_tab_gives_up_its_blank_rows_first() {
+        let mut four = asked(3, &FOUR, &["Release team"], false);
+        four.open_review();
+        for (width, height, cancel) in [(30, 10, true), (80, 7, true), (80, 5, false)] {
+            let rows = plain(&four.lines(width, height));
+            assert!(rows.len() <= height, "{width}x{height}: {} rows: {rows:#?}", rows.len());
+            assert!(rows.last().is_some_and(|row| row.contains("esc to cancel")), "{width}x{height}: {rows:#?}");
+            assert!(rows.iter().any(|row| row.trim_end() == "› 1. Submit answers"), "{width}x{height}: {rows:#?}");
+            if cancel {
+                assert!(rows.iter().any(|row| row.trim_end() == "  2. Cancel"), "{width}x{height}: {rows:#?}");
+            }
+        }
+    }
+
+    /// A multi-select question's own answer, its input open: the composer
+    /// takes what the screen leaves, the `Next` row counted.
+    #[test]
+    fn an_open_own_answer_leaves_the_next_row_its_room() {
+        let mut question = asked(1, &TWO, &["Unit", "e2e"], true);
+        assert!(question.begin_other_input());
+        let mut composer = Composer::new();
+        composer.insert_str(&"word ".repeat(200));
+        let mut frame = super::tests::frame(&composer, None);
+        frame.question = Some(&question);
+        frame.max_rows = 16;
+        frame.max_height = 16;
+        let rows = plain(&build(&frame).0);
+        assert!(rows.len() <= 16, "{} rows: {rows:#?}", rows.len());
+        assert!(rows.iter().any(|row| row.trim() == "Next"), "{rows:#?}");
     }
 }
