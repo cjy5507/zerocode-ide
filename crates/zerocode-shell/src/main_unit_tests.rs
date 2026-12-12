@@ -45356,40 +45356,25 @@ mod scm_git_blame_tests {
     }
 
     #[test]
-    fn bots_yolo_mode_resolves_catalog_and_live_acp_modes_and_defaults_off() {
+    fn bots_yolo_mode_decides_auto_allow_derives_antigravity_args_and_defaults_off() {
         use crate::bots_runtime::WarmSessionFingerprint;
-        use crate::cmd::bots::resolve_yolo_wire_mode;
-        use crate::wire_runtime::WireMode;
+        use crate::cmd::bots::{antigravity_yolo_args, decide_yolo_auto_allow};
         use zerocode_core::bots::{BotProvider, BotRuntimeBinding};
 
-        // Cataloged providers derive bypass mode from zerocode-core's permission_modes.
-        assert_eq!(
-            resolve_yolo_wire_mode("claude", &[]).as_deref(),
-            Some("bypassPermissions")
-        );
-        assert_eq!(
-            resolve_yolo_wire_mode("codex", &[]).as_deref(),
-            Some("never")
-        );
+        // Tool/plan approvals auto-allow only when YOLO is enabled; clarifying questions never skip.
+        assert!(decide_yolo_auto_allow(true, "approval"));
+        assert!(!decide_yolo_auto_allow(true, "question"));
+        assert!(!decide_yolo_auto_allow(false, "approval"));
+        assert!(!decide_yolo_auto_allow(false, "question"));
 
-        // ACP CLIs without cataloged modes pick live advertised yolo/bypass modes when present.
-        let gemini_modes = vec![
-            WireMode {
-                id: "default".to_string(),
-                label: "Default".to_string(),
-                description: None,
-            },
-            WireMode {
-                id: "yolo".to_string(),
-                label: "YOLO".to_string(),
-                description: None,
-            },
-        ];
-        assert_eq!(
-            resolve_yolo_wire_mode("gemini", &gemini_modes).as_deref(),
-            Some("yolo")
-        );
-        assert_eq!(resolve_yolo_wire_mode("opencode", &[]), None);
+        // Antigravity flags come straight from zerocode_core::launch::default_launch_args.
+        let expected_agy: Vec<String> =
+            zerocode_core::launch::default_launch_args(BotProvider::Antigravity.slug())
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+        assert!(!expected_agy.is_empty());
+        assert_eq!(antigravity_yolo_args(), expected_agy);
 
         // Legacy JSON without `yolo` always deserializes as false (opt-in only).
         let legacy: BotRuntimeBinding = serde_json::from_str(

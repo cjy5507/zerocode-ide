@@ -5576,13 +5576,15 @@ async function checkBotsV3Phase2(page, baseUrl) {
     await page.locator("#room-bg-indicator").waitFor({ state: "visible" });
     assert((await page.locator("#room-bg-indicator").textContent()).trim() === "백그라운드 진행 중", "background indicator text mismatch");
 
-    // 4b. YOLO mode 1-click toggle (#btn-toggle-yolo), visible badges, and modal sync (default OFF)
+    // 4b. YOLO mode 1-click toggle (#btn-toggle-yolo), live sidebar + chat bubble badges, and modal sync (default OFF)
     const yoloBtn = page.locator("#btn-toggle-yolo");
     await yoloBtn.waitFor({ state: "visible" });
     expect(await yoloBtn.getAttribute("aria-pressed") === "false", "YOLO toggle must default to off");
+    expect(await page.locator("#transcript-items .bots-yolo-badge").count() === 0, "chat bubbles must not show YOLO badge when off");
     await yoloBtn.click();
     await page.waitForFunction(() => document.getElementById("btn-toggle-yolo")?.getAttribute("aria-pressed") === "true");
     expect(await page.locator(".bots-item .bots-yolo-badge").count() >= 1, "sidebar bot item must render YOLO badge when enabled");
+    expect(await page.locator("#transcript-items .bots-yolo-badge").count() >= 1, "chat bubble header must immediately render YOLO badge after toggle");
     await page.click("#btn-edit-bot");
     await page.locator("#bot-modal:not([hidden])").waitFor({ state: "visible" });
     expect(await page.locator("#form-yolo").isChecked(), "modal #form-yolo must reflect enabled YOLO state");
@@ -5591,6 +5593,7 @@ async function checkBotsV3Phase2(page, baseUrl) {
     await yoloBtn.click();
     await page.waitForFunction(() => document.getElementById("btn-toggle-yolo")?.getAttribute("aria-pressed") === "false");
     expect(await page.locator(".bots-item .bots-yolo-badge").count() === 0, "sidebar YOLO badge must disappear when disabled");
+    expect(await page.locator("#transcript-items .bots-yolo-badge").count() === 0, "chat bubble YOLO badge must immediately disappear after disabling");
 
     // 5. Reduced motion + Dark/Light screenshots + English repaint check
     await page.emulateMedia({ reducedMotion: "reduce" });

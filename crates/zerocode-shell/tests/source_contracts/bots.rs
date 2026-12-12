@@ -2295,17 +2295,26 @@ fn bots_yolo_mode_is_opt_in_person_only_and_never_skips_questions() {
     let set_yolo = block_after(&bots_cmd, "pub(crate) fn bots_set_yolo(");
     assert!(
         set_yolo.contains("turn_hand_of(hand) != TurnHand::Person")
+            && set_yolo.contains("cancel_running_turns_for_bot(")
             && set_yolo.contains("evict_warm_for_bot(")
             && set_yolo.contains("yolo_unsupported_for_endpoint"),
-        "bots_set_yolo must require TurnHand::Person, reject ZoEndpoint, and evict warm sessions"
+        "bots_set_yolo must require TurnHand::Person, reject ZoEndpoint, cancel running turns when disabling, and evict warm sessions"
     );
 
+    let decide = block_after(&bots_cmd, "pub(crate) fn decide_yolo_auto_allow(");
     let ask_person = block_after(&bots_cmd, "fn ask_person(&self");
     assert!(
-        ask_person.contains("self.bot.binding.yolo")
-            && ask_person.contains(r#"ask.kind != "question""#)
+        decide.contains(r#"ask_kind != "question""#)
+            && ask_person.contains("decide_yolo_auto_allow(live_bot_yolo(")
             && ask_person.contains("return PersonReply::Allow"),
-        "LiveWire::ask_person must auto-allow tool approvals in YOLO mode while still prompting for questions"
+        "LiveWire::ask_person must check live YOLO state via decide_yolo_auto_allow while still prompting for questions"
+    );
+
+    let agy_args = block_after(&bots_cmd, "pub(crate) fn antigravity_yolo_args(");
+    assert!(
+        agy_args.contains("default_launch_args(")
+            && !bots_cmd.contains("--dangerously-skip-permissions"),
+        "Antigravity YOLO flags must come from zerocode_core::launch::default_launch_args without hardcoding"
     );
 
     let self_surface = shipped_source(SELF_SURFACE);

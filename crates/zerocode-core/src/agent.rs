@@ -2753,20 +2753,6 @@ pub fn permission_reach(agent: &str, mode: &str) -> PermissionReach {
         .map_or(PermissionReach::Ask, |row| row.reach)
 }
 
-/// Preferred bypass (YOLO) mode identifier from the agent's cataloged
-/// `permission_modes` (`PermissionReach::Bypass`), preferring the strongest
-/// explicit bypass entry (e.g. `"bypassPermissions"` for Claude, `"never"` for
-/// Codex). Returns `None` when the agent publishes no cataloged modes.
-#[must_use]
-pub fn bypass_permission_mode(agent: &str) -> Option<&'static str> {
-    agent_voice(agent)
-        .permission_modes
-        .iter()
-        .rev()
-        .find(|row| row.reach == PermissionReach::Bypass)
-        .map(|row| row.mode)
-}
-
 impl std::fmt::Display for AgentKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.slug())

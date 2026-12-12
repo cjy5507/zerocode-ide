@@ -920,7 +920,7 @@
     const errSig = msg.kind === "turn_failed"
       ? `${msg.error_kind ?? ""}:${msg.trigger_seq ?? ""}:${lockedSig}`
       : "";
-    return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood, standing, memorySaved, metricsSig, errSig, afterSig, lockedSig].join("|");
+    return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.binding?.yolo ? 1 : 0, sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood, standing, memorySaved, metricsSig, errSig, afterSig, lockedSig].join("|");
   }
 
   function renderMessageRow(node, msg) {
