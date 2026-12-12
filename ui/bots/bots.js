@@ -10,6 +10,7 @@
   const MAX_BOT_ID_LEN = 48;
   const MAX_ROLE_BYTES = 16_384;
   const MAX_QUEUED_PER_BOT = 5;
+  const MAX_COMPOSER_VAULT_NOTES = 3;
   const AUTOGEN_WALL_SECONDS = 45;
   /* The form fields generation may replace (the ones asked about first) and the run settings it leaves alone. */
   const AUTOGEN_WRITTEN_FIELDS = ["name", "id", "summary", "roleMd"];
@@ -95,11 +96,19 @@
     discussionProgressByChannel: new Map(),
     activeDiscussionChannels: new Set(),
     workspaceContext: null,
-    savedMemorySeqs: new Set(),
-    savingMemorySeqs: new Set(),
+    savedMemoryKeys: new Set(),
+    savingMemoryKeys: new Set(),
+    usageRollupByChannel: new Map(),
+    undoRewindChannels: new Map(),
+    editingHumanMsg: null,
     failedTurnsByChannel: new Map(),
     composerAttachments: [],
     maxComposerAttachments: null,
+    maxBackupAccounts: null,
+    composerVaultNotes: [],
+    handedOffIdeKeys: new Set(),
+    handingOffIdeKeys: new Set(),
+    backgroundActiveByChannel: new Map(),
   };
 
   const deletedChannelIds = new Set();
@@ -110,6 +119,7 @@
   let pendingDeleteRoomId = null;
   let pendingClearRoomId = null;
   let pendingClearRoomName = "";
+  let pendingRewind = null;
   let modalInitialSnapshot = "";
   let modalInitialRoleMd = "";
   let modalLoadedDocs = null;
@@ -130,6 +140,33 @@
   let desktopInspectorOpen = true;
   let narrowInspectorOpen = false;
   let modalAccountId = "";
+  let modalAcpAgentId = "";
+  let modalBackupAccountIds = [];
+  const MAX_ATTACHMENT_PREVIEW_CACHE = 24;
+  const attachmentPreviewCache = new Map();
+  const attachmentPreviewInflight = new Map();
+
+  function setAttachmentPreviewCache(cacheKey, dataUrl) {
+    if (attachmentPreviewCache.has(cacheKey)) {
+      attachmentPreviewCache.delete(cacheKey);
+    } else if (attachmentPreviewCache.size >= MAX_ATTACHMENT_PREVIEW_CACHE) {
+      const oldestKey = attachmentPreviewCache.keys().next().value;
+      if (oldestKey !== undefined) attachmentPreviewCache.delete(oldestKey);
+    }
+    attachmentPreviewCache.set(cacheKey, dataUrl);
+  }
+
+  function evictChannelAttachmentPreviews(channelId) {
+    const prefix = `${channelId}:`;
+    for (const key of [...attachmentPreviewCache.keys()]) {
+      if (key.startsWith(prefix)) attachmentPreviewCache.delete(key);
+    }
+  }
+  let vaultSearchTimer = null;
+  let vaultSearchSeq = 0;
+  let lastRehydrateAt = 0;
+  let rehydrateDebounceTimer = null;
+  let sendComposerMessageImpl = null;
   /* The saved API connection the form was filled from, while the form still holds its address. */
   let modalSavedApiId = "";
   let savedApiKeyProbes = new Map();
@@ -270,17 +307,29 @@
     btnNewRoom: document.getElementById("btn-new-room"),
     roomBar: document.getElementById("room-bar"),
     roomTopic: document.getElementById("room-topic"),
+    roomForkBadge: document.getElementById("room-fork-badge"),
     roomMembers: document.getElementById("room-members"),
     roomWorkspaceChip: document.getElementById("room-workspace-chip"),
+    roomUsageRollup: document.getElementById("room-usage-rollup"),
     roomProgress: document.getElementById("room-discussion-progress"),
     roomProgressText: document.getElementById("room-discussion-progress-text"),
     roomProgressFill: document.getElementById("room-discussion-progress-fill"),
+    roomBgIndicator: document.getElementById("room-bg-indicator"),
     btnClearRoom: document.getElementById("btn-clear-room"),
     roomClearPanel: document.getElementById("room-clear-panel"),
     roomClearTitle: document.getElementById("room-clear-title"),
     roomClearError: document.getElementById("room-clear-error"),
     btnConfirmClearRoom: document.getElementById("btn-confirm-clear-room"),
     btnCancelClearRoom: document.getElementById("btn-cancel-clear-room"),
+    roomRewindPanel: document.getElementById("room-rewind-panel"),
+    roomRewindTitle: document.getElementById("room-rewind-title"),
+    roomRewindDesc: document.getElementById("room-rewind-desc"),
+    btnConfirmRewind: document.getElementById("btn-confirm-rewind"),
+    btnCancelRewind: document.getElementById("btn-cancel-rewind"),
+    roomUndoRewindBar: document.getElementById("room-undo-rewind-bar"),
+    roomUndoRewindText: document.getElementById("room-undo-rewind-text"),
+    btnUndoRewind: document.getElementById("btn-undo-rewind"),
+    btnDismissUndoRewind: document.getElementById("btn-dismiss-undo-rewind"),
     btnRoomSettings: document.getElementById("btn-room-settings"),
     roomModal: document.getElementById("room-modal"),
     roomModalForm: document.getElementById("room-modal-form"),
@@ -346,6 +395,11 @@
     liveStreamStatus: document.getElementById("live-stream-status"),
     failedTurnStrip: document.getElementById("failed-turn-strip"),
     composerForm: document.getElementById("composer-form"),
+    btnAttachVault: document.getElementById("btn-attach-vault"),
+    vaultPickerPopover: document.getElementById("vault-picker-popover"),
+    vaultSearchInput: document.getElementById("vault-search-input"),
+    vaultSearchResults: document.getElementById("vault-search-results"),
+    vaultSearchEmpty: document.getElementById("vault-search-empty"),
     btnAttachFiles: document.getElementById("btn-attach-files"),
     composerAttachments: document.getElementById("composer-attachments"),
     composerInput: document.getElementById("composer-input"),
@@ -365,6 +419,9 @@
     modalTitle: document.getElementById("modal-title"),
     modalPreview: document.getElementById("modal-avatar-preview"),
     modalAccountStatus: document.getElementById("modal-account-status"),
+    botBackupAccountsWrap: document.getElementById("bot-backup-accounts-wrap"),
+    botBackupAccountsLabel: document.getElementById("bot-backup-accounts-label"),
+    botBackupAccountsList: document.getElementById("bot-backup-accounts-list"),
     btnRefreshContext: document.getElementById("btn-refresh-context"),
     btnSubmitBot: document.getElementById("btn-submit-bot"),
     btnCloseModal: document.getElementById("btn-close-modal"),
@@ -393,6 +450,8 @@
     formSummary: document.getElementById("form-bot-summary"),
     formProvider: document.getElementById("form-provider"),
     formAccount: document.getElementById("form-account"),
+    formAcpAgentField: document.getElementById("form-acp-agent-field"),
+    formAcpAgent: document.getElementById("form-acp-agent"),
     formModel: document.getElementById("form-model"),
     formEffort: document.getElementById("form-effort"),
     formEffortField: document.getElementById("form-effort-field"),
@@ -750,21 +809,115 @@
     return "execution_failed";
   }
 
+  function memoryKey(channelId, seq) {
+    return `${channelId || state.activeChannelId}:${seq}`;
+  }
+
+  function isMemorySeqSaved(channelId, seq) {
+    if (seq == null) return false;
+    const ch = channelId || state.activeChannelId;
+    if (state.savedMemoryKeys.has(memoryKey(ch, seq))) return true;
+    const saved = state.rooms.get(ch)?.saved_memory_seqs;
+    return Array.isArray(saved) && saved.includes(seq);
+  }
+
+  function recordSavedMemorySeq(channelId, seq) {
+    if (seq == null) return;
+    const ch = channelId || state.activeChannelId;
+    const key = memoryKey(ch, seq);
+    state.savedMemoryKeys.add(key);
+    state.savingMemoryKeys.delete(key);
+    const room = state.rooms.get(ch);
+    if (room) {
+      if (!Array.isArray(room.saved_memory_seqs)) room.saved_memory_seqs = [];
+      if (!room.saved_memory_seqs.includes(seq)) room.saved_memory_seqs.push(seq);
+    } else {
+      state.rooms.set(ch, {
+        topic: "",
+        member_bot_ids: [],
+        discussion_max_turns: null,
+        extra_round_max_turns: null,
+        delegation_max_turns: null,
+        saved_memory_seqs: [seq],
+        forked_from: null,
+      });
+    }
+  }
+
+  function clearMemoryKeysForChannel(channelId) {
+    if (!channelId) return;
+    const prefix = `${channelId}:`;
+    for (const key of [...state.savedMemoryKeys]) {
+      if (key.startsWith(prefix)) state.savedMemoryKeys.delete(key);
+    }
+    for (const key of [...state.savingMemoryKeys]) {
+      if (key.startsWith(prefix)) state.savingMemoryKeys.delete(key);
+    }
+    for (const key of [...state.handedOffIdeKeys]) {
+      if (key.startsWith(prefix)) state.handedOffIdeKeys.delete(key);
+    }
+    for (const key of [...state.handingOffIdeKeys]) {
+      if (key.startsWith(prefix)) state.handingOffIdeKeys.delete(key);
+    }
+    const room = state.rooms.get(channelId);
+    if (room) room.saved_memory_seqs = [];
+  }
+
+  function countMessagesAfter(msg) {
+    if (msg._live || msg._optimistic || typeof msg.seq !== "number") return 0;
+    const at = indexOfMessage(msg);
+    if (at < 0) return 0;
+    let count = 0;
+    for (let i = at + 1; i < state.messages.length; i += 1) {
+      if (!state.messages[i]?._optimistic) count += 1;
+    }
+    return count;
+  }
+
+  function hasMessagesAfter(msg) {
+    return countMessagesAfter(msg) > 0;
+  }
+
+  function prevSeqBefore(msg) {
+    const at = indexOfMessage(msg);
+    if (at > 0) {
+      for (let i = at - 1; i >= 0; i -= 1) {
+        if (typeof state.messages[i]?.seq === "number") return state.messages[i].seq;
+      }
+    }
+    return state.hasMore && typeof msg.seq === "number" && msg.seq > 0 ? msg.seq - 1 : 0;
+  }
+
+  function isEditingHumanMsg(channelId, seq) {
+    return Boolean(
+      state.editingHumanMsg
+      && state.editingHumanMsg.channelId === channelId
+      && state.editingHumanMsg.seq === seq,
+    );
+  }
+
   function messageRowKey(msg) {
     const facts = rowFacts(msg);
+    const ch = msg.channel_id || state.activeChannelId;
+    const lockedSig = isChannelLocked(ch) ? 1 : 0;
+    const afterSig = hasMessagesAfter(msg) ? 1 : 0;
     const shape = [msg.seq, msg.kind, facts.first ? 1 : 0, facts.last ? 1 : 0, facts.divider ? 1 : 0, facts.replyTo];
-    if (msg.kind === "human") return [...shape, msg.text?.length || 0, msg.attachments?.length || 0].join("|");
+    if (msg.kind === "human") {
+      const editingSig = !msg._live && !msg._optimistic && isEditingHumanMsg(ch, msg.seq) ? 1 : 0;
+      const attSig = (msg.attachments || []).map((a) => `${a.stored_rel_path || a.display_path || a.path}:${a.is_image ? 1 : 0}`).join(",");
+      return [...shape, msg.text?.length || 0, msg.attachments?.length || 0, attSig, editingSig, afterSig, lockedSig].join("|");
+    }
     const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
     const mood = facts.first ? state.moods[msg.sender_id] || sender?.appearance?.mood || "idle" : "";
     const standing = msg.kind === "delegation_plan" ? delegationSignature(msg) : "";
     const memorySaved = (msg.kind === "discussion_conclusion" || msg.kind === "delegation_result")
-      ? `${state.savedMemorySeqs.has(msg.seq) ? 1 : 0}:${state.savingMemorySeqs.has(msg.seq) ? 1 : 0}`
+      ? `${isMemorySeqSaved(ch, msg.seq) ? 1 : 0}:${state.savingMemoryKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}:${state.handedOffIdeKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}:${state.handingOffIdeKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}`
       : "";
     const metricsSig = msg.metrics ? `${msg.metrics.duration_ms ?? ""}:${msg.metrics.model ?? ""}:${msg.metrics.warm ? 1 : 0}` : "";
     const errSig = msg.kind === "turn_failed"
-      ? `${msg.error_kind ?? ""}:${msg.trigger_seq ?? ""}:${isChannelLocked(msg.channel_id || state.activeChannelId) ? "1" : "0"}`
+      ? `${msg.error_kind ?? ""}:${msg.trigger_seq ?? ""}:${lockedSig}`
       : "";
-    return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood, standing, memorySaved, metricsSig, errSig].join("|");
+    return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood, standing, memorySaved, metricsSig, errSig, afterSig, lockedSig].join("|");
   }
 
   function renderMessageRow(node, msg) {
@@ -902,6 +1055,58 @@
       col.appendChild(ref);
     }
 
+    const msgChannelId = msg.channel_id || state.activeChannelId;
+    const editingThisHuman = mine && !msg._live && !msg._optimistic && typeof msg.seq === "number" && isEditingHumanMsg(msgChannelId, msg.seq);
+
+    if (editingThisHuman) {
+      const editBox = document.createElement("div");
+      editBox.className = "bots-msg-edit-box";
+      const editInput = document.createElement("textarea");
+      editInput.className = "bots-textarea bots-msg-edit-input";
+      editInput.rows = 2;
+      editInput.value = msg.text || "";
+      editInput.setAttribute("aria-label", t("bots.msgEditInputAria", "메시지 수정"));
+      const editActions = document.createElement("div");
+      editActions.className = "bots-msg-edit-actions";
+      const cancelEditBtn = document.createElement("button");
+      cancelEditBtn.type = "button";
+      cancelEditBtn.className = "bots-btn bots-btn-ghost bots-msg-edit-cancel";
+      cancelEditBtn.textContent = t("bots.cancel", "취소");
+      const rewindSendBtn = document.createElement("button");
+      rewindSendBtn.type = "button";
+      rewindSendBtn.className = "bots-btn bots-btn-secondary bots-msg-edit-rewind-send";
+      rewindSendBtn.textContent = t("bots.editRewindAndSend", "이 방에서 되감고 다시 보내기");
+      const forkSendBtn = document.createElement("button");
+      forkSendBtn.type = "button";
+      forkSendBtn.className = "bots-btn bots-btn-primary bots-msg-edit-fork-send";
+      forkSendBtn.textContent = t("bots.editForkAndSend", "새 방으로 분기해 보내기");
+      const prevSeq = prevSeqBefore(msg);
+      forkSendBtn.addEventListener("click", (ev) => {
+        const nextText = editInput.value.trim();
+        if (!nextText) {
+          editInput.focus();
+          return;
+        }
+        void editAndForkSend(msgChannelId, prevSeq, nextText, ev);
+      });
+      rewindSendBtn.addEventListener("click", (ev) => {
+        const nextText = editInput.value.trim();
+        if (!nextText) {
+          editInput.focus();
+          return;
+        }
+        void editAndRewindSend(msgChannelId, prevSeq, nextText, ev);
+      });
+      cancelEditBtn.addEventListener("click", () => {
+        state.editingHumanMsg = null;
+        vlist.refreshNow();
+      });
+      editActions.append(cancelEditBtn, rewindSendBtn, forkSendBtn);
+      editBox.append(editInput, editActions);
+      col.appendChild(editBox);
+      return;
+    }
+
     const row = document.createElement("div");
     row.className = "bots-msg-row";
     if (provider) row.dataset.provider = provider;
@@ -916,16 +1121,7 @@
       const attList = document.createElement("div");
       attList.className = "bots-msg-attachments";
       for (const att of msg.attachments) {
-        const chip = document.createElement("span");
-        chip.className = "bots-msg-attachment-chip";
-        chip.textContent = formatAttachmentLabel(att);
-        if (att.truncated) {
-          const trunc = document.createElement("span");
-          trunc.className = "bots-msg-attachment-trunc";
-          trunc.textContent = t("bots.attachmentTruncated", "일부만 포함됨");
-          chip.appendChild(trunc);
-        }
-        attList.appendChild(chip);
+        attList.appendChild(buildAttachmentChip(att, { removable: false, channelId: msgChannelId }));
       }
       bubble.appendChild(attList);
     }
@@ -1016,6 +1212,49 @@
       }
       col.appendChild(meta);
     }
+    const canShowActions = !msg._live
+      && !msg._optimistic
+      && typeof msg.seq === "number"
+      && ["human", "bot", "discussion_conclusion", "delegation_result", "peer_relay"].includes(msg.kind);
+    if (canShowActions) {
+      const locked = isChannelLocked(msgChannelId);
+      const trailingCount = countMessagesAfter(msg);
+      const actions = document.createElement("div");
+      actions.className = "bots-msg-actions";
+      const forkBtn = document.createElement("button");
+      forkBtn.type = "button";
+      forkBtn.className = "bots-msg-action-btn bots-msg-fork-btn";
+      forkBtn.textContent = t("bots.msgForkBtn", "분기");
+      forkBtn.title = t("bots.msgForkTitle", "이 시점까지 새 방으로 분기");
+      forkBtn.addEventListener("click", (ev) => void forkChannelAt(msgChannelId, msg.seq, ev));
+      actions.appendChild(forkBtn);
+      if (trailingCount > 0) {
+        const rewindBtn = document.createElement("button");
+        rewindBtn.type = "button";
+        rewindBtn.className = "bots-msg-action-btn bots-msg-rewind-btn";
+        rewindBtn.textContent = t("bots.msgRewindBtn", "되감기");
+        rewindBtn.title = t("bots.msgRewindTitle", "이 메시지 뒤를 지우고 여기로 되감기");
+        rewindBtn.disabled = locked;
+        rewindBtn.addEventListener("click", () => openRewindPanel(msgChannelId, msg.seq, trailingCount));
+        actions.appendChild(rewindBtn);
+      }
+      if (mine) {
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "bots-msg-action-btn bots-msg-edit-btn";
+        editBtn.textContent = t("bots.msgEditResendBtn", "수정 후 재전송");
+        editBtn.title = t("bots.msgEditResendTitle", "이 메시지를 수정해서 다시 보내기");
+        editBtn.disabled = locked;
+        editBtn.addEventListener("click", () => {
+          if (isChannelLocked(msgChannelId)) return;
+          state.editingHumanMsg = { channelId: msgChannelId, seq: msg.seq };
+          vlist.refreshNow();
+          node.querySelector(".bots-msg-edit-input")?.focus();
+        });
+        actions.appendChild(editBtn);
+      }
+      col.appendChild(actions);
+    }
   }
 
   /* The chair's closing turn is written as labelled lines (`CONCLUSION:`, an optional `DISSENT:`, `NEXT:`), in the
@@ -1071,45 +1310,108 @@
     updateDocByteLabels();
   }
 
-  function buildMemoryProposalBar(msg, items) {
-    if (!items.length || msg.seq == null) return null;
+  function extractVaultRefsFromText(text) {
+    return [...new Set(Array.from(String(text || "").matchAll(/\[\[([^\]]+)\]\]/g), (m) => m[1].trim()).filter(Boolean))];
+  }
+
+  function collectChannelVaultRefs(msg) {
+    const refs = new Set(extractVaultRefsFromText(msg?.text));
+    if (msg?.reply_to_seq != null) {
+      const parentIdx = state.indexBySeq.get(msg.reply_to_seq);
+      if (parentIdx != null) {
+        for (const ref of extractVaultRefsFromText(state.messages[parentIdx]?.text)) refs.add(ref);
+      }
+    }
+    for (const note of state.composerVaultNotes) {
+      if (note?.slug) refs.add(note.slug);
+    }
+    return [...refs];
+  }
+
+  function buildMemoryProposalBar(msg, items, handoffSpec = null) {
+    if (msg?.seq == null || (!items.length && !handoffSpec)) return null;
+    const channelId = msg.channel_id || state.activeChannelId;
+    const key = memoryKey(channelId, msg.seq);
     const bar = document.createElement("div");
     bar.className = "bots-memory-proposal-bar";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "bots-btn bots-btn-secondary bots-btn-memory-save";
-    const saved = state.savedMemorySeqs.has(msg.seq);
-    const saving = state.savingMemorySeqs.has(msg.seq);
-    btn.disabled = saved || saving;
-    if (saved) {
-      btn.dataset.saved = "true";
-      btn.textContent = t("bots.addedToMemory", "기억에 저장됨");
-    } else {
-      btn.textContent = t("bots.addToMemory", "기억에 추가");
-    }
-    if (saving) btn.setAttribute("aria-busy", "true");
-    btn.addEventListener("click", async (ev) => {
-      const targetBotId = msg.sender_id || state.activeBotId;
-      if (!targetBotId || state.savedMemorySeqs.has(msg.seq) || state.savingMemorySeqs.has(msg.seq)) return;
-      state.savingMemorySeqs.add(msg.seq);
-      vlist.refreshNow();
-      try {
-        const docs = await invokePerson("bots_append_memory", {
-          bot_id: targetBotId,
-          heading: "## Active Decisions",
-          items,
-          source_seq: msg.seq,
-        }, ev);
-        state.savedMemorySeqs.add(msg.seq);
-        syncInspectorMemoryDocs(targetBotId, docs);
-      } catch (err) {
-        dom.compileInfo.textContent = plainError(err);
-      } finally {
-        state.savingMemorySeqs.delete(msg.seq);
-        vlist.refreshNow();
+    if (items.length) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bots-btn bots-btn-secondary bots-btn-memory-save";
+      const saved = isMemorySeqSaved(channelId, msg.seq);
+      const saving = state.savingMemoryKeys.has(key);
+      btn.disabled = saved || saving;
+      if (saved) {
+        btn.dataset.saved = "true";
+        btn.textContent = t("bots.addedToMemory", "기억에 저장됨");
+      } else {
+        btn.textContent = t("bots.addToMemory", "기억에 추가");
       }
-    });
-    bar.appendChild(btn);
+      if (saving) btn.setAttribute("aria-busy", "true");
+      btn.addEventListener("click", async (ev) => {
+        const targetBotId = msg.sender_id || state.activeBotId;
+        if (!targetBotId || isMemorySeqSaved(channelId, msg.seq) || state.savingMemoryKeys.has(key)) return;
+        state.savingMemoryKeys.add(key);
+        vlist.refreshNow();
+        try {
+          const docs = await invokePerson("bots_append_memory", {
+            bot_id: targetBotId,
+            channel_id: channelId,
+            heading: "## Active Decisions",
+            items,
+            source_seq: msg.seq,
+          }, ev);
+          recordSavedMemorySeq(channelId, msg.seq);
+          syncInspectorMemoryDocs(targetBotId, docs);
+        } catch (err) {
+          dom.compileInfo.textContent = plainError(err);
+        } finally {
+          state.savingMemoryKeys.delete(key);
+          vlist.refreshNow();
+        }
+      });
+      bar.appendChild(btn);
+    }
+    if (handoffSpec) {
+      const handoffBtn = document.createElement("button");
+      handoffBtn.type = "button";
+      handoffBtn.className = "bots-btn bots-btn-secondary bots-btn-ide-handoff";
+      const handedOff = state.handedOffIdeKeys.has(key);
+      const handingOff = state.handingOffIdeKeys.has(key);
+      handoffBtn.disabled = handedOff || handingOff;
+      if (handedOff) {
+        handoffBtn.dataset.handedOff = "true";
+        handoffBtn.textContent = t("bots.handedOffToIde", "IDE로 보냄");
+      } else {
+        handoffBtn.textContent = t("bots.handoffToIde", "IDE 작업으로 보내기");
+      }
+      if (handingOff) handoffBtn.setAttribute("aria-busy", "true");
+      handoffBtn.addEventListener("click", async (ev) => {
+        if (state.handedOffIdeKeys.has(key) || state.handingOffIdeKeys.has(key)) return;
+        state.handingOffIdeKeys.add(key);
+        vlist.refreshNow();
+        try {
+          const out = await invokePerson("bots_handoff_to_ide", {
+            channel_id: channelId,
+            source_seq: msg.seq,
+            title: handoffSpec.title,
+            conclusion: handoffSpec.conclusion,
+            next_items: handoffSpec.nextItems,
+            vault_notes: collectChannelVaultRefs(msg),
+          }, ev);
+          state.handedOffIdeKeys.add(key);
+          dom.compileInfo.textContent = t("bots.handedOffToIdeNotice", "IDE 작업으로 보냈습니다: {{title}}", {
+            title: out?.title || handoffSpec.title,
+          });
+        } catch (err) {
+          dom.compileInfo.textContent = plainError(err);
+        } finally {
+          state.handingOffIdeKeys.delete(key);
+          vlist.refreshNow();
+        }
+      });
+      bar.appendChild(handoffBtn);
+    }
     return bar;
   }
 
@@ -1139,7 +1441,13 @@
       dissent.append(label, ` ${parts.dissent}`);
     }
     const items = extractMemoryItems(parts.conclusion, parts.next);
-    const proposalBar = typeof msg === "object" && msg ? buildMemoryProposalBar(msg, items) : null;
+    const chId = typeof msg === "object" && msg ? (msg.channel_id || state.activeChannelId) : state.activeChannelId;
+    const handoffSpec = typeof msg === "object" && msg ? {
+      title: activeChannelInfo(chId)?.topic?.trim() || channelLabel(chId),
+      conclusion: parts.conclusion || parts.dissent || msg.text || "",
+      nextItems: extractMemoryItems(parts.next),
+    } : null;
+    const proposalBar = typeof msg === "object" && msg ? buildMemoryProposalBar(msg, items, handoffSpec) : null;
     host.className = "bots-conclusion-cells";
     host.replaceChildren(...[
       cell(t("bots.conclusionLabel", "결론"), parts.conclusion, dissent),
@@ -1391,7 +1699,12 @@
     host.setAttribute("aria-label", t("bots.resultTitle", "결과 카드"));
     const said = nothingLeft ? "" : parts.remaining;
     const items = extractMemoryItems(parts.result, parts.next);
-    const proposalBar = buildMemoryProposalBar(msg, items);
+    const chId = msg.channel_id || state.activeChannelId;
+    const proposalBar = buildMemoryProposalBar(msg, items, {
+      title: activeChannelInfo(chId)?.topic?.trim() || channelLabel(chId),
+      conclusion: parts.result || msg.text || "",
+      nextItems: extractMemoryItems(parts.next),
+    });
     host.replaceChildren(...[
       cell(t("bots.resultCellResult", "결과"), parts.result),
       cell(t("bots.resultCellWho", "누가 무엇을 했나"), parts.who),
@@ -1533,6 +1846,7 @@
 
   function providerLabel(provider) {
     if (isEndpointProvider(provider)) return t("bots.endpointProvider", "API 연결");
+    if (provider === "acp") return "ACP";
     return provider.charAt(0).toUpperCase() + provider.slice(1);
   }
 
@@ -1655,25 +1969,46 @@
 
   /* The words of why a tool of the IDE does not run as a bot, for the reason the backend names. */
   function externalReasonWords(row) {
+    if (row.runnable_as_bot) {
+      const ready = t("bots.externalReasonAcpReady", "ACP로 봇을 만들어 바로 실행할 수 있습니다");
+      return row.installed ? ready : `${ready} · ${t("bots.externalNotInstalled", "설치되지 않음")}`;
+    }
     const why = row.reason_code === "interactive_only"
       ? t("bots.externalReasonInteractive", "터미널에서만 열 수 있고 봇으로는 돌리지 않습니다")
       : t("bots.externalReasonAcp", "봇으로 돌리는 연결이 아직 없습니다");
     return row.installed ? why : `${why} · ${t("bots.externalNotInstalled", "설치되지 않음")}`;
   }
 
-  /* One of the IDE's other tools as a line to read: its name and that it is not a bot yet, then why. */
-  function externalRow(row) {
+  /* One of the IDE's other tools as a line to read: runnable ACP tools offer a Create Bot button in the inspector. */
+  function externalRow(row, { allowCreateButton = false } = {}) {
     const item = document.createElement("li");
     item.className = "bots-shared-row bots-external-row";
     item.dataset.installed = String(Boolean(row.installed));
+    item.dataset.runnable = String(Boolean(row.runnable_as_bot));
     const head = document.createElement("div");
     head.className = "bots-external-head";
     const name = document.createElement("strong");
     name.textContent = row.label;
     const status = document.createElement("span");
-    status.className = "bots-pill";
-    status.textContent = t("bots.externalNotYet", "아직 봇으로 못 돎");
-    head.append(name, status);
+    status.className = row.runnable_as_bot ? "bots-pill bots-pill-ready" : "bots-pill";
+    status.textContent = row.runnable_as_bot
+      ? t("bots.externalRunnableAcp", "ACP 봇 지원")
+      : t("bots.externalNotYet", "아직 봇으로 못 돎");
+    if (allowCreateButton && row.runnable_as_bot) {
+      const actions = document.createElement("div");
+      actions.className = "bots-external-actions";
+      const createBtn = document.createElement("button");
+      createBtn.type = "button";
+      createBtn.className = "bots-btn bots-btn-secondary bots-external-create-btn";
+      createBtn.textContent = t("bots.externalCreateBot", "봇 만들기");
+      createBtn.addEventListener("click", (ev) => {
+        openBotModal(null, ev.currentTarget, { provider: "acp", acpAgentId: row.id });
+      });
+      actions.append(status, createBtn);
+      head.append(name, actions);
+    } else {
+      head.append(name, status);
+    }
     const why = document.createElement("span");
     why.className = "bots-field-hint";
     why.textContent = externalReasonWords(row);
@@ -1681,13 +2016,12 @@
     return item;
   }
 
-  /* The IDE's other tools, as lines to read. None is an option of the provider list: no bot runs on one yet, and a
-   * bot is never run on another provider in its place. */
-  function renderExternalProviders(list, card, count) {
+  /* The IDE's other tools, as lines to read. Only tools marked `runnable_as_bot` can be launched via ACP. */
+  function renderExternalProviders(list, card, count, opts = {}) {
     const rows = state.externalProviders ?? [];
     card.hidden = rows.length === 0;
     if (count) count.textContent = String(rows.length);
-    list.replaceChildren(...rows.map((row) => externalRow(row)));
+    list.replaceChildren(...rows.map((row) => externalRow(row, opts)));
   }
 
   /* Only the host of an address is shown, so a name or a key written into one never reaches a list. */
@@ -1763,8 +2097,8 @@
     dom.sharedSettingsList.replaceChildren(...(providerRows.length
       ? providerRows
       : [sharedRow(t("bots.sharedNoProviders", "봇에서 사용할 수 있는 제공자가 없습니다."))]));
-    renderExternalProviders(dom.sharedExternalList, dom.sharedExternalCard);
-    renderExternalProviders(dom.formExternalList, dom.formExternal, dom.formExternalCount);
+    renderExternalProviders(dom.sharedExternalList, dom.sharedExternalCard, null, { allowCreateButton: true });
+    renderExternalProviders(dom.formExternalList, dom.formExternal, dom.formExternalCount, { allowCreateButton: false });
     renderSavedApiConnections();
   }
 
@@ -2151,12 +2485,17 @@
     if (!room?.id) return;
     if (!state.channels.includes(room.id)) state.channels.push(room.id);
     if (room.display_name) state.channelNames.set(room.id, room.display_name);
+    const prev = state.rooms.get(room.id);
     state.rooms.set(room.id, {
       topic: room.topic ?? "",
       member_bot_ids: room.member_bot_ids ?? [],
       discussion_max_turns: room.discussion_max_turns ?? null,
       extra_round_max_turns: room.extra_round_max_turns ?? null,
       delegation_max_turns: room.delegation_max_turns ?? null,
+      saved_memory_seqs: Array.isArray(room.saved_memory_seqs)
+        ? [...room.saved_memory_seqs]
+        : (prev?.saved_memory_seqs ?? []),
+      forked_from: room.forked_from !== undefined ? (room.forked_from ?? null) : (prev?.forked_from ?? null),
     });
   }
 
@@ -2261,6 +2600,7 @@
       if (state.activeChannelId === channel_id) {
         for (const msg of out?.peer_replies ?? []) appendMessageIfNew(msg);
       }
+      void refreshChannelUsageRollup(channel_id);
     } catch (err) {
       if (state.activeChannelId === channel_id) dom.compileInfo.textContent = plainError(err);
     } finally {
@@ -2347,6 +2687,199 @@
     dom.roomProgress.hidden = false;
   }
 
+  function renderBackgroundIndicator() {
+    if (!dom.roomBgIndicator) return;
+    dom.roomBgIndicator.hidden = !Boolean(state.backgroundActiveByChannel.get(state.activeChannelId));
+  }
+
+  async function rehydrateActiveChannelSnapshot(channelId = state.activeChannelId) {
+    if (!channelId) return;
+    lastRehydrateAt = Date.now();
+    const snap = await invokeCmd("bots_active_turns_snapshot", { channel_id: channelId }).catch(() => null);
+    if (!snap || typeof snap !== "object" || state.activeChannelId !== channelId) return;
+
+    if (Array.isArray(snap.streams)) {
+      deleteChannelStreams(channelId);
+      for (const s of snap.streams) {
+        if (!s?.bot_id) continue;
+        const ch = s.channel_id || channelId;
+        if (s.mood) {
+          state.moods[s.bot_id] = s.mood;
+          if (isTurnMood(s.mood)) state.turnChannels.set(s.bot_id, ch);
+          else state.turnChannels.delete(s.bot_id);
+        }
+        state.liveStreams.set(streamKey(ch, s.bot_id), {
+          channelId: ch,
+          botId: s.bot_id,
+          text: s.live_text || "",
+          activity: s.activity || null,
+          activityTarget: s.activity_target || null,
+          rested: false,
+        });
+      }
+    }
+
+    if ("discussion_progress" in snap) {
+      const dp = snap.discussion_progress;
+      if (dp?.discussion_phase && !["done", "stopped"].includes(dp.discussion_phase)) {
+        state.discussionProgressByChannel.set(channelId, {
+          phase: dp.discussion_phase,
+          completed: dp.discussion_completed ?? 0,
+          total: dp.discussion_total ?? 0,
+          activeBotIds: dp.active_bot_ids ?? [],
+        });
+      } else {
+        state.discussionProgressByChannel.delete(channelId);
+      }
+    }
+
+    if (Array.isArray(snap.pending_approvals)) {
+      const others = state.approvals.filter((a) => (a.channel_id || "ch-main") !== channelId);
+      state.approvals = [...others, ...snap.pending_approvals];
+    }
+
+    if ("background_active" in snap) {
+      state.backgroundActiveByChannel.set(channelId, Boolean(snap.background_active));
+    }
+
+    if (!document.hidden) {
+      syncLiveStreamBanner();
+      renderDiscussionProgress();
+      renderBackgroundIndicator();
+      renderApprovals();
+      renderBotsRail();
+      renderStageBanner();
+      syncSendButtonState();
+    } else {
+      state.dirtyWhileHidden = true;
+    }
+  }
+
+  function scheduleRehydrateActiveChannel(channelId = state.activeChannelId) {
+    if (!channelId) return;
+    if (rehydrateDebounceTimer) {
+      clearTimeout(rehydrateDebounceTimer);
+      rehydrateDebounceTimer = null;
+    }
+    const elapsed = Date.now() - lastRehydrateAt;
+    if (elapsed >= 120) {
+      void rehydrateActiveChannelSnapshot(channelId);
+      return;
+    }
+    rehydrateDebounceTimer = setTimeout(() => {
+      rehydrateDebounceTimer = null;
+      if (!document.hidden) void rehydrateActiveChannelSnapshot(state.activeChannelId);
+    }, 120);
+  }
+
+  function formatRollupUsd(value) {
+    if (!Number.isFinite(value)) return "";
+    return value > 0 && value < 0.01 ? value.toFixed(4) : value.toFixed(2);
+  }
+
+  function renderRoomUsageRollup(channelId = state.activeChannelId) {
+    if (!dom.roomUsageRollup) return;
+    const rollup = state.usageRollupByChannel.get(channelId);
+    const totalTurns = Number(rollup?.total_turns ?? 0);
+    if (!rollup || totalTurns <= 0) {
+      dom.roomUsageRollup.hidden = true;
+      dom.roomUsageRollup.textContent = "";
+      dom.roomUsageRollup.removeAttribute("title");
+      return;
+    }
+    const lang = activeLocaleCode();
+    const input = Number(rollup.total_input_tokens ?? 0);
+    const output = Number(rollup.total_output_tokens ?? 0);
+    const cached = Number(rollup.total_cached_tokens ?? 0);
+    const totalTokens = input + output;
+    const tokensText = totalTokens.toLocaleString(lang);
+    const unpriced = Number(rollup.unpriced_turns ?? 0);
+    let label = "";
+    if (rollup.estimated_cost_usd != null) {
+      const cost = formatRollupUsd(Number(rollup.estimated_cost_usd));
+      label = unpriced > 0
+        ? t("bots.usageRollupCostWithUnpriced", "{{tokens}} 토큰 · 약 ${{cost}} (+미집계 {{count}}건)", {
+          tokens: tokensText,
+          cost,
+          count: unpriced.toLocaleString(lang),
+        })
+        : t("bots.usageRollupCost", "{{tokens}} 토큰 · 약 ${{cost}}", {
+          tokens: tokensText,
+          cost,
+        });
+    } else {
+      label = t("bots.usageRollupUnpriced", "{{tokens}} 토큰 · 비용 미집계", {
+        tokens: tokensText,
+      });
+    }
+    const lines = [
+      t("bots.usageRollupTooltipSummary", "총 {{turns}}턴 · 입력 {{input}} · 출력 {{output}} · 캐시 {{cached}}", {
+        turns: totalTurns.toLocaleString(lang),
+        input: input.toLocaleString(lang),
+        output: output.toLocaleString(lang),
+        cached: cached.toLocaleString(lang),
+      }),
+    ];
+    for (const row of rollup.by_bot ?? []) {
+      const botTokens = (Number(row.input_tokens ?? 0) + Number(row.output_tokens ?? 0)).toLocaleString(lang);
+      const turns = Number(row.turns ?? 0).toLocaleString(lang);
+      if (row.estimated_cost_usd != null) {
+        lines.push(t("bots.usageRollupBotLineCost", "{{bot}}: {{tokens}} 토큰 ({{turns}}턴) · 약 ${{cost}}", {
+          bot: botName(row.bot_id),
+          tokens: botTokens,
+          turns,
+          cost: formatRollupUsd(Number(row.estimated_cost_usd)),
+        }));
+      } else {
+        lines.push(t("bots.usageRollupBotLineUnpriced", "{{bot}}: {{tokens}} 토큰 ({{turns}}턴) · 비용 미집계", {
+          bot: botName(row.bot_id),
+          tokens: botTokens,
+          turns,
+        }));
+      }
+    }
+    dom.roomUsageRollup.textContent = label;
+    dom.roomUsageRollup.title = lines.join("\n");
+    dom.roomUsageRollup.hidden = false;
+  }
+
+  async function refreshChannelUsageRollup(channelId = state.activeChannelId) {
+    if (!channelId) return;
+    const gen = state.channelClearGen.get(channelId) || 0;
+    try {
+      const rollup = await invokeCmd("bots_channel_usage_rollup", { channel_id: channelId }).catch(() => null);
+      if (state.activeChannelId !== channelId || (state.channelClearGen.get(channelId) || 0) !== gen) return;
+      if (rollup) state.usageRollupByChannel.set(channelId, rollup);
+      else state.usageRollupByChannel.delete(channelId);
+      renderRoomUsageRollup(channelId);
+    } catch {
+      if (state.activeChannelId === channelId) {
+        state.usageRollupByChannel.delete(channelId);
+        renderRoomUsageRollup(channelId);
+      }
+    }
+  }
+
+  function renderRoomForkBadge() {
+    if (!dom.roomForkBadge) return;
+    const forked = activeChannelInfo()?.forked_from;
+    if (!forked?.channel_id) {
+      dom.roomForkBadge.hidden = true;
+      dom.roomForkBadge.textContent = "";
+      dom.roomForkBadge.removeAttribute("title");
+      return;
+    }
+    const sourceLabel = channelLabel(forked.channel_id);
+    const exists = state.channels.includes(forked.channel_id) && !deletedChannelIds.has(forked.channel_id);
+    dom.roomForkBadge.textContent = t("bots.forkedFromBadge", "#{{source}}에서 분기됨", { source: sourceLabel });
+    dom.roomForkBadge.title = t("bots.forkedFromTitle", "#{{source}}의 메시지 #{{seq}}에서 분기됨 · 클릭해 이동", {
+      source: sourceLabel,
+      seq: forked.seq ?? 0,
+    });
+    dom.roomForkBadge.disabled = !exists;
+    dom.roomForkBadge.hidden = false;
+  }
+
   /* The room's header: its topic in a line, and its bots as chips — the first is the chair, and pressing another
    * makes it the chair. Redrawn only when something it shows changed, so a streaming turn leaves a hovered chip be. */
   let roomBarSig = "";
@@ -2354,8 +2887,11 @@
     const noBots = state.registry.bots.length === 0;
     dom.roomBar.hidden = noBots;
     if (noBots) return;
+    renderRoomForkBadge();
     renderWorkspaceChip();
+    renderRoomUsageRollup();
     renderDiscussionProgress();
+    renderBackgroundIndicator();
     const room = state.rooms.get(state.activeChannelId);
     const members = roomMembers();
     const sig = [state.activeChannelId, room?.topic ?? "", document.documentElement.lang,
@@ -2633,6 +3169,7 @@
     if (!channelId) return;
     bumpChannelClearGen(channelId);
     clearCancelledStreamsForChannel(channelId);
+    clearMemoryKeysForChannel(channelId);
     state.unread.delete(channelId);
     state.pendingRelays.delete(channelId);
     state.discardedRelays.delete(channelId);
@@ -2646,9 +3183,17 @@
     for (const [botId, mapped] of [...state.turnChannels.entries()]) {
       if (mapped === channelId) state.turnChannels.delete(botId);
     }
+    state.usageRollupByChannel.delete(channelId);
+    state.undoRewindChannels.delete(channelId);
+    state.backgroundActiveByChannel.delete(channelId);
+    evictChannelAttachmentPreviews(channelId);
     clearChannelStream(channelId);
+    if (state.editingHumanMsg?.channelId === channelId) state.editingHumanMsg = null;
     if (channelId === pendingClearRoomId) {
       closeClearRoomPanel();
+    }
+    if (pendingRewind?.channelId === channelId) {
+      closeRewindPanel();
     }
     if (channelId === state.activeChannelId) {
       state.messages = [];
@@ -2657,11 +3202,15 @@
       state.nextBeforeOffset = null;
       state.hasMore = false;
       closeClearRoomPanel();
+      closeRewindPanel();
       if (!document.hidden) {
         vlist.setItems([]);
         renderTranscriptEmpty();
         renderDiscussionProgress();
+        renderBackgroundIndicator();
         renderFailedTurnStrip();
+        renderUndoRewindBar();
+        renderRoomUsageRollup(channelId);
         syncSendButtonState();
       } else {
         state.dirtyWhileHidden = true;
@@ -2670,12 +3219,167 @@
     if (!document.hidden) renderChannels();
   }
 
+  function closeRewindPanel() {
+    pendingRewind = null;
+    if (dom.roomRewindPanel) dom.roomRewindPanel.hidden = true;
+  }
+
+  function paintRewindPanel() {
+    if (!dom.roomRewindDesc || !pendingRewind) return;
+    dom.roomRewindDesc.textContent = t("bots.rewindConfirmDesc", "뒤에 있는 메시지 {{count}}개를 지웁니다. 직후에 되돌리기 취소로 복구할 수 있습니다.", {
+      count: pendingRewind.removedCount,
+    });
+  }
+
+  function openRewindPanel(channelId, upToSeq, removedCount) {
+    if (!channelId || channelId !== state.activeChannelId || isChannelLocked(channelId)) return;
+    closeClearRoomPanel();
+    pendingRewind = { channelId, upToSeq, removedCount };
+    paintRewindPanel();
+    if (dom.roomRewindPanel) {
+      dom.roomRewindPanel.hidden = false;
+      dom.btnCancelRewind?.focus();
+    }
+  }
+
+  function renderUndoRewindBar() {
+    if (!dom.roomUndoRewindBar || !dom.roomUndoRewindText) return;
+    const info = state.undoRewindChannels.get(state.activeChannelId);
+    dom.roomUndoRewindBar.hidden = !info;
+    if (!info) return;
+    dom.roomUndoRewindText.textContent = info.removedCount > 0
+      ? t("bots.undoRewindBannerCount", "메시지 {{count}}개를 되감았습니다.", { count: info.removedCount })
+      : t("bots.undoRewindBanner", "대화를 이전 시점으로 되감았습니다.");
+  }
+
+  async function forkChannelAt(sourceChannelId, upToSeq, ev) {
+    if (!sourceChannelId || upToSeq == null) return;
+    try {
+      const forked = await invokePerson("bots_fork_channel", {
+        source_channel_id: sourceChannelId,
+        up_to_seq: upToSeq,
+      }, ev);
+      if (forked?.id) {
+        rememberChannel(forked);
+        renderChannels();
+        await switchChannel(forked.id);
+      }
+    } catch (err) {
+      dom.compileInfo.textContent = plainError(err);
+    }
+  }
+
+  async function confirmRewindAction(ev) {
+    const target = pendingRewind;
+    if (!target || target.channelId !== state.activeChannelId || dom.btnConfirmRewind?.disabled) {
+      closeRewindPanel();
+      return;
+    }
+    if (dom.btnConfirmRewind) {
+      dom.btnConfirmRewind.disabled = true;
+      dom.btnConfirmRewind.setAttribute("aria-busy", "true");
+    }
+    try {
+      bumpChannelClearGen(target.channelId);
+      const res = await invokePerson("bots_rewind_channel", {
+        channel_id: target.channelId,
+        up_to_seq: target.upToSeq,
+      }, ev);
+      closeRewindPanel();
+      if (state.editingHumanMsg?.channelId === target.channelId) state.editingHumanMsg = null;
+      if (res?.has_undo_backup !== false) {
+        state.undoRewindChannels.set(target.channelId, {
+          removedCount: Number(res?.removed_count ?? target.removedCount ?? 0),
+        });
+      } else {
+        state.undoRewindChannels.delete(target.channelId);
+      }
+      renderUndoRewindBar();
+      await loadChannelTranscript(target.channelId);
+      void refreshChannelUsageRollup(target.channelId);
+      syncSendButtonState();
+    } catch (err) {
+      closeRewindPanel();
+      dom.compileInfo.textContent = plainError(err);
+    } finally {
+      if (dom.btnConfirmRewind) {
+        dom.btnConfirmRewind.disabled = false;
+        dom.btnConfirmRewind.setAttribute("aria-busy", "false");
+      }
+    }
+  }
+
+  async function undoRewindAction(ev) {
+    const channelId = state.activeChannelId;
+    if (!channelId || isChannelLocked(channelId) || dom.btnUndoRewind?.disabled) return;
+    if (dom.btnUndoRewind) {
+      dom.btnUndoRewind.disabled = true;
+      dom.btnUndoRewind.setAttribute("aria-busy", "true");
+    }
+    try {
+      bumpChannelClearGen(channelId);
+      await invokePerson("bots_undo_rewind_channel", { channel_id: channelId }, ev);
+      state.undoRewindChannels.delete(channelId);
+      renderUndoRewindBar();
+      await loadChannelTranscript(channelId);
+      void refreshChannelUsageRollup(channelId);
+      syncSendButtonState();
+    } catch (err) {
+      dom.compileInfo.textContent = plainError(err);
+    } finally {
+      if (dom.btnUndoRewind) {
+        dom.btnUndoRewind.disabled = false;
+        dom.btnUndoRewind.setAttribute("aria-busy", "false");
+      }
+    }
+  }
+
+  async function editAndForkSend(sourceChannelId, prevSeq, editedText, ev) {
+    if (!sourceChannelId || isChannelLocked(sourceChannelId) || !sendComposerMessageImpl) return;
+    try {
+      const forked = await invokePerson("bots_fork_channel", {
+        source_channel_id: sourceChannelId,
+        up_to_seq: prevSeq,
+      }, ev);
+      state.editingHumanMsg = null;
+      if (forked?.id) {
+        rememberChannel(forked);
+        renderChannels();
+        await switchChannel(forked.id);
+        await sendComposerMessageImpl(ev, { discuss: false, overrideText: editedText });
+      }
+    } catch (err) {
+      dom.compileInfo.textContent = plainError(err);
+    }
+  }
+
+  async function editAndRewindSend(channelId, prevSeq, editedText, ev) {
+    if (!channelId || isChannelLocked(channelId) || !sendComposerMessageImpl) return;
+    try {
+      bumpChannelClearGen(channelId);
+      await invokePerson("bots_rewind_channel", {
+        channel_id: channelId,
+        up_to_seq: prevSeq,
+      }, ev);
+      state.editingHumanMsg = null;
+      state.undoRewindChannels.delete(channelId);
+      renderUndoRewindBar();
+      await loadChannelTranscript(channelId);
+      await sendComposerMessageImpl(ev, { discuss: false, overrideText: editedText });
+    } catch (err) {
+      dom.compileInfo.textContent = plainError(err);
+    }
+  }
+
   function removeChannelLocally(channelId) {
     if (!channelId) return false;
     deletedChannelIds.add(channelId);
     clearCancelledStreamsForChannel(channelId);
+    clearMemoryKeysForChannel(channelId);
     const wasActive = state.activeChannelId === channelId;
     if (channelId === pendingClearRoomId) closeClearRoomPanel();
+    if (pendingRewind?.channelId === channelId) closeRewindPanel();
+    if (state.editingHumanMsg?.channelId === channelId) state.editingHumanMsg = null;
     state.channels = state.channels.filter((ch) => ch !== channelId);
     state.channelNames.delete(channelId);
     state.rooms.delete(channelId);
@@ -2684,6 +3388,9 @@
     state.discardedRelays.delete(channelId);
     state.discussionProgressByChannel.delete(channelId);
     state.failedTurnsByChannel.delete(channelId);
+    state.usageRollupByChannel.delete(channelId);
+    state.undoRewindChannels.delete(channelId);
+    state.backgroundActiveByChannel.delete(channelId);
     state.roundActions.delete(channelId);
     state.sendingTurns.delete(channelId);
     deleteChannelStreams(channelId);
@@ -2696,9 +3403,12 @@
     if (wasActive) {
       state.activeChannelId = state.channels.includes("ch-main") ? "ch-main" : (state.channels[0] || "ch-main");
       closeClearRoomPanel();
+      closeRewindPanel();
       syncLiveStreamBanner();
       renderDiscussionProgress();
+      renderBackgroundIndicator();
       renderFailedTurnStrip();
+      renderUndoRewindBar();
     }
     return wasActive;
   }
@@ -2800,7 +3510,9 @@
   async function switchChannel(channelId) {
     if (!channelId || channelId === state.activeChannelId) return;
     state.activeChannelId = channelId;
+    state.editingHumanMsg = null;
     closeClearRoomPanel();
+    closeRewindPanel();
     closeMentionPopup();
     restoreFailedDraft();
     syncSendButtonState();
@@ -2811,18 +3523,26 @@
     state.unread.delete(channelId);
     syncLiveStreamBanner();
     renderDiscussionProgress();
+    renderBackgroundIndicator();
     renderFailedTurnStrip();
+    renderUndoRewindBar();
     renderChannels();
     closeRoomModal(true);
     renderRoomBar();
     if (!activeBot()) renderStageBanner();
     void refreshWorkspaceContext(channelId);
+    void refreshChannelUsageRollup(channelId);
     await loadChannelTranscript(channelId);
+    void rehydrateActiveChannelSnapshot(channelId);
   }
 
   function botAccountDisplay(bot) {
     if (!bot) return "";
     if (isEndpointProvider(bot.binding.provider)) return endpointHost(bot);
+    if (bot.binding.provider === "acp") {
+      const acpId = bot.binding.acp_agent_id ?? bot.acp_agent_id ?? "";
+      return acpAgentLabel(acpId) || t("bots.acpAgentLabel", "ACP 에이전트");
+    }
     const accounts = state.accounts.filter((account) => account.provider === bot.binding.provider);
     const acc = bot.binding.account_id
       ? accounts.find((account) => account.id === bot.binding.account_id)
@@ -2854,7 +3574,9 @@
     const mood = state.moods[bot.id] || bot.appearance?.mood || "idle";
     renderAvatar(dom.activeAvatar, { ...bot.appearance, mood }, true);
     dom.activeName.textContent = bot.name;
-    dom.activeWire.textContent = wireBadge(providerMeta(bot.binding.provider));
+    dom.activeWire.textContent = bot.binding.provider === "acp"
+      ? "ACP"
+      : wireBadge(providerMeta(bot.binding.provider));
     dom.activeWire.hidden = !dom.activeWire.textContent;
     const accounts = state.accounts.filter((account) => account.provider === bot.binding.provider);
     const acc = isEndpointProvider(bot.binding.provider)
@@ -2872,9 +3594,10 @@
     if (usesSubscription) {
       dom.routineSubscriptionNote.textContent = t("bots.routineSubscription", "구독 계정으로 실행되는 루틴은 정해진 시각마다 구독 한도를 사용합니다");
     }
+    const summary = typeof bot.summary === "string" ? bot.summary.trim() : "";
     dom.activeSummary.textContent = `${bot.binding.model}${
       bot.binding.effort ? ` · ${bot.binding.effort}` : ""
-    } — ${bot.summary}`;
+    }${summary ? ` — ${summary}` : ""}`;
 
     const isTaken = state.takeoverByBot.has(bot.id);
     dom.btnTakeControl.setAttribute("aria-pressed", String(isTaken));
@@ -2927,7 +3650,9 @@
     const card = document.createElement("div");
     card.className = "bots-approval-card";
     const text = document.createElement("span");
-    text.textContent = `[${appr.bot_id}] ${appr.tool}: ${appr.summary}`;
+    const toolLabel = typeof appr.tool === "string" ? appr.tool.trim() : "";
+    const summaryLabel = typeof appr.summary === "string" ? appr.summary : "";
+    text.textContent = `[${appr.bot_id}] ${toolLabel ? `${toolLabel}: ` : ""}${summaryLabel}`;
     const actions = document.createElement("div");
     actions.className = "bots-approval-actions";
 
@@ -3469,6 +4194,18 @@
     return state.maxComposerAttachments;
   }
 
+  function backupAccountLimit() {
+    return state.maxBackupAccounts;
+  }
+
+  function paintBackupAccountsLabel() {
+    if (!dom.botBackupAccountsLabel) return;
+    const limit = backupAccountLimit();
+    dom.botBackupAccountsLabel.textContent = limit !== null
+      ? t("bots.backupAccountsLabel", "한도 시 백업 계정 (최대 {{max}}개, 선택)", { max: limit })
+      : t("bots.backupAccountsLabelNoCap", "한도 시 백업 계정 (선택)");
+  }
+
   function paintAttachFilesTitle() {
     if (!dom.btnAttachFiles) return;
     const limit = composerAttachmentLimit();
@@ -3477,41 +4214,139 @@
       : t("bots.attachFilesTitleNoCap", "작업 공간 파일을 맥락으로 첨부합니다");
   }
 
-  function renderComposerAttachments() {
-    if (!dom.composerAttachments) return;
-    paintAttachFilesTitle();
-    const list = state.composerAttachments;
+  function attachmentDedupeKey(att) {
+    return att?.stored_rel_path || att?.path || "";
+  }
+
+  function addComposerAttachment(att) {
+    const key = attachmentDedupeKey(att);
+    if (!key) return false;
+    if (state.composerAttachments.some((item) => attachmentDedupeKey(item) === key)) return false;
     const limit = composerAttachmentLimit();
-    dom.composerAttachments.hidden = list.length === 0;
-    if (dom.btnAttachFiles) dom.btnAttachFiles.disabled = limit !== null && list.length >= limit;
-    if (!list.length) {
-      dom.composerAttachments.replaceChildren();
+    if (limit !== null && state.composerAttachments.length >= limit) {
+      dom.compileInfo.textContent = t("bots.attachmentLimitReached", "첨부는 최대 {{max}}개까지 넣을 수 있습니다.", {
+        max: limit,
+      });
+      return false;
+    }
+    state.composerAttachments.push(att);
+    return true;
+  }
+
+  function loadAttachmentPreview(imgEl, channelId, relPath) {
+    if (!imgEl || !relPath) return;
+    const ch = channelId || state.activeChannelId;
+    const cacheKey = `${ch}:${relPath}`;
+    if (attachmentPreviewCache.has(cacheKey)) {
+      const cached = attachmentPreviewCache.get(cacheKey);
+      setAttachmentPreviewCache(cacheKey, cached);
+      imgEl.src = cached;
       return;
     }
-    const frag = document.createDocumentFragment();
-    for (const att of list) {
-      const chip = document.createElement("span");
-      chip.className = "bots-attachment-chip";
-      chip.setAttribute("role", "listitem");
-      const name = document.createElement("span");
-      name.className = "bots-attachment-name";
-      const label = formatAttachmentLabel(att);
-      name.textContent = label;
-      if (att.path && att.path !== label) name.title = att.path;
-      chip.appendChild(name);
-      if (att.truncated) {
-        const trunc = document.createElement("span");
-        trunc.className = "bots-attachment-trunc";
-        trunc.textContent = t("bots.attachmentTruncated", "일부만 포함됨");
-        chip.appendChild(trunc);
+    let req = attachmentPreviewInflight.get(cacheKey);
+    if (!req) {
+      req = invokeCmd("bots_read_attachment_preview", {
+        channel_id: ch,
+        rel_path: relPath,
+      }).then((dataUrl) => {
+        if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
+          setAttachmentPreviewCache(cacheKey, dataUrl);
+          return dataUrl;
+        }
+        return "";
+      }).catch(() => "").finally(() => {
+        attachmentPreviewInflight.delete(cacheKey);
+      });
+      attachmentPreviewInflight.set(cacheKey, req);
+    }
+    void req.then((url) => {
+      if (url) imgEl.src = url;
+    });
+  }
+
+  function buildAttachmentChip(att, { removable = false, channelId = state.activeChannelId } = {}) {
+    const chip = document.createElement("span");
+    chip.className = removable ? "bots-attachment-chip" : "bots-msg-attachment-chip";
+    if (removable) chip.setAttribute("role", "listitem");
+    const label = formatAttachmentLabel(att);
+    if (att?.is_image === true) {
+      chip.classList.add("is-image");
+      const thumb = document.createElement("img");
+      thumb.className = "bots-attachment-thumb";
+      thumb.alt = label || "image";
+      if (att.stored_rel_path) {
+        loadAttachmentPreview(thumb, channelId, att.stored_rel_path);
+      } else if (typeof att.preview_url === "string" && att.preview_url.startsWith("data:")) {
+        thumb.src = att.preview_url;
       }
+      chip.appendChild(thumb);
+    }
+    const name = document.createElement("span");
+    name.className = "bots-attachment-name";
+    name.textContent = label;
+    if (att?.path && att.path !== label) name.title = att.path;
+    chip.appendChild(name);
+    if (att?.is_image === true && att.width != null && att.height != null) {
+      const dims = document.createElement("span");
+      dims.className = "bots-attachment-dims";
+      dims.textContent = `${att.width}×${att.height}`;
+      chip.appendChild(dims);
+    }
+    if (att?.truncated) {
+      const trunc = document.createElement("span");
+      trunc.className = removable ? "bots-attachment-trunc" : "bots-msg-attachment-trunc";
+      trunc.textContent = t("bots.attachmentTruncated", "일부만 포함됨");
+      chip.appendChild(trunc);
+    }
+    if (removable) {
+      const key = attachmentDedupeKey(att);
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "bots-attachment-remove";
       remove.textContent = "×";
       remove.setAttribute("aria-label", t("bots.removeAttachment", "{{name}} 첨부 제거", { name: label }));
       remove.addEventListener("click", () => {
-        state.composerAttachments = state.composerAttachments.filter((item) => item.path !== att.path);
+        state.composerAttachments = state.composerAttachments.filter((item) => attachmentDedupeKey(item) !== key);
+        renderComposerAttachments();
+        syncSendButtonState();
+      });
+      chip.appendChild(remove);
+    }
+    return chip;
+  }
+
+  function renderComposerAttachments() {
+    if (!dom.composerAttachments) return;
+    paintAttachFilesTitle();
+    const list = state.composerAttachments;
+    const vaultNotes = state.composerVaultNotes;
+    const limit = composerAttachmentLimit();
+    dom.composerAttachments.hidden = list.length === 0 && vaultNotes.length === 0;
+    if (dom.btnAttachFiles) dom.btnAttachFiles.disabled = limit !== null && list.length >= limit;
+    if (!list.length && !vaultNotes.length) {
+      dom.composerAttachments.replaceChildren();
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const att of list) {
+      frag.appendChild(buildAttachmentChip(att, { removable: true, channelId: state.activeChannelId }));
+    }
+    for (const note of vaultNotes) {
+      const chip = document.createElement("span");
+      chip.className = "bots-vault-chip";
+      chip.setAttribute("role", "listitem");
+      chip.dataset.vaultSlug = note.slug;
+      const name = document.createElement("span");
+      name.className = "bots-attachment-name";
+      name.textContent = `[[${note.slug}]]${note.title && note.title !== note.slug ? ` · ${note.title}` : ""}`;
+      chip.appendChild(name);
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "bots-attachment-remove";
+      remove.textContent = "×";
+      remove.setAttribute("aria-label", t("bots.removeVaultNote", "{{name}} 볼트 참고 제거", { name: note.title || note.slug }));
+      remove.addEventListener("click", () => {
+        state.composerVaultNotes = state.composerVaultNotes.filter((item) => item.slug !== note.slug);
         renderComposerAttachments();
         syncSendButtonState();
       });
@@ -3519,6 +4354,78 @@
       frag.appendChild(chip);
     }
     dom.composerAttachments.replaceChildren(frag);
+  }
+
+  function setVaultPickerOpen(open) {
+    if (!dom.vaultPickerPopover || !dom.btnAttachVault) return;
+    const next = Boolean(open);
+    dom.vaultPickerPopover.hidden = !next;
+    dom.btnAttachVault.setAttribute("aria-expanded", String(next));
+    if (next) {
+      dom.vaultSearchInput?.focus();
+      void runVaultSearch(dom.vaultSearchInput?.value || "");
+    }
+  }
+
+  async function runVaultSearch(query = "") {
+    if (!dom.vaultSearchResults || !dom.vaultSearchEmpty) return;
+    const seq = ++vaultSearchSeq;
+    try {
+      const matches = await invokeCmd("bots_search_vault", {
+        query: String(query || "").trim(),
+        limit: 8,
+      });
+      if (seq !== vaultSearchSeq) return;
+      const rows = Array.isArray(matches) ? matches : [];
+      dom.vaultSearchEmpty.hidden = rows.length > 0;
+      const frag = document.createDocumentFragment();
+      for (const row of rows) {
+        if (!row?.slug) continue;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "bots-vault-result";
+        btn.setAttribute("role", "option");
+        btn.dataset.vaultSlug = row.slug;
+        const head = document.createElement("span");
+        head.className = "bots-vault-result-head";
+        const title = document.createElement("span");
+        title.className = "bots-vault-result-title";
+        title.textContent = row.title || row.slug;
+        const slug = document.createElement("span");
+        slug.className = "bots-vault-result-slug";
+        slug.textContent = `[[${row.slug}]]`;
+        head.append(title, slug);
+        btn.appendChild(head);
+        if (row.snippet) {
+          const snippet = document.createElement("span");
+          snippet.className = "bots-vault-result-snippet";
+          snippet.textContent = row.snippet;
+          btn.appendChild(snippet);
+        }
+        btn.addEventListener("click", () => {
+          if (!state.composerVaultNotes.some((n) => n.slug === row.slug)) {
+            if (state.composerVaultNotes.length >= MAX_COMPOSER_VAULT_NOTES) {
+              dom.compileInfo.textContent = t("bots.vaultLimitReached", "볼트 노트는 최대 {{max}}개까지 참고할 수 있습니다.", {
+                max: MAX_COMPOSER_VAULT_NOTES,
+              });
+            } else {
+              state.composerVaultNotes.push({ slug: row.slug, title: row.title || row.slug });
+              renderComposerAttachments();
+              syncSendButtonState();
+            }
+          }
+          setVaultPickerOpen(false);
+          dom.composerInput?.focus();
+        });
+        frag.appendChild(btn);
+      }
+      dom.vaultSearchResults.replaceChildren(frag);
+    } catch (err) {
+      if (seq !== vaultSearchSeq) return;
+      dom.vaultSearchResults.replaceChildren();
+      dom.vaultSearchEmpty.hidden = false;
+      dom.compileInfo.textContent = plainError(err);
+    }
   }
 
   function renderFailedTurnStrip() {
@@ -3587,6 +4494,7 @@
         dom.compileInfo.textContent = "";
       }
       renderStageBanner();
+      void refreshChannelUsageRollup(targetChannelId);
     } catch (err) {
       if (state.composerMoodOwners.get(botId) === turn) {
         handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: botId, mood: "idle" });
@@ -3637,6 +4545,7 @@
         for (const msg of out?.peer_replies ?? []) appendMessageIfNew(msg);
         showBusyPeers(busyPeers.filter((id) => !out?.peer_replies?.some((msg) => msg.sender_id === id)));
       }
+      if (continuing) void refreshChannelUsageRollup(channel_id);
     } catch {
       if (state.activeChannelId === channel_id) {
         dom.compileInfo.textContent = t("bots.relayActionFailed", "릴레이 상태를 바꾸지 못했습니다. 다시 시도하세요.");
@@ -3818,13 +4727,34 @@
     dom.formPalette.innerHTML = PALETTES.map((p) => `<option value="${p.id}">${p.label}</option>`).join("");
   }
 
+  function runnableAcpAgents() {
+    return (state.externalProviders ?? []).filter((row) => row.runnable_as_bot === true);
+  }
+
+  function acpAgentLabel(agentId) {
+    if (!agentId) return "";
+    return (state.externalProviders ?? []).find((row) => row.id === agentId)?.label || agentId;
+  }
+
   function populateModalProviders(preferred) {
     function option(provider, meta) {
       const wire = wireLabel(meta);
       const label = providerLabel(provider);
       return new Option(wire ? `${label} (${wire})` : label, provider);
     }
-    const options = (state.providers ?? [])
+    const providersList = [...(state.providers ?? [])];
+    if (runnableAcpAgents().length > 0 && !providersList.some((meta) => meta.provider === "acp")) {
+      providersList.push({
+        provider: "acp",
+        wire_kind: "acp",
+        supports_effort: false,
+        supports_multiplexing: true,
+        requires_slot_serialization: false,
+        runnable: true,
+        reports_system_login: false,
+      });
+    }
+    const options = providersList
       .filter((meta) => meta.runnable !== false)
       .map((meta) => option(meta.provider, meta));
     const editingProvider = state.registry.bots.find((bot) => bot.id === state.editingBotId)?.binding.provider;
@@ -3980,11 +4910,13 @@
   }
 
   /* An endpoint bot takes an address, a model name and an optional key, and takes no account, effort or folder. */
-  function paintEndpointFields(endpoint) {
+  function paintEndpointFields(endpoint, isAcp = false) {
     dom.endpointFields.hidden = !endpoint;
-    dom.formAccountField.hidden = endpoint;
+    dom.formAccountField.hidden = endpoint || isAcp;
+    if (dom.formAcpAgentField) dom.formAcpAgentField.hidden = !isAcp;
+    if (dom.formAcpAgent) dom.formAcpAgent.required = isAcp;
     dom.modalAccountStatus.hidden = endpoint;
-    dom.providerAccountRow.classList.toggle("is-single", endpoint);
+    dom.providerAccountRow.classList.toggle("is-single", endpoint || isAcp);
     dom.modelEffortRow.hidden = endpoint;
     dom.formWorkspaceField.hidden = endpoint;
     dom.formEndpointUrl.required = endpoint;
@@ -3993,16 +4925,82 @@
     paintEndpointKey();
   }
 
-  function refreshModalCascade({ model = dom.formModel.value, effort = dom.formEffort.value } = {}) {
+  function isBackupProvider(provider) {
+    return provider === "claude" || provider === "codex";
+  }
+
+  function renderModalBackupAccounts() {
+    if (!dom.botBackupAccountsWrap || !dom.botBackupAccountsList) return;
+    const provider = dom.formProvider.value;
+    const accounts = state.accounts.filter((a) => a.provider === provider && a.id !== "" && !a.is_system);
+    if (!isBackupProvider(provider) || accounts.length < 2) {
+      dom.botBackupAccountsWrap.hidden = true;
+      dom.botBackupAccountsList.replaceChildren();
+      modalBackupAccountIds = [];
+      return;
+    }
+    const primaryId = dom.formAccount.value || activeIdeAccount(accounts)?.id || "";
+    const candidates = accounts.filter((a) => a.id !== primaryId);
+    if (!candidates.length) {
+      dom.botBackupAccountsWrap.hidden = true;
+      dom.botBackupAccountsList.replaceChildren();
+      modalBackupAccountIds = [];
+      return;
+    }
+    const candidateIds = new Set(candidates.map((a) => a.id));
+    const limit = backupAccountLimit();
+    modalBackupAccountIds = modalBackupAccountIds.filter((id) => candidateIds.has(id));
+    if (limit !== null) modalBackupAccountIds = modalBackupAccountIds.slice(0, limit);
+    const atLimit = limit !== null && modalBackupAccountIds.length >= limit;
+    const frag = document.createDocumentFragment();
+    for (const account of candidates) {
+      const checked = modalBackupAccountIds.includes(account.id);
+      const disabled = !checked && atLimit;
+      const row = document.createElement("label");
+      row.className = disabled ? "bots-backup-option is-disabled" : "bots-backup-option";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.value = account.id;
+      checkbox.checked = checked;
+      checkbox.disabled = disabled;
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) {
+          if (!modalBackupAccountIds.includes(account.id) && (limit === null || modalBackupAccountIds.length < limit)) {
+            modalBackupAccountIds.push(account.id);
+          }
+        } else {
+          modalBackupAccountIds = modalBackupAccountIds.filter((id) => id !== account.id);
+        }
+        modalTouched.add("backupAccounts");
+        renderModalBackupAccounts();
+      });
+      const text = document.createElement("span");
+      text.textContent = accountOptionLabel(account);
+      row.append(checkbox, text);
+      frag.appendChild(row);
+    }
+    dom.botBackupAccountsList.replaceChildren(frag);
+    dom.botBackupAccountsWrap.hidden = false;
+  }
+
+  function failoverAccountName(accountId) {
+    if (!accountId) return "";
+    const acc = state.accounts.find((a) => a.id === accountId);
+    return acc ? accountLabel(acc, { withId: false }) : accountId;
+  }
+
+  function refreshModalCascade({ model = dom.formModel.value, effort = dom.formEffort.value, acpAgentId = modalAcpAgentId } = {}) {
     const provider = dom.formProvider.value;
     const meta = providerMeta(provider);
     const endpoint = isEndpointProvider(provider);
-    paintEndpointFields(endpoint);
+    const isAcp = provider === "acp";
+    paintEndpointFields(endpoint, isAcp);
     if (endpoint) {
       dom.modalWireHint.textContent = "";
+      renderModalBackupAccounts();
       return;
     }
-    dom.formEffortField.hidden = meta ? !meta.supports_effort : false;
+    dom.formEffortField.hidden = meta ? !meta.supports_effort : isAcp;
     dom.modalWireHint.textContent = meta?.requires_slot_serialization
       ? t("bots.wireHintAgy", "Antigravity: 단일 슬롯 보호 락 (NativeSlotSwap 직렬화)")
       : meta?.wire_kind === "app_server"
@@ -4013,18 +5011,40 @@
             ? t("bots.wireHintAcp", "ACP (--acp): 프로필당 1 프로세스 다중 세션 공유 (Gemini/외부 봇)")
             : "";
 
-    const matchingAccounts = state.accounts.filter((a) => a.provider === provider);
-    const followIde = followIdeAccountState(meta, matchingAccounts);
-    const accountOptions = [new Option(followIde.optionText, "")];
-    for (const account of matchingAccounts) {
-      if (account.id !== "" && !account.is_system) accountOptions.push(new Option(accountOptionLabel(account), account.id));
+    if (isAcp && dom.formAcpAgent) {
+      const agents = runnableAcpAgents();
+      const acpOptions = agents.map((row) => new Option(row.label || row.id, row.id));
+      if (acpAgentId && !acpOptions.some((opt) => opt.value === acpAgentId)) {
+        acpOptions.push(new Option(acpAgentLabel(acpAgentId) || acpAgentId, acpAgentId));
+      }
+      dom.formAcpAgent.replaceChildren(...acpOptions);
+      if (acpAgentId && acpOptions.some((opt) => opt.value === acpAgentId)) {
+        dom.formAcpAgent.value = acpAgentId;
+      } else if (acpOptions.length > 0) {
+        dom.formAcpAgent.value = acpOptions[0].value;
+      }
+      modalAcpAgentId = dom.formAcpAgent.value;
+      const hasAgents = acpOptions.length > 0;
+      dom.modalAccountStatus.classList.toggle("is-ok", hasAgents);
+      dom.modalAccountStatus.classList.toggle("is-warn", false);
+      dom.modalAccountStatus.classList.toggle("is-halt", !hasAgents);
+      dom.modalAccountStatus.textContent = hasAgents
+        ? t("bots.acpAccountStatus", "선택한 ACP CLI의 로컬 설정과 로그인을 사용합니다.")
+        : t("bots.acpNoAgentInstalled", "봇으로 실행할 수 있는 ACP CLI가 아직 설치되지 않았습니다.");
+    } else {
+      const matchingAccounts = state.accounts.filter((a) => a.provider === provider);
+      const followIde = followIdeAccountState(meta, matchingAccounts);
+      const accountOptions = [new Option(followIde.optionText, "")];
+      for (const account of matchingAccounts) {
+        if (account.id !== "" && !account.is_system) accountOptions.push(new Option(accountOptionLabel(account), account.id));
+      }
+      if (modalAccountId && !accountOptions.some((opt) => opt.value === modalAccountId)) {
+        accountOptions.push(new Option(t("bots.accountMissingFmt", "목록에 없는 계정 ({{id}})", { id: modalAccountId }), modalAccountId));
+      }
+      dom.formAccount.replaceChildren(...accountOptions);
+      dom.formAccount.value = modalAccountId;
+      renderModalAccountStatus(matchingAccounts, followIde);
     }
-    if (modalAccountId && !accountOptions.some((opt) => opt.value === modalAccountId)) {
-      accountOptions.push(new Option(t("bots.accountMissingFmt", "목록에 없는 계정 ({{id}})", { id: modalAccountId }), modalAccountId));
-    }
-    dom.formAccount.replaceChildren(...accountOptions);
-    dom.formAccount.value = modalAccountId;
-    renderModalAccountStatus(matchingAccounts, followIde);
 
     const modelOptions = modelsForProvider(provider).map(({ id }) => new Option(id, id));
     const binding = state.registry.bots.find((bot) => bot.id === state.editingBotId)?.binding;
@@ -4034,6 +5054,7 @@
     dom.formModel.replaceChildren(...modelOptions);
     if (modelOptions.some((opt) => opt.value === model)) dom.formModel.value = model;
     refreshEffortOptions(effort);
+    renderModalBackupAccounts();
   }
 
   function updateModalAvatar() {
@@ -4278,6 +5299,8 @@
       summary: dom.formSummary.value,
       provider: dom.formProvider.value,
       account: dom.formAccount.value,
+      backupAccounts: [...modalBackupAccountIds],
+      acpAgent: dom.formAcpAgent?.value || "",
       model: dom.formModel.value,
       effort: dom.formEffortField.hidden ? "" : dom.formEffort.value,
       workspacePath: dom.formWorkspacePath?.value || "",
@@ -4292,9 +5315,9 @@
     return !dom.modal.hidden && botModalSnapshot() !== modalInitialSnapshot;
   }
 
-  function openBotModal(bot = null) {
-    const opener = arguments[1] instanceof HTMLElement
-      ? arguments[1]
+  function openBotModal(bot = null, openerArg = null, preset = null) {
+    const opener = openerArg instanceof HTMLElement
+      ? openerArg
       : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     if (modalCtrl.active) modalCtrl.forceClose(false);
     modalRevision += 1;
@@ -4306,6 +5329,8 @@
     autogenOverwrite = "none";
     modalTouched = new Set();
     modalAccountId = bot?.binding.account_id ?? "";
+    modalAcpAgentId = bot?.binding?.acp_agent_id ?? bot?.acp_agent_id ?? preset?.acpAgentId ?? "";
+    modalBackupAccountIds = Array.isArray(bot?.binding?.backup_account_ids) ? [...bot.binding.backup_account_ids] : [];
     modalSavedApiId = "";
     savedApiKeyProbes = new Map();
     modalLoadedDocs = null;
@@ -4316,7 +5341,8 @@
     setModalError("");
     dom.botDeletePanel.hidden = true;
     dom.btnModalDeleteBot.hidden = !bot;
-    populateModalProviders(bot?.binding.provider);
+    populateModalProviders(bot?.binding.provider ?? preset?.provider);
+    if (!bot && preset?.provider) modalTouched.add("provider");
     dom.modalTitle.textContent = bot ? t("bots.editBotTitle", "봇 설정 수정") : t("bots.createBotTitle", "새 봇 만들기");
     dom.autogenPanel.hidden = Boolean(bot);
     dom.formRoleField.hidden = false;
@@ -4335,7 +5361,11 @@
     dom.formSummary.value = bot ? bot.summary : "";
     dom.formShape.value = bot?.appearance?.shape || "bloub";
     dom.formPalette.value = bot?.appearance?.palette || "emerald";
-    refreshModalCascade({ model: bot?.binding.model ?? "", effort: bot?.binding.effort ?? "" });
+    refreshModalCascade({
+      model: bot?.binding.model ?? "",
+      effort: bot?.binding.effort ?? "",
+      acpAgentId: modalAcpAgentId,
+    });
     dom.formEndpointUrl.value = bot?.custom_endpoint?.base_url ?? "";
     dom.formEndpointModel.value = bot?.custom_endpoint?.model_id ?? "";
     dom.formEndpointKey.value = "";
@@ -4365,6 +5395,8 @@
           void invokeCmd("cancel_folder_panel").catch(() => {});
         }
         dom.formEndpointKey.value = "";
+        modalBackupAccountIds = [];
+        renderModalBackupAccounts();
         modalSavedApiId = "";
         modalLoadedDocs = null;
         modalInitialRoleMd = "";
@@ -4551,12 +5583,16 @@
   const queuedDeltas = [];
   const afterDraws = [];
   function handleDelta(delta) {
-    if (delta.kind === "channel_cleared" && delta.channel_id) {
+    if ((delta.kind === "channel_cleared" || delta.kind === "channel_rewound") && delta.channel_id) {
       bumpChannelClearGen(delta.channel_id);
     }
     if (delta.kind === "human_message") {
       const ch = delta.channel_id ?? delta.message?.channel_id;
-      if (ch) clearCancelledStreamsForChannel(ch);
+      if (ch) {
+        clearCancelledStreamsForChannel(ch);
+        const sending = state.sendingTurns.get(ch);
+        if (sending) sending.humanPersisted = true;
+      }
     }
     if (delta.kind === "turn_streaming" && delta.bot_id && delta.channel_id) {
       const key = streamKey(delta.channel_id, delta.bot_id);
@@ -4589,6 +5625,8 @@
       pendingDeltaRaf = false;
       let channelsChanged = false;
       let deletedActiveChanged = false;
+      let rewoundActiveChanged = false;
+      let usageChanged = false;
       let unreadChanged = false;
       let queueChanged = false;
       let appended = false;
@@ -4605,6 +5643,43 @@
         if (ev.kind === "channel_cleared" && ev.channel_id) {
           applyChannelCleared(ev.channel_id);
           channelsChanged = true;
+          continue;
+        }
+        if (ev.kind === "room_created") {
+          const room = ev.channel_info || ev.room || (ev.channel_id ? {
+            id: ev.channel_id,
+            display_name: ev.display_name ?? null,
+            topic: ev.topic ?? null,
+            member_bot_ids: ev.member_bot_ids ?? [],
+            saved_memory_seqs: ev.saved_memory_seqs ?? [],
+            forked_from: ev.forked_from ?? null,
+          } : null);
+          if (room?.id && !deletedChannelIds.has(room.id)) {
+            rememberChannel(room);
+            channelsChanged = true;
+          }
+          continue;
+        }
+        if (ev.kind === "channel_rewound" && ev.channel_id) {
+          clearCancelledStreamsForChannel(ev.channel_id);
+          clearChannelStream(ev.channel_id);
+          state.pendingRelays.delete(ev.channel_id);
+          state.discardedRelays.delete(ev.channel_id);
+          state.discussionProgressByChannel.delete(ev.channel_id);
+          state.activeDiscussionChannels.delete(ev.channel_id);
+          state.failedTurnsByChannel.delete(ev.channel_id);
+          if (state.editingHumanMsg?.channelId === ev.channel_id) state.editingHumanMsg = null;
+          if (ev.has_undo_backup === true) {
+            state.undoRewindChannels.set(ev.channel_id, {
+              removedCount: Number(ev.removed_count ?? 0),
+            });
+          } else if (ev.has_undo_backup === false) {
+            state.undoRewindChannels.delete(ev.channel_id);
+          }
+          if (ev.channel_id === state.activeChannelId) {
+            closeRewindPanel();
+            rewoundActiveChanged = true;
+          }
           continue;
         }
         if (ev.kind === "human_message") {
@@ -4654,6 +5729,14 @@
           setPendingRelay(ev.channel_id, null);
           if (ev.kind === "relay_discarded") setDiscardedRelay(ev.channel_id, ev.discarded_relay_peers, ev.reason);
         }
+        if (ev.kind === "account_failover") {
+          if (!ev.channel_id || ev.channel_id === state.activeChannelId) {
+            const from = failoverAccountName(ev.from_account);
+            const to = failoverAccountName(ev.to_account);
+            dom.compileInfo.textContent = t("bots.accountFailoverNotice", "계정 전환됨: {{from}} → {{to}}", { from, to });
+          }
+          continue;
+        }
         if (ev.kind === "discussion_progress" && ev.channel_id) {
           if (ev.discussion_phase === "done" || ev.discussion_phase === "stopped") {
             state.discussionProgressByChannel.delete(ev.channel_id);
@@ -4670,8 +5753,7 @@
         }
         if (ev.kind === "doc_saved") {
           if (ev.source_seq != null) {
-            state.savedMemorySeqs.add(ev.source_seq);
-            state.savingMemorySeqs.delete(ev.source_seq);
+            recordSavedMemorySeq(ev.channel_id || state.activeChannelId, ev.source_seq);
             appended = true;
           }
           if (ev.bot_id && ev.bot_id === inspectorDocsBotId && (!ev.doc_kind || ev.doc_kind === "memory")) {
@@ -4746,6 +5828,10 @@
             unreadChanged = true;
           }
         }
+        if ((ev.kind === "turn_completed" || ev.kind === "peer_reply" || ev.kind === "routine_completed")
+          && (ev.message?.channel_id ?? ev.channel_id ?? state.activeChannelId) === state.activeChannelId) {
+          usageChanged = true;
+        }
       }
       while (afterDraws.length) afterDraws.shift()();
       if (document.hidden) {
@@ -4763,6 +5849,13 @@
       if (deletedActiveChanged) {
         renderRoomBar();
         void loadChannelTranscript(state.activeChannelId);
+      } else if (rewoundActiveChanged) {
+        renderUndoRewindBar();
+        renderRoomBar();
+        void loadChannelTranscript(state.activeChannelId);
+        void refreshChannelUsageRollup(state.activeChannelId);
+      } else if (usageChanged) {
+        void refreshChannelUsageRollup(state.activeChannelId);
       }
       renderStageBanner();
       renderApprovals();
@@ -4808,6 +5901,7 @@
         vlist.setItems(state.messages, { scrollToBottom: false });
         syncLiveStreamBanner();
         renderDiscussionProgress();
+        renderBackgroundIndicator();
         renderFailedTurnStrip();
         renderBotsRail();
         renderChannels();
@@ -4816,9 +5910,40 @@
         syncSendButtonState();
         renderQueueTray();
       }
+      scheduleRehydrateActiveChannel(state.activeChannelId);
+    });
+    window.addEventListener("focus", () => {
+      if (!document.hidden) scheduleRehydrateActiveChannel(state.activeChannelId);
     });
     window.addEventListener("pagehide", () => {
       vlist.destroy();
+    });
+
+    dom.btnAttachVault?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      setVaultPickerOpen(Boolean(dom.vaultPickerPopover?.hidden));
+    });
+    dom.vaultSearchInput?.addEventListener("input", () => {
+      if (vaultSearchTimer) clearTimeout(vaultSearchTimer);
+      vaultSearchTimer = setTimeout(() => {
+        vaultSearchTimer = null;
+        void runVaultSearch(dom.vaultSearchInput.value);
+      }, 80);
+    });
+    dom.vaultPickerPopover?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setVaultPickerOpen(false);
+        dom.btnAttachVault?.focus();
+      }
+    });
+    document.addEventListener("click", (ev) => {
+      if (!dom.vaultPickerPopover || dom.vaultPickerPopover.hidden) return;
+      const target = ev.target;
+      if (target instanceof Node && !dom.vaultPickerPopover.contains(target) && target !== dom.btnAttachVault && !dom.btnAttachVault?.contains(target)) {
+        setVaultPickerOpen(false);
+      }
     });
 
     dom.btnAttachFiles?.addEventListener("click", async (ev) => {
@@ -4828,10 +5953,9 @@
         if (!Array.isArray(picked) || !picked.length) return;
         const limit = composerAttachmentLimit();
         for (const file of picked) {
-          if (!file?.path) continue;
-          if (state.composerAttachments.some((item) => item.path === file.path)) continue;
-          if (limit !== null && state.composerAttachments.length >= limit) break;
-          state.composerAttachments.push(file);
+          if (!addComposerAttachment(file)) {
+            if (limit !== null && state.composerAttachments.length >= limit) break;
+          }
         }
         renderComposerAttachments();
         syncSendButtonState();
@@ -4972,11 +6096,12 @@
         }
       }
     });
-    async function sendComposerMessage(triggerEvent, { discuss = false } = {}) {
-      const text = dom.composerInput.value.trim();
+    async function sendComposerMessage(triggerEvent, { discuss = false, overrideText = null } = {}) {
+      const fromOverride = typeof overrideText === "string";
+      const text = (fromOverride ? overrideText : dom.composerInput.value).trim();
       const targetChannelId = state.activeChannelId;
       if (!text) {
-        dom.composerInput.focus();
+        if (!fromOverride) dom.composerInput.focus();
         return;
       }
       if (isChannelLocked(targetChannelId)) return;
@@ -4985,6 +6110,9 @@
       state.failedDrafts.delete(failedDraftKey(targetChannelId, bot.id));
       state.discardedRelays.delete(targetChannelId);
       state.failedTurnsByChannel.delete(targetChannelId);
+      if (state.undoRewindChannels.delete(targetChannelId)) {
+        renderUndoRewindBar();
+      }
       if (discuss) {
         clearCancelledStreamsForChannel(targetChannelId);
         state.activeDiscussionChannels.add(targetChannelId);
@@ -5000,29 +6128,47 @@
       const turn = { botId: bot.id, ended: false };
       state.sendingTurns.set(targetChannelId, turn);
       if (bot.id !== state.activeBotId) void selectBot(bot.id);
-      const savedAttachments = [...state.composerAttachments];
-      const pickedAttachments = savedAttachments.slice(0, 3);
+      const savedAttachments = fromOverride ? [] : [...state.composerAttachments];
+      const savedVaultNotes = fromOverride ? [] : [...state.composerVaultNotes];
+      const attachCap = composerAttachmentLimit();
+      const pickedAttachments = attachCap !== null ? savedAttachments.slice(0, attachCap) : savedAttachments;
+      const vaultPrefix = savedVaultNotes.map((note) => `[[${note.slug}]]`).join(" ");
+      const sendText = vaultPrefix ? `${vaultPrefix}\n${text}` : text;
       const attachmentsArg = pickedAttachments.map((att) => ({
         path: att.path,
         ...(att.line_start != null ? { line_start: att.line_start } : {}),
         ...(att.line_end != null ? { line_end: att.line_end } : {}),
+        ...(att.stored_rel_path ? { stored_rel_path: att.stored_rel_path } : {}),
+        ...(att.mime_type ? { mime_type: att.mime_type } : {}),
+        ...(att.is_image ? { is_image: true } : {}),
+        ...(att.width != null ? { width: att.width } : {}),
+        ...(att.height != null ? { height: att.height } : {}),
       }));
-      dom.composerInput.value = "";
-      state.composerAttachments = [];
-      renderComposerAttachments();
-      closeMentionPopup();
+      if (!fromOverride) {
+        dom.composerInput.value = "";
+        state.composerAttachments = [];
+        state.composerVaultNotes = [];
+        renderComposerAttachments();
+        setVaultPickerOpen(false);
+        closeMentionPopup();
+      }
       const optimisticMsg = {
         seq: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         _optimistic: true,
         channel_id: targetChannelId,
         sender_id: "person",
         kind: "human",
-        text,
+        text: sendText,
         ...(pickedAttachments.length ? {
           attachments: pickedAttachments.map((att) => ({
             display_path: att.display_path || att.path,
             line_start: att.line_start ?? null,
             line_end: att.line_end ?? null,
+            stored_rel_path: att.stored_rel_path ?? null,
+            mime_type: att.mime_type ?? null,
+            is_image: Boolean(att.is_image),
+            width: att.width ?? null,
+            height: att.height ?? null,
             byte_len: att.byte_len ?? 0,
             truncated: Boolean(att.truncated),
           })),
@@ -5043,7 +6189,7 @@
           {
             channel_id: targetChannelId,
             bot_id: bot.id,
-            text,
+            text: sendText,
             discuss: Boolean(discuss),
             ...(attachmentsArg.length ? { attachments: attachmentsArg } : {}),
           },
@@ -5062,6 +6208,7 @@
           showBusyPeers(peers.filter((peer) => busyAtStart.has(peer) || isBotBusy(peer)).map((peer) => peer.id));
         }
         renderStageBanner();
+        void refreshChannelUsageRollup(targetChannelId);
       } catch (err) {
         if (state.composerMoodOwners.get(bot.id) === turn) {
           handleDelta({ kind: "bot_mood", channel_id: targetChannelId, bot_id: bot.id, mood: "idle" });
@@ -5080,7 +6227,6 @@
             if (!document.hidden) vlist.setItems(state.messages);
           }
           dom.compileInfo.textContent = `${bot.name} — ${endpointFailureNote(err) ?? plainError(err)}`;
-          state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
           state.failedTurnsByChannel.set(targetChannelId, {
             channelId: targetChannelId,
             botId: bot.id,
@@ -5088,12 +6234,16 @@
             triggerSeq: null,
           });
           if (state.activeChannelId === targetChannelId) renderFailedTurnStrip();
-          if (isActiveTarget()) {
-            if (dom.composerInput.value === "" && savedAttachments.length && !state.composerAttachments.length) {
-              state.composerAttachments = savedAttachments;
-              renderComposerAttachments();
+          if (!turn.humanPersisted) {
+            state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), text);
+            if (isActiveTarget()) {
+              if (dom.composerInput.value === "" && ((savedAttachments.length && !state.composerAttachments.length) || (savedVaultNotes.length && !state.composerVaultNotes.length))) {
+                if (savedAttachments.length && !state.composerAttachments.length) state.composerAttachments = savedAttachments;
+                if (savedVaultNotes.length && !state.composerVaultNotes.length) state.composerVaultNotes = savedVaultNotes;
+                renderComposerAttachments();
+              }
+              restoreFailedDraft();
             }
-            restoreFailedDraft();
           }
         }
       } finally {
@@ -5106,12 +6256,75 @@
         if (state.activeChannelId === targetChannelId && openDelegationPlan()) vlist.refreshNow();
       }
     }
+    sendComposerMessageImpl = sendComposerMessage;
 
     dom.composerInput.addEventListener("input", (ev) => {
       if (!ev.isComposing) {
         renderMentionPopup();
         syncSendButtonState();
       }
+    });
+    dom.composerInput.addEventListener("paste", async (ev) => {
+      const items = Array.from(ev.clipboardData?.items || []);
+      const hasImage = items.some((item) => item?.type?.startsWith("image/"));
+      if (!hasImage) return;
+      ev.preventDefault();
+      if (ev.isTrusted === false && window.__ALLOW_SYNTHETIC_TESTS__ !== true) return;
+      try {
+        const staged = await invokePerson("bots_paste_clipboard_image", { channel_id: state.activeChannelId }, ev);
+        if (staged && addComposerAttachment(staged)) {
+          renderComposerAttachments();
+          syncSendButtonState();
+        }
+      } catch (err) {
+        dom.compileInfo.textContent = plainError(err);
+      }
+    });
+    async function stageDroppedFilePaths(paths, triggerEvent = null) {
+      const cleanPaths = Array.isArray(paths)
+        ? paths.filter((p) => typeof p === "string" && p.trim().length > 0)
+        : [];
+      if (!cleanPaths.length) return;
+      try {
+        const staged = await invokePerson(
+          "bots_stage_dropped_files",
+          { channel_id: state.activeChannelId, paths: cleanPaths },
+          triggerEvent,
+        );
+        if (Array.isArray(staged)) {
+          const cap = composerAttachmentLimit();
+          for (const item of staged) {
+            if (!addComposerAttachment(item)) {
+              if (cap !== null && state.composerAttachments.length >= cap) break;
+            }
+          }
+          renderComposerAttachments();
+          syncSendButtonState();
+        }
+      } catch (err) {
+        dom.compileInfo.textContent = plainError(err);
+      }
+    }
+    state.stageDroppedFilePaths = stageDroppedFilePaths;
+    dom.composerForm.addEventListener("dragover", (ev) => {
+      const types = Array.from(ev.dataTransfer?.types || []);
+      if (!types.includes("Files") && !(ev.dataTransfer?.files?.length)) return;
+      ev.preventDefault();
+      dom.composerForm.classList.add("is-dragover");
+    });
+    dom.composerForm.addEventListener("dragleave", (ev) => {
+      if (!ev.relatedTarget || !dom.composerForm.contains(ev.relatedTarget)) {
+        dom.composerForm.classList.remove("is-dragover");
+      }
+    });
+    dom.composerForm.addEventListener("drop", async (ev) => {
+      dom.composerForm.classList.remove("is-dragover");
+      const files = Array.from(ev.dataTransfer?.files || []);
+      const paths = files.map((f) => f.path).filter(Boolean);
+      if (!files.length && !paths.length) return;
+      ev.preventDefault();
+      if (ev.isTrusted === false && window.__ALLOW_SYNTHETIC_TESTS__ !== true) return;
+      await stageDroppedFilePaths(paths, ev);
     });
     dom.composerInput.addEventListener("click", () => renderMentionPopup());
     dom.composerInput.addEventListener("blur", closeMentionPopup);
@@ -5193,12 +6406,23 @@
     dom.formProvider.addEventListener("change", () => {
       modalTouched.add("provider");
       modalAccountId = "";
-      refreshModalCascade({ model: "", effort: "" });
+      refreshModalCascade({ model: "", effort: "", acpAgentId: modalAcpAgentId });
+    });
+    dom.formAcpAgent?.addEventListener("change", () => {
+      modalAcpAgentId = dom.formAcpAgent.value;
+      modalTouched.add("acpAgent");
+      const hasAgent = Boolean(modalAcpAgentId);
+      dom.modalAccountStatus.classList.toggle("is-ok", hasAgent);
+      dom.modalAccountStatus.classList.toggle("is-halt", !hasAgent);
+      dom.modalAccountStatus.textContent = hasAgent
+        ? t("bots.acpAccountStatus", "선택한 ACP CLI의 로컬 설정과 로그인을 사용합니다.")
+        : t("bots.acpNoAgentInstalled", "봇으로 실행할 수 있는 ACP CLI가 아직 설치되지 않았습니다.");
     });
     dom.formAccount.addEventListener("change", () => {
       modalTouched.add("account");
       modalAccountId = dom.formAccount.value;
       renderModalAccountStatus();
+      renderModalBackupAccounts();
     });
     dom.formModel.addEventListener("change", () => {
       modalTouched.add("model");
@@ -5218,7 +6442,16 @@
         return;
       }
       const endpoint = isEndpointProvider(dom.formProvider.value);
+      const isAcp = dom.formProvider.value === "acp";
+      const acpAgentId = isAcp ? (dom.formAcpAgent?.value.trim() || "") : "";
+      if (isAcp && !acpAgentId) {
+        setModalError(t("bots.errAcpAgentRequired", "ACP 에이전트를 선택하세요."));
+        return;
+      }
       const endpointModel = dom.formEndpointModel.value.trim();
+      const existingBot = state.editingBotId ? state.registry.bots.find((b) => b.id === state.editingBotId) : null;
+      const includeBackups = isBackupProvider(dom.formProvider.value)
+        && (modalBackupAccountIds.length > 0 || Array.isArray(existingBot?.binding?.backup_account_ids));
       const draft = {
         id: dom.formId.value.trim(),
         name,
@@ -5230,13 +6463,23 @@
         },
         binding: endpoint
           ? { provider: dom.formProvider.value, account_id: null, model: endpointModel, effort: null }
-          : {
-            provider: dom.formProvider.value,
-            account_id: dom.formAccount.value || null,
-            model: dom.formModel.value,
-            effort: dom.formEffortField.hidden ? null : dom.formEffort.value || null,
-          },
+          : isAcp
+            ? {
+              provider: "acp",
+              account_id: null,
+              acp_agent_id: acpAgentId,
+              model: dom.formModel.value,
+              effort: dom.formEffortField.hidden ? null : dom.formEffort.value || null,
+            }
+            : {
+              provider: dom.formProvider.value,
+              account_id: dom.formAccount.value || null,
+              model: dom.formModel.value,
+              effort: dom.formEffortField.hidden ? null : dom.formEffort.value || null,
+              ...(includeBackups ? { backup_account_ids: [...modalBackupAccountIds] } : {}),
+            },
         workspace_path: endpoint ? null : dom.formWorkspacePath?.value.trim() || null,
+        ...(isAcp ? { acp_agent_id: acpAgentId } : {}),
         ...(endpoint ? { custom_endpoint: { base_url: dom.formEndpointUrl.value.trim(), model_id: endpointModel } } : {}),
         role_md: roleMd,
       };
@@ -5355,6 +6598,27 @@
     }
 
     dom.btnMoreRound.addEventListener("click", (ev) => void moreRound(ev));
+    dom.roomForkBadge?.addEventListener("click", () => {
+      const sourceId = activeChannelInfo()?.forked_from?.channel_id;
+      if (sourceId && state.channels.includes(sourceId) && !deletedChannelIds.has(sourceId)) {
+        void switchChannel(sourceId);
+      }
+    });
+    dom.btnConfirmRewind?.addEventListener("click", (ev) => void confirmRewindAction(ev));
+    dom.btnCancelRewind?.addEventListener("click", () => {
+      closeRewindPanel();
+    });
+    dom.roomRewindPanel?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeRewindPanel();
+      }
+    });
+    dom.btnUndoRewind?.addEventListener("click", (ev) => void undoRewindAction(ev));
+    dom.btnDismissUndoRewind?.addEventListener("click", () => {
+      state.undoRewindChannels.delete(state.activeChannelId);
+      renderUndoRewindBar();
+    });
     dom.btnClearRoom.addEventListener("click", () => {
       if (!dom.roomClearPanel.hidden) {
         closeClearRoomPanel();
@@ -5587,7 +6851,10 @@
   function repaintWords() {
     applyDom();
     paintAttachFilesTitle();
+    paintBackupAccountsLabel();
     if (!dom.roomClearPanel.hidden && pendingClearRoomId) paintClearRoomTitle();
+    if (dom.roomRewindPanel && !dom.roomRewindPanel.hidden && pendingRewind) paintRewindPanel();
+    renderUndoRewindBar();
     renderQueueLoadWarning();
     syncSendButtonState();
     if (!dom.mentionPopup.hidden) renderMentionPopup(true);
@@ -5623,6 +6890,7 @@
     vlist.clearCache();
     vlist.refreshNow();
     renderComposerAttachments();
+    renderBackgroundIndicator();
     renderFailedTurnStrip();
     for (const slot of dom.liveStreamBanner?.children || []) slot._liveShell = "";
     syncLiveStreamBanner();
@@ -5648,6 +6916,23 @@
       await listener("bots:delta", (event) => handleDelta(event.payload || event));
       await listener("bots:accounts-changed", () => void refreshSharedContext());
       await listener("summon-lineup:read", () => void refreshSharedContext());
+      const botsDragTarget = { target: { kind: "WebviewWindow", label: "bots" } };
+      const isModalBlockingDrop = () =>
+        !dom.modal?.hidden || !dom.roomModal?.hidden || !dom.roomDeletePanel?.hidden || !dom.roomClearPanel?.hidden || !dom.roomRewindPanel?.hidden;
+      await listener("tauri://drag-enter", () => {
+        if (!isModalBlockingDrop()) dom.composerForm?.classList.add("is-dragover");
+      }, botsDragTarget);
+      await listener("tauri://drag-leave", () => {
+        dom.composerForm?.classList.remove("is-dragover");
+      }, botsDragTarget);
+      await listener("tauri://drag-drop", (event) => {
+        dom.composerForm?.classList.remove("is-dragover");
+        if (isModalBlockingDrop()) return;
+        const paths = event?.payload?.paths;
+        if (Array.isArray(paths) && paths.length && typeof state.stageDroppedFilePaths === "function") {
+          void state.stageDroppedFilePaths(paths, null);
+        }
+      }, botsDragTarget);
       await listener("settings:changed", (ev) => {
         void followPersonSettings().then((changed) => {
           if (changed) repaintWords();
@@ -5663,7 +6948,20 @@
     applyDom();
     deletedChannelIds.clear();
     state.maxComposerAttachments = positiveIntOrNull(snap.max_composer_attachments);
+    state.maxBackupAccounts = positiveIntOrNull(snap.max_backup_accounts);
     paintAttachFilesTitle();
+    paintBackupAccountsLabel();
+    state.savedMemoryKeys.clear();
+    state.savingMemoryKeys.clear();
+    state.handedOffIdeKeys.clear();
+    state.handingOffIdeKeys.clear();
+    state.backgroundActiveByChannel.clear();
+    state.usageRollupByChannel.clear();
+    state.undoRewindChannels.clear();
+    attachmentPreviewCache.clear();
+    state.composerVaultNotes = [];
+    state.editingHumanMsg = null;
+    pendingRewind = null;
     state.registry = snap.registry || { schema_version: 1, bots: [] };
     applySharedContext(snap);
     state.activeChannelId = snap.active_channel_id || "ch-main";
@@ -5702,6 +7000,8 @@
     if (firstBot) await selectBot(firstBot.id);
     else renderBotsRail();
     void refreshWorkspaceContext(state.activeChannelId);
+    void refreshChannelUsageRollup(state.activeChannelId);
+    void rehydrateActiveChannelSnapshot(state.activeChannelId);
     if (sharedContextQueued) void refreshSharedContext();
 
     window.__BOTS_DEBUG__ = {

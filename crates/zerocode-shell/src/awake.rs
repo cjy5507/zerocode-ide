@@ -32,7 +32,7 @@
 //! platforms it keeps the child's spawn/kill serialised without holding the
 //! state lock across a process launch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -77,11 +77,31 @@ pub fn should_block(mode: ComputerAwakeMode, heard_at: &[Instant], now: Instant)
     }
 }
 
+#[must_use]
+fn should_block_with_bots(
+    mode: ComputerAwakeMode,
+    working_heard_at: &[Instant],
+    now: Instant,
+    bots_held: bool,
+) -> bool {
+    match mode {
+        ComputerAwakeMode::Off => false,
+        ComputerAwakeMode::On => true,
+        ComputerAwakeMode::Auto => bots_held || should_block(mode, working_heard_at, now),
+    }
+}
+
 struct Inner {
     mode: ComputerAwakeMode,
     /// When each WORKING pane was last heard from. A pane in any other
     /// state has no row here — leaving is what releases the lid.
     working_heard_at: HashMap<TermId, Instant>,
+    /// Monotonic token generator for scoped bot-turn keep-awake holds so
+    /// concurrent bot turns never clobber each other's hold.
+    next_hold_id: u64,
+    /// Scoped active-turn holds keyed by unique hold token.
+    /// Dropped immediately when all active turns finish.
+    bot_holds: HashSet<u64>,
     /// What the keeper is currently asserting, so status() answers what IS,
     /// not what was asked for.
     active: bool,
@@ -114,6 +134,8 @@ impl Default for AwakeService {
             Mutex::new(Inner {
                 mode: ComputerAwakeMode::default(),
                 working_heard_at: HashMap::new(),
+                next_hold_id: 1,
+                bot_holds: HashSet::new(),
                 active: false,
                 requested_revision: 0,
                 applied_revision: 0,
@@ -127,7 +149,58 @@ impl Default for AwakeService {
     }
 }
 
+/// Shareable handle to [`AwakeService`] for acquiring scoped active-turn holds.
+#[derive(Clone)]
+pub(crate) struct AwakeHandle {
+    shared: Arc<(Mutex<Inner>, Condvar)>,
+}
+
+/// RAII keep-awake hold released automatically on drop.
+pub(crate) struct AwakeHoldGuard {
+    shared: Arc<(Mutex<Inner>, Condvar)>,
+    id: u64,
+}
+
+impl Drop for AwakeHoldGuard {
+    fn drop(&mut self) {
+        let (lock, nudge) = &*self.shared;
+        let mut inner = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.bot_holds.remove(&self.id) {
+            inner.request_update();
+            drop(inner);
+            nudge.notify_all();
+        }
+    }
+}
+
+impl AwakeHandle {
+    pub(crate) fn hold(&self) -> AwakeHoldGuard {
+        let (lock, nudge) = &*self.shared;
+        let mut inner = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = inner.next_hold_id;
+        inner.next_hold_id = inner.next_hold_id.wrapping_add(1);
+        inner.bot_holds.insert(id);
+        inner.request_update();
+        drop(inner);
+        nudge.notify_all();
+        AwakeHoldGuard {
+            shared: Arc::clone(&self.shared),
+            id,
+        }
+    }
+}
+
 impl AwakeService {
+    pub(crate) fn handle(&self) -> AwakeHandle {
+        AwakeHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// The person's choice, applied now — a change takes effect on the
     /// keeper's next breath, which the nudge makes immediate.
     pub fn set_mode(&self, mode: ComputerAwakeMode) {
@@ -218,7 +291,8 @@ fn keeper_loop(shared: &Arc<(Mutex<Inner>, Condvar)>) {
         }
         let now = Instant::now();
         let heard: Vec<Instant> = inner.working_heard_at.values().copied().collect();
-        let wanted = should_block(inner.mode, &heard, now);
+        let bots_held = !inner.bot_holds.is_empty();
+        let wanted = should_block_with_bots(inner.mode, &heard, now, bots_held);
         let requested_revision = inner.requested_revision;
         // Enforcement happens OUTSIDE the lock: spawning a process while
         // holding the state would stall every note_pane behind execvp.
@@ -532,5 +606,56 @@ mod tests {
         }
         assert!(serde_json::from_str::<ComputerAwakeMode>("\"always\"").is_err());
         assert_eq!(ComputerAwakeMode::default(), ComputerAwakeMode::Off);
+    }
+
+    #[test]
+    fn bot_holds_respect_computer_awake_mode_off_and_overlapping_guards() {
+        let now = Instant::now();
+        assert!(!should_block_with_bots(
+            ComputerAwakeMode::Off,
+            &[],
+            now,
+            true
+        ));
+        assert!(should_block_with_bots(
+            ComputerAwakeMode::Auto,
+            &[],
+            now,
+            true
+        ));
+        assert!(!should_block_with_bots(
+            ComputerAwakeMode::Auto,
+            &[],
+            now,
+            false
+        ));
+        assert!(should_block_with_bots(
+            ComputerAwakeMode::On,
+            &[],
+            now,
+            false
+        ));
+
+        let service = AwakeService::default();
+        let handle = service.handle();
+        let first = handle.hold();
+        let second = handle.hold();
+        assert!(
+            !service.status().1,
+            "Off must not block even with bot holds"
+        );
+
+        service.set_mode(ComputerAwakeMode::Auto);
+        assert!(service.status().1, "Auto must block while bot holds exist");
+        drop(first);
+        assert!(
+            service.status().1,
+            "dropping first concurrent hold must not release second hold"
+        );
+        drop(second);
+        assert!(
+            !service.status().1,
+            "releasing last concurrent hold must release awake assertion"
+        );
     }
 }

@@ -2852,7 +2852,7 @@ fn clipboard_holds_image() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn clipboard_png() -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn clipboard_png() -> Result<Option<Vec<u8>>, String> {
     png_from_pasteboard(&objc2_app_kit::NSPasteboard::generalPasteboard())
 }
 
@@ -2898,7 +2898,7 @@ fn png_from_pasteboard(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn clipboard_png() -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn clipboard_png() -> Result<Option<Vec<u8>>, String> {
     Ok(None)
 }
 

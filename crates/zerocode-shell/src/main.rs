@@ -82,8 +82,11 @@ mod automation_runtime;
 mod awake;
 mod boot_timeline;
 mod bot_endpoint_keychain;
+mod bots_attachments;
+mod bots_bridge;
 mod bots_runtime;
 mod bots_store;
+mod bots_usage;
 mod bots_zo_endpoint;
 mod browser_cookie_import;
 mod browser_cookies;
@@ -2505,6 +2508,8 @@ fn build_app_state(paths: app_paths::AppPaths, root: PathBuf) -> AppState {
     // let the machine sleep through exactly the launch it was set for.
     let awake = awake::AwakeService::default();
     awake.set_mode(boot_settings.document.computer_awake_mode);
+    let bots = bots_runtime::BotsRuntime::default();
+    bots.attach_awake(awake.handle());
     // The operator's last-step policy starts under the stored choice too.
     computer_use::confirm::set_policy(boot_settings.document.computer_confirm_policy());
     // Opened first: git's own spelling of the repository root is what every
@@ -2647,7 +2652,7 @@ fn build_app_state(paths: app_paths::AppPaths, root: PathBuf) -> AppState {
         ssh_link_epochs: Mutex::new(HashMap::new()),
         remote_servers,
         icon_cache: Arc::new(icon::IconCache::default()),
-        bots: bots_runtime::BotsRuntime::default(),
+        bots,
     };
     let state = AppState::new(local_data_root, settings, jira, linear);
     state.install_shell_extension(runtime);
@@ -3410,6 +3415,10 @@ fn main() -> ExitCode {
             bots_channel_delete_preview,
             bots_delete_channel,
             cmd::bots::bots_clear_channel,
+            cmd::bots::bots_fork_channel,
+            cmd::bots::bots_rewind_channel,
+            cmd::bots::bots_undo_rewind_channel,
+            cmd::bots::bots_channel_usage_rollup,
             bots_discussion_round,
             bots_take_control,
             bots_routine_save,
@@ -3420,6 +3429,12 @@ fn main() -> ExitCode {
             cmd::bots::bots_workspace_context,
             cmd::bots::bots_retry_turn,
             cmd::bots::bots_pick_context_files,
+            cmd::bots::bots_active_turns_snapshot,
+            bots_attachments::bots_paste_clipboard_image,
+            bots_attachments::bots_stage_dropped_files,
+            bots_attachments::bots_read_attachment_preview,
+            bots_bridge::bots_handoff_to_ide,
+            bots_bridge::bots_search_vault,
             ack_board_agent,
             reveal_board_agent,
             set_watched_terms,

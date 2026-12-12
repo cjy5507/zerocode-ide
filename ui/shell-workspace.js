@@ -14227,6 +14227,20 @@ wtNewScrim.addEventListener("mousedown", (event) => {
 });
 el("wt-create").addEventListener("click", createWorktreeFromSpec);
 
+listen("bots:handoff-task", (event) => {
+  const payload = event.payload ?? {};
+  const title = typeof payload.title === "string" ? payload.title.trim() : "";
+  const spec = typeof payload.spec === "string" ? payload.spec.trim() : "";
+  if (!title && !spec) return;
+  setWorktreeForm(true);
+  wtSpec.value = title && spec ? `${title}\n${spec}` : (title || spec);
+  fitWorktreeSpec();
+  paintWorktreeName();
+  wtSpec.focus();
+  if (title) wtSpec.setSelectionRange(0, title.length);
+  toast(t("bots.handoffReceived", "봇 토론 결과를 작업 트리 만들기에 채웠습니다."));
+});
+
 /* ---- removing one (F7: never without showing what goes) ---- */
 
 /* The removal question on screen right now, or `null` when there is none.

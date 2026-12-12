@@ -98,6 +98,10 @@ libc = { workspace = true }
 # data:`) and an asset protocol would be a second doorway to every file on the
 # disk, opened for one surface that shows five extensions.
 base64 = { workspace = true }
+# Already in the lock through tauri; named here with png/jpeg codecs (both already
+# locked) so Bots multimodal image resizing works identically on macOS and Windows
+# with zero unsafe FFI and zero new transitive crates.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # Jira and Linear — see the workspace note beside this dependency.
 reqwest = { workspace = true }
 # Names one Jira site-and-account pair as a file name. Already in the lock

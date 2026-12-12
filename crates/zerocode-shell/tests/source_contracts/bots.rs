@@ -6,10 +6,15 @@ use super::quiet_children::code_only;
 use super::support::{block_after, strip_comments, strip_rust_comments};
 
 const BOTS_CMD: &str = include_str!("../../src/cmd/bots.rs");
+const BOTS_USAGE: &str = include_str!("../../src/bots_usage.rs");
+const BOTS_ATTACHMENTS: &str = include_str!("../../src/bots_attachments.rs");
+const BOTS_BRIDGE: &str = include_str!("../../src/bots_bridge.rs");
 const BOTS_RUNTIME: &str = include_str!("../../src/bots_runtime.rs");
 const BOTS_STORE: &str = include_str!("../../src/bots_store.rs");
 const BOTS_ZO_ENDPOINT: &str = include_str!("../../src/bots_zo_endpoint.rs");
 const BOT_KEYCHAIN: &str = include_str!("../../src/bot_endpoint_keychain.rs");
+const WIRE_RUNTIME: &str = include_str!("../../src/wire_runtime.rs");
+const CORE_AGENT: &str = include_str!("../../../zerocode-core/src/agent.rs");
 const SHELL_MAIN: &str = include_str!("../../src/main.rs");
 const BOTS_CAP: &str = include_str!("../../capabilities/bots.json");
 const RELAY_CORE: &str = include_str!("../../../zerocode-core/src/bots/relay.rs");
@@ -51,6 +56,9 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_update_channel_meta",
     "bots_clear_channel",
     "bots_delete_channel",
+    "bots_fork_channel",
+    "bots_rewind_channel",
+    "bots_undo_rewind_channel",
     "bots_discussion_round",
     "bots_take_control",
     "bots_routine_save",
@@ -64,14 +72,23 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_append_memory",
     "bots_retry_turn",
     "bots_pick_context_files",
+    "bots_paste_clipboard_image",
+    "bots_stage_dropped_files",
+    "bots_handoff_to_ide",
 ];
 
-/// `cmd/bots.rs` as it ships: its tests and its prose cut away, its strings kept.
+/// `cmd/bots.rs`, `bots_usage.rs`, `bots_attachments.rs`, and `bots_bridge.rs` as they ship: tests and prose cut away, strings kept.
 fn shipped_bots_cmd() -> String {
     let shipped = BOTS_CMD
         .split_once("#[cfg(test)]")
         .map_or(BOTS_CMD, |(head, _)| head);
-    strip_rust_comments(shipped)
+    format!(
+        "{}\n{}\n{}\n{}",
+        strip_rust_comments(shipped),
+        shipped_source(BOTS_USAGE),
+        shipped_source(BOTS_ATTACHMENTS),
+        shipped_source(BOTS_BRIDGE),
+    )
 }
 
 /// A source as it ships: its `mod tests` and its prose cut away, its strings kept.
@@ -121,7 +138,12 @@ fn hex_colours(source: &str) -> Vec<&str> {
 
 #[test]
 fn person_only_bots_commands_carry_hand_and_check_person() {
-    let code = code_only(BOTS_CMD);
+    let code = format!(
+        "{}\n{}\n{}",
+        code_only(BOTS_CMD),
+        code_only(BOTS_ATTACHMENTS),
+        code_only(BOTS_BRIDGE),
+    );
     let person_only = block_after(
         SELF_SURFACE,
         "pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[",
@@ -431,7 +453,7 @@ fn a_bots_wire_turn_launches_as_every_pane_does() {
     let code = shipped_bots_cmd();
     let wire_turn = block_after(&code, "fn execute_bot_turn_on_wire(");
     assert!(
-        wire_turn.contains("bot_launch_env(state.config_root(), bot, agent)"),
+        wire_turn.contains("bot_launch_env(state.config_root(), bot, &agent)"),
         "a bot's wire turn launches unchecked against the account it is bound to (`bot_launch_env`)"
     );
     let launch = block_after(&code, "fn bot_launch_env(");
@@ -933,7 +955,7 @@ fn an_antigravity_turn_reads_the_login_the_way_settings_does() {
 fn a_bots_wire_turn_takes_its_answer_where_a_failed_turn_is_told() {
     let code = shipped_bots_cmd();
     assert!(
-        block_after(&code, "fn execute_bot_turn_on_wire(").contains("wire_turn_answer("),
+        block_after(&code, "fn run_warm_wire_turn(").contains("wire_turn_answer("),
         "a bot's wire turn reads its answer on a road of its own, not `wire_turn_answer`"
     );
 }
@@ -1048,7 +1070,11 @@ fn bots_window_refreshes_shared_ide_context_live() {
         refresh.contains("applySharedContext(snap)") && refresh.contains("renderSharedContext()")
     );
     assert!(
-        block_after(&js, "function openBotModal(bot = null) {").contains("refreshSharedContext()")
+        block_after(
+            &js,
+            "function openBotModal(bot = null, openerArg = null, preset = null) {"
+        )
+        .contains("refreshSharedContext()")
     );
 
     let code = shipped_bots_cmd();
@@ -1135,17 +1161,23 @@ fn bots_window_words_come_from_the_shell_catalogs() {
 #[test]
 fn all_bots_tauri_commands_use_snake_case_ipc_args() {
     let mut attrs = 0_usize;
-    for line in BOTS_CMD.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("#[tauri::command") {
-            attrs += 1;
-            assert!(
-                trimmed.contains(r#"rename_all = "snake_case""#),
-                "every #[tauri::command] in cmd/bots.rs must use rename_all = \"snake_case\": found `{trimmed}`"
-            );
+    for (name, src) in [
+        ("cmd/bots.rs", BOTS_CMD),
+        ("bots_attachments.rs", BOTS_ATTACHMENTS),
+        ("bots_bridge.rs", BOTS_BRIDGE),
+    ] {
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("#[tauri::command") {
+                attrs += 1;
+                assert!(
+                    trimmed.contains(r#"rename_all = "snake_case""#),
+                    "every #[tauri::command] in {name} must use rename_all = \"snake_case\": found `{trimmed}`"
+                );
+            }
         }
     }
-    assert!(attrs >= 15, "expected all bots commands to be checked");
+    assert!(attrs >= 20, "expected all bots commands to be checked");
 }
 
 #[test]
@@ -1514,8 +1546,9 @@ fn the_ides_other_tools_are_listed_and_never_chosen() {
     let code = shipped_bots_cmd();
     let external = block_after(&code, "pub(crate) fn collect_external_providers(");
     assert!(
-        external.contains("runnable_as_bot: false") && !external.contains("runnable_as_bot: true"),
-        "an external tool is marked runnable"
+        external.contains("acp_bot_wire_road(row.id).is_some()")
+            && external.contains("runnable_as_bot: acp_runnable"),
+        "collect_external_providers may mark external tools runnable only when acp_bot_wire_road allowlists them"
     );
     assert!(
         external.contains("installed: row.installed"),
@@ -1548,12 +1581,7 @@ fn the_ides_other_tools_are_listed_and_never_chosen() {
         list.contains("externalRow("),
         "the list of the IDE's other tools is drawn by some other row than the one that says it is not available"
     );
-    for chosen in [
-        "new Option(",
-        "addEventListener(",
-        "formProvider",
-        "<option",
-    ] {
+    for chosen in ["new Option(", "formProvider", "<option"] {
         for drawing in [list, row] {
             assert!(
                 !drawing.contains(chosen),
@@ -1561,6 +1589,10 @@ fn the_ides_other_tools_are_listed_and_never_chosen() {
             );
         }
     }
+    assert!(
+        row.contains("if (allowCreateButton && row.runnable_as_bot)"),
+        "only allowlisted runnable ACP external providers may show the create-bot action"
+    );
     assert!(
         !code.contains("autogen_provider"),
         "BotProviderMeta::autogen_provider is unused and should be removed"
@@ -2084,10 +2116,10 @@ fn bots_v2_warm_pool_stream_json_and_workspace_context_contracts() {
     let cmd = shipped_bots_cmd();
     let main = shipped_source(SHELL_MAIN);
 
-    let wire = block_after(&cmd, "fn execute_bot_turn_on_wire(");
+    let wire = block_after(&cmd, "fn run_warm_wire_turn(");
     assert!(
         wire.contains("WarmWireLeaseGuard"),
-        "execute_bot_turn_on_wire must manage warm sessions through WarmWireLeaseGuard"
+        "run_warm_wire_turn must manage warm sessions through WarmWireLeaseGuard"
     );
     assert!(
         main.contains("drain_all_warm_sessions"),
@@ -2108,4 +2140,144 @@ fn bots_v2_warm_pool_stream_json_and_workspace_context_contracts() {
             && main.contains("bots_pick_context_files"),
         "all 4 Bots v2 IPC commands must be defined in cmd/bots.rs and registered in main.rs"
     );
+}
+
+#[test]
+fn bots_v3_phase1_acp_agy_stream_and_usage_contracts() {
+    assert!(
+        !BOTS_USAGE.chars().any(is_hangul),
+        "bots_usage.rs must contain zero Hangul characters"
+    );
+    let usage_fence = BOTS_USAGE
+        .find("#[cfg(test)]")
+        .expect("bots_usage.rs keeps its unit tests under #[cfg(test)]");
+    assert!(
+        BOTS_USAGE[usage_fence..]
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.trim() == "mod tests {"),
+        "bots_usage.rs shipped code must sit strictly above #[cfg(test)]\\nmod tests {{"
+    );
+
+    let agent_shipped = shipped_source(CORE_AGENT);
+    let allowlist = block_after(&agent_shipped, "const ACP_BOT_ALLOWLIST:");
+    let wire_road = block_after(&agent_shipped, "pub fn acp_bot_wire_road(");
+    assert!(
+        allowlist.contains("\"opencode\"")
+            && allowlist.contains("\"goose\"")
+            && allowlist.contains("\"gemini\"")
+            && !allowlist.contains("\"antigravity\"")
+            && wire_road.contains("ACP_BOT_ALLOWLIST"),
+        "acp_bot_wire_road must allowlist opencode, goose, gemini via ACP_BOT_ALLOWLIST and exclude antigravity"
+    );
+
+    let wire_shipped = shipped_source(WIRE_RUNTIME);
+    assert!(
+        wire_shipped.contains("AgyStream,")
+            && wire_shipped.contains("(\"agy-stream\", Protocol::AgyStream)")
+            && wire_shipped.contains("fn agy_take(")
+            && wire_shipped.contains("pub(crate) fn start_with_road("),
+        "wire_runtime.rs must implement Protocol::AgyStream, agy_take, and start_with_road"
+    );
+    let interrupt = block_after(&wire_shipped, "pub(crate) fn interrupt(");
+    let interrupt_within = block_after(&wire_shipped, "pub(crate) fn interrupt_within(");
+    let stop = block_after(&wire_shipped, "pub(crate) fn stop(");
+    assert!(
+        interrupt.contains("interrupt_within(")
+            && interrupt_within.contains("cancel_pending_asks(")
+            && stop.contains("cancel_pending_asks("),
+        "interrupt (via interrupt_within) and stop must clear/cancel pending WireAsk elicitations"
+    );
+
+    let main = shipped_source(SHELL_MAIN);
+    for command in [
+        "bots_fork_channel",
+        "bots_rewind_channel",
+        "bots_undo_rewind_channel",
+        "bots_channel_usage_rollup",
+    ] {
+        assert!(
+            main.contains(command),
+            "`{command}` must be registered in main.rs"
+        );
+    }
+}
+
+#[test]
+fn bots_v3_phase2_failover_attachments_bridge_and_remote_contracts() {
+    for (name, src) in [
+        ("bots_attachments.rs", BOTS_ATTACHMENTS),
+        ("bots_bridge.rs", BOTS_BRIDGE),
+    ] {
+        assert!(
+            !src.chars().any(is_hangul),
+            "{name} must contain zero Hangul characters"
+        );
+        let fence = src
+            .find("#[cfg(test)]")
+            .unwrap_or_else(|| panic!("{name} keeps its unit tests under #[cfg(test)]"));
+        assert!(
+            src[fence..]
+                .lines()
+                .nth(1)
+                .is_some_and(|line| line.trim() == "mod tests {"),
+            "{name} shipped code must sit strictly above #[cfg(test)]\\nmod tests {{"
+        );
+    }
+
+    let core_model = include_str!("../../../zerocode-core/src/bots/model.rs");
+    let binding_validate = block_after(core_model, "impl BotRuntimeBinding {");
+    assert!(
+        binding_validate.contains("backup_account_ids")
+            && binding_validate.contains("MAX_BOT_BACKUP_ACCOUNTS")
+            && binding_validate.contains("too_many_backup_accounts")
+            && binding_validate.contains("backup_matches_primary"),
+        "BotRuntimeBinding::validate must enforce backup_account_ids cap, dedup, provider, and primary exclusion"
+    );
+
+    let att_shipped = shipped_source(BOTS_ATTACHMENTS);
+    let stage = block_after(&att_shipped, "pub(crate) fn stage_image_bytes(");
+    assert!(
+        stage.contains("MAX_IMAGE_EDGE_PX")
+            || att_shipped.contains("const MAX_IMAGE_EDGE_PX: u32 = 2048;"),
+        "bots_attachments.rs must cap Retina image edges at 2048px"
+    );
+    assert!(
+        att_shipped.contains("const MAX_IMAGE_BYTES: usize = 4_500_000;"),
+        "bots_attachments.rs must cap staged images at 4.5 MiB"
+    );
+
+    let bridge_shipped = shipped_source(BOTS_BRIDGE);
+    let search = block_after(&bridge_shipped, "pub(crate) fn search_vault_in(");
+    assert!(
+        search.contains("WIKI_DIR") && !search.contains("RAW_DIR"),
+        "bots_search_vault must search strictly read-only under wiki/ and never raw/"
+    );
+
+    let cmd_shipped = shipped_source(BOTS_CMD);
+    let remote = block_after(
+        &cmd_shipped,
+        "pub(crate) fn resolve_bot_approval_remote_in(",
+    );
+    assert!(
+        remote.contains("\"allow_once\"")
+            && remote.contains("\"reject_once\"")
+            && remote.contains("remote_only_allows_once"),
+        "resolve_bot_approval_remote must enforce ONLY allow_once or reject_once"
+    );
+
+    let main = shipped_source(SHELL_MAIN);
+    for command in [
+        "bots_paste_clipboard_image",
+        "bots_stage_dropped_files",
+        "bots_read_attachment_preview",
+        "bots_handoff_to_ide",
+        "bots_search_vault",
+        "bots_active_turns_snapshot",
+    ] {
+        assert!(
+            main.contains(command),
+            "`{command}` must be registered in main.rs"
+        );
+    }
 }

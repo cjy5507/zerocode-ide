@@ -1300,7 +1300,13 @@ impl StreamDecoder {
     fn finish(&mut self) -> Result<Vec<StreamEvent>, ApiError> {
         match self {
             Self::Chat(chat) => chat.state.finish(),
-            Self::Responses(_) => Ok(Vec::new()),
+            Self::Responses(responses) => {
+                let (events, failure) = responses.finish();
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                Ok(events)
+            }
         }
     }
 }

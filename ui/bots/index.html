@@ -186,14 +186,30 @@
               aria-expanded="false"
               aria-controls="room-modal"
             ></button>
+            <button
+              type="button"
+              class="bots-room-fork-badge"
+              id="room-fork-badge"
+              hidden
+            ></button>
             <div class="bots-room-members" id="room-members" role="group" aria-label="방 참여 봇" data-i18n-aria="bots.roomMembersGroup"></div>
             <span class="bots-room-workspace-chip" id="room-workspace-chip" hidden></span>
+            <span class="bots-room-usage-pill" id="room-usage-rollup" hidden></span>
             <div class="bots-room-progress" id="room-discussion-progress" hidden role="status">
               <span class="bots-room-progress-text" id="room-discussion-progress-text"></span>
               <span class="bots-room-progress-track" aria-hidden="true">
                 <span class="bots-room-progress-fill" id="room-discussion-progress-fill"></span>
               </span>
             </div>
+            <span
+              class="bots-pill bots-pill-subtle bots-room-bg-indicator"
+              id="room-bg-indicator"
+              role="status"
+              data-i18n="bots.backgroundActive"
+              hidden
+            >
+              백그라운드 진행 중
+            </span>
             <button
               type="button"
               class="bots-btn bots-btn-ghost bots-room-clear-btn"
@@ -231,6 +247,33 @@
               </button>
               <button type="button" class="bots-btn bots-btn-secondary" id="btn-cancel-clear-room" data-i18n="bots.cancel">
                 취소
+              </button>
+            </div>
+          </section>
+
+          <section class="bots-room-clear-panel bots-room-rewind-panel" id="room-rewind-panel" role="region" aria-labelledby="room-rewind-title" hidden>
+            <div class="bots-room-clear-copy">
+              <strong id="room-rewind-title" data-i18n="bots.rewindConfirmTitle">이 시점으로 되감을까요?</strong>
+              <p class="bots-field-hint" id="room-rewind-desc"></p>
+            </div>
+            <div class="bots-inline-actions">
+              <button type="button" class="bots-btn bots-btn-danger" id="btn-confirm-rewind" data-i18n="bots.rewindConfirmBtn">
+                되감기
+              </button>
+              <button type="button" class="bots-btn bots-btn-secondary" id="btn-cancel-rewind" data-i18n="bots.cancel">
+                취소
+              </button>
+            </div>
+          </section>
+
+          <section class="bots-undo-rewind-bar" id="room-undo-rewind-bar" role="status" aria-live="polite" hidden>
+            <span id="room-undo-rewind-text" data-i18n="bots.undoRewindBanner">대화를 이전 시점으로 되감았습니다.</span>
+            <div class="bots-inline-actions">
+              <button type="button" class="bots-btn bots-btn-secondary" id="btn-undo-rewind" data-i18n="bots.undoRewindBtn">
+                되돌리기 취소
+              </button>
+              <button type="button" class="bots-btn bots-btn-ghost" id="btn-dismiss-undo-rewind" data-i18n="bots.dismissNotice">
+                닫기
               </button>
             </div>
           </section>
@@ -301,19 +344,57 @@
             <p class="bots-cost-line" id="discussion-cost" role="status" hidden></p>
             <div class="bots-composer-top">
               <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션"></div>
-              <button
-                type="button"
-                class="bots-btn bots-btn-ghost bots-attach-btn"
-                id="btn-attach-files"
-                aria-label="파일 첨부"
-                title="작업 공간 파일을 맥락으로 첨부합니다"
-                data-i18n-aria="bots.attachFiles"
-              >
-                <svg class="bots-attach-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <path d="M11.5 4.75 6.4 9.85a1.75 1.75 0 1 1-2.48-2.48l5.66-5.65a2.92 2.92 0 1 1 4.13 4.13L7.5 12.06a4.08 4.08 0 0 1-5.77-5.77l5.3-5.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-                <span data-i18n="bots.attachFiles">파일 첨부</span>
-              </button>
+              <div class="bots-composer-attach-actions">
+                <button
+                  type="button"
+                  class="bots-btn bots-btn-ghost bots-attach-btn"
+                  id="btn-attach-vault"
+                  aria-label="볼트 노트 참고"
+                  title="볼트 노트 참고"
+                  aria-expanded="false"
+                  aria-controls="vault-picker-popover"
+                  data-i18n-aria="bots.attachVaultTitle"
+                  data-i18n-title="bots.attachVaultTitle"
+                >
+                  <span data-i18n="bots.attachVault">볼트 참고</span>
+                </button>
+                <div
+                  class="bots-vault-popover"
+                  id="vault-picker-popover"
+                  role="dialog"
+                  aria-label="볼트 노트 검색"
+                  data-i18n-aria="bots.vaultPickerAria"
+                  hidden
+                >
+                  <input
+                    type="search"
+                    class="bots-input bots-vault-search-input"
+                    id="vault-search-input"
+                    autocomplete="off"
+                    placeholder="볼트 노트 검색…"
+                    aria-label="볼트 노트 검색"
+                    data-i18n-placeholder="bots.vaultSearchPlaceholder"
+                    data-i18n-aria="bots.vaultPickerAria"
+                  />
+                  <div class="bots-vault-results" id="vault-search-results" role="listbox"></div>
+                  <p class="bots-field-hint bots-vault-empty" id="vault-search-empty" data-i18n="bots.vaultSearchEmpty" hidden>
+                    일치하는 볼트 노트가 없습니다.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  class="bots-btn bots-btn-ghost bots-attach-btn"
+                  id="btn-attach-files"
+                  aria-label="파일 첨부"
+                  title="작업 공간 파일을 맥락으로 첨부합니다"
+                  data-i18n-aria="bots.attachFiles"
+                >
+                  <svg class="bots-attach-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M11.5 4.75 6.4 9.85a1.75 1.75 0 1 1-2.48-2.48l5.66-5.65a2.92 2.92 0 1 1 4.13 4.13L7.5 12.06a4.08 4.08 0 0 1-5.77-5.77l5.3-5.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span data-i18n="bots.attachFiles">파일 첨부</span>
+                </button>
+              </div>
             </div>
             <div class="bots-composer-attachments" id="composer-attachments" hidden role="list" aria-label="첨부된 파일" data-i18n-aria="bots.attachmentsListLabel"></div>
             <div
@@ -620,7 +701,21 @@
                 <select id="form-account" class="bots-select" aria-describedby="modal-account-status"></select>
               </div>
             </div>
+            <div class="bots-field" id="form-acp-agent-field" hidden>
+              <label class="bots-label" for="form-acp-agent" data-i18n="bots.acpAgentLabel">ACP 에이전트</label>
+              <select id="form-acp-agent" class="bots-select" aria-describedby="acp-agent-hint"></select>
+              <p class="bots-field-hint" id="acp-agent-hint" data-i18n="bots.acpAgentHint">설치된 ACP CLI를 선택하세요 (opencode · gemini · goose)</p>
+            </div>
             <p class="bots-account-status" id="modal-account-status" role="status"></p>
+            <div class="bots-field bots-backup-accounts" id="bot-backup-accounts-wrap" hidden>
+              <span class="bots-label" id="bot-backup-accounts-label" data-i18n="bots.backupAccountsLabelNoCap">
+                한도 시 백업 계정 (선택)
+              </span>
+              <div class="bots-backup-accounts-list" id="bot-backup-accounts-list" role="group" aria-labelledby="bot-backup-accounts-label"></div>
+              <p class="bots-field-hint" data-i18n="bots.backupAccountsHint">
+                기본 계정이 한도에 닿으면 체크한 백업 계정으로 자동 전환합니다.
+              </p>
+            </div>
 
             <details class="bots-shared-card bots-external" id="form-external" hidden>
               <summary>

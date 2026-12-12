@@ -222,7 +222,8 @@ function answeringBackendEvent(name, answer) {
   }
 }
 
-const listen = (name, handler) => listenToBackend(name, (event) => answeringBackendEvent(name, () => handler(event)));
+const listen = (name, handler, options) =>
+  listenToBackend(name, (event) => answeringBackendEvent(name, () => handler(event)), options);
 const TERMINAL_CLIPBOARD_WRITE_EVENT = "terminal:clipboard-write";
 
 /* ---- 웹뷰 오류의 착륙장 (1-fm) ----

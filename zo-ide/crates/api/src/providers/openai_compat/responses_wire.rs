@@ -462,15 +462,12 @@ impl ResponsesDecoder {
         }
     }
 
-    /// The events one chunk completes, and the failure the stream reported in
-    /// it, if it did. Events that came before the failure are kept: they are
-    /// output the caller must still receive.
-    pub(super) fn push(
+    fn ingest_values(
         &mut self,
-        chunk: &[u8],
-    ) -> Result<(Vec<StreamEvent>, Option<ApiError>), ApiError> {
+        values: Vec<Value>,
+    ) -> (Vec<StreamEvent>, Option<ApiError>) {
         let mut events = Vec::new();
-        for value in self.parser.push(chunk)? {
+        for value in values {
             if matches!(
                 value["type"].as_str(),
                 Some("response.completed" | "response.incomplete" | "response.failed")
@@ -485,6 +482,55 @@ impl ResponsesDecoder {
                 mark_road(&mut delta.delta.reasoning_replay, &self.road);
             }
         }
-        Ok((events, self.state.take_failure()))
+        (events, self.state.take_failure())
+    }
+
+    /// The events one chunk completes, and the failure the stream reported in
+    /// it, if it did. Events that came before the failure are kept: they are
+    /// output the caller must still receive.
+    pub(super) fn push(
+        &mut self,
+        chunk: &[u8],
+    ) -> Result<(Vec<StreamEvent>, Option<ApiError>), ApiError> {
+        let values = self.parser.push(chunk)?;
+        Ok(self.ingest_values(values))
+    }
+
+    /// Flush any trailing SSE frame buffered without a final blank line on EOF.
+    pub(super) fn finish(&mut self) -> (Vec<StreamEvent>, Option<ApiError>) {
+        match self.parser.flush() {
+            Some(value) => self.ingest_values(vec![value]),
+            None => (Vec::new(), None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responses_decoder_finish_flushes_trailing_sse_frame_without_blank_line() {
+        let mut decoder = ResponsesDecoder::new(
+            "gpt-5.4".to_string(),
+            OpenAiCompatConfig::openai(),
+            "https://api.openai.com/v1",
+        );
+        let chunk =
+            br#"data: {"type":"response.output_text.delta","output_index":0,"delta":"tail"}"#;
+        let (pushed, err) = decoder.push(chunk).expect("push");
+        assert!(pushed.is_empty());
+        assert!(err.is_none());
+
+        let (flushed, err) = decoder.finish();
+        assert!(err.is_none());
+        assert!(
+            flushed.iter().any(|ev| matches!(
+                ev,
+                StreamEvent::ContentBlockDelta(delta)
+                    if matches!(&delta.delta, crate::types::ContentBlockDelta::TextDelta { text } if text == "tail")
+            )),
+            "expected flushed TextDelta(\"tail\"), got {flushed:?}"
+        );
     }
 }

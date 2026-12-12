@@ -625,6 +625,7 @@ where
     /// paths of both turn loops so the cleanup lives in one place.
     pub(super) fn clear_empty_retry_reminder(&mut self, empty_retries: usize) {
         if empty_retries > 0 {
+            self.empty_retry_effort_cap = None;
             self.replace_transient_system_reminder_by_prefix(
                 EMPTY_STREAM_RETRY_REMINDER_PREFIX,
                 None,

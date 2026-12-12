@@ -1049,6 +1049,37 @@ impl Window for AppWindow {
             Err(error) => server::AnswerOutcome::Failed(error),
         }
     }
+
+    fn bot_approvals(&self) -> Vec<crate::bots_runtime::BotApproval> {
+        self.app
+            .state::<AppState>()
+            .bots()
+            .approvals_snapshot()
+            .into_iter()
+            .filter(|card| {
+                card.status == "pending" && card.kind == crate::bots_runtime::APPROVAL_CARD
+            })
+            .map(|mut card| {
+                card.tool = zerocode_core::private_data::mask(&card.tool).text;
+                card.summary = zerocode_core::private_data::mask(&card.summary).text;
+                card
+            })
+            .collect()
+    }
+
+    fn resolve_bot_approval(
+        &self,
+        approval_id: &str,
+        decision: &str,
+    ) -> Result<crate::bots_runtime::BotApproval, String> {
+        let state = self.app.state::<AppState>();
+        crate::cmd::bots::resolve_bot_approval_remote(
+            &self.app,
+            state.inner(),
+            approval_id,
+            decision,
+        )
+    }
 }
 
 fn validate_answer_target(

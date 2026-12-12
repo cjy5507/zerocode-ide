@@ -2453,7 +2453,10 @@ impl ChatGptTransport {
         match self {
             Self::Sse { response, parser } => match response.chunk().await.map_err(ApiError::from)? {
                 Some(chunk) => Ok(Some(parser.push(&chunk)?)),
-                None => Ok(None),
+                None => match parser.flush() {
+                    Some(value) => Ok(Some(vec![value])),
+                    None => Ok(None),
+                },
             },
             Self::Ws(socket) => socket.next_batch().await,
             Self::Done => Ok(None),

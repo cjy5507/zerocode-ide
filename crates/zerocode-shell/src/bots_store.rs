@@ -66,7 +66,7 @@ pub(crate) struct BotDocsPayload {
     pub(crate) cursor: TurnContextCursor,
 }
 
-fn bots_root(config_root: &Path) -> PathBuf {
+pub(crate) fn bots_root(config_root: &Path) -> PathBuf {
     config_root.join(BOTS_DIR)
 }
 
@@ -111,7 +111,7 @@ pub(crate) fn bot_workspace_dir(config_root: &Path, bot_id: &str) -> Result<Path
     Ok(dir)
 }
 
-fn channel_path(config_root: &Path, channel_id: &str) -> Result<PathBuf, String> {
+pub(crate) fn channel_path(config_root: &Path, channel_id: &str) -> Result<PathBuf, String> {
     validate_bot_id(channel_id).map_err(|err| err.to_string())?;
     Ok(bots_root(config_root)
         .join(CHANNELS_SUBDIR)
@@ -122,7 +122,7 @@ fn ensure_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|err| format!("failed creating {}: {err}", dir.display()))
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -403,6 +403,28 @@ pub(crate) struct ChannelMeta {
     /// What the room is about, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) topic: Option<String>,
+    /// Source message sequences already persisted into bot memory for this room.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) saved_memory_seqs: BTreeSet<u64>,
+    /// Origin room and cutoff sequence when this room was forked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) forked_from: Option<ChannelForkOrigin>,
+}
+
+/// Origin room and cutoff sequence for a forked channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ChannelForkOrigin {
+    pub(crate) channel_id: String,
+    pub(crate) seq: u64,
+}
+
+/// Outcome returned after rewinding a room to `up_to_seq`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct RewindChannelOutcome {
+    pub(crate) channel_id: String,
+    pub(crate) up_to_seq: u64,
+    pub(crate) removed_count: usize,
+    pub(crate) has_undo_backup: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -424,6 +446,10 @@ pub(crate) struct BotChannelInfo {
     pub(crate) discussion_max_turns: usize,
     pub(crate) extra_round_max_turns: usize,
     pub(crate) delegation_max_turns: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) saved_memory_seqs: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) forked_from: Option<ChannelForkOrigin>,
 }
 
 impl BotChannelInfo {
@@ -438,6 +464,8 @@ impl BotChannelInfo {
             discussion_max_turns: parallel_discussion_max_turns(member_count),
             extra_round_max_turns: extra_round_max_turns(member_count),
             delegation_max_turns: usize::from(delegation_turns(member_count)),
+            saved_memory_seqs: meta.saved_memory_seqs.into_iter().collect(),
+            forked_from: meta.forked_from,
         }
     }
 }
@@ -511,6 +539,10 @@ fn sanitize_channels_meta_file(file: ChannelsMetaFile) -> ChannelsMetaFile {
                     topic: meta
                         .topic
                         .and_then(|topic| clean_topic(&topic).ok().flatten()),
+                    saved_memory_seqs: meta.saved_memory_seqs,
+                    forked_from: meta
+                        .forked_from
+                        .filter(|origin| validate_bot_id(&origin.channel_id).is_ok()),
                 },
             )
         })
@@ -633,6 +665,10 @@ pub(crate) fn list_channel_infos_for_registry(
                     topic,
                     member_bot_ids,
                     created_ms: meta.and_then(|kept| kept.created_ms),
+                    forked_from: meta.and_then(|kept| kept.forked_from.clone()),
+                    saved_memory_seqs: meta
+                        .map(|kept| kept.saved_memory_seqs.clone())
+                        .unwrap_or_default(),
                 }),
             )
         })
@@ -745,6 +781,8 @@ pub(crate) fn create_room(
         created_ms: Some(now_ms),
         member_bot_ids: members,
         topic,
+        forked_from: None,
+        saved_memory_seqs: BTreeSet::new(),
     };
     file.channels.insert(id.clone(), made.clone());
     save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
@@ -837,6 +875,413 @@ pub(crate) fn count_channel_messages(
     Ok(count)
 }
 
+fn channel_rewind_backup_path(config_root: &Path, channel_id: &str) -> Result<PathBuf, String> {
+    validate_bot_id(channel_id).map_err(|err| err.to_string())?;
+    Ok(bots_root(config_root)
+        .join(CHANNELS_SUBDIR)
+        .join(format!("{channel_id}.rewind-backup.jsonl")))
+}
+
+fn channel_rewind_backup_meta_path(
+    config_root: &Path,
+    channel_id: &str,
+) -> Result<PathBuf, String> {
+    validate_bot_id(channel_id).map_err(|err| err.to_string())?;
+    Ok(bots_root(config_root)
+        .join(CHANNELS_SUBDIR)
+        .join(format!("{channel_id}.rewind-backup.meta.json")))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct RewindBackupMeta {
+    up_to_seq: u64,
+    #[serde(default)]
+    saved_memory_seqs: BTreeSet<u64>,
+}
+
+fn remove_rewind_backup_files(config_root: &Path, channel_id: &str) -> Result<(), String> {
+    let backup_path = channel_rewind_backup_path(config_root, channel_id)?;
+    remove_file_ignoring_not_found(&backup_path)?;
+    let meta_path = channel_rewind_backup_meta_path(config_root, channel_id)?;
+    remove_file_ignoring_not_found(&meta_path)?;
+    Ok(())
+}
+
+fn remove_file_ignoring_not_found(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("failed removing {}: {err}", path.display())),
+    }
+}
+
+/// Checks whether `source_seq` in `channel_id` has already been saved into bot memory.
+pub(crate) fn is_memory_seq_saved(
+    config_root: &Path,
+    channel_id: &str,
+    source_seq: u64,
+) -> Result<bool, String> {
+    validate_bot_id(channel_id).map_err(|err| err.to_string())?;
+    let _reader = CHANNELS_META_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let file = load_channels_meta_file_strict(config_root)?;
+    Ok(file
+        .channels
+        .get(channel_id)
+        .is_some_and(|meta| meta.saved_memory_seqs.contains(&source_seq)))
+}
+
+/// Persists `source_seq` in `ChannelMeta.saved_memory_seqs` for `channel_id`.
+/// Returns `Ok(false)` when already recorded (idempotent).
+pub(crate) fn record_saved_memory_seq(
+    config_root: &Path,
+    hand: TurnHand,
+    channel_id: &str,
+    source_seq: u64,
+) -> Result<bool, String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    validate_bot_id(channel_id).map_err(|err| err.to_string())?;
+    let _writer = CHANNELS_META_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut file = load_channels_meta_file_strict(config_root)?;
+    if !list_channels_locked(config_root, &file.channels, &file.retired_ids)
+        .iter()
+        .any(|id| id == channel_id)
+    {
+        return Err("channel_not_found".to_string());
+    }
+    let entry = file.channels.entry(channel_id.to_string()).or_default();
+    if !entry.saved_memory_seqs.insert(source_seq) {
+        return Ok(false);
+    }
+    save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
+    Ok(true)
+}
+
+fn current_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn unique_fork_channel_id(name: Option<&str>, now_ms: i64, taken: &BTreeSet<String>) -> String {
+    if let Some(clean_name) = name {
+        return new_channel_id(clean_name, now_ms, taken);
+    }
+    let base = format!("ch-fork-{now_ms}");
+    if validate_bot_id(&base).is_ok() && !taken.contains(&base) {
+        return base;
+    }
+    let mut suffix = 2_u64;
+    loop {
+        let candidate = format!("ch-fork-{now_ms}-{suffix}");
+        if validate_bot_id(&candidate).is_ok() && !taken.contains(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// Non-destructively forks `source_channel_id` up to `up_to_seq` into a brand-new room.
+/// Leaves the source room's `.jsonl` and metadata completely untouched.
+pub(crate) fn fork_channel(
+    config_root: &Path,
+    hand: TurnHand,
+    source_channel_id: &str,
+    up_to_seq: u64,
+    name: Option<&str>,
+) -> Result<BotChannelInfo, String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    validate_bot_id(source_channel_id).map_err(|err| err.to_string())?;
+    let clean_name = name
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(clean_channel_name)
+        .transpose()?;
+
+    let _writer = CHANNELS_META_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut file = load_channels_meta_file_strict(config_root)?;
+    let existing = list_channels_locked(config_root, &file.channels, &file.retired_ids);
+    if !existing.iter().any(|id| id == source_channel_id) {
+        return Err("channel_not_found".to_string());
+    }
+    let mut taken: BTreeSet<String> = existing.into_iter().collect();
+    taken.extend(file.retired_ids.iter().cloned());
+    taken.insert(MAIN_CHANNEL.to_string());
+
+    let now_ms = current_epoch_ms();
+    let new_id = unique_fork_channel_id(clean_name.as_deref(), now_ms, &taken);
+
+    let source_path = channel_path(config_root, source_channel_id)?;
+    let mut forked_jsonl = String::new();
+    let mut attachment_files_to_copy: BTreeSet<String> = BTreeSet::new();
+    match fs::read_to_string(&source_path) {
+        Ok(raw) => {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(mut msg) = serde_json::from_str::<ChannelMessage>(trimmed) else {
+                    continue;
+                };
+                if msg.seq <= up_to_seq {
+                    for att in msg.attachments.iter().flatten() {
+                        if let Some(rel) = att.stored_rel_path.as_deref()
+                            && !rel.is_empty()
+                            && !rel.contains('/')
+                            && !rel.contains('\\')
+                            && !rel.contains("..")
+                        {
+                            attachment_files_to_copy.insert(rel.to_string());
+                        }
+                    }
+                    msg.channel_id = new_id.clone();
+                    let encoded = serde_json::to_string(&msg)
+                        .map_err(|err| format!("serialize forked message: {err}"))?;
+                    forked_jsonl.push_str(&encoded);
+                    forked_jsonl.push('\n');
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("failed reading {}: {err}", source_path.display())),
+    }
+
+    if !attachment_files_to_copy.is_empty()
+        && let (Ok(src_dir), Ok(dst_dir)) = (
+            crate::bots_attachments::channel_attachments_dir(config_root, source_channel_id),
+            crate::bots_attachments::channel_attachments_dir(config_root, &new_id),
+        )
+        && src_dir.is_dir()
+    {
+        ensure_dir(&dst_dir)?;
+        for rel in &attachment_files_to_copy {
+            let src_file = src_dir.join(rel);
+            let dst_file = dst_dir.join(rel);
+            if src_file.is_file()
+                && let Err(err) = fs::copy(&src_file, &dst_file)
+            {
+                let _ = fs::remove_dir_all(&dst_dir);
+                return Err(format!(
+                    "failed copying forked attachment {}: {err}",
+                    src_file.display()
+                ));
+            }
+        }
+    }
+
+    let dest_path = channel_path(config_root, &new_id)?;
+    if let Some(parent) = dest_path.parent() {
+        ensure_dir(parent)?;
+    }
+    write_private_file(&dest_path, forked_jsonl.as_bytes())?;
+
+    let source_meta = file.channels.get(source_channel_id).cloned();
+    let made = ChannelMeta {
+        display_name: clean_name,
+        created_ms: Some(now_ms),
+        member_bot_ids: source_meta
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.member_bot_ids.clone()),
+        topic: source_meta.as_ref().and_then(|m| m.topic.clone()),
+        saved_memory_seqs: source_meta
+            .as_ref()
+            .map(|m| {
+                m.saved_memory_seqs
+                    .iter()
+                    .copied()
+                    .filter(|seq| *seq <= up_to_seq)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        forked_from: Some(ChannelForkOrigin {
+            channel_id: source_channel_id.to_string(),
+            seq: up_to_seq,
+        }),
+    };
+    file.channels.insert(new_id.clone(), made.clone());
+    save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
+    Ok(BotChannelInfo::of(new_id, Some(made)))
+}
+
+/// Rewinds `channel_id` to `up_to_seq`, writing the prior raw `.jsonl` bytes
+/// to `<channel_id>.rewind-backup.jsonl` so `undo_rewind_channel` can restore them.
+pub(crate) fn rewind_channel(
+    config_root: &Path,
+    hand: TurnHand,
+    channel_id: &str,
+    up_to_seq: u64,
+    can_proceed: impl FnOnce() -> Result<(), String>,
+) -> Result<RewindChannelOutcome, String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    validate_bot_id(channel_id).map_err(|err| err.to_string())?;
+    let _writer = CHANNELS_META_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    can_proceed()?;
+    let mut file = load_channels_meta_file_strict(config_root)?;
+    if !list_channels_locked(config_root, &file.channels, &file.retired_ids)
+        .iter()
+        .any(|id| id == channel_id)
+    {
+        return Err("channel_not_found".to_string());
+    }
+
+    let path = channel_path(config_root, channel_id)?;
+    let backup_path = channel_rewind_backup_path(config_root, channel_id)?;
+    let backup_meta_path = channel_rewind_backup_meta_path(config_root, channel_id)?;
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+
+    let raw_bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(format!("failed reading {}: {err}", path.display())),
+    };
+    let prev_saved_memory_seqs = file
+        .channels
+        .get(channel_id)
+        .map(|meta| meta.saved_memory_seqs.clone())
+        .unwrap_or_default();
+    let backup_meta = RewindBackupMeta {
+        up_to_seq,
+        saved_memory_seqs: prev_saved_memory_seqs,
+    };
+    let backup_meta_bytes = serde_json::to_vec(&backup_meta)
+        .map_err(|err| format!("serialize rewind backup meta: {err}"))?;
+    write_private_file(&backup_path, &raw_bytes)?;
+    write_private_file(&backup_meta_path, &backup_meta_bytes)?;
+
+    let raw_text = String::from_utf8_lossy(&raw_bytes);
+    let mut kept = String::new();
+    let mut removed_count = 0_usize;
+    for line in raw_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<ChannelMessage>(trimmed) {
+            Ok(msg) if msg.seq <= up_to_seq => {
+                kept.push_str(trimmed);
+                kept.push('\n');
+            }
+            Ok(_) => {
+                removed_count = removed_count.saturating_add(1);
+            }
+            Err(_) => {
+                // Preserve unrecognized lines instead of silently dropping them.
+                kept.push_str(trimmed);
+                kept.push('\n');
+            }
+        }
+    }
+    write_private_file(&path, kept.as_bytes())?;
+
+    if let Some(meta) = file.channels.get_mut(channel_id) {
+        let before = meta.saved_memory_seqs.len();
+        meta.saved_memory_seqs.retain(|seq| *seq <= up_to_seq);
+        if meta.saved_memory_seqs.len() != before {
+            save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
+        }
+    }
+
+    Ok(RewindChannelOutcome {
+        channel_id: channel_id.to_string(),
+        up_to_seq,
+        removed_count,
+        has_undo_backup: true,
+    })
+}
+
+/// Restores `<channel_id>.jsonl` from `<channel_id>.rewind-backup.jsonl` and
+/// deletes the consumed backup file, returning the restored message count.
+/// Refuses to overwrite messages appended after the rewind (`rewind_superseded`).
+pub(crate) fn undo_rewind_channel(
+    config_root: &Path,
+    hand: TurnHand,
+    channel_id: &str,
+    can_proceed: impl FnOnce() -> Result<(), String>,
+) -> Result<usize, String> {
+    if hand != TurnHand::Person {
+        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
+    }
+    validate_bot_id(channel_id).map_err(|err| err.to_string())?;
+    let _writer = CHANNELS_META_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    can_proceed()?;
+    let mut file = load_channels_meta_file_strict(config_root)?;
+    if !list_channels_locked(config_root, &file.channels, &file.retired_ids)
+        .iter()
+        .any(|id| id == channel_id)
+    {
+        return Err("channel_not_found".to_string());
+    }
+
+    let backup_path = channel_rewind_backup_path(config_root, channel_id)?;
+    let backup_meta_path = channel_rewind_backup_meta_path(config_root, channel_id)?;
+    let backup_bytes = match fs::read(&backup_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err("no_rewind_backup".to_string());
+        }
+        Err(err) => return Err(format!("failed reading {}: {err}", backup_path.display())),
+    };
+    let backup_meta = fs::read(&backup_meta_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<RewindBackupMeta>(&raw).ok());
+
+    let path = channel_path(config_root, channel_id)?;
+    if let Some(ref meta) = backup_meta
+        && let Ok(current_raw) = fs::read_to_string(&path)
+    {
+        let has_newer = current_raw.lines().any(|line| {
+            serde_json::from_str::<ChannelMessage>(line.trim())
+                .is_ok_and(|msg| msg.seq > meta.up_to_seq)
+        });
+        if has_newer {
+            let _ = remove_rewind_backup_files(config_root, channel_id);
+            return Err("rewind_superseded".to_string());
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+    write_private_file(&path, &backup_bytes)?;
+    remove_rewind_backup_files(config_root, channel_id)?;
+
+    if let Some(meta) = backup_meta
+        && let Some(entry) = file.channels.get_mut(channel_id)
+        && entry.saved_memory_seqs != meta.saved_memory_seqs
+    {
+        entry.saved_memory_seqs = meta.saved_memory_seqs;
+        save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
+    }
+
+    let restored_text = String::from_utf8_lossy(&backup_bytes);
+    let restored_count = restored_text
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && serde_json::from_str::<ChannelMessage>(trimmed).is_ok()
+        })
+        .count();
+    Ok(restored_count)
+}
+
 /// Atomically retires and deletes a room under `CHANNELS_META_LOCK`.
 /// Refuses non-person hands, `ch-main`, unreadable metadata, missing rooms,
 /// and any runtime blocker reported by `can_proceed`.
@@ -865,11 +1310,8 @@ pub(crate) fn delete_channel(
         return Err("channel_not_found".to_string());
     }
     let path = channel_path(config_root, channel_id)?;
-    match fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("failed removing {}: {err}", path.display())),
-    }
+    remove_file_ignoring_not_found(&path)?;
+    remove_rewind_backup_files(config_root, channel_id)?;
     file.channels.remove(channel_id);
     file.retired_ids.insert(channel_id.to_string());
     save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
@@ -906,6 +1348,7 @@ pub(crate) fn clear_channel(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(format!("failed clearing {}: {err}", path.display())),
     }
+    remove_rewind_backup_files(config_root, channel_id)?;
     Ok(())
 }
 
@@ -1010,7 +1453,10 @@ pub(crate) fn append_channel_message(
         .open(&path)
         .map_err(|err| format!("failed opening {}: {err}", path.display()))?;
     file.write_all(line.as_bytes())
-        .map_err(|err| format!("failed appending {}: {err}", path.display()))
+        .map_err(|err| format!("failed appending {}: {err}", path.display()))?;
+    // A new message after a rewind supersedes any undo snapshot for this room.
+    let _ = remove_rewind_backup_files(config_root, &msg.channel_id);
+    Ok(())
 }
 
 /// Reads up to `limit` messages ending before `before_byte_offset` (or EOF) using 8 KiB
@@ -1295,6 +1741,8 @@ mod tests {
                 account_id: Some("profile-a1".to_string()),
                 model: "gpt-6.2-astra".to_string(),
                 effort: Some("high".to_string()),
+                acp_agent_id: None,
+                backup_account_ids: Vec::new(),
             },
             workspace_path: Some("/Users/dev/acme".to_string()),
             custom_endpoint: None,
@@ -2172,5 +2620,259 @@ mod tests {
         clear_channel(dir.path(), TurnHand::Person, "ch-main", || Ok(()))
             .expect("clear missing file");
         assert!(!empty_path.exists());
+    }
+
+    #[test]
+    fn saved_memory_seqs_persist_idempotently_and_isolate_by_room() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let design = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "Design",
+            "",
+            &[],
+            &[],
+            1_700_000_000_000,
+        )
+        .expect("create design room");
+
+        assert!(
+            !is_memory_seq_saved(dir.path(), "ch-main", 5).expect("check initial"),
+            "seq 5 should not be saved initially"
+        );
+        assert!(
+            record_saved_memory_seq(dir.path(), TurnHand::Person, "ch-main", 5)
+                .expect("record ch-main seq 5")
+        );
+        assert!(
+            !record_saved_memory_seq(dir.path(), TurnHand::Person, "ch-main", 5)
+                .expect("idempotent second save")
+        );
+        assert!(
+            !is_memory_seq_saved(dir.path(), &design.id, 5).expect("cross-room isolated"),
+            "ch-main seq 5 must not mark design seq 5 as saved"
+        );
+        assert!(
+            record_saved_memory_seq(dir.path(), TurnHand::Person, &design.id, 5)
+                .expect("record design seq 5")
+        );
+
+        let infos = list_channel_infos(dir.path());
+        let main_info = infos.iter().find(|c| c.id == "ch-main").expect("ch-main");
+        let design_info = infos.iter().find(|c| c.id == design.id).expect("design");
+        assert_eq!(main_info.saved_memory_seqs, vec![5]);
+        assert_eq!(design_info.saved_memory_seqs, vec![5]);
+    }
+
+    #[test]
+    fn fork_rewind_and_undo_rewind_channel_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "Release Room",
+            "Ship v3 cleanly",
+            &["bot-a".to_string()],
+            &["bot-a".to_string()],
+            1_700_000_000_000,
+        )
+        .expect("create source room");
+        for seq in 1_u64..=6 {
+            append_channel_message(
+                dir.path(),
+                &ChannelMessage {
+                    seq,
+                    channel_id: source.id.clone(),
+                    sender_id: if seq % 2 == 1 { "person" } else { "bot-a" }.to_string(),
+                    kind: if seq % 2 == 1 {
+                        ChannelMessageKind::Human
+                    } else {
+                        ChannelMessageKind::Bot
+                    },
+                    text: format!("msg {seq}"),
+                    reply_to_seq: None,
+                    created_at_ms: 1_000 + seq as i64,
+                    metrics: None,
+                    attachments: None,
+                },
+            )
+            .expect("append msg");
+        }
+        record_saved_memory_seq(dir.path(), TurnHand::Person, &source.id, 2).expect("seq 2");
+        record_saved_memory_seq(dir.path(), TurnHand::Person, &source.id, 6).expect("seq 6");
+
+        // Fork up to seq 4: copies 1..=4 with rewritten channel_id, filters saved_memory_seqs, leaves source intact.
+        let forked = fork_channel(
+            dir.path(),
+            TurnHand::Person,
+            &source.id,
+            4,
+            Some("Forked Room"),
+        )
+        .expect("fork");
+        assert_eq!(forked.topic.as_deref(), Some("Ship v3 cleanly"));
+        assert_eq!(forked.member_bot_ids, vec!["bot-a".to_string()]);
+        assert_eq!(forked.saved_memory_seqs, vec![2]);
+        assert_eq!(
+            forked.forked_from,
+            Some(ChannelForkOrigin {
+                channel_id: source.id.clone(),
+                seq: 4
+            })
+        );
+        let forked_msgs = read_channel_page(dir.path(), &forked.id, None, 20)
+            .expect("read forked")
+            .messages;
+        assert_eq!(forked_msgs.len(), 4);
+        assert!(forked_msgs.iter().all(|m| m.channel_id == forked.id));
+        let source_msgs_before = read_channel_page(dir.path(), &source.id, None, 20)
+            .expect("source intact")
+            .messages;
+        assert_eq!(source_msgs_before.len(), 6);
+
+        // Rewind refuses when room is busy.
+        let busy_err = rewind_channel(dir.path(), TurnHand::Person, &source.id, 3, || {
+            Err("channel_busy".to_string())
+        })
+        .expect_err("busy must fail");
+        assert_eq!(busy_err, "channel_busy");
+
+        // Rewind to seq 3: writes .rewind-backup.jsonl, keeps 1..=3, prunes saved_memory_seqs > 3.
+        let outcome =
+            rewind_channel(dir.path(), TurnHand::Person, &source.id, 3, || Ok(())).expect("rewind");
+        assert_eq!(outcome.removed_count, 3);
+        assert!(outcome.has_undo_backup);
+        assert!(
+            channel_rewind_backup_path(dir.path(), &source.id)
+                .unwrap()
+                .exists()
+        );
+        let after_rewind = read_channel_page(dir.path(), &source.id, None, 20)
+            .expect("read rewound")
+            .messages;
+        assert_eq!(
+            after_rewind.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let infos = list_channel_infos(dir.path());
+        let src_info = infos.iter().find(|c| c.id == source.id).expect("src info");
+        assert_eq!(src_info.saved_memory_seqs, vec![2]);
+
+        // Undo rewind restores all 6 messages AND saved_memory_seqs, and consumes backup.
+        let restored = undo_rewind_channel(dir.path(), TurnHand::Person, &source.id, || Ok(()))
+            .expect("undo rewind");
+        assert_eq!(restored, 6);
+        assert!(
+            !channel_rewind_backup_path(dir.path(), &source.id)
+                .unwrap()
+                .exists()
+        );
+        let after_undo = read_channel_page(dir.path(), &source.id, None, 20)
+            .expect("read restored")
+            .messages;
+        assert_eq!(after_undo.len(), 6);
+        let restored_info = list_channel_infos(dir.path())
+            .into_iter()
+            .find(|c| c.id == source.id)
+            .expect("restored info");
+        assert_eq!(restored_info.saved_memory_seqs, vec![2, 6]);
+
+        // Second undo without backup fails with no_rewind_backup.
+        let missing = undo_rewind_channel(dir.path(), TurnHand::Person, &source.id, || Ok(()))
+            .expect_err("no backup");
+        assert_eq!(missing, "no_rewind_backup");
+
+        // M-2: rewinding then sending a new message invalidates undo so new messages are never lost.
+        rewind_channel(dir.path(), TurnHand::Person, &source.id, 3, || Ok(()))
+            .expect("second rewind");
+        append_channel_message(
+            dir.path(),
+            &ChannelMessage {
+                seq: 7,
+                channel_id: source.id.clone(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "new message after rewind".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 2_000,
+                metrics: None,
+                attachments: None,
+            },
+        )
+        .expect("append after rewind");
+        assert!(
+            undo_rewind_channel(dir.path(), TurnHand::Person, &source.id, || Ok(())).is_err(),
+            "undo must refuse after a new message is appended"
+        );
+        let preserved = read_channel_page(dir.path(), &source.id, None, 20)
+            .expect("read preserved")
+            .messages;
+        assert_eq!(
+            preserved.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 7]
+        );
+    }
+
+    #[test]
+    fn fork_channel_copies_referenced_attachments_independently_of_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "Img Room",
+            "",
+            &["bot-a".to_string()],
+            &["bot-a".to_string()],
+            1_700_000_000_000,
+        )
+        .expect("create room");
+        let src_attach_dir =
+            crate::bots_attachments::channel_attachments_dir(dir.path(), &source.id)
+                .expect("src attach dir");
+        fs::create_dir_all(&src_attach_dir).expect("mkdir attach");
+        fs::write(src_attach_dir.join("shot-1.png"), b"png-bytes").expect("write attach");
+        append_channel_message(
+            dir.path(),
+            &ChannelMessage {
+                seq: 1,
+                channel_id: source.id.clone(),
+                sender_id: "person".to_string(),
+                kind: ChannelMessageKind::Human,
+                text: "see image".to_string(),
+                reply_to_seq: None,
+                created_at_ms: 1_001,
+                metrics: None,
+                attachments: Some(vec![zerocode_core::bots::BotMessageAttachmentMeta {
+                    display_path: "shot-1.png".to_string(),
+                    line_start: None,
+                    line_end: None,
+                    byte_len: 9,
+                    truncated: false,
+                    stored_rel_path: Some("shot-1.png".to_string()),
+                    mime_type: Some("image/png".to_string()),
+                    is_image: true,
+                    width: Some(10),
+                    height: Some(10),
+                }]),
+            },
+        )
+        .expect("append image msg");
+
+        let forked = fork_channel(
+            dir.path(),
+            TurnHand::Person,
+            &source.id,
+            1,
+            Some("Img Fork"),
+        )
+        .expect("fork");
+        let dst_file = crate::bots_attachments::channel_attachments_dir(dir.path(), &forked.id)
+            .expect("dst attach dir")
+            .join("shot-1.png");
+        assert!(
+            dst_file.is_file(),
+            "forked room must keep its own copy of attachments"
+        );
+        assert_eq!(fs::read(&dst_file).unwrap(), b"png-bytes");
     }
 }

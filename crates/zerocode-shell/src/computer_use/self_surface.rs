@@ -253,6 +253,9 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_update_channel_meta",
     "bots_delete_channel",
     "bots_clear_channel",
+    "bots_fork_channel",
+    "bots_rewind_channel",
+    "bots_undo_rewind_channel",
     "bots_discussion_round",
     "bots_take_control",
     "bots_routine_resume",
@@ -280,6 +283,9 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_append_memory",
     "bots_retry_turn",
     "bots_pick_context_files",
+    "bots_paste_clipboard_image",
+    "bots_stage_dropped_files",
+    "bots_handoff_to_ide",
 ];
 
 /// Commands whose names touch a key, a secret, a token, a password, a

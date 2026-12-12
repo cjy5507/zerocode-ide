@@ -77,6 +77,8 @@ const API: &[(&str, &str)] = &[
     ("GET", "/api/status"),
     ("GET", "/api/panes"),
     ("POST", "/api/panes/answer"),
+    ("GET", "/api/bots/approvals"),
+    ("POST", "/api/bots/approvals/resolve"),
     ("POST", "/api/push/subscribe"),
     ("POST", "/api/push/unsubscribe"),
 ];
@@ -194,6 +196,16 @@ pub(crate) trait Window: Send + Sync {
         _selections: Vec<zerocode_core::ask::AskSelection>,
     ) -> AnswerOutcome {
         AnswerOutcome::NotFound
+    }
+    fn bot_approvals(&self) -> Vec<crate::bots_runtime::BotApproval> {
+        Vec::new()
+    }
+    fn resolve_bot_approval(
+        &self,
+        _approval_id: &str,
+        _decision: &str,
+    ) -> Result<crate::bots_runtime::BotApproval, String> {
+        Err("approval not found".to_string())
     }
 }
 
@@ -354,6 +366,24 @@ impl Core {
             }
             "/api/panes/answer" if !json_body(request) => Response::error(415, "json"),
             "/api/panes/answer" => self.answer(&device, window, request),
+            "/api/bots/approvals" => {
+                let can_answer = self.device_can_answer(&device);
+                let approvals = if can_answer {
+                    window.bot_approvals()
+                } else {
+                    Vec::new()
+                };
+                Response::json(
+                    200,
+                    &json!({
+                        "now": window.now_ms(),
+                        "canAnswer": can_answer,
+                        "approvals": approvals,
+                    }),
+                )
+            }
+            "/api/bots/approvals/resolve" if !json_body(request) => Response::error(415, "json"),
+            "/api/bots/approvals/resolve" => self.resolve_bot_approval(&device, window, request),
             "/api/push/subscribe" if !json_body(request) => Response::error(415, "json"),
             "/api/push/subscribe" => self.subscribe(&device, request),
             "/api/push/unsubscribe" => self.unsubscribe(&device),
@@ -524,6 +554,40 @@ impl Core {
             AnswerOutcome::InFlight => Response::error(409, "answer-in-flight"),
             AnswerOutcome::InvalidAnswer => Response::error(400, "invalid-answer"),
             AnswerOutcome::Failed(_) => Response::error(500, "answer-failed"),
+        }
+    }
+
+    fn resolve_bot_approval(
+        &self,
+        device: &str,
+        window: &dyn Window,
+        request: &Request,
+    ) -> Response {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ResolveBotApprovalRequest {
+            approval_id: String,
+            decision: String,
+        }
+        if !self.device_can_answer(device) {
+            return Response::error(403, "read-only");
+        }
+        let Ok(req) = serde_json::from_slice::<ResolveBotApprovalRequest>(&request.body) else {
+            return Response::error(400, "body");
+        };
+        if req.approval_id.trim().is_empty() || req.decision.trim().is_empty() {
+            return Response::error(400, "body");
+        }
+        match window.resolve_bot_approval(req.approval_id.trim(), req.decision.trim()) {
+            Ok(resolved) => Response::json(200, &json!({ "resolved": resolved })),
+            Err(err) if err == "remote_only_allows_once" => {
+                Response::error(403, "remote-only-allows-once")
+            }
+            Err(err) if err.contains("not found") => Response::error(404, "not-found"),
+            Err(err) if err.contains("no longer pending") => {
+                Response::error(409, "already-resolved")
+            }
+            Err(_) => Response::error(500, "resolve-failed"),
         }
     }
 }
@@ -1665,5 +1729,152 @@ mod tests {
             ),
         );
         assert_eq!(valid.status, 200);
+    }
+
+    #[test]
+    fn bot_approvals_route_enforces_device_permission_and_allow_once_only() {
+        use crate::bots_runtime::{BotApproval, BotsRuntime};
+
+        struct BotApprovalWindow {
+            runtime: BotsRuntime,
+        }
+        impl Window for BotApprovalWindow {
+            fn now_ms(&self) -> i64 {
+                1_000
+            }
+            fn status(&self) -> StatusView {
+                StatusView {
+                    version: "1.1.210".into(),
+                    name: "Fixture".into(),
+                }
+            }
+            fn panes(&self) -> Vec<PaneView> {
+                Vec::new()
+            }
+            fn bot_approvals(&self) -> Vec<BotApproval> {
+                self.runtime
+                    .approvals_snapshot()
+                    .into_iter()
+                    .filter(|card| card.status == "pending" && card.kind == "approval")
+                    .collect()
+            }
+            fn resolve_bot_approval(
+                &self,
+                approval_id: &str,
+                decision: &str,
+            ) -> Result<BotApproval, String> {
+                crate::cmd::bots::resolve_bot_approval_remote_in(
+                    &self.runtime,
+                    approval_id,
+                    decision,
+                )
+            }
+        }
+
+        let win = BotApprovalWindow {
+            runtime: BotsRuntime::default(),
+        };
+        let _question_waiter = win.runtime.register_approval_waiter(BotApproval {
+            id: "appr-question-1".into(),
+            bot_id: "bot-1".into(),
+            channel_id: "ch-main".into(),
+            tool: "AskUserQuestion".into(),
+            summary: "Pick one".into(),
+            created_at_ms: 1_001,
+            status: "pending".into(),
+            kind: "question".into(),
+            questions: Vec::new(),
+        });
+        let _waiter = win.runtime.register_approval_waiter(BotApproval {
+            id: "appr-phone-1".into(),
+            bot_id: "bot-1".into(),
+            channel_id: "ch-main".into(),
+            tool: "Bash".into(),
+            summary: "Run cargo test".into(),
+            created_at_ms: 1_000,
+            status: "pending".into(),
+            kind: "approval".into(),
+            questions: Vec::new(),
+        });
+
+        let core = core();
+        let token = paired(&core, &window());
+        let device_id = core.book.lock().unwrap().devices[0].id.clone();
+        let bearer = format!("Bearer {token}");
+
+        // Read-only device sees empty list and gets 403 on resolve.
+        let list_ro = core.handle(
+            &win,
+            &from_tailnet(
+                "GET",
+                "/api/bots/approvals",
+                &[("authorization", &bearer)],
+                "",
+            ),
+        );
+        assert_eq!(list_ro.status, 200);
+        let list_ro_json: serde_json::Value = serde_json::from_slice(&list_ro.body).unwrap();
+        assert_eq!(list_ro_json["approvals"].as_array().unwrap().len(), 0);
+
+        let resolve_ro = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/bots/approvals/resolve",
+                &[("authorization", &bearer)],
+                r#"{"approvalId":"appr-phone-1","decision":"allow_once"}"#,
+            ),
+        );
+        assert_eq!(resolve_ro.status, 403);
+
+        // Enable answer permission: GET lists pending approval; allow_always is 403; allow_once succeeds.
+        assert!(core.book.lock().unwrap().set_can_answer(&device_id, true));
+        let list_rw = core.handle(
+            &win,
+            &from_tailnet(
+                "GET",
+                "/api/bots/approvals",
+                &[("authorization", &bearer)],
+                "",
+            ),
+        );
+        assert_eq!(list_rw.status, 200);
+        let list_rw_json: serde_json::Value = serde_json::from_slice(&list_rw.body).unwrap();
+        assert_eq!(list_rw_json["approvals"].as_array().unwrap().len(), 1);
+
+        let always = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/bots/approvals/resolve",
+                &[("authorization", &bearer)],
+                r#"{"approvalId":"appr-phone-1","decision":"allow_always"}"#,
+            ),
+        );
+        assert_eq!(always.status, 403);
+
+        let question_attempt = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/bots/approvals/resolve",
+                &[("authorization", &bearer)],
+                r#"{"approvalId":"appr-question-1","decision":"allow_once"}"#,
+            ),
+        );
+        assert_ne!(question_attempt.status, 200);
+
+        let once = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/bots/approvals/resolve",
+                &[("authorization", &bearer)],
+                r#"{"approvalId":"appr-phone-1","decision":"allow_once"}"#,
+            ),
+        );
+        assert_eq!(once.status, 200);
+        let once_json: serde_json::Value = serde_json::from_slice(&once.body).unwrap();
+        assert_eq!(once_json["resolved"]["status"], "allowed");
     }
 }
