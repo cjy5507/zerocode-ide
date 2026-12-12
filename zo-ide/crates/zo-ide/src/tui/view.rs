@@ -946,8 +946,8 @@ pub struct PickerRow {
     /// Named-theme colours to show beside the description.
     pub swatch: Vec<(u8, u8, u8)>,
     pub badge: Option<&'static str>,
-    /// A green [`CHECK_MARK`] right after the label: the answer a question
-    /// was given before (t-174220 명세 H5).
+    /// A green ` ✔` right after the label: the answer a question was given
+    /// before (t-174220 명세 H5).
     pub check: bool,
 }
 
