@@ -30,7 +30,7 @@ PLATFORM=darwin-aarch64
 FEED=latest.json
 # The updater's public key (crates/zerocode-shell/tauri.conf.json plugins.updater.pubkey):
 # a base64 minisign public-key file.
-PUBKEY_B64='dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU3MkI2QUQzMEQ3OUJEQ0EKUldUS3ZYa04wMnByVi9kZUZlbXNnN3ZrOEZXQ2wxTlZVS3g3M2t6ZmYwZERZL2hOS0VHL2ZCakoK'
+PUBKEY_B64='dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU3MkI2QUZGQUNENDlFRTMKUldUam50U3MvMm9yVjJNcEsyREJzVzJvYUZEa21Bd2FQUmVmd29vVG1wZGFMbGduOTNWbkFzYncK'
 
 fail() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 say() { printf 'install.sh: %s\n' "$*"; }

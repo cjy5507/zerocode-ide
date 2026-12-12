@@ -207,6 +207,24 @@ fn bots_human_queue_exposes_controls_and_snapshots() {
             "missing queue interface: {expected}"
         );
     }
+    let human = block_after(&code, "fn run_human_message_turn(");
+    let append_at = human
+        .find("append_channel_message(state.config_root(), &human_msg)?;")
+        .expect("run_human_message_turn must persist human_msg");
+    let saved_seq_at = human
+        .find("*saved_seq = Some(human_msg.seq);")
+        .expect("run_human_message_turn must record saved human_msg.seq for queued turns");
+    assert!(
+        append_at < saved_seq_at,
+        "queued saved human seq must be recorded only after append_channel_message succeeds"
+    );
+    let drain = block_after(&code, "fn drain_human_queue(");
+    assert!(
+        drain.contains("queued_human_seq: Some(&mut saved_human_seq),")
+            && drain.contains("reply_to_seq: saved_human_seq,")
+            && !drain.contains("reply_to_seq: None,"),
+        "drain_human_queue must propagate the committed human seq into queued failure reply_to_seq"
+    );
 }
 
 #[test]

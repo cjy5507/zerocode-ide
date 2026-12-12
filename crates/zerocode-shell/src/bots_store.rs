@@ -2853,6 +2853,7 @@ mod tests {
                     is_image: true,
                     width: Some(10),
                     height: Some(10),
+                    retry_fingerprint: None,
                 }]),
             },
         )

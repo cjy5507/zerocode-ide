@@ -11975,6 +11975,8 @@ function setWorktreeForm(on) {
  * advanced fold survive, because they are the answers somebody gives once for
  * a run of workspaces. */
 function clearWorktreeFormName() {
+  if (worktreeSeedTimer !== null) clearTimeout(worktreeSeedTimer);
+  worktreeSeedTimer = null;
   wtSpec.value = "";
   fitWorktreeSpec();
   el("wt-name-text").value = "";
@@ -12783,6 +12785,7 @@ function scheduleWorktreeSeed() {
 }
 
 async function readWorktreeSeed() {
+  const generation = worktreeFormGeneration;
   const text = wtSpec.value.trim();
   if (!text) {
     worktreeSeed = null;
@@ -12804,6 +12807,13 @@ async function readWorktreeSeed() {
   } catch {
     // A classification this window could not fetch is not a reason to stop
     // somebody naming a workspace. The badge simply says nothing.
+    return;
+  }
+  if (
+    generation !== worktreeFormGeneration
+    || wtNewScrim.hidden
+    || wtSpec.value.trim() !== text
+  ) {
     return;
   }
   worktreeSeed = report;
@@ -14227,13 +14237,41 @@ wtNewScrim.addEventListener("mousedown", (event) => {
 });
 el("wt-create").addEventListener("click", createWorktreeFromSpec);
 
-listen("bots:handoff-task", (event) => {
+listen("bots:handoff-task", async (event) => {
   const payload = event.payload ?? {};
   const title = typeof payload.title === "string" ? payload.title.trim() : "";
   const spec = typeof payload.spec === "string" ? payload.spec.trim() : "";
   if (!title && !spec) return;
-  setWorktreeForm(true);
-  wtSpec.value = title && spec ? `${title}\n${spec}` : (title || spec);
+  const incoming = title && spec ? `${title}\n${spec}` : (title || spec);
+  const hadOpenForm = !wtNewScrim.hidden;
+  const generation = worktreeFormGeneration;
+  const existing = wtSpec.value;
+  const selStart = wtSpec.selectionStart;
+  const selEnd = wtSpec.selectionEnd;
+  if (hadOpenForm && existing.trim()) {
+    const replace = await askConfirm({
+      title: t("bots.handoffReplaceTitle", "작성 중인 작업 설명을 바꿀까요?"),
+      body: t("bots.handoffReplaceBody", "작업 트리 만들기 입력란에 작성 중인 초안이 있습니다. 새 봇 토론 결과로 바꿀까요?"),
+      confirm: t("bots.handoffReplaceConfirm", "새 결과로 바꾸기"),
+      deny: t("bots.handoffKeepDraft", "기존 초안 유지"),
+      cancel: false,
+    });
+    if (generation !== worktreeFormGeneration || wtNewScrim.hidden || wtSpec.value !== existing) {
+      return;
+    }
+    if (replace !== true) {
+      wtSpec.focus();
+      if (typeof selStart === "number" && typeof selEnd === "number") {
+        wtSpec.setSelectionRange(selStart, selEnd);
+      }
+      return;
+    }
+    clearWorktreeFormName();
+    setWorktreeTab("smart");
+  } else {
+    setWorktreeForm(true);
+  }
+  wtSpec.value = incoming;
   fitWorktreeSpec();
   paintWorktreeName();
   wtSpec.focus();
