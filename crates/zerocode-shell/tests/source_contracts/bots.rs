@@ -15,6 +15,7 @@ const BOTS_ZO_ENDPOINT: &str = include_str!("../../src/bots_zo_endpoint.rs");
 const BOT_KEYCHAIN: &str = include_str!("../../src/bot_endpoint_keychain.rs");
 const WIRE_RUNTIME: &str = include_str!("../../src/wire_runtime.rs");
 const CORE_AGENT: &str = include_str!("../../../zerocode-core/src/agent.rs");
+const CORE_BOTS_MODEL: &str = include_str!("../../../zerocode-core/src/bots/model.rs");
 const SHELL_MAIN: &str = include_str!("../../src/main.rs");
 const BOTS_CAP: &str = include_str!("../../capabilities/bots.json");
 const RELAY_CORE: &str = include_str!("../../../zerocode-core/src/bots/relay.rs");
@@ -600,10 +601,14 @@ fn a_stopped_turn_keeps_nothing_asks_no_peer_and_starts_nothing_queued() {
 
     // The command itself: the person's press, naming the room and the bot.
     let command = squash(block_after(&code, "fn bots_cancel_turn("));
+    let cancel_helper = squash(block_after(&code, "fn cancel_bot_turn_in_channel("));
     assert!(
         command.contains("channel_id:String,")
             && command.contains("bot_id:String,")
-            && command.contains(".cancel_turn(turn_hand_of(hand),&channel_id,&bot_id)"),
+            && command.contains(
+                "cancel_bot_turn_in_channel(&app,&state,turn_hand_of(hand),&channel_id,&bot_id)"
+            )
+            && cancel_helper.contains(".cancel_turn(hand,channel_id,bot_id)"),
         "the Stop does not name the turn it ends by its room and its bot"
     );
 }
@@ -2302,7 +2307,8 @@ fn bots_yolo_mode_is_opt_in_person_only_and_never_skips_questions() {
     );
 
     let decide = block_after(&bots_cmd, "pub(crate) fn decide_yolo_auto_allow(");
-    let ask_person = block_after(&bots_cmd, "fn ask_person(&self");
+    let live_wire = block_after(&bots_cmd, "impl WireTurnPort for LiveWire");
+    let ask_person = block_after(live_wire, "fn ask_person(&self");
     assert!(
         decide.contains(r#"ask_kind != "question""#)
             && ask_person.contains("decide_yolo_auto_allow(live_bot_yolo(")
