@@ -83,8 +83,11 @@ use crate::ide::events::{self, PromptKind};
 use crate::ide::prompt::PendingPrompt;
 use crate::ide::reporter::HookReporter;
 use crate::ide::run_loop::ExitReason;
-use crate::session::plain_session::{HarnessDisplay, LaunchFlags, OpenOptions, PlainSession, ReplayCut, ReplayItem};
+use crate::session::plain_session::{
+    CompactReport, HarnessDisplay, LaunchFlags, OpenOptions, PlainSession, ReplayCut, ReplayItem,
+};
 use crate::session::route_fact::{RouteFact, RouteFactReceiver};
+use crate::session::stream::{TurnAborted, TurnVerdict};
 use crate::session::file_search::{FileSearchManager, FileSearchResult};
 use tools::{MentionAnswer, MentionAsk, MentionCandidate, MentionRerank, MentionSurface};
 use crate::session::pulse::Pulse;
@@ -1189,6 +1192,16 @@ enum TurnEndKind {
     Cancelled,
     /// The turn ended with a runtime, API, or task error.
     Error,
+}
+
+const fn turn_end_kind(verdict: &TurnVerdict) -> TurnEndKind {
+    if verdict.cancelled {
+        TurnEndKind::Cancelled
+    } else if verdict.failed {
+        TurnEndKind::Error
+    } else {
+        TurnEndKind::Completed
+    }
 }
 
 /// When and how a turn ended, as the line it ends on says it (t-165470).
@@ -9249,7 +9262,7 @@ impl App {
             }
             Err(error) => {
                 lost_session = true;
-                Err(format!("turn task ended: {error}"))
+                Err(TurnAborted::Failed(format!("turn task ended: {error}")))
             }
         };
         if let Some(agent_completion_pump) = self.agent_completion_pump.as_ref() {
@@ -9263,9 +9276,10 @@ impl App {
             ui.observe(&block, &session_id, &mut last_assistant);
             ui.block(block);
         });
+        let verdict = TurnVerdict::of(&outcome);
         // The answer's last words come out on frames of their own before the
         // turn's end row, within [`super::reveal::END_WAIT`] (t-165470).
-        if !turn_scaffold.cancelled() {
+        if !verdict.cancelled && !turn_scaffold.cancelled() {
             let until = Instant::now() + super::reveal::END_WAIT;
             while ui.reveal.holds() && Instant::now() < until {
                 tokio::time::sleep(FRAME_TICK).await;
@@ -9283,12 +9297,7 @@ impl App {
         }
         ui.moving_keys = None;
         ui.give_back_question_aside();
-        let cancelled = turn_scaffold.cancelled();
-        // Esc and pane closure are normal interactive shutdown, while a
-        // terminal budget/schema restriction remains a failure.
-        if let Some(session) = self.session.as_mut().filter(|session| cancelled && session.invocation.blocked.is_none()) {
-            session.invocation.failure = None;
-        }
+        let cancelled = verdict.cancelled;
         ui.status = None;
         ui.active_effort = None;
         ui.publish_working_activity(turn_scaffold.ide);
@@ -9297,7 +9306,11 @@ impl App {
         // The helpers are a scan of the session's folder, so only a turn
         // somebody listens to pays for it. A turn that failed or was cut
         // short leaves no shell to wait on: it ended for the person.
-        let shells = crate::session::turn_scaffold::shells_to_wait_on(cancelled, outcome.is_err(), ui.background_shells.load());
+        let shells = crate::session::turn_scaffold::shells_to_wait_on(
+            cancelled,
+            verdict.failed,
+            ui.background_shells.load(),
+        );
         let helpers = if ui.reporter.is_some() || turn_scaffold.ide.is_some() {
             crate::session::subagent_progress::background_tasks_for_session(&ui.registry, &session_id)
         } else {
@@ -9310,24 +9323,13 @@ impl App {
         // an on-demand session scan, and the next turn clears before polling.
         ui.tools.clear();
         ui.unseated.clear();
-        if let Err(error) = &outcome {
-            // 사람이 Esc 로 끊은 턴은 실패가 아니다 — 취소 경로가 남기는
-            // "receiver dropped" 를 빨간 줄로 올리면 인터럽트가 사고처럼 보인다.
-            if !cancelled {
-                let text = format!("turn ended: {error}");
-                ui.note(SystemLevel::Error, &text);
-            }
+        if let Some(text) = verdict.error_note.as_deref() {
+            ui.note(SystemLevel::Error, text);
         }
-        let end_kind = if cancelled {
-            TurnEndKind::Cancelled
-        } else if outcome.is_err() {
-            TurnEndKind::Error
-        } else {
-            TurnEndKind::Completed
-        };
+        let end_kind = turn_end_kind(&verdict);
         // Quiet autonomous cycles keep their compact counter, without a new
         // command row for each cycle. Ordinary terminals have no HookReporter.
-        let answered = !cancelled && outcome.is_ok() && ui.quiet_loop_cell.is_none();
+        let answered = verdict.completed() && ui.quiet_loop_cell.is_none();
         // Every answered turn ends on its one row, the actions riding in it,
         // a turn that only answered included: left to the row of actions,
         // such a turn ended on `/find search · /diff changes · /rewind
@@ -9389,9 +9391,10 @@ impl App {
             self.redraw_in_chosen_theme();
             self.drain_deferred();
         }
+        let (summary, error) = TurnAborted::into_parts(outcome);
         let completion = TurnOutcome {
-            summary: outcome.as_ref().ok().cloned(),
-            error: outcome.err(),
+            summary,
+            error,
             permission_blocked,
             question_blocked,
             cancelled,
@@ -9522,7 +9525,7 @@ impl App {
         };
         let ui = &mut self.ui;
         scaffold.drain(&mut block_rx, |block| ui.block(block));
-        let cancelled = scaffold.cancelled();
+        let cancelled = matches!(outcome, Ok(CompactReport::Cancelled));
         ui.status = None;
         ui.publish_working_activity(scaffold.ide);
         scaffold.finish(&outcome);
@@ -18196,6 +18199,27 @@ mod model_window_tests {
             100_000
         });
         assert_eq!((tokens, asked), (100_000, 2), "a new model is resolved once");
+    }
+
+    #[test]
+    fn tui_turn_end_kind_maps_completed_cancelled_and_failed() {
+        use crate::session::stream::TurnVerdict;
+
+        let ok = TurnVerdict::of(&Ok(crate::session::stream::tests::test_summary(4)));
+        assert_eq!(super::turn_end_kind(&ok), super::TurnEndKind::Completed);
+        assert!(ok.completed());
+
+        let cancelled = TurnVerdict::of(&Err::<runtime::TurnSummary, _>(
+            super::TurnAborted::UserCancelled,
+        ));
+        assert_eq!(super::turn_end_kind(&cancelled), super::TurnEndKind::Cancelled);
+        assert!(!cancelled.completed());
+
+        let failed = TurnVerdict::of(&Err::<runtime::TurnSummary, _>(
+            super::TurnAborted::Failed("provider 500".to_string()),
+        ));
+        assert_eq!(super::turn_end_kind(&failed), super::TurnEndKind::Error);
+        assert!(!failed.completed());
     }
 }
 

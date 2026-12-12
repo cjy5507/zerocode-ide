@@ -10,6 +10,67 @@ use std::sync::Arc;
 
 use runtime::message_stream::RenderBlock;
 
+/// Typed non-completion outcome for a streaming turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TurnAborted {
+    UserCancelled,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnVerdict {
+    pub(crate) cancelled: bool,
+    pub(crate) failed: bool,
+    pub(crate) error_note: Option<String>,
+}
+
+impl TurnVerdict {
+    pub(crate) const fn completed(&self) -> bool {
+        !self.cancelled && !self.failed
+    }
+
+    pub(crate) fn of<T>(outcome: &Result<T, TurnAborted>) -> Self {
+        match outcome {
+            Ok(_) => Self {
+                cancelled: false,
+                failed: false,
+                error_note: None,
+            },
+            Err(TurnAborted::UserCancelled) => Self {
+                cancelled: true,
+                failed: false,
+                error_note: None,
+            },
+            Err(TurnAborted::Failed(error)) => Self {
+                cancelled: false,
+                failed: true,
+                error_note: Some(format!("turn ended: {error}")),
+            },
+        }
+    }
+}
+
+impl TurnAborted {
+    pub(crate) fn into_parts(
+        outcome: Result<runtime::TurnSummary, Self>,
+    ) -> (Option<runtime::TurnSummary>, Option<String>) {
+        match outcome {
+            Ok(summary) => (Some(summary), None),
+            Err(Self::UserCancelled) => (None, None),
+            Err(Self::Failed(error)) => (None, Some(error)),
+        }
+    }
+}
+
+impl std::fmt::Display for TurnAborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UserCancelled => f.write_str("turn cancelled by user"),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+
 /// 턴을 스트리밍 런타임으로 돌리며 모든 블록을 `block_tx` 로 전달한다.
 ///
 /// 포워딩 루프는 턴이 내부 sender 를 놓으면 끝난다. 호출자의 receiver 가
@@ -25,33 +86,378 @@ pub(crate) async fn drive_render_stream(
     model: &str,
     block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
     prompter: Arc<dyn runtime::permission::PermissionPrompter>,
-) -> Result<runtime::TurnSummary, String> {
+) -> Result<runtime::TurnSummary, TurnAborted> {
+    rt.tool_executor_mut()
+        .tool_registry_mut()
+        .context()
+        .set_active_model(model);
+    drive_render_stream_with(rt, live_client, input, images, model, block_tx, prompter).await
+}
+
+async fn drive_render_stream_with<C, E>(
+    rt: &mut runtime::ConversationRuntime<C, E>,
+    live_client: Arc<dyn runtime::AsyncApiClient>,
+    input: String,
+    images: Vec<(String, String)>,
+    model: &str,
+    block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
+    prompter: Arc<dyn runtime::permission::PermissionPrompter>,
+) -> Result<runtime::TurnSummary, TurnAborted>
+where
+    C: runtime::ApiClient,
+    E: runtime::ToolExecutor,
+{
     rt.set_async_api_client(live_client);
     rt.set_context_model(model);
-    rt.tool_executor_mut().tool_registry_mut().context().set_active_model(model);
     let (render_tx, mut render_rx) = tokio::sync::mpsc::channel::<RenderBlock>(64);
 
     // 턴 시작을 알리는 `· session start · model …` System 블록이 여기 있었다.
     // codex 패인에는 그런 줄이 없다 — 배너가 이미 모델을 말했고, 턴마다
     // 되풀이할 이유도 없다. 렌더러에서 문자열로 숨기는 대신 근원에서 뺀다.
-    let turn = rt.run_turn_streaming_maybe_deep(input, images, render_tx, prompter);
-    let forward = async {
-        while let Some(block) = render_rx.recv().await {
-            block_tx.send(block).await.map_err(|_| ())?;
+    let turn_result = {
+        let turn = rt.run_turn_streaming_maybe_deep(input, images, render_tx, prompter);
+        let forward = async {
+            while let Some(block) = render_rx.recv().await {
+                block_tx.send(block).await.map_err(|_| ())?;
+            }
+            Ok::<(), ()>(())
+        };
+        tokio::pin!(turn);
+        tokio::pin!(forward);
+        tokio::select! {
+            biased;
+            turn_result = &mut turn => {
+                let _ = (&mut forward).await;
+                Ok(turn_result)
+            }
+            forward_result = &mut forward => match forward_result {
+                Ok(()) => Ok((&mut turn).await),
+                Err(()) => Err(()),
+            },
         }
-        Ok::<(), ()>(())
     };
-    tokio::pin!(turn);
-    tokio::pin!(forward);
-    let turn_result = tokio::select! {
-        turn_result = &mut turn => {
-            let _ = (&mut forward).await;
-            turn_result
-        }
-        forward_result = &mut forward => match forward_result {
-            Ok(()) => (&mut turn).await,
-            Err(()) => return Err("render stream receiver dropped".to_string()),
+
+    if turn_result.is_err() && !rt.hook_abort_signal().is_handled() {
+        let _ = rt.cancel_streaming_turn_by_host("render stream receiver dropped");
+    }
+    classify_stream_outcome(turn_result, rt.hook_abort_signal().origin())
+}
+
+fn classify_stream_outcome(
+    turn_result: Result<Result<runtime::TurnSummary, runtime::StreamingTurnError>, ()>,
+    origin: Option<runtime::HookAbortOrigin>,
+) -> Result<runtime::TurnSummary, TurnAborted> {
+    match turn_result {
+        Ok(Ok(summary)) => Ok(summary),
+        Ok(Err(runtime::StreamingTurnError::Cancelled)) => match origin {
+            Some(runtime::HookAbortOrigin::User) => Err(TurnAborted::UserCancelled),
+            Some(runtime::HookAbortOrigin::Host) => {
+                Err(TurnAborted::Failed("turn aborted by host".to_string()))
+            }
+            None => Err(TurnAborted::Failed(
+                runtime::StreamingTurnError::Cancelled.to_string(),
+            )),
         },
+        Ok(Err(error)) => Err(TurnAborted::Failed(error.to_string())),
+        Err(()) => Err(TurnAborted::Failed(
+            "render stream receiver dropped".to_string(),
+        )),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    use runtime::message_stream::{BlockId, RenderBlock};
+    use runtime::permission::{PermissionDecision, PermissionError, PermissionPrompter, PermissionRequest};
+    use runtime::{
+        ApiClient, ApiRequest, AssistantEvent, AsyncApiClient, ConversationRuntime,
+        HookAbortOrigin, HookAbortSignal, PermissionMode, PermissionPolicy, RuntimeError,
+        StaticToolExecutor, StreamingTurnError,
     };
-    turn_result.map_err(|error| error.to_string())
+    use tokio::sync::{mpsc, Notify};
+
+    use super::{classify_stream_outcome, drive_render_stream_with, TurnAborted, TurnVerdict};
+
+    struct UnusedSyncClient;
+
+    impl ApiClient for UnusedSyncClient {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            Ok(vec![
+                AssistantEvent::TextDelta("unused".to_string()),
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    pub(crate) fn test_summary(turn_output_tokens: u32) -> runtime::TurnSummary {
+        runtime::TurnSummary {
+            assistant_messages: Vec::new(),
+            tool_results: Vec::new(),
+            prompt_cache_events: Vec::new(),
+            iterations: 1,
+            usage: runtime::TokenUsage::default(),
+            turn_output_tokens,
+            auto_compaction: None,
+            microcompact: None,
+            deep_verification: None,
+            verification_issues: Vec::new(),
+            deep_verifier_parse: None,
+            deep_verifier_model: None,
+            budget_exhausted: None,
+        }
+    }
+
+    pub(crate) fn test_runtime(
+        cwd: &std::path::Path,
+        signal: &HookAbortSignal,
+    ) -> (
+        ConversationRuntime<UnusedSyncClient, StaticToolExecutor>,
+        String,
+    ) {
+        let session = core_types::Session::new();
+        let session_id = session.session_id.clone();
+        let mut rt = ConversationRuntime::new(
+            session,
+            UnusedSyncClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+        rt.set_workspace_cwd(cwd.to_path_buf());
+        rt.set_hook_abort_signal(signal.clone());
+        (rt, session_id)
+    }
+
+    struct DenyPrompter;
+
+    impl PermissionPrompter for DenyPrompter {
+        fn decide<'a>(
+            &'a self,
+            _request: PermissionRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<PermissionDecision, PermissionError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(PermissionDecision::Deny) })
+        }
+    }
+
+    enum ScriptedBehavior {
+        WaitForAbort(Arc<Notify>),
+        AbortAndFail {
+            signal: HookAbortSignal,
+            error: &'static str,
+        },
+        EmitAndComplete(&'static [&'static str]),
+        HangUntilDropped,
+    }
+
+    struct ScriptedAsyncClient {
+        behavior: ScriptedBehavior,
+    }
+
+    impl AsyncApiClient for ScriptedAsyncClient {
+        fn stream_async<'a>(
+            &'a self,
+            _request: ApiRequest,
+            render_tx: mpsc::Sender<RenderBlock>,
+            text_block_id: BlockId,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                match &self.behavior {
+                    ScriptedBehavior::WaitForAbort(entered) => {
+                        entered.notify_one();
+                        futures_util::future::pending::<()>().await;
+                        unreachable!("pending stream never resolves")
+                    }
+                    ScriptedBehavior::AbortAndFail { signal, error } => {
+                        signal.abort();
+                        Err(RuntimeError::new(*error))
+                    }
+                    ScriptedBehavior::EmitAndComplete(chunks) => {
+                        let mut events = Vec::with_capacity(chunks.len() + 1);
+                        for (index, chunk) in chunks.iter().enumerate() {
+                            let _ = render_tx
+                                .send(RenderBlock::TextDelta {
+                                    id: text_block_id,
+                                    text: (*chunk).to_string(),
+                                    done: index + 1 == chunks.len(),
+                                })
+                                .await;
+                            events.push(AssistantEvent::TextDelta((*chunk).to_string()));
+                        }
+                        events.push(AssistantEvent::MessageStop);
+                        Ok(events)
+                    }
+                    ScriptedBehavior::HangUntilDropped => {
+                        let _ = render_tx
+                            .send(RenderBlock::TextDelta {
+                                id: text_block_id,
+                                text: "partial".to_string(),
+                                done: false,
+                            })
+                            .await;
+                        futures_util::future::pending::<()>().await;
+                        unreachable!("pending stream never resolves")
+                    }
+                }
+            })
+        }
+    }
+
+    async fn run_scripted(
+        signal: &HookAbortSignal,
+        behavior: ScriptedBehavior,
+        drop_rx: bool,
+    ) -> (
+        tempfile::TempDir,
+        String,
+        Result<runtime::TurnSummary, TurnAborted>,
+        Vec<String>,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut rt, session_id) = test_runtime(dir.path(), signal);
+        let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient { behavior });
+        let (block_tx, block_rx) = mpsc::channel(64);
+        let mut block_rx = (!drop_rx).then_some(block_rx);
+        let outcome = drive_render_stream_with(
+            &mut rt,
+            client,
+            "run".to_string(),
+            Vec::new(),
+            "claude-sonnet-4-6",
+            block_tx,
+            Arc::new(DenyPrompter),
+        )
+        .await;
+        let mut texts = Vec::new();
+        if let Some(rx) = block_rx.as_mut() {
+            while let Ok(block) = rx.try_recv() {
+                if let RenderBlock::TextDelta { text, .. } = block {
+                    texts.push(text);
+                }
+            }
+        }
+        (dir, session_id, outcome, texts)
+    }
+
+    #[test]
+    fn classify_stream_outcome_and_into_parts_preserve_completed_and_real_failures() {
+        let ok = classify_stream_outcome(Ok(Ok(test_summary(9))), Some(HookAbortOrigin::User));
+        let ok_verdict = TurnVerdict::of(&ok);
+        assert_eq!((ok_verdict.completed(), ok_verdict.cancelled, ok_verdict.failed), (true, false, false));
+        assert!(ok_verdict.error_note.is_none());
+        assert_eq!(ok.as_ref().expect("completed").turn_output_tokens, 9);
+        assert_eq!(TurnAborted::into_parts(ok).0.expect("summary").turn_output_tokens, 9);
+
+        let user_cancel =
+            classify_stream_outcome(Ok(Err(StreamingTurnError::Cancelled)), Some(HookAbortOrigin::User));
+        assert_eq!(user_cancel, Err(TurnAborted::UserCancelled));
+        let cancel_verdict = TurnVerdict::of(&user_cancel);
+        assert_eq!((cancel_verdict.completed(), cancel_verdict.cancelled, cancel_verdict.failed), (false, true, false));
+        assert!(cancel_verdict.error_note.is_none());
+        assert_eq!(TurnAborted::into_parts(user_cancel), (None, None));
+
+        assert_eq!(
+            classify_stream_outcome(Ok(Err(StreamingTurnError::Cancelled)), Some(HookAbortOrigin::Host)),
+            Err(TurnAborted::Failed("turn aborted by host".to_string()))
+        );
+        assert_eq!(
+            classify_stream_outcome(Ok(Err(StreamingTurnError::Cancelled)), None),
+            Err(TurnAborted::Failed(StreamingTurnError::Cancelled.to_string()))
+        );
+        let failed = classify_stream_outcome(
+            Ok(Err(StreamingTurnError::Runtime(RuntimeError::new("provider 500")))),
+            Some(HookAbortOrigin::User),
+        );
+        assert_eq!(failed, Err(TurnAborted::Failed("runtime: provider 500".to_string())));
+        let fail_verdict = TurnVerdict::of(&failed);
+        assert_eq!((fail_verdict.completed(), fail_verdict.cancelled, fail_verdict.failed), (false, false, true));
+        assert_eq!(fail_verdict.error_note.as_deref(), Some("turn ended: runtime: provider 500"));
+        assert_eq!(
+            TurnAborted::into_parts(failed),
+            (None, Some("runtime: provider 500".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn user_cancel_and_host_abort_record_distinct_outcomes_and_traces() {
+        async fn run_abort_case(
+            host: bool,
+        ) -> (Result<runtime::TurnSummary, TurnAborted>, runtime::TurnOutcome) {
+            let signal = HookAbortSignal::new();
+            let entered = Arc::new(Notify::new());
+            let trigger = tokio::spawn({
+                let entered = Arc::clone(&entered);
+                let aborter = signal.clone();
+                async move {
+                    entered.notified().await;
+                    if host {
+                        aborter.abort_host();
+                    } else {
+                        aborter.abort();
+                    }
+                }
+            });
+            let (dir, session_id, outcome, _) =
+                run_scripted(&signal, ScriptedBehavior::WaitForAbort(entered), false).await;
+            trigger.await.expect("trigger");
+            let traces = runtime::turn_trace::read_session(dir.path(), &session_id);
+            assert_eq!(traces.len(), 1);
+            (outcome, traces[0].outcome)
+        }
+
+        let (user_outcome, user_trace) = run_abort_case(false).await;
+        assert_eq!(user_outcome.expect_err("user cancel"), TurnAborted::UserCancelled);
+        assert_eq!(user_trace, runtime::TurnOutcome::Cancelled);
+
+        let (host_outcome, host_trace) = run_abort_case(true).await;
+        assert_eq!(
+            host_outcome.expect_err("host abort"),
+            TurnAborted::Failed("turn aborted by host".to_string())
+        );
+        assert_eq!(host_trace, runtime::TurnOutcome::Failed);
+    }
+
+    #[tokio::test]
+    async fn concurrent_error_and_dropped_receiver_stay_failed_while_completion_drains_blocks() {
+        let err_signal = HookAbortSignal::new();
+        let (_, _, err_outcome, _) = run_scripted(
+            &err_signal,
+            ScriptedBehavior::AbortAndFail {
+                signal: err_signal.clone(),
+                error: "provider 500 boom",
+            },
+            false,
+        )
+        .await;
+        assert_eq!(
+            err_outcome.expect_err("real runtime error"),
+            TurnAborted::Failed("runtime: provider 500 boom".to_string())
+        );
+
+        let drop_signal = HookAbortSignal::new();
+        let (dir, session_id, drop_outcome, _) =
+            run_scripted(&drop_signal, ScriptedBehavior::HangUntilDropped, true).await;
+        assert_eq!(
+            drop_outcome.expect_err("channel drop"),
+            TurnAborted::Failed("render stream receiver dropped".to_string())
+        );
+        let traces = runtime::turn_trace::read_session(dir.path(), &session_id);
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].outcome, runtime::TurnOutcome::Failed);
+
+        let ok_signal = HookAbortSignal::new();
+        let (_, _, ok_outcome, texts) = run_scripted(
+            &ok_signal,
+            ScriptedBehavior::EmitAndComplete(&["alpha ", "beta"]),
+            false,
+        )
+        .await;
+        assert_eq!(ok_outcome.expect("turn completes").iterations, 1);
+        assert_eq!(texts, vec!["alpha ".to_string(), "beta".to_string()]);
+    }
 }

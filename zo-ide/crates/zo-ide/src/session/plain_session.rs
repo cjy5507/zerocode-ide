@@ -22,7 +22,7 @@ use super::agent_completion_pump::{
 };
 use super::mcp_runtime::discover_pending_mcp_tools_in_background;
 use super::model_setup::{ModelSetup, SelectionScope};
-use super::stream::drive_render_stream;
+use super::stream::{drive_render_stream, TurnAborted};
 use super::task_continuity::{SendWords, TaskContinuity, TurnEnd, TurnOrigin};
 use super::{BuiltRuntime, SessionHandle, TurnHarness};
 use crate::cli_args::{AllowedToolSet, DisallowedToolSet};
@@ -1482,6 +1482,25 @@ impl PlainSession {
         .await
     }
 
+    pub(crate) async fn run_turn_outcome(
+        &mut self,
+        input: &str,
+        block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
+        prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
+        hook_abort_signal: HookAbortSignal,
+        user_cancel_requested: Arc<AtomicBool>,
+    ) -> Result<runtime::TurnSummary, TurnAborted> {
+        self.run_turn_with_images_outcome(
+            input,
+            Vec::new(),
+            block_tx,
+            prompter,
+            hook_abort_signal,
+            user_cancel_requested,
+        )
+        .await
+    }
+
     /// 턴 앞의 자격 손질([`crate::runtime_support::refresh_oauth_if_near_expiry`]).
     /// 로그인 없이 뜬 프로세스는 여기서 로그인을 다시 찾고, 찾았는지를 상태 줄
     /// 한 줄로 말한다(t-6248 C3) — 한 번의 무조건 찾기는 사람의 턴이 쓴다.
@@ -1510,8 +1529,38 @@ impl PlainSession {
         prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
         hook_abort_signal: HookAbortSignal, user_cancel_requested: Arc<AtomicBool>,
     ) -> Result<runtime::TurnSummary, String> {
-        let outcome = Box::pin(self.run_turn_with_images_inner(input, images, block_tx, prompter, hook_abort_signal, user_cancel_requested)).await;
-        self.invocation.observe_turn(&outcome);
+        self.run_turn_with_images_outcome(
+            input,
+            images,
+            block_tx,
+            prompter,
+            hook_abort_signal,
+            user_cancel_requested,
+        )
+        .await
+        .map_err(|aborted| aborted.to_string())
+    }
+
+    pub(crate) async fn run_turn_with_images_outcome(
+        &mut self,
+        input: &str,
+        images: Vec<(String, String)>,
+        block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
+        prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
+        hook_abort_signal: HookAbortSignal,
+        user_cancel_requested: Arc<AtomicBool>,
+    ) -> Result<runtime::TurnSummary, TurnAborted> {
+        let outcome = Box::pin(self.run_turn_with_images_inner(
+            input,
+            images,
+            block_tx,
+            prompter,
+            hook_abort_signal,
+            user_cancel_requested,
+        ))
+        .await;
+        self.invocation
+            .observe_turn_outcome(outcome.as_ref().map(|_| ()));
         outcome
     }
 
@@ -1524,16 +1573,22 @@ impl PlainSession {
         prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
         hook_abort_signal: HookAbortSignal,
         user_cancel_requested: Arc<AtomicBool>,
-    ) -> Result<runtime::TurnSummary, String> {
-        self.invocation.check_remaining()?;
+    ) -> Result<runtime::TurnSummary, TurnAborted> {
+        self.invocation.check_remaining().map_err(TurnAborted::Failed)?;
         let schema_input = self.invocation.schema.as_ref().map(|schema| schema.instruction(input));
         let input = schema_input.as_deref().unwrap_or(input);
         if let Some(payload) = self.pending_scheduled_workflow.take() {
-            return self.run_scheduled_workflow(input, payload, block_tx, hook_abort_signal, user_cancel_requested).await;
+            return self
+                .run_scheduled_workflow(input, payload, block_tx, hook_abort_signal, user_cancel_requested)
+                .await
+                .map_err(TurnAborted::Failed);
         }
         self.sync_project_rule_advice();
         self.sync_role_notices();
-        self.refresh_credentials_for_turn(&block_tx).await.inspect_err(|_| self.clear_notice_mark())?;
+        self.refresh_credentials_for_turn(&block_tx)
+            .await
+            .inspect_err(|_| self.clear_notice_mark())
+            .map_err(TurnAborted::Failed)?;
         let origin = self.begin_task_continuity(input, &block_tx).await;
         self.runtime
             .set_hook_abort_signal(hook_abort_signal.clone());
@@ -1601,32 +1656,26 @@ impl PlainSession {
         let model = plan_turn.as_ref().map_or_else(|| self.model.clone(), |plan| plan.model().to_string());
         let result = match self.runtime.runtime.as_mut() {
             Some(rt) => {
-                let completed = until_aborted(
-                    Box::pin(drive_render_stream(
-                        rt,
-                        live_client,
-                        input,
-                        images,
-                        &model,
-                        block_tx,
-                        prompter,
-                    )),
-                    &hook_abort_signal,
-                )
-                .await;
-                if user_cancel_requested.load(Ordering::SeqCst) {
-                    Err(rt
-                        .cancel_streaming_turn_by_user("turn cancelled by user")
-                        .to_string())
-                } else if hook_abort_signal.is_aborted() {
-                    Err(rt
-                        .cancel_streaming_turn_by_host("turn aborted by host")
-                        .to_string())
+                let completed = if hook_abort_signal.is_aborted() {
+                    None
                 } else {
-                    completed.expect("turn completed when no stop signal is set")
-                }
+                    until_aborted(
+                        Box::pin(drive_render_stream(
+                            rt,
+                            live_client,
+                            input,
+                            images,
+                            &model,
+                            block_tx,
+                            prompter,
+                        )),
+                        &hook_abort_signal,
+                    )
+                    .await
+                };
+                resolve_turn_drive_result(rt, completed, &hook_abort_signal, &user_cancel_requested)
             }
-            None => Err("runtime not available".to_string()),
+            None => Err(TurnAborted::Failed("runtime not available".to_string())),
         };
         self.finish_workspace_checkpoint(turn_message_from);
         TurnHarness::restore_deep_gate(&mut self.runtime, restore_reactive_gate);
@@ -1635,28 +1684,27 @@ impl PlainSession {
         // seat put first was read. Judged on what is already in memory — the
         // switch the observer saw, and the messages this turn appended — and
         // not on a cancelled turn, which says nothing about either.
-        self.label_jev_seats(
-            installed.route_watch.taken(), turn_from,
-            user_cancel_requested.load(Ordering::SeqCst) || hook_abort_signal.is_aborted(),
-        );
+        let aborted = matches!(&result, Err(TurnAborted::UserCancelled))
+            || (result.is_err() && hook_abort_signal.is_aborted());
+        self.label_jev_seats(installed.route_watch.taken(), turn_from, aborted);
         if let Some(plan) = plan_turn {
-            plan.finish(&self.cwd, &self.handle.id, &result);
+            plan.finish(&self.cwd, &self.handle.id, result.as_ref().ok());
         }
         self.clear_notice_mark();
-        self.end_task_continuity(origin, user_cancel_requested.load(Ordering::SeqCst));
+        self.end_task_continuity(origin, matches!(&result, Err(TurnAborted::UserCancelled)));
         let mut summary = result?;
-        self.persist().map_err(|error| error.to_string())?;
+        self.persist().map_err(|error| TurnAborted::Failed(error.to_string()))?;
         if let Some(inner) = self.runtime.try_runtime() {
             let (iterations, tokens) = inner.invocation_usage();
             if let Some(iterations) = iterations { summary.iterations = iterations; }
             if let Some(tokens) = tokens { summary.turn_output_tokens = summary.turn_output_tokens.max(tokens); }
         }
-        self.invocation.record(&summary)?;
+        self.invocation.record(&summary).map_err(TurnAborted::Failed)?;
         if let Some(schema) = &self.invocation.schema {
             let answer = summary.assistant_messages.last().map(|message| message.blocks.iter().filter_map(|block| match block {
                 core_types::ContentBlock::Text { text } => Some(text.as_str()), _ => None,
             }).collect::<String>()).unwrap_or_default();
-            schema.validate(&answer)?;
+            schema.validate(&answer).map_err(TurnAborted::Failed)?;
         }
         Ok(summary)
     }
@@ -3253,6 +3301,44 @@ impl PlainSession {
             drop(previous);
         }
         Ok(())
+    }
+}
+
+/// Resolve the outcome of [`until_aborted`] without letting a late cancel flag
+/// overwrite a completed turn or a real provider/host/channel failure.
+fn resolve_turn_drive_result<C, E>(
+    rt: &mut ConversationRuntime<C, E>,
+    completed: Option<Result<runtime::TurnSummary, TurnAborted>>,
+    hook_abort_signal: &HookAbortSignal,
+    user_cancel_requested: &AtomicBool,
+) -> Result<runtime::TurnSummary, TurnAborted>
+where
+    C: runtime::ApiClient,
+    E: runtime::ToolExecutor,
+{
+    match completed {
+        Some(Ok(summary)) => Ok(summary),
+        Some(Err(TurnAborted::UserCancelled)) => {
+            if !rt.hook_abort_signal().is_handled() {
+                let _ = rt.cancel_streaming_turn_by_user("turn cancelled by user");
+            }
+            Err(TurnAborted::UserCancelled)
+        }
+        Some(Err(TurnAborted::Failed(error))) => Err(TurnAborted::Failed(error)),
+        None => {
+            let user_cancelled = match hook_abort_signal.origin() {
+                Some(runtime::HookAbortOrigin::User) => true,
+                Some(runtime::HookAbortOrigin::Host) => false,
+                None => user_cancel_requested.load(Ordering::SeqCst),
+            };
+            if user_cancelled {
+                let _ = rt.cancel_streaming_turn_by_user("turn cancelled by user");
+                Err(TurnAborted::UserCancelled)
+            } else {
+                let _ = rt.cancel_streaming_turn_by_host("turn aborted by host");
+                Err(TurnAborted::Failed("turn aborted by host".to_string()))
+            }
+        }
     }
 }
 
@@ -5045,6 +5131,124 @@ mod opening_tool_list_tests {
             load_stored_prompt(&session).map(|stored| (stored.sections, stored.tools)),
             Some((sections, Some(read))),
             "a list of this store's is written over"
+        );
+    }
+}
+
+#[cfg(test)]
+mod turn_cancel_tests {
+    use super::TurnAborted;
+    use runtime::HookAbortSignal;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn until_aborted_prefers_completion_over_abort_poll() {
+        let abort = HookAbortSignal::new();
+        abort.abort();
+        let out = super::until_aborted(std::future::ready(42_u8), &abort).await;
+        assert_eq!(out, Some(42));
+    }
+
+    #[test]
+    fn resolve_turn_drive_result_preserves_completed_and_real_failure_on_late_user_cancel() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let run_none = |signal: &HookAbortSignal, flag: &AtomicBool| {
+            let (mut rt, id) = super::stream::tests::test_runtime(dir.path(), signal);
+            let outcome = super::resolve_turn_drive_result(&mut rt, None, signal, flag);
+            let trace = runtime::turn_trace::read_session(dir.path(), &id)
+                .last()
+                .map(|record| record.outcome);
+            (outcome, trace)
+        };
+
+        let late_signal = HookAbortSignal::new();
+        late_signal.abort();
+        let late_flag = Arc::new(AtomicBool::new(true));
+        let (mut rt_ok, _) = super::stream::tests::test_runtime(dir.path(), &late_signal);
+        let ok = super::resolve_turn_drive_result(
+            &mut rt_ok,
+            Some(Ok(super::stream::tests::test_summary(7))),
+            &late_signal,
+            &late_flag,
+        )
+        .expect("completed turn survives late cancel flag");
+        assert_eq!(ok.turn_output_tokens, 7);
+
+        let mut invocation = crate::automation::Invocation {
+            max_turns: Some(2),
+            ..Default::default()
+        };
+        invocation.observe_turn_outcome(Ok(()));
+        invocation.record(&ok).expect("usage recorded");
+        assert_eq!((invocation.used_turns, invocation.used_output_tokens), (1, 7));
+        assert_eq!(invocation.failure, None);
+
+        let (mut rt_err, _) = super::stream::tests::test_runtime(dir.path(), &late_signal);
+        let real_err = super::resolve_turn_drive_result(
+            &mut rt_err,
+            Some(Err(TurnAborted::Failed("provider 500".to_string()))),
+            &late_signal,
+            &late_flag,
+        )
+        .expect_err("real provider failure survives concurrent cancel flag");
+        assert_eq!(real_err, TurnAborted::Failed("provider 500".to_string()));
+        invocation.observe_turn_outcome(Err(&real_err));
+        assert_eq!(invocation.failure.as_deref(), Some("provider 500"));
+        assert_eq!(invocation.blocked.as_deref(), Some("provider 500"));
+
+        let (mut rt_stream_cancel, stream_cancel_id) =
+            super::stream::tests::test_runtime(dir.path(), &late_signal);
+        let stream_cancel = super::resolve_turn_drive_result(
+            &mut rt_stream_cancel,
+            Some(Err(TurnAborted::UserCancelled)),
+            &late_signal,
+            &late_flag,
+        )
+        .expect_err("stream user cancel");
+        assert_eq!(stream_cancel, TurnAborted::UserCancelled);
+        assert_eq!(
+            runtime::turn_trace::read_session(dir.path(), &stream_cancel_id)
+                .last()
+                .map(|record| record.outcome),
+            Some(runtime::TurnOutcome::Cancelled)
+        );
+        invocation.observe_turn_outcome(Err(&stream_cancel));
+        assert_eq!(invocation.failure.as_deref(), Some("provider 500"));
+        assert_eq!(invocation.blocked.as_deref(), Some("provider 500"));
+
+        let host_signal = HookAbortSignal::new();
+        host_signal.abort_host();
+        let false_flag = Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            run_none(&host_signal, &false_flag),
+            (
+                Err(TurnAborted::Failed("turn aborted by host".to_string())),
+                Some(runtime::TurnOutcome::Failed),
+            )
+        );
+        assert_eq!(
+            run_none(&late_signal, &late_flag),
+            (
+                Err(TurnAborted::UserCancelled),
+                Some(runtime::TurnOutcome::Cancelled),
+            )
+        );
+
+        let bare_signal = HookAbortSignal::new();
+        assert_eq!(
+            run_none(&bare_signal, &false_flag),
+            (
+                Err(TurnAborted::Failed("turn aborted by host".to_string())),
+                Some(runtime::TurnOutcome::Failed),
+            )
+        );
+        assert_eq!(
+            run_none(&bare_signal, &late_flag),
+            (
+                Err(TurnAborted::UserCancelled),
+                Some(runtime::TurnOutcome::Cancelled),
+            )
         );
     }
 }

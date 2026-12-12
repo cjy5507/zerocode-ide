@@ -28,8 +28,9 @@ use super::channel::wire::ResolvedBy;
 use super::events::{self, start_subagent_frame_relay, PromptKind};
 use super::render::{InputSource, RenderOptions, Renderer, SessionBanner};
 use crate::session::plain_session::{permission_label, PlainSession};
-use crate::slash::Slash;
+use crate::session::stream::{TurnAborted, TurnVerdict};
 use crate::session::turn_scaffold::TurnScaffold;
+use crate::slash::Slash;
 use crate::autonomy::driver::{self, wait_for_wakeup, Drive, LoopTurnEnd, TurnOutcome};
 use crate::autonomy::loops::LoopTurn;
 
@@ -1117,10 +1118,14 @@ async fn run_one_turn<W: Write>(
         prompt.dismiss();
     }
     renderer.finish_turn();
-    let cancelled = turn_scaffold.cancelled();
+    let verdict = TurnVerdict::of(&outcome);
     // What the turn leaves running rides its end frame and its `Stop`
     // (t-158340), as the TUI's turns say it.
-    let shells = crate::session::turn_scaffold::shells_to_wait_on(cancelled, outcome.is_err(), session.background_shells().load());
+    let shells = crate::session::turn_scaffold::shells_to_wait_on(
+        verdict.cancelled,
+        verdict.failed,
+        session.background_shells().load(),
+    );
     let helpers = if reporter.is_some() || turn_scaffold.ide.is_some() {
         crate::session::subagent_progress::background_tasks_for_session(&registry, &session_id)
     } else {
@@ -1128,10 +1133,10 @@ async fn run_one_turn<W: Write>(
     };
     turn_scaffold.leaves_running(shells, helpers.len());
     turn_scaffold.finish(&outcome);
-    if let Err(error) = &outcome {
+    if let Some(text) = verdict.error_note {
         // 오류 수준이다 — 렌더러는 Error 만 자르지 않는다. 스트림 실패 사유가
         // 여러 줄이어도 사람이 대응할 근거를 잃지 않는다.
-        note_error(renderer, &format!("turn ended: {error}"));
+        note_error(renderer, &text);
     }
     if let Some(reporter) = reporter {
         reporter
@@ -1146,14 +1151,15 @@ async fn run_one_turn<W: Write>(
     } else {
         TurnExit::Continue
     };
+    let (summary, error) = TurnAborted::into_parts(outcome);
     TurnCompletion {
         exit,
         outcome: TurnOutcome {
-            summary: outcome.as_ref().ok().cloned(),
-            error: outcome.err(),
+            summary,
+            error,
             permission_blocked,
             question_blocked,
-            cancelled,
+            cancelled: verdict.cancelled,
         },
     }
 }
@@ -1948,5 +1954,40 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&settings).expect("read"), initial, "nothing was saved");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&themes);
+    }
+
+    #[test]
+    fn run_one_turn_renderer_and_invocation_separate_cancel_from_real_failure() {
+        use crate::session::stream::{TurnAborted, TurnVerdict};
+
+        let render_note = |note: Option<&str>| -> String {
+            let mut buf = Vec::new();
+            {
+                let mut renderer =
+                    super::Renderer::new(&mut buf, super::RenderOptions::default());
+                if let Some(text) = note {
+                    super::note_error(&mut renderer, text);
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        let cancel_verdict = TurnVerdict::of(&Err::<runtime::TurnSummary, _>(TurnAborted::UserCancelled));
+        assert!(render_note(cancel_verdict.error_note.as_deref()).is_empty());
+
+        let fail_verdict = TurnVerdict::of(&Err::<runtime::TurnSummary, _>(TurnAborted::Failed(
+            "loop provider boom".into(),
+        )));
+        assert!(render_note(fail_verdict.error_note.as_deref()).contains("turn ended: loop provider boom"));
+
+        let mut invocation = crate::automation::Invocation {
+            max_turns: Some(2),
+            ..Default::default()
+        };
+        invocation.observe_turn_outcome(Err(&TurnAborted::UserCancelled));
+        assert_eq!((invocation.failure.as_deref(), invocation.blocked.as_deref()), (None, None));
+        invocation.observe_turn(&Err("loop provider boom".into()));
+        assert_eq!(invocation.failure.as_deref(), Some("loop provider boom"));
+        assert_eq!(invocation.blocked.as_deref(), Some("loop provider boom"));
     }
 }
