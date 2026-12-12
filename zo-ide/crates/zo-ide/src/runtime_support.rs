@@ -188,6 +188,18 @@ pub(crate) fn withhold_tools(names: &[&str]) {
     install_cli_runtime_overrides(overrides);
 }
 
+/// Whether [`build_runtime_with_thinking`] loads settings with session
+/// migrations (`load_for_session`) or read-only (`load`).
+///
+/// Only a new ephemeral `--prompt-input` diagnostic uses `ReadOnly`, so it
+/// avoids writing `allow-always-narrow/done` or other user-state files while
+/// still reading the full configuration and permission policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeConfigLoad {
+    Session,
+    ReadOnly,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_runtime_with_thinking(
     cwd: &Path,
@@ -207,6 +219,7 @@ pub(crate) fn build_runtime_with_thinking(
     effort_band_ceiling: Option<api::EffortLevel>,
     tasks: Option<runtime::task_registry::TaskRegistry>,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
+    config_load: RuntimeConfigLoad,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     let runtime_started = std::time::Instant::now();
     let loader = match mcp_config {
@@ -217,12 +230,15 @@ pub(crate) fn build_runtime_with_thinking(
     // startup error must name the stage it escaped from or a rare failure
     // (the 2026-08-10 `Io(EINVAL)` flake) dies unattributable.
     let config_started = std::time::Instant::now();
-    // The session's own load: it first narrows the "always allow" rules an
-    // older zo saved wider than the command approved (t-105662), so the
-    // policy built below already reads them narrow.
-    let runtime_config = loader
-        .load_for_session()
-        .map_err(|error| format!("startup stage config-load: {error:?}"))?;
+    // Normal sessions and resumes load via `load_for_session` so they first
+    // narrow any broad "always allow" rules an older zo saved (t-105662).
+    // New ephemeral `--prompt-input` diagnostics use read-only `load` instead
+    // so inspecting the prompt never writes user-state files.
+    let runtime_config = match config_load {
+        RuntimeConfigLoad::Session => loader.load_for_session(),
+        RuntimeConfigLoad::ReadOnly => loader.load(),
+    }
+    .map_err(|error| format!("startup stage config-load: {error:?}"))?;
     log_boot_stage("config-load", config_started);
     apply_custom_providers_env(&runtime_config);
     apply_model_wire_env();
@@ -230,7 +246,9 @@ pub(crate) fn build_runtime_with_thinking(
     // vault from the environment, so a settings-only vault has to be published
     // by now or the first session of a fresh install would recall nothing.
     runtime::second_brain::publish_vault_from_config(&runtime_config);
-    spawn_session_retention_cleanup(&runtime_config);
+    if config_load == RuntimeConfigLoad::Session {
+        spawn_session_retention_cleanup(&runtime_config);
+    }
     let plugin_state_started = std::time::Instant::now();
     let runtime_plugin_state =
         build_runtime_plugin_state_with_loader(cwd, &loader, &runtime_config, tasks, Some(&model))

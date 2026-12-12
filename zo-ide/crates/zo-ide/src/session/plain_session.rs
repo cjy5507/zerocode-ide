@@ -35,7 +35,7 @@ use crate::autonomy::Autonomy;
 use crate::goal::{GoalCommandResult, GoalPhase, GoalTurn, GoalTurnReport};
 use crate::runtime_support::{
     build_runtime_with_thinking,
-    install_cli_runtime_overrides, CliRuntimeOverrides,
+    install_cli_runtime_overrides, CliRuntimeOverrides, RuntimeConfigLoad,
 };
 use crate::session_registry::{
     create_managed_session_handle_at, ephemeral_session_handle_in, resolve_session_reference,
@@ -617,16 +617,18 @@ fn keep_stores_out_of_the_tree(session_path: &Path) {
 /// The catalog first: the persisted model is an alias, and an alias resolves
 /// against whatever the bridge has published — so discovery's rows must be
 /// live before the alias is read.
-fn preferences_behind_the_catalog() -> crate::preferences::Preferences {
+fn preferences_behind_the_catalog(ephemeral: bool) -> crate::preferences::Preferences {
     // A session start is a connection: the quiet sources are asked again.
     crate::runtime_support::connect_model_catalog();
-    match crate::preferences::pin_persisted_model_alias() {
-        Ok(Some(migration)) => crate::runtime_support::push_catalog_notice(format!(
-            "settings: model {} → {} (pinned to the family alias; it now follows the family)",
-            migration.from, migration.to
-        )),
-        Ok(None) => {}
-        Err(error) => eprintln!("[zo] could not pin the persisted model alias: {error}"),
+    if !ephemeral {
+        match crate::preferences::pin_persisted_model_alias() {
+            Ok(Some(migration)) => crate::runtime_support::push_catalog_notice(format!(
+                "settings: model {} → {} (pinned to the family alias; it now follows the family)",
+                migration.from, migration.to
+            )),
+            Ok(None) => {}
+            Err(error) => eprintln!("[zo] could not pin the persisted model alias: {error}"),
+        }
     }
     crate::preferences::load()
 }
@@ -944,7 +946,7 @@ impl PlainSession {
         let ephemeral = persistence == SessionPersistence::Ephemeral
             && prepared.is_none()
             && options.resume.is_none();
-        let persisted_preferences = preferences_behind_the_catalog();
+        let persisted_preferences = preferences_behind_the_catalog(ephemeral);
         configure_tool_digest_from(&persisted_preferences);
         crate::runtime_support::log_boot_stage("open/preferences", opened);
         let cwd = options.cwd;
@@ -1174,7 +1176,7 @@ impl PlainSession {
         } else {
             session.with_persistence_path(handle.path.clone())
         };
-        let mut runtime = build_runtime(
+        let mut runtime = build_runtime_with_config_load(
             &cwd,
             options.mcp_config.as_ref(),
             session_for_runtime,
@@ -1188,6 +1190,11 @@ impl PlainSession {
             effort.and_then(Effort::band_ceiling),
             tasks.as_ref().clone(),
             options.remote_mcp.clone(),
+            if ephemeral {
+                RuntimeConfigLoad::ReadOnly
+            } else {
+                RuntimeConfigLoad::Session
+            },
         )?;
         crate::runtime_support::log_boot_stage("open/runtime", runtime_started);
         if let Some(inner) = runtime.try_runtime_mut() {
@@ -3774,6 +3781,41 @@ fn build_runtime(
     tasks: runtime::task_registry::TaskRegistry,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
+    build_runtime_with_config_load(
+        cwd,
+        mcp_config,
+        session,
+        session_id,
+        model,
+        system_prompt,
+        allowed_tools,
+        permission_mode,
+        thinking,
+        named_effort,
+        effort_band_ceiling,
+        tasks,
+        remote_mcp,
+        RuntimeConfigLoad::Session,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_with_config_load(
+    cwd: &Path,
+    mcp_config: Option<&PathBuf>,
+    session: Session,
+    session_id: &str,
+    model: String,
+    system_prompt: Vec<String>,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    thinking: Option<api::ThinkingConfig>,
+    named_effort: Option<api::EffortLevel>,
+    effort_band_ceiling: Option<api::EffortLevel>,
+    tasks: runtime::task_registry::TaskRegistry,
+    remote_mcp: Option<runtime::subagent_panes::McpRoute>,
+    config_load: RuntimeConfigLoad,
+) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     const ENABLE_TOOLS: bool = true;
     // 한 길만 있다. `--mcp-config` 도 정본 빌더가 받는다 — 예전에는 이 자리에서
     // 빌더 앞부분을 복사해 분기했고, 그 복사본이 커스텀 프로바이더 env·모델
@@ -3793,6 +3835,7 @@ fn build_runtime(
         effort_band_ceiling,
         Some(tasks),
         remote_mcp,
+        config_load,
     )
 }
 

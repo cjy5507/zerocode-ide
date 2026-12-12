@@ -1032,6 +1032,15 @@ fn prompt_input_preserves_normal_execution_and_resume() {
     assert_eq!(files_ending(&scene.store, ".jsonl").len(), 1);
     assert_eq!(files_ending(&scene.store, ".system-prompt.json").len(), 1);
     assert_eq!(files_ending(&scene.store, ".tools").len(), 1);
+    assert_eq!(
+        files_ending(&scene.store, "")
+            .into_iter()
+            .filter(|path| path.ends_with(Path::new("allow-always-narrow").join("done")))
+            .count(),
+        1,
+        "normal execution must still run allow-always-narrow migration: {:?}",
+        files_ending(&scene.store, "")
+    );
 
     let resumed = run_prompt_input(&full, &["--continue"]);
     let resumed_stdout = String::from_utf8_lossy(&resumed.stdout).into_owned();
@@ -1044,5 +1053,104 @@ fn prompt_input_preserves_normal_execution_and_resume() {
         wire_schemas(&resumed_stdout),
         Some(4),
         "--prompt-input --continue must read the resumed session's stored tool list:\n{resumed_stdout}"
+    );
+}
+
+/// Control condition for `allow-always-narrow`: a new `--prompt-input` reads
+/// trusted `.zo/settings.local.json` without migrating or writing user state,
+/// while both normal execution and a resumed `--prompt-input --continue` run
+/// `load_for_session()` and narrow broad legacy allow rules as usual.
+#[cfg_attr(
+    windows,
+    ignore = "a trusted Local .zo/settings.local.json is Unix-only: its provenance gate needs Unix filesystem identities, so on Windows the file fails closed and nothing is narrowed"
+)]
+#[test]
+fn prompt_input_skips_allow_always_narrow_migration_while_normal_and_resumed_runs_migrate() {
+    let server = ChatServer::new();
+    let scene = Scene::new();
+    let overlay_env = api::MODEL_CONTEXT_WINDOWS_ENV;
+    let headless_core = overlay(json!({"tool_set": "headless_core"}));
+    let full = overlay(json!({"tool_set": "full"}));
+    let providers =
+        json!([{"name": "Acme", "base_url": server.base, "requires_auth": false, "models": [MODEL]}])
+            .to_string();
+    let model_arg = format!("Acme/{MODEL}");
+
+    let local_settings = scene.cwd.join(".zo").join("settings.local.json");
+    std::fs::create_dir_all(local_settings.parent().expect(".zo folder")).expect("create .zo");
+    let broad = r#"{"permissions":{"allow":["bash(printf narrowed-*)"]}}"#;
+    std::fs::write(&local_settings, broad).expect("write broad local settings");
+    let local_settings_real = local_settings.canonicalize().expect("canonical local settings");
+    runtime::remember_local_file(&scene.home, &local_settings_real, broad.as_bytes())
+        .expect("record local settings");
+
+    let run_prompt_input = |profile: &str, extra: &[&str]| -> std::process::Output {
+        let mut command = scene.command(Path::new(env!("CARGO_BIN_EXE_zo")));
+        command
+            .env(api::CUSTOM_PROVIDERS_ENV, &providers)
+            .env(overlay_env, profile)
+            .args(["--prompt-input", "--model", &model_arg])
+            .args(extra);
+        finish(command)
+    };
+
+    let ephemeral = run_prompt_input(&headless_core, &[]);
+    let ephemeral_stdout = String::from_utf8_lossy(&ephemeral.stdout).into_owned();
+    assert!(
+        ephemeral.status.success(),
+        "{ephemeral_stdout}\n{}",
+        String::from_utf8_lossy(&ephemeral.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&local_settings).expect("local settings after ephemeral"),
+        broad,
+        "new --prompt-input must not rewrite .zo/settings.local.json"
+    );
+    assert!(
+        files_ending(&scene.store, "").is_empty(),
+        "new --prompt-input must leave the session store empty: {:?}",
+        files_ending(&scene.store, "")
+    );
+
+    let opened = scene.request(&server, &[(overlay_env, &headless_core)], &[]);
+    assert_eq!(tool_names(&opened.1), ["Bash", "Read", "Write", "apply_patch"]);
+    let after_normal =
+        std::fs::read_to_string(&local_settings).expect("local settings after normal run");
+    assert!(
+        after_normal.contains("\"bash(printf narrowed-[*])\"")
+            && !after_normal.contains("\"bash(printf narrowed-*)\""),
+        "normal execution must narrow broad allow rules: {after_normal}"
+    );
+    let done_marker = Path::new("allow-always-narrow").join("done");
+    let done_files: Vec<PathBuf> = files_ending(&scene.store, "")
+        .into_iter()
+        .filter(|path| path.ends_with(&done_marker))
+        .collect();
+    assert_eq!(done_files.len(), 1, "normal execution must write allow-always-narrow/done");
+
+    let narrow_dir = done_files[0].parent().expect("allow-always-narrow dir");
+    std::fs::remove_dir_all(narrow_dir).expect("reset allow-always-narrow state for resume check");
+    std::fs::write(&local_settings, broad).expect("restore broad local settings");
+    runtime::remember_local_file(&scene.home, &local_settings_real, broad.as_bytes())
+        .expect("re-record local settings");
+
+    let resumed = run_prompt_input(&full, &["--continue"]);
+    let resumed_stdout = String::from_utf8_lossy(&resumed.stdout).into_owned();
+    assert!(
+        resumed.status.success(),
+        "{resumed_stdout}\n{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert_eq!(wire_schemas(&resumed_stdout), Some(4), "{resumed_stdout}");
+    let after_resume =
+        std::fs::read_to_string(&local_settings).expect("local settings after resume");
+    assert!(
+        after_resume.contains("\"bash(printf narrowed-[*])\"")
+            && !after_resume.contains("\"bash(printf narrowed-*)\""),
+        "resumed execution must narrow broad allow rules: {after_resume}"
+    );
+    assert!(
+        done_files[0].exists(),
+        "resumed execution must write allow-always-narrow/done"
     );
 }
