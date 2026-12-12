@@ -13064,6 +13064,223 @@ mod tests {
         assert_eq!(passport.ui.last_answer, "가나");
     }
 
+    fn assistant_entries(ui: &super::Ui) -> Vec<String> {
+        ui.transcript_items
+            .iter()
+            .filter_map(|entry| match entry {
+                transcript::Entry::Replay(ReplayItem::Assistant(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn reconnect_notice(attempt: u32, delay_secs: u64) -> core_types::StreamRetryNotice {
+        core_types::StreamRetryNotice {
+            kind: core_types::StreamNoticeKind::Reconnect,
+            label: "transient provider error",
+            attempt,
+            max_attempts: 7,
+            delay: Duration::from_secs(delay_secs),
+            no_progress: None,
+        }
+    }
+
+    fn end_test_turn(fixture: &mut StreamFixture) {
+        fixture.ui.close_segment();
+        fixture.ui.flush_transcript_reasoning();
+    }
+
+    #[test]
+    fn same_id_text_survives_reconnect_warning_and_keeps_copy_and_screen_intact() {
+        use runtime::message_stream::types::StreamPhase;
+        use runtime::message_stream::SystemLevel;
+
+        let ids = BlockIdGen::default();
+
+        // Same response ID: "가", reconnect warning + Retrying, "나", then empty done:true.
+        let mut same_id = StreamFixture::new(test_ui());
+        same_id.ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(30)));
+        let answer_id = ids.next();
+        same_id.ui.block(RenderBlock::StreamPhase(StreamPhase::RequestSent { attempt: 1 }));
+        same_id.ui.block(RenderBlock::TextDelta { id: answer_id, text: "가".into(), done: false });
+        let before_warn = same_id.full_rows();
+        assert!(before_warn.iter().any(|row| row.contains('가')), "{before_warn:#?}");
+
+        for block in crate::session::runtime_bridge::stream_notice_blocks(&reconnect_notice(1, 4), &ids) {
+            same_id.ui.block(block);
+        }
+        let during_warn = same_id.full_rows();
+        assert!(
+            during_warn.iter().any(|row| row.contains("reconnecting in 4s (attempt 2/8)")),
+            "{during_warn:#?}"
+        );
+        assert!(during_warn.iter().any(|row| row.contains('가')), "{during_warn:#?}");
+
+        same_id.ui.block(RenderBlock::TextDelta { id: answer_id, text: "나".into(), done: false });
+        same_id.ui.block(RenderBlock::TextDelta { id: answer_id, text: String::new(), done: true });
+        end_test_turn(&mut same_id);
+
+        assert_eq!(same_id.ui.last_answer, "가나");
+        assert_eq!(assistant_entries(&same_id.ui), vec!["가나"]);
+        let rows = same_id.full_rows();
+        assert!(rows.iter().any(|row| row.contains("reconnecting in 4s (attempt 2/8)")), "{rows:#?}");
+        assert_eq!(rows.iter().filter(|row| row.contains("가나")).count(), 1, "{rows:#?}");
+        assert_eq!(rows.iter().filter(|row| row.contains('가')).count(), 1, "{rows:#?}");
+        assert_eq!(rows.iter().filter(|row| row.contains('나')).count(), 1, "{rows:#?}");
+
+        // Settled lines before the warning stay above it once, and the unfinished line joins under it.
+        let mut multiline = StreamFixture::new(test_ui());
+        let multi_id = ids.next();
+        multiline.ui.block(RenderBlock::TextDelta { id: multi_id, text: "첫 줄\n가".into(), done: false });
+        let _ = multiline.full_rows();
+        for block in crate::session::runtime_bridge::stream_notice_blocks(&reconnect_notice(1, 4), &ids) {
+            multiline.ui.block(block);
+        }
+        multiline.ui.block(RenderBlock::TextDelta { id: multi_id, text: "나".into(), done: false });
+        multiline.ui.block(RenderBlock::TextDelta { id: multi_id, text: String::new(), done: true });
+        end_test_turn(&mut multiline);
+
+        assert_eq!(multiline.ui.last_answer, "첫 줄\n가나");
+        assert_eq!(assistant_entries(&multiline.ui), vec!["첫 줄\n가나"]);
+        let multi_rows = multiline.full_rows();
+        let first_pos = multi_rows.iter().position(|row| row.contains("첫 줄"));
+        let warn_pos = multi_rows.iter().position(|row| row.contains("reconnecting in 4s (attempt 2/8)"));
+        let tail_pos = multi_rows.iter().position(|row| row.contains("가나"));
+        assert!(first_pos.is_some() && first_pos < warn_pos && warn_pos < tail_pos, "{multi_rows:#?}");
+        assert_eq!(multi_rows.iter().filter(|row| row.contains("첫 줄")).count(), 1, "{multi_rows:#?}");
+        assert_eq!(multi_rows.iter().filter(|row| row.contains('가')).count(), 1, "{multi_rows:#?}");
+        assert_eq!(multi_rows.iter().filter(|row| row.contains('나')).count(), 1, "{multi_rows:#?}");
+
+        // Plain warning wording (without reconnect prefix or Retrying phase) preserves the same-ID answer.
+        let mut bare_warn = StreamFixture::new(test_ui());
+        let bare_id = ids.next();
+        bare_warn.ui.block(RenderBlock::TextDelta { id: bare_id, text: "가".into(), done: false });
+        bare_warn.ui.block(RenderBlock::System {
+            id: ids.next(),
+            level: SystemLevel::Warn,
+            text: "temporary upstream notice".into(),
+        });
+        bare_warn.ui.block(RenderBlock::TextDelta { id: bare_id, text: "나".into(), done: false });
+        bare_warn.ui.block(RenderBlock::TextDelta { id: bare_id, text: String::new(), done: true });
+        end_test_turn(&mut bare_warn);
+        assert_eq!(bare_warn.ui.last_answer, "가나");
+        assert_eq!(assistant_entries(&bare_warn.ui), vec!["가나"]);
+
+        // Split passport label held across a transient warning still strips cleanly on the same ID.
+        let label = runtime::REASONING_PASSPORT_LABEL;
+        let mut passport = StreamFixture::new(test_ui());
+        let passport_id = ids.next();
+        passport.ui.block(RenderBlock::TextDelta { id: passport_id, text: label[..8].into(), done: false });
+        for block in crate::session::runtime_bridge::stream_notice_blocks(&reconnect_notice(1, 4), &ids) {
+            passport.ui.block(block);
+        }
+        passport.ui.block(RenderBlock::TextDelta {
+            id: passport_id,
+            text: format!("{}가", &label[8..]),
+            done: false,
+        });
+        passport.ui.block(RenderBlock::TextDelta { id: passport_id, text: "나".into(), done: false });
+        passport.ui.block(RenderBlock::TextDelta { id: passport_id, text: String::new(), done: true });
+        end_test_turn(&mut passport);
+        assert_eq!(passport.ui.last_answer, "가나");
+        assert_eq!(assistant_entries(&passport.ui), vec!["가나"]);
+    }
+
+    #[test]
+    fn reconnect_warning_contrasts_with_explicit_restart_different_id_and_turn_abort() {
+        use runtime::message_stream::types::StreamPhase;
+        use runtime::message_stream::SystemLevel;
+
+        let ids = BlockIdGen::default();
+
+        // Explicit new request attempt (StreamPhase::RequestSent) clears prior partial text even on the same ID.
+        let mut restarted = StreamFixture::new(test_ui());
+        let restart_id = ids.next();
+        restarted.ui.block(RenderBlock::StreamPhase(StreamPhase::RequestSent { attempt: 1 }));
+        restarted.ui.block(RenderBlock::TextDelta { id: restart_id, text: "가".into(), done: false });
+        for block in crate::session::runtime_bridge::stream_notice_blocks(&reconnect_notice(1, 4), &ids) {
+            restarted.ui.block(block);
+        }
+        restarted.ui.block(RenderBlock::StreamPhase(StreamPhase::RequestSent { attempt: 2 }));
+        restarted.ui.block(RenderBlock::TextDelta { id: restart_id, text: "가나다".into(), done: false });
+        restarted.ui.block(RenderBlock::TextDelta { id: restart_id, text: String::new(), done: true });
+        end_test_turn(&mut restarted);
+        assert_eq!(restarted.ui.last_answer, "가나다");
+        assert_eq!(assistant_entries(&restarted.ui), vec!["가나다"]);
+
+        // Explicit restart also resets a split passport label held from the abandoned attempt.
+        let label = runtime::REASONING_PASSPORT_LABEL;
+        let mut restarted_passport = StreamFixture::new(test_ui());
+        let passport_id = ids.next();
+        restarted_passport.ui.block(RenderBlock::StreamPhase(StreamPhase::RequestSent { attempt: 1 }));
+        restarted_passport.ui.block(RenderBlock::TextDelta {
+            id: passport_id,
+            text: label[..8].into(),
+            done: false,
+        });
+        for block in crate::session::runtime_bridge::stream_notice_blocks(&reconnect_notice(1, 4), &ids) {
+            restarted_passport.ui.block(block);
+        }
+        restarted_passport.ui.block(RenderBlock::StreamPhase(StreamPhase::RequestSent { attempt: 2 }));
+        restarted_passport.ui.block(RenderBlock::TextDelta {
+            id: passport_id,
+            text: format!("{label}\n새 답"),
+            done: false,
+        });
+        restarted_passport.ui.block(RenderBlock::TextDelta {
+            id: passport_id,
+            text: String::new(),
+            done: true,
+        });
+        end_test_turn(&mut restarted_passport);
+        assert_eq!(restarted_passport.ui.last_answer, "새 답");
+
+        // Different response ID after a warning discards the unfinished text of the previous ID.
+        let mut different_id = StreamFixture::new(test_ui());
+        different_id.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: false });
+        for block in crate::session::runtime_bridge::stream_notice_blocks(&reconnect_notice(1, 4), &ids) {
+            different_id.ui.block(block);
+        }
+        let next_id = ids.next();
+        different_id.ui.block(RenderBlock::TextDelta { id: next_id, text: "나".into(), done: false });
+        different_id.ui.block(RenderBlock::TextDelta { id: next_id, text: String::new(), done: true });
+        end_test_turn(&mut different_id);
+        assert_eq!(different_id.ui.last_answer, "나");
+        assert_eq!(assistant_entries(&different_id.ui), vec!["나"]);
+
+        // Turn abort after a warning clears unfinished text even if the next turn reuses the same ID.
+        let mut aborted = StreamFixture::new(test_ui());
+        let reused_id = ids.next();
+        aborted.ui.block(RenderBlock::TextDelta { id: reused_id, text: "가".into(), done: false });
+        for block in crate::session::runtime_bridge::stream_notice_blocks(&reconnect_notice(1, 4), &ids) {
+            aborted.ui.block(block);
+        }
+        end_test_turn(&mut aborted);
+        assert_eq!(aborted.ui.last_answer, "");
+        assert!(assistant_entries(&aborted.ui).is_empty());
+
+        aborted.ui.block(RenderBlock::TextDelta { id: reused_id, text: "나".into(), done: false });
+        aborted.ui.block(RenderBlock::TextDelta { id: reused_id, text: String::new(), done: true });
+        end_test_turn(&mut aborted);
+        assert_eq!(aborted.ui.last_answer, "나");
+        assert_eq!(assistant_entries(&aborted.ui), vec!["나"]);
+
+        // A hard stream error still closes the unfinished segment before any later answer.
+        let mut errored = StreamFixture::new(test_ui());
+        let error_id = ids.next();
+        errored.ui.block(RenderBlock::TextDelta { id: error_id, text: "가".into(), done: false });
+        errored.ui.block(RenderBlock::System {
+            id: ids.next(),
+            level: SystemLevel::Error,
+            text: "provider stream failed".into(),
+        });
+        errored.ui.block(RenderBlock::TextDelta { id: error_id, text: "나".into(), done: false });
+        errored.ui.block(RenderBlock::TextDelta { id: error_id, text: String::new(), done: true });
+        end_test_turn(&mut errored);
+        assert_eq!(errored.ui.last_answer, "나");
+        assert_eq!(assistant_entries(&errored.ui), vec!["나"]);
+    }
+
     #[test]
     fn batched_hangul_markdown_newlines_and_empty_chunks_match_unbatched() {
         let ids = BlockIdGen::default();
