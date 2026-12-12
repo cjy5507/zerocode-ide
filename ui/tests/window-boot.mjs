@@ -2355,8 +2355,9 @@ const stubBackend = ({ boot, pollers }) => {
       },
     },
     event: {
-      listen: async (name, handler) => {
+      listen: async (name, handler, options) => {
         (window.__LISTENERS__[name] ??= []).push(handler);
+        ((window.__LISTENER_OPTIONS__ ??= {})[name] ??= []).push(options);
         return () => {};
       },
     },

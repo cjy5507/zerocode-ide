@@ -6916,7 +6916,7 @@
       await listener("bots:delta", (event) => handleDelta(event.payload || event));
       await listener("bots:accounts-changed", () => void refreshSharedContext());
       await listener("summon-lineup:read", () => void refreshSharedContext());
-      const botsDragTarget = { target: "bots" };
+      const botsDragTarget = { target: { kind: "WebviewWindow", label: "bots" } };
       const isModalBlockingDrop = () =>
         !dom.modal?.hidden || !dom.roomModal?.hidden || !dom.roomDeletePanel?.hidden || !dom.roomClearPanel?.hidden || !dom.roomRewindPanel?.hidden;
       await listener("tauri://drag-enter", () => {

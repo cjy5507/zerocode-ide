@@ -1052,12 +1052,6 @@ pub(crate) fn fork_channel(
         Err(err) => return Err(format!("failed reading {}: {err}", source_path.display())),
     }
 
-    let dest_path = channel_path(config_root, &new_id)?;
-    if let Some(parent) = dest_path.parent() {
-        ensure_dir(parent)?;
-    }
-    write_private_file(&dest_path, forked_jsonl.as_bytes())?;
-
     if !attachment_files_to_copy.is_empty()
         && let (Ok(src_dir), Ok(dst_dir)) = (
             crate::bots_attachments::channel_attachments_dir(config_root, source_channel_id),
@@ -1069,16 +1063,23 @@ pub(crate) fn fork_channel(
         for rel in &attachment_files_to_copy {
             let src_file = src_dir.join(rel);
             let dst_file = dst_dir.join(rel);
-            if src_file.is_file() {
-                fs::copy(&src_file, &dst_file).map_err(|err| {
-                    format!(
-                        "failed copying forked attachment {}: {err}",
-                        src_file.display()
-                    )
-                })?;
+            if src_file.is_file()
+                && let Err(err) = fs::copy(&src_file, &dst_file)
+            {
+                let _ = fs::remove_dir_all(&dst_dir);
+                return Err(format!(
+                    "failed copying forked attachment {}: {err}",
+                    src_file.display()
+                ));
             }
         }
     }
+
+    let dest_path = channel_path(config_root, &new_id)?;
+    if let Some(parent) = dest_path.parent() {
+        ensure_dir(parent)?;
+    }
+    write_private_file(&dest_path, forked_jsonl.as_bytes())?;
 
     let source_meta = file.channels.get(source_channel_id).cloned();
     let made = ChannelMeta {

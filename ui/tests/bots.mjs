@@ -5481,15 +5481,16 @@ async function checkBotsV3Phase2(page, baseUrl) {
     const pasteChipText = (await page.locator("#composer-attachments .bots-attachment-chip.is-image").first().textContent()) || "";
     assert(pasteChipText.includes("320×180"), `pasted image chip must show dimensions 320×180, got ${JSON.stringify(pasteChipText)}`);
 
-    // Native Tauri OS drag-drop (tauri://drag-enter / tauri://drag-drop) scoped strictly to the bots window
+    // Native Tauri OS drag-drop (tauri://drag-enter / tauri://drag-drop) scoped strictly to the bots WebviewWindow
     const dragTargets = await page.evaluate(() => ({
       enter: window.__TEST_STATE__.dragEnterOpts?.target,
       leave: window.__TEST_STATE__.dragLeaveOpts?.target,
       drop: window.__TEST_STATE__.dragDropOpts?.target,
     }));
+    const isBotsWebviewTarget = (t) => t?.kind === "WebviewWindow" && t?.label === "bots";
     expect(
-      dragTargets.enter === "bots" && dragTargets.leave === "bots" && dragTargets.drop === "bots",
-      `tauri drag-drop listeners must target "bots" window only, got ${JSON.stringify(dragTargets)}`,
+      isBotsWebviewTarget(dragTargets.enter) && isBotsWebviewTarget(dragTargets.leave) && isBotsWebviewTarget(dragTargets.drop),
+      `tauri drag-drop listeners must target WebviewWindow "bots" only, got ${JSON.stringify(dragTargets)}`,
     );
     await page.evaluate(() => {
       window.__TEST_STATE__.dragEnterListener?.({ payload: { paths: ["/Users/dev/acme/notes.txt"] } });

@@ -26277,7 +26277,10 @@ const fileDrop = await page.evaluate(async () => {
   const settle = () => new Promise((done) => setTimeout(done, 60));
   const seen = {};
   const fire = (window.__LISTENERS__["tauri://drag-drop"] ?? [])[0];
+  const dropTarget = ((window.__LISTENER_OPTIONS__?.["tauri://drag-drop"] ?? [])[0])?.target;
   seen.listens = typeof fire === "function";
+  seen.targetsMainWebviewWindow =
+    dropTarget?.kind === "WebviewWindow" && dropTarget?.label === WINDOW_LABEL;
   if (!seen.listens) return seen;
   const pastes = [];
   window.__ANSWER__.term_paste = (args) => {
@@ -26316,7 +26319,7 @@ const fileDrop = await page.evaluate(async () => {
 });
 ok(
   "an OS file drop lands in the pane's paste door: image raw, document quoted",
-  fileDrop.listens && fileDrop.floatOpen && fileDrop.imageRaw &&
+  fileDrop.listens && fileDrop.targetsMainWebviewWindow && fileDrop.floatOpen && fileDrop.imageRaw &&
     fileDrop.imageThenSpace && fileDrop.docQuoted && fileDrop.calmDocBare &&
     fileDrop.onlyFour && fileDrop.missesOutside && fileDrop.restored,
   JSON.stringify(fileDrop),
