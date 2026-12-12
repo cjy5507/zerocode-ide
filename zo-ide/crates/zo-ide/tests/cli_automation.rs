@@ -1730,3 +1730,236 @@ async fn tty_plain_one_shot_cancel_restores_paste_mode_on_error() {
     assert!(off > on, "PASTE_MODE_OFF must follow PASTE_MODE_ON: {stdout_text:?}");
     assert_eq!(requests.lock().await.len(), 1);
 }
+
+#[cfg(unix)]
+struct PtyCapture {
+    output: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    updates: tokio::sync::watch::Receiver<usize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl PtyCapture {
+    fn spawn(mut master: std::fs::File) -> Self {
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reader_output = std::sync::Arc::clone(&output);
+        let (tx, updates) = tokio::sync::watch::channel(0_usize);
+        let task = tokio::task::spawn_blocking(move || {
+            use std::io::Read as _;
+            let mut chunk = [0_u8; 4096];
+            loop {
+                match master.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        reader_output
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .extend_from_slice(&chunk[..read]);
+                        tx.send_modify(|count| *count += 1);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { output, updates, task }
+    }
+
+    async fn wait_for_after(&mut self, needle: &str, after: usize, timeout: Duration) -> usize {
+        let needle_bytes = needle.as_bytes();
+        tokio::time::timeout(timeout, async {
+            loop {
+                drop(self.updates.borrow_and_update());
+                let found = {
+                    let bytes = self
+                        .output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    bytes
+                        .get(after..)
+                        .and_then(|tail| {
+                            tail.windows(needle_bytes.len())
+                                .position(|window| window == needle_bytes)
+                        })
+                        .map(|pos| after + pos + needle_bytes.len())
+                };
+                if let Some(end) = found {
+                    return end;
+                }
+                if self.updates.changed().await.is_err() {
+                    let captured = String::from_utf8_lossy(
+                        &self
+                            .output
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    )
+                    .into_owned();
+                    panic!("PTY closed before {needle:?} appeared after offset {after}:\n{captured}");
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let captured = String::from_utf8_lossy(
+                &self
+                    .output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+            .into_owned();
+            panic!("timed out waiting for PTY output {needle:?} after offset {after}:\n{captured}")
+        })
+    }
+
+    async fn finish(self, timeout: Duration) -> String {
+        tokio::time::timeout(timeout, self.task)
+            .await
+            .expect("PTY reader did not close")
+            .unwrap();
+        let bytes = self
+            .output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_ctrl_c_after_answer_runs_next_prompt_once_and_saves_new_answer() {
+    use std::io::Write as _;
+
+    const NOTICE: &str = "Ctrl-C 한 번 더 누르면 종료합니다 (또는 /exit)";
+    const DEADLINE: Duration = Duration::from_secs(20);
+
+    let f = Fixture::new();
+    let output = f.cwd.join("answer.txt");
+    fs::write(&output, "prior").unwrap();
+
+    let (address, requests, server) = spawn_cancel_sse_server(vec![
+        plain_text_sse("msg_first_idle", "첫 답"),
+        plain_text_sse("msg_second_idle", "새 답"),
+    ])
+    .await;
+
+    let (mut master, slave) = open_raw_pty();
+    let reader = master.try_clone().unwrap();
+    let args = [
+        "--plain",
+        "--model",
+        "claude-sonnet-4-6",
+        "--permission-mode",
+        "read-only",
+        "--last-message",
+        output.to_str().unwrap(),
+    ];
+    let mut command = f.command(&args, None);
+    command
+        .env("ANTHROPIC_API_KEY", "test-dummy-key")
+        .env("ANTHROPIC_BASE_URL", format!("http://{address}"))
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let mut pty = PtyCapture::spawn(reader);
+
+    let initial_idle = pty.wait_for_after("❯ ", 0, DEADLINE).await;
+    master.write_all(b"first prompt\n").unwrap();
+    master.flush().unwrap();
+    let after_first = pty.wait_for_after("첫 답", initial_idle, DEADLINE).await;
+    let first_idle = pty.wait_for_after("❯ ", after_first, DEADLINE).await;
+
+    send_sigint(&child);
+    let after_notice = pty.wait_for_after(NOTICE, first_idle, DEADLINE).await;
+    let notice_idle = pty.wait_for_after("❯ ", after_notice, DEADLINE).await;
+
+    master.write_all(b"second prompt\n").unwrap();
+    master.flush().unwrap();
+    let after_second = pty.wait_for_after("새 답", notice_idle, DEADLINE).await;
+    let _final_idle = pty.wait_for_after("❯ ", after_second, DEADLINE).await;
+
+    master.write_all(b"/exit\n").unwrap();
+    master.flush().unwrap();
+
+    let status = tokio::time::timeout(DEADLINE, child.wait())
+        .await
+        .expect("CLI did not exit after /exit")
+        .unwrap();
+    drop(master);
+    server.abort();
+    let stdout_text = pty.finish(Duration::from_secs(10)).await;
+
+    assert!(status.success(), "session after idle Ctrl-C must exit cleanly:\n{stdout_text}");
+    assert_eq!(
+        stdout_text.matches(NOTICE).count(),
+        1,
+        "idle Ctrl-C notice must appear once:\n{stdout_text}"
+    );
+    assert_eq!(fs::read_to_string(&output).unwrap(), "새 답");
+    let bodies = requests.lock().await;
+    assert_eq!(
+        bodies.len(),
+        2,
+        "expected one initial request and one follow-up request, got {}",
+        bodies.len()
+    );
+    assert!(bodies[0].contains("first prompt"));
+    assert!(bodies[1].contains("second prompt"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn double_idle_ctrl_c_exits_plain_pty_session() {
+    const NOTICE: &str = "Ctrl-C 한 번 더 누르면 종료합니다 (또는 /exit)";
+    const DEADLINE: Duration = Duration::from_secs(20);
+
+    let f = Fixture::new();
+    let (address, requests, server) =
+        spawn_cancel_sse_server(vec![plain_text_sse("msg_unused", "unused")]).await;
+
+    let (master, slave) = open_raw_pty();
+    let reader = master.try_clone().unwrap();
+    let args = [
+        "--plain",
+        "--model",
+        "claude-sonnet-4-6",
+        "--permission-mode",
+        "read-only",
+    ];
+    let mut command = f.command(&args, None);
+    command
+        .env("ANTHROPIC_API_KEY", "test-dummy-key")
+        .env("ANTHROPIC_BASE_URL", format!("http://{address}"))
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let mut pty = PtyCapture::spawn(reader);
+
+    let initial_idle = pty.wait_for_after("❯ ", 0, DEADLINE).await;
+    send_sigint(&child);
+    let after_notice = pty.wait_for_after(NOTICE, initial_idle, DEADLINE).await;
+    let _notice_idle = pty.wait_for_after("❯ ", after_notice, DEADLINE).await;
+
+    send_sigint(&child);
+    let status = tokio::time::timeout(DEADLINE, child.wait())
+        .await
+        .expect("CLI did not exit after second idle SIGINT")
+        .unwrap();
+    drop(master);
+    server.abort();
+    let stdout_text = pty.finish(Duration::from_secs(10)).await;
+
+    assert!(status.success(), "double idle Ctrl-C must exit cleanly:\n{stdout_text}");
+    assert_eq!(
+        stdout_text.matches(NOTICE).count(),
+        1,
+        "double idle Ctrl-C must show the first notice once before exiting:\n{stdout_text}"
+    );
+    assert!(
+        requests.lock().await.is_empty(),
+        "double idle Ctrl-C must not send any model request"
+    );
+}
