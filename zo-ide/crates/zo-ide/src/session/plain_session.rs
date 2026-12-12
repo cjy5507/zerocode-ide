@@ -22,7 +22,7 @@ use super::agent_completion_pump::{
 };
 use super::mcp_runtime::discover_pending_mcp_tools_in_background;
 use super::model_setup::{ModelSetup, SelectionScope};
-use super::stream::{drive_render_stream, TurnAborted};
+use super::stream::{drive_render_stream, RenderSink, TurnAborted};
 use super::task_continuity::{SendWords, TaskContinuity, TurnEnd, TurnOrigin};
 use super::{BuiltRuntime, SessionHandle, TurnHarness};
 use crate::cli_args::{AllowedToolSet, DisallowedToolSet};
@@ -1459,6 +1459,7 @@ impl PlainSession {
             .map(ConversationRuntime::agent_notification_inbox)
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) async fn run_turn_outcome(
         &mut self,
         input: &str,
@@ -1498,6 +1499,7 @@ impl PlainSession {
         Ok(())
     }
 
+    #[cfg(all(test, unix))]
     pub(crate) async fn run_turn_with_images_outcome(
         &mut self,
         input: &str,
@@ -1507,10 +1509,30 @@ impl PlainSession {
         hook_abort_signal: HookAbortSignal,
         user_cancel_requested: Arc<AtomicBool>,
     ) -> Result<runtime::TurnSummary, TurnAborted> {
+        self.run_turn_with_images_outcome_to(
+            input,
+            images,
+            RenderSink::channel(block_tx),
+            prompter,
+            hook_abort_signal,
+            user_cancel_requested,
+        )
+        .await
+    }
+
+    pub(in crate::session) async fn run_turn_with_images_outcome_to(
+        &mut self,
+        input: &str,
+        images: Vec<(String, String)>,
+        sink: RenderSink,
+        prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
+        hook_abort_signal: HookAbortSignal,
+        user_cancel_requested: Arc<AtomicBool>,
+    ) -> Result<runtime::TurnSummary, TurnAborted> {
         let outcome = Box::pin(self.run_turn_with_images_inner(
             input,
             images,
-            block_tx,
+            sink,
             prompter,
             hook_abort_signal,
             user_cancel_requested,
@@ -1526,7 +1548,7 @@ impl PlainSession {
         &mut self,
         input: &str,
         images: Vec<(String, String)>,
-        block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
+        sink: RenderSink,
         prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
         hook_abort_signal: HookAbortSignal,
         user_cancel_requested: Arc<AtomicBool>,
@@ -1539,17 +1561,17 @@ impl PlainSession {
         let input = schema_input.as_deref().unwrap_or(input);
         if let Some(payload) = self.pending_scheduled_workflow.take() {
             return self
-                .run_scheduled_workflow(input, payload, block_tx, hook_abort_signal, user_cancel_requested)
+                .run_scheduled_workflow(input, payload, sink.tx, hook_abort_signal, user_cancel_requested)
                 .await
                 .map_err(TurnAborted::Failed);
         }
         self.sync_project_rule_advice();
         self.sync_role_notices();
-        self.refresh_credentials_for_turn(&block_tx)
+        self.refresh_credentials_for_turn(&sink.tx)
             .await
             .inspect_err(|_| self.clear_notice_mark())
             .map_err(TurnAborted::Failed)?;
-        let origin = self.begin_task_continuity(input, &block_tx).await;
+        let origin = self.begin_task_continuity(input, &sink.tx).await;
         self.runtime
             .set_hook_abort_signal(hook_abort_signal.clone());
         self.install_turn_stop(&hook_abort_signal);
@@ -1599,7 +1621,7 @@ impl PlainSession {
         installed.orchestration =
             host_orchestration_for(installed.orchestration, self.headless, tools::ledger_reachable());
         let (plan_turn, live_client) = self.prepare_measured_plan(
-            input, &turn_setup, &installed, plan_began_ms, &block_tx, live_client,
+            input, &turn_setup, &installed, plan_began_ms, &sink.tx, live_client,
         ).await;
         self.arm_turn_limits();
         self.begin_workspace_checkpoint();
@@ -1609,7 +1631,7 @@ impl PlainSession {
         // 이 턴의 문맥에 앉고, 모델은 그 위에서 시작한다. 예산·출석 선언 뒤라
         // 헬퍼도 같은 한도를 받는다.
         let input = self
-            .input_after_host_prelude(host_turn, &turn_setup, input, &block_tx, || {
+            .input_after_host_prelude(host_turn, &turn_setup, input, &sink.tx, || {
                 user_cancel_requested.load(Ordering::SeqCst) || hook_abort_signal.is_aborted()
             })
             .await;
@@ -1625,7 +1647,7 @@ impl PlainSession {
                         input,
                         images,
                         &model,
-                        block_tx,
+                        sink,
                         prompter,
                     ))
                     .await
