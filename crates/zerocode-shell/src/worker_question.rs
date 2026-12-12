@@ -53,6 +53,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use tauri::{AppHandle, Emitter, Manager};
 use zerocode_core::ask::{AskPrompt, AskSelection};
+use zerocode_core::bounded_map::BoundedMap;
 
 use crate::agent_teams::Host;
 use crate::hooks::PaneHookReport;
@@ -474,9 +475,12 @@ struct Left {
     term: u32,
 }
 
-fn left() -> MutexGuard<'static, HashMap<String, Left>> {
-    static LEFT: OnceLock<Mutex<HashMap<String, Left>>> = OnceLock::new();
-    LEFT.get_or_init(|| Mutex::new(HashMap::new()))
+/// Maximum passed-question records kept for late-reply rejection.
+const MAX_LEFT_QUESTIONS: usize = 512;
+
+fn left() -> MutexGuard<'static, BoundedMap<String, Left>> {
+    static LEFT: OnceLock<Mutex<BoundedMap<String, Left>>> = OnceLock::new();
+    LEFT.get_or_init(|| Mutex::new(BoundedMap::new(MAX_LEFT_QUESTIONS)))
         .lock()
         .unwrap_or_else(|held| held.into_inner())
 }

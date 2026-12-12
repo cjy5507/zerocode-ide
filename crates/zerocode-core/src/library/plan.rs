@@ -25,6 +25,7 @@
 //! does that ([`Ledger`]'s `seen`), because a failed write recorded as done
 //! would read, next look, as the agent removing the server.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -98,9 +99,9 @@ fn rank(agent: &str) -> usize {
         .unwrap_or(AGENTS.len())
 }
 
-fn candidate(agents: Vec<String>, def: &McpDef) -> Candidate {
+fn candidate<'a>(agents: impl IntoIterator<Item = &'a str>, def: &McpDef) -> Candidate {
     Candidate {
-        agents,
+        agents: agents.into_iter().map(str::to_string).collect(),
         fingerprint: def.fingerprint(),
         summary: def.summary(),
         remote: def.is_remote(),
@@ -108,8 +109,8 @@ fn candidate(agents: Vec<String>, def: &McpDef) -> Candidate {
 }
 
 /// The lists that hold `name`, grouped by version, in agent order.
-fn versions<'a>(lists: &'a [AgentList], name: &str) -> Vec<(String, &'a McpEntry, Vec<String>)> {
-    let mut groups: Vec<(String, &McpEntry, Vec<String>)> = Vec::new();
+fn versions<'a>(lists: &'a [AgentList], name: &str) -> Vec<(String, &'a McpEntry, Vec<&'a str>)> {
+    let mut groups: Vec<(String, &McpEntry, Vec<&str>)> = Vec::new();
     let mut holders: Vec<(&AgentList, &McpEntry)> = lists
         .iter()
         .filter_map(|list| list.servers.get(name).map(|entry| (list, entry)))
@@ -118,8 +119,8 @@ fn versions<'a>(lists: &'a [AgentList], name: &str) -> Vec<(String, &'a McpEntry
     for (list, entry) in holders {
         let fingerprint = entry.def.fingerprint();
         match groups.iter_mut().find(|(held, _, _)| *held == fingerprint) {
-            Some((_, _, agents)) => agents.push(list.agent.clone()),
-            None => groups.push((fingerprint, entry, vec![list.agent.clone()])),
+            Some((_, _, agents)) => agents.push(list.agent.as_str()),
+            None => groups.push((fingerprint, entry, vec![list.agent.as_str()])),
         }
     }
     groups
@@ -142,7 +143,7 @@ fn wanted(list: &AgentList, record: &McpRecord, entry: &McpEntry) -> bool {
 /// window writes the store's servers back into it and takes nothing from the
 /// store or the other lists. A removal counts only from a list that still
 /// holds another server the window wrote there.
-fn reset_lists(view: &McpView, ledger: &Ledger) -> BTreeSet<String> {
+fn reset_lists<'a>(view: &'a McpView, ledger: &Ledger) -> BTreeSet<&'a str> {
     view.lists
         .iter()
         .filter(|list| {
@@ -154,7 +155,7 @@ fn reset_lists(view: &McpView, ledger: &Ledger) -> BTreeSet<String> {
             seen_here.peek().is_some()
                 && seen_here.all(|(name, _)| !list.servers.contains_key(name))
         })
-        .map(|list| list.agent.clone())
+        .map(|list| list.agent.as_str())
         .collect()
 }
 
@@ -164,11 +165,11 @@ pub fn plan_mcp(view: &McpView, ledger: &Ledger, now: i64) -> McpPlan {
     let mut next = ledger.clone();
     let mut steps = Vec::new();
     let mut notes = Vec::new();
-    let mut names: BTreeSet<String> = view.store.keys().cloned().collect();
+    let mut names: BTreeSet<&str> = view.store.keys().map(String::as_str).collect();
     for list in &view.lists {
-        names.extend(list.servers.keys().cloned());
+        names.extend(list.servers.keys().map(String::as_str));
     }
-    names.extend(ledger.mcp.keys().cloned());
+    names.extend(ledger.mcp.keys().map(String::as_str));
     let reset = reset_lists(view, ledger);
     // A ledger of v1.1.128 wrote the person keeping a server with its agent
     // as `own` on a server not bound to it; this look moves that to
@@ -179,29 +180,29 @@ pub fn plan_mcp(view: &McpView, ledger: &Ledger, now: i64) -> McpPlan {
     next.kept_waiting.clear();
 
     for name in names {
-        let mut record = next.mcp.remove(&name).unwrap_or_default();
+        let mut record = next.mcp.remove(name).unwrap_or_default();
         // A reset list holds nothing the window wrote: forget that it did, so
         // a write back that fails for one server is tried again on the next
         // look instead of reading as the person removing it there.
         for agent in &reset {
-            record.seen.remove(agent);
+            record.seen.remove(*agent);
         }
-        let mut stored = view.store.get(&name).cloned();
+        let mut stored: Option<Cow<'_, McpEntry>> = view.store.get(name).map(Cow::Borrowed);
 
         // A. Removed: a copy the window left in a list it writes goes; one an
         // agent put back (a version the window never saw there) brings the
         // name back.
-        if next.gone_mcp.contains_key(&name) {
+        if next.gone_mcp.contains_key(name) {
             let mut back = false;
             for list in view.lists.iter().filter(|list| list.writable) {
-                let Some(entry) = list.servers.get(&name) else {
+                let Some(entry) = list.servers.get(name) else {
                     continue;
                 };
                 let fingerprint = entry.def.fingerprint();
                 if record.seen.get(&list.agent) == Some(&fingerprint) {
                     steps.push(McpStep::Pull {
                         agent: list.agent.clone(),
-                        name: name.clone(),
+                        name: name.to_string(),
                     });
                 } else {
                     back = true;
@@ -209,31 +210,32 @@ pub fn plan_mcp(view: &McpView, ledger: &Ledger, now: i64) -> McpPlan {
             }
             if !back {
                 if stored.is_some() {
-                    steps.push(McpStep::Unstore { name: name.clone() });
+                    steps.push(McpStep::Unstore {
+                        name: name.to_string(),
+                    });
                 }
                 if !record.seen.is_empty() {
-                    next.mcp.insert(name, record);
+                    next.mcp.insert(name.to_string(), record);
                 }
                 continue;
             }
-            next.gone_mcp.remove(&name);
+            next.gone_mcp.remove(name);
             steps.retain(
-                |step| !matches!(step, McpStep::Pull { name: pulled, .. } if *pulled == name),
+                |step| !matches!(step, McpStep::Pull { name: pulled, .. } if pulled == name),
             );
             record = McpRecord::default();
             stored = None;
         }
 
-        let groups = versions(&view.lists, &name);
-
         // B. Not in the store yet.
         if stored.is_none() {
+            let groups = versions(&view.lists, name);
             // Every version bound to its agent — none held is no version
             // that is not.
             let all_bound = groups
                 .iter()
                 .all(|(_, entry, _)| entry.def.bound_to_its_agent());
-            let from_own = moving_all || ledger.kept_waiting.contains(&name);
+            let from_own = moving_all || ledger.kept_waiting.contains(name);
             // Its agent's list unread: bound or kept is told only by the
             // version that list holds, so the record waits, `own` and all, by
             // its own name (the reviews of t-98860 P3-1, t-99089 P3-G and
@@ -246,8 +248,8 @@ pub fn plan_mcp(view: &McpView, ledger: &Ledger, now: i64) -> McpPlan {
                     .as_ref()
                     .is_some_and(|own| !view.lists.iter().any(|list| list.agent == *own))
             {
-                next.kept_waiting.insert(name.clone());
-                next.mcp.insert(name, record);
+                next.kept_waiting.insert(name.to_string());
+                next.mcp.insert(name.to_string(), record);
                 continue;
             }
             if from_own
@@ -267,25 +269,29 @@ pub fn plan_mcp(view: &McpView, ledger: &Ledger, now: i64) -> McpPlan {
             if !record.kept_with.is_empty() {
                 record.kept_with.retain(|agent| {
                     match view.lists.iter().find(|list| list.agent == *agent) {
-                        Some(list) if !reset.contains(agent) => list.servers.contains_key(&name),
+                        Some(list) if !reset.contains(agent.as_str()) => {
+                            list.servers.contains_key(name)
+                        }
                         _ => true,
                     }
                 });
                 for list in view.lists.iter().filter(|list| list.writable) {
-                    let Some(held) = list.servers.get(&name) else {
+                    let Some(held) = list.servers.get(name) else {
                         continue;
                     };
                     let theirs = held.def.fingerprint();
                     if record.kept_with.contains(&list.agent) {
-                        record.seen.insert(list.agent.clone(), theirs);
+                        if record.seen.get(&list.agent) != Some(&theirs) {
+                            record.seen.insert(list.agent.clone(), theirs);
+                        }
                     } else if record.seen.get(&list.agent) == Some(&theirs) {
                         steps.push(McpStep::Pull {
                             agent: list.agent.clone(),
-                            name: name.clone(),
+                            name: name.to_string(),
                         });
                     }
                 }
-                next.mcp.insert(name, record);
+                next.mcp.insert(name.to_string(), record);
                 continue;
             }
             if groups.is_empty() {
@@ -297,64 +303,70 @@ pub fn plan_mcp(view: &McpView, ledger: &Ledger, now: i64) -> McpPlan {
                 // is written.
                 record.pick = groups
                     .iter()
-                    .map(|(_, entry, agents)| candidate(agents.clone(), &entry.def))
+                    .map(|(_, entry, agents)| candidate(agents.iter().copied(), &entry.def))
                     .collect();
-                next.mcp.insert(name, record);
+                next.mcp.insert(name.to_string(), record);
                 continue;
             }
             if all_bound && !record.shared {
-                let owner = groups[0].2[0].clone();
-                if record.own.as_deref() != Some(owner.as_str()) {
-                    record.origin.clone_from(&owner);
+                let owner = groups[0].2[0];
+                if record.own.as_deref() != Some(owner) {
+                    record.origin = owner.to_string();
                     record.at_ms = now;
                 }
-                record.own = Some(owner);
+                record.own = Some(owner.to_string());
                 for (fingerprint, _, agents) in &groups {
                     for agent in agents {
-                        record.seen.insert(agent.clone(), fingerprint.clone());
+                        record
+                            .seen
+                            .insert((*agent).to_string(), fingerprint.clone());
                     }
                 }
-                next.mcp.insert(name, record);
+                next.mcp.insert(name.to_string(), record);
                 continue;
             }
             if groups.len() > 1 {
                 record.pick = groups
                     .iter()
-                    .map(|(_, entry, agents)| candidate(agents.clone(), &entry.def))
+                    .map(|(_, entry, agents)| candidate(agents.iter().copied(), &entry.def))
                     .collect();
                 if record.origin.is_empty() {
-                    record.origin.clone_from(&groups[0].2[0]);
+                    record.origin = groups[0].2[0].to_string();
                     record.at_ms = now;
                 }
-                notes.push(Note::Asked { name: name.clone() });
-                next.mcp.insert(name, record);
+                notes.push(Note::Asked {
+                    name: name.to_string(),
+                });
+                next.mcp.insert(name.to_string(), record);
                 continue;
             }
             let (fingerprint, entry, agents) = &groups[0];
             let holders_disabled = view
                 .lists
                 .iter()
-                .filter_map(|list| list.servers.get(&name))
+                .filter_map(|list| list.servers.get(name))
                 .all(|held| held.disabled);
             let taken = McpEntry {
                 def: entry.def.clone(),
                 disabled: holders_disabled,
             };
             steps.push(McpStep::Store {
-                name: name.clone(),
+                name: name.to_string(),
                 entry: taken.clone(),
             });
-            record.origin.clone_from(&agents[0]);
+            record.origin = agents[0].to_string();
             record.at_ms = now;
             record.own = None;
             for agent in agents {
-                record.seen.insert(agent.clone(), fingerprint.clone());
+                record
+                    .seen
+                    .insert((*agent).to_string(), fingerprint.clone());
             }
             notes.push(Note::TakenIn {
-                name: name.clone(),
-                from: agents[0].clone(),
+                name: name.to_string(),
+                from: agents[0].to_string(),
             });
-            stored = Some(taken);
+            stored = Some(Cow::Owned(taken));
         }
 
         let Some(mut entry) = stored else {
@@ -364,51 +376,52 @@ pub fn plan_mcp(view: &McpView, ledger: &Ledger, now: i64) -> McpPlan {
         let mut fingerprint = entry.def.fingerprint();
 
         // C1. Edits: a list that held the store's version and holds another.
-        let mut edits: Vec<(String, McpEntry)> = Vec::new();
+        let mut edits: Vec<(&str, &McpEntry, String)> = Vec::new();
         for list in &view.lists {
-            if let Some(held) = list.servers.get(&name) {
+            if let Some(held) = list.servers.get(name) {
                 let theirs = held.def.fingerprint();
                 if theirs != fingerprint && record.seen.get(&list.agent) == Some(&fingerprint) {
-                    edits.push((list.agent.clone(), held.clone()));
+                    edits.push((list.agent.as_str(), held, theirs));
                 }
             }
         }
-        edits.sort_by_key(|(agent, _)| rank(agent));
+        edits.sort_by_key(|(agent, _, _)| rank(agent));
         if !edits.is_empty() {
-            let first = edits[0].1.def.fingerprint();
-            if edits
-                .iter()
-                .all(|(_, held)| held.def.fingerprint() == first)
-            {
-                let at = edits[0].0.clone();
-                entry = McpEntry {
+            let first = &edits[0].2;
+            if edits.iter().all(|(_, _, theirs)| theirs == first) {
+                let at = edits[0].0.to_string();
+                let updated = McpEntry {
                     def: edits[0].1.def.clone(),
                     disabled: entry.disabled,
                 };
-                fingerprint = first;
+                fingerprint = first.clone();
                 steps.push(McpStep::Store {
-                    name: name.clone(),
-                    entry: entry.clone(),
+                    name: name.to_string(),
+                    entry: updated.clone(),
                 });
-                for (agent, _) in &edits {
-                    record.seen.insert(agent.clone(), fingerprint.clone());
+                entry = Cow::Owned(updated);
+                for (agent, _, _) in &edits {
+                    record
+                        .seen
+                        .insert((*agent).to_string(), fingerprint.clone());
                 }
                 notes.push(Note::Edited {
-                    name: name.clone(),
+                    name: name.to_string(),
                     at,
                 });
             } else {
-                let mut asked = vec![candidate(vec!["store".to_string()], &entry.def)];
-                for (agent, held) in &edits {
-                    let theirs = held.def.fingerprint();
-                    match asked.iter_mut().find(|known| known.fingerprint == theirs) {
-                        Some(known) => known.agents.push(agent.clone()),
-                        None => asked.push(candidate(vec![agent.clone()], &held.def)),
+                let mut asked = vec![candidate(["store"], &entry.def)];
+                for (agent, held, theirs) in &edits {
+                    match asked.iter_mut().find(|known| known.fingerprint == *theirs) {
+                        Some(known) => known.agents.push((*agent).to_string()),
+                        None => asked.push(candidate([*agent], &held.def)),
                     }
                 }
                 record.pick = asked;
-                notes.push(Note::Asked { name: name.clone() });
-                next.mcp.insert(name, record);
+                notes.push(Note::Asked {
+                    name: name.to_string(),
+                });
+                next.mcp.insert(name.to_string(), record);
                 continue;
             }
         }
@@ -422,90 +435,103 @@ pub fn plan_mcp(view: &McpView, ledger: &Ledger, now: i64) -> McpPlan {
                 .lists
                 .iter()
                 .filter(|list| wanted(list, &record, &entry))
-                .filter(|list| !reset.contains(&list.agent))
-                .filter(|list| !list.servers.contains_key(&name))
+                .filter(|list| !reset.contains(list.agent.as_str()))
+                .filter(|list| !list.servers.contains_key(name))
                 .filter(|list| record.seen.get(&list.agent) == Some(&fingerprint))
-                .map(|list| list.agent.clone())
-                .min_by_key(|agent| rank(agent));
+                .map(|list| list.agent.as_str())
+                .min_by_key(|agent| rank(agent))
+                .map(str::to_string);
             if let Some(at) = removed_at {
-                steps.push(McpStep::Unstore { name: name.clone() });
+                steps.push(McpStep::Unstore {
+                    name: name.to_string(),
+                });
                 for list in view.lists.iter().filter(|list| list.writable) {
-                    if let Some(held) = list.servers.get(&name) {
+                    if let Some(held) = list.servers.get(name) {
                         let theirs = held.def.fingerprint();
                         if theirs == fingerprint || record.seen.get(&list.agent) == Some(&theirs) {
                             steps.push(McpStep::Pull {
                                 agent: list.agent.clone(),
-                                name: name.clone(),
+                                name: name.to_string(),
                             });
                         }
                     }
                 }
                 record.seen.remove(&at);
                 record.pick.clear();
-                next.gone_mcp.insert(name.clone(), now);
+                next.gone_mcp.insert(name.to_string(), now);
                 notes.push(Note::Removed {
-                    name: name.clone(),
+                    name: name.to_string(),
                     at,
                 });
-                next.mcp.insert(name, record);
+                next.mcp.insert(name.to_string(), record);
                 continue;
             }
         }
 
         // C3. In step: every list gets the store's version or loses the
         // window's copy; a version the window never saw there is asked about.
-        let mut diverged: Vec<(String, McpEntry)> = Vec::new();
+        let mut diverged: Vec<(&str, &McpEntry, String)> = Vec::new();
         for list in &view.lists {
-            let held = list.servers.get(&name);
-            let theirs = held.map(|held| held.def.fingerprint());
+            let held = list.servers.get(name);
             if !list.writable {
-                if theirs.as_ref() == Some(&fingerprint) {
+                if let Some(held) = held
+                    && held.def.fingerprint() == fingerprint
+                    && record.seen.get(&list.agent) != Some(&fingerprint)
+                {
                     record.seen.insert(list.agent.clone(), fingerprint.clone());
                 }
                 continue;
             }
             if wanted(list, &record, &entry) {
-                match (held, theirs) {
-                    (None, _) => steps.push(McpStep::Push {
+                match held {
+                    None => steps.push(McpStep::Push {
                         agent: list.agent.clone(),
-                        name: name.clone(),
-                        entry: entry.clone(),
+                        name: name.to_string(),
+                        entry: entry.as_ref().clone(),
                     }),
-                    (Some(_), Some(theirs)) if theirs == fingerprint => {
-                        record.seen.insert(list.agent.clone(), fingerprint.clone());
+                    Some(held) => {
+                        let theirs = held.def.fingerprint();
+                        if theirs == fingerprint {
+                            if record.seen.get(&list.agent) != Some(&theirs) {
+                                record.seen.insert(list.agent.clone(), theirs);
+                            }
+                        } else if record.seen.get(&list.agent) == Some(&theirs) {
+                            steps.push(McpStep::Push {
+                                agent: list.agent.clone(),
+                                name: name.to_string(),
+                                entry: entry.as_ref().clone(),
+                            });
+                        } else {
+                            diverged.push((list.agent.as_str(), held, theirs));
+                        }
                     }
-                    (Some(_), Some(theirs)) if record.seen.get(&list.agent) == Some(&theirs) => {
-                        steps.push(McpStep::Push {
-                            agent: list.agent.clone(),
-                            name: name.clone(),
-                            entry: entry.clone(),
-                        });
-                    }
-                    (Some(held), _) => diverged.push((list.agent.clone(), held.clone())),
                 }
-            } else if let (Some(_), Some(theirs)) = (held, theirs)
-                && (theirs == fingerprint || record.seen.get(&list.agent) == Some(&theirs))
-                && (record.own.as_deref() != Some(list.agent.as_str()) || record.shared)
-            {
-                steps.push(McpStep::Pull {
-                    agent: list.agent.clone(),
-                    name: name.clone(),
-                });
+            } else if let Some(held) = held {
+                let theirs = held.def.fingerprint();
+                if (theirs == fingerprint || record.seen.get(&list.agent) == Some(&theirs))
+                    && (record.own.as_deref() != Some(list.agent.as_str()) || record.shared)
+                {
+                    steps.push(McpStep::Pull {
+                        agent: list.agent.clone(),
+                        name: name.to_string(),
+                    });
+                }
             }
         }
         if !diverged.is_empty() {
-            let mut asked = vec![candidate(vec!["store".to_string()], &entry.def)];
-            for (agent, held) in &diverged {
-                let theirs = held.def.fingerprint();
-                match asked.iter_mut().find(|known| known.fingerprint == theirs) {
-                    Some(known) => known.agents.push(agent.clone()),
-                    None => asked.push(candidate(vec![agent.clone()], &held.def)),
+            let mut asked = vec![candidate(["store"], &entry.def)];
+            for (agent, held, theirs) in &diverged {
+                match asked.iter_mut().find(|known| known.fingerprint == *theirs) {
+                    Some(known) => known.agents.push((*agent).to_string()),
+                    None => asked.push(candidate([*agent], &held.def)),
                 }
             }
             record.pick = asked;
-            notes.push(Note::Asked { name: name.clone() });
+            notes.push(Note::Asked {
+                name: name.to_string(),
+            });
         }
-        next.mcp.insert(name, record);
+        next.mcp.insert(name.to_string(), record);
     }
     // A reset list written back says so once: the person who removed every
     // server there on purpose sees why they came back (the review of the
@@ -513,9 +539,11 @@ pub fn plan_mcp(view: &McpView, ledger: &Ledger, now: i64) -> McpPlan {
     for agent in reset {
         if steps
             .iter()
-            .any(|step| matches!(step, McpStep::Push { agent: to, .. } if *to == agent))
+            .any(|step| matches!(step, McpStep::Push { agent: to, .. } if to.as_str() == agent))
         {
-            notes.push(Note::Reset { at: agent });
+            notes.push(Note::Reset {
+                at: agent.to_string(),
+            });
         }
     }
     McpPlan {
@@ -605,10 +633,10 @@ pub fn plan_skills(view: &SkillsView, ledger: &Ledger, now: i64) -> SkillsPlan {
     let mut steps = Vec::new();
     let mut notes = Vec::new();
     // What the store will hold once the steps run: name → digest.
-    let mut holding: BTreeMap<String, String> = view
+    let mut holding: BTreeMap<&str, &str> = view
         .store
         .iter()
-        .map(|(name, folder)| (name.clone(), folder.digest.clone()))
+        .map(|(name, folder)| (name.as_str(), folder.digest.as_str()))
         .collect();
     // The checkout each text the store will hold came from, where one did.
     let mut checkouts: BTreeMap<&str, &Path> = view
@@ -621,15 +649,18 @@ pub fn plan_skills(view: &SkillsView, ledger: &Ledger, now: i64) -> SkillsPlan {
     // remove` — and a copy left elsewhere does not bring it back. The runtime
     // keeps a record only for an import that succeeded, so a record without
     // its folder is a removal, never a failed import.
-    let remembered: Vec<String> = next.skills.keys().cloned().collect();
-    for name in remembered {
-        if !view.store.contains_key(&name) {
-            next.skill_removed(&name, now);
-            notes.push(Note::Removed {
-                name,
-                at: "store".to_string(),
-            });
-        }
+    let removed: Vec<String> = next
+        .skills
+        .keys()
+        .filter(|name| !view.store.contains_key(*name))
+        .cloned()
+        .collect();
+    for name in removed {
+        next.skill_removed(&name, now);
+        notes.push(Note::Removed {
+            name,
+            at: "store".to_string(),
+        });
     }
     // What a removal left behind, taken stock of at the first look after it:
     // every folder still holding the name is a copy left there, not an
@@ -687,8 +718,8 @@ pub fn plan_skills(view: &SkillsView, ledger: &Ledger, now: i64) -> SkillsPlan {
             // a move would read the person's next edit there as a question
             // (the review of 94e1edaf7, P2-1).
             let removable = place.writable && place.sees_store && !folder.shared;
-            match holding.get(name).cloned() {
-                Some(digest) if digest == folder.digest => {
+            match holding.get(name.as_str()).copied() {
+                Some(digest) if digest == folder.digest.as_str() => {
                     if removable {
                         steps.push(SkillStep::Trash {
                             agent: place.agent.clone(),
@@ -706,9 +737,11 @@ pub fn plan_skills(view: &SkillsView, ledger: &Ledger, now: i64) -> SkillsPlan {
                         // person's own Claude is not where the store's came
                         // from (the second review of t-98860, P3-2).
                         if folder.shared && !folder.ours && record.copied_from.is_none() {
-                            record.copied_from = Some(source.clone().into_owned());
-                        }
-                        if record.copied_from.as_deref() == Some(&*source) {
+                            record.copied_from = Some(source.into_owned());
+                            record.source_digest = Some(folder.digest.clone());
+                        } else if record.copied_from.as_deref() == Some(source.as_ref())
+                            && record.source_digest.as_deref() != Some(folder.digest.as_str())
+                        {
                             record.source_digest = Some(folder.digest.clone());
                         }
                     }
@@ -726,7 +759,7 @@ pub fn plan_skills(view: &SkillsView, ledger: &Ledger, now: i64) -> SkillsPlan {
                         }
                         continue;
                     }
-                    let source = folder.path.to_string_lossy().into_owned();
+                    let source = folder.path.to_string_lossy();
                     let record = next.skills.entry(name.clone()).or_default();
                     if record.kept_over.contains(&folder.digest) {
                         continue;
@@ -734,7 +767,7 @@ pub fn plan_skills(view: &SkillsView, ledger: &Ledger, now: i64) -> SkillsPlan {
                     // The folder the store's copy came from, unchanged since:
                     // the store moved on (the person edited it there), and
                     // the folder it left behind is no question.
-                    if record.copied_from.as_deref() == Some(source.as_str())
+                    if record.copied_from.as_deref() == Some(source.as_ref())
                         && record.source_digest.as_deref() == Some(folder.digest.as_str())
                     {
                         continue;
@@ -744,8 +777,8 @@ pub fn plan_skills(view: &SkillsView, ledger: &Ledger, now: i64) -> SkillsPlan {
                     // holds the folder's digest of then. Only then may a
                     // changed folder be copied over it; a store the person
                     // edited meanwhile is asked about instead.
-                    let followed = record.copied_from.as_deref() == Some(source.as_str())
-                        && record.source_digest.as_deref() == Some(digest.as_str())
+                    let followed = record.copied_from.as_deref() == Some(source.as_ref())
+                        && record.source_digest.as_deref() == Some(digest)
                         && record.source_digest.as_deref() != Some(folder.digest.as_str());
                     if followed {
                         steps.push(SkillStep::Copy {
@@ -755,7 +788,7 @@ pub fn plan_skills(view: &SkillsView, ledger: &Ledger, now: i64) -> SkillsPlan {
                         });
                         record.digest.clone_from(&folder.digest);
                         record.source_digest = Some(folder.digest.clone());
-                        holding.insert(name.clone(), folder.digest.clone());
+                        holding.insert(name.as_str(), folder.digest.as_str());
                         take_checkout(&mut checkouts, folder);
                         notes.push(Note::Edited {
                             name: name.clone(),
@@ -770,12 +803,18 @@ pub fn plan_skills(view: &SkillsView, ledger: &Ledger, now: i64) -> SkillsPlan {
                         // package that ships a Claude Code text and a Codex
                         // text of one skill: each agent keeps the text it
                         // reads, and no one is asked which stays.
-                        record.pick.retain(|known| known.path != source);
-                    } else if !record.pick.iter().any(|known| known.path == source) {
+                        record
+                            .pick
+                            .retain(|known| known.path.as_str() != source.as_ref());
+                    } else if !record
+                        .pick
+                        .iter()
+                        .any(|known| known.path.as_str() == source.as_ref())
+                    {
                         let was_asked = !record.pick.is_empty();
                         record.pick.push(SkillCandidate {
                             agent: place.agent.clone(),
-                            path: source,
+                            path: source.into_owned(),
                             digest: folder.digest.clone(),
                         });
                         if !was_asked {
@@ -784,7 +823,6 @@ pub fn plan_skills(view: &SkillsView, ledger: &Ledger, now: i64) -> SkillsPlan {
                     }
                 }
                 None => {
-                    let source = folder.path.to_string_lossy().into_owned();
                     if removable {
                         steps.push(SkillStep::Move {
                             agent: place.agent.clone(),
@@ -804,13 +842,14 @@ pub fn plan_skills(view: &SkillsView, ledger: &Ledger, now: i64) -> SkillsPlan {
                             origin: place.agent.clone(),
                             at_ms: now,
                             digest: folder.digest.clone(),
-                            copied_from: (!removable).then(|| source.clone()),
+                            copied_from: (!removable)
+                                .then(|| folder.path.to_string_lossy().into_owned()),
                             source_digest: (!removable).then(|| folder.digest.clone()),
                             pick: Vec::new(),
                             kept_over: Vec::new(),
                         },
                     );
-                    holding.insert(name.clone(), folder.digest.clone());
+                    holding.insert(name.as_str(), folder.digest.as_str());
                     take_checkout(&mut checkouts, folder);
                     notes.push(Note::TakenIn {
                         name: name.clone(),
@@ -824,24 +863,32 @@ pub fn plan_skills(view: &SkillsView, ledger: &Ledger, now: i64) -> SkillsPlan {
     // The store's own skills are remembered, so one removed from it is not
     // taken back in from a copy left elsewhere.
     for (name, folder) in &view.store {
-        let record = next
-            .skills
-            .entry(name.clone())
-            .or_insert_with(|| SkillRecord {
-                origin: "store".to_string(),
-                at_ms: now,
-                ..SkillRecord::default()
-            });
-        if !steps
+        let copied = steps
             .iter()
-            .any(|step| matches!(step, SkillStep::Copy { name: copied, .. } if copied == name))
-        {
-            record.digest.clone_from(&folder.digest);
+            .any(|step| matches!(step, SkillStep::Copy { name: copied, .. } if copied == name));
+        if let Some(record) = next.skills.get_mut(name.as_str()) {
+            if !copied {
+                record.digest.clone_from(&folder.digest);
+            }
+            // A question about a skill whose versions are all one again is gone.
+            record
+                .pick
+                .retain(|candidate| candidate.digest != folder.digest);
+        } else {
+            next.skills.insert(
+                name.clone(),
+                SkillRecord {
+                    origin: "store".to_string(),
+                    at_ms: now,
+                    digest: if copied {
+                        String::new()
+                    } else {
+                        folder.digest.clone()
+                    },
+                    ..SkillRecord::default()
+                },
+            );
         }
-        // A question about a skill whose versions are all one again is gone.
-        record
-            .pick
-            .retain(|candidate| candidate.digest != folder.digest);
     }
     SkillsPlan {
         steps,

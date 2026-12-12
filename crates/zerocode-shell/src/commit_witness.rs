@@ -644,21 +644,21 @@ fn reverts_held_by(
 fn change_kept(vcs: &dyn Vcs, repo: &Path, commit: &str) -> Option<Change> {
     let cache = || {
         static KEPT: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<String, Change>>,
+            std::sync::Mutex<zerocode_core::bounded_map::BoundedMap<String, Change>>,
         > = std::sync::OnceLock::new();
-        KEPT.get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        KEPT.get_or_init(|| {
+            std::sync::Mutex::new(zerocode_core::bounded_map::BoundedMap::new(
+                CHANGE_KEYS_KEPT,
+            ))
+        })
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     if let Some(change) = cache().get(commit) {
         return Some(change.clone());
     }
     let change = change_of(vcs, repo, commit)?;
-    let mut kept = cache();
-    if kept.len() >= CHANGE_KEYS_KEPT {
-        kept.clear();
-    }
-    kept.insert(commit.to_string(), change.clone());
+    cache().insert(commit.to_string(), change.clone());
     Some(change)
 }
 
@@ -668,8 +668,9 @@ pub(crate) fn change_key_kept(vcs: &dyn Vcs, repo: &Path, commit: &str) -> Optio
     change_kept(vcs, repo, commit).map(|change| change.key)
 }
 
-/// How many changes a window keeps before it starts again: every unlanded commit of every
-/// checkout it lists and every range it proves, many times over (178 unlanded on 11-20).
+/// How many changes a window keeps before evicting the oldest entries FIFO: every unlanded
+/// commit of every checkout it lists and every range it proves, many times over (178 unlanded on
+/// 11-20).
 const CHANGE_KEYS_KEPT: usize = 8_192;
 
 /// The commit `name` names in `repo`, in full: `Some(None)` when git knows no such commit, and
