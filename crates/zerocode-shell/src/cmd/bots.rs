@@ -4428,6 +4428,7 @@ fn execute_bot_turn_for_spec(
                         if current_selected.as_deref() == Some(backup.as_str()) {
                             effective_bot.binding.account_id = Some(backup);
                         } else if crate::account_switch::failover_for_bot(
+                            app,
                             state,
                             effective_bot.binding.provider,
                             &backup,
@@ -4465,6 +4466,7 @@ fn execute_bot_turn_for_spec(
                     // bot's failover backups: try returning selection to the primary, or
                     // keep using the currently selected backup if an IDE worker holds it.
                     if crate::account_switch::failover_for_bot(
+                        app,
                         state,
                         effective_bot.binding.provider,
                         bound,
@@ -4532,6 +4534,7 @@ fn execute_bot_turn_for_spec(
                     break;
                 };
                 if crate::account_switch::failover_for_bot(
+                    app,
                     state,
                     effective_bot.binding.provider,
                     &next_backup,

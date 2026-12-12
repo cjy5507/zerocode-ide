@@ -4174,4 +4174,120 @@ mod tests {
         assert_eq!(ok_plans[0].active.as_deref(), Some("c2"));
         assert!(errs[0].contains("변경"));
     }
+
+    #[test]
+    fn bot_codex_failover_preserves_manual_pick_and_cooldown_and_invalidates_gauge() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        seed_codex_accounts(
+            config.path(),
+            vec![
+                codex_account(local.path(), "c1", "first@example.com", "acct-1", true),
+                codex_account(local.path(), "c2", "second@example.com", "acct-2", true),
+                codex_account(local.path(), "c3", "third@example.com", "acct-3", false),
+            ],
+            Some("c1"),
+        );
+        codex_accounts::materialize(config.path(), local.path()).expect("materialize c1");
+
+        let pick = crate::account_switch::PersonPick {
+            account: "c1".to_string(),
+            at_ms: now - 5_000,
+        };
+        remember_codex_pick(local.path(), Some(&pick));
+        record_codex_last_switch(config.path(), now - 10_000, "c1".to_string());
+        std::fs::write(codex_usage_file(local.path()), "{}").expect("write stale gauge");
+
+        let bot_select = |to: &str| {
+            // `select_codex_for_bot` takes `try_lock_codex_switch_line()`, so retry
+            // after waiting if a parallel test holds the global Codex switch line.
+            for _ in 0..100 {
+                match crate::account_switch::select_codex_for_bot(config.path(), local.path(), to) {
+                    Err(err) if err == "account_switch_in_flight" => {
+                        drop(lock_codex_switch_line());
+                        std::thread::yield_now();
+                    }
+                    other => return other,
+                }
+            }
+            crate::account_switch::select_codex_for_bot(config.path(), local.path(), to)
+        };
+
+        // Failure leaves the previous gauge, manual pick, cooldown, and selection intact.
+        assert!(bot_select("c3").is_err());
+        assert_eq!(
+            codex_accounts::read_store(config.path())
+                .selection
+                .active
+                .as_deref(),
+            Some("c1")
+        );
+        assert!(codex_usage_file(local.path()).exists());
+        assert_eq!(codex_person_pick(local.path()).as_ref(), Some(&pick));
+        assert_eq!(
+            codex_last_switch(config.path()),
+            Some((now - 10_000, "c1".to_string()))
+        );
+        assert!(!codex_switch_failure_active(config.path(), "c3", now));
+
+        // Success moves to backup, clears the stale gauge, and preserves pick and cooldown.
+        bot_select("c2").expect("bot failover to c2");
+        assert_eq!(
+            codex_accounts::read_store(config.path())
+                .selection
+                .active
+                .as_deref(),
+            Some("c2")
+        );
+        assert!(!codex_usage_file(local.path()).exists());
+        assert_eq!(codex_person_pick(local.path()).as_ref(), Some(&pick));
+        assert_eq!(
+            codex_last_switch(config.path()),
+            Some((now - 10_000, "c1".to_string()))
+        );
+        assert!(
+            compute_codex_plan(config.path(), local.path(), AutoSwitchMode::Auto, now)
+                .picked_at_ms
+                .is_none()
+        );
+
+        // Returning to the manual account invalidates the backup gauge and restores pick policy.
+        std::fs::write(codex_usage_file(local.path()), "{}").expect("write backup gauge");
+        bot_select("c1").expect("bot return to c1");
+        assert_eq!(
+            codex_accounts::read_store(config.path())
+                .selection
+                .active
+                .as_deref(),
+            Some("c1")
+        );
+        assert!(!codex_usage_file(local.path()).exists());
+        assert_eq!(codex_person_pick(local.path()).as_ref(), Some(&pick));
+        assert_eq!(
+            codex_last_switch(config.path()),
+            Some((now - 10_000, "c1".to_string()))
+        );
+
+        let after_cooldown = now + CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms;
+        land_codex_account_usage(
+            local.path(),
+            "c1",
+            &codex_snapshot("c1", 95, 20, after_cooldown),
+        );
+        land_codex_account_usage(
+            local.path(),
+            "c2",
+            &codex_snapshot("c2", 10, 10, after_cooldown),
+        );
+        let (plan, switched) = evaluate_codex_autoswitch(
+            config.path(),
+            local.path(),
+            AutoSwitchMode::Auto,
+            after_cooldown,
+        );
+        assert!(!switched);
+        assert_eq!(plan.picked_at_ms, Some(pick.at_ms));
+        assert_eq!(plan.decision, Decision::Stay { why: "picked" });
+    }
 }

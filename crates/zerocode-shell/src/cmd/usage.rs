@@ -910,7 +910,11 @@ pub(crate) async fn relogin_codex_account(
 /// A pane that is already running was handed its account through `CODEX_HOME`
 /// at launch, and nobody can change a running child's environment from
 /// outside — so the new account is pushed to it over its channel.
-fn codex_account_switched(app: &AppHandle, state: &AppState, target_account: Option<&str>) {
+pub(crate) fn codex_account_switched(
+    app: &AppHandle,
+    state: &AppState,
+    target_account: Option<&str>,
+) {
     readiness_runtime::login_moved(Provider::OpenAi);
     announce_account_switch(state, Provider::OpenAi);
     let app_bg = app.clone();

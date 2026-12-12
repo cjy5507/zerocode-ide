@@ -432,11 +432,12 @@ pub(crate) fn blocked_ide_worker_accounts(
 /// also under the Codex switch line, see `select_codex_for_bot`), refusing if
 /// an active IDE worker for that provider holds the home.
 pub(crate) fn failover_for_bot(
+    app: &AppHandle,
     state: &AppState,
     provider: zerocode_core::bots::BotProvider,
     to_account: &str,
 ) -> Result<(), String> {
-    let _line = match SWITCH_LINE.try_lock() {
+    let line = match SWITCH_LINE.try_lock() {
         Ok(line) => line,
         Err(std::sync::TryLockError::Poisoned(line)) => line.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -475,7 +476,8 @@ pub(crate) fn failover_for_bot(
                 state.local_data_root(),
                 "bots: rotated codex account for bot failover",
             );
-            announce_account_switch(state, zerocode_core::account::Provider::OpenAi);
+            drop(line);
+            crate::cmd::usage::codex_account_switched(app, state, Some(to_account));
             Ok(())
         }
         _ => Err("backup_accounts_unsupported_for_provider".to_string()),
@@ -489,14 +491,16 @@ pub(crate) fn failover_for_bot(
 /// standing in it too keeps their read-back and write from interleaving with
 /// this one. A `try_lock`, as everywhere on this road: a switch in flight
 /// refuses rather than waits.
-fn select_codex_for_bot(
+pub(crate) fn select_codex_for_bot(
     config_root: &Path,
     local_data_root: &Path,
     to_account: &str,
 ) -> Result<(), String> {
     let _codex_line = crate::usage_runtime::try_lock_codex_switch_line()
         .ok_or_else(|| "account_switch_in_flight".to_string())?;
-    codex_accounts::select_account(config_root, local_data_root, Some(to_account)).map(|_| ())
+    codex_accounts::select_account(config_root, local_data_root, Some(to_account))?;
+    crate::usage_runtime::clear_codex_usage_cache(local_data_root);
+    Ok(())
 }
 
 /// The conversation a Claude pane is in and what it runs right now, read
