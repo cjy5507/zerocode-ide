@@ -5085,7 +5085,7 @@ fn send_message_turn(
             image_paths,
             force_reanchor: force_reanchor.unwrap_or(false),
             relay,
-            queued: false,
+            queued_human_seq: None,
             discussion,
             room_discusses: discusses,
         },
@@ -5169,7 +5169,7 @@ struct HumanMessageTurn<'a> {
     image_paths: Vec<PathBuf>,
     force_reanchor: bool,
     relay: HumanRelayAdmission,
-    queued: bool,
+    queued_human_seq: Option<&'a mut Option<u64>>,
     discussion: Option<DiscussionRun>,
     room_discusses: bool,
 }
@@ -6102,7 +6102,7 @@ fn run_human_message_turn(
         image_paths,
         force_reanchor,
         relay,
-        queued,
+        queued_human_seq,
         discussion,
         room_discusses,
     } = turn;
@@ -6138,7 +6138,8 @@ fn run_human_message_turn(
         attachments: (!attachment_metas.is_empty()).then_some(attachment_metas),
     };
     append_channel_message(state.config_root(), &human_msg)?;
-    if queued {
+    if let Some(saved_seq) = queued_human_seq {
+        *saved_seq = Some(human_msg.seq);
         emit_bots_delta(
             app,
             state,
@@ -7063,6 +7064,7 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
         None,
     );
     let discussion = discussion.filter(|run| run.members.first() == Some(&bot.id));
+    let mut saved_human_seq = None;
     let turn = run_human_message_turn(
         app,
         state,
@@ -7076,7 +7078,7 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
             image_paths: Vec::new(),
             force_reanchor: item.force_reanchor,
             relay,
-            queued: true,
+            queued_human_seq: Some(&mut saved_human_seq),
             discussion,
             room_discusses: discusses,
         },
@@ -7094,7 +7096,7 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
             sender_id: bot_id.to_string(),
             kind,
             text,
-            reply_to_seq: None,
+            reply_to_seq: saved_human_seq,
             created_at_ms: now_ms,
             metrics: None,
             attachments: None,

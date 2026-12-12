@@ -11975,6 +11975,8 @@ function setWorktreeForm(on) {
  * advanced fold survive, because they are the answers somebody gives once for
  * a run of workspaces. */
 function clearWorktreeFormName() {
+  if (worktreeSeedTimer !== null) clearTimeout(worktreeSeedTimer);
+  worktreeSeedTimer = null;
   wtSpec.value = "";
   fitWorktreeSpec();
   el("wt-name-text").value = "";
@@ -12783,6 +12785,7 @@ function scheduleWorktreeSeed() {
 }
 
 async function readWorktreeSeed() {
+  const generation = worktreeFormGeneration;
   const text = wtSpec.value.trim();
   if (!text) {
     worktreeSeed = null;
@@ -12804,6 +12807,13 @@ async function readWorktreeSeed() {
   } catch {
     // A classification this window could not fetch is not a reason to stop
     // somebody naming a workspace. The badge simply says nothing.
+    return;
+  }
+  if (
+    generation !== worktreeFormGeneration
+    || wtNewScrim.hidden
+    || wtSpec.value.trim() !== text
+  ) {
     return;
   }
   worktreeSeed = report;
@@ -14256,6 +14266,7 @@ listen("bots:handoff-task", async (event) => {
       }
       return;
     }
+    clearWorktreeFormName();
     setWorktreeTab("smart");
   } else {
     setWorktreeForm(true);

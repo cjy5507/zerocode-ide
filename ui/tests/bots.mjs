@@ -6121,6 +6121,119 @@ async function checkBots210Fixes(page, baseUrl) {
     await frames();
     expect((await usageCount()) - baseCount === 5, `delta-only routine_completed must refresh usage once (total +5), got ${(await usageCount()) - baseCount}`);
   });
+
+  await stageB2Case(page, baseUrl, "210: queued turn failure preserves reply_to_seq across completion, later send, reselect, reload and missing-seq guard", async () => {
+    const composer = page.locator("#composer-input");
+    const send = page.locator("#btn-send");
+    const strip = page.locator("#failed-turn-strip");
+    await page.evaluate(() => sessionStorage.removeItem("bots_v3_channel_messages"));
+    try {
+      await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+      await page.evaluate(() => {
+        const now = Date.now();
+        const queuedHuman = {
+          seq: 910,
+          channel_id: "ch-main",
+          sender_id: "person",
+          kind: "human",
+          text: "대기열 실패 질문",
+          reply_to_seq: null,
+          created_at_ms: now,
+        };
+        const queuedFail = {
+          seq: 911,
+          channel_id: "ch-main",
+          sender_id: "bot-research",
+          kind: "turn_failed",
+          text: "execution_failed",
+          reply_to_seq: 910,
+          created_at_ms: now + 1,
+        };
+        const missingSeqFail = {
+          seq: 912,
+          channel_id: "ch-main",
+          sender_id: "bot-research",
+          kind: "turn_failed",
+          text: "execution_failed",
+          reply_to_seq: null,
+          created_at_ms: now + 2,
+        };
+        window.__TEST_STATE__.deltaListener?.({
+          kind: "queued_turn_started",
+          bot_id: "bot-research",
+          channel_id: "ch-main",
+          mood: "working",
+          message: queuedHuman,
+        });
+        window.__TEST_STATE__.deltaListener?.({
+          kind: "turn_failed",
+          bot_id: "bot-research",
+          channel_id: "ch-main",
+          mood: "failed",
+          error_kind: "execution_failed",
+          trigger_seq: 910,
+        });
+        window.__TEST_STATE__.deltaListener?.({
+          kind: "turn_completed",
+          bot_id: "bot-research",
+          channel_id: "ch-main",
+          mood: "failed",
+          message: queuedFail,
+        });
+        window.__TEST_STATE__.deltaListener?.({
+          kind: "turn_completed",
+          bot_id: "bot-research",
+          channel_id: "ch-main",
+          mood: "failed",
+          message: missingSeqFail,
+        });
+        (window.__TEST_STATE__.channelMessages["ch-main"] ??= []).push(queuedHuman, queuedFail, missingSeqFail);
+      });
+
+      await page.locator('#transcript-items .bots-msg[data-seq="911"]').waitFor({ state: "visible" });
+      await page.locator('#transcript-items .bots-msg[data-seq="912"]').waitFor({ state: "visible" });
+      await strip.waitFor({ state: "hidden" });
+
+      const queuedRetryBtn = page.locator('#transcript-items .bots-msg[data-seq="911"] button:has-text("다시 시도")');
+      const missingSeqRetryBtn = page.locator('#transcript-items .bots-msg[data-seq="912"] button:has-text("다시 시도")');
+      expect(await queuedRetryBtn.count() === 1 && await queuedRetryBtn.isEnabled(), "queued failure record with reply_to_seq must offer Retry after turn_completed");
+      expect(await missingSeqRetryBtn.count() === 0, "failure record without reply_to_seq must not infer latest human message");
+
+      // Send a later human message so seq > 910 exists in the room, then persist transcript across reselect + reload
+      await composer.fill("나중 일반 질문");
+      await send.click();
+      await page.locator("#btn-send:not([disabled])").waitFor();
+      await frames();
+      await page.evaluate(() => {
+        sessionStorage.setItem("bots_v3_channel_messages", JSON.stringify(window.__TEST_STATE__.channelMessages));
+      });
+
+      // Reselect another room and return
+      await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+      await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor({ state: "visible" });
+      await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').click();
+      await page.locator('#transcript-items .bots-msg[data-seq="911"]').waitFor({ state: "visible" });
+      expect(await missingSeqRetryBtn.count() === 0, "after room reselect, missing-seq row must still omit Retry");
+
+      // Reload window and verify persisted transcript still targets exact seq 910
+      await page.reload({ waitUntil: "networkidle" });
+      await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
+      await page.locator('#transcript-items .bots-msg[data-seq="911"]').waitFor({ state: "visible" });
+      expect(await missingSeqRetryBtn.count() === 0, "after reload, missing-seq row must still omit Retry");
+      await queuedRetryBtn.click();
+      await page.waitForFunction(() => (window.__TEST_STATE__.retryCalls?.length || 0) === 1);
+      const retryCall = await page.evaluate(() => window.__TEST_STATE__.retryCalls.at(-1));
+      expect(
+        retryCall?.hand === "person"
+          && retryCall?.channel_id === "ch-main"
+          && retryCall?.bot_id === "bot-research"
+          && retryCall?.trigger_seq === 910,
+        `reloaded queued failure retry must target exact saved human seq 910, got ${JSON.stringify(retryCall)}`,
+      );
+    } finally {
+      await page.evaluate(() => sessionStorage.removeItem("bots_v3_channel_messages"));
+    }
+  }, "&v3-phase1");
 }
 
 async function main() {
@@ -6513,7 +6626,11 @@ async function main() {
           created_at_ms: at + 40_000,
         },
       ];
-      state.channelMessages = {
+      const persistedChannels = JSON.parse(sessionStorage.getItem("bots_v3_channel_messages") || "null");
+      if (persistedChannels?.["ch-main"]) {
+        state.bootstrap.recent_page.messages = persistedChannels["ch-main"];
+      }
+      state.channelMessages = persistedChannels ?? {
         "ch-main": structuredClone(state.bootstrap.recent_page.messages),
         "ch-design": [
           {
@@ -8660,6 +8777,227 @@ async function main() {
     await idePage.click("#ask-yes");
     await idePage.locator("#ask-scrim").waitFor({ state: "hidden", timeout: slow(1500) });
     expect(await idePage.locator("#wt-new-scrim").isHidden(), "stale IDE confirm after closing worktree form must never reopen it");
+
+    // Resolved Jira draft: decline preserves draft/Jira/selection; approved handoff clears derived name & Jira link/context and submits clean spec; delayed work_item_seed is dropped
+    await idePage.evaluate(async () => {
+      window.__JIRA_STATUS__ = {
+        connected: true,
+        sites: [{ id: "site-ex", site_url: "https://jira.example.com", email: "dev@example.com" }],
+        credential_error: null,
+      };
+      await refreshJiraStatus();
+      window.__SEED_PROMISES__ = [];
+      window.__ANSWER__.work_item_seed = (args) => {
+        const text = (args.text ?? "").trim();
+        if (text === "https://jira.example.com/browse/OPS-42") {
+          return {
+            item: { kind: "jira", number: 42, key: "OPS-42", repo: null },
+            label: "Jira OPS-42",
+            display_name: "Fix OPS-42",
+            seed_name: "fix-ops-42",
+            apply_auto_name: (args.current ?? "") === "" || (args.current ?? "") === (args.lastAuto ?? null),
+            fallback: "quartz",
+          };
+        }
+        if (text === "https://jira.example.com/browse/OPS-99") {
+          return new Promise((resolve) => {
+            window.__SEED_PROMISES__.push(() => resolve({
+              item: { kind: "jira", number: 99, key: "OPS-99", repo: null },
+              label: "Jira OPS-99",
+              display_name: "Fix OPS-99",
+              seed_name: "fix-ops-99",
+              apply_auto_name: (args.current ?? "") === "" || (args.current ?? "") === (args.lastAuto ?? null),
+              fallback: "quartz",
+            }));
+          });
+        }
+        return { item: null, label: "", display_name: text, seed_name: "", apply_auto_name: false, fallback: "quartz" };
+      };
+      window.__ANSWER__.jira_agent_context = (args) => ({
+        title: `Issue ${args.key}`,
+        status: "In Progress",
+        comment_count: 1,
+        prompt: `OLD_JIRA_CONTEXT_${args.key}`,
+        orchestration_prompt: `OLD_JIRA_ORCH_${args.key}`,
+      });
+      window.__ANSWER__.jira_issue_options = () => ({ transitions: [] });
+      window.__CREATED_JOBS__ = [];
+      window.__LINK_JIRA_CALLS__ = [];
+      window.__ANSWER__.create_worktree = (args) => {
+        window.__CREATED_JOBS__.push(args);
+        return Promise.resolve({
+          path: "/tmp/zerocode-window-test/.worktrees/handoff-clean",
+          branch: "handoff-clean",
+          is_main: false,
+          is_folder: false,
+          prunable: false,
+          active: false,
+          setup: { kind: "nothing" },
+        });
+      };
+      window.__ANSWER__.link_jira_worktree = (args) => {
+        window.__LINK_JIRA_CALLS__.push(args);
+        return null;
+      };
+      setWorktreeForm(true);
+      const agentPicker = document.getElementById("wt-agent");
+      agentPicker.value = "codex";
+      agentPicker.dispatchEvent(new Event("change"));
+      const spec = document.getElementById("wt-spec");
+      spec.value = "https://jira.example.com/browse/OPS-42";
+      spec.dispatchEvent(new Event("input"));
+    });
+    await idePage.locator("#wt-jira-link").waitFor({ state: "visible", timeout: slow(2000) });
+    await idePage.waitForFunction(() => document.getElementById("wt-jira-context-preview")?.textContent.includes("OLD_JIRA_CONTEXT_OPS-42"));
+
+    // Decline with resolved Jira preserves text, selection, derived name and Jira link
+    await idePage.evaluate(() => {
+      const spec = document.getElementById("wt-spec");
+      spec.focus();
+      spec.setSelectionRange(0, 5);
+      for (const listener of window.__LISTENERS__["bots:handoff-task"] ?? []) {
+        listener({
+          event: "bots:handoff-task",
+          payload: { channel_id: "ch-main", source_seq: 10, title: "거절될 안건", spec: "## Goal\n유지 확인" },
+        });
+      }
+    });
+    await idePage.locator("#ask-scrim").waitFor({ state: "visible", timeout: slow(1500) });
+    await idePage.click("#ask-no");
+    await idePage.locator("#ask-scrim").waitFor({ state: "hidden", timeout: slow(1500) });
+    const afterDeclineJira = await idePage.evaluate(() => {
+      const spec = document.getElementById("wt-spec");
+      return {
+        spec: spec.value,
+        selStart: spec.selectionStart,
+        selEnd: spec.selectionEnd,
+        nameText: document.getElementById("wt-name-text").value,
+        jiraHidden: document.getElementById("wt-jira-link").hidden,
+        agent: document.getElementById("wt-agent").value,
+      };
+    });
+    expect(
+      afterDeclineJira.spec === "https://jira.example.com/browse/OPS-42"
+        && afterDeclineJira.selStart === 0
+        && afterDeclineJira.selEnd === 5
+        && afterDeclineJira.nameText === "Fix OPS-42"
+        && !afterDeclineJira.jiraHidden
+        && afterDeclineJira.agent === "codex",
+      `declining handoff over resolved Jira must keep draft, selection, Jira link and agent: ${JSON.stringify(afterDeclineJira)}`,
+    );
+
+    // Confirm over resolved Jira clears stale derived name and Jira link/context, keeps agent, and submits clean spec
+    await idePage.evaluate(() => {
+      for (const listener of window.__LISTENERS__["bots:handoff-task"] ?? []) {
+        listener({
+          event: "bots:handoff-task",
+          payload: { channel_id: "ch-main", source_seq: 11, title: "두 번째 안건", spec: "## Goal\n새 명세" },
+        });
+      }
+    });
+    await idePage.locator("#ask-scrim").waitFor({ state: "visible", timeout: slow(1500) });
+    await idePage.click("#ask-yes");
+    await idePage.locator("#ask-scrim").waitFor({ state: "hidden", timeout: slow(1500) });
+    const afterAcceptJira = await idePage.evaluate(() => ({
+      spec: document.getElementById("wt-spec").value,
+      nameText: document.getElementById("wt-name-text").value,
+      jiraHidden: document.getElementById("wt-jira-link").hidden,
+      seedHidden: document.getElementById("wt-seed").hidden,
+      agent: document.getElementById("wt-agent").value,
+    }));
+    expect(
+      afterAcceptJira.spec === "두 번째 안건\n## Goal\n새 명세"
+        && afterAcceptJira.nameText === ""
+        && afterAcceptJira.jiraHidden
+        && afterAcceptJira.seedHidden
+        && afterAcceptJira.agent === "codex",
+      `confirmed handoff must clear derived name/Jira link while keeping agent: ${JSON.stringify(afterAcceptJira)}`,
+    );
+
+    const launchesBefore1 = await idePage.evaluate(() => window.__LAUNCHES__ ?? 0);
+    await idePage.click("#wt-create");
+    await idePage.locator("#wt-new-scrim").waitFor({ state: "hidden", timeout: slow(2000) });
+    await idePage.waitForFunction((n) => (window.__LAUNCHES__ ?? 0) === n + 1, launchesBefore1);
+    const submit1 = await idePage.evaluate(() => ({
+      created: window.__CREATED_JOBS__.at(-1),
+      linkCalls: window.__LINK_JIRA_CALLS__.length,
+      launched: window.__LAUNCHED__,
+    }));
+    expect(
+      submit1.created?.spec === "두 번째 안건\n## Goal\n새 명세"
+        && submit1.linkCalls === 0
+        && submit1.launched?.agent === "codex"
+        && submit1.launched?.prompt === "",
+      `submission after approved handoff must carry no old derived name, Jira link, or Jira context: ${JSON.stringify(submit1)}`,
+    );
+
+    // Delayed work_item_seed result arriving after approved handoff must be ignored
+    await idePage.evaluate(() => {
+      setWorktreeForm(true);
+      const agentPicker = document.getElementById("wt-agent");
+      agentPicker.value = "codex";
+      agentPicker.dispatchEvent(new Event("change"));
+      const spec = document.getElementById("wt-spec");
+      spec.value = "https://jira.example.com/browse/OPS-99";
+      spec.dispatchEvent(new Event("input"));
+    });
+    await idePage.waitForFunction(() => (window.__SEED_PROMISES__?.length || 0) === 1, null, { timeout: slow(1500) });
+    await idePage.evaluate(() => {
+      for (const listener of window.__LISTENERS__["bots:handoff-task"] ?? []) {
+        listener({
+          event: "bots:handoff-task",
+          payload: { channel_id: "ch-main", source_seq: 12, title: "지연 차단 안건", spec: "## Goal\n늦은 응답 무시" },
+        });
+      }
+    });
+    await idePage.locator("#ask-scrim").waitFor({ state: "visible", timeout: slow(1500) });
+    await idePage.click("#ask-yes");
+    await idePage.locator("#ask-scrim").waitFor({ state: "hidden", timeout: slow(1500) });
+    await idePage.evaluate(async () => {
+      window.__SEED_PROMISES__.shift()?.();
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    const afterDelayedSeed = await idePage.evaluate(() => ({
+      spec: document.getElementById("wt-spec").value,
+      nameText: document.getElementById("wt-name-text").value,
+      jiraHidden: document.getElementById("wt-jira-link").hidden,
+      seedHidden: document.getElementById("wt-seed").hidden,
+      agent: document.getElementById("wt-agent").value,
+    }));
+    expect(
+      afterDelayedSeed.spec === "지연 차단 안건\n## Goal\n늦은 응답 무시"
+        && afterDelayedSeed.nameText === ""
+        && afterDelayedSeed.jiraHidden
+        && afterDelayedSeed.seedHidden
+        && afterDelayedSeed.agent === "codex",
+      `delayed work_item_seed after approved handoff must be dropped: ${JSON.stringify(afterDelayedSeed)}`,
+    );
+    const launchesBefore2 = await idePage.evaluate(() => window.__LAUNCHES__ ?? 0);
+    await idePage.click("#wt-create");
+    await idePage.locator("#wt-new-scrim").waitFor({ state: "hidden", timeout: slow(2000) });
+    await idePage.waitForFunction((n) => (window.__LAUNCHES__ ?? 0) === n + 1, launchesBefore2);
+    const submit2 = await idePage.evaluate(() => ({
+      created: window.__CREATED_JOBS__.at(-1),
+      linkCalls: window.__LINK_JIRA_CALLS__.length,
+      launched: window.__LAUNCHED__,
+    }));
+    expect(
+      submit2.created?.spec === "지연 차단 안건\n## Goal\n늦은 응답 무시"
+        && submit2.linkCalls === 0
+        && submit2.launched?.agent === "codex"
+        && submit2.launched?.prompt === "",
+      `submission after delayed work_item_seed must carry no stale seed/Jira link/context: ${JSON.stringify(submit2)}`,
+    );
+
+    await idePage.evaluate(async () => {
+      delete window.__ANSWER__.work_item_seed;
+      delete window.__ANSWER__.jira_agent_context;
+      delete window.__ANSWER__.jira_issue_options;
+      delete window.__ANSWER__.link_jira_worktree;
+      delete window.__ANSWER__.create_worktree;
+      window.__JIRA_STATUS__ = { connected: false, sites: [] };
+      await refreshJiraStatus();
+    });
   } catch (err) {
     expect(false, `IDE handoff draft preservation failed: ${err.message}`);
   }
