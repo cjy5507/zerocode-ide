@@ -5094,6 +5094,42 @@ mod question_tests {
         assert!(rows.iter().any(|row| row.contains("esc to cancel")), "{rows:#?}");
     }
 
+    /// A tab row cut short ends in `…`, and that cell is not the tab on
+    /// screen's: the four widths where the row of tabs up to it fits exactly.
+    #[test]
+    fn a_tab_row_cut_short_leaves_the_tab_on_screen_whole() {
+        let three = [("Cache", "Which store?", None), ("Checks", "Which checks?", None), ("Targets", "Which platforms?", None)];
+        let korean = [("캐시", "어느 저장소?", None), ("검사", "어떤 검사?", None)];
+        for (question, tab, width) in [
+            (asked(3, &FOUR, &["Release team"], false), "Owners ✔", 22),
+            (asked(1, &three, &["Unit"], false), "Checks", 16),
+            (asked(1, &korean, &["단위"], false), "검사", 13),
+            (asked(0, &TWO, &["Redis"], false), "Cache", 7),
+        ] {
+            let tabs = plain(&question.lines(width, 40))[2].clone();
+            assert!(tabs.contains(tab), "{tab:?} at {width}: {tabs:?}");
+            assert!(unicode_width::UnicodeWidthStr::width(tabs.as_str()) <= width, "{tabs:?} is wider than {width}");
+        }
+    }
+
+    /// A `Submit` tab with fewer than four rows to spare gives its blank
+    /// rows up before `Submit answers` and `Cancel`, and the help rows stay
+    /// on screen.
+    #[test]
+    fn a_short_submit_tab_gives_up_its_blank_rows_first() {
+        let mut four = asked(3, &FOUR, &["Release team"], false);
+        four.open_review();
+        for (width, height, cancel) in [(30, 10, true), (80, 7, true), (80, 5, false)] {
+            let rows = plain(&four.lines(width, height));
+            assert!(rows.len() <= height, "{width}x{height}: {} rows: {rows:#?}", rows.len());
+            assert!(rows.last().is_some_and(|row| row.contains("esc to cancel")), "{width}x{height}: {rows:#?}");
+            assert!(rows.iter().any(|row| row.trim_end() == "› 1. Submit answers"), "{width}x{height}: {rows:#?}");
+            if cancel {
+                assert!(rows.iter().any(|row| row.trim_end() == "  2. Cancel"), "{width}x{height}: {rows:#?}");
+            }
+        }
+    }
+
     /// A multi-select question's own answer, its input open: the composer
     /// takes what the screen leaves, the `Next` row counted.
     #[test]
