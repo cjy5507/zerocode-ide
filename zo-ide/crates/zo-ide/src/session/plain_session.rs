@@ -38,7 +38,7 @@ use crate::runtime_support::{
     install_cli_runtime_overrides, CliRuntimeOverrides,
 };
 use crate::session_registry::{
-    create_managed_session_handle_at, resolve_session_reference,
+    create_managed_session_handle_at, ephemeral_session_handle_in, resolve_session_reference,
 };
 
 /// 시작 effort — zo-cli 와 동일(`High`).
@@ -178,6 +178,9 @@ pub struct PlainSession {
     pub(crate) runtime: BuiltRuntime,
     tasks: Arc<runtime::task_registry::TaskRegistry>,
     pub handle: SessionHandle,
+    /// Keeps an ephemeral `--prompt-input` handle directory alive for the
+    /// session's lifetime without touching the user's session root.
+    _ephemeral_root: Option<tempfile::TempDir>,
     /// WHERE this session's helper manifests live (t-2511): the store root
     /// fixed from the cwd the session was born in, the legacy mirrors adopted
     /// for it, and its roster generation. Shared with the tool context, every
@@ -903,45 +906,79 @@ pub(crate) enum HarnessDisplay {
     Panel { all: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionPersistence {
+    Persisted,
+    Ephemeral,
+}
+
 impl PlainSession {
     /// 세션을 열고(새로 또는 `--resume`) 런타임을 빌드한다.
     pub fn open(options: OpenOptions) -> Result<Self, Box<dyn std::error::Error>> {
         Self::open_prepared(options, None)
     }
 
+    /// `--prompt-input` 용 메모리 전용 세션 — 실제 프롬프트·도구·설정 구성은
+    /// 그대로 만들고, 새 세션의 영구 transcript·sidecar·추적·registry 쓰기만
+    /// 건너뛴다. `--resume` 은 기존 실제 경로와 동작을 그대로 유지한다.
+    pub fn open_ephemeral(options: OpenOptions) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_prepared_with(options, None, SessionPersistence::Ephemeral)
+    }
+
+    pub(crate) fn open_prepared(options: OpenOptions, prepared: Option<PreparedResume>) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_prepared_with(options, prepared, SessionPersistence::Persisted)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "session construction is one ordered lifecycle and only crossed the lint by loading autonomy sidecars"
     )]
-    pub(crate) fn open_prepared(options: OpenOptions, prepared: Option<PreparedResume>) -> Result<Self, Box<dyn std::error::Error>> {
+    fn open_prepared_with(
+        options: OpenOptions,
+        prepared: Option<PreparedResume>,
+        persistence: SessionPersistence,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // 시작 비용은 `ZO_PROFILE_BOOT=1` 한 채널로 나간다 — 프로파일러가
         // 둘이면 어느 쪽이 진실인지 다시 재야 한다.
         let opened = std::time::Instant::now();
+        let ephemeral = persistence == SessionPersistence::Ephemeral
+            && prepared.is_none()
+            && options.resume.is_none();
         let persisted_preferences = preferences_behind_the_catalog();
         configure_tool_digest_from(&persisted_preferences);
         crate::runtime_support::log_boot_stage("open/preferences", opened);
         let cwd = options.cwd;
-        let (mut session, handle, resumed) = if let Some(prepared) = prepared {
-            (prepared.session, prepared.handle, true)
+        let (mut session, handle, resumed, ephemeral_root) = if let Some(prepared) = prepared {
+            (prepared.session, prepared.handle, true, None)
         } else if let Some(reference) = options.resume.as_deref() {
             let handle = resolve_session_reference(reference)?;
             let mut session = Session::load_from_path(&handle.path)?;
             handle.id.clone_into(&mut session.session_id);
-            (session, handle, true)
+            (session, handle, true, None)
         } else {
             let session = Session::new();
-            let handle = create_managed_session_handle_at(&session.session_id, &cwd)?;
-            (session, handle, false)
+            if ephemeral {
+                let root = tempfile::Builder::new()
+                    .prefix("zo-prompt-input-")
+                    .tempdir()?;
+                let handle = ephemeral_session_handle_in(&session.session_id, root.path());
+                (session, handle, false, Some(root))
+            } else {
+                let handle = create_managed_session_handle_at(&session.session_id, &cwd)?;
+                (session, handle, false, None)
+            }
         };
         // Process diagnostics are transcript records so a dead pane leaves its
         // cause beside the conversation. They are host metadata, not model
         // context: consume them before a resumed session builds its request.
         super::process_lifecycle::strip_process_events(&mut session);
-        // Session transcripts do not carry their workspace path. Keep a tiny
-        // sidecar for the public resume picker; old sessions simply render an
-        // explicit "not recorded" location.
-        let _ = crate::resume::write_session_cwd_if_missing(&handle.path, &cwd);
-        keep_stores_out_of_the_tree(&handle.path);
+        if !ephemeral {
+            // Session transcripts do not carry their workspace path. Keep a tiny
+            // sidecar for the public resume picker; old sessions simply render an
+            // explicit "not recorded" location.
+            let _ = crate::resume::write_session_cwd_if_missing(&handle.path, &cwd);
+            keep_stores_out_of_the_tree(&handle.path);
+        }
         // The session's agent registry: rooted at the cwd it was BORN in — the
         // `.cwd` sidecar for a resumed session, this launch's cwd for a new
         // one — and found again through the locator its own sidecar names,
@@ -951,32 +988,37 @@ impl PlainSession {
         } else {
             cwd.clone()
         };
-        let locator_hint = crate::resume::load_session_registry_locator(&handle.path);
-        // A teammate opens its PARENT's registry (t-2513 §2.5) — the record
-        // the brief named, under the parent's session id — so what it stamps
-        // and reaps lands where the parent reads. A root session opens its own.
-        let registry = match options.parent_registry.as_ref() {
-            Some(parent) => tools::AgentRegistry::open_for_session(
-                &parent.session_id,
-                &origin_cwd,
-                Some(&parent.locator),
-                false,
-            ),
-            None => tools::AgentRegistry::open_for_session(
-                &handle.id,
-                &origin_cwd,
-                locator_hint.as_deref(),
-                resumed,
-            ),
-        }
-        .map_err(|error| format!("startup stage agent-registry: {error}"))?;
-        if let Some(locator) = registry.locator() {
-            let _ = crate::resume::write_session_registry_locator(&handle.path, locator);
-        }
-        // From here the cwd fallback is a bug in this process (debug builds
-        // assert it): every agent road below carries this handle.
-        tools::mark_session_process();
-        crate::runtime_support::spawn_orphaned_agent_reap(&registry);
+        let registry = if let Some(root) = ephemeral_root.as_ref() {
+            tools::AgentRegistry::at_root_for_tests(&handle.id, &root.path().join("agents"))
+        } else {
+            let locator_hint = crate::resume::load_session_registry_locator(&handle.path);
+            // A teammate opens its PARENT's registry (t-2513 §2.5) — the record
+            // the brief named, under the parent's session id — so what it stamps
+            // and reaps lands where the parent reads. A root session opens its own.
+            let registry = match options.parent_registry.as_ref() {
+                Some(parent) => tools::AgentRegistry::open_for_session(
+                    &parent.session_id,
+                    &origin_cwd,
+                    Some(&parent.locator),
+                    false,
+                ),
+                None => tools::AgentRegistry::open_for_session(
+                    &handle.id,
+                    &origin_cwd,
+                    locator_hint.as_deref(),
+                    resumed,
+                ),
+            }
+            .map_err(|error| format!("startup stage agent-registry: {error}"))?;
+            if let Some(locator) = registry.locator() {
+                let _ = crate::resume::write_session_registry_locator(&handle.path, locator);
+            }
+            // From here the cwd fallback is a bug in this process (debug builds
+            // assert it): every agent road below carries this handle.
+            tools::mark_session_process();
+            crate::runtime_support::spawn_orphaned_agent_reap(&registry);
+            registry
+        };
 
         if options.disable_spawn_family {
             let disallowed: DisallowedToolSet = SPAWN_FAMILY_TOOLS
@@ -1031,7 +1073,9 @@ impl PlainSession {
         record.helper.clone_from(&helper);
         record.advisor.clone_from(&advisor);
         record.session_only = scope == SelectionScope::Session;
-        let _ = crate::resume::write_session_selection(&handle.path, &record);
+        if !ephemeral {
+            let _ = crate::resume::write_session_selection(&handle.path, &record);
+        }
         let person_chose_the_model = opening.person_chose_the_model();
         let OpeningSelection {
             model,
@@ -1082,35 +1126,58 @@ impl PlainSession {
         // drift). A resumed teammate replays the stored one, like any session.
         let system_prompt = match options.teammate_harness.as_ref() {
             Some(harness) if !harness.system_prompt.is_empty() => {
-                carried_system_prompt(&handle.path, stored_prompt, &harness.system_prompt, kept_tools)
+                if ephemeral {
+                    harness.system_prompt.clone()
+                } else {
+                    carried_system_prompt(&handle.path, stored_prompt, &harness.system_prompt, kept_tools)
+                }
             }
-            _ => session_system_prompt(&handle.path, stored_prompt, kept_tools, || {
-                crate::conversation_support::build_system_prompt_for_mode(
-                    &cwd,
-                    if options.headless {
-                        runtime::PromptMode::Autonomous
-                    } else {
-                        runtime::PromptMode::Interactive
-                    },
-                    &model,
-                    offer,
-                    helper.as_ref(),
-                    advisor.is_some(),
-                )
-            })?,
+            _ => {
+                let build = || {
+                    crate::conversation_support::build_system_prompt_for_mode(
+                        &cwd,
+                        if options.headless {
+                            runtime::PromptMode::Autonomous
+                        } else {
+                            runtime::PromptMode::Interactive
+                        },
+                        &model,
+                        offer,
+                        helper.as_ref(),
+                        advisor.is_some(),
+                    )
+                };
+                if ephemeral {
+                    build()?
+                } else {
+                    session_system_prompt(&handle.path, stored_prompt, kept_tools, build)?
+                }
+            }
         };
         crate::runtime_support::log_boot_stage("open/system-prompt", prompt_started);
         let runtime_started = std::time::Instant::now();
         let effort = Some(opening_effort);
-        let tasks = Arc::new(runtime::task_registry::TaskRegistry::for_session(&runtime::zo_project_state_dir(registry.origin_cwd()), &handle.id)?);
+        let tasks = Arc::new(if ephemeral {
+            runtime::task_registry::TaskRegistry::new_in_memory()
+        } else {
+            runtime::task_registry::TaskRegistry::for_session(
+                &runtime::zo_project_state_dir(registry.origin_cwd()),
+                &handle.id,
+            )?
+        });
         tasks.set_reach(offer.task_reach());
 
         let persisted_goal = session.session_goal.clone();
         let had_goal_reminder = session_has_goal_reminder(&session);
+        let session_for_runtime = if ephemeral {
+            session
+        } else {
+            session.with_persistence_path(handle.path.clone())
+        };
         let mut runtime = build_runtime(
             &cwd,
             options.mcp_config.as_ref(),
-            session.with_persistence_path(handle.path.clone()),
+            session_for_runtime,
             &handle.id,
             model.clone(),
             system_prompt.clone(),
@@ -1124,7 +1191,10 @@ impl PlainSession {
         )?;
         crate::runtime_support::log_boot_stage("open/runtime", runtime_started);
         if let Some(inner) = runtime.try_runtime_mut() {
-            inner.set_hook_session_context(handle.id.clone(), Some(handle.path.clone()));
+            inner.set_hook_session_context(
+                handle.id.clone(),
+                (!ephemeral).then(|| handle.path.clone()),
+            );
         }
         install_agent_registry(&runtime, &registry);
         if let Some(inner) = runtime.runtime.as_ref() {
@@ -1208,6 +1278,7 @@ impl PlainSession {
             runtime,
             tasks,
             handle,
+            _ephemeral_root: ephemeral_root,
             registry,
             effort,
             mcp_config: options.mcp_config,
@@ -1226,16 +1297,18 @@ impl PlainSession {
             pending_scheduled_workflow: None,
             last_scheduled_workflow_status: None,
         };
-        // A new session has no file yet, so this publishes its initial
-        // snapshot. A resumed session is already persistence-bound and clean;
-        // append-aware persistence therefore does no I/O. In particular, the
-        // provider-only process-event filter above must not rewrite the source
-        // transcript or contaminate its resume-list mtime.
-        session
-            .runtime
-            .session()
-            .persist_appended_state_to_path(&session.handle.path)?;
-        super::process_lifecycle::track_session(&session.handle.id, &session.handle.path);
+        if !ephemeral {
+            // A new session has no file yet, so this publishes its initial
+            // snapshot. A resumed session is already persistence-bound and clean;
+            // append-aware persistence therefore does no I/O. In particular, the
+            // provider-only process-event filter above must not rewrite the source
+            // transcript or contaminate its resume-list mtime.
+            session
+                .runtime
+                .session()
+                .persist_appended_state_to_path(&session.handle.path)?;
+            super::process_lifecycle::track_session(&session.handle.id, &session.handle.path);
+        }
         crate::runtime_support::log_boot_stage("open/total", opened);
         Ok(session)
     }

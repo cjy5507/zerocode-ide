@@ -858,3 +858,191 @@ fn every_shipped_row_alias_and_unlisted_name_keeps_the_baseline_digest() {
     println!("compared {compared} of {} names, {moved} moved ({why})", names.len());
     assert!(compared * 4 >= names.len() * 3, "too few names opened to compare: {compared} of {}", names.len());
 }
+
+fn extract_digest(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .find_map(|row| row.trim_start().strip_prefix("Digest").map(|value| value.trim().to_string()))
+}
+
+fn wire_schemas(stdout: &str) -> Option<usize> {
+    stdout.lines().find_map(|row| {
+        row.trim_start()
+            .strip_prefix("Wire schemas")
+            .and_then(|rest| rest.trim().split('/').next())
+            .and_then(|count| count.trim().parse::<usize>().ok())
+    })
+}
+
+/// A new `--prompt-input` reads user settings and skills in a real temporary
+/// `HOME`, repeats deterministically, and writes no transcript, sidecars or
+/// registry state into `HOME/.zo/projects` on either success or failure.
+#[test]
+fn prompt_input_for_a_new_session_leaves_no_files_in_home_across_success_failure_and_repeats() {
+    let root = tempfile::tempdir().expect("temp home root");
+    let home = root.path().join("home");
+    let cwd = root.path().join("workspace");
+    let zo_home = home.join(".zo");
+    let skill_dir = zo_home.join("skills").join("scene-skill");
+    std::fs::create_dir_all(&cwd).expect("workspace");
+    std::fs::create_dir_all(&skill_dir).expect("skill dir");
+    let cwd = cwd.canonicalize().expect("canonical workspace");
+    let settings_path = zo_home.join("settings.json");
+    let skill_path = skill_dir.join("SKILL.md");
+    std::fs::write(
+        &settings_path,
+        json!({"smart": {"autoClassifier": "off", "orchestration": "model"}}).to_string(),
+    )
+    .expect("settings");
+    std::fs::write(
+        &skill_path,
+        "---\nname: scene-skill\ndescription: A skill the person installed.\n---\nSay hello.\n",
+    )
+    .expect("skill");
+
+    let providers = json!([{
+        "name": "Acme",
+        "base_url": "http://127.0.0.1:9/v1",
+        "requires_auth": false,
+        "models": [MODEL]
+    }])
+    .to_string();
+    let run_in_home = |args: &[&str]| -> std::process::Output {
+        let mut command = Command::new(Path::new(env!("CARGO_BIN_EXE_zo")));
+        command.env_clear();
+        for name in ["PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        command
+            .current_dir(&cwd)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("ZO_DISABLE_MODEL_DISCOVERY", "1")
+            .env("ZO_DISABLE_KEYCHAIN", "1")
+            .env("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1")
+            .env("ZO_CLAUDE_HOME", "")
+            .env("ZO_CODEX_HOME", "")
+            .env("NO_COLOR", "1")
+            .env(api::CUSTOM_PROVIDERS_ENV, &providers)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(args);
+        finish(command)
+    };
+
+    let model_arg = format!("Acme/{MODEL}");
+    let first = run_in_home(&["--prompt-input", "--model", &model_arg]);
+    let first_stdout = String::from_utf8_lossy(&first.stdout).into_owned();
+    let first_stderr = String::from_utf8_lossy(&first.stderr).into_owned();
+    assert!(first.status.success(), "first --prompt-input failed:\n{first_stdout}\n{first_stderr}");
+    assert!(first_stdout.contains("System core"), "{first_stdout}");
+    assert!(first_stdout.contains("Tool schemas"), "{first_stdout}");
+    assert!(first_stdout.contains("Skill index"), "{first_stdout}");
+    assert!(
+        wire_schemas(&first_stdout).is_some_and(|count| count > 4),
+        "installed skill must keep full tool surface:\n{first_stdout}"
+    );
+    let first_digest = extract_digest(&first_stdout).expect("first digest");
+
+    let repeat = run_in_home(&["--prompt-input", "--model", &model_arg]);
+    let repeat_stdout = String::from_utf8_lossy(&repeat.stdout).into_owned();
+    let repeat_stderr = String::from_utf8_lossy(&repeat.stderr).into_owned();
+    assert!(repeat.status.success(), "repeat --prompt-input failed:\n{repeat_stdout}\n{repeat_stderr}");
+    assert_eq!(extract_digest(&repeat_stdout), Some(first_digest));
+
+    let refused = run_in_home(&["--prompt-input", "--launch-contract", "1", "--model", "no-such-model"]);
+    assert!(!refused.status.success(), "refused model must fail");
+
+    let missing_mcp = root.path().join("missing-mcp.json");
+    let missing_mcp_arg = missing_mcp.to_string_lossy().into_owned();
+    let failed = run_in_home(&["--prompt-input", "--model", &model_arg, "--mcp-config", &missing_mcp_arg]);
+    assert!(!failed.status.success(), "missing --mcp-config must fail");
+
+    assert!(
+        !zo_home.join("projects").exists(),
+        "new --prompt-input must not create session or registry folders under ~/.zo/projects"
+    );
+    let mut remaining = files_ending(&home, "");
+    remaining.sort();
+    assert_eq!(
+        remaining,
+        vec![settings_path, skill_path],
+        "no session or sidecar files may appear in HOME: {remaining:?}"
+    );
+
+    let list = run_in_home(&["--resume"]);
+    let list_stdout = String::from_utf8_lossy(&list.stdout).into_owned();
+    assert!(list.status.success(), "{}", String::from_utf8_lossy(&list.stderr));
+    assert!(list_stdout.contains("(none found in the current workspace)"), "{list_stdout}");
+}
+
+/// `--prompt-input` keeps real prompt/tool construction without writing to the
+/// session store, while normal runs still persist and `--prompt-input --continue`
+/// reads the stored session path.
+#[test]
+fn prompt_input_preserves_normal_execution_and_resume() {
+    let server = ChatServer::new();
+    let scene = Scene::new();
+    let overlay_env = api::MODEL_CONTEXT_WINDOWS_ENV;
+    let headless_core = overlay(json!({"tool_set": "headless_core"}));
+    let full = overlay(json!({"tool_set": "full"}));
+    let providers = json!([{"name": "Acme", "base_url": server.base, "requires_auth": false, "models": [MODEL]}]).to_string();
+    let model_arg = format!("Acme/{MODEL}");
+
+    let run_prompt_input = |profile: &str, extra: &[&str]| -> std::process::Output {
+        let mut command = scene.command(Path::new(env!("CARGO_BIN_EXE_zo")));
+        command
+            .env(api::CUSTOM_PROVIDERS_ENV, &providers)
+            .env(overlay_env, profile)
+            .args(["--prompt-input", "--model", &model_arg])
+            .args(extra);
+        finish(command)
+    };
+
+    assert!(files_ending(&scene.store, "").is_empty(), "scene store starts empty");
+
+    let ephemeral_core = run_prompt_input(&headless_core, &[]);
+    let core_stdout = String::from_utf8_lossy(&ephemeral_core.stdout).into_owned();
+    assert!(
+        ephemeral_core.status.success(),
+        "{core_stdout}\n{}",
+        String::from_utf8_lossy(&ephemeral_core.stderr)
+    );
+    assert_eq!(wire_schemas(&core_stdout), Some(4), "{core_stdout}");
+
+    let ephemeral_full = run_prompt_input(&full, &[]);
+    let full_stdout = String::from_utf8_lossy(&ephemeral_full.stdout).into_owned();
+    assert!(
+        ephemeral_full.status.success(),
+        "{full_stdout}\n{}",
+        String::from_utf8_lossy(&ephemeral_full.stderr)
+    );
+    assert!(wire_schemas(&full_stdout).is_some_and(|count| count > 4), "{full_stdout}");
+    assert!(
+        files_ending(&scene.store, "").is_empty(),
+        "new --prompt-input must leave the session store empty: {:?}",
+        files_ending(&scene.store, "")
+    );
+
+    let opened = scene.request(&server, &[(overlay_env, &headless_core)], &[]);
+    assert_eq!(tool_names(&opened.1), ["Bash", "Read", "Write", "apply_patch"]);
+    assert_eq!(files_ending(&scene.store, ".jsonl").len(), 1);
+    assert_eq!(files_ending(&scene.store, ".system-prompt.json").len(), 1);
+    assert_eq!(files_ending(&scene.store, ".tools").len(), 1);
+
+    let resumed = run_prompt_input(&full, &["--continue"]);
+    let resumed_stdout = String::from_utf8_lossy(&resumed.stdout).into_owned();
+    assert!(
+        resumed.status.success(),
+        "{resumed_stdout}\n{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert_eq!(
+        wire_schemas(&resumed_stdout),
+        Some(4),
+        "--prompt-input --continue must read the resumed session's stored tool list:\n{resumed_stdout}"
+    );
+}

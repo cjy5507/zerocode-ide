@@ -230,7 +230,11 @@ fn run(
         return run_teammate(&tokio_runtime()?, launch, &directory, process_exit);
     }
 
-    let mut session = PlainSession::open(launch.open)?;
+    let mut session = if launch.action == Action::PromptInput && launch.open.resume.is_none() {
+        PlainSession::open_ephemeral(launch.open)?
+    } else {
+        PlainSession::open(launch.open)?
+    };
     session.configure_invocation(launch.invocation);
     if let Some(path) = launch.last_message.as_deref() {
         if core_types::session::writer_lease_holder(path).is_some() {
