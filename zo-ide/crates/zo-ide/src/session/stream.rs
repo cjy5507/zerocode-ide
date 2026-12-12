@@ -240,7 +240,9 @@ pub(crate) mod tests {
     };
     use tokio::sync::{mpsc, Notify};
 
-    use super::{classify_stream_outcome, drive_render_stream_with, TurnAborted, TurnVerdict};
+    use super::{
+        classify_stream_outcome, drive_render_stream_with, TurnAborted, TurnVerdict, ABORT_POLL,
+    };
 
     pub(in crate::session) struct UnusedSyncClient;
 
@@ -563,6 +565,8 @@ pub(crate) mod tests {
         LateUserCancel,
         LateHostAbort,
         LateReceiverDrop,
+        LateUserCancelThenDrain,
+        LateHostAbortThenDrain,
     }
 
     async fn run_full_queue_case(
@@ -570,7 +574,7 @@ pub(crate) mod tests {
         action: QueueAction,
     ) -> (
         Result<runtime::TurnSummary, TurnAborted>,
-        Vec<String>,
+        Vec<(String, bool)>,
         Vec<runtime::TurnOutcome>,
     ) {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -594,7 +598,10 @@ pub(crate) mod tests {
         let trace_session = session_id.clone();
         let trigger_signal = signal.clone();
         let (keep_rx_alive, moved_rx) = match action {
-            QueueAction::DrainInOrder | QueueAction::LateReceiverDrop => (None, Some(block_rx)),
+            QueueAction::DrainInOrder
+            | QueueAction::LateReceiverDrop
+            | QueueAction::LateUserCancelThenDrain
+            | QueueAction::LateHostAbortThenDrain => (None, Some(block_rx)),
             QueueAction::LateUserCancel | QueueAction::LateHostAbort => (Some(block_rx), None),
         };
         let trigger = tokio::spawn(async move {
@@ -614,21 +621,35 @@ pub(crate) mod tests {
             assert!(ready, "turn must decide while bounded channel is full");
             drop(probe);
             tokio::task::yield_now().await;
-            let mut texts = Vec::new();
+            let mut blocks = Vec::new();
             match action {
                 QueueAction::DrainInOrder => {
                     let mut rx = moved_rx.expect("receiver for normal drain");
                     while let Some(block) = rx.recv().await {
-                        if let RenderBlock::TextDelta { text, .. } = block {
-                            texts.push(text);
+                        if let RenderBlock::TextDelta { text, done, .. } = block {
+                            blocks.push((text, done));
                         }
                     }
                 }
                 QueueAction::LateUserCancel => trigger_signal.abort(),
                 QueueAction::LateHostAbort => trigger_signal.abort_host(),
                 QueueAction::LateReceiverDrop => drop(moved_rx),
+                QueueAction::LateUserCancelThenDrain | QueueAction::LateHostAbortThenDrain => {
+                    if matches!(action, QueueAction::LateUserCancelThenDrain) {
+                        trigger_signal.abort();
+                    } else {
+                        trigger_signal.abort_host();
+                    }
+                    tokio::time::sleep(ABORT_POLL * 2).await;
+                    let mut rx = moved_rx.expect("receiver for resumed drain");
+                    while let Some(block) = rx.recv().await {
+                        if let RenderBlock::TextDelta { text, done, .. } = block {
+                            blocks.push((text, done));
+                        }
+                    }
+                }
             }
-            texts
+            blocks
         });
 
         let outcome = tokio::time::timeout(
@@ -638,26 +659,26 @@ pub(crate) mod tests {
         .await
         .expect("decided full-queue stream must not hang");
         drop(keep_rx_alive);
-        let texts = trigger.await.expect("trigger task");
+        let blocks = trigger.await.expect("trigger task");
         let traces = runtime::turn_trace::read_session(dir.path(), &session_id)
             .into_iter()
             .map(|record| record.outcome)
             .collect();
-        (outcome, texts, traces)
+        (outcome, blocks, traces)
     }
 
     #[tokio::test]
     async fn full_queue_preserves_decided_completion_and_failure_across_late_cancels_and_normal_drain()
     {
-        let (drained_ok, drained_texts, drained_traces) =
+        let (drained_ok, drained_blocks, drained_traces) =
             run_full_queue_case(None, QueueAction::DrainInOrder).await;
         assert_eq!(drained_ok.expect("normal drain completes").iterations, 1);
         assert_eq!(
-            drained_texts,
+            drained_blocks,
             vec![
-                "first ".to_string(),
-                "second ".to_string(),
-                "third".to_string()
+                ("first ".to_string(), false),
+                ("second ".to_string(), false),
+                ("third".to_string(), true),
             ]
         );
         assert_eq!(drained_traces, vec![runtime::TurnOutcome::Completed]);
@@ -677,6 +698,44 @@ pub(crate) mod tests {
                 err_outcome.expect_err("decided failure survives"),
                 TurnAborted::Failed("runtime: provider 500 boom".to_string())
             );
+            assert_eq!(err_traces, vec![runtime::TurnOutcome::Failed]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_queue_resumed_receiver_gets_complete_answer_and_done_after_late_cancel() {
+        let expected_completed = vec![
+            ("first ".to_string(), false),
+            ("second ".to_string(), false),
+            ("third".to_string(), true),
+        ];
+        let expected_failed = vec![
+            ("first ".to_string(), false),
+            ("second ".to_string(), false),
+            ("third".to_string(), false),
+        ];
+        for action in [
+            QueueAction::LateUserCancelThenDrain,
+            QueueAction::LateHostAbortThenDrain,
+        ] {
+            let (ok_outcome, ok_blocks, ok_traces) = run_full_queue_case(None, action).await;
+            let verdict = TurnVerdict::of(&ok_outcome);
+            assert_eq!(
+                (verdict.completed(), verdict.cancelled, verdict.failed),
+                (true, false, false)
+            );
+            assert!(verdict.error_note.is_none());
+            assert_eq!(ok_outcome.expect("decided completion survives late cancel").iterations, 1);
+            assert_eq!(ok_blocks, expected_completed);
+            assert_eq!(ok_traces, vec![runtime::TurnOutcome::Completed]);
+
+            let (err_outcome, err_blocks, err_traces) =
+                run_full_queue_case(Some("provider 500 boom"), action).await;
+            assert_eq!(
+                err_outcome.expect_err("decided failure survives late cancel"),
+                TurnAborted::Failed("runtime: provider 500 boom".to_string())
+            );
+            assert_eq!(err_blocks, expected_failed);
             assert_eq!(err_traces, vec![runtime::TurnOutcome::Failed]);
         }
     }
