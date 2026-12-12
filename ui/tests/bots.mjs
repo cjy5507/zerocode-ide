@@ -5621,6 +5621,388 @@ async function checkBotsV3Phase2(page, baseUrl) {
   }, "&v3-phase1&v3-phase2");
 }
 
+async function checkBots210Fixes(page, baseUrl) {
+  const frames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+  await stageB2Case(page, baseUrl, "210: per-room draft isolation, deletion cleanup, and async leakage", async () => {
+    const composer = page.locator("#composer-input");
+    const chMain = page.locator('.bots-channel-btn[data-channel-id="ch-main"]');
+    const chDesign = page.locator('.bots-channel-btn[data-channel-id="ch-design"]');
+
+    await page.evaluate(() => {
+      window.__TEST_STATE__.pickedFiles = [
+        { path: "/Users/dev/acme/src/a.js", display_path: "src/a.js", line_start: null, line_end: null, byte_len: 120, truncated: false },
+      ];
+    });
+    await composer.fill("A방 초안");
+    await page.click("#btn-attach-files");
+    await page.locator("#composer-attachments .bots-attachment-chip").first().waitFor({ state: "visible" });
+    await page.click("#btn-attach-vault");
+    await page.locator('#vault-search-results .bots-vault-result[data-vault-slug="wiki/architecture"]').click();
+    await page.locator('#composer-attachments .bots-vault-chip[data-vault-slug="wiki/architecture"]').waitFor({ state: "visible" });
+
+    // Switch to Room B: must start empty with no cross-room leakage
+    await chDesign.click();
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    expect(await composer.inputValue() === "", "switching to ch-design must not leak ch-main text");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 0, "switching to ch-design must not leak ch-main file attachments");
+    expect(await page.locator("#composer-attachments .bots-vault-chip").count() === 0, "switching to ch-design must not leak ch-main vault notes");
+
+    // Compose in Room B, switch back to Room A, then back to Room B
+    await composer.fill("B방 초안");
+    await page.evaluate(() => {
+      const input = document.getElementById("composer-input");
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], "b.png", { type: "image/png" }));
+      input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await page.locator("#composer-attachments .bots-attachment-chip.is-image").first().waitFor({ state: "visible" });
+
+    await chMain.click();
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    expect(await composer.inputValue() === "A방 초안", "switching back to ch-main must restore its text draft");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "switching back to ch-main must restore its file attachment");
+    expect(await page.locator('#composer-attachments .bots-vault-chip[data-vault-slug="wiki/architecture"]').count() === 1, "switching back to ch-main must restore its vault note");
+
+    await chDesign.click();
+    expect(await composer.inputValue() === "B방 초안", "switching back to ch-design must restore its text draft");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip.is-image").count() === 1, "switching back to ch-design must restore its pasted image");
+
+    // Delete active room ch-design: fallback ch-main must NOT receive ch-design draft, and ch-main's own draft survives
+    await page.click("#btn-room-settings");
+    await page.click("#btn-room-modal-delete");
+    await page.click("#btn-room-confirm-delete");
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-main"][aria-selected="true"]') !== null);
+    expect(await composer.inputValue() === "A방 초안", "deleting ch-design must preserve ch-main's draft");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "deleting ch-design must preserve ch-main's file attachment");
+
+    // Async leakage: pick files, paste image, drop files, and vault search gated across room switch
+    const chEmpty = page.locator('.bots-channel-btn[data-channel-id="ch-empty-usage"]');
+    await composer.fill("");
+    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
+    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
+
+    await page.evaluate(() => {
+      window.__TEST_STATE__.pickedFiles = [
+        { path: "/Users/dev/acme/src/late.js", display_path: "src/late.js", line_start: null, line_end: null, byte_len: 90, truncated: false },
+      ];
+      window.__TEST_STATE__.pickFilesGate = new Promise((r) => { window.__TEST_STATE__.releasePickFiles = r; });
+      window.__TEST_STATE__.dropFilesGate = new Promise((r) => { window.__TEST_STATE__.releaseDropFiles = r; });
+      window.__TEST_STATE__.vaultSearchGate = new Promise((r) => { window.__TEST_STATE__.releaseVaultSearch = r; });
+    });
+
+    await page.click("#btn-attach-files");
+    await page.evaluate(() => {
+      window.__TEST_STATE__.dragDropListener?.({ payload: { paths: ["/Users/dev/acme/src/dropped.txt"] } });
+    });
+    await page.click("#btn-attach-vault");
+    await page.fill("#vault-search-input", "security");
+
+    // Switch to ch-empty-usage BEFORE async operations resolve
+    await chEmpty.click();
+    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-empty-usage"][aria-selected="true"]') !== null);
+    await page.evaluate(() => {
+      window.__TEST_STATE__.releasePickFiles?.();
+      window.__TEST_STATE__.releaseDropFiles?.();
+      window.__TEST_STATE__.releaseVaultSearch?.();
+    });
+    await frames();
+    expect(await page.locator("#vault-picker-popover").isHidden(), "switching rooms must close vault picker and drop stale search results");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 0, "async picked/dropped files from ch-main must not leak into ch-empty-usage");
+
+    await chMain.click();
+    await page.waitForFunction(() => document.querySelectorAll("#composer-attachments .bots-attachment-chip").length === 2);
+  }, "&v3-phase1");
+
+  await stageB2Case(page, baseUrl, "210: failed draft ownership, no attachment grafting, no stealing overrideText or @mention", async () => {
+    const composer = page.locator("#composer-input");
+    const send = page.locator("#btn-send");
+
+    // 1. Pre-persist failure while user typed a different question in-flight must never graft failed attachments/notes
+    await page.evaluate(() => {
+      window.__TEST_STATE__.pickedFiles = [
+        { path: "/Users/dev/acme/src/old.js", display_path: "src/old.js", line_start: null, line_end: null, byte_len: 50, truncated: false },
+      ];
+      window.__TEST_STATE__.holdSendForBot = "bot-research";
+    });
+    await page.click("#btn-attach-files");
+    await page.locator("#composer-attachments .bots-attachment-chip").first().waitFor({ state: "visible" });
+    await page.click("#btn-attach-vault");
+    await page.locator('#vault-search-results .bots-vault-result[data-vault-slug="wiki/architecture"]').click();
+    await composer.fill("실패할 원래 질문");
+    await send.click();
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
+
+    await composer.fill("새 질문만 보냅니다");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject(new Error("Pre-persist failure")));
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    expect(await composer.inputValue() === "새 질문만 보냅니다", "failure must preserve exact new typed text");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 0, "failed attachment must never be grafted onto a different new question");
+    expect(await page.locator("#composer-attachments .bots-vault-chip").count() === 0, "failed vault note must never be grafted onto a different new question");
+
+    // Sending the new question and switching bots must not resurrect the old failed draft
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await page.locator('#bots-rail .bots-item', { hasText: "디자이너" }).click();
+    await page.locator('#bots-rail .bots-item', { hasText: "기획봇" }).click();
+    expect(await composer.inputValue() === "", "after sending new question, old failed draft must stay cleared");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 0, "after sending new question, old failed attachments must not reappear");
+
+    // 2. @mention mid-send calls selectBot internally without stealing draft or attachments
+    await page.evaluate(() => {
+      window.__TEST_STATE__.pickedFiles = [
+        { path: "/Users/dev/acme/src/mention.js", display_path: "src/mention.js", line_start: null, line_end: null, byte_len: 80, truncated: false },
+      ];
+    });
+    await page.click("#btn-attach-files");
+    await composer.fill("@디자이너 검토 부탁");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    const mentionSent = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs);
+    expect(mentionSent?.bot_id === "bot-reviewer" && mentionSent?.attachments?.length === 1, `@mention mid-send must send to tagged bot with attachments: ${JSON.stringify(mentionSent)}`);
+
+    // 3. overrideText (edit & rewind-send) failure must not overwrite composer input
+    await page.locator('#transcript-items .bots-msg[data-seq="3"] .bots-msg-edit-btn').click();
+    const editBox = page.locator('#transcript-items .bots-msg[data-seq="3"] .bots-msg-edit-box');
+    await editBox.waitFor({ state: "visible" });
+    await composer.fill("작성 중이던 초안");
+    await page.evaluate(() => { window.__TEST_STATE__.nextSendError = "override_send_failed"; });
+    await editBox.locator(".bots-msg-edit-input").fill("수정 재전송 텍스트");
+    await editBox.locator(".bots-msg-edit-rewind-send").click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    expect(await composer.inputValue() === "작성 중이던 초안", "failed overrideText send must not steal or overwrite composer input");
+  }, "&v3-phase1");
+
+  await stageB2Case(page, baseUrl, "210: queue blocks attachments and vault notes with notice while keeping text queue", async () => {
+    const composer = page.locator("#composer-input");
+    const send = page.locator("#btn-send");
+
+    // Hold a turn so bot-research is busy and composer enters queue mode
+    await page.evaluate(() => { window.__TEST_STATE__.holdSendForBot = "bot-research"; });
+    await composer.fill("진행 중인 질문");
+    await send.click();
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
+
+    await page.evaluate(() => {
+      window.__TEST_STATE__.pickedFiles = [
+        { path: "/Users/dev/acme/src/q.js", display_path: "src/q.js", line_start: null, line_end: null, byte_len: 40, truncated: false },
+      ];
+    });
+    await page.click("#btn-attach-files");
+    await page.locator("#composer-attachments .bots-attachment-chip").first().waitFor({ state: "visible" });
+    await page.click("#btn-attach-vault");
+    await page.locator('#vault-search-results .bots-vault-result[data-vault-slug="wiki/architecture"]').click();
+    await composer.fill("첨부와 함께 대기 요청");
+    await page.waitForFunction(() => document.getElementById("btn-send").dataset.mode === "queue");
+
+    const beforeQueueCount = await page.evaluate(() => window.__TEST_STATE__.counts.bots_queue_enqueue || 0);
+    await send.click();
+    await frames();
+    const afterQueueCount = await page.evaluate(() => window.__TEST_STATE__.counts.bots_queue_enqueue || 0);
+    const notice = (await page.locator("#last-compile-info").textContent()).trim();
+    expect(afterQueueCount === beforeQueueCount, "queuing with files or vault notes must block before invoking bots_queue_enqueue");
+    expect(notice.length > 0 && !notice.includes("잠시 뒤에 다시 시도"), `queue block must show an actionable localized notice, got ${JSON.stringify(notice)}`);
+    expect(await composer.inputValue() === "첨부와 함께 대기 요청", "blocked queue must retain composer text");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "blocked queue must retain file attachments");
+    expect(await page.locator("#composer-attachments .bots-vault-chip").count() === 1, "blocked queue must retain vault notes");
+
+    // Removing files and vault notes restores normal text queue
+    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
+    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
+    await send.click();
+    await page.waitForFunction((prev) => (window.__TEST_STATE__.counts.bots_queue_enqueue || 0) === prev + 1, beforeQueueCount);
+    expect(await composer.inputValue() === "", "normal text queue after removing attachments must enqueue and clear text");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend?.resolve());
+    await page.locator("#btn-send:not([disabled])").waitFor();
+  });
+
+  await stageB2Case(page, baseUrl, "210: pre-persist refusal vs persisted retry, undo-rewind, attachment_too_large, attachment_retry_reselect, and ide handoff vault refs", async () => {
+    const composer = page.locator("#composer-input");
+    const send = page.locator("#btn-send");
+    const info = page.locator("#last-compile-info");
+    const strip = page.locator("#failed-turn-strip");
+    const undoBar = page.locator("#room-undo-rewind-bar");
+
+    // 1. Rewind room -> undo bar visible -> pre-persist attachment_too_large refusal must keep undo bar, restore draft, show actionable error, and NOT offer generic retry
+    await page.locator('#transcript-items .bots-msg[data-seq="2"] .bots-msg-rewind-btn').click();
+    await page.click("#btn-confirm-rewind");
+    await undoBar.waitFor({ state: "visible" });
+
+    await page.evaluate(() => {
+      window.__TEST_STATE__.pickedFiles = [
+        { path: "/Users/dev/acme/huge.bin", display_path: "huge.bin", line_start: null, line_end: null, byte_len: 900, truncated: false },
+      ];
+      window.__TEST_STATE__.nextSendError = "attachment_too_large";
+    });
+    await page.click("#btn-attach-files");
+    await composer.fill("큰 첨부 질문");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+
+    const tooLargeText = (await info.textContent()).trim();
+    expect(await strip.isHidden(), "pre-persist refusal must NOT offer generic retry with triggerSeq null");
+    expect(await composer.inputValue() === "큰 첨부 질문", "pre-persist refusal must restore draft text");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "pre-persist refusal must restore attachment");
+    expect(!tooLargeText.includes("잠시 뒤에 다시 시도") && tooLargeText.length > 0, `attachment_too_large must show actionable replace/remove notice, got ${JSON.stringify(tooLargeText)}`);
+    expect(await undoBar.isVisible(), "undo rewind banner must remain visible until next actual human message saves");
+
+    // Undo rewind still restores the messages cleanly
+    await page.click("#btn-undo-rewind");
+    await undoBar.waitFor({ state: "hidden" });
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+
+    // Remove attachment and check unsent composerVaultNotes are NOT included in IDE handoff
+    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
+    await page.click("#btn-attach-vault");
+    await page.locator('#vault-search-results .bots-vault-result[data-vault-slug="wiki/security"]').click();
+    await page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-ide-handoff').click();
+    await page.waitForFunction(() => (window.__TEST_STATE__.handoffCalls?.length || 0) === 1);
+    const handoffCall = await page.evaluate(() => window.__TEST_STATE__.handoffCalls.at(-1));
+    expect(!handoffCall.vault_notes?.includes("wiki/security"), `IDE handoff must never include unsent composer vault notes: ${JSON.stringify(handoffCall.vault_notes)}`);
+    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
+
+    // 2. Persisted turn failure retry targeted at actual human message seq (including reverse/async event order)
+    await page.evaluate(() => {
+      window.__TEST_STATE__.emitHumanDeltaOnSend = 801;
+      window.__TEST_STATE__.emitTurnFailedOnSend = true;
+      window.__TEST_STATE__.nextSendError = "execution_failed";
+    });
+    await composer.fill("저장 후 실패 질문 1");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await strip.waitFor({ state: "visible" });
+    expect(await composer.inputValue() === "", "persisted human message must not restore draft");
+    await strip.getByRole("button", { name: "다시 시도" }).click();
+    await page.waitForFunction(() => (window.__TEST_STATE__.retryCalls?.length || 0) === 1);
+    const retry1 = await page.evaluate(() => window.__TEST_STATE__.retryCalls.at(-1));
+    expect(retry1.trigger_seq === 801, `persisted turn retry must target saved human seq 801, got ${JSON.stringify(retry1)}`);
+
+    // Async ordering: human_message arrives, send rejects BEFORE turn_failed delta arrives
+    await page.evaluate(() => {
+      window.__TEST_STATE__.emitHumanDeltaOnSend = 802;
+      window.__TEST_STATE__.emitTurnFailedOnSend = false;
+      window.__TEST_STATE__.nextSendError = "execution_failed";
+    });
+    await composer.fill("저장 후 실패 질문 2");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await strip.waitFor({ state: "visible" });
+
+    // attachment_retry_reselect on retry: restores original text when composer is empty, never overwrites a new draft, and allows reattaching
+    await page.evaluate(() => { window.__TEST_STATE__.nextRetryError = "attachment_retry_reselect"; });
+    await strip.getByRole("button", { name: "다시 시도" }).click();
+    await page.waitForFunction(() => (window.__TEST_STATE__.retryCalls?.length || 0) === 2);
+    await frames();
+    const retry2 = await page.evaluate(() => window.__TEST_STATE__.retryCalls.at(-1));
+    expect(retry2.trigger_seq === 802, `async-ordered persisted turn retry must target 802, got ${JSON.stringify(retry2)}`);
+    const retryReselectInfo = (await info.textContent()).trim();
+    const stripReselectText = (await strip.textContent()).trim();
+    expect(!retryReselectInfo.includes("잠시 뒤에 다시 시도"), `attachment_retry_reselect retry info must be actionable, got ${JSON.stringify(retryReselectInfo)}`);
+    expect(!stripReselectText.includes("실행 중 오류가 발생했습니다") && stripReselectText.length > 0, `attachment_retry_reselect strip must explain reattach & resend, got ${JSON.stringify(stripReselectText)}`);
+    expect(await strip.getByRole("button", { name: "다시 시도" }).count() === 0, "attachment_retry_reselect must not leave a broken retry loop button");
+    expect(await composer.inputValue() === "저장 후 실패 질문 2", "attachment_retry_reselect on empty composer must restore original text for reattach");
+
+    // Reattach button with a new draft typed must NOT overwrite the new draft
+    await composer.fill("새로 쓴 초안");
+    await page.evaluate(() => {
+      window.__TEST_STATE__.pickedFiles = [
+        { path: "/Users/dev/acme/reattached.txt", display_path: "reattached.txt", line_start: null, line_end: null, byte_len: 32, truncated: false },
+      ];
+    });
+    await strip.locator("button").first().click();
+    await strip.waitFor({ state: "hidden" });
+    expect(await composer.inputValue() === "새로 쓴 초안", "reattach action must not overwrite a new draft");
+    expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "reattach action must stage the reselected file");
+    await composer.fill("");
+    await page.locator("#composer-attachments .bots-attachment-remove").first().click();
+
+    // attachment_retry_reselect on normal send error
+    await page.evaluate(() => { window.__TEST_STATE__.nextSendError = "attachment_retry_reselect"; });
+    await composer.fill("일반 전송 오류 확인");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    const normalReselectInfo = (await info.textContent()).trim();
+    expect(!normalReselectInfo.includes("잠시 뒤에 다시 시도") && normalReselectInfo === retryReselectInfo.replace(/^[^—]+—\s*/, (m) => normalReselectInfo.startsWith(m) ? normalReselectInfo : m) || (!normalReselectInfo.includes("잠시 뒤에 다시 시도") && normalReselectInfo.length > 0), `normal attachment_retry_reselect error must be actionable, got ${JSON.stringify(normalReselectInfo)}`);
+
+    // Rewind -> actual human message saved -> undo bar hides
+    await page.locator('#transcript-items .bots-msg[data-seq="2"] .bots-msg-rewind-btn').click();
+    await page.click("#btn-confirm-rewind");
+    await undoBar.waitFor({ state: "visible" });
+    await composer.fill("실제 저장되는 새 질문");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await undoBar.waitFor({ state: "hidden" });
+  }, "&v3-phase1");
+
+  await stageB2Case(page, baseUrl, "210: usage rollup IPC called once per completion (2 -> 1) in all arrival orders", async () => {
+    const composer = page.locator("#composer-input");
+    const send = page.locator("#btn-send");
+    await frames();
+
+    const usageCount = () => page.evaluate(() => window.__TEST_STATE__.counts.bots_channel_usage_rollup || 0);
+    const baseCount = await usageCount();
+
+    // 1. Normal send (turn_completed delta + response): must call usage rollup ONCE (2 -> 1)
+    await composer.fill("첫 번째 사용량 확인");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    expect((await usageCount()) - baseCount === 1, `normal send must call bots_channel_usage_rollup once, got ${(await usageCount()) - baseCount}`);
+
+    // 2. Rapid second separate message: must NOT suppress fresh completion
+    await composer.fill("두 번째 사용량 확인");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    expect((await usageCount()) - baseCount === 2, `rapid second send must refresh usage again (total +2), got ${(await usageCount()) - baseCount}`);
+
+    // 3. Command-only success (no turn_completed delta)
+    await page.evaluate(() => { window.__TEST_STATE__.omitTurnCompletedDelta = true; });
+    await composer.fill("델타 없는 완료");
+    await send.click();
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    expect((await usageCount()) - baseCount === 3, `command-only send without delta must still refresh usage once (total +3), got ${(await usageCount()) - baseCount}`);
+
+    // 4. Reverse arrival order (response resolves before turn_completed delta arrives)
+    await page.evaluate(() => { window.__TEST_STATE__.deferTurnCompletedDelta = true; });
+    await composer.fill("역순 도착 완료");
+    await send.click();
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.emitDeferredTurnCompleted));
+    await frames();
+    await page.evaluate(() => window.__TEST_STATE__.emitDeferredTurnCompleted?.());
+    await page.locator("#btn-send:not([disabled])").waitFor();
+    await frames();
+    expect((await usageCount()) - baseCount === 4, `reverse arrival order must still refresh usage once (total +4), got ${(await usageCount()) - baseCount}`);
+
+    // 5. Delta-only routine_completed
+    await page.evaluate(() => {
+      window.__TEST_STATE__.deltaListener?.({
+        kind: "routine_completed",
+        channel_id: "ch-main",
+        bot_id: "bot-research",
+        mood: "responded",
+        message: {
+          seq: 9991,
+          channel_id: "ch-main",
+          sender_id: "bot-research",
+          kind: "bot",
+          text: "Routine output",
+          reply_to_seq: null,
+          created_at_ms: Date.now(),
+        },
+      });
+    });
+    await frames();
+    expect((await usageCount()) - baseCount === 5, `delta-only routine_completed must refresh usage once (total +5), got ${(await usageCount()) - baseCount}`);
+  });
+}
+
 async function main() {
   if (!process.env.BOTS_SHOTS_ONLY) await checkBotsCatalogs();
   await mkdir(SCREENSHOT_DIR, { recursive: true });
@@ -6327,6 +6709,36 @@ async function main() {
             return null;
           case "bots_send_message": {
             state.lastSendArgs = args;
+            if (state.emitHumanDeltaOnSend != null) {
+              const seq = state.emitHumanDeltaOnSend;
+              const emitFail = Boolean(state.emitTurnFailedOnSend);
+              state.emitHumanDeltaOnSend = null;
+              state.emitTurnFailedOnSend = false;
+              state.deltaListener?.({
+                kind: "human_message",
+                bot_id: args.bot_id,
+                channel_id: args.channel_id,
+                message: {
+                  seq,
+                  channel_id: args.channel_id,
+                  sender_id: "person",
+                  kind: "human",
+                  text: args.text,
+                  reply_to_seq: null,
+                  created_at_ms: Date.now(),
+                },
+              });
+              if (emitFail) {
+                state.deltaListener?.({
+                  kind: "turn_failed",
+                  bot_id: args.bot_id,
+                  channel_id: args.channel_id,
+                  mood: "failed",
+                  error_kind: "execution_failed",
+                  trigger_seq: seq,
+                });
+              }
+            }
             if (state.nextSendError) {
               const failure = state.nextSendError;
               state.nextSendError = null;
@@ -6346,7 +6758,8 @@ async function main() {
             };
             if (holdSend && !relayToReviewer) await waitForRelease();
             state.relayCount = 0;
-            const now = Date.now();
+            const seqBase = (state.nextSeqCounter = Math.max(Date.now(), (state.nextSeqCounter ?? 0) + 10));
+            const now = seqBase;
             const botMsg = {
               seq: now + 1,
               channel_id: args.channel_id,
@@ -6357,28 +6770,48 @@ async function main() {
               created_at_ms: now + 1,
             };
             state.nextBotReply = null;
+            const omitDelta = Boolean(state.omitTurnCompletedDelta);
+            state.omitTurnCompletedDelta = false;
+            const deferDelta = Boolean(state.deferTurnCompletedDelta);
+            state.deferTurnCompletedDelta = false;
             // Simulate real Tauri event race: live_text streaming then turn_completed BEFORE IPC resolves
             if (streamOnly) {
               state.deltaListener({ kind: "turn_streaming", channel_id: args.channel_id, bot_id: args.bot_id, mood: state.sendStreamMood, live_text: "응답을 쓰는 중" });
               state.sendStreamMood = undefined;
               await waitForRelease();
             } else if (state.deltaListener) {
-              state.deltaListener({
-                kind: "turn_streaming",
-                bot_id: args.bot_id,
-                channel_id: args.channel_id,
-                mood: "working",
-                live_text: "Checking workspace...",
-                runtime_budget: state.bootstrap.runtime_budget,
-              });
-              state.deltaListener({
+              const completedDelta = {
                 kind: "turn_completed",
                 bot_id: args.bot_id,
                 channel_id: args.channel_id,
                 mood: "responded",
                 message: botMsg,
                 runtime_budget: state.bootstrap.runtime_budget,
-              });
+              };
+              if (deferDelta) {
+                state.deltaListener({
+                  kind: "turn_streaming",
+                  bot_id: args.bot_id,
+                  channel_id: args.channel_id,
+                  mood: "working",
+                  live_text: "Checking workspace...",
+                  runtime_budget: state.bootstrap.runtime_budget,
+                });
+                state.emitDeferredTurnCompleted = () => {
+                  state.emitDeferredTurnCompleted = null;
+                  state.deltaListener?.(completedDelta);
+                };
+              } else if (!omitDelta) {
+                state.deltaListener({
+                  kind: "turn_streaming",
+                  bot_id: args.bot_id,
+                  channel_id: args.channel_id,
+                  mood: "working",
+                  live_text: "Checking workspace...",
+                  runtime_budget: state.bootstrap.runtime_budget,
+                });
+                state.deltaListener(completedDelta);
+              }
               if (state.emitMentionPeers) {
                 for (const candidate of state.bootstrap.registry.bots) {
                   if (candidate.id === args.bot_id) continue;
@@ -6808,6 +7241,11 @@ async function main() {
           case "bots_pick_context_files":
             if (hand !== "person") throw "human_hand_required";
             (state.pickFilesCalls ??= []).push({ ...args, hand });
+            if (state.pickFilesGate) {
+              const gate = state.pickFilesGate;
+              state.pickFilesGate = null;
+              await gate;
+            }
             return state.pickedFiles ?? [];
           case "bots_append_memory": {
             if (hand !== "person") throw "human_hand_required";
@@ -6932,6 +7370,11 @@ async function main() {
           case "bots_retry_turn": {
             if (hand !== "person") throw "human_hand_required";
             (state.retryCalls ??= []).push({ ...args, hand });
+            if (state.nextRetryError) {
+              const failure = state.nextRetryError;
+              state.nextRetryError = null;
+              throw failure;
+            }
             const now = Date.now();
             const botMsg = {
               seq: now + 5,
@@ -6979,6 +7422,11 @@ async function main() {
           case "bots_stage_dropped_files": {
             if (hand !== "person") throw "human_hand_required";
             (state.dropFilesCalls ??= []).push({ ...args, hand });
+            if (state.dropFilesGate) {
+              const gate = state.dropFilesGate;
+              state.dropFilesGate = null;
+              await gate;
+            }
             return (args.paths || []).map((p) => ({
               path: p,
               display_path: p.split("/").slice(-1)[0],
@@ -6999,13 +7447,18 @@ async function main() {
             if (hand !== "person") throw "human_hand_required";
             (state.handoffCalls ??= []).push({ ...args, hand });
             return {
-              mode: "task_created",
+              mode: "ide_draft",
               title: args.title || "IDE Task",
               spec_bytes: 512,
             };
           }
           case "bots_search_vault": {
             (state.vaultSearchCalls ??= []).push(args);
+            if (state.vaultSearchGate) {
+              const gate = state.vaultSearchGate;
+              state.vaultSearchGate = null;
+              await gate;
+            }
             const allNotes = [
               { slug: "wiki/architecture", title: "Bots Architecture", snippet: "Warm wire pool & channel orchestration" },
               { slug: "wiki/security", title: "Security Boundaries", snippet: "Person-only IPC and private data masking" },
@@ -7599,6 +8052,8 @@ async function main() {
   assert(await page.evaluate(() => Boolean(window.__TEST_STATE__.pendingSend)), "the reviewer must finish before the first bot is released");
 
   await mainRoom.click();
+  expect(await composer.inputValue() === "Duplicate form attempt", "returning to ch-main must restore its own draft after sending in ch-design");
+  await composer.fill("");
   expect(await send.getAttribute("data-mode") === "queue", "A4 #3: the room switch alone must restore the busy room's lock");
   await research.click();
   assert(await send.isDisabled() && await send.getAttribute("data-mode") === "queue" && await send.textContent() === "대기 줄에 올리기", "returning to a busy room must show the one button as the queue");
@@ -7953,6 +8408,106 @@ async function main() {
     }
   });
   await idePage.locator('.settings-pane[data-pane="provider-accounts"]').waitFor({ state: "visible" });
+
+  // 210: IDE handoff receiver (`bots:handoff-task`) populates empty #wt-spec and protects existing #wt-spec draft via askConfirm
+  await idePage.evaluate(() => {
+    window.__CREATE_WORKTREE_COUNT__ = 0;
+    window.__ANSWER__.create_worktree = () => {
+      window.__CREATE_WORKTREE_COUNT__ += 1;
+      return Promise.resolve(null);
+    };
+    for (const listener of window.__LISTENERS__["bots:handoff-task"] ?? []) {
+      listener({
+        event: "bots:handoff-task",
+        payload: { channel_id: "ch-main", source_seq: 5, title: "첫 번째 안건", spec: "## Goal\n첫 번째 명세" },
+      });
+    }
+  });
+  await idePage.locator("#wt-new-scrim").waitFor({ state: "visible" });
+  const firstHandoff = await idePage.evaluate(() => {
+    const spec = document.getElementById("wt-spec");
+    return {
+      value: spec.value,
+      selStart: spec.selectionStart,
+      selEnd: spec.selectionEnd,
+      created: window.__CREATE_WORKTREE_COUNT__,
+    };
+  });
+  expect(
+    firstHandoff.value === "첫 번째 안건\n## Goal\n첫 번째 명세"
+      && firstHandoff.selStart === 0
+      && firstHandoff.selEnd === "첫 번째 안건".length
+      && firstHandoff.created === 0,
+    `empty IDE handoff mismatch: ${JSON.stringify(firstHandoff)}`,
+  );
+
+  // User edits #wt-spec and selects a span; second handoff must ask confirmation and preserve text+selection on decline
+  try {
+    await idePage.evaluate(() => {
+      const spec = document.getElementById("wt-spec");
+      spec.value = "기존 작업 초안";
+      spec.focus();
+      spec.setSelectionRange(2, 5);
+      for (const listener of window.__LISTENERS__["bots:handoff-task"] ?? []) {
+        listener({
+          event: "bots:handoff-task",
+          payload: { channel_id: "ch-main", source_seq: 6, title: "두 번째 안건", spec: "## Goal\n새 명세" },
+        });
+      }
+    });
+    await idePage.locator("#ask-scrim").waitFor({ state: "visible", timeout: slow(1500) });
+    expect((await idePage.inputValue("#wt-spec")) === "기존 작업 초안", "second IDE handoff must not overwrite #wt-spec before user confirmation");
+    await idePage.click("#ask-no");
+    await idePage.locator("#ask-scrim").waitFor({ state: "hidden", timeout: slow(1500) });
+    const declinedHandoff = await idePage.evaluate(() => {
+      const spec = document.getElementById("wt-spec");
+      return {
+        value: spec.value,
+        selStart: spec.selectionStart,
+        selEnd: spec.selectionEnd,
+        created: window.__CREATE_WORKTREE_COUNT__,
+      };
+    });
+    expect(
+      declinedHandoff.value === "기존 작업 초안"
+        && declinedHandoff.selStart === 2
+        && declinedHandoff.selEnd === 5
+        && declinedHandoff.created === 0,
+      `declining IDE handoff overwrite must preserve existing text and selection: ${JSON.stringify(declinedHandoff)}`,
+    );
+
+    // Confirming replaces #wt-spec cleanly with incoming handoff and never creates a worktree automatically
+    await idePage.evaluate(() => {
+      for (const listener of window.__LISTENERS__["bots:handoff-task"] ?? []) {
+        listener({
+          event: "bots:handoff-task",
+          payload: { channel_id: "ch-main", source_seq: 7, title: "두 번째 안건", spec: "## Goal\n새 명세" },
+        });
+      }
+    });
+    await idePage.locator("#ask-scrim").waitFor({ state: "visible", timeout: slow(1500) });
+    await idePage.click("#ask-yes");
+    await idePage.locator("#ask-scrim").waitFor({ state: "hidden", timeout: slow(1500) });
+    const acceptedHandoff = await idePage.evaluate(() => {
+      const spec = document.getElementById("wt-spec");
+      return {
+        value: spec.value,
+        selStart: spec.selectionStart,
+        selEnd: spec.selectionEnd,
+        created: window.__CREATE_WORKTREE_COUNT__,
+      };
+    });
+    expect(
+      acceptedHandoff.value === "두 번째 안건\n## Goal\n새 명세"
+        && acceptedHandoff.selStart === 0
+        && acceptedHandoff.selEnd === "두 번째 안건".length
+        && acceptedHandoff.created === 0,
+      `confirmed IDE handoff overwrite mismatch: ${JSON.stringify(acceptedHandoff)}`,
+    );
+  } catch (err) {
+    expect(false, `IDE handoff draft preservation failed: ${err.message}`);
+  }
+
   await idePage.close();
   ideFiles.close();
   expect(ideErrors.length === 0, `the IDE page raised errors:\n${ideErrors.join("\n")}`);
@@ -8146,6 +8701,7 @@ async function main() {
   await checkBots208Fixes(page, baseUrl);
   await checkBotsV3Phase1(page, baseUrl);
   await checkBotsV3Phase2(page, baseUrl);
+  await checkBots210Fixes(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();

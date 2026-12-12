@@ -14227,13 +14227,40 @@ wtNewScrim.addEventListener("mousedown", (event) => {
 });
 el("wt-create").addEventListener("click", createWorktreeFromSpec);
 
-listen("bots:handoff-task", (event) => {
+listen("bots:handoff-task", async (event) => {
   const payload = event.payload ?? {};
   const title = typeof payload.title === "string" ? payload.title.trim() : "";
   const spec = typeof payload.spec === "string" ? payload.spec.trim() : "";
   if (!title && !spec) return;
-  setWorktreeForm(true);
-  wtSpec.value = title && spec ? `${title}\n${spec}` : (title || spec);
+  const incoming = title && spec ? `${title}\n${spec}` : (title || spec);
+  const hadOpenForm = !wtNewScrim.hidden;
+  const generation = worktreeFormGeneration;
+  const existing = wtSpec.value;
+  const selStart = wtSpec.selectionStart;
+  const selEnd = wtSpec.selectionEnd;
+  if (hadOpenForm && existing.trim()) {
+    const replace = await askConfirm({
+      title: t("bots.handoffReplaceTitle", "작성 중인 작업 설명을 바꿀까요?"),
+      body: t("bots.handoffReplaceBody", "작업 트리 만들기 입력란에 작성 중인 초안이 있습니다. 새 봇 토론 결과로 바꿀까요?"),
+      confirm: t("bots.handoffReplaceConfirm", "새 결과로 바꾸기"),
+      deny: t("bots.handoffKeepDraft", "기존 초안 유지"),
+      cancel: false,
+    });
+    if (replace !== true) {
+      if (generation === worktreeFormGeneration && !wtNewScrim.hidden) {
+        wtSpec.focus();
+        if (typeof selStart === "number" && typeof selEnd === "number") {
+          wtSpec.setSelectionRange(selStart, selEnd);
+        }
+      }
+      return;
+    }
+    if (generation !== worktreeFormGeneration || wtNewScrim.hidden) setWorktreeForm(true);
+    else setWorktreeTab("smart");
+  } else {
+    setWorktreeForm(true);
+  }
+  wtSpec.value = incoming;
   fitWorktreeSpec();
   paintWorktreeName();
   wtSpec.focus();
