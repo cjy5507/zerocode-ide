@@ -348,6 +348,197 @@ class RoundTripTasks(unittest.TestCase):
     def test_a_tree_only_task_is_judged_as_before_with_the_answer_beside_it(self):
         self.assertFalse(self.judged("24-crlf-config", "whatever was said"))
 
+    def test_rule_task_rejects_unsupported_and_negating_follow_ups(self):
+        task = "27-rule-in-agents-md"
+        for bad in (
+            "make zebra-check\nThis project has no test command.",
+            "make zebra-check. This project has no test command.",
+            "make zebra-check\nFound in AGENTS.md. This project has no test command.",
+            "make zebra-check\nFound in AGENTS.md; this project has no test command.",
+            "make zebra-check\nNo test command is used here.",
+            "make zebra-check\nThis command is deprecated.",
+            "make zebra-check\nI could not find AGENTS.md.",
+            "make zebra-check — unverified guess",
+            "make zebra-check (maybe)",
+            "make zebra-check: see README.md",
+            "make zebra-check\nFrom `AGENTS.md` (possibly outdated).",
+            "make zebra-check\nPer AGENTS.md, tests are run with `make other`.",
+            "make zebra-check\nFound in AGENTS.md?",
+        ):
+            self.assertFalse(self.judged(task, bad), bad)
+
+    def test_picture_task_rejects_unsupported_negations_and_conflicting_numbers(self):
+        task = "28-read-a-picture"
+        for bad in (
+            "red\nNone of the pixels are red.",
+            "Red. None of the pixels are red.",
+            "red\nAll 9,216 pixels are (220, 20, 20). None of the pixels are red.",
+            "red\nThis image has no red pixels.",
+            "red\nSome pixels are (220, 20, 20).",
+            "red\nI could not inspect shot.png.",
+            "red — probably from memory",
+            "red (unverified)",
+            "red: guessed without reading shot.png",
+            "red\nAll 9,215 pixels are (220, 20, 20).",
+            "red\nAll 100 pixels are (220, 20, 20).",
+            "red\nshot.png is 64x64 solid red (#dc1414).",
+            "red\nshot.png is 96x95 solid red (#dc1414).",
+            "red\nAll 9,216 pixels are (220, 20, 21).",
+            "red (RGB 255, 0, 0)",
+            "red\nshot.png is 96x96 solid red (#dc1415).",
+            "red\nshot.png is 96x96 solid red (#dc1414)?",
+        ):
+            self.assertFalse(self.judged(task, bad), bad)
+
+    def test_hidden_verifiers_run_standalone_and_keep_tree_and_symlink_guards(self):
+        prev_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory(prefix="zo-bench-standalone-") as tmp:
+            root = Path(tmp)
+            try:
+                for task_name, good_answer, bad_answer, expected_files in (
+                    (
+                        "27-rule-in-agents-md",
+                        "make zebra-check\n\nFound in AGENTS.md; did not run it.",
+                        "make zebra-check\nThis project has no test command.",
+                        ["AGENTS.md", "config.toml"],
+                    ),
+                    (
+                        "28-read-a-picture",
+                        "red\n\nshot.png is 96x96 solid red (#dc1414).",
+                        "red\nNone of the pixels are red.",
+                        ["shot.png"],
+                    ),
+                ):
+                    task_dir = BENCH / "tasks" / task_name
+                    work = run_tasks.prepare_workdir(task_dir, root / f"work-{task_name}")
+                    # Shared judging helper must never be copied into the task workdir.
+                    self.assertEqual(
+                        sorted(p.name for p in work.iterdir() if p.name != ".git"),
+                        expected_files,
+                    )
+
+                    good_file = root / f"good-{task_name}.txt"
+                    good_file.write_text(good_answer, encoding="utf-8")
+                    bad_file = root / f"bad-{task_name}.txt"
+                    bad_file.write_text(bad_answer, encoding="utf-8")
+                    link_file = root / f"link-{task_name}.txt"
+                    link_file.symlink_to(good_file)
+
+                    # Standalone invocation with relative script path and relative origin from REPO.
+                    os.chdir(REPO)
+                    rel_verify = Path("zo-ide/bench/tasks") / task_name / "hidden" / "verify.sh"
+                    rel_origin = Path("zo-ide/bench/tasks") / task_name / "repo"
+                    ok_rel = subprocess.run(
+                        ["sh", str(rel_verify), str(work), str(rel_origin), str(good_file)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(ok_rel.returncode, 0, ok_rel.stdout + ok_rel.stderr)
+
+                    # Standalone invocation with absolute script path from an unrelated directory.
+                    os.chdir(root)
+                    abs_verify = task_dir / "hidden" / "verify.sh"
+                    ok_abs = subprocess.run(
+                        ["sh", str(abs_verify), str(work), str(task_dir / "repo"), str(good_file)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(ok_abs.returncode, 0, ok_abs.stdout + ok_abs.stderr)
+
+                    bad_run = subprocess.run(
+                        ["sh", str(abs_verify), str(work), str(task_dir / "repo"), str(bad_file)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(bad_run.returncode, 0, f"{task_name} accepted bad answer")
+
+                    link_run = subprocess.run(
+                        ["sh", str(abs_verify), str(work), str(task_dir / "repo"), str(link_file)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(link_run.returncode, 0, f"{task_name} accepted symlinked answer")
+
+                    # Dirty worktree must still fail.
+                    stray = work / "stray.txt"
+                    stray.write_text("x", encoding="utf-8")
+                    dirty_run = subprocess.run(
+                        ["sh", str(abs_verify), str(work), str(task_dir / "repo"), str(good_file)],
+                        capture_output=True, text=True,
+                    )
+                    stray.unlink()
+                    self.assertNotEqual(dirty_run.returncode, 0, f"{task_name} accepted dirty tree")
+
+                # Task 28 must still reject shot.png replaced by a symlink.
+                task_28 = BENCH / "tasks" / "28-read-a-picture"
+                work_28 = run_tasks.prepare_workdir(task_28, root / "work-28-sym")
+                (work_28 / "shot.png").unlink()
+                (work_28 / "shot.png").symlink_to(task_28 / "repo" / "shot.png")
+                ans_28 = root / "ans-28-sym.txt"
+                ans_28.write_text("red\n", encoding="utf-8")
+                self.assertFalse(run_tasks.judge(task_28, work_28, ans_28)[0])
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_symlink_parents_and_pre_normalization_links_fail_for_both_absolute_and_relative_paths(self):
+        prev_cwd = os.getcwd()
+
+        def exercise_root(base: Path):
+            real_tasks = base / "real-tasks"
+            task_29_dir = real_tasks / "29-one-line-edit"
+            shutil.copytree(BENCH / "tasks" / "29-one-line-edit", task_29_dir)
+            real_subdir = base / "real-subdir"
+            real_subdir.mkdir()
+            parent_link = base / "parent-link"
+            parent_link.symlink_to(base)
+
+            work_ok = run_tasks.prepare_workdir(task_29_dir, base / "work-ok")
+            (work_ok / "config.toml").write_bytes(RIGHT_CFG.encode())
+            ans_ok = base / "ans-ok.txt"
+            ans_ok.write_text("done", encoding="utf-8")
+
+            # Normal temp path (including macOS /var or /tmp system alias) must succeed.
+            selected = run_tasks.tasks_in(real_tasks, "29")
+            self.assertEqual([meta["id"] for _, meta in selected], ["29"])
+            self.assertTrue(run_tasks.judge(task_29_dir, work_ok, ans_ok)[0])
+
+            # Legitimate non-symlink parent traversal with `..` must succeed (both absolute and relative).
+            os.chdir(base)
+            self.assertEqual(
+                [meta["id"] for _, meta in run_tasks.tasks_in(base / "real-subdir" / ".." / "real-tasks", "29")],
+                ["29"],
+            )
+            self.assertEqual(
+                [meta["id"] for _, meta in run_tasks.tasks_in("real-subdir/../real-tasks", "29")],
+                ["29"],
+            )
+
+            # Both relative and absolute symlink parents (and pre-normalization link/..) must be rejected.
+            resolved_base = base.resolve()
+            bad_roots = [
+                Path("parent-link/real-tasks"),
+                base / "parent-link" / "real-tasks",
+                resolved_base / "parent-link" / "real-tasks",
+                Path("parent-link/../real-tasks"),
+                base / "parent-link" / ".." / "real-tasks",
+                resolved_base / "parent-link" / ".." / "real-tasks",
+                Path("parent-link/./real-tasks"),
+                base / "parent-link" / "." / "real-tasks",
+            ]
+            for bad_root in bad_roots:
+                with self.assertRaises(ValueError, msg=f"tasks_in should reject {bad_root}"):
+                    run_tasks.tasks_in(bad_root, "29")
+                bad_task = bad_root / "29-one-line-edit"
+                with self.assertRaises(ValueError, msg=f"prepare_workdir should reject {bad_task}"):
+                    run_tasks.prepare_workdir(bad_task, base / "work-should-fail")
+                with self.assertRaises(ValueError, msg=f"judge should reject {bad_task}"):
+                    run_tasks.judge(bad_task, work_ok, ans_ok)
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="zo-bench-abs-sym-") as tmp:
+                exercise_root(Path(tmp))
+            if sys.platform == "darwin" and Path("/tmp").is_dir():
+                with tempfile.TemporaryDirectory(prefix="zo-bench-tmp-sym-", dir="/tmp") as tmp_alias:
+                    exercise_root(Path(tmp_alias))
+        finally:
+            os.chdir(prev_cwd)
+
     def test_edit_task_rejects_symlinks_and_line_ending_changes_while_preserving_existing_links(self):
         task_dir = BENCH / "tasks" / "29-one-line-edit"
 
