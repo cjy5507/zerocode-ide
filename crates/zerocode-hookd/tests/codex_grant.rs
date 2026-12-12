@@ -32,11 +32,28 @@ const SILENT_DEADLINE_CEILING: Duration = Duration::from_secs(10);
 const START_MARGIN: u32 = 5;
 const GAVE_UP_WITHIN: Duration = Duration::from_secs(20);
 
+/// The first `python3` on PATH that runs, by its absolute path: the fake and
+/// the start it is timed by are one interpreter, and a `python3` that cannot
+/// run at all (an installer stub ahead on PATH) is passed over.
+fn python3() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(format!("python3{}", std::env::consts::EXE_SUFFIX)))
+        .filter(|path| path.is_absolute() && path.is_file())
+        .find(|path| {
+            std::process::Command::new(path)
+                .args(["-c", "pass"])
+                .output()
+                .is_ok_and(|output| output.status.success())
+        })
+        .expect("no python3 on PATH that runs")
+}
+
 /// How long this machine's python takes from spawn to the end of a one-line
 /// script, measured with the same interpreter and environment the fake runs in.
 fn interpreter_start() -> Duration {
+    let python3 = python3();
     let started = std::time::Instant::now();
-    let status = std::process::Command::new("python3")
+    let status = std::process::Command::new(&python3)
         .args(["-c", "pass"])
         .status()
         .expect("python3 runs");
@@ -101,7 +118,7 @@ fn listing(key: &str, command: &str, hash: &str, status: &str) -> String {
 fn plan(script: &Path, log: &Path, keys: &[&str]) -> GrantPlan {
     // The fake is run through python, and the log path rides in the environment
     // so the script and the assertion agree on one file.
-    let mut invocation = Invocation::native("python3", Path::new("/h"), true);
+    let mut invocation = Invocation::native(&python3().to_string_lossy(), Path::new("/h"), true);
     invocation.args = vec![script.to_string_lossy().into_owned()];
     invocation
         .env
