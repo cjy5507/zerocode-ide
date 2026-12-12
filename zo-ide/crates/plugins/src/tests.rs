@@ -1754,52 +1754,39 @@ fn plugin_registry_writes_target_primary_root_only() {
     let _ = fs::remove_dir_all(bundled_root);
 }
 
-#[test]
-fn plugin_registry_read_only_loads_all_sources_without_writes_or_cache_pollution() {
-    let primary_home = temp_dir("ro-primary-home");
-    let secondary_home = temp_dir("ro-secondary-home");
-    let bundled_root = temp_dir("ro-bundled");
-    let external_dir = temp_dir("ro-external-dir");
-    let installed_source = temp_dir("ro-installed-source");
-    let secondary_source = temp_dir("ro-secondary-source");
-
-    let bundled_dir = bundled_root.join("bundled-tool");
-    write_tool_plugin_with_name(&bundled_dir, "bundled-tool", "1.0.0", "bundled_echo");
+fn write_default_enabled_bundled_tool_with_pre_hook(
+    root: &Path,
+    name: &str,
+    version: &str,
+    tool_name: &str,
+) {
+    write_default_enabled_bundled_tool(root, name, version, tool_name);
     write_file(
-        bundled_dir.join("hooks").join("pre.sh").as_path(),
+        root.join("hooks").join("pre.sh").as_path(),
         "#!/bin/sh\nprintf 'pre'\n",
     );
-    let mut bundled_manifest: Value = serde_json::from_str(
-        &fs::read_to_string(bundled_dir.join(MANIFEST_RELATIVE_PATH)).expect("bundled manifest"),
-    )
-    .expect("bundled manifest json");
-    bundled_manifest["defaultEnabled"] = Value::Bool(true);
-    bundled_manifest["hooks"] = serde_json::json!({ "PreToolUse": ["./hooks/pre.sh"] });
+    let manifest_path = root.join(MANIFEST_RELATIVE_PATH);
+    let mut manifest: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).expect("bundled manifest"))
+            .expect("bundled manifest json");
+    manifest["hooks"] = serde_json::json!({ "PreToolUse": ["./hooks/pre.sh"] });
     write_file(
-        bundled_dir.join(MANIFEST_RELATIVE_PATH).as_path(),
-        &serde_json::to_string_pretty(&bundled_manifest).expect("serialize bundled manifest"),
+        &manifest_path,
+        &serde_json::to_string_pretty(&manifest).expect("serialize bundled manifest"),
     );
+}
 
-    write_tool_plugin_with_name(&installed_source, "installed-tool", "1.0.0", "installed_echo");
-    write_tool_plugin_with_name(&secondary_source, "secondary-tool", "1.0.0", "secondary_echo");
-    write_tool_plugin_with_name(
-        &external_dir.join("dir-tool"),
-        "dir-tool",
-        "1.0.0",
-        "dir_echo",
-    );
+fn install_local_tool_plugin(home: &Path, source: &Path, name: &str, tool_name: &str) {
+    write_tool_plugin_with_name(source, name, "1.0.0", tool_name);
+    let mut installer = PluginManager::new(PluginManagerConfig::new(home));
+    installer
+        .install(source.to_str().expect("utf8 path"))
+        .expect("install external plugin");
+}
 
-    let mut primary_installer = PluginManager::new(PluginManagerConfig::new(&primary_home));
-    primary_installer
-        .install(installed_source.to_str().expect("utf8 path"))
-        .expect("install primary external plugin");
-    let mut secondary_installer = PluginManager::new(PluginManagerConfig::new(&secondary_home));
-    secondary_installer
-        .install(secondary_source.to_str().expect("utf8 path"))
-        .expect("install secondary external plugin");
-
-    // Seed a stale record in installed.json so read-only discovery must not rewrite it.
-    let mut registry_on_disk = primary_installer
+fn seed_stale_external_record(home: &Path) -> Vec<u8> {
+    let installer = PluginManager::new(PluginManagerConfig::new(home));
+    let mut registry_on_disk = installer
         .load_registry()
         .expect("load primary installed.json");
     registry_on_disk.plugins.insert(
@@ -1810,12 +1797,12 @@ fn plugin_registry_read_only_loads_all_sources_without_writes_or_cache_pollution
             name: "stale-missing".to_string(),
             version: "1.0.0".to_string(),
             description: "stale entry".to_string(),
-            install_path: primary_home
+            install_path: home
                 .join("plugins")
                 .join("installed")
                 .join("stale-missing-external"),
             source: PluginInstallSource::LocalPath {
-                path: primary_home.join("missing-src"),
+                path: home.join("missing-src"),
             },
             installed_at_unix_ms: 1,
             updated_at_unix_ms: 1,
@@ -1823,12 +1810,44 @@ fn plugin_registry_read_only_loads_all_sources_without_writes_or_cache_pollution
             content_sha256: None,
         },
     );
-    primary_installer
+    installer
         .store_registry(&registry_on_disk)
         .expect("seed stale installed.json");
-    let registry_bytes_before = fs::read(primary_installer.registry_path()).expect("registry bytes");
-    let mut primary_files_before = walk_files(&primary_home);
-    primary_files_before.sort();
+    fs::read(installer.registry_path()).expect("registry bytes")
+}
+
+#[test]
+fn plugin_registry_read_only_loads_all_sources_without_writes_or_cache_pollution() {
+    let primary_home = temp_dir("ro-primary-home");
+    let secondary_home = temp_dir("ro-secondary-home");
+    let bundled_root = temp_dir("ro-bundled");
+    let external_dir = temp_dir("ro-external-dir");
+    let installed_source = temp_dir("ro-installed-source");
+    let secondary_source = temp_dir("ro-secondary-source");
+
+    write_default_enabled_bundled_tool_with_pre_hook(
+        &bundled_root.join("bundled-tool"),
+        "bundled-tool",
+        "1.0.0",
+        "bundled_echo",
+    );
+    install_local_tool_plugin(
+        &primary_home,
+        &installed_source,
+        "installed-tool",
+        "installed_echo",
+    );
+    install_local_tool_plugin(
+        &secondary_home,
+        &secondary_source,
+        "secondary-tool",
+        "secondary_echo",
+    );
+    write_tool_plugin_with_name(&external_dir.join("dir-tool"), "dir-tool", "1.0.0", "dir_echo");
+
+    // Seed a stale record in installed.json so read-only discovery must not rewrite it.
+    let registry_bytes_before = seed_stale_external_record(&primary_home);
+    let primary_files_before = sorted_files(&primary_home);
 
     let mut config = PluginManagerConfig::new(&primary_home);
     config.bundled_root = Some(bundled_root.clone());
@@ -1842,20 +1861,17 @@ fn plugin_registry_read_only_loads_all_sources_without_writes_or_cache_pollution
         .insert("dir-tool@external".to_string(), true);
 
     let manager = PluginManager::new(config);
-    let ro_registry = manager
+    let read_only_registry = manager
         .plugin_registry_read_only()
         .expect("read-only plugin registry should load");
-    let ro_tools = ro_registry
-        .aggregated_tools()
-        .expect("read-only tools should validate");
-    let ro_hooks = ro_registry
+    let read_only_defs = aggregated_tool_defs(&read_only_registry);
+    let read_only_hooks = read_only_registry
         .aggregated_hooks()
         .expect("read-only hooks should validate");
 
-    let mut primary_files_after = walk_files(&primary_home);
-    primary_files_after.sort();
     assert_eq!(
-        primary_files_after, primary_files_before,
+        sorted_files(&primary_home),
+        primary_files_before,
         "read-only discovery must not write, lock, lease, or prune files"
     );
     assert_eq!(
@@ -1863,23 +1879,22 @@ fn plugin_registry_read_only_loads_all_sources_without_writes_or_cache_pollution
         registry_bytes_before,
         "read-only discovery must not rewrite stale installed.json entries"
     );
-    assert!(ro_registry.contains("example-builtin@builtin"));
-    assert!(ro_registry.contains("bundled-tool@bundled"));
-    assert!(ro_registry.contains("installed-tool@external"));
-    assert!(ro_registry.contains("secondary-tool@external"));
-    assert!(ro_registry.contains("dir-tool@external"));
-    assert!(!ro_hooks.pre_tool_use.is_empty());
+    assert!(read_only_registry.contains("example-builtin@builtin"));
+    assert!(read_only_registry.contains("bundled-tool@bundled"));
+    assert!(read_only_registry.contains("installed-tool@external"));
+    assert!(read_only_registry.contains("secondary-tool@external"));
+    assert!(read_only_registry.contains("dir-tool@external"));
+    assert!(!read_only_hooks.pre_tool_use.is_empty());
 
     // Calling read-only first must not cache-poison a subsequent normal sync.
-    let rw_registry = manager
+    let synced_registry = manager
         .plugin_registry()
         .expect("normal plugin registry should still sync");
-    let rw_tools = rw_registry
-        .aggregated_tools()
-        .expect("normal tools should validate");
-    let ro_defs: Vec<_> = ro_tools.iter().map(PluginTool::definition).collect();
-    let rw_defs: Vec<_> = rw_tools.iter().map(PluginTool::definition).collect();
-    assert_eq!(ro_defs, rw_defs, "read-only and normal tool schemas must match");
+    assert_eq!(
+        read_only_defs,
+        aggregated_tool_defs(&synced_registry),
+        "read-only and normal tool schemas must match"
+    );
     assert!(
         manager
             .install_root()
@@ -2141,19 +2156,19 @@ fn plugin_registry_read_only_matches_normal_for_secondary_bundled_active_and_sha
     config.discovery_install_roots = vec![secondary_manager.install_root()];
     let manager = PluginManager::new(config);
 
-    let ro_report = manager
+    let read_only_report = manager
         .plugin_registry_report_read_only()
         .expect("read-only report should succeed");
-    assert!(!ro_report.has_failures(), "read-only failures: {:?}", ro_report.failures());
+    assert!(!read_only_report.has_failures(), "read-only failures: {:?}", read_only_report.failures());
     assert_eq!(sorted_files(&primary_home), primary_files_before);
     assert_eq!(sorted_files(&secondary_home), secondary_files_before);
     assert!(!primary_home.join("plugins").exists());
 
-    let ro_registry = ro_report.registry();
-    assert!(ro_registry.contains("secondary-only@bundled"));
-    assert!(ro_registry.contains("secondary-legacy@bundled"));
+    let read_only_registry = read_only_report.registry();
+    assert!(read_only_registry.contains("secondary-only@bundled"));
+    assert!(read_only_registry.contains("secondary-legacy@bundled"));
     assert_eq!(
-        ro_registry
+        read_only_registry
             .get("shared-bundled@bundled")
             .expect("shared bundled in read-only")
             .metadata()
@@ -2161,20 +2176,20 @@ fn plugin_registry_read_only_matches_normal_for_secondary_bundled_active_and_sha
         "2.0.0"
     );
 
-    let rw_report = manager
+    let synced_report = manager
         .plugin_registry_report()
         .expect("normal report should succeed");
-    assert!(!rw_report.has_failures(), "normal failures: {:?}", rw_report.failures());
+    assert!(!synced_report.has_failures(), "normal failures: {:?}", synced_report.failures());
     assert_eq!(
-        registry_summary_keys(ro_registry),
-        registry_summary_keys(rw_report.registry())
+        registry_summary_keys(read_only_registry),
+        registry_summary_keys(synced_report.registry())
     );
-    let ro_tools = aggregated_tool_defs(ro_registry);
-    assert_eq!(ro_tools, aggregated_tool_defs(rw_report.registry()));
-    assert!(ro_tools.iter().any(|tool| tool.name == "secondary_only_tool"));
-    assert!(ro_tools.iter().any(|tool| tool.name == "secondary_legacy_tool"));
-    assert!(ro_tools.iter().any(|tool| tool.name == "shared_v2_tool"));
-    assert!(!ro_tools.iter().any(|tool| tool.name == "shared_v1_tool"));
+    let read_only_tools = aggregated_tool_defs(read_only_registry);
+    assert_eq!(read_only_tools, aggregated_tool_defs(synced_report.registry()));
+    assert!(read_only_tools.iter().any(|tool| tool.name == "secondary_only_tool"));
+    assert!(read_only_tools.iter().any(|tool| tool.name == "secondary_legacy_tool"));
+    assert!(read_only_tools.iter().any(|tool| tool.name == "shared_v2_tool"));
+    assert!(!read_only_tools.iter().any(|tool| tool.name == "shared_v1_tool"));
 
     let _ = fs::remove_dir_all(primary_home);
     let _ = fs::remove_dir_all(secondary_home);
@@ -2232,36 +2247,36 @@ fn plugin_registry_read_only_matches_normal_on_tampered_secondary_bundled() {
     config.discovery_install_roots = vec![secondary_manager.install_root()];
     let manager = PluginManager::new(config);
 
-    let ro_report = manager
+    let read_only_report = manager
         .plugin_registry_report_read_only()
         .expect("read-only report should return failures");
     assert_eq!(sorted_files(&primary_home), primary_files_before);
     assert_eq!(sorted_files(&secondary_home), secondary_files_before);
     assert!(!primary_home.join("plugins").exists());
-    assert!(ro_report.registry().contains("secondary-valid@bundled"));
-    assert!(!ro_report.registry().contains("secondary-tampered@bundled"));
+    assert!(read_only_report.registry().contains("secondary-valid@bundled"));
+    assert!(!read_only_report.registry().contains("secondary-tampered@bundled"));
     assert!(
-        ro_report.failures().iter().any(|failure| {
+        read_only_report.failures().iter().any(|failure| {
             failure.kind == PluginKind::Bundled
                 && matches!(failure.error(), PluginError::IntegrityMismatch(_))
         }),
         "tampered secondary bundled plugin must fail integrity check in read-only mode"
     );
 
-    let rw_report = manager
+    let synced_report = manager
         .plugin_registry_report()
         .expect("normal report should return failures");
     assert_eq!(
-        registry_summary_keys(ro_report.registry()),
-        registry_summary_keys(rw_report.registry())
+        registry_summary_keys(read_only_report.registry()),
+        registry_summary_keys(synced_report.registry())
     );
     assert_eq!(
-        aggregated_tool_defs(ro_report.registry()),
-        aggregated_tool_defs(rw_report.registry())
+        aggregated_tool_defs(read_only_report.registry()),
+        aggregated_tool_defs(synced_report.registry())
     );
     assert_eq!(
-        failure_keys(ro_report.failures()),
-        failure_keys(rw_report.failures())
+        failure_keys(read_only_report.failures()),
+        failure_keys(synced_report.failures())
     );
 
     let _ = fs::remove_dir_all(primary_home);

@@ -2636,24 +2636,11 @@ mod tests {
             .contains("+    extra_added_line_that_is_long();\n"));
     }
 
-    #[test]
-    fn edit_file_keeps_formatter_flags_multi_and_malformed_shown() {
-        let matching_new = concat!(
-            "    let first_value = compute_one();\n",
-            "    let second_value = compute_two();\n",
-            "    first_value + second_value",
-        );
-        let matching_patch = serde_json::json!([{
-            "oldStart": 5, "oldLines": 1, "newStart": 5, "newLines": 3,
-            "lines": [
-                "-    old_computation()",
-                "+    let first_value = compute_one();",
-                "+    let second_value = compute_two();",
-                "+    first_value + second_value",
-            ],
-        }]);
-
-        for extra_key in [
+    fn assert_edit_file_formatter_and_multi_keys_shown(
+        matching_new: &str,
+        matching_patch: &serde_json::Value,
+    ) {
+        for (key, value) in [
             ("reformatted", serde_json::json!(true)),
             ("formatRestoreFailed", serde_json::json!(true)),
             (
@@ -2672,23 +2659,25 @@ mod tests {
                 "userModified": false,
                 "replaceAll": false,
             });
-            obj.as_object_mut()
-                .unwrap()
-                .insert(extra_key.0.to_string(), extra_key.1);
+            obj.as_object_mut().unwrap().insert(key.to_string(), value);
             let raw = serde_json::to_string_pretty(&obj).unwrap();
             let out = compress_tool_output(&raw, "edit_file", None);
-            assert!(out.was_compressed, "case {}", extra_key.0);
-            assert!(!out.content.contains("as sent"), "case {}", extra_key.0);
+            assert!(out.was_compressed, "case {key}");
+            assert!(!out.content.contains("as sent"), "case {key}");
             assert!(
                 out.content.contains("+    let first_value = compute_one();\n"),
-                "case {}",
-                extra_key.0
+                "case {key}"
             );
-            if extra_key.0 == "toolFeedback" {
+            if key == "toolFeedback" {
                 assert!(out.content.contains("5:5: [error] mismatch"));
             }
         }
+    }
 
+    fn assert_edit_file_malformed_cases_shown(
+        matching_new: &str,
+        matching_patch: &serde_json::Value,
+    ) {
         let malformed_cases = [
             serde_json::json!({
                 "filePath": "/ws/src/lib.rs",
@@ -2751,6 +2740,26 @@ mod tests {
                 out.content
             );
         }
+    }
+
+    #[test]
+    fn edit_file_keeps_formatter_flags_multi_and_malformed_shown() {
+        let matching_new = concat!(
+            "    let first_value = compute_one();\n",
+            "    let second_value = compute_two();\n",
+            "    first_value + second_value",
+        );
+        let matching_patch = serde_json::json!([{
+            "oldStart": 5, "oldLines": 1, "newStart": 5, "newLines": 3,
+            "lines": [
+                "-    old_computation()",
+                "+    let first_value = compute_one();",
+                "+    let second_value = compute_two();",
+                "+    first_value + second_value",
+            ],
+        }]);
+        assert_edit_file_formatter_and_multi_keys_shown(matching_new, &matching_patch);
+        assert_edit_file_malformed_cases_shown(matching_new, &matching_patch);
     }
 
     #[test]
