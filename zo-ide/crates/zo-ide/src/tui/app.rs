@@ -6165,6 +6165,14 @@ impl Ui {
         let width = self.width();
         match block {
             RenderBlock::StreamPhase(phase) => {
+                if matches!(
+                    phase,
+                    runtime::message_stream::types::StreamPhase::RequestSent { .. }
+                        | runtime::message_stream::types::StreamPhase::Compacting
+                ) {
+                    self.close_segment();
+                    self.flush_transcript_reasoning();
+                }
                 self.words_newest = None;
                 if let Some(status) = self.status.as_mut() {
                     status.note_stream_phase(phase);
@@ -6542,7 +6550,9 @@ impl Ui {
                         status.note_housekeeping(&text);
                     }
                 } else {
-                    self.close_segment();
+                    if level == SystemLevel::Error || !matches!(self.segment, Segment::Text(..)) {
+                        self.close_segment();
+                    }
                     self.note(level, &text);
                 }
             }
