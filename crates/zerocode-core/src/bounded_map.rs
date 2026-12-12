@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn remove_and_retain_compact_tombstones_over_ten_thousand_cycles() {
         let mut map = BoundedMap::new(8);
-        map.insert("pinned", 0_usize);
+        map.insert("pinned".to_string(), 0_usize);
 
         for i in 1..=10_000_usize {
             let key = if i % 2 == 0 {
