@@ -2,6 +2,10 @@
 #[allow(dead_code)]
 #[path = "e2e/scripted.rs"]
 mod scripted;
+#[cfg(unix)]
+#[allow(dead_code)]
+#[path = "e2e/pty_open.rs"]
+mod pty_open;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -679,12 +683,119 @@ async fn zo_without_permission_mode_flag_defaults_to_read_only() {
     );
 }
 
-#[cfg(unix)]
 fn append_sse_event(buf: &mut String, event: &str, payload: &Value) {
     use std::fmt::Write as _;
     writeln!(buf, "event: {event}").unwrap();
     writeln!(buf, "data: {payload}").unwrap();
     buf.push('\n');
+}
+
+fn split_text_blocks_sse(message_id: &str, chunks: &[&str]) -> String {
+    let mut body = String::new();
+    append_sse_event(
+        &mut body,
+        "message_start",
+        &json!({
+            "type": "message_start",
+            "message": {
+                "id": message_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "claude-sonnet-4-6",
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": 12, "output_tokens": 0}
+            }
+        }),
+    );
+    for (index, chunk) in chunks.iter().enumerate() {
+        append_sse_event(
+            &mut body,
+            "content_block_start",
+            &json!({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}}),
+        );
+        append_sse_event(
+            &mut body,
+            "content_block_delta",
+            &json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": chunk}}),
+        );
+        append_sse_event(
+            &mut body,
+            "content_block_stop",
+            &json!({"type": "content_block_stop", "index": index}),
+        );
+    }
+    append_sse_event(
+        &mut body,
+        "message_delta",
+        &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"input_tokens": 12, "output_tokens": 8}}),
+    );
+    append_sse_event(&mut body, "message_stop", &json!({"type": "message_stop"}));
+    body
+}
+
+fn plain_text_sse(message_id: &str, text: &str) -> String {
+    split_text_blocks_sse(message_id, &[text])
+}
+
+fn preamble_and_read_file_sse(preamble: &str, path: &str) -> String {
+    let input = json!({"path": path}).to_string();
+    let mut body = String::new();
+    append_sse_event(
+        &mut body,
+        "message_start",
+        &json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_preamble_read",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": "claude-sonnet-4-6",
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": 12, "output_tokens": 0}
+            }
+        }),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_start",
+        &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_delta",
+        &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": preamble}}),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_stop",
+        &json!({"type": "content_block_stop", "index": 0}),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_start",
+        &json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_read_fixture", "name": "read_file", "input": {}}}),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_delta",
+        &json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": input}}),
+    );
+    append_sse_event(
+        &mut body,
+        "content_block_stop",
+        &json!({"type": "content_block_stop", "index": 1}),
+    );
+    append_sse_event(
+        &mut body,
+        "message_delta",
+        &json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"input_tokens": 12, "output_tokens": 4}}),
+    );
+    append_sse_event(&mut body, "message_stop", &json!({"type": "message_stop"}));
+    body
 }
 
 #[cfg(unix)]
@@ -752,51 +863,6 @@ fn preamble_and_held_bash_sse(preamble: &str, started: &Path, release: &Path) ->
     body
 }
 
-#[cfg(unix)]
-fn plain_text_sse(message_id: &str, text: &str) -> String {
-    let mut body = String::new();
-    append_sse_event(
-        &mut body,
-        "message_start",
-        &json!({
-            "type": "message_start",
-            "message": {
-                "id": message_id,
-                "type": "message",
-                "role": "assistant",
-                "content": [],
-                "model": "claude-sonnet-4-6",
-                "stop_reason": null,
-                "stop_sequence": null,
-                "usage": {"input_tokens": 12, "output_tokens": 0}
-            }
-        }),
-    );
-    append_sse_event(
-        &mut body,
-        "content_block_start",
-        &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-    );
-    append_sse_event(
-        &mut body,
-        "content_block_delta",
-        &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
-    );
-    append_sse_event(
-        &mut body,
-        "content_block_stop",
-        &json!({"type": "content_block_stop", "index": 0}),
-    );
-    append_sse_event(
-        &mut body,
-        "message_delta",
-        &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"input_tokens": 12, "output_tokens": 8}}),
-    );
-    append_sse_event(&mut body, "message_stop", &json!({"type": "message_stop"}));
-    body
-}
-
-#[cfg(unix)]
 async fn read_request_body(stream: &mut tokio::net::TcpStream) -> Option<String> {
     use tokio::io::AsyncReadExt;
 
@@ -832,7 +898,6 @@ async fn read_request_body(stream: &mut tokio::net::TcpStream) -> Option<String>
     Some(String::from_utf8_lossy(&body).into_owned())
 }
 
-#[cfg(unix)]
 async fn spawn_cancel_sse_server(
     responses: Vec<String>,
 ) -> (
@@ -856,26 +921,106 @@ async fn spawn_cancel_sse_server(
                 let Some(body) = read_request_body(&mut stream).await else {
                     return;
                 };
+                let validation = serde_json::from_str::<Value>(&body)
+                    .map_err(|error| format!("invalid JSON request body: {error}"))
+                    .and_then(|parsed| scripted::validate_tool_call_pairs(&parsed).map(|_| ()));
                 let index = {
                     let mut list = captured.lock().await;
                     let idx = list.len();
                     list.push(body);
                     idx
                 };
-                let sse = responses
-                    .get(index)
-                    .or_else(|| responses.last())
-                    .map_or("", String::as_str);
-                let frame = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
-                    sse.len()
-                );
+                let frame = match validation {
+                    Ok(()) => {
+                        let sse = responses
+                            .get(index)
+                            .or_else(|| responses.last())
+                            .map_or("", String::as_str);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                            sse.len()
+                        )
+                    }
+                    Err(error) => scripted::bad_request_refusal(&error),
+                };
                 let _ = stream.write_all(frame.as_bytes()).await;
                 let _ = stream.flush().await;
             });
         }
     });
     (address, requests, handle)
+}
+
+fn tool_result_text(block: &Value) -> String {
+    match &block["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn validate_interrupted_tool_wire(body: &Value, expected_ids: &[&str]) -> Result<(), String> {
+    let paired = scripted::validate_tool_call_pairs(body)?;
+    let expected: Vec<String> = expected_ids.iter().copied().map(str::to_string).collect();
+    if paired != expected {
+        return Err(format!(
+            "paired tool ids {paired:?} did not match expected {expected:?}"
+        ));
+    }
+    let messages = body["messages"]
+        .as_array()
+        .ok_or_else(|| "request body is missing messages array".to_string())?;
+    let mut use_ids = Vec::new();
+    let mut result_ids = Vec::new();
+    let mut unique_uses = std::collections::BTreeSet::new();
+    let mut unique_results = std::collections::BTreeSet::new();
+    for message in messages {
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_use") => {
+                    let id = block["id"]
+                        .as_str()
+                        .ok_or_else(|| "tool_use missing id".to_string())?;
+                    if !unique_uses.insert(id) {
+                        return Err(format!("duplicate tool_use id across request: {id:?}"));
+                    }
+                    use_ids.push(id.to_string());
+                }
+                Some("tool_result") => {
+                    let id = block["tool_use_id"]
+                        .as_str()
+                        .ok_or_else(|| "tool_result missing tool_use_id".to_string())?;
+                    if !unique_results.insert(id) {
+                        return Err(format!("duplicate tool_result id across request: {id:?}"));
+                    }
+                    if block.get("is_error").and_then(Value::as_bool) != Some(true) {
+                        return Err(format!("interrupted tool_result {id:?} must set is_error=true"));
+                    }
+                    let text = tool_result_text(block);
+                    if !text.contains("Interrupted") {
+                        return Err(format!(
+                            "interrupted tool_result {id:?} missing Interrupted text: {text:?}"
+                        ));
+                    }
+                    result_ids.push(id.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    if use_ids != expected {
+        return Err(format!("tool_use ids {use_ids:?} did not match expected {expected:?}"));
+    }
+    if result_ids != expected {
+        return Err(format!(
+            "tool_result ids {result_ids:?} did not match expected {expected:?}"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -969,27 +1114,34 @@ async fn json_one_shot_cancel_after_preamble_fails_and_preserves_last_message() 
     assert_eq!(requests.lock().await.len(), 1);
 }
 
-#[cfg(unix)]
 async fn wait_for_idle_model_reply(
     input: &mut tokio::process::ChildStdin,
     output_lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
     seen: &mut Vec<Value>,
 ) {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    const MAX_BUSY_PROBES: usize = 60;
+    tokio::time::timeout(Duration::from_secs(10), async {
         input.write_all(b"/model\n").await.unwrap();
         input.flush().await.unwrap();
+        let mut busy_probes = 0_usize;
         loop {
             let line = output_lines
                 .next_line()
                 .await
                 .unwrap()
-                .expect("persistent session must not exit on turn cancel");
-            let event: Value = serde_json::from_str(&line).unwrap();
+                .expect("persistent session must not exit before returning to idle");
+            let event: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|error| panic!("non-JSON line {line:?}: {error}"));
             let text = event["text"].as_str().unwrap_or("");
             let busy = event["type"] == "system" && text.contains("턴이 끝난 뒤");
             let idle = event["type"] == "system" && text.contains("model ");
             seen.push(event);
             if busy {
+                busy_probes += 1;
+                assert!(
+                    busy_probes <= MAX_BUSY_PROBES,
+                    "session stayed busy after {busy_probes} /model probes (cancel signal lost): {seen:#?}"
+                );
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 input.write_all(b"/model\n").await.unwrap();
                 input.flush().await.unwrap();
@@ -1004,8 +1156,7 @@ async fn wait_for_idle_model_reply(
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn persistent_json_session_survives_cancel_and_answers_next_prompt() {
+async fn run_persistent_cancel_and_followup_round() {
     use tokio::io::AsyncBufReadExt;
 
     let f = Fixture::new();
@@ -1069,6 +1220,513 @@ async fn persistent_json_session_survives_cancel_and_answers_next_prompt() {
         "expected succeeded result after recovery: {seen:#?}"
     );
     let bodies = requests.lock().await;
-    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies.len(),
+        2,
+        "only initial + follow-up requests may be sent after cancel, got {}",
+        bodies.len()
+    );
+    let first_req: Value = serde_json::from_str(&bodies[0]).unwrap();
+    let second_req: Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert!(scripted::validate_tool_call_pairs(&first_req).unwrap().is_empty());
+    assert!(bodies[0].contains("first prompt before cancel"));
+    validate_interrupted_tool_wire(&second_req, &["toolu_cancel_bash"])
+        .unwrap_or_else(|error| panic!("follow-up wire check failed ({error}): {second_req}"));
     assert!(bodies[1].contains("second prompt after cancel"));
+    assert!(
+        !bodies[1].contains("held done"),
+        "cancelled tool output must never reach follow-up request: {second_req}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_json_session_survives_cancel_and_answers_next_prompt() {
+    run_persistent_cancel_and_followup_round().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigint_immediately_followed_by_model_never_loses_cancel_across_rounds() {
+    for _ in 0..4 {
+        run_persistent_cancel_and_followup_round().await;
+    }
+}
+
+#[test]
+fn interrupted_tool_wire_validation_rejects_missing_mismatched_reordered_duplicate_and_non_interrupted() {
+    let tool_use = |id: &str| json!({"type": "tool_use", "id": id, "name": "bash", "input": {}});
+    let interrupted = |id: &str| {
+        json!({
+            "type": "tool_result",
+            "tool_use_id": id,
+            "is_error": true,
+            "content": [{"type": "text", "text": "[Interrupted: cancelled]"}]
+        })
+    };
+
+    let valid_single = json!({
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "first"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "preamble"}, tool_use("toolu_a")]},
+            {"role": "user", "content": [interrupted("toolu_a")]},
+            {"role": "user", "content": [{"type": "text", "text": "second"}]}
+        ]
+    });
+    assert!(validate_interrupted_tool_wire(&valid_single, &["toolu_a"]).is_ok());
+
+    let valid_two = json!({
+        "messages": [
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_b")]},
+            {"role": "user", "content": [interrupted("toolu_a"), interrupted("toolu_b")]}
+        ]
+    });
+    assert!(validate_interrupted_tool_wire(&valid_two, &["toolu_a", "toolu_b"]).is_ok());
+
+    let missing_result = json!({
+        "messages": [
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": [{"type": "text", "text": "second"}]}
+        ]
+    });
+    assert!(validate_interrupted_tool_wire(&missing_result, &["toolu_a"]).is_err());
+
+    let wrong_id = json!({
+        "messages": [
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": [interrupted("toolu_wrong")]}
+        ]
+    });
+    assert!(validate_interrupted_tool_wire(&wrong_id, &["toolu_a"]).is_err());
+
+    let swapped_order = json!({
+        "messages": [
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_b")]},
+            {"role": "user", "content": [interrupted("toolu_b"), interrupted("toolu_a")]}
+        ]
+    });
+    assert!(validate_interrupted_tool_wire(&swapped_order, &["toolu_a", "toolu_b"]).is_err());
+
+    let duplicate_result = json!({
+        "messages": [
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": [interrupted("toolu_a"), interrupted("toolu_a")]}
+        ]
+    });
+    assert!(validate_interrupted_tool_wire(&duplicate_result, &["toolu_a"]).is_err());
+
+    let duplicate_use = json!({
+        "messages": [
+            {"role": "assistant", "content": [tool_use("toolu_a"), tool_use("toolu_a")]},
+            {"role": "user", "content": [interrupted("toolu_a"), interrupted("toolu_a")]}
+        ]
+    });
+    assert!(validate_interrupted_tool_wire(&duplicate_use, &["toolu_a"]).is_err());
+
+    let stray_result = json!({
+        "messages": [
+            {"role": "user", "content": [interrupted("toolu_stray")]}
+        ]
+    });
+    assert!(validate_interrupted_tool_wire(&stray_result, &["toolu_stray"]).is_err());
+
+    let non_interrupted = json!({
+        "messages": [
+            {"role": "assistant", "content": [tool_use("toolu_a")]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_a", "is_error": false, "content": "held done"}
+            ]}
+        ]
+    });
+    assert!(validate_interrupted_tool_wire(&non_interrupted, &["toolu_a"]).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_sse_server_rejects_unpaired_tool_use_with_http_400() {
+    use tokio::io::AsyncReadExt;
+
+    let (address, _requests, server) =
+        spawn_cancel_sse_server(vec![plain_text_sse("msg_ok", "ok")]).await;
+    let payload = json!({
+        "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_missing", "name": "bash", "input": {}}]},
+            {"role": "user", "content": [{"type": "text", "text": "missing tool_result"}]}
+        ]
+    })
+    .to_string();
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    server.abort();
+    assert!(
+        response.starts_with("HTTP/1.1 400 Bad Request"),
+        "server must reject unpaired tool_use with 400, got: {response}"
+    );
+}
+
+async fn run_sse_once(fixture: &Fixture, args: &[&str], responses: Vec<String>) -> Output {
+    let (address, _, server) = spawn_cancel_sse_server(responses).await;
+    let mut cmd = fixture.command(args, None);
+    cmd.env("ANTHROPIC_API_KEY", "test-dummy-key")
+        .env("ANTHROPIC_BASE_URL", format!("http://{address}"));
+    let result = Fixture::run_command(cmd, "").await;
+    server.abort();
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_text_blocks_write_exact_validated_json_to_last_message_and_protect_existing_file() {
+    let f = Fixture::new();
+    let schema = f.cwd.join("schema.json");
+    let output = f.cwd.join("answer.json");
+    fs::write(
+        &schema,
+        json!({
+            "type": "object",
+            "properties": {"count": {"type": "integer", "minimum": 1}},
+            "required": ["count"],
+            "additionalProperties": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(f.cwd.join("fixture.txt"), "fixture body").unwrap();
+
+    // 1. Split text blocks in --json mode with --output-schema + --last-message.
+    fs::write(&output, "prior").unwrap();
+    let json_args = [
+        "--json", "--model", "claude-sonnet-4-6", "--permission-mode", "read-only",
+        "--output-schema", schema.to_str().unwrap(), "--last-message", output.to_str().unwrap(),
+        "return split json",
+    ];
+    let result = run_sse_once(
+        &f,
+        &json_args,
+        vec![split_text_blocks_sse("msg_split_json", &[r#"{"count":"#, "2}"])],
+    )
+    .await;
+    success(&result);
+    assert_eq!(fs::read(&output).unwrap(), br#"{"count":2}"#);
+    let parsed = events(&result);
+    assert!(parsed.iter().any(|event| {
+        event["type"] == "result" && event["status"] == "succeeded" && event["output_validated"] == true
+    }));
+    let deltas: String = parsed
+        .iter()
+        .filter(|event| event["type"] == "assistant_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect();
+    assert_eq!(deltas, r#"{"count":2}"#);
+
+    // 2. Tool preamble + read_file + split final text blocks: preamble must not leak.
+    fs::write(&output, "prior-tool").unwrap();
+    let tool_args = [
+        "--json", "--model", "claude-sonnet-4-6", "--permission-mode", "workspace-write",
+        "--output-schema", schema.to_str().unwrap(), "--last-message", output.to_str().unwrap(),
+        "read fixture then return json",
+    ];
+    let result = run_sse_once(
+        &f,
+        &tool_args,
+        vec![
+            preamble_and_read_file_sse("Reading fixture first.", "fixture.txt"),
+            split_text_blocks_sse("msg_after_tool", &[r#"{"count":"#, "2}"]),
+        ],
+    )
+    .await;
+    success(&result);
+    assert_eq!(fs::read(&output).unwrap(), br#"{"count":2}"#);
+
+    // 3. Plain mode with split text blocks + --output-schema + --last-message.
+    fs::write(&output, "prior-plain").unwrap();
+    let plain_args = [
+        "--plain", "--model", "claude-sonnet-4-6", "--permission-mode", "read-only",
+        "--output-schema", schema.to_str().unwrap(), "--last-message", output.to_str().unwrap(),
+        "return split plain json",
+    ];
+    let result = run_sse_once(
+        &f,
+        &plain_args,
+        vec![split_text_blocks_sse("msg_split_plain", &[r#"{"count":"#, "2}"])],
+    )
+    .await;
+    success(&result);
+    assert_eq!(fs::read(&output).unwrap(), br#"{"count":2}"#);
+
+    // 4. Invalid split JSON fails and protects the existing --last-message file.
+    fs::write(&output, "existing-keep").unwrap();
+    let result = run_sse_once(
+        &f,
+        &json_args,
+        vec![split_text_blocks_sse("msg_split_bad", &[r#"{"count":"#, r#""wrong"}"#])],
+    )
+    .await;
+    failed(&result, "does not match output schema");
+    assert_eq!(fs::read_to_string(&output).unwrap(), "existing-keep");
+    let parsed = events(&result);
+    assert!(parsed.iter().any(|event| {
+        event["type"] == "result" && event["status"] == "failed" && event["output_validated"] == false
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_multi_turn_split_text_blocks_do_not_merge_prior_turn_into_last_message() {
+    use tokio::io::AsyncBufReadExt;
+
+    let f = Fixture::new();
+    let output = f.cwd.join("answer.json");
+    fs::write(&output, "prior-multi").unwrap();
+    let (address, _, server) = spawn_cancel_sse_server(vec![
+        plain_text_sse("msg_turn_1", r#"{"count":1}"#),
+        split_text_blocks_sse("msg_turn_2", &[r#"{"count":"#, "2}"]),
+    ])
+    .await;
+    let multi_args = [
+        "--json", "--model", "claude-sonnet-4-6", "--permission-mode", "read-only",
+        "--last-message", output.to_str().unwrap(),
+    ];
+    let mut cmd = f.command(&multi_args, None);
+    cmd.env("ANTHROPIC_API_KEY", "test-dummy-key")
+        .env("ANTHROPIC_BASE_URL", format!("http://{address}"));
+    let mut child = cmd.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output_lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    input.write_all(b"first turn\n").await.unwrap();
+    input.flush().await.unwrap();
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let line = output_lines.next_line().await.unwrap().expect("turn 1 closed early");
+            let event: Value = serde_json::from_str(&line).unwrap();
+            let done = event["type"] == "assistant" && event["text"] == r#"{"count":1}"#;
+            seen.push(event);
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("turn 1 did not finish");
+    wait_for_idle_model_reply(&mut input, &mut output_lines, &mut seen).await;
+    input.write_all(b"second turn\n").await.unwrap();
+    input.flush().await.unwrap();
+    drop(input);
+    while let Some(line) = tokio::time::timeout(Duration::from_secs(20), output_lines.next_line())
+        .await
+        .expect("turn 2 timed out")
+        .unwrap()
+    {
+        seen.push(serde_json::from_str(&line).unwrap());
+    }
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("multi-turn exit")
+        .unwrap();
+    server.abort();
+    assert!(status.success(), "multi-turn session failed: {seen:#?}");
+    assert_eq!(fs::read(&output).unwrap(), br#"{"count":2}"#);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_mode_restores_paste_mode_when_finalize_run_fails() {
+    let f = Fixture::new();
+    let schema = f.cwd.join("schema.json");
+    let output = f.cwd.join("answer.json");
+    fs::write(
+        &schema,
+        json!({"type": "object", "properties": {"count": {"type": "integer"}}, "required": ["count"]})
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(&output, "prior").unwrap();
+    let service = ScriptedAnthropicService::text(r#"{"count":"wrong"}"#).await.unwrap();
+    let args = [
+        "--plain", "--model", "claude-sonnet-4-6", "--permission-mode", "read-only",
+        "--output-schema", schema.to_str().unwrap(), "--last-message", output.to_str().unwrap(),
+        "return invalid json",
+    ];
+    let result = f.run(&args, "", Some(&service)).await;
+    failed(&result, "does not match output schema");
+    assert_eq!(fs::read_to_string(&output).unwrap(), "prior");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let on = stdout.find("\u{1b}[?2004h").expect("plain mode enables bracketed paste");
+    let off = stdout
+        .rfind("\u{1b}[?2004l")
+        .expect("plain mode must restore bracketed paste on finalize_run error");
+    assert!(off > on, "PASTE_MODE_OFF must follow PASTE_MODE_ON: {stdout:?}");
+}
+
+#[cfg(unix)]
+fn open_raw_pty() -> (std::fs::File, std::fs::File) {
+    use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg};
+
+    let pair = pty_open::open_pty(None).expect("open pty");
+    let mut raw = tcgetattr(&pair.slave).expect("tcgetattr");
+    cfmakeraw(&mut raw);
+    tcsetattr(&pair.slave, SetArg::TCSANOW, &raw).expect("tcsetattr");
+    (std::fs::File::from(pair.master), std::fs::File::from(pair.slave))
+}
+
+#[cfg(unix)]
+fn spawn_pty_drain(mut master: std::fs::File) -> tokio::task::JoinHandle<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        let mut out = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match master.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => out.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        out
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tty_json_one_shot_cancel_emits_only_json_lines_when_stderr_redirects_to_log() {
+    let f = Fixture::new();
+    let schema = f.cwd.join("schema.json");
+    let output = f.cwd.join("answer.json");
+    let started = f.root.path().join("bash-started");
+    let release = f.root.path().join("bash-release");
+    fs::write(
+        &schema,
+        json!({"type": "object", "properties": {"count": {"type": "integer"}}, "required": ["count"]})
+            .to_string(),
+    )
+    .unwrap();
+    fs::write(&output, "prior").unwrap();
+
+    let (address, requests, server) = spawn_cancel_sse_server(vec![
+        preamble_and_held_bash_sse("작업 안내", &started, &release),
+        plain_text_sse("msg_unreachable", r#"{"count":2}"#),
+    ])
+    .await;
+
+    let (master, slave) = open_raw_pty();
+    let args = [
+        "--json", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access",
+        "--output-schema", schema.to_str().unwrap(), "--last-message", output.to_str().unwrap(),
+        "run bash then return json",
+    ];
+    let mut command = f.command(&args, None);
+    command
+        .env("ANTHROPIC_API_KEY", "test-dummy-key")
+        .env("ANTHROPIC_BASE_URL", format!("http://{address}"))
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let pty_task = spawn_pty_drain(master);
+
+    wait_for_marker(&started).await;
+    send_sigint(&child);
+
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("CLI did not exit after SIGINT")
+        .unwrap();
+    let _ = fs::write(&release, b"");
+    server.abort();
+    let stdout_bytes = tokio::time::timeout(Duration::from_secs(10), pty_task)
+        .await
+        .expect("PTY reader did not close")
+        .unwrap();
+    let stdout_text = String::from_utf8_lossy(&stdout_bytes).into_owned();
+
+    assert!(!status.success(), "cancelled TTY --json must fail:\n{stdout_text}");
+    assert_eq!(fs::read_to_string(&output).unwrap(), "prior");
+    assert!(
+        !stdout_text.contains("zo could not start"),
+        "TTY --json must not append prose error to stdout:\n{stdout_text}"
+    );
+    assert!(
+        !stdout_text.contains("\u{1b}[?2004h") && !stdout_text.contains("\u{1b}[?2004l"),
+        "TTY --json must not emit paste mode escapes:\n{stdout_text}"
+    );
+    let mut parsed = Vec::new();
+    for line in stdout_text.lines().filter(|line| !line.trim().is_empty()) {
+        let value: Value = serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("every TTY --json stdout line must be JSON; got {line:?}: {error}"));
+        parsed.push(value);
+    }
+    assert!(
+        parsed.iter().any(|event| {
+            event["type"] == "result" && event["status"] == "failed" && event["output_validated"] == false
+        }),
+        "expected failed result event: {parsed:#?}"
+    );
+    assert!(
+        f.home.join("logs").join("zo-ide.log").exists(),
+        "expected stderr redirect log to be created on TTY run"
+    );
+    assert_eq!(requests.lock().await.len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tty_plain_one_shot_cancel_restores_paste_mode_on_error() {
+    let f = Fixture::new();
+    let output = f.cwd.join("answer.txt");
+    let started = f.root.path().join("bash-started");
+    let release = f.root.path().join("bash-release");
+    fs::write(&output, "prior").unwrap();
+
+    let (address, requests, server) = spawn_cancel_sse_server(vec![
+        preamble_and_held_bash_sse("작업 안내", &started, &release),
+        plain_text_sse("msg_unreachable", "done"),
+    ])
+    .await;
+
+    let (master, slave) = open_raw_pty();
+    let args = [
+        "--plain", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access",
+        "--last-message", output.to_str().unwrap(), "run bash",
+    ];
+    let mut command = f.command(&args, None);
+    command
+        .env("ANTHROPIC_API_KEY", "test-dummy-key")
+        .env("ANTHROPIC_BASE_URL", format!("http://{address}"))
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let pty_task = spawn_pty_drain(master);
+
+    wait_for_marker(&started).await;
+    send_sigint(&child);
+
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("CLI did not exit after SIGINT")
+        .unwrap();
+    let _ = fs::write(&release, b"");
+    server.abort();
+    let stdout_bytes = tokio::time::timeout(Duration::from_secs(10), pty_task)
+        .await
+        .expect("PTY reader did not close")
+        .unwrap();
+    let stdout_text = String::from_utf8_lossy(&stdout_bytes).into_owned();
+
+    assert!(!status.success(), "cancelled TTY --plain must fail:\n{stdout_text}");
+    assert_eq!(fs::read_to_string(&output).unwrap(), "prior");
+    let on = stdout_text
+        .find("\u{1b}[?2004h")
+        .expect("TTY --plain enables bracketed paste");
+    let off = stdout_text
+        .rfind("\u{1b}[?2004l")
+        .expect("TTY --plain must restore bracketed paste on cancel error");
+    assert!(off > on, "PASTE_MODE_OFF must follow PASTE_MODE_ON: {stdout_text:?}");
+    assert_eq!(requests.lock().await.len(), 1);
 }

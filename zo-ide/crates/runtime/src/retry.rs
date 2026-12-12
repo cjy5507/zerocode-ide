@@ -1049,22 +1049,43 @@ mod tests {
         assert_eq!(pre_attempts.get(), 1);
         assert_eq!(pre_notices.get(), 0);
 
-        let backoff_cancel = std::sync::Arc::new(AtomicBool::new(false));
-        let trigger_cancel = std::sync::Arc::clone(&backoff_cancel);
+        let fatal_cancel = AtomicBool::new(false);
+        let fatal_attempts = std::cell::Cell::new(0u32);
+        let fatal_notices = std::cell::Cell::new(0u32);
+        let nonretryable: Result<(), RetryError<String>> = retry_async_checked(
+            "test",
+            Some(&fatal_cancel),
+            None,
+            |_, _| {},
+            |_, _, _| {
+                fatal_notices.set(fatal_notices.get() + 1);
+                fatal_cancel.store(true, Ordering::SeqCst);
+            },
+            |attempt| {
+                fatal_attempts.set(attempt + 1);
+                async move { Err::<(), String>("HTTP 400 Bad Request".to_string()) }
+            },
+        )
+        .await;
+        assert_eq!(
+            nonretryable,
+            Err(RetryError::Failed("HTTP 400 Bad Request".to_string()))
+        );
+        assert_eq!(fatal_attempts.get(), 1);
+        assert_eq!(fatal_notices.get(), 0);
+        assert!(!fatal_cancel.load(Ordering::SeqCst));
+
+        let backoff_cancel = AtomicBool::new(false);
         let backoff_attempts = std::cell::Cell::new(0u32);
         let backoff_notices = std::cell::Cell::new(0u32);
         let cancelled: Result<(), RetryError<String>> = retry_async_checked(
             "test",
-            Some(backoff_cancel.as_ref()),
+            Some(&backoff_cancel),
             None,
             |_, _| {},
             |_, _, _| {
                 backoff_notices.set(backoff_notices.get() + 1);
-                let flag = std::sync::Arc::clone(&trigger_cancel);
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    flag.store(true, Ordering::SeqCst);
-                });
+                backoff_cancel.store(true, Ordering::SeqCst);
             },
             |attempt| {
                 backoff_attempts.set(attempt + 1);

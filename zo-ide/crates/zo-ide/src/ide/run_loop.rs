@@ -39,6 +39,83 @@ const PASTE_MODE_OFF: &str = "\u{1b}[?2004l";
 /// 유휴 상태에서 Ctrl-C 두 번이 이 간격 안에 오면 종료.
 const DOUBLE_INTERRUPT_WINDOW: Duration = Duration::from_secs(1);
 
+/// Restores bracketed-paste mode (`PASTE_MODE_OFF`) on every exit path when
+/// plain mode enabled it, including errors returned by `finalize_run`.
+struct PasteModeGuard {
+    enabled: bool,
+}
+
+impl PasteModeGuard {
+    fn enter(enabled: bool) -> Self {
+        if enabled {
+            let mut stdout = std::io::stdout();
+            let _ = stdout.write_all(PASTE_MODE_ON.as_bytes());
+            let _ = stdout.flush();
+        }
+        Self { enabled }
+    }
+
+    fn exit_to<W: Write>(&mut self, out: &mut W) {
+        if self.enabled {
+            self.enabled = false;
+            let _ = out.write_all(PASTE_MODE_OFF.as_bytes());
+            let _ = out.flush();
+        }
+    }
+
+    fn exit(&mut self) {
+        let mut stdout = std::io::stdout();
+        self.exit_to(&mut stdout);
+    }
+}
+
+impl Drop for PasteModeGuard {
+    fn drop(&mut self) {
+        self.exit();
+    }
+}
+
+/// Persistent Ctrl-C listener kept outside `select!` loops so another ready
+/// branch never drops an already-delivered interrupt.
+struct CtrlC {
+    #[cfg(unix)]
+    signal: Option<tokio::signal::unix::Signal>,
+    #[cfg(not(unix))]
+    pending: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>,
+}
+
+impl CtrlC {
+    fn new() -> Self {
+        Self {
+            #[cfg(unix)]
+            signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
+            #[cfg(not(unix))]
+            pending: Box::pin(tokio::signal::ctrl_c()),
+        }
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(signal) = self.signal.as_mut() {
+                if signal.recv().await.is_some() {
+                    return;
+                }
+                self.signal = None;
+            }
+            std::future::pending::<()>().await;
+        }
+        #[cfg(not(unix))]
+        {
+            if self.pending.as_mut().await.is_ok() {
+                self.pending = Box::pin(tokio::signal::ctrl_c());
+            } else {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
 static KEEP_LIST_HELP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     Slash::CATALOG.iter().filter(|command| command.handled_in_pipe())
         .map(|command| format!("{:<20} {}", command.name(), command.description()))
@@ -240,13 +317,9 @@ async fn run_frontend(
     headless_loop: Option<HeadlessLoop>,
 ) -> Result<HeadlessRunOutcome, Box<dyn std::error::Error>> {
     install_stderr_redirect(flags);
-    let mut stdout = std::io::stdout();
     // 괄호 붙여넣기 모드는 사람의 터미널에 거는 것이다. JSON 계약은 첫 줄부터
     // 파싱돼야 하므로 제어 시퀀스를 한 바이트도 내지 않는다.
-    if !flags.json {
-        let _ = stdout.write_all(PASTE_MODE_ON.as_bytes());
-        let _ = stdout.flush();
-    }
+    let mut paste_mode = PasteModeGuard::enter(!flags.json);
 
     let options = render_options(flags, &session);
     let input_source = options.input;
@@ -305,10 +378,7 @@ async fn run_frontend(
         // (`tools::stdin_is_terminal`, t-78118).
         let _ = tools::stdin_is_terminal();
         if let Err(error) = spawn_stdin_pump(input_tx) {
-            if !flags.json {
-                let _ = stdout.write_all(PASTE_MODE_OFF.as_bytes());
-                let _ = stdout.flush();
-            }
+            paste_mode.exit();
             return Err(error.into());
         }
     }
@@ -331,6 +401,7 @@ async fn run_frontend(
     // 유휴로 들어간다 — 배너 직후가 첫 마커 자리다.
     renderer.idle_marker();
     let mut last_interrupt: Option<Instant> = None;
+    let mut ctrl_c = CtrlC::new();
     let reason = loop {
         if renderer.write_failed() {
             break ExitReason::OutputClosed;
@@ -378,35 +449,28 @@ async fn run_frontend(
                             SlashOutcome::Continue => {}
                             SlashOutcome::Exit => break ExitReason::UserExit,
                             SlashOutcome::Turn(prompt) => {
-                                let completion = run_one_turn(&mut session, &prompt, &mut renderer, &mut input_rx, reporter.as_ref(), None).await;
-                                last_turn_cancelled = completion.outcome.cancelled;
-                                if completion.exit == TurnExit::ExitAfter {
-                                    break if completion.outcome.cancelled {
-                                        ExitReason::Interrupted
-                                    } else {
-                                        ExitReason::UserExit
-                                    };
+                                last_interrupt = None;
+                                let completion = run_one_turn(&mut session, &prompt, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
+                                if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
+                                    break reason;
                                 }
                             }
                             SlashOutcome::Compact(focus) => {
-                                run_compaction(&mut session, focus, &mut renderer).await;
+                                run_compaction(&mut session, focus, &mut renderer, &mut ctrl_c).await;
                             }
                         }
                     } else {
-                        let completion = run_one_turn(&mut session, trimmed, &mut renderer, &mut input_rx, reporter.as_ref(), None).await;
-                        last_turn_cancelled = completion.outcome.cancelled;
-                        if completion.exit == TurnExit::ExitAfter {
-                            break if completion.outcome.cancelled {
-                                ExitReason::Interrupted
-                            } else {
-                                ExitReason::UserExit
-                            };
+                        last_interrupt = None;
+                        let completion = run_one_turn(&mut session, trimmed, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
+                        if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
+                            break reason;
                         }
                     }
                     if drive_autonomy(
                         &mut session,
                         &mut renderer,
                         &mut input_rx,
+                        &mut ctrl_c,
                         reporter.as_ref(),
                         headless_loop.as_ref().and_then(HeadlessLoopRun::id),
                     )
@@ -440,6 +504,7 @@ async fn run_frontend(
                     &mut session,
                     &mut renderer,
                     &mut input_rx,
+                    &mut ctrl_c,
                     reporter.as_ref(),
                     headless_loop.as_ref().and_then(HeadlessLoopRun::id),
                 )
@@ -465,19 +530,16 @@ async fn run_frontend(
                 // The window's mail notice opens the next turn (t-75726).
                 Command::Notice { text } => {
                     session.mark_notice_turn();
-                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, reporter.as_ref(), None).await;
-                    last_turn_cancelled = completion.outcome.cancelled;
-                    if completion.exit == TurnExit::ExitAfter {
-                        break if completion.outcome.cancelled {
-                            ExitReason::Interrupted
-                        } else {
-                            ExitReason::UserExit
-                        };
+                    last_interrupt = None;
+                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
+                    if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
+                        break reason;
                     }
                     if drive_autonomy(
                         &mut session,
                         &mut renderer,
                         &mut input_rx,
+                        &mut ctrl_c,
                         reporter.as_ref(),
                         headless_loop.as_ref().and_then(HeadlessLoopRun::id),
                     )
@@ -492,19 +554,16 @@ async fn run_frontend(
                     renderer.idle_marker();
                 }
                 Command::Steer { text } => {
-                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, reporter.as_ref(), None).await;
-                    last_turn_cancelled = completion.outcome.cancelled;
-                    if completion.exit == TurnExit::ExitAfter {
-                        break if completion.outcome.cancelled {
-                            ExitReason::Interrupted
-                        } else {
-                            ExitReason::UserExit
-                        };
+                    last_interrupt = None;
+                    let completion = run_one_turn(&mut session, &text, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
+                    if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
+                        break reason;
                     }
                     if drive_autonomy(
                         &mut session,
                         &mut renderer,
                         &mut input_rx,
+                        &mut ctrl_c,
                         reporter.as_ref(),
                         headless_loop.as_ref().and_then(HeadlessLoopRun::id),
                     )
@@ -520,7 +579,7 @@ async fn run_frontend(
                 }
                 _ => {}
             },
-            _ = tokio::signal::ctrl_c() => {
+            () = ctrl_c.wait() => {
                 if headless_loop.is_some() {
                     break ExitReason::Interrupted;
                 }
@@ -552,12 +611,22 @@ async fn run_frontend(
             has_schema: session.invocation.schema.is_some(),
             cancel_policy,
         },
-    )?;
-    if !flags.json {
-        let _ = stdout.write_all(PASTE_MODE_OFF.as_bytes());
-    }
-    let _ = stdout.flush();
-    Ok(outcome)
+    );
+    paste_mode.exit();
+    let _ = std::io::stdout().flush();
+    outcome.map_err(Into::into)
+}
+
+fn exit_after_turn(
+    completion: &TurnCompletion,
+    last_turn_cancelled: &mut bool,
+) -> Option<ExitReason> {
+    *last_turn_cancelled = completion.outcome.cancelled;
+    (completion.exit == TurnExit::ExitAfter).then_some(if completion.outcome.cancelled {
+        ExitReason::Interrupted
+    } else {
+        ExitReason::UserExit
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1003,6 +1072,7 @@ async fn run_one_turn<W: Write>(
     input: &str,
     renderer: &mut Renderer<W>,
     input_rx: &mut mpsc::Receiver<InputEvent>,
+    ctrl_c: &mut CtrlC,
     reporter: Option<&HookReporter>,
     autonomous: Option<crate::autonomy::TurnWrites>,
 ) -> TurnCompletion {
@@ -1064,6 +1134,12 @@ async fn run_one_turn<W: Write>(
         tokio::select! {
             biased;
             result = &mut turn => break result,
+            () = ctrl_c.wait() => {
+                if let Some(prompt) = pending.take() {
+                    prompt.dismiss();
+                }
+                turn_scaffold.cancel_turn();
+            }
             Some(block) = block_rx.recv() => {
                 let is_permission = matches!(&block, RenderBlock::PermissionPrompt(_));
                 let is_question = matches!(&block, RenderBlock::UserQuestionPrompt(_));
@@ -1182,12 +1258,6 @@ async fn run_one_turn<W: Write>(
                     }
                 }
             },
-            _ = tokio::signal::ctrl_c() => {
-                if let Some(prompt) = pending.take() {
-                    prompt.dismiss();
-                }
-                turn_scaffold.cancel_turn();
-            }
         }
     };
     // The boxed future borrows `session`; destroy it before restoring the
@@ -1213,6 +1283,9 @@ async fn run_one_turn<W: Write>(
         prompt.dismiss();
     }
     renderer.finish_turn();
+    if let Ok(summary) = &outcome {
+        renderer.set_last_assistant_message(crate::automation::final_assistant_text(summary));
+    }
     let verdict = TurnVerdict::of(&outcome);
     // What the turn leaves running rides its end frame and its `Stop`
     // (t-158340), as the TUI's turns say it.
@@ -1267,6 +1340,7 @@ struct HeadlessFrontend<'a, W: Write> {
     session: &'a mut PlainSession,
     renderer: &'a mut Renderer<W>,
     input_rx: &'a mut mpsc::Receiver<InputEvent>,
+    ctrl_c: &'a mut CtrlC,
     reporter: Option<&'a HookReporter>,
     /// The `--loop-*` loop, whose iterations get a machine-facing boundary record.
     headless_id: Option<&'a str>,
@@ -1299,6 +1373,7 @@ impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
             prompt,
             self.renderer,
             self.input_rx,
+            self.ctrl_c,
             self.reporter,
             Some(writes),
         )
@@ -1339,6 +1414,7 @@ async fn drive_autonomy<W: Write>(
     session: &mut PlainSession,
     renderer: &mut Renderer<W>,
     input_rx: &mut mpsc::Receiver<InputEvent>,
+    ctrl_c: &mut CtrlC,
     reporter: Option<&HookReporter>,
     headless_id: Option<&str>,
 ) -> Drive {
@@ -1346,6 +1422,7 @@ async fn drive_autonomy<W: Write>(
         session,
         renderer,
         input_rx,
+        ctrl_c,
         reporter,
         headless_id,
     };
@@ -1491,6 +1568,7 @@ async fn run_compaction<W: Write>(
     session: &mut PlainSession,
     focus: Option<String>,
     renderer: &mut Renderer<W>,
+    ctrl_c: &mut CtrlC,
 ) {
     let (mut turn_scaffold, mut block_rx) = TurnScaffold::start(session);
     let outcome = {
@@ -1499,6 +1577,7 @@ async fn run_compaction<W: Write>(
             tokio::select! {
                 biased;
                 outcome = &mut compaction => break outcome,
+                () = ctrl_c.wait() => turn_scaffold.cancel_turn(),
                 Some(block) = block_rx.recv() => {
                     let _ = turn_scaffold.publish(&block);
                     let _ = renderer.push(block);
@@ -1515,7 +1594,6 @@ async fn run_compaction<W: Write>(
                         note(renderer, &crate::status_format::account_switch_notice(&label));
                     }
                 },
-                _ = tokio::signal::ctrl_c() => turn_scaffold.cancel_turn(),
             }
         }
     };
@@ -2173,5 +2251,54 @@ mod tests {
         assert_eq!(loop_res.expect("headless loop exit").exit_code, crate::autonomy::limits::HEADLESS_LOOP_EXIT_INTERRUPTED);
         assert_eq!(std::fs::read_to_string(&last_path).expect("read"), "prior");
         assert!(loop_events.iter().any(|event| event["type"] == "result" && event["status"] == "failed"));
+    }
+
+    #[test]
+    fn exit_after_turn_updates_cancelled_state_and_maps_exit_reason() {
+        let completion = |exit, cancelled| super::TurnCompletion {
+            exit,
+            outcome: super::TurnOutcome {
+                cancelled,
+                ..Default::default()
+            },
+        };
+        let mut last_cancelled = false;
+        assert_eq!(
+            super::exit_after_turn(&completion(super::TurnExit::Continue, true), &mut last_cancelled),
+            None
+        );
+        assert!(last_cancelled);
+
+        assert_eq!(
+            super::exit_after_turn(&completion(super::TurnExit::Continue, false), &mut last_cancelled),
+            None
+        );
+        assert!(!last_cancelled);
+
+        assert_eq!(
+            super::exit_after_turn(&completion(super::TurnExit::ExitAfter, true), &mut last_cancelled),
+            Some(super::ExitReason::Interrupted)
+        );
+        assert!(last_cancelled);
+
+        assert_eq!(
+            super::exit_after_turn(&completion(super::TurnExit::ExitAfter, false), &mut last_cancelled),
+            Some(super::ExitReason::UserExit)
+        );
+        assert!(!last_cancelled);
+    }
+
+    #[test]
+    fn paste_mode_guard_restores_once_on_exit_and_is_noop_when_disabled() {
+        let mut out = Vec::new();
+        let mut enabled = super::PasteModeGuard { enabled: true };
+        enabled.exit_to(&mut out);
+        enabled.exit_to(&mut out);
+        assert_eq!(out, super::PASTE_MODE_OFF.as_bytes());
+
+        let mut json_out = Vec::new();
+        let mut disabled = super::PasteModeGuard { enabled: false };
+        disabled.exit_to(&mut json_out);
+        assert!(json_out.is_empty());
     }
 }

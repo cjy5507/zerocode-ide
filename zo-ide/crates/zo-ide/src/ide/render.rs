@@ -657,6 +657,11 @@ impl<W: Write> Renderer<W> {
         &self.last_answer
     }
 
+    /// 턴 완료 뒤 검증된 최종 어시스턴트 원문을 그대로 보존한다.
+    pub fn set_last_assistant_message(&mut self, answer: impl Into<String>) {
+        self.last_answer = answer.into();
+    }
+
     /// 턴을 닫는다: 열린 텍스트 세그먼트를 flush 하고, 본 적 있는 `Usage` 로
     /// `tokens used` 푸터를 찍는다. `Usage` 가 없었으면 푸터도 없다.
     pub fn finish_turn(&mut self) {
