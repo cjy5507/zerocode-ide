@@ -75,7 +75,7 @@ const LIGHT_FOOTER_CWD: Color = Color::Rgb(40, 96, 48);
 const LIGHT_TABLE_HEADER: Color = Color::Rgb(108, 76, 21);
 const LIGHT_WARNING_NOTICE: Color = Color::Rgb(139, 98, 20);
 
-/// Six-stop Devin-style rainbow ramp for the footer effort badge on dark
+/// Six-stop Devin-style rainbow ramp for the model picker effort badge on dark
 /// grounds (coral, warm amber, soft yellow, mint green, sky cyan, lavender
 /// violet). Values were chosen directly for >= 4.5:1 WCAG contrast on the dark
 /// stand-in ground (`#2d353b`, measured minimum 5.26:1) and are additionally
@@ -89,10 +89,10 @@ pub(crate) const DARK_EFFORT_RAINBOW: [(u8, u8, u8); 6] = [
     (196, 155, 255),
 ];
 
-/// Deeper saturated six-stop rainbow ramp for light grounds, chosen for
-/// at least 4.5:1 WCAG contrast on the light stand-in ground (`#d5d6db`,
-/// measured minimum 4.61:1) and lifted via [`ensure_marks_fg_contrast_on`] on
-/// measured backgrounds.
+/// Deeper saturated six-stop rainbow ramp for the model picker effort badge on
+/// light grounds, chosen for at least 4.5:1 WCAG contrast on the light stand-in
+/// ground (`#d5d6db`, measured minimum 4.61:1) and lifted via
+/// [`ensure_marks_fg_contrast_on`] on measured backgrounds.
 pub(crate) const LIGHT_EFFORT_RAINBOW: [(u8, u8, u8); 6] = [
     (178, 28, 56),
     (150, 66, 0),
@@ -102,7 +102,7 @@ pub(crate) const LIGHT_EFFORT_RAINBOW: [(u8, u8, u8); 6] = [
     (108, 58, 178),
 ];
 
-/// Interpolated rainbow stop for character `index` of `total` in the footer
+/// Interpolated rainbow stop for character `index` of `total` in the model picker
 /// effort badge, contrast-fitted against `ground` when measured.
 #[must_use]
 pub(crate) fn effort_rainbow_color(

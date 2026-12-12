@@ -690,6 +690,7 @@ fn list_view(agents: &[SubagentProgress], shells: &[Shell], selected: usize, now
         title: title.to_string(),
         title_style: Style::new().bold(),
         note,
+        note_effort: None,
         rows,
         selected,
         footer: list_footer(selected >= agents.len() && !shells.is_empty()),
@@ -795,6 +796,7 @@ fn shell_view(task: Option<&Task>, now: u64, kept: Option<(usize, Option<usize>)
         title: clean(first_line(task.map_or("", |task| task.prompt.as_str()))),
         title_style: Style::new().bold(),
         note: format!("shell · {} · {state}", fmt_elapsed_compact(ran)),
+        note_effort: None,
         selected: selected.min(last),
         rows,
         footer: "up/down scroll · esc back".to_string(),
@@ -863,6 +865,7 @@ fn detail_view(agent: &SubagentProgress, selected: usize) -> Picker {
             fmt_elapsed_compact(agent.elapsed.as_secs()),
             clean(&agent.agent_id)
         ),
+        note_effort: None,
         selected: selected.min(rows.len().saturating_sub(1)),
         rows,
         footer: "m message · s stop · up/down scroll · esc agents".to_string(),
@@ -876,6 +879,7 @@ fn stop_view(label: &str) -> Picker {
         title: format!("Stop {}?", clean(label)),
         title_style: Style::new().bold(),
         note: "Only a live agent owned by this session and zo process can be stopped.".to_string(),
+        note_effort: None,
         rows: vec![
             PickerRow {
                 label: "Keep running".to_string(),
