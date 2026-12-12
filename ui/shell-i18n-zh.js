@@ -8861,6 +8861,7 @@ registerI18nCatalog("zh", {
     "bots.activityRunningCommand": "正在运行命令",
     "bots.activityWaitingApproval": "等待批准",
     "bots.activityWritingReply": "正在撰写回复",
+    "bots.activityBrowserComplete": "浏览器操作已完成",
     "bots.discussionOpening": "讨论中 · {{done}}/{{total}} 位已回复",
     "bots.discussionRebuttal": "正在协调观点 · {{done}}/{{total}}",
     "bots.discussionSynthesizing": "正在汇总结论…",

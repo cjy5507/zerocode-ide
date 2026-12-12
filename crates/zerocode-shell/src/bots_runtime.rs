@@ -1089,19 +1089,26 @@ impl BotsRuntime {
 
     pub(crate) fn active_turns_snapshot(&self, channel_id: &str) -> ActiveChannelSnapshot {
         let state = self.lock_state();
-        let mut streams: Vec<BotActiveTurnSnapshot> = state
-            .live_snapshots
-            .iter()
-            .filter(|((ch, _), _)| ch == channel_id)
-            .map(|(_, snap)| snap.clone())
-            .collect();
-        for turn in state.active_turns.values() {
-            if turn.channel_id == channel_id
-                && !streams.iter().any(|snap| snap.bot_id == turn.bot_id)
+        let mut streams = Vec::new();
+        for turn in state
+            .active_turns
+            .values()
+            .filter(|turn| turn.channel_id == channel_id)
+        {
+            let key = (turn.channel_id.clone(), turn.bot_id.clone());
+            // A cancelled call can still hold its slot until the runner exits.
+            if state
+                .turn_cancels
+                .get(&key)
+                .is_some_and(TurnCancel::is_cancelled)
             {
-                streams.push(BotActiveTurnSnapshot {
-                    bot_id: turn.bot_id.clone(),
-                    channel_id: channel_id.to_string(),
+                continue;
+            }
+            streams.push(match state.live_snapshots.get(&key) {
+                Some(stream) => stream.clone(),
+                None => BotActiveTurnSnapshot {
+                    bot_id: key.1,
+                    channel_id: key.0,
                     mood: state
                         .moods
                         .get(&turn.bot_id)
@@ -1110,21 +1117,41 @@ impl BotsRuntime {
                     activity: Some(BotActivityKind::Thinking),
                     activity_target: None,
                     live_text: None,
-                });
-            }
+                },
+            });
         }
         streams.sort_by(|a, b| a.bot_id.cmp(&b.bot_id));
-        let discussion_progress = state.discussion_snapshots.get(channel_id).cloned();
+        let discussion_progress = state
+            .discussion_snapshots
+            .get(channel_id)
+            .filter(|_| {
+                !state
+                    .active_discussions
+                    .get(channel_id)
+                    .is_some_and(TurnCancel::is_cancelled)
+            })
+            .cloned();
         let pending_approvals: Vec<BotApproval> = state
             .approvals
             .iter()
             .filter(|card| card.channel_id == channel_id && card.status == "pending")
             .cloned()
             .collect();
-        let background_active = !streams.is_empty()
-            || discussion_progress.is_some()
-            || !pending_approvals.is_empty()
-            || state.running_relays.contains_key(channel_id);
+        let relay_open = state.running_relays.get(channel_id).is_some_and(|open| {
+            state
+                .relays
+                .get(channel_id)
+                .is_some_and(|relay| relay.generation == *open)
+        });
+        let background_active = streams.iter().any(|stream| {
+            stream.mood == BotMood::Working
+                && stream.activity != Some(BotActivityKind::WaitingApproval)
+                && !pending_approvals
+                    .iter()
+                    .any(|card| card.bot_id == stream.bot_id)
+        }) || (streams.is_empty()
+            && pending_approvals.is_empty()
+            && (discussion_progress.is_some() || relay_open));
         ActiveChannelSnapshot {
             channel_id: channel_id.to_string(),
             streams,
@@ -8135,6 +8162,59 @@ mod tests {
             rt.select_failover_account(&bot, "acct-primary", &[], after),
             Some("acct-b1".to_string())
         );
+    }
+
+    #[test]
+    fn pending_approval_alone_is_not_background_work() {
+        let rt = BotsRuntime::default();
+        let card = approval_card("appr-snap", "bot-snap", "ch-snap", "bash", 1_000);
+        let _waiting = rt.register_approval_waiter(card.clone());
+
+        let snap = rt.active_turns_snapshot("ch-snap");
+        assert_eq!(snap.pending_approvals, [card]);
+        assert!(!snap.background_active);
+    }
+
+    #[test]
+    fn waiting_for_an_answer_is_not_running_a_discussion() {
+        let rt = BotsRuntime::default();
+        let bot = make_bot("bot-snap", BotProvider::Claude, "acct-1");
+        rt.begin_human_turn(TurnHand::Person, "ch-snap", &bot, 1_000)
+            .expect("begin turn");
+        rt.record_live_snapshot(
+            "ch-snap",
+            &bot.id,
+            BotMood::Waiting,
+            Some(BotActivityKind::WaitingApproval),
+            None,
+            None,
+        );
+        rt.record_discussion_progress("ch-snap", DiscussionPhase::Opening, 0, 2, vec![bot.id]);
+        let snap = rt.active_turns_snapshot("ch-snap");
+        assert_eq!(snap.streams.len(), 1);
+        assert!(!snap.background_active);
+    }
+
+    #[test]
+    fn snapshot_omits_cancelled_work_before_the_turn_finishes() {
+        let rt = BotsRuntime::default();
+        let bot = make_bot("bot-snap", BotProvider::Claude, "acct-1");
+        rt.begin_human_turn(TurnHand::Person, "ch-snap", &bot, 1_000)
+            .expect("begin turn");
+        rt.record_live_snapshot(
+            "ch-snap",
+            &bot.id,
+            BotMood::Working,
+            None,
+            None,
+            Some("cancelled reply".to_string()),
+        );
+        rt.cancel_turn(TurnHand::Person, "ch-snap", &bot.id)
+            .expect("person stop")
+            .expect("stopped turn");
+        let snap = rt.active_turns_snapshot("ch-snap");
+        assert!(snap.streams.is_empty());
+        assert!(!snap.background_active);
     }
 
     #[test]

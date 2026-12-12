@@ -876,6 +876,8 @@ body {
 .bots-approvals {
   display: flex;
   flex-direction: column;
+  max-block-size: 40%;
+  overflow-y: auto;
   gap: 6px;
   padding: 8px 16px;
   background: var(--surface-deck);
@@ -888,6 +890,8 @@ body {
 
 .bots-approval-card {
   display: flex;
+  flex: none;
+  overflow-wrap: anywhere;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -901,6 +905,7 @@ body {
 
 .bots-approval-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -911,7 +916,7 @@ body {
   gap: var(--space-2);
 }
 
-.bots-question-title {
+.bots-request-title {
   margin: 0;
   font: var(--type-label-13);
   font-weight: 600;
@@ -2761,6 +2766,30 @@ h3.bots-md-h {
 }
 
 .bots-live-banner[hidden] {
+  display: none;
+}
+
+.bots-live-status {
+  max-inline-size: 100%;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  overflow-wrap: anywhere;
+}
+
+.bots-live-status summary {
+  cursor: pointer;
+}
+
+.bots-live-status summary:focus-visible {
+  outline: 2px solid var(--ink-chalk);
+}
+
+.bots-live-status code {
+  display: block;
+  padding-block: var(--space-1);
+}
+
+.bots-live-status + .bots-msg-row:has(.bots-msg-text:empty) {
   display: none;
 }
 

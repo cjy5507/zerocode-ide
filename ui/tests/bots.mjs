@@ -1281,6 +1281,168 @@ async function checkRoomNamesAndUnread(page, baseUrl) {
 
 /* 1.1.202: the person's Stop ends a running turn and keeps nothing of the bot's; a question a bot asks is a card of its
  * own, with its choices and a line for the person's own words, and is never an allow or a refusal. */
+async function checkRoomActivity(page, baseUrl) {
+  const frames = () => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const snapshot = async (snap, hold = false) => {
+    const count = await page.evaluate(({ snap, hold }) => {
+      const state = window.__TEST_STATE__;
+      state.activeTurnsSnapshot = snap;
+      state.holdSnapshot = hold;
+      const before = state.counts.bots_active_turns_snapshot || 0;
+      window.dispatchEvent(new Event("focus"));
+      return before;
+    }, { snap, hold });
+    await page.waitForFunction((before) => window.__TEST_STATE__.counts.bots_active_turns_snapshot > before, count);
+    await frames();
+  };
+
+  await stageB2Case(page, baseUrl, "pending requests identify their room and keep answers across updates", async () => {
+    const question = { id: "main", channel_id: "ch-main", bot_id: "bot-research", kind: "question", status: "pending",
+      questions: [{ id: "when", header: "", question: "언제 시작할까요?", options: [] }] };
+    const pending = { streams: [], pending_approvals: [question], background_active: true };
+    await snapshot(pending);
+    expect(await page.evaluate(() => document.getElementById("room-bg-indicator").hidden), "a pending card alone is not running work");
+    await snapshot({ ...pending, discussion_progress: { phase: "opening", completed: 0, total: 2 },
+      streams: [{ bot_id: question.bot_id, mood: "waiting", activity: "waiting_approval" }] });
+    expect(await page.evaluate(() => document.getElementById("room-bg-indicator").hidden), "discussion progress does not turn a waiting room into running work");
+    await page.evaluate((question) => {
+      const input = document.querySelector('[data-approval-id="main"] input');
+      input.focus();
+      input.value = "내일";
+      input.dispatchEvent(new Event("input"));
+      window.__TEST_STATE__.answer = input;
+      for (const approval of [
+        { ...question, id: "other", channel_id: "ch-design" },
+        { ...question, id: "allow", channel_id: "ch-design", kind: "approval", tool: "Read", summary: "안내문" },
+        { ...question, id: "unknown", channel_id: "ch-extra", bot_id: "bot-extra", kind: "approval" },
+      ]) window.__TEST_STATE__.deltaListener({ kind: "approval_requested", channel_id: approval.channel_id, approval });
+    }, question);
+    await frames();
+    await snapshot(pending);
+    const cards = await page.evaluate(() => {
+      const answer = window.__TEST_STATE__.answer;
+      return { typed: answer.value, focused: document.activeElement === answer,
+        ...Object.fromEntries([...document.querySelectorAll("#approvals-strip .bots-approval-card")].map((el) =>
+          [el.dataset.approvalId, el.getClientRects().length ? el.innerText : ""])) };
+    });
+    expect(cards.focused && cards.typed === "내일", "a snapshot must not move focus or lose a typed answer");
+    for (const [id, room, bot] of [["main", "ch-main", "기획봇"], ["other", "디자인 리뷰", "기획봇"], ["allow", "디자인 리뷰", "기획봇"], ["unknown", "ch-extra", "bot-extra"]]) {
+      expect(cards[id]?.includes(room) && cards[id].includes(bot), `request ${id} must visibly name ${room} and ${bot}: ${cards[id]}`);
+    }
+    await snapshot(pending, true);
+    await page.evaluate(() => document.querySelector('[data-approval-id="main"] .bots-btn-primary').click());
+    await page.waitForFunction(() => !document.querySelector('[data-approval-id="main"]'));
+    await page.evaluate(() => {
+      const s = window.__TEST_STATE__;
+      s.deltaListener({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working", live_text: "합류" });
+    });
+    await frames();
+    await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+    await frames();
+    expect(await page.evaluate(() => window.__TEST_STATE__.resolveCalls[0].approval_id === "main"
+      && !document.querySelector('[data-approval-id="main"]') && document.querySelector('[data-approval-id="other"]') !== null
+      && document.getElementById("live-stream-text")?.textContent === "합류"), "a stale snapshot must not undo an answer or a newly joined stream");
+  }, "&bubbles");
+
+  await stageB2Case(page, baseUrl, "delegation Stop covers both live members and late snapshots", async () => {
+    const streams = ["bot-reviewer", "bot-writer"].map((bot_id) => ({ channel_id: "ch-main", bot_id, mood: "working", live_text: bot_id }));
+    const running = { streams, background_active: true };
+    await snapshot(running);
+    expect(await page.evaluate(() => document.querySelectorAll(".bots-live-slot").length === 2
+      && document.getElementById("btn-stop-turn").innerText === "분담 전체 중지"), "two active members under a plan are a split, not a discussion");
+    await snapshot(running, true);
+    await page.evaluate(() => {
+      Object.assign(window.__TEST_STATE__, { pendingPeer: {}, deferCancelDelta: true });
+      document.getElementById("btn-stop-turn").click();
+    });
+    await frames();
+    await page.evaluate((streams) => {
+      const s = window.__TEST_STATE__;
+      s.releaseSnapshot();
+      for (const stream of streams) s.deltaListener({ ...stream, kind: "turn_streaming", live_text: "늦은 응답" });
+    }, streams);
+    await frames();
+    const stopped = () => page.evaluate(() => document.getElementById("live-stream-banner").hidden && document.getElementById("room-bg-indicator").hidden);
+    expect(await stopped(), "no peer stream or indicator returns after a room Stop");
+    const approval = { id: "retry", bot_id: "bot-reviewer", channel_id: "ch-main", status: "pending", kind: "approval", tool: "Read" };
+    await snapshot({ streams: [], pending_approvals: [approval], background_active: false });
+    expect(await stopped() && await page.evaluate(() => !!document.querySelector('[data-approval-id="retry"]')), "new pending cards survive a stop without reviving the old reply");
+    await page.evaluate((approval) => {
+      const tell = window.__TEST_STATE__.deltaListener;
+      tell({ kind: "approval_resolved", channel_id: "ch-main", approval: { ...approval, status: "cancelled" } });
+      // Routines have no human_message. The runtime first sends thinking without any words.
+      tell({ kind: "turn_streaming", channel_id: "ch-main", bot_id: approval.bot_id, mood: "working", activity: "thinking" });
+    }, approval);
+    await frames();
+    expect(await page.evaluate(() => !document.querySelector('[data-approval-id="retry"]') && !document.getElementById("live-stream-banner").hidden
+      && !document.getElementById("btn-stop-turn").hidden && document.getElementById("btn-stop-turn").innerText === "중지"
+      && !document.getElementById("btn-stop-turn").disabled), "a routine after the split has its own Stop and no cancelled request");
+    await snapshot({ ...running, discussion_progress: { phase: "opening", completed: 1, total: 2 } });
+    expect(await page.evaluate(() => !document.getElementById("room-discussion-progress").hidden
+      && !document.getElementById("room-bg-indicator").hidden && document.getElementById("btn-stop-turn").innerText === "토론 중지"), "new discussion progress after a split has its own Stop");
+    await page.evaluate(() => document.getElementById("btn-stop-turn").click());
+    await frames();
+    await snapshot({ streams: [{ ...streams[1], live_text: "다시 시작" }], background_active: true });
+    expect(await page.evaluate(() => document.getElementById("live-stream-text")?.textContent === "다시 시작"
+      && document.getElementById("btn-stop-turn").innerText === "중지"), "a snapshot requested after Stop can join a new turn without a human message");
+    await snapshot({ streams: [], pending_approvals: [], background_active: false });
+    expect(await stopped() && await page.evaluate(() => document.getElementById("btn-stop-turn").hidden), "an authoritative idle snapshot clears the last Stop");
+  }, "&delegation");
+
+  await stageB2Case(page, baseUrl, "Codex status is separate from a live answer without redrawing other controls", async () => {
+    const marker = '::browser-complete{title="Checked browser availability"}';
+    const stream = async (text, bot = "bot-reviewer") => {
+      await page.evaluate(({ text, bot }) => window.__TEST_STATE__.deltaListener({
+        kind: "turn_streaming", channel_id: "ch-main", bot_id: bot, mood: "working", live_text: text,
+      }), { text, bot });
+      await frames();
+    };
+    await stream("일반 답변");
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.words = document.getElementById("live-stream-text");
+      state.approval = document.querySelector(".bots-approval-card");
+      state.mutations = 0;
+      const observer = new MutationObserver((records) => { state.mutations += records.length; });
+      for (const id of ["bots-rail", "active-bot-banner", "approvals-strip", "discussion-cost", "shared-settings-list"]) {
+        observer.observe(document.getElementById(id), { childList: true, attributes: true, subtree: true, characterData: true });
+      }
+    });
+    for (const literal of [marker.slice(0, -1), `예시: ${marker}`, `${marker} 설명`, `> ${marker}`, `\`${marker}\``, `\`\`\`\n${marker}\n\`\`\``, `~~~\n${marker}`]) {
+      await stream(literal);
+      expect(await page.evaluate(() => document.getElementById("live-stream-text").textContent.includes("::browser-complete")
+        && !document.querySelector(".bots-live-slot details")), `keep literal text: ${literal}`);
+    }
+    await stream(`시작\n${marker}`);
+    await page.evaluate(() => {
+      const details = document.querySelector(".bots-live-slot details");
+      if (details) details.open = true;
+    });
+    await stream(`시작\n${marker}\n계속`);
+    const result = await page.evaluate(() => {
+      const details = document.querySelector(".bots-live-slot details");
+      const s = window.__TEST_STATE__;
+      return { stable: s.words === document.getElementById("live-stream-text"), text: s.words.textContent, mutations: s.mutations,
+        approval: s.approval?.isConnected && s.approval.getClientRects().length && s.approval.querySelectorAll("button").length === 3,
+        title: details?.querySelector("summary")?.textContent, open: details?.open, raw: details?.textContent };
+    });
+    expect(result.stable && result.text.includes("시작") && result.text.includes("계속") && !result.text.includes("::browser-complete")
+      && result.open && result.title.includes("Checked browser availability") && result.raw.includes(marker), `live status and answer: ${JSON.stringify(result)}`);
+    expect(result.mutations === 0, `text-only updates changed unrelated controls ${result.mutations} times`);
+    expect(result.approval, "the pending approval stays expanded with all its actions while another bot streams");
+    await stream(marker, "bot-research");
+    expect(await page.evaluate(() => document.querySelector('[data-stream-bot-id="bot-research"] .bots-msg-text').textContent.includes("::browser-complete")), "other providers keep the text");
+    await page.evaluate((text) => {
+      for (const [seq, kind, sender_id] of [[21, "human", "person"], [22, "bot", "bot-reviewer"]]) {
+        window.__TEST_STATE__.deltaListener({ kind: kind === "human" ? "human_message" : "turn_completed", bot_id: sender_id, channel_id: "ch-main",
+          message: { seq, kind, sender_id, channel_id: "ch-main", text, created_at_ms: Date.now() } });
+      }
+    }, marker);
+    await frames();
+    expect(await page.evaluate(() => [21, 22].every((seq) => document.querySelector(`[data-seq="${seq}"] .bots-msg-text`)?.textContent.includes("::browser-complete"))), "human and completed content stays intact");
+  }, "&delegation");
+}
+
 async function checkStopAndQuestions(page, baseUrl) {
   const composer = page.locator("#composer-input");
   const send = page.locator("#btn-send");
@@ -1424,7 +1586,7 @@ async function checkStopAndQuestions(page, baseUrl) {
       const want = catalogs[locale];
       expect(words.send === want["bots.questionSend"] && words.skip === want["bots.questionSkip"] && words.own === want["bots.questionOwn"] && words.hint === want["bots.questionNeedAll"],
         `1.1.202 question (${locale}): the card's words come from the ${locale} catalog: ${JSON.stringify(words)}`);
-      expect(words.title === want["bots.questionTitle"].replace("{{bot}}", botName), `1.1.202 question (${locale}): the title names the bot in ${locale}: ${words.title}`);
+      expect(words.title === `#ch-main · ${want["bots.questionTitle"].replace("{{bot}}", botName)}`, `1.1.202 question (${locale}): the title names the room and bot in ${locale}: ${words.title}`);
       expect(words.stop === want["bots.stopTurnNamed"].replace("{{bot}}", botName), `1.1.202 stop (${locale}): the button is named in ${locale}: ${words.stop}`);
     }
   });
@@ -3096,7 +3258,7 @@ async function checkDelegation(page, baseUrl) {
     await tell({ kind: "bot_mood", bot_id: "bot-writer", channel_id: "ch-main", mood: "idle" });
     // Nobody is at work in the gap before the next member begins, and Stop is still there, for all of it.
     expect(await stop.isVisible(), "delegation: Stop is offered in the gap between two turns of a split");
-    expect(await stop.getAttribute("aria-label") === "분담 전체 중지" && (await stop.getAttribute("title")).startsWith("분담 전체를 지금 멈춥니다"), `delegation: Stop says it ends the whole split: ${await stop.getAttribute("aria-label")}`);
+    expect(await stop.innerText() === "분담 전체 중지" && await stop.getAttribute("aria-label") === "분담 전체 중지" && (await stop.getAttribute("title")).startsWith("분담 전체를 지금 멈춥니다"), `delegation: Stop says it ends the whole split: ${await stop.getAttribute("aria-label")}`);
     await stop.click();
     await page.waitForFunction(() => window.__TEST_STATE__.cancelCalls?.length === 1);
     const press = await page.evaluate(() => window.__TEST_STATE__.cancelCalls[0]);
@@ -5168,6 +5330,7 @@ async function checkBotsV2Slice3(page, baseUrl) {
     });
     await frames();
     expect(await page.locator("#live-stream-banner .bots-msg-live").count() === 2, "Fix #9: both bots stream concurrently");
+    expect(await page.locator("#btn-stop-turn").innerText() === "중지", "two live bots without discussion progress do not make a discussion");
 
     await page.locator("#btn-stop-turn").click();
     await page.waitForFunction(() => (window.__TEST_STATE__.cancelCalls?.length || 0) === 1);
@@ -8807,8 +8970,12 @@ async function main() {
             const q = String(args.query || "").toLowerCase();
             return allNotes.filter((n) => !q || n.slug.toLowerCase().includes(q) || n.title.toLowerCase().includes(q) || n.snippet.toLowerCase().includes(q)).slice(0, args.limit ?? 8);
           }
-          case "bots_active_turns_snapshot":
-            return state.activeTurnsSnapshot ? structuredClone(state.activeTurnsSnapshot) : null;
+          case "bots_active_turns_snapshot": {
+            const snap = state.activeTurnsSnapshot ? structuredClone(state.activeTurnsSnapshot) : null;
+            if (!state.holdSnapshot) return snap;
+            state.holdSnapshot = false;
+            return new Promise((resolve) => { state.releaseSnapshot = () => resolve(snap); });
+          }
           case "open_ide_accounts_settings":
           case "focus_ide_window":
             return null;
@@ -10312,6 +10479,7 @@ async function main() {
   await checkStageB2QueueAndRoutines(page, baseUrl);
   await checkStageBDelta(page, baseUrl);
   await checkRoomNamesAndUnread(page, baseUrl);
+  await checkRoomActivity(page, baseUrl);
   await checkStopAndQuestions(page, baseUrl);
   await checkLinksAndFieldRefusals(page, baseUrl);
   await checkBubbles(page, baseUrl);
