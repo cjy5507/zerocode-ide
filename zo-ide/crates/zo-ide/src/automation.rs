@@ -92,9 +92,13 @@ impl Invocation {
         }
     }
 
+    pub fn record_usage(&mut self, turns: usize, output_tokens: u32) {
+        self.used_turns = self.used_turns.saturating_add(turns);
+        self.used_output_tokens = self.used_output_tokens.saturating_add(output_tokens);
+    }
+
     pub fn record(&mut self, summary: &runtime::TurnSummary) -> Result<(), String> {
-        self.used_turns = self.used_turns.saturating_add(summary.iterations);
-        self.used_output_tokens = self.used_output_tokens.saturating_add(summary.turn_output_tokens);
+        self.record_usage(summary.iterations, summary.turn_output_tokens);
         let failure = if let Some(kind) = summary.budget_exhausted {
             Some(format!("runtime budget exhausted: {kind:?}"))
         } else if self.max_turns.is_some_and(|max| self.used_turns > max) {
@@ -344,5 +348,43 @@ mod tests {
             assert_eq!(invocation.blocked.as_deref(), Some("prior block"));
             assert_eq!(invocation.check_remaining(), Err("prior block".to_string()));
         }
+    }
+
+    #[test]
+    fn record_usage_accumulates_with_saturation_and_gates_only_explicit_limits() {
+        let mut turns_limited = Invocation {
+            max_turns: Some(1),
+            ..Default::default()
+        };
+        turns_limited.record_usage(1, 0);
+        turns_limited.observe_turn_outcome(Err(&TurnAborted::UserCancelled));
+        assert_eq!((turns_limited.failure.as_deref(), turns_limited.blocked.as_deref()), (None, None));
+        assert_eq!(
+            turns_limited.check_remaining(),
+            Err("invocation turn budget exhausted".to_string())
+        );
+
+        let mut tokens_limited = Invocation {
+            max_output_tokens: Some(4),
+            ..Default::default()
+        };
+        tokens_limited.record_usage(0, 4);
+        tokens_limited.observe_turn_outcome(Err(&TurnAborted::UserCancelled));
+        assert_eq!((tokens_limited.failure.as_deref(), tokens_limited.blocked.as_deref()), (None, None));
+        assert_eq!(
+            tokens_limited.check_remaining(),
+            Err("invocation output-token budget exhausted".to_string())
+        );
+
+        let mut unconstrained = Invocation {
+            used_turns: usize::MAX,
+            used_output_tokens: u32::MAX,
+            ..Default::default()
+        };
+        unconstrained.record_usage(2, 10);
+        unconstrained.observe_turn_outcome(Err(&TurnAborted::UserCancelled));
+        assert_eq!((unconstrained.used_turns, unconstrained.used_output_tokens), (usize::MAX, u32::MAX));
+        assert_eq!((unconstrained.failure.as_deref(), unconstrained.blocked.as_deref()), (None, None));
+        assert!(unconstrained.check_remaining().is_ok());
     }
 }

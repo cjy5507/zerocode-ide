@@ -71,11 +71,38 @@ impl std::fmt::Display for TurnAborted {
     }
 }
 
+/// How often a stop is looked for while a turn or a `/compact` is in flight.
+/// The stop is a flag with no waker ([`runtime::HookAbortSignal`]), so it is polled.
+const ABORT_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+pub(in crate::session) async fn wait_for_abort(abort: &runtime::HookAbortSignal) {
+    while !abort.is_aborted() {
+        tokio::time::sleep(ABORT_POLL).await;
+    }
+}
+
+enum StreamRace {
+    Decided(Result<runtime::TurnSummary, runtime::StreamingTurnError>),
+    DecidedNoDrain(Result<runtime::TurnSummary, runtime::StreamingTurnError>),
+    ReceiverDropped,
+    Aborted,
+}
+
+enum StreamOutcome {
+    Decided(
+        Result<runtime::TurnSummary, runtime::StreamingTurnError>,
+        Option<runtime::HookAbortOrigin>,
+    ),
+    ReceiverDropped,
+    Aborted,
+}
+
 /// 턴을 스트리밍 런타임으로 돌리며 모든 블록을 `block_tx` 로 전달한다.
 ///
-/// 포워딩 루프는 턴이 내부 sender 를 놓으면 끝난다. 호출자의 receiver 가
-/// 먼저 끊기면 진행 중 턴을 취소해, 사라진 소비자를 위해 비싼 모델 요청이
-/// 끝까지 돌지 않게 한다.
+/// 취소 감시는 런타임 턴이 결정되는 순간까지만 경합한다. 일단 턴이 성공 또는
+/// 실패로 결정되면, 화면 채널 전송 대기 중 늦은 취소나 receiver drop 이 그
+/// 결과를 바꾸지 않는다. 아직 미완료인 상태에서 호출자의 receiver 가 끊기면
+/// 진행 중 턴을 호스트 중단으로 취소한다.
 pub(crate) async fn drive_render_stream(
     rt: &mut runtime::ConversationRuntime<crate::AnthropicRuntimeClient, crate::CliToolExecutor>,
     live_client: Arc<dyn runtime::AsyncApiClient>,
@@ -86,7 +113,7 @@ pub(crate) async fn drive_render_stream(
     model: &str,
     block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
     prompter: Arc<dyn runtime::permission::PermissionPrompter>,
-) -> Result<runtime::TurnSummary, TurnAborted> {
+) -> Option<Result<runtime::TurnSummary, TurnAborted>> {
     rt.tool_executor_mut()
         .tool_registry_mut()
         .context()
@@ -102,11 +129,15 @@ async fn drive_render_stream_with<C, E>(
     model: &str,
     block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
     prompter: Arc<dyn runtime::permission::PermissionPrompter>,
-) -> Result<runtime::TurnSummary, TurnAborted>
+) -> Option<Result<runtime::TurnSummary, TurnAborted>>
 where
     C: runtime::ApiClient,
     E: runtime::ToolExecutor,
 {
+    let abort = rt.hook_abort_signal();
+    if abort.is_aborted() {
+        return None;
+    }
     rt.set_async_api_client(live_client);
     rt.set_context_model(model);
     let (render_tx, mut render_rx) = tokio::sync::mpsc::channel::<RenderBlock>(64);
@@ -114,7 +145,7 @@ where
     // 턴 시작을 알리는 `· session start · model …` System 블록이 여기 있었다.
     // codex 패인에는 그런 줄이 없다 — 배너가 이미 모델을 말했고, 턴마다
     // 되풀이할 이유도 없다. 렌더러에서 문자열로 숨기는 대신 근원에서 뺀다.
-    let turn_result = {
+    let stream_outcome = {
         let turn = rt.run_turn_streaming_maybe_deep(input, images, render_tx, prompter);
         let forward = async {
             while let Some(block) = render_rx.recv().await {
@@ -122,25 +153,54 @@ where
             }
             Ok::<(), ()>(())
         };
+        let abort_wait = wait_for_abort(&abort);
         tokio::pin!(turn);
         tokio::pin!(forward);
-        tokio::select! {
+        tokio::pin!(abort_wait);
+        let raced = tokio::select! {
             biased;
-            turn_result = &mut turn => {
-                let _ = (&mut forward).await;
-                Ok(turn_result)
-            }
+            turn_result = &mut turn => StreamRace::Decided(turn_result),
             forward_result = &mut forward => match forward_result {
-                Ok(()) => Ok((&mut turn).await),
-                Err(()) => Err(()),
+                Ok(()) => tokio::select! {
+                    biased;
+                    turn_result = &mut turn => StreamRace::DecidedNoDrain(turn_result),
+                    () = &mut abort_wait => StreamRace::Aborted,
+                },
+                Err(()) => StreamRace::ReceiverDropped,
             },
+            () = &mut abort_wait => StreamRace::Aborted,
+        };
+        match raced {
+            StreamRace::Decided(turn_result) => {
+                let origin = abort.origin();
+                tokio::select! {
+                    biased;
+                    _ = &mut forward => {}
+                    () = &mut abort_wait => {}
+                }
+                StreamOutcome::Decided(turn_result, origin)
+            }
+            StreamRace::DecidedNoDrain(turn_result) => {
+                StreamOutcome::Decided(turn_result, abort.origin())
+            }
+            StreamRace::ReceiverDropped => StreamOutcome::ReceiverDropped,
+            StreamRace::Aborted => StreamOutcome::Aborted,
         }
     };
 
-    if turn_result.is_err() && !rt.hook_abort_signal().is_handled() {
-        let _ = rt.cancel_streaming_turn_by_host("render stream receiver dropped");
+    match stream_outcome {
+        StreamOutcome::Decided(result, origin) => Some(classify_stream_outcome(Ok(result), origin)),
+        StreamOutcome::ReceiverDropped => {
+            if !rt.hook_abort_signal().is_handled() {
+                let _ = rt.cancel_streaming_turn_by_host("render stream receiver dropped");
+            }
+            Some(classify_stream_outcome(
+                Err(()),
+                rt.hook_abort_signal().origin(),
+            ))
+        }
+        StreamOutcome::Aborted => None,
     }
-    classify_stream_outcome(turn_result, rt.hook_abort_signal().origin())
 }
 
 fn classify_stream_outcome(
@@ -326,12 +386,12 @@ pub(crate) mod tests {
 
     async fn drive_scripted(
         rt: &mut ConversationRuntime<UnusedSyncClient, StaticToolExecutor>,
-        _signal: &HookAbortSignal,
+        signal: &HookAbortSignal,
         behavior: ScriptedBehavior,
         block_tx: mpsc::Sender<RenderBlock>,
     ) -> Result<runtime::TurnSummary, TurnAborted> {
         let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient { behavior });
-        drive_render_stream_with(
+        let completed = drive_render_stream_with(
             rt,
             client,
             "run".to_string(),
@@ -340,7 +400,14 @@ pub(crate) mod tests {
             block_tx,
             Arc::new(DenyPrompter),
         )
-        .await
+        .await;
+        let user_cancel_requested = std::sync::atomic::AtomicBool::new(false);
+        crate::session::plain_session::resolve_turn_drive_result(
+            rt,
+            completed,
+            signal,
+            &user_cancel_requested,
+        )
     }
 
     async fn run_scripted(
