@@ -230,7 +230,7 @@ fn run(
         return run_teammate(&tokio_runtime()?, launch, &directory, process_exit);
     }
 
-    let mut session = if launch.action == Action::PromptInput && launch.open.resume.is_none() {
+    let mut session = if launch.action == Action::PromptInput {
         PlainSession::open_ephemeral(launch.open)?
     } else {
         PlainSession::open(launch.open)?

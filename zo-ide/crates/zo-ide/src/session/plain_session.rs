@@ -920,9 +920,9 @@ impl PlainSession {
         Self::open_prepared(options, None)
     }
 
-    /// `--prompt-input` 용 메모리 전용 세션 — 실제 프롬프트·도구·설정 구성은
-    /// 그대로 만들고, 새 세션의 영구 transcript·sidecar·추적·registry 쓰기만
-    /// 건너뛴다. `--resume` 은 기존 실제 경로와 동작을 그대로 유지한다.
+    /// `--prompt-input` 용 조회 세션 — 실제 프롬프트·도구·설정 구성과
+    /// `--resume` 의 기존 설정·권한 이관은 유지하되, 새 세션의 영구 쓰기와
+    /// 조회 목적의 transcript 초기 저장·종료 진단 추적 등록은 건너뛴다.
     pub fn open_ephemeral(options: OpenOptions) -> Result<Self, Box<dyn std::error::Error>> {
         Self::open_prepared_with(options, None, SessionPersistence::Ephemeral)
     }
@@ -1304,12 +1304,11 @@ impl PlainSession {
             pending_scheduled_workflow: None,
             last_scheduled_workflow_status: None,
         };
-        if !ephemeral {
-            // A new session has no file yet, so this publishes its initial
-            // snapshot. A resumed session is already persistence-bound and clean;
-            // append-aware persistence therefore does no I/O. In particular, the
-            // provider-only process-event filter above must not rewrite the source
-            // transcript or contaminate its resume-list mtime.
+        if persistence == SessionPersistence::Persisted {
+            // Persisted sessions publish their initial snapshot (a clean resumed
+            // transcript does no I/O) and register process-exit tracking;
+            // read-only `--prompt-input` inspection must never write or track
+            // the source transcript.
             session
                 .runtime
                 .session()
