@@ -2,6 +2,16 @@
 const TERMINAL_OPEN_DELAY_MS = 1200;
 const TERMINAL_OPEN_TIMEOUT_MS = 5000;
 
+const STAGE_PRESSES = [{ key: "Enter" }, { key: "Space" }, { key: "Enter", refresh: true }];
+
+async function pressStageButton(page, selector, { key, refresh }) {
+  await page.locator(`#placeholder ${selector}`).focus();
+  if (refresh) await page.evaluate(() => refreshWorktrees());
+  // A locator press would refocus the replacement and hide a lost focus.
+  await page.keyboard.press(key);
+  return refresh ? `${key} after a refresh` : key;
+}
+
 /* The new-terminal door opens a TAB, not a second pane in the tab in front.
  *
  * ⌘T and the 명령 실행 button — the two doors this suite presses — ask for
@@ -79,12 +89,13 @@ export async function testTerminalDoor(browser, origin, standBackend, ok) {
     shown,
   );
   // A scripted click would miss the key sink taking focus before the button activates.
-  for (const key of ["Enter", "Space"]) {
+  for (const press of STAGE_PRESSES) {
     const opening = await page.evaluate(() => {
       for (const tab of [...tabs]) dropTab(tab.id);
+      flushAgentPaint();
       return window.__OPENED__;
     });
-    await page.locator("#placeholder .stage-door").press(key);
+    const key = await pressStageButton(page, ".stage-door", press);
     const count = (await page.evaluate(() => window.__OPENED__)) - opening;
     if (count > 0) await page.waitForFunction(() => tabs.length > 0, null, { timeout: TERMINAL_OPEN_TIMEOUT_MS });
     const seen = await page.evaluate(() => ({
@@ -94,10 +105,53 @@ export async function testTerminalDoor(browser, origin, standBackend, ok) {
       count === 1 && seen.tabs.length === 1 && seen.tabs[0] === "term" && seen.hidden,
       JSON.stringify({ count, ...seen }));
   }
+  await testEmptyStageButtons(page, ok);
   ok("the terminal doors raise no script errors", faults.length === 0, faults.join("\n"));
   await page.close();
   await testTerminalBesideBrowser(browser, origin, standBackend, ok);
   await testTreeTerminal(browser, origin, standBackend, ok);
+}
+
+async function testEmptyStageButtons(page, ok) {
+  // Focus the second agent so restoring focus to the first button fails the test.
+  for (const press of STAGE_PRESSES) {
+    await page.evaluate(() => {
+      for (const tab of [...tabs]) dropTab(tab.id);
+      for (const term of [13503, 13504]) {
+        paneAgents.set(term, "codex");
+        detachedAgents.set(term, activeWorktreePath);
+      }
+      // Closing the previous tab queued a card paint that can refresh the project list.
+      flushAgentPaint();
+      updateStage();
+    });
+    const key = await pressStageButton(page, '[data-stage-agent="13504"]', press);
+    const seen = await page.evaluate(() => ({
+      active: currentTab()?.id ?? null, detached: detachedAgents.has(13504),
+      hidden: placeholder.hidden, focus: document.activeElement.id,
+    }));
+    ok(`${key} on the detached agent button restores its tab`,
+      seen.active === "term:13504" && !seen.detached && seen.hidden, JSON.stringify(seen));
+  }
+
+  const keptFocus = await page.evaluate(async () => {
+    for (const tab of [...tabs]) dropTab(tab.id);
+    flushAgentPaint();
+    keySink.focus();
+    window.__ANSWER__.project_catalog = () => [];
+    await refreshWorktrees();
+    return document.activeElement === keySink;
+  });
+  ok("a stage refresh leaves focus outside the placeholder alone", keptFocus);
+  for (const press of STAGE_PRESSES) {
+    const before = await page.evaluate(() => window.__COUNTS__.choose_paths ?? 0);
+    const key = await pressStageButton(page, ".landing-doors button:enabled", press);
+    const seen = await page.evaluate(async (before) => {
+      await switchingProject;
+      return { requests: (window.__COUNTS__.choose_paths ?? 0) - before, focus: document.activeElement.id };
+    }, before);
+    ok(`${key} on Add Project requests the folder picker once`, seen.requests === 1, JSON.stringify(seen));
+  }
 }
 
 /* A browser in front is the host a new terminal is asked beside (the stage's

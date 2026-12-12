@@ -22222,6 +22222,12 @@ function detachedWorktreeAgents(path) {
   return rows;
 }
 
+function setStageButtonAction(button, action) {
+  button.type = "button";
+  button.dataset.keyboardOwner = "true";
+  button.dataset.stageAction = action;
+}
+
 function paintDetachedStagePlaceholder(rows) {
   delete placeholder.dataset.i18nHtml;
   placeholder.replaceChildren();
@@ -22238,7 +22244,7 @@ function paintDetachedStagePlaceholder(rows) {
   for (const row of rows) {
     const name = row.agent ? agentName(row.agent) : t("board.agent", "에이전트");
     const door = document.createElement("button");
-    door.type = "button";
+    setStageButtonAction(door, `agent-${row.term}`);
     door.className = "stage-door";
     door.dataset.stageAgent = String(row.term);
     door.textContent = t("stage.openAgent", "{{agent}} 열기", { agent: name });
@@ -22259,6 +22265,11 @@ function paintDetachedStagePlaceholder(rows) {
  * quietly replaces a true statement about this machine with an invitation. */
 function paintStagePlaceholder() {
   paintStageCard();
+  // A project refresh replaces the focused button. Remember the action, not
+  // its position: the list of detached agents can change under the keyboard.
+  const active = document.activeElement;
+  const action = placeholder.contains(active) ? active.dataset.stageAction : null;
+  const detached = detachedWorktreeAgents(activeWorktreePath);
   // 프로젝트가 하나도 없으면 이 화면이 할 말은 터미널이 아니다. Orca의
   // Landing이 리포 개수로 갈리는 그 자리이고(0개면 "프로젝트를 추가하면
   // 시작합니다", 1개 이상이면 사이드바에서 고르라는 안내), 여기서는 그
@@ -22266,23 +22277,16 @@ function paintStagePlaceholder() {
   // 둘 중 어느 것이 뜰지 아무도 모르는 상태가 생긴다. */
   if (projectsRead && !projects.length) {
     paintStageLanding();
-    return;
-  }
-  if (stageError !== null) {
+  } else if (stageError !== null) {
     // As text, and with the key off: this is what a server sent back, it is
     // not one of this window's sentences, and nothing translates it. No door
     // under it either — a window reporting that the last attempt failed is not
     // a window that should be offering the same attempt as its main gesture.
     delete placeholder.dataset.i18nHtml;
     placeholder.textContent = stageError;
-    return;
-  }
-  const detached = detachedWorktreeAgents(activeWorktreePath);
-  if (detached.length > 0) {
+  } else if (detached.length > 0) {
     paintDetachedStagePlaceholder(detached);
-    return;
-  }
-  if (zoAvailable) {
+  } else if (zoAvailable) {
     // Re-keyed AND redrawn. `applyLocale` has already swept the document by
     // the time this runs, so putting the attribute back on its own would
     // leave an element that is still holding the other message holding it —
@@ -22297,20 +22301,23 @@ function paintStagePlaceholder() {
       delete placeholder.dataset.i18nHtml;
       placeholder.innerHTML = t("stage.emptyNoChord", "터미널이 열려 있지 않습니다. 탭 줄의 <kbd>＋</kbd>로 하나 엽니다 — 당신의 셸이고, 안에서 <code>zo</code>나 <code>claude</code>를 실행할 수 있습니다.");
       seatStageDoor();
-      return;
+    } else {
+      placeholder.dataset.i18nHtml = "stage.empty";
+      applyLocale(placeholder);
+      // Only the catalog owns markup. A shortcut may come from an edited
+      // settings file; even an invalid stored value must remain literal text.
+      const key = placeholder.querySelector("kbd");
+      if (key) key.textContent = hint;
+      seatStageDoor();
     }
-    placeholder.dataset.i18nHtml = "stage.empty";
-    applyLocale(placeholder);
-    // Only the catalog owns markup. A shortcut may come from an edited
-    // settings file; even an invalid stored value must remain literal text.
-    const key = placeholder.querySelector("kbd");
-    if (key) key.textContent = hint;
+  } else {
+    delete placeholder.dataset.i18nHtml;
+    placeholder.innerHTML = t("stage.noZo", "<code>zo</code>를 PATH에서 찾지 못했습니다 — 레인 없이 계속 쓸 수 있고, 설치하면 여기에서 바로 세션이 열립니다.");
     seatStageDoor();
-    return;
   }
-  delete placeholder.dataset.i18nHtml;
-  placeholder.innerHTML = t("stage.noZo", "<code>zo</code>를 PATH에서 찾지 못했습니다 — 레인 없이 계속 쓸 수 있고, 설치하면 여기에서 바로 세션이 열립니다.");
-  seatStageDoor();
+  if (action && document.activeElement === document.body) {
+    placeholder.querySelector(`[data-stage-action="${CSS.escape(action)}"]`)?.focus({ preventScroll: true });
+  }
 }
 
 /* The summary of an empty worktree (t-44016): what its work is, where the work stands and what comes next.
@@ -22384,7 +22391,7 @@ function paintStageLanding() {
   const doors = document.createElement("span");
   doors.className = "landing-doors";
   const add = document.createElement("button");
-  add.type = "button";
+  setStageButtonAction(add, "add-project");
   add.className = "btn btn--primary";
   say(add, () => t("landing.add", "프로젝트 추가"));
   // 사이드바의 ＋와 같은 문. 프로젝트를 여는 길이 둘이 되면 하나는 반드시
@@ -22420,9 +22427,8 @@ function paintStageLanding() {
  * onward. */
 function seatStageDoor() {
   const door = document.createElement("button");
-  door.type = "button";
+  setStageButtonAction(door, "open-terminal");
   door.className = "stage-door";
-  door.dataset.keyboardOwner = "true";
   door.textContent = t("stage.openTerminal", "터미널 열기");
   // The paragraph is `pointer-events: none` so it cannot swallow clicks meant
   // for the terminal underneath; the door has to hand them back to itself.
