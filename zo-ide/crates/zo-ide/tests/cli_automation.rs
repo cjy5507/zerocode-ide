@@ -1006,6 +1006,12 @@ fn validate_interrupted_tool_wire(body: &Value, expected_ids: &[&str]) -> Result
                             "interrupted tool_result {id:?} missing Interrupted text: {text:?}"
                         ));
                     }
+                    if text.contains("held done") || block["content"].to_string().contains("held done") {
+                        return Err(format!(
+                            "interrupted tool_result {id:?} leaked cancelled tool output: {}",
+                            block["content"]
+                        ));
+                    }
                     result_ids.push(id.to_string());
                 }
                 _ => {}
@@ -1233,10 +1239,6 @@ async fn run_persistent_cancel_and_followup_round() {
     validate_interrupted_tool_wire(&second_req, &["toolu_cancel_bash"])
         .unwrap_or_else(|error| panic!("follow-up wire check failed ({error}): {second_req}"));
     assert!(bodies[1].contains("second prompt after cancel"));
-    assert!(
-        !bodies[1].contains("held done"),
-        "cancelled tool output must never reach follow-up request: {second_req}"
-    );
 }
 
 #[cfg(unix)]
