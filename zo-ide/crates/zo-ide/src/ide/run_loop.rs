@@ -80,8 +80,8 @@ impl Drop for PasteModeGuard {
 struct CtrlC {
     #[cfg(unix)]
     signal: Option<tokio::signal::unix::Signal>,
-    #[cfg(not(unix))]
-    pending: std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>,
+    #[cfg(windows)]
+    signal: Option<tokio::signal::windows::CtrlC>,
 }
 
 impl CtrlC {
@@ -89,13 +89,21 @@ impl CtrlC {
         Self {
             #[cfg(unix)]
             signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
-            #[cfg(not(unix))]
-            pending: Box::pin(tokio::signal::ctrl_c()),
+            #[cfg(windows)]
+            signal: tokio::signal::windows::ctrl_c().ok(),
+        }
+    }
+
+    #[cfg(test)]
+    const fn disabled() -> Self {
+        Self {
+            #[cfg(any(unix, windows))]
+            signal: None,
         }
     }
 
     async fn wait(&mut self) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             if let Some(signal) = self.signal.as_mut() {
                 if signal.recv().await.is_some() {
@@ -103,16 +111,36 @@ impl CtrlC {
                 }
                 self.signal = None;
             }
-            std::future::pending::<()>().await;
         }
-        #[cfg(not(unix))]
-        {
-            if self.pending.as_mut().await.is_ok() {
-                self.pending = Box::pin(tokio::signal::ctrl_c());
-            } else {
-                std::future::pending::<()>().await;
-            }
-        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = self;
+        std::future::pending::<()>().await;
+    }
+}
+
+enum IdleEvent {
+    Interrupt,
+    Input(Option<InputEvent>),
+    Wakeup,
+    Command(Command),
+}
+
+/// Idle `select!` order: consume an already-ready Ctrl-C before starting a
+/// new input turn so an interrupt delivered while idle cannot cancel the
+/// next prompt.
+async fn next_idle_event<F: std::future::Future<Output = ()>>(
+    ctrl_c: F,
+    input_rx: &mut mpsc::Receiver<InputEvent>,
+    input_open: bool,
+    next_wakeup: Option<u64>,
+    ide: Option<&events::EventsChannel>,
+) -> IdleEvent {
+    tokio::select! {
+        biased;
+        () = ctrl_c => IdleEvent::Interrupt,
+        event = input_rx.recv(), if input_open => IdleEvent::Input(event),
+        () = wait_for_wakeup(next_wakeup) => IdleEvent::Wakeup,
+        command = events::next_command(ide) => IdleEvent::Command(command),
     }
 }
 
@@ -398,10 +426,12 @@ async fn run_frontend(
     };
     let mut last_turn_cancelled = false;
 
+    // 첫 idle 표시 전에 지속 수신기를 등록해 유휴 Ctrl-C 가 기본 시그널로
+    // 프로세스를 죽이거나 유실되지 않게 한다.
+    let mut ctrl_c = CtrlC::new();
     // 유휴로 들어간다 — 배너 직후가 첫 마커 자리다.
     renderer.idle_marker();
     let mut last_interrupt: Option<Instant> = None;
-    let mut ctrl_c = CtrlC::new();
     let reason = loop {
         if renderer.write_failed() {
             break ExitReason::OutputClosed;
@@ -412,9 +442,28 @@ async fn run_frontend(
             channel.shells_left(session.background_shells().load());
         }
         let next_wakeup = session.next_autonomy_wakeup();
-        tokio::select! {
-            biased;
-            event = input_rx.recv(), if input_open => match event {
+        match next_idle_event(
+            ctrl_c.wait(),
+            &mut input_rx,
+            input_open,
+            next_wakeup,
+            events::channel(),
+        )
+        .await
+        {
+            IdleEvent::Interrupt => {
+                if headless_loop.is_some() {
+                    break ExitReason::Interrupted;
+                }
+                let now = Instant::now();
+                if last_interrupt.is_some_and(|previous| now.duration_since(previous) <= DOUBLE_INTERRUPT_WINDOW) {
+                    break ExitReason::UserExit;
+                }
+                last_interrupt = Some(now);
+                note(&mut renderer, "Ctrl-C 한 번 더 누르면 종료합니다 (또는 /exit)");
+                renderer.idle_marker();
+            }
+            IdleEvent::Input(event) => match event {
                 Some(InputEvent::Submit {
                     text: line,
                     continue_reading,
@@ -511,7 +560,7 @@ async fn run_frontend(
                     }
                 }
             },
-            () = wait_for_wakeup(next_wakeup) => {
+            IdleEvent::Wakeup => {
                 if drive_autonomy(
                     &mut session,
                     &mut renderer,
@@ -529,8 +578,8 @@ async fn run_frontend(
                     break reason;
                 }
                 renderer.idle_marker();
-            },
-            command = events::next_command(events::channel()) => match command {
+            }
+            IdleEvent::Command(command) => match command {
                 Command::ConversationAction { ticket, .. } => crate::ide::events::refuse_conversation_action(ticket),
                     Command::AccountSwitch { label } => {
                     note(
@@ -591,18 +640,6 @@ async fn run_frontend(
                 }
                 _ => {}
             },
-            () = ctrl_c.wait() => {
-                if headless_loop.is_some() {
-                    break ExitReason::Interrupted;
-                }
-                let now = Instant::now();
-                if last_interrupt.is_some_and(|previous| now.duration_since(previous) <= DOUBLE_INTERRUPT_WINDOW) {
-                    break ExitReason::UserExit;
-                }
-                last_interrupt = Some(now);
-                note(&mut renderer, "Ctrl-C 한 번 더 누르면 종료합니다 (또는 /exit)");
-                renderer.idle_marker();
-            }
         }
     };
 
@@ -2483,5 +2520,55 @@ mod tests {
             },
         ));
         assert_eq!(steered, vec!["//exit".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn idle_select_handles_ready_ctrl_c_before_ready_input_and_preserves_prompt() {
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        input_tx
+            .send(super::InputEvent::submit("next question".to_string()))
+            .await
+            .expect("queue follow-up prompt");
+
+        assert!(matches!(
+            super::next_idle_event(std::future::ready(()), &mut input_rx, true, Some(0), None)
+                .await,
+            super::IdleEvent::Interrupt
+        ));
+
+        match super::next_idle_event(std::future::pending(), &mut input_rx, true, None, None).await
+        {
+            super::IdleEvent::Input(Some(super::InputEvent::Submit {
+                text,
+                continue_reading,
+            })) => {
+                assert_eq!(text, "next question");
+                assert!(continue_reading.is_none());
+            }
+            _ => panic!("expected queued follow-up prompt after handling idle Ctrl-C"),
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_ctrl_c_stays_pending_without_repoll_or_busy_loop() {
+        let mut ctrl_c = super::CtrlC::disabled();
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        input_tx
+            .send(super::InputEvent::submit("first".to_string()))
+            .await
+            .expect("queue first");
+        input_tx
+            .send(super::InputEvent::submit("second".to_string()))
+            .await
+            .expect("queue second");
+
+        for expected in ["first", "second"] {
+            match super::next_idle_event(ctrl_c.wait(), &mut input_rx, true, None, None).await {
+                super::IdleEvent::Input(Some(super::InputEvent::Submit { text, .. })) => {
+                    assert_eq!(text, expected);
+                }
+                _ => panic!("disabled CtrlC must not fire ahead of ready input"),
+            }
+        }
     }
 }
