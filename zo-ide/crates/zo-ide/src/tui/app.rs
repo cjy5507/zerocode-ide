@@ -5149,7 +5149,8 @@ impl Ui {
     }
 
     /// The `Submit` tab (명세 K18–K22): ↑/↓ between `Submit answers` and
-    /// `Cancel`, Enter on the one chosen, ← back to the last question.
+    /// `Cancel`, Enter on the one chosen — or a row's number, as on every
+    /// numbered row — ← back to the last question.
     fn review_key(&mut self, key: KeyEvent) {
         let Some(question) = self.parked_question_mut() else {
             return;
@@ -5159,7 +5160,8 @@ impl Ui {
             KeyCode::Down => question.call.review = Some(view::ReviewRow::Cancel),
             KeyCode::Left | KeyCode::BackTab => question.close_review(),
             KeyCode::Enter if question.call.review == Some(view::ReviewRow::Cancel) => self.decline_question(),
-            KeyCode::Enter => {
+            KeyCode::Char('2') => self.decline_question(),
+            KeyCode::Enter | KeyCode::Char('1') => {
                 if question.call.moves {
                     self.move_question(None);
                 } else if let Some(answer) = question.call.answer.clone() {
@@ -5315,6 +5317,11 @@ impl Ui {
                 type_into_other = question.begin_other_input();
             }
             _ => {}
+        }
+        // An option chosen is the answer now: words typed on the own-answer
+        // row before are let go, not kept for the row or the composer.
+        if confirm.is_some() {
+            question.draft.clear();
         }
         if question.is_other_input() {
             let draft = std::mem::take(&mut question.draft);
@@ -9757,7 +9764,7 @@ fn theme_picker_rows(entries: &[ThemeEntry], current: &str, pinned: bool) -> Vec
                 description.push_str(" · ");
                 description.push_str(&super::strings::theme_file_problems(entry.problems));
             }
-            PickerRow { label, description, swatch: entry.swatch.clone(), badge: entry.tone, dim: false }
+            PickerRow { label, description, swatch: entry.swatch.clone(), badge: entry.tone, dim: false, check: false }
         })
         .collect()
 }
