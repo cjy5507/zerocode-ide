@@ -1029,9 +1029,38 @@ fn prompt_input_preserves_normal_execution_and_resume() {
 
     let opened = scene.request(&server, &[(overlay_env, &headless_core)], &[]);
     assert_eq!(tool_names(&opened.1), ["Bash", "Read", "Write", "apply_patch"]);
-    assert_eq!(files_ending(&scene.store, ".jsonl").len(), 1);
-    assert_eq!(files_ending(&scene.store, ".system-prompt.json").len(), 1);
-    assert_eq!(files_ending(&scene.store, ".tools").len(), 1);
+    let sessions_dir = scene.store.join("sessions");
+    let transcripts: Vec<PathBuf> = std::fs::read_dir(&sessions_dir)
+        .expect("sessions directory")
+        .map(|entry| entry.expect("session entry").path())
+        .filter(|path| runtime::session_control::is_managed_session_file(path))
+        .collect();
+    assert_eq!(
+        transcripts.len(),
+        1,
+        "normal execution must persist one managed transcript in {}: {transcripts:?}",
+        sessions_dir.display()
+    );
+    let transcript = &transcripts[0];
+    assert!(
+        transcript.with_extension("system-prompt.json").is_file(),
+        "stored transcript must carry its .system-prompt.json sidecar: {}",
+        transcript.display()
+    );
+    assert!(
+        transcript
+            .with_extension(runtime::session_control::SESSION_TOOLS_EXTENSION)
+            .is_file(),
+        "stored transcript must carry its .tools sidecar: {}",
+        transcript.display()
+    );
+    let reloaded = runtime::session::Session::load_from_path(transcript)
+        .expect("stored transcript must reload");
+    assert!(
+        !reloaded.messages.is_empty(),
+        "reloaded transcript must contain messages: {}",
+        transcript.display()
+    );
     assert_eq!(
         files_ending(&scene.store, "")
             .into_iter()
@@ -1152,5 +1181,120 @@ fn prompt_input_skips_allow_always_narrow_migration_while_normal_and_resumed_run
     assert!(
         done_files[0].exists(),
         "resumed execution must write allow-always-narrow/done"
+    );
+}
+
+#[test]
+fn prompt_input_discovers_enabled_plugins_without_writing_home_and_matches_normal_wire_schemas() {
+    let server = ChatServer::new();
+    let scene = Scene::new();
+    let overlay_env = api::MODEL_CONTEXT_WINDOWS_ENV;
+    let headless_core = overlay(json!({"tool_set": "headless_core"}));
+    let providers =
+        json!([{"name": "Acme", "base_url": server.base, "requires_auth": false, "models": [MODEL]}])
+            .to_string();
+    let model_arg = format!("Acme/{MODEL}");
+
+    let plugin_src = tempfile::tempdir().expect("plugin sources");
+    let bundled_plugin = plugin_src.path().join("bundled").join("bundled-probe");
+    let external_root = plugin_src.path().join("external");
+    let external_plugin = external_root.join("ext-probe");
+    for (dir, name, tool_name) in [
+        (&bundled_plugin, "bundled-probe", "bundled_probe_tool"),
+        (&external_plugin, "ext-probe", "ext_probe_tool"),
+    ] {
+        std::fs::create_dir_all(dir.join(".claude-plugin")).expect("plugin manifest dir");
+        std::fs::create_dir_all(dir.join("tools")).expect("plugin tools dir");
+        let script_name = if cfg!(windows) { "tool.cmd" } else { "tool.sh" };
+        let script_path = dir.join("tools").join(script_name);
+        std::fs::write(&script_path, "#!/bin/sh\ncat\n").expect("tool script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(&script_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms).expect("chmod");
+        }
+        std::fs::write(
+            dir.join(".claude-plugin").join("plugin.json"),
+            json!({
+                "name": name,
+                "version": "1.0.0",
+                "description": "Probe plugin",
+                "defaultEnabled": true,
+                "tools": [{
+                    "name": tool_name,
+                    "description": format!("Tool from {name}"),
+                    "inputSchema": { "type": "object" },
+                    "command": format!("./tools/{script_name}"),
+                    "requiredPermission": "workspace-write"
+                }]
+            })
+            .to_string(),
+        )
+        .expect("plugin.json");
+    }
+
+    let settings_path = scene.home.join("settings.json");
+    std::fs::write(
+        &settings_path,
+        json!({
+            "smart": {"autoClassifier": "off", "orchestration": "model"},
+            "plugins": {
+                "bundledRoot": plugin_src.path().join("bundled"),
+                "externalDirectories": [external_root],
+                "enabled": {
+                    "bundled-probe@bundled": true,
+                    "ext-probe@external": true
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("settings");
+
+    let mut command = scene.command(Path::new(env!("CARGO_BIN_EXE_zo")));
+    command
+        .env(api::CUSTOM_PROVIDERS_ENV, &providers)
+        .env(overlay_env, &headless_core)
+        .args([
+            "--prompt-input",
+            "--permission-mode",
+            "workspace-write",
+            "--model",
+            &model_arg,
+        ]);
+    let output = finish(command);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut home_files = files_ending(&scene.home, "");
+    home_files.sort();
+    assert_eq!(
+        home_files,
+        vec![settings_path],
+        "--prompt-input with enabled plugins must not write to HOME: {home_files:?}"
+    );
+    assert!(
+        files_ending(&scene.store, "").is_empty(),
+        "--prompt-input must leave the session store empty: {:?}",
+        files_ending(&scene.store, "")
+    );
+
+    let opened = scene.request(&server, &[(overlay_env, &headless_core)], &[]);
+    let opened_names = tool_names(&opened.1);
+    assert!(
+        opened_names.iter().any(|name| name == "bundled_probe_tool")
+            && opened_names.iter().any(|name| name == "ext_probe_tool"),
+        "normal execution must advertise enabled bundled and external plugin tools: {opened_names:?}"
+    );
+    assert_eq!(
+        wire_schemas(&stdout),
+        Some(opened_names.len()),
+        "--prompt-input wire schema count must match normal execution:\n{stdout}"
     );
 }
