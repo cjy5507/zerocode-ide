@@ -281,6 +281,10 @@ pub(crate) const BACKEND_PARTS: &[(&str, &str)] = &[
     ),
     ("cmd/project.rs", include_str!("../../src/cmd/project.rs")),
     ("cmd/terminal.rs", include_str!("../../src/cmd/terminal.rs")),
+    (
+        "cmd/multi_repo.rs",
+        include_str!("../../src/cmd/multi_repo.rs"),
+    ),
     ("cmd/scm.rs", include_str!("../../src/cmd/scm.rs")),
     (
         "cmd/second_brain.rs",

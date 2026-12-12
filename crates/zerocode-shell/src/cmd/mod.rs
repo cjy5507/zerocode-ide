@@ -63,8 +63,10 @@ pub(crate) use sftp::{
     sftp_jobs, sftp_list, sftp_mkdir, sftp_read_text, sftp_rename, sftp_search, sftp_sources,
     sftp_write_text,
 };
+pub(crate) mod multi_repo;
 pub(crate) mod repo_policy;
 pub(crate) mod review;
+pub(crate) use multi_repo::scm_multi_repo_status;
 pub(crate) mod scm;
 pub(crate) mod second_brain;
 pub(crate) mod session;
