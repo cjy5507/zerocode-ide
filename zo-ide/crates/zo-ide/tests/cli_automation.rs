@@ -951,15 +951,41 @@ async fn spawn_cancel_sse_server(
     (address, requests, handle)
 }
 
-fn tool_result_text(block: &Value) -> String {
-    match &block["content"] {
-        Value::String(text) => text.clone(),
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|item| item["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
+fn tool_result_text(block: &Value) -> Result<String, String> {
+    let content = block
+        .get("content")
+        .ok_or_else(|| "tool_result missing content".to_string())?;
+    match content {
+        Value::String(text) => {
+            if text.trim().is_empty() {
+                return Err("tool_result content string is empty".to_string());
+            }
+            Ok(text.clone())
+        }
+        Value::Array(entries) => {
+            if entries.is_empty() {
+                return Err("tool_result content array is empty".to_string());
+            }
+            let mut combined = String::new();
+            for item in entries {
+                let obj = item
+                    .as_object()
+                    .ok_or_else(|| "tool_result content block must be an object".to_string())?;
+                if obj.get("type").and_then(Value::as_str) != Some("text") {
+                    return Err("tool_result content block must have type=\"text\"".to_string());
+                }
+                let part = obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "tool_result text block missing string text".to_string())?;
+                combined.push_str(part);
+            }
+            if combined.trim().is_empty() {
+                return Err("tool_result text content is empty".to_string());
+            }
+            Ok(combined)
+        }
+        _ => Err("tool_result content must be a string or array of text blocks".to_string()),
     }
 }
 
@@ -1000,16 +1026,17 @@ fn validate_interrupted_tool_wire(body: &Value, expected_ids: &[&str]) -> Result
                     if block.get("is_error").and_then(Value::as_bool) != Some(true) {
                         return Err(format!("interrupted tool_result {id:?} must set is_error=true"));
                     }
-                    let text = tool_result_text(block);
+                    let text = tool_result_text(block).map_err(|reason| {
+                        format!("interrupted tool_result {id:?} invalid content: {reason}")
+                    })?;
                     if !text.contains("Interrupted") {
                         return Err(format!(
                             "interrupted tool_result {id:?} missing Interrupted text: {text:?}"
                         ));
                     }
-                    if text.contains("held done") || block["content"].to_string().contains("held done") {
+                    if text.contains("held done") {
                         return Err(format!(
-                            "interrupted tool_result {id:?} leaked cancelled tool output: {}",
-                            block["content"]
+                            "interrupted tool_result {id:?} leaked cancelled tool output: {text:?}"
                         ));
                     }
                     result_ids.push(id.to_string());
