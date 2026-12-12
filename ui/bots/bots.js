@@ -2875,9 +2875,9 @@
       }
       for (const s of snap.streams) {
         if (!s?.bot_id || (s.channel_id && s.channel_id !== channelId) || request.updatedBots.has(s.bot_id)) continue;
+        if (!matchesTurnChannel(s.bot_id, channelId)) continue;
         const key = streamKey(channelId, s.bot_id);
         if (s.stopping) {
-          if (!matchesTurnChannel(s.bot_id, channelId)) continue;
           state.moods[s.bot_id] = "working";
           state.turnChannels.set(s.bot_id, channelId);
           state.cancelledStreams.add(key);
@@ -2885,7 +2885,8 @@
           continue;
         }
         // A snapshot requested after Stop can contain a new routine.
-        if (state.cancelledStreams.delete(key)) state.stoppingBots.delete(s.bot_id);
+        state.cancelledStreams.delete(key);
+        state.stoppingBots.delete(s.bot_id);
         if (s.mood) {
           state.moods[s.bot_id] = s.mood;
           if (isTurnMood(s.mood)) state.turnChannels.set(s.bot_id, channelId);
@@ -6298,8 +6299,10 @@
       bumpChannelClearGen(delta.channel_id);
     }
     const channelId = delta.channel_id ?? delta.message?.channel_id ?? delta.approval?.channel_id;
-    if (delta.kind === "human_message" || delta.kind === "queued_turn_started") {
-      clearCancelledStreamsForChannel(channelId);
+    if (channelId && (delta.kind === "human_message" || delta.kind === "queued_turn_started")) {
+      if (activeSnapshot?.channelId === channelId) activeSnapshot = null;
+      state.stoppedPlans.delete(channelId);
+      if (delta.bot_id) state.cancelledStreams.delete(streamKey(channelId, delta.bot_id));
     }
     if (activeSnapshot && activeSnapshot.channelId === channelId) {
       if (delta.approval) activeSnapshot.approvalsChanged = true;
@@ -6417,7 +6420,8 @@
         if (ev.kind === "human_message" || ev.kind === "queued_turn_started" || (ev.kind === "turn_cancelled" && ev.message?.kind === "human")) {
           const ch = ev.channel_id ?? ev.message?.channel_id;
           if (ch) {
-            if (ev.kind === "human_message" || ev.kind === "queued_turn_started") clearCancelledStreamsForChannel(ch);
+            // An earlier turn_cancelled in this frame may have marked the recipient again.
+            if (ev.bot_id && ev.kind !== "turn_cancelled") state.cancelledStreams.delete(streamKey(ch, ev.bot_id));
             if (state.undoRewindChannels.delete(ch) && ch === state.activeChannelId) {
               undoBarChanged = true;
             }
@@ -6917,7 +6921,7 @@
       } else {
         state.cancelledStreams.delete(streamKey(targetChannelId, bot.id));
         for (const peer of mentionedBots(text, bot.id)) {
-          state.cancelledStreams.delete(streamKey(targetChannelId, peer.id));
+          if (!state.stoppingBots.has(peer.id)) state.cancelledStreams.delete(streamKey(targetChannelId, peer.id));
         }
       }
       const isActiveTarget = () => state.activeBotId === bot.id && state.activeChannelId === targetChannelId;

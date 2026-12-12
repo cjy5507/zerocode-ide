@@ -1446,6 +1446,25 @@ async function checkRoomActivity(page, baseUrl) {
     expect(await stop.isHidden() && await mood.getAttribute("data-mood") === "idle", "the real finish clears the pending Stop");
     await snapshot({ streams: [{ ...stream, live_text: "새 응답" }] });
     expect(await stop.isVisible() && await stop.isEnabled() && (await banner.textContent()).includes("새 응답"), "a new routine can start after finish");
+    for (const kind of ["human_message", "queued_turn_started"]) {
+      await snapshot(stopping);
+      await page.evaluate(({ stream, kind }) => {
+        const tell = window.__TEST_STATE__.deltaListener;
+        const peer = { channel_id: stream.channel_id, bot_id: "bot-reviewer" };
+        tell({ ...peer, kind: "turn_cancelled", mood: "idle" });
+        tell({ ...peer, kind, mood: kind === "queued_turn_started" ? "working" : null });
+        tell({ ...peer, kind: "turn_streaming", mood: "working", live_text: "동료 응답" });
+        tell({ ...stream, kind: "turn_streaming", activity: "thinking" });
+      }, { stream, kind });
+      await frames();
+      await page.evaluate((stream) => window.__TEST_STATE__.deltaListener({ ...stream, kind: "turn_streaming", live_text: "늦은 응답" }), stream);
+      await frames();
+      expect(await stop.isVisible() && await stop.isDisabled() && await banner.locator(".bots-live-slot").count() === 1
+        && (await banner.textContent()).includes("동료 응답"), `${kind} must restart only its recipient, not the stopping bot in the same room`);
+      await snapshot({ streams: [{ ...stream, live_text: "다음 작업" }] });
+      expect(await stop.isVisible() && await stop.isEnabled() && (await banner.textContent()).includes("다음 작업"),
+        `a fresh live snapshot after ${kind} must enable Stop even without an idle event`);
+    }
     await snapshot(stopping);
     await expectStopping("when joining a cancellation");
     await snapshot({ streams: [] });
@@ -10169,7 +10188,7 @@ async function main() {
       await resendNotice.isVisible(),
       "a stale handoff must explain that the draft changed and the result can be resent from Bots",
     );
-    const handoffControls = await idePage.locator(".toast:visible").evaluateAll((notes) => {
+    const measureHandoffControls = (notes) => {
       const notices = notes.map((note) => note.getBoundingClientRect());
       const blocked = [".wt-more", "#wt-more", "#wt-create", "#wt-new-close", "#wt-spec"].filter((selector) => {
         const control = document.querySelector(`#wt-new-scrim ${selector}`);
@@ -10179,11 +10198,20 @@ async function main() {
           n.left < r.right && n.right > r.left && n.top < r.bottom && n.bottom > r.top);
       });
       return { notices: notices.length, blocked };
-    });
-    expect(
-      handoffControls.notices >= 2 && handoffControls.blocked.length === 0,
-      `both handoff notices must leave the worktree controls reachable: ${JSON.stringify(handoffControls)}`,
-    );
+    };
+    const originalViewport = idePage.viewportSize();
+    try {
+      for (const [width, height] of [[1440, 900], [640, 480], [390, 844]]) {
+        await idePage.setViewportSize({ width, height });
+        const handoffControls = await idePage.locator(".toast:visible").evaluateAll(measureHandoffControls);
+        expect(
+          handoffControls.notices >= 2 && handoffControls.blocked.length === 0,
+          `${width}x${height}: both handoff notices must leave the worktree controls reachable: ${JSON.stringify(handoffControls)}`,
+        );
+      }
+    } finally {
+      await idePage.setViewportSize(originalViewport);
+    }
 
     // A resend can have the same room title. Declining a competing request must keep the entire accepted spec.
     const resentSpec = "## Goal\n초안 준비\n\n남은 것: 접근성 검사\n- 디자이너 · 실패\n- Studio Bot · 사람을 기다림\n\n## Acceptance Criteria\n- [ ] 시안 확인\n   첫 화면에서\n- [ ] 공개하기";
