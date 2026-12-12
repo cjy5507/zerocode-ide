@@ -3273,79 +3273,7 @@ pub(super) fn limit_from_start(lines: &[Line], keep: usize) -> Vec<Line> {
 /// 도구 결과 본문의 원문. 색·아이콘·잘라내기는 셀이 얹는다.
 #[must_use]
 pub fn body_text(body: &ToolResultBody) -> String {
-    match body {
-        ToolResultBody::Bash(result) => bash_body_text(result),
-        ToolResultBody::Text { content, truncated }
-        | ToolResultBody::Generic {
-            content, truncated, ..
-        }
-        | ToolResultBody::Read {
-            content, truncated, ..
-        } => with_truncation_note(content.trim_end_matches('\n'), *truncated),
-        ToolResultBody::Listing { entries, truncated } => {
-            with_truncation_note(&entries.join("\n"), *truncated)
-        }
-        ToolResultBody::Diff(diff) => diff_body_text(diff),
-        ToolResultBody::Todos(items) => todos_body_text(items),
-        ToolResultBody::Declined { reason } | ToolResultBody::NotRun { reason } => reason.trim_end_matches('\n').to_string(),
-    }
-}
-
-fn bash_body_text(result: &BashResult) -> String {
-    let mut parts = Vec::new();
-    let stdout = result.stdout.trim_end_matches('\n');
-    if !stdout.is_empty() {
-        parts.push(stdout.to_string());
-    }
-    let stderr = result.stderr.trim_end_matches('\n');
-    if !stderr.is_empty() {
-        parts.push(stderr.to_string());
-    }
-    with_truncation_note(&parts.join("\n"), result.truncated)
-}
-
-fn diff_body_text(diff: &DiffView) -> String {
-    let mut lines = Vec::new();
-    for hunk in &diff.hunks {
-        lines.push(format!(
-            "@@ -{},{} +{},{} @@",
-            hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
-        ));
-        for line in &hunk.lines {
-            let marker = match line.kind {
-                DiffLineKind::Added => '+',
-                DiffLineKind::Removed => '-',
-                DiffLineKind::Context => ' ',
-            };
-            lines.push(format!("{marker}{}", line.text));
-        }
-    }
-    lines.join("\n")
-}
-
-fn todos_body_text(items: &[runtime::message_stream::TodoResultItem]) -> String {
-    use runtime::message_stream::TodoResultStatus;
-    items
-        .iter()
-        .map(|item| match item.status {
-            TodoResultStatus::Pending => format!("[ ] {}", item.content),
-            TodoResultStatus::InProgress => format!("[~] {}", item.active_form),
-            TodoResultStatus::Completed => format!("[x] {}", item.content),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn with_truncation_note(text: &str, truncated: bool) -> String {
-    let text = text.trim_end_matches('\n');
-    if !truncated {
-        return text.to_string();
-    }
-    if text.is_empty() {
-        SOURCE_TRUNCATION_NOTE.to_string()
-    } else {
-        format!("{text}\n{SOURCE_TRUNCATION_NOTE}")
-    }
+    crate::render::tool_result_body_text(body, SOURCE_TRUNCATION_NOTE)
 }
 
 #[cfg(test)]
@@ -5321,6 +5249,31 @@ mod row_tests {
         assert!(rows.iter().any(|row| row == "  │ test_delete ... ok"), "{rows:#?}");
         assert!(rows.iter().any(|row| row == "  │ test_update ... ok"), "{rows:#?}");
         drop(handle);
+    }
+
+    #[test]
+    fn body_text_uses_source_truncation_note() {
+        assert_eq!(
+            super::body_text(&ToolResultBody::Text {
+                content: "out\n".to_string(),
+                truncated: false,
+            }),
+            "out"
+        );
+        assert_eq!(
+            super::body_text(&ToolResultBody::Text {
+                content: "out\n".to_string(),
+                truncated: true,
+            }),
+            "out\n… +1 lines"
+        );
+        assert_eq!(
+            super::body_text(&ToolResultBody::Text {
+                content: "\n\n".to_string(),
+                truncated: true,
+            }),
+            "… +1 lines"
+        );
     }
 
 }

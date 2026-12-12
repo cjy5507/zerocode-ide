@@ -46,9 +46,8 @@ use std::io::Write;
 use std::time::Instant;
 
 use runtime::message_stream::{
-    AgentResultStatus, BashResult, DiffLineKind, DiffView, NotificationRoad, PermissionPrompt,
-    RenderBlock, SystemLevel, TodoResultItem, TodoResultStatus, ToolCallStatus, ToolPreview, ToolResultBody,
-    UserQuestionPrompt,
+    AgentResultStatus, NotificationRoad, PermissionPrompt, RenderBlock, SystemLevel,
+    ToolCallStatus, ToolPreview, ToolResultBody, UserQuestionPrompt,
 };
 
 use crate::render::no_color_env;
@@ -1048,83 +1047,12 @@ fn preview_summary(preview: &ToolPreview, fallback: &str) -> String {
     }
 }
 
+const TRUNCATION_NOTE: &str = "… (truncated)";
+
 /// 툴 결과 본문 — codex 는 출력 **원문**을 그대로 흘린다. 여기서도 색·아이콘·
 /// 잘라내기를 얹지 않는다.
 fn result_body_text(body: &ToolResultBody) -> String {
-    match body {
-        ToolResultBody::Bash(result) => bash_body_text(result),
-        ToolResultBody::Text { content, truncated }
-        | ToolResultBody::Generic {
-            content, truncated, ..
-        }
-        | ToolResultBody::Read {
-            content, truncated, ..
-        } => with_truncation_note(content.trim_end_matches('\n'), *truncated),
-        ToolResultBody::Listing { entries, truncated } => {
-            with_truncation_note(&entries.join("\n"), *truncated)
-        }
-        ToolResultBody::Diff(diff) => diff_body_text(diff),
-        ToolResultBody::Todos(items) => todos_body_text(items),
-        ToolResultBody::Declined { reason } | ToolResultBody::NotRun { reason } => reason.trim_end_matches('\n').to_string(),
-    }
-}
-
-fn bash_body_text(result: &BashResult) -> String {
-    let mut parts = Vec::new();
-    let stdout = result.stdout.trim_end_matches('\n');
-    if !stdout.is_empty() {
-        parts.push(stdout.to_string());
-    }
-    let stderr = result.stderr.trim_end_matches('\n');
-    if !stderr.is_empty() {
-        parts.push(stderr.to_string());
-    }
-    with_truncation_note(&parts.join("\n"), result.truncated)
-}
-
-fn diff_body_text(diff: &DiffView) -> String {
-    let mut lines = Vec::new();
-    for hunk in &diff.hunks {
-        lines.push(format!(
-            "@@ -{},{} +{},{} @@",
-            hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
-        ));
-        for line in &hunk.lines {
-            let marker = match line.kind {
-                DiffLineKind::Added => '+',
-                DiffLineKind::Removed => '-',
-                DiffLineKind::Context => ' ',
-            };
-            lines.push(format!("{marker}{}", line.text));
-        }
-    }
-    lines.join("\n")
-}
-
-fn todos_body_text(items: &[TodoResultItem]) -> String {
-    items
-        .iter()
-        .map(|item| match item.status {
-            TodoResultStatus::Pending => format!("[ ] {}", item.content),
-            TodoResultStatus::InProgress => format!("[~] {}", item.active_form),
-            TodoResultStatus::Completed => format!("[x] {}", item.content),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// 어댑터가 이미 자른 본문에 그 사실만 한 줄 덧붙인다. 렌더러가 스스로
-/// 자르지는 않는다 — 툴은 인프로세스라 본문 전체가 여기 있다.
-fn with_truncation_note(text: &str, truncated: bool) -> String {
-    let text = text.trim_end_matches('\n');
-    if !truncated {
-        return text.to_string();
-    }
-    if text.is_empty() {
-        "… (truncated)".to_string()
-    } else {
-        format!("{text}\n… (truncated)")
-    }
+    crate::render::tool_result_body_text(body, TRUNCATION_NOTE)
 }
 
 /// 천 단위 콤마 — 캡처의 `6,575`.
@@ -1195,9 +1123,20 @@ mod tests {
 
     #[test]
     fn truncation_note_is_only_added_when_flagged() {
-        assert_eq!(with_truncation_note("out", false), "out");
-        assert_eq!(with_truncation_note("out", true), "out\n… (truncated)");
-        assert_eq!(with_truncation_note("", true), "… (truncated)");
+        let text_body = |content: &str, truncated| ToolResultBody::Text {
+            content: content.to_string(),
+            truncated,
+        };
+        assert_eq!(result_body_text(&text_body("out", false)), "out");
+        assert_eq!(
+            result_body_text(&text_body("out\n", true)),
+            "out\n… (truncated)"
+        );
+        assert_eq!(result_body_text(&text_body("", true)), "… (truncated)");
+        assert_eq!(
+            result_body_text(&text_body("\n\n", true)),
+            "… (truncated)"
+        );
     }
 
     /// A fetch and a search say the same detail on the IDE's row as before
