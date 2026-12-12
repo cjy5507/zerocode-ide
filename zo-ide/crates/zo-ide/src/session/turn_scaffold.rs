@@ -842,10 +842,10 @@ mod tests {
         );
         drop(tx);
 
-        let mut rendered = Vec::new();
+        let mut output_buf = Vec::new();
         let mut handled = Vec::new();
         let answer = {
-            let mut renderer = Renderer::new(&mut rendered, RenderOptions::default());
+            let mut renderer = Renderer::new(&mut output_buf, RenderOptions::default());
             let _ = renderer.push(RenderBlock::TextDelta {
                 id: scaffold.ids.next(),
                 text: "prior answer".into(),

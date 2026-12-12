@@ -832,7 +832,7 @@ mod attached_tools_tests {
 
         let loader = ConfigLoader::new(workspace.path(), &home.zo_home);
         let config = loader.load().expect("load config");
-        let ro_state = build_runtime_plugin_state_with_loader(
+        let read_only_state = build_runtime_plugin_state_with_loader(
             workspace.path(),
             &loader,
             &config,
@@ -850,11 +850,15 @@ mod attached_tools_tests {
             "ReadOnly runtime build must not run plugin lifecycle init scripts"
         );
         assert!(
-            !ro_state.feature_config.hooks().pre_tool_use().is_empty(),
+            !read_only_state
+                .feature_config
+                .hooks()
+                .pre_tool_use()
+                .is_empty(),
             "ReadOnly state must include bundled plugin hooks"
         );
 
-        let rw_state = build_runtime_plugin_state_with_loader(
+        let session_state = build_runtime_plugin_state_with_loader(
             workspace.path(),
             &loader,
             &config,
@@ -864,8 +868,8 @@ mod attached_tools_tests {
         )
         .expect("session plugin state");
         assert_eq!(
-            ro_state.tool_registry.definitions(None),
-            rw_state.tool_registry.definitions(None),
+            read_only_state.tool_registry.definitions(None),
+            session_state.tool_registry.definitions(None),
             "ReadOnly and Session must expose identical tool schemas"
         );
     }
@@ -940,7 +944,7 @@ mod attached_tools_tests {
 
         let loader = ConfigLoader::default_for(workspace.path());
         let config = loader.load().expect("load config");
-        let ro_state = build_runtime_plugin_state_with_loader(
+        let read_only_state = build_runtime_plugin_state_with_loader(
             workspace.path(),
             &loader,
             &config,
@@ -952,9 +956,11 @@ mod attached_tools_tests {
         assert!(!home.zo_home.join("plugins").exists());
         assert_eq!(sorted_files(secondary_home.path()), secondary_files_before);
         assert!(!marker.exists());
-        assert!(ro_state.plugin_registry.contains("bundled-demo@bundled"));
+        assert!(read_only_state
+            .plugin_registry
+            .contains("bundled-demo@bundled"));
 
-        let rw_state = build_runtime_plugin_state_with_loader(
+        let session_state = build_runtime_plugin_state_with_loader(
             workspace.path(),
             &loader,
             &config,
@@ -964,13 +970,13 @@ mod attached_tools_tests {
         )
         .expect("session plugin state");
         assert_eq!(
-            ro_state.tool_registry.definitions(None),
-            rw_state.tool_registry.definitions(None),
+            read_only_state.tool_registry.definitions(None),
+            session_state.tool_registry.definitions(None),
             "ReadOnly and Session must expose identical wire tool schemas"
         );
-        let ro_plugin_tools = plugin_tool_defs(&ro_state);
-        assert_eq!(ro_plugin_tools, plugin_tool_defs(&rw_state));
-        assert!(ro_plugin_tools
+        let read_only_plugin_tools = plugin_tool_defs(&read_only_state);
+        assert_eq!(read_only_plugin_tools, plugin_tool_defs(&session_state));
+        assert!(read_only_plugin_tools
             .iter()
             .any(|tool| tool.name == "bundled_demo_tool"));
     }
