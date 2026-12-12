@@ -121,7 +121,7 @@ pub(crate) fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     match fmt {
         ImageFormat::Webp => webp_dimensions(bytes),
         ImageFormat::Png | ImageFormat::Jpeg => {
-            let img_fmt = fmt.to_image_format()?;
+            let img_fmt = fmt.to_image_crate_format()?;
             image::ImageReader::with_format(std::io::Cursor::new(bytes), img_fmt)
                 .into_dimensions()
                 .ok()
