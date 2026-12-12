@@ -6,7 +6,8 @@
 //! 프롬프터 주입 지점이 여기다 — TUI 든 IDE 파이프든 자기 어댑터를
 //! `Arc<dyn PermissionPrompter>` 로 넘긴다.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use runtime::message_stream::RenderBlock;
 
@@ -79,6 +80,93 @@ const ABORT_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 /// abort before releasing a stalled full screen channel.
 const LATE_ABORT_DRAIN_INACTIVITY: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Internal bounded stream buffer capacity between the runtime turn and the
+/// frontend render channel.
+const RENDER_STREAM_CAPACITY: usize = 64;
+
+/// Maximum blocks a single turn can hand off on a late-abort stall: the single
+/// unsent pending block plus what remained buffered in `render_rx`.
+const MAX_HANDOFF_BLOCKS: usize = RENDER_STREAM_CAPACITY + 1;
+
+/// Turn-scoped bounded handoff for blocks still queued when post-decision
+/// draining hits the late-abort inactivity bound on a stalled screen channel.
+///
+/// Accepts at most one handoff of `MAX_HANDOFF_BLOCKS` blocks in FIFO order and
+/// yields them at most once to
+/// [`crate::session::turn_scaffold::TurnScaffold::drain`].
+#[derive(Clone, Default)]
+pub(in crate::session) struct RenderDrainHandoff {
+    inner: Arc<Mutex<RenderDrainHandoffState>>,
+}
+
+#[derive(Default)]
+struct RenderDrainHandoffState {
+    handed_off: bool,
+    blocks: VecDeque<RenderBlock>,
+}
+
+impl RenderDrainHandoff {
+    pub(in crate::session) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(in crate::session) fn handoff(
+        &self,
+        first: RenderBlock,
+        render_rx: &mut tokio::sync::mpsc::Receiver<RenderBlock>,
+    ) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.handed_off {
+            return;
+        }
+        state.handed_off = true;
+        state.blocks.push_back(first);
+        while state.blocks.len() < MAX_HANDOFF_BLOCKS {
+            let Ok(block) = render_rx.try_recv() else {
+                break;
+            };
+            state.blocks.push_back(block);
+        }
+    }
+
+    pub(in crate::session) fn take(&self) -> VecDeque<RenderBlock> {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.handed_off = true;
+        std::mem::take(&mut state.blocks)
+    }
+}
+
+/// Destination for a streaming turn's render blocks: the live bounded channel
+/// plus an optional turn-scoped handoff used only when a late-abort drain hits
+/// its inactivity bound while the receiver is still alive.
+pub(in crate::session) struct RenderSink {
+    pub(in crate::session) tx: tokio::sync::mpsc::Sender<RenderBlock>,
+    pub(in crate::session) handoff: Option<RenderDrainHandoff>,
+}
+
+impl RenderSink {
+    #[cfg(test)]
+    pub(in crate::session) fn channel(tx: tokio::sync::mpsc::Sender<RenderBlock>) -> Self {
+        Self { tx, handoff: None }
+    }
+
+    pub(in crate::session) fn with_handoff(
+        tx: tokio::sync::mpsc::Sender<RenderBlock>,
+        handoff: RenderDrainHandoff,
+    ) -> Self {
+        Self {
+            tx,
+            handoff: Some(handoff),
+        }
+    }
+}
+
 pub(in crate::session) async fn wait_for_abort(abort: &runtime::HookAbortSignal) {
     while !abort.is_aborted() {
         tokio::time::sleep(ABORT_POLL).await;
@@ -117,6 +205,7 @@ async fn drain_after_decision(
     block_tx: &tokio::sync::mpsc::Sender<RenderBlock>,
     abort: &runtime::HookAbortSignal,
     inactivity: std::time::Duration,
+    handoff: Option<&RenderDrainHandoff>,
 ) {
     let mut cancel_seen = abort.is_aborted();
     loop {
@@ -135,17 +224,23 @@ async fn drain_after_decision(
             };
             block
         };
-        let Some(Ok(permit)) = wait_with_late_abort_inactivity(
+        match wait_with_late_abort_inactivity(
             block_tx.reserve(),
             abort,
             &mut cancel_seen,
             inactivity,
         )
         .await
-        else {
-            break;
-        };
-        permit.send(block);
+        {
+            Some(Ok(permit)) => permit.send(block),
+            Some(Err(_)) => break,
+            None => {
+                if let Some(sink) = handoff {
+                    sink.handoff(block, render_rx);
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -162,15 +257,17 @@ enum StreamRace {
     Aborted,
 }
 
-/// 턴을 스트리밍 런타임으로 돌리며 모든 블록을 `block_tx` 로 전달한다.
+/// 턴을 스트리밍 런타임으로 돌리며 모든 블록을 `sink` 로 전달한다.
 ///
 /// 취소 감시는 런타임 턴이 결정되는 순간까지만 경합한다. 일단 턴이 성공 또는
 /// 실패로 결정되면, 화면 채널 전송 대기 중 늦은 취소나 receiver drop 이 그
 /// 결과를 바꾸지 않는다. 결정 후 늦은 취소가 와도 수신자가 읽는 동안은 남은
 /// 블록을 끝까지 전달하고, receiver drop 은 즉시, 취소 뒤 전혀 읽지 않는
-/// 채널만 일정 무진행 시간 뒤 해제한다. 아직 미완료인 상태에서 호출자의
-/// receiver 가 끊기면 진행 중 턴을 호스트 중단으로 취소한다.
-pub(crate) async fn drive_render_stream(
+/// 채널만 일정 무진행 시간 뒤 해제한다. 이 무진행 한도에 걸릴 때 턴 전용
+/// `handoff` 가 있으면 남은 블록을 버리지 않고 순서대로 인계한다. 아직
+/// 미완료인 상태에서 호출자의 receiver 가 끊기면 진행 중 턴을 호스트 중단으로
+/// 취소한다.
+pub(in crate::session) async fn drive_render_stream(
     rt: &mut runtime::ConversationRuntime<crate::AnthropicRuntimeClient, crate::CliToolExecutor>,
     live_client: Arc<dyn runtime::AsyncApiClient>,
     input: String,
@@ -178,14 +275,14 @@ pub(crate) async fn drive_render_stream(
     // 배너가 이미 말한 모델 — 이제 이 함수는 쓰지 않는다. 호출부(plain_session)
     // 를 건드리지 않으려고 자리만 남겨 뒀다.
     model: &str,
-    block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
+    sink: RenderSink,
     prompter: Arc<dyn runtime::permission::PermissionPrompter>,
 ) -> Option<Result<runtime::TurnSummary, TurnAborted>> {
     rt.tool_executor_mut()
         .tool_registry_mut()
         .context()
         .set_active_model(model);
-    drive_render_stream_with(rt, live_client, input, images, model, block_tx, prompter).await
+    drive_render_stream_with(rt, live_client, input, images, model, sink, prompter).await
 }
 
 async fn drive_render_stream_with<C, E>(
@@ -194,20 +291,25 @@ async fn drive_render_stream_with<C, E>(
     input: String,
     images: Vec<(String, String)>,
     model: &str,
-    block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
+    sink: RenderSink,
     prompter: Arc<dyn runtime::permission::PermissionPrompter>,
 ) -> Option<Result<runtime::TurnSummary, TurnAborted>>
 where
     C: runtime::ApiClient,
     E: runtime::ToolExecutor,
 {
+    let RenderSink {
+        tx: block_tx,
+        handoff,
+    } = sink;
     let abort = rt.hook_abort_signal();
     if abort.is_aborted() {
         return None;
     }
     rt.set_async_api_client(live_client);
     rt.set_context_model(model);
-    let (render_tx, mut render_rx) = tokio::sync::mpsc::channel::<RenderBlock>(64);
+    let (render_tx, mut render_rx) =
+        tokio::sync::mpsc::channel::<RenderBlock>(RENDER_STREAM_CAPACITY);
     let mut pending: Option<RenderBlock> = None;
 
     // 턴 시작을 알리는 `· session start · model …` System 블록이 여기 있었다.
@@ -254,6 +356,7 @@ where
                 &block_tx,
                 &abort,
                 LATE_ABORT_DRAIN_INACTIVITY,
+                handoff.as_ref(),
             )
             .await;
             Some(classify_stream_outcome(Ok(result), origin))
@@ -312,8 +415,9 @@ pub(crate) mod tests {
     use tokio::sync::{mpsc, Notify};
 
     use super::{
-        classify_stream_outcome, drain_after_decision, drive_render_stream_with, TurnAborted,
-        TurnVerdict, ABORT_POLL, LATE_ABORT_DRAIN_INACTIVITY,
+        classify_stream_outcome, drain_after_decision, drive_render_stream_with,
+        RenderDrainHandoff, RenderSink, TurnAborted, TurnVerdict, ABORT_POLL,
+        LATE_ABORT_DRAIN_INACTIVITY, MAX_HANDOFF_BLOCKS, RENDER_STREAM_CAPACITY,
     };
 
     pub(in crate::session) struct UnusedSyncClient;
@@ -385,6 +489,7 @@ pub(crate) mod tests {
             error: &'static str,
         },
         EmitAndComplete(&'static [&'static str]),
+        EmitWithSeparateDone(&'static [&'static str]),
         EmitAndFail {
             chunks: &'static [&'static str],
             error: &'static str,
@@ -430,6 +535,28 @@ pub(crate) mod tests {
                         events.push(AssistantEvent::MessageStop);
                         Ok(events)
                     }
+                    ScriptedBehavior::EmitWithSeparateDone(chunks) => {
+                        let mut events = Vec::with_capacity(chunks.len() + 1);
+                        for chunk in *chunks {
+                            let _ = render_tx
+                                .send(RenderBlock::TextDelta {
+                                    id: text_block_id,
+                                    text: (*chunk).to_string(),
+                                    done: false,
+                                })
+                                .await;
+                            events.push(AssistantEvent::TextDelta((*chunk).to_string()));
+                        }
+                        let _ = render_tx
+                            .send(RenderBlock::TextDelta {
+                                id: text_block_id,
+                                text: String::new(),
+                                done: true,
+                            })
+                            .await;
+                        events.push(AssistantEvent::MessageStop);
+                        Ok(events)
+                    }
                     ScriptedBehavior::EmitAndFail { chunks, error } => {
                         for chunk in *chunks {
                             let _ = render_tx
@@ -458,11 +585,11 @@ pub(crate) mod tests {
         }
     }
 
-    async fn drive_scripted(
+    async fn drive_scripted_to(
         rt: &mut ConversationRuntime<UnusedSyncClient, StaticToolExecutor>,
         signal: &HookAbortSignal,
         behavior: ScriptedBehavior,
-        block_tx: mpsc::Sender<RenderBlock>,
+        sink: RenderSink,
     ) -> Result<runtime::TurnSummary, TurnAborted> {
         let client: Arc<dyn AsyncApiClient> = Arc::new(ScriptedAsyncClient { behavior });
         let completed = drive_render_stream_with(
@@ -471,7 +598,7 @@ pub(crate) mod tests {
             "run".to_string(),
             Vec::new(),
             "claude-sonnet-4-6",
-            block_tx,
+            sink,
             Arc::new(DenyPrompter),
         )
         .await;
@@ -482,6 +609,15 @@ pub(crate) mod tests {
             signal,
             &user_cancel_requested,
         )
+    }
+
+    async fn drive_scripted(
+        rt: &mut ConversationRuntime<UnusedSyncClient, StaticToolExecutor>,
+        signal: &HookAbortSignal,
+        behavior: ScriptedBehavior,
+        block_tx: mpsc::Sender<RenderBlock>,
+    ) -> Result<runtime::TurnSummary, TurnAborted> {
+        drive_scripted_to(rt, signal, behavior, RenderSink::channel(block_tx)).await
     }
 
     async fn run_scripted(
@@ -765,10 +901,10 @@ pub(crate) mod tests {
             assert_eq!(ok_traces, vec![runtime::TurnOutcome::Completed]);
 
             let (err_outcome, _, err_traces) =
-                run_full_queue_case(Some("provider 500 boom"), action).await;
+                run_full_queue_case(Some("provider 400 invalid request"), action).await;
             assert_eq!(
                 err_outcome.expect_err("decided failure survives"),
-                TurnAborted::Failed("runtime: provider 500 boom".to_string())
+                TurnAborted::Failed("runtime: provider 400 invalid request".to_string())
             );
             assert_eq!(err_traces, vec![runtime::TurnOutcome::Failed]);
         }
@@ -802,10 +938,10 @@ pub(crate) mod tests {
             assert_eq!(ok_traces, vec![runtime::TurnOutcome::Completed]);
 
             let (err_outcome, err_blocks, err_traces) =
-                run_full_queue_case(Some("provider 500 boom"), action).await;
+                run_full_queue_case(Some("provider 400 invalid request"), action).await;
             assert_eq!(
                 err_outcome.expect_err("decided failure survives late cancel"),
-                TurnAborted::Failed("runtime: provider 500 boom".to_string())
+                TurnAborted::Failed("runtime: provider 400 invalid request".to_string())
             );
             assert_eq!(err_blocks, expected_failed);
             assert_eq!(err_traces, vec![runtime::TurnOutcome::Failed]);
@@ -844,6 +980,7 @@ pub(crate) mod tests {
             &block_tx,
             &normal_abort,
             LATE_ABORT_DRAIN_INACTIVITY,
+            None,
         )
         .await;
         drop(block_tx);
@@ -884,6 +1021,7 @@ pub(crate) mod tests {
             &block_tx,
             &late_abort,
             LATE_ABORT_DRAIN_INACTIVITY,
+            None,
         )
         .await;
         drop(block_tx);
@@ -918,6 +1056,7 @@ pub(crate) mod tests {
             &block_tx,
             &drop_abort,
             LATE_ABORT_DRAIN_INACTIVITY,
+            None,
         )
         .await;
         let drop_elapsed = drop_started.elapsed();
@@ -941,6 +1080,7 @@ pub(crate) mod tests {
             &block_tx,
             &stall_abort,
             LATE_ABORT_DRAIN_INACTIVITY,
+            None,
         )
         .await;
         let stall_elapsed = stall_started.elapsed();
@@ -950,5 +1090,237 @@ pub(crate) mod tests {
                 && stall_elapsed < LATE_ABORT_DRAIN_INACTIVITY * 2,
             "stalled receiver should release at inactivity bound, waited {stall_elapsed:?}"
         );
+    }
+
+    fn collect_text_deltas(
+        block_rx: &mut mpsc::Receiver<RenderBlock>,
+        handoff: &RenderDrainHandoff,
+    ) -> Vec<(String, bool)> {
+        let mut received = Vec::new();
+        while let Ok(block) = block_rx.try_recv() {
+            if let RenderBlock::TextDelta { text, done, .. } = block {
+                received.push((text, done));
+            }
+        }
+        for block in handoff.take() {
+            if let RenderBlock::TextDelta { text, done, .. } = block {
+                received.push((text, done));
+            }
+        }
+        received
+    }
+
+    async fn assert_handoff_bounded_capacity() {
+        let cap_handoff = RenderDrainHandoff::new();
+        let (cap_tx, mut cap_rx) = mpsc::channel(RENDER_STREAM_CAPACITY + 2);
+        for index in 1..=RENDER_STREAM_CAPACITY + 1 {
+            cap_tx
+                .send(text_block(&format!("b{index}"), index == RENDER_STREAM_CAPACITY))
+                .await
+                .expect("queue cap block");
+        }
+        drop(cap_tx);
+        cap_handoff.handoff(text_block("b0", false), &mut cap_rx);
+        let taken = cap_handoff.take();
+        assert_eq!(taken.len(), MAX_HANDOFF_BLOCKS);
+        assert!(matches!(
+            taken.front(),
+            Some(RenderBlock::TextDelta { text, done: false, .. }) if text == "b0"
+        ));
+        let expected_last = format!("b{RENDER_STREAM_CAPACITY}");
+        assert!(matches!(
+            taken.back(),
+            Some(RenderBlock::TextDelta { text, done: true, .. }) if text == expected_last.as_str()
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_after_decision_hands_off_stalled_tail_and_separate_done_once_bounded() {
+        for host in [false, true] {
+            let abort = HookAbortSignal::new();
+            if host {
+                abort.abort_host();
+            } else {
+                abort.abort();
+            }
+            let handoff = RenderDrainHandoff::new();
+            let (render_tx, mut render_rx) = mpsc::channel(4);
+            let (block_tx, mut block_rx) = mpsc::channel(1);
+            block_tx.send(text_block("first ", false)).await.expect("fill queue");
+            render_tx.send(text_block("", true)).await.expect("buffer empty done");
+            drop(render_tx);
+
+            let started = tokio::time::Instant::now();
+            drain_after_decision(
+                Some(text_block("remaining", false)),
+                &mut render_rx,
+                &block_tx,
+                &abort,
+                LATE_ABORT_DRAIN_INACTIVITY,
+                Some(&handoff),
+            )
+            .await;
+            let elapsed = started.elapsed();
+            drop(block_tx);
+            assert!(
+                elapsed >= LATE_ABORT_DRAIN_INACTIVITY
+                    && elapsed < LATE_ABORT_DRAIN_INACTIVITY * 2,
+                "stalled handoff should release at inactivity bound, waited {elapsed:?}"
+            );
+            assert_eq!(
+                collect_text_deltas(&mut block_rx, &handoff),
+                vec![
+                    ("first ".to_string(), false),
+                    ("remaining".to_string(), false),
+                    (String::new(), true),
+                ]
+            );
+            assert!(handoff.take().is_empty(), "handoff must yield at most once");
+            let (_tx, mut extra_rx) = mpsc::channel(1);
+            handoff.handoff(text_block("duplicate", true), &mut extra_rx);
+            assert!(handoff.take().is_empty(), "second handoff must be ignored");
+        }
+
+        let drop_abort = HookAbortSignal::new();
+        drop_abort.abort();
+        let drop_handoff = RenderDrainHandoff::new();
+        let (render_tx, mut render_rx) = mpsc::channel(4);
+        let (block_tx, block_rx) = mpsc::channel(1);
+        block_tx.send(text_block("first ", false)).await.expect("fill queue");
+        render_tx.send(text_block("", true)).await.expect("buffer done");
+        drop(render_tx);
+        let dropper = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            drop(block_rx);
+        });
+        let drop_started = tokio::time::Instant::now();
+        drain_after_decision(
+            Some(text_block("remaining", false)),
+            &mut render_rx,
+            &block_tx,
+            &drop_abort,
+            LATE_ABORT_DRAIN_INACTIVITY,
+            Some(&drop_handoff),
+        )
+        .await;
+        let drop_elapsed = drop_started.elapsed();
+        dropper.await.expect("dropper");
+        assert!(drop_elapsed < LATE_ABORT_DRAIN_INACTIVITY / 2);
+        assert!(drop_handoff.take().is_empty(), "dropped receiver must not hand off");
+
+        assert_handoff_bounded_capacity().await;
+    }
+
+    async fn run_stalled_handoff_case(
+        fail_error: Option<&'static str>,
+        host_abort: bool,
+    ) -> (
+        Result<runtime::TurnSummary, TurnAborted>,
+        Vec<(String, bool)>,
+        Vec<runtime::TurnOutcome>,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let signal = HookAbortSignal::new();
+        let (mut rt, session_id) = test_runtime(dir.path(), &signal);
+        let (block_tx, mut block_rx) = mpsc::channel(1);
+        let probe = block_tx.clone();
+        let handoff = RenderDrainHandoff::new();
+        let expected_trace = if fail_error.is_some() {
+            runtime::TurnOutcome::Failed
+        } else {
+            runtime::TurnOutcome::Completed
+        };
+        let behavior = match fail_error {
+            Some(error) => ScriptedBehavior::EmitAndFail {
+                chunks: &["first ", "remaining"],
+                error,
+            },
+            None => ScriptedBehavior::EmitWithSeparateDone(&["first ", "remaining"]),
+        };
+        let trace_dir = dir.path().to_path_buf();
+        let trace_session = session_id.clone();
+        let trigger_signal = signal.clone();
+        let trigger = tokio::spawn(async move {
+            let mut ready = false;
+            for _ in 0..200 {
+                let traces = runtime::turn_trace::read_session(&trace_dir, &trace_session);
+                if traces
+                    .last()
+                    .is_some_and(|record| record.outcome == expected_trace)
+                    && probe.capacity() == 0
+                {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(ready, "turn must decide while 1-slot channel is full");
+            drop(probe);
+            if host_abort {
+                trigger_signal.abort_host();
+            } else {
+                trigger_signal.abort();
+            }
+            tokio::time::sleep(LATE_ABORT_DRAIN_INACTIVITY * 2).await;
+        });
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drive_scripted_to(
+                &mut rt,
+                &signal,
+                behavior,
+                RenderSink::with_handoff(block_tx, handoff.clone()),
+            ),
+        )
+        .await
+        .expect("stalled handoff stream must not hang");
+        trigger.await.expect("trigger task");
+        let blocks = collect_text_deltas(&mut block_rx, &handoff);
+        assert!(handoff.take().is_empty(), "handoff must not redeliver");
+        let traces = runtime::turn_trace::read_session(dir.path(), &session_id)
+            .into_iter()
+            .map(|record| record.outcome)
+            .collect();
+        (outcome, blocks, traces)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_queue_stalled_past_inactivity_preserves_separate_done_and_decided_failure_via_handoff(
+    ) {
+        for host_abort in [false, true] {
+            let (ok_outcome, ok_blocks, ok_traces) =
+                run_stalled_handoff_case(None, host_abort).await;
+            let verdict = TurnVerdict::of(&ok_outcome);
+            assert!(verdict.completed());
+            assert!(!verdict.cancelled);
+            assert!(!verdict.failed);
+            assert!(verdict.error_note.is_none());
+            assert_eq!(ok_outcome.expect("decided completion survives stall").iterations, 1);
+            assert_eq!(
+                ok_blocks,
+                vec![
+                    ("first ".to_string(), false),
+                    ("remaining".to_string(), false),
+                    (String::new(), true),
+                ]
+            );
+            assert_eq!(ok_traces, vec![runtime::TurnOutcome::Completed]);
+
+            let (err_outcome, err_blocks, err_traces) =
+                run_stalled_handoff_case(Some("provider 400 invalid request"), host_abort).await;
+            assert_eq!(
+                err_outcome.expect_err("decided failure survives stall"),
+                TurnAborted::Failed("runtime: provider 400 invalid request".to_string())
+            );
+            assert_eq!(
+                err_blocks,
+                vec![
+                    ("first ".to_string(), false),
+                    ("remaining".to_string(), false),
+                ]
+            );
+            assert_eq!(err_traces, vec![runtime::TurnOutcome::Failed]);
+        }
     }
 }
