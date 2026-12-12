@@ -5856,6 +5856,7 @@ impl Ui {
         }
         if Slash::Exit.is_bare_line(&trimmed) {
             *exit_after = true;
+            self.exit = Some(ExitReason::UserExit);
             return;
         }
         // A pasted absolute path (`/Users/dev/…`) is prose for the model, not a
@@ -9118,6 +9119,7 @@ impl App {
                     // cancelled now and the session ends once it has folded.
                     turn_scaffold.cancel_turn();
                     exit_after = true;
+                    ui.exit = Some(ExitReason::UserExit);
                 }
                 // Keyboard input (`Esc`, steer typing) and IDE commands outrank
                 // high-rate token deltas so rapid streaming never starves cancellation.
@@ -9131,6 +9133,7 @@ impl App {
                         input_lost = true;
                         turn_scaffold.cancel_turn();
                         exit_after = true;
+                        ui.exit = Some(ExitReason::UserExit);
                     }
                 }
                 command = events::next_command(turn_scaffold.ide) => match command {
@@ -9325,6 +9328,7 @@ impl App {
         ui.retire_tool_cell();
         ui.retire_unseated_tools();
         if let Some(parked) = ui.parked.take() {
+            events::retire_prompt(parked.prompt_id, ResolvedBy::Dismissed);
             parked.prompt.dismiss();
         }
         ui.moving_keys = None;
@@ -9638,19 +9642,44 @@ impl Ui {
         stream.drawn() > 0
     }
 
+    fn dismiss_incoming_prompt(
+        &mut self,
+        block: RenderBlock,
+        published: Option<u64>,
+    ) -> Option<RenderBlock> {
+        let prompt = match block {
+            RenderBlock::PermissionPrompt(prompt) => PendingPrompt::Permission(prompt),
+            RenderBlock::UserQuestionPrompt(prompt) => PendingPrompt::Question(prompt),
+            other => return Some(other),
+        };
+        self.displayed_mode_notice = None;
+        self.words_newest = None;
+        self.close_segment();
+        events::retire_prompt(published, ResolvedBy::Dismissed);
+        prompt.dismiss();
+        self.count_steps();
+        None
+    }
+
     fn apply_turn_drain_and_outcome(
         &mut self,
         drain: impl FnOnce(&mut dyn FnMut(RenderBlock)),
         session_id: &str,
         last_assistant: &mut String,
-        _previous_last_answer: &str,
-        _outcome: &Result<runtime::TurnSummary, TurnAborted>,
+        previous_last_answer: &str,
+        outcome: &Result<runtime::TurnSummary, TurnAborted>,
     ) {
         let mut handle = |block| {
             self.observe(&block, session_id, last_assistant);
-            self.block(block);
+            if let Some(block) = self.dismiss_incoming_prompt(block, None) {
+                self.block(block);
+            }
         };
         drain(&mut handle);
+        match outcome {
+            Ok(summary) => self.last_answer = runtime::final_assistant_text(summary),
+            Err(_) => previous_last_answer.clone_into(&mut self.last_answer),
+        }
     }
 }
 
@@ -9726,6 +9755,16 @@ fn process_turn_block_batch(
         }
         ui.observe(&block, ctx.session_id, ctx.last_assistant);
         let published = publish(&block);
+        let dismiss_late_prompt = !ctx.autonomous_writes && ui.exit.is_some();
+        let block = if dismiss_late_prompt {
+            let Some(block) = ui.dismiss_incoming_prompt(block, published) else {
+                urgent = true;
+                break;
+            };
+            block
+        } else {
+            block
+        };
         if let RenderBlock::TextDelta { id, text, done: false } = block {
             if matches_open_text {
                 ui.block_deferred_text_delta(id.0, &text);
