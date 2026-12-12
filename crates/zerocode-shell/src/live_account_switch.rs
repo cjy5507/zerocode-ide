@@ -143,6 +143,7 @@ pub(crate) fn pending_switch_for(term: TermId) -> Option<PendingSwitch> {
         .cloned()
 }
 
+#[cfg(test)]
 pub(crate) fn pending_count() -> usize {
     pending_map()
         .lock()

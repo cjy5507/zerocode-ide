@@ -1017,11 +1017,12 @@ pub(crate) fn execute_wire_switch<W>(
             return Err(error.to_string());
         }
     };
-    if send_handoff && bundle.included_turns > 0 {
-        if let Err(error) = send_prompt(&new_wire, &bundle.prompt) {
-            let _ = stop_wire(new_id);
-            return Err(error);
-        }
+    if send_handoff
+        && bundle.included_turns > 0
+        && let Err(error) = send_prompt(&new_wire, &bundle.prompt)
+    {
+        let _ = stop_wire(new_id);
+        return Err(error);
     }
     let _ = stop_wire(from_id);
     Ok((new_wire, bundle))

@@ -2696,7 +2696,6 @@ pub(crate) struct WireLog {
 pub(crate) struct WireSwitchTarget {
     pub(crate) id: WireId,
     pub(crate) agent: String,
-    pub(crate) protocol: Protocol,
     pub(crate) account: Option<String>,
     pub(crate) pending_account_switch: Option<Option<String>>,
     pub(crate) session_id: Option<String>,
@@ -2740,7 +2739,6 @@ impl WireRuntime {
                 Some(WireSwitchTarget {
                     id: session.id,
                     agent: session.agent.clone(),
-                    protocol: session.protocol,
                     account: state.account.clone(),
                     pending_account_switch: state.pending_account_switch.clone(),
                     session_id: state.thread.clone().or_else(|| session.resumed.clone()),
@@ -2791,7 +2789,6 @@ impl WireRuntime {
             WireSwitchTarget {
                 id: session.id,
                 agent: session.agent.clone(),
-                protocol: session.protocol,
                 account: state.account.clone(),
                 pending_account_switch: state.pending_account_switch.clone(),
                 session_id: state.thread.clone().or_else(|| session.resumed.clone()),
