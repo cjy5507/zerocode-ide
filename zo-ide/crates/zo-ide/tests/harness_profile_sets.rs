@@ -1039,35 +1039,142 @@ fn reload_same_primary_transcript(
     reloaded
 }
 
-/// `--prompt-input` keeps real prompt/tool construction without writing to the
-/// session store, while normal runs still persist and `--prompt-input --continue`
-/// reads the stored session path.
-#[test]
-fn prompt_input_preserves_normal_execution_and_resume() {
-    let server = ChatServer::new();
-    let scene = Scene::new();
-    let overlay_env = api::MODEL_CONTEXT_WINDOWS_ENV;
-    let headless_core = overlay(json!({"tool_set": "headless_core"}));
-    let full = overlay(json!({"tool_set": "full"}));
-    let providers = json!([{"name": "Acme", "base_url": server.base, "requires_auth": false, "models": [MODEL]}]).to_string();
+struct TranscriptSnapshot {
+    sessions_dir: PathBuf,
+    path: PathBuf,
+    session_id: String,
+    messages: usize,
+    bytes: Vec<u8>,
+    mtime: std::time::SystemTime,
+}
 
-    assert!(files_ending(&scene.store, "").is_empty(), "scene store starts empty");
+fn pin_historical_mtime(path: &Path) -> std::time::SystemTime {
+    let historical = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    // Setting a time needs write access on Windows (FILE_WRITE_ATTRIBUTES).
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open transcript to pin mtime")
+        .set_times(std::fs::FileTimes::new().set_modified(historical))
+        .expect("pin historical mtime");
+    std::fs::metadata(path)
+        .expect("pinned transcript metadata")
+        .modified()
+        .expect("pinned transcript mtime")
+}
 
-    let core_stdout = run_prompt_input_ok(&scene, &providers, &headless_core, &[]);
-    assert_eq!(wire_schemas(&core_stdout), Some(4), "{core_stdout}");
+fn is_process_event_kind(message: &runtime::session::ConversationMessage, kind: &str) -> bool {
+    let marker = format!("\"kind\":\"{kind}\"");
+    message.role == runtime::session::MessageRole::System
+        && matches!(
+            message.blocks.as_slice(),
+            [runtime::session::ContentBlock::Text { text }]
+                if text.starts_with(runtime::session::PROCESS_EVENT_PREFIX)
+                    && text.contains(marker.as_str())
+        )
+}
 
-    let full_stdout = run_prompt_input_ok(&scene, &providers, &full, &[]);
-    assert!(wire_schemas(&full_stdout).is_some_and(|count| count > 4), "{full_stdout}");
-    assert!(
-        files_ending(&scene.store, "").is_empty(),
-        "new --prompt-input must leave the session store empty: {:?}",
-        files_ending(&scene.store, "")
+fn transcript_counts(session: &runtime::session::Session) -> (usize, usize, usize, usize) {
+    let users = session
+        .messages
+        .iter()
+        .filter(|message| message.role == runtime::session::MessageRole::User)
+        .count();
+    let assistants = session
+        .messages
+        .iter()
+        .filter(|message| message.role == runtime::session::MessageRole::Assistant)
+        .count();
+    let session_ends = session
+        .messages
+        .iter()
+        .filter(|message| is_process_event_kind(message, "session_end"))
+        .count();
+    let process_exits = session
+        .messages
+        .iter()
+        .filter(|message| is_process_event_kind(message, "process_exit"))
+        .count();
+    (users, assistants, session_ends, process_exits)
+}
+
+fn assert_prompt_input_inspect_unchanged(
+    scene: &Scene,
+    providers: &str,
+    profile: &str,
+    snapshot: &TranscriptSnapshot,
+    extra: &[&str],
+) {
+    let context = format!("--prompt-input {}", extra.join(" "));
+    let stdout = run_prompt_input_ok(scene, providers, profile, extra);
+    assert_eq!(
+        wire_schemas(&stdout),
+        Some(4),
+        "{context} must read the resumed session's stored tool list:\n{stdout}"
     );
+    let after = reload_same_primary_transcript(
+        &snapshot.sessions_dir,
+        &snapshot.path,
+        &snapshot.session_id,
+        &context,
+    );
+    assert_eq!(
+        after.messages.len(),
+        snapshot.messages,
+        "{context} must not alter persisted transcript messages"
+    );
+    assert_eq!(
+        std::fs::read(&snapshot.path).expect("read transcript after inspect"),
+        snapshot.bytes,
+        "{context} must preserve transcript bytes"
+    );
+    assert_eq!(
+        std::fs::metadata(&snapshot.path)
+            .expect("transcript metadata after inspect")
+            .modified()
+            .expect("transcript mtime after inspect"),
+        snapshot.mtime,
+        "{context} must preserve transcript mtime"
+    );
+}
 
-    let opened = scene.request(&server, &[(overlay_env, &headless_core)], &[]);
-    assert_eq!(tool_names(&opened.1), ["Bash", "Read", "Write", "apply_patch"]);
-    let sessions_dir = scene.store.join("sessions");
-    let transcripts = primary_transcripts(&sessions_dir);
+fn assert_continued_turn_request(bodies: &[Value], told: &str) {
+    let continued_turn = bodies
+        .iter()
+        .find(|body| body.get("tools").is_some())
+        .unwrap_or_else(|| panic!("no turn request reached the endpoint:\n{told}"));
+    assert_eq!(
+        tool_names(&continued_turn["tools"]),
+        ["Bash", "Read", "Write", "apply_patch"],
+        "normal --continue must reopen on the stored headless_core tool list"
+    );
+    let continued_messages = continued_turn["messages"]
+        .as_array()
+        .expect("continued turn messages");
+    assert!(
+        continued_messages
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .count()
+            >= 2
+            && continued_messages
+                .iter()
+                .any(|message| message["role"] == "assistant"),
+        "normal --continue must send resumed user and assistant history: {continued_messages:?}"
+    );
+    assert!(
+        !continued_messages.iter().any(|message| {
+            content_text(&message["content"]).contains(runtime::session::PROCESS_EVENT_PREFIX)
+        }),
+        "normal --continue model request must not carry process diagnostics: {continued_messages:?}"
+    );
+}
+
+fn verify_initial_persisted_transcript(
+    sessions_dir: &Path,
+    store: &Path,
+) -> (TranscriptSnapshot, (usize, usize, usize, usize)) {
+    let transcripts = primary_transcripts(sessions_dir);
     assert_eq!(
         transcripts.len(),
         1,
@@ -1101,25 +1208,96 @@ fn prompt_input_preserves_normal_execution_and_resume() {
         "reloaded transcript must contain messages: {}",
         transcript.display()
     );
+    let counts = transcript_counts(&reloaded);
     assert_eq!(
-        files_ending(&scene.store, "")
+        counts,
+        (1, 1, 1, 1),
+        "normal execution must persist user, assistant, session_end, and process_exit records"
+    );
+    assert_eq!(
+        files_ending(store, "")
             .into_iter()
             .filter(|path| path.ends_with(Path::new("allow-always-narrow").join("done")))
             .count(),
         1,
         "normal execution must still run allow-always-narrow migration: {:?}",
+        files_ending(store, "")
+    );
+    let messages = reloaded.messages.len();
+    let snapshot = TranscriptSnapshot {
+        sessions_dir: sessions_dir.to_path_buf(),
+        path: transcript.clone(),
+        session_id: reloaded.session_id,
+        messages,
+        bytes: std::fs::read(transcript).expect("read persisted transcript bytes"),
+        mtime: pin_historical_mtime(transcript),
+    };
+    (snapshot, counts)
+}
+
+/// `--prompt-input` keeps real prompt/tool construction without writing to the
+/// session store, while normal runs still persist and `--prompt-input`
+/// `--continue`/`--resume` inspect the stored session without modifying its
+/// transcript bytes, mtime, or messages.
+#[test]
+fn prompt_input_preserves_normal_execution_and_resume() {
+    let server = ChatServer::new();
+    let scene = Scene::new();
+    let overlay_env = api::MODEL_CONTEXT_WINDOWS_ENV;
+    let headless_core = overlay(json!({"tool_set": "headless_core"}));
+    let full = overlay(json!({"tool_set": "full"}));
+    let providers = json!([{"name": "Acme", "base_url": server.base, "requires_auth": false, "models": [MODEL]}]).to_string();
+
+    assert!(files_ending(&scene.store, "").is_empty(), "scene store starts empty");
+
+    let core_stdout = run_prompt_input_ok(&scene, &providers, &headless_core, &[]);
+    assert_eq!(wire_schemas(&core_stdout), Some(4), "{core_stdout}");
+
+    let full_stdout = run_prompt_input_ok(&scene, &providers, &full, &[]);
+    assert!(wire_schemas(&full_stdout).is_some_and(|count| count > 4), "{full_stdout}");
+    assert!(
+        files_ending(&scene.store, "").is_empty(),
+        "new --prompt-input must leave the session store empty: {:?}",
         files_ending(&scene.store, "")
     );
 
-    let resumed_stdout = run_prompt_input_ok(&scene, &providers, &full, &["--continue"]);
-    assert_eq!(wire_schemas(&resumed_stdout), Some(4), "--prompt-input --continue must read the resumed session's stored tool list:\n{resumed_stdout}");
-    let after_prompt_resume = reload_same_primary_transcript(&sessions_dir, transcript, &reloaded.session_id, "--prompt-input --continue");
-    assert_eq!(after_prompt_resume.messages.len(), reloaded.messages.len(), "--prompt-input --continue must not alter persisted transcript messages");
+    let opened = scene.request(&server, &[(overlay_env, &headless_core)], &[]);
+    assert_eq!(tool_names(&opened.1), ["Bash", "Read", "Write", "apply_patch"]);
+    let sessions_dir = scene.store.join("sessions");
+    let (snapshot, counts_before) = verify_initial_persisted_transcript(&sessions_dir, &scene.store);
 
-    let continued = scene.request(&server, &[(overlay_env, &full)], &["--continue"]);
-    assert_eq!(tool_names(&continued.1), ["Bash", "Read", "Write", "apply_patch"], "normal --continue must reopen on the stored headless_core tool list");
-    let after_continue = reload_same_primary_transcript(&sessions_dir, transcript, &reloaded.session_id, "normal --continue");
-    assert!(after_continue.messages.len() > reloaded.messages.len(), "normal --continue must append new messages to the resumed transcript");
+    let continue_args = ["--continue"];
+    let resume_args = ["--resume", snapshot.session_id.as_str()];
+    for extra in [
+        continue_args.as_slice(),
+        continue_args.as_slice(),
+        resume_args.as_slice(),
+        resume_args.as_slice(),
+    ] {
+        assert_prompt_input_inspect_unchanged(&scene, &providers, &full, &snapshot, extra);
+    }
+
+    let (continued_bodies, continued_told) = scene.bodies(
+        &server,
+        &[(overlay_env, &full)],
+        &["--permission-mode", "workspace-write", "--continue"],
+    );
+    assert_continued_turn_request(&continued_bodies, &continued_told);
+    let after_continue = reload_same_primary_transcript(
+        &sessions_dir,
+        &snapshot.path,
+        &snapshot.session_id,
+        "normal --continue",
+    );
+    assert!(
+        after_continue.messages.len() > snapshot.messages,
+        "normal --continue must append new messages to the resumed transcript"
+    );
+    assert_eq!(
+        transcript_counts(&after_continue),
+        (counts_before.0 + 1, counts_before.1 + 1, counts_before.2 + 1, counts_before.3 + 1),
+        "normal --continue must append user, assistant, session_end, and process_exit records"
+    );
 }
 
 /// Control condition for `allow-always-narrow`: a new `--prompt-input` reads
