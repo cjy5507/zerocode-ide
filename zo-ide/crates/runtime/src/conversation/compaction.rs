@@ -2193,6 +2193,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         {
             new_prompt.push(format!("{TODO_PROGRESS_REMINDER_PREFIX}\n{reminder}"));
         }
+        self.transient_reminders = new_prompt;
         // Re-assert which files this session has ALREADY edited (companion to
         // the todo re-injection above). Compaction has just summarized away the
         // `edit_file`/`write_file` tool-results that proved those changes were
@@ -2201,24 +2202,28 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // self-revert bug. Sourced from the durable, compaction-proof turn
         // trace (`.zo/turns/`, which records `files_edited` per turn) unioned
         // with this session's still-live edit results, so it survives even
-        // across multiple compaction rounds. Best-effort and rooted at the same
-        // stable `trace_cwd` the trace writer uses; `None` (nothing edited yet)
-        // appends nothing, keeping the no-edit path byte-identical.
-        if let Some(reminder) = self
+        // across multiple compaction rounds. Installed via
+        // `set_persisted_compaction_notice` so `told` tracking keeps an
+        // unchanged copy from being re-persisted every 12 messages while still
+        // updating when the list grows, clearing on `None`, or re-sending if
+        // compaction/rollback removes the persisted copy.
+        let edited_files = self
             .trace_cwd()
             .map(|cwd| self.session_edited_files_for_reminder(&cwd))
-            .and_then(|files| crate::turn_trace::render_edited_files_reminder(&files))
-        {
-            new_prompt.push(reminder);
-        }
-        if let Some(reminder) = self.trace_cwd().and_then(|cwd| {
+            .and_then(|files| crate::turn_trace::render_edited_files_reminder(&files));
+        self.set_persisted_compaction_notice(
+            crate::turn_trace::EDITED_FILES_REMINDER_PREFIX,
+            edited_files.as_deref(),
+        );
+        let history_attribution = self.trace_cwd().and_then(|cwd| {
             let transitions =
                 crate::commit_ledger::session_head_transitions(&cwd, &self.session.session_id);
             crate::turn_trace::render_history_attribution_reminder(&transitions)
-        }) {
-            new_prompt.push(reminder);
-        }
-        self.transient_reminders = new_prompt;
+        });
+        self.set_persisted_compaction_notice(
+            crate::turn_trace::HISTORY_ATTRIBUTION_REMINDER_PREFIX,
+            history_attribution.as_deref(),
+        );
         // Count the reminders above in the floor the next turn uses for its
         // Warn and Auto checks. There is no provider count since compaction.
         self.post_compaction_context_tokens = Some(self.preflight_context_tokens());
@@ -2956,3 +2961,455 @@ mod context_anchor_tests;
 /// Budgets written in tokens met in the provider's tokens (t-78937 Z3).
 #[cfg(test)]
 mod estimate_ratio_tests;
+
+#[cfg(test)]
+mod compaction_notice_dedupe_tests {
+    use super::super::{
+        ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError,
+        StaticToolExecutor,
+    };
+    use crate::commit_ledger::HeadTransition;
+    use crate::permissions::{PermissionMode, PermissionPolicy};
+    use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
+    use crate::turn_trace::{
+        TurnOutcome, TurnRecord, EDITED_FILES_REMINDER_PREFIX, HISTORY_ATTRIBUTION_REMINDER_PREFIX,
+    };
+    use crate::{compact_session, CompactionConfig, SummaryShape};
+
+    struct NoopApiClient;
+
+    impl ApiClient for NoopApiClient {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            Ok(vec![AssistantEvent::MessageStop])
+        }
+    }
+
+    struct TodoStoreGuard {
+        prior: Option<std::ffi::OsString>,
+    }
+
+    impl TodoStoreGuard {
+        fn absent_in(dir: &std::path::Path) -> Self {
+            let prior = std::env::var_os("ZO_TODO_STORE");
+            std::env::set_var("ZO_TODO_STORE", dir.join("absent-todos.json"));
+            Self { prior }
+        }
+    }
+
+    impl Drop for TodoStoreGuard {
+        fn drop(&mut self) {
+            match self.prior.take() {
+                Some(value) => std::env::set_var("ZO_TODO_STORE", value),
+                None => std::env::remove_var("ZO_TODO_STORE"),
+            }
+        }
+    }
+
+    fn append_turn_record(
+        dir: &std::path::Path,
+        session_id: &str,
+        seq: u64,
+        files_edited: Vec<String>,
+        head_transitions: Vec<HeadTransition>,
+    ) {
+        let record = TurnRecord {
+            session_id: session_id.to_string(),
+            seq,
+            ts_ms: seq + 1,
+            outcome: TurnOutcome::Completed,
+            iterations: 1,
+            tools_used: vec!["edit_file".to_string(), "bash".to_string()],
+            tool_result_count: 2,
+            tool_error_count: 0,
+            error_tools: Vec::new(),
+            files_edited,
+            head_transitions,
+            output_tokens: 10,
+            goal: None,
+            refusal_compaction: None,
+        };
+        crate::turn_trace::append(dir, &record).expect("append turn record");
+    }
+
+    fn seed_compaction_runtime(
+        dir: &std::path::Path,
+        files_edited: Vec<String>,
+        head_transitions: Vec<HeadTransition>,
+    ) -> ConversationRuntime<NoopApiClient, StaticToolExecutor> {
+        let mut session = Session::new();
+        for idx in 0..6 {
+            session
+                .push_user_text(format!("user turn {idx}"))
+                .expect("user message");
+            session
+                .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+                    text: format!("assistant turn {idx}"),
+                }]))
+                .expect("assistant message");
+        }
+        append_turn_record(dir, &session.session_id, 0, files_edited, head_transitions);
+
+        let mut runtime = ConversationRuntime::new(
+            session,
+            NoopApiClient,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+        runtime.set_workspace_cwd(dir.to_path_buf());
+        runtime
+    }
+
+    fn persisted_system_messages(session: &Session) -> usize {
+        session
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::System)
+            .count()
+    }
+
+    fn persisted_system_block_texts(session: &Session, needle: &str) -> Vec<String> {
+        session
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::System)
+            .flat_map(|message| message.blocks.iter())
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } if text.contains(needle) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn push_exchange_and_build(
+        runtime: &mut ConversationRuntime<NoopApiClient, StaticToolExecutor>,
+        turn_label: &str,
+    ) {
+        runtime
+            .session
+            .push_user_text(format!("prompt {turn_label}"))
+            .expect("user prompt");
+        let _ = runtime.build_request(None).expect("build request");
+        runtime.drop_compaction_status_reminder();
+        runtime
+            .session
+            .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+                text: format!("reply {turn_label}"),
+            }]))
+            .expect("assistant reply");
+    }
+
+    #[test]
+    fn post_compaction_notices_do_not_repersist_past_dedupe_window_while_general_reminder_keeps_cadence()
+    {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _todo = TodoStoreGuard::absent_in(dir.path());
+        let general = "[zo:test-general] keep checking invariants";
+
+        let mut runtime = seed_compaction_runtime(
+            dir.path(),
+            vec!["src/alpha.rs".to_string(), "src/beta.rs".to_string()],
+            vec![HeadTransition {
+                old: Some("a".repeat(40)),
+                new: "b".repeat(40),
+                subject: "bbbbbbbb feat: initial".to_string(),
+            }],
+        );
+        runtime.set_transient_system_reminder(general, true);
+
+        let first_compact = compact_session(
+            &runtime.session,
+            CompactionConfig {
+                preserve_recent_messages: 2,
+                max_estimated_tokens: 1,
+                summary_shape: SummaryShape::ContinueLive,
+            },
+        );
+        assert!(first_compact.removed_message_count > 0);
+        runtime.apply_manual_compaction(first_compact);
+
+        // Request 1 persists edited_files, history_attribution, and the general
+        // reminder; dropping the status reminder afterwards must not trigger a
+        // duplicate write of edited_files/history_attribution on later requests.
+        // Running 8 user+assistant exchanges exceeds the 12-message dedupe window.
+        for round in 0..8 {
+            push_exchange_and_build(&mut runtime, &format!("r{round}"));
+        }
+
+        let edited_copies =
+            persisted_system_block_texts(&runtime.session, EDITED_FILES_REMINDER_PREFIX);
+        let history_copies =
+            persisted_system_block_texts(&runtime.session, HISTORY_ATTRIBUTION_REMINDER_PREFIX);
+        let general_copies = persisted_system_block_texts(&runtime.session, general);
+
+        assert_eq!(
+            edited_copies.len(),
+            1,
+            "edited_files must persist once per compaction even past 12 messages: {edited_copies:?}"
+        );
+        assert_eq!(
+            history_copies.len(),
+            1,
+            "history_attribution must persist once per compaction even past 12 messages: {history_copies:?}"
+        );
+        assert!(
+            general_copies.len() >= 2,
+            "general transient reminders must retain their 12-message re-anchor cadence: {}",
+            general_copies.len()
+        );
+        // Without told tracking, each re-persisted general reminder (and the
+        // status-drop transition) would also have duplicated edited_files and
+        // history_attribution bytes.
+        let saved_bytes = (general_copies.len() - 1)
+            * (edited_copies[0].len() + history_copies[0].len());
+        assert!(saved_bytes > 0, "dedup must avoid positive repeated bytes");
+    }
+
+    #[test]
+    fn post_compaction_notices_alone_append_no_extra_system_messages_past_window() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _todo = TodoStoreGuard::absent_in(dir.path());
+
+        let mut runtime = seed_compaction_runtime(
+            dir.path(),
+            vec!["src/alpha.rs".to_string(), "src/beta.rs".to_string()],
+            vec![HeadTransition {
+                old: Some("a".repeat(40)),
+                new: "b".repeat(40),
+                subject: "bbbbbbbb feat: initial".to_string(),
+            }],
+        );
+        let first_compact = compact_session(
+            &runtime.session,
+            CompactionConfig {
+                preserve_recent_messages: 2,
+                max_estimated_tokens: 1,
+                summary_shape: SummaryShape::ContinueLive,
+            },
+        );
+        runtime.apply_manual_compaction(first_compact);
+
+        // 15 user+assistant turns (30 messages > 2x the 12-message dedupe window)
+        // must add only the single System summary + single System notice message.
+        for round in 0..15 {
+            push_exchange_and_build(&mut runtime, &format!("solo-{round}"));
+        }
+
+        assert_eq!(
+            persisted_system_messages(&runtime.session),
+            2,
+            "only the compaction continuation and one persisted notice message may exist"
+        );
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, EDITED_FILES_REMINDER_PREFIX).len(),
+            1
+        );
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, HISTORY_ATTRIBUTION_REMINDER_PREFIX)
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn post_compaction_notices_replace_when_lists_grow_in_kept_tail_and_clear_on_none() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _todo = TodoStoreGuard::absent_in(dir.path());
+
+        let mut runtime = seed_compaction_runtime(
+            dir.path(),
+            vec!["src/alpha.rs".to_string()],
+            vec![HeadTransition {
+                old: Some("a".repeat(40)),
+                new: "b".repeat(40),
+                subject: "bbbbbbbb feat: initial".to_string(),
+            }],
+        );
+        let compact1 = compact_session(
+            &runtime.session,
+            CompactionConfig {
+                preserve_recent_messages: 2,
+                max_estimated_tokens: 1,
+                summary_shape: SummaryShape::ContinueLive,
+            },
+        );
+        runtime.apply_manual_compaction(compact1);
+        push_exchange_and_build(&mut runtime, "c1");
+
+        // Append a second turn record with a new file and commit, then compact
+        // with a large kept tail so the old persisted copy remains in `session`.
+        // Prefix-only matching would wrongly suppress the updated list.
+        append_turn_record(
+            dir.path(),
+            &runtime.session.session_id,
+            1,
+            vec!["src/beta.rs".to_string()],
+            vec![HeadTransition {
+                old: Some("b".repeat(40)),
+                new: "c".repeat(40),
+                subject: "cccccccc feat: follow-up".to_string(),
+            }],
+        );
+
+        let compact2 = compact_session(
+            &runtime.session,
+            CompactionConfig {
+                preserve_recent_messages: 4,
+                max_estimated_tokens: 1,
+                summary_shape: SummaryShape::ContinueLive,
+            },
+        );
+        assert!(compact2.removed_message_count > 0);
+        runtime.apply_manual_compaction(compact2);
+        push_exchange_and_build(&mut runtime, "c2");
+
+        let edited_copies =
+            persisted_system_block_texts(&runtime.session, EDITED_FILES_REMINDER_PREFIX);
+        let history_copies =
+            persisted_system_block_texts(&runtime.session, HISTORY_ATTRIBUTION_REMINDER_PREFIX);
+        assert_eq!(edited_copies.len(), 2, "updated edited_files must persist despite old copy in tail");
+        assert!(edited_copies[1].contains("src/beta.rs"), "new file missing: {}", edited_copies[1]);
+        assert_eq!(history_copies.len(), 2, "updated history_attribution must persist despite old copy in tail");
+        assert!(
+            history_copies[1].contains("cccccccc feat: follow-up"),
+            "new commit missing: {}",
+            history_copies[1]
+        );
+
+        // Re-compacting again with the exact same lists still sitting in the
+        // kept tail must not append a duplicate copy.
+        runtime
+            .session
+            .push_user_text("extra padding")
+            .expect("padding");
+        let compact3 = compact_session(
+            &runtime.session,
+            CompactionConfig {
+                preserve_recent_messages: 6,
+                max_estimated_tokens: 1,
+                summary_shape: SummaryShape::ContinueLive,
+            },
+        );
+        assert!(compact3.removed_message_count > 0);
+        runtime.apply_manual_compaction(compact3);
+        push_exchange_and_build(&mut runtime, "c3");
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, EDITED_FILES_REMINDER_PREFIX).len(),
+            2,
+            "unchanged copy preserved in tail must not duplicate on re-compaction"
+        );
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, HISTORY_ATTRIBUTION_REMINDER_PREFIX)
+                .len(),
+            2,
+            "unchanged commit copy preserved in tail must not duplicate on re-compaction"
+        );
+
+        // `None` clears both transient reminders and turn notice tracking.
+        runtime.set_persisted_compaction_notice(EDITED_FILES_REMINDER_PREFIX, None);
+        runtime.set_persisted_compaction_notice(HISTORY_ATTRIBUTION_REMINDER_PREFIX, None);
+        assert!(
+            runtime
+                .transient_reminders()
+                .iter()
+                .all(|r| !r.starts_with(EDITED_FILES_REMINDER_PREFIX)
+                    && !r.starts_with(HISTORY_ATTRIBUTION_REMINDER_PREFIX))
+        );
+        assert!(!runtime.has_turn_notice_with_prefix(EDITED_FILES_REMINDER_PREFIX));
+        assert!(!runtime.has_turn_notice_with_prefix(HISTORY_ATTRIBUTION_REMINDER_PREFIX));
+    }
+
+    #[test]
+    fn post_compaction_notices_reappear_after_failed_dispatch_rollback_and_eviction() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _todo = TodoStoreGuard::absent_in(dir.path());
+
+        let mut runtime = seed_compaction_runtime(
+            dir.path(),
+            vec!["src/alpha.rs".to_string()],
+            vec![HeadTransition {
+                old: Some("a".repeat(40)),
+                new: "b".repeat(40),
+                subject: "bbbbbbbb feat: initial".to_string(),
+            }],
+        );
+        let compact1 = compact_session(
+            &runtime.session,
+            CompactionConfig {
+                preserve_recent_messages: 2,
+                max_estimated_tokens: 1,
+                summary_shape: SummaryShape::ContinueLive,
+            },
+        );
+        runtime.apply_manual_compaction(compact1);
+
+        // Failed dispatch rollback: `build_request` persists the reminders, then
+        // `withdraw_undispatched_reminders` truncates them before delivery.
+        let keep = runtime.session.messages.len();
+        runtime.session.push_user_text("undispatched").expect("user prompt");
+        let _ = runtime.build_request(None).expect("undispatched request");
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, EDITED_FILES_REMINDER_PREFIX).len(),
+            1
+        );
+        runtime.withdraw_undispatched_reminders(keep);
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, EDITED_FILES_REMINDER_PREFIX).len(),
+            0,
+            "rollback must remove the undispatched System message"
+        );
+
+        // Retrying the request must re-persist both notices once.
+        push_exchange_and_build(&mut runtime, "retry");
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, EDITED_FILES_REMINDER_PREFIX).len(),
+            1
+        );
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, HISTORY_ATTRIBUTION_REMINDER_PREFIX)
+                .len(),
+            1
+        );
+
+        // Push more messages so the persisted copy is evicted by a second
+        // compaction, then confirm both notices are re-delivered once and stay
+        // deduplicated across >12 subsequent messages.
+        for round in 0..3 {
+            push_exchange_and_build(&mut runtime, &format!("evict-{round}"));
+        }
+        let compact2 = compact_session(
+            &runtime.session,
+            CompactionConfig {
+                preserve_recent_messages: 2,
+                max_estimated_tokens: 1,
+                summary_shape: SummaryShape::ContinueLive,
+            },
+        );
+        assert!(compact2.removed_message_count > 0);
+        runtime.apply_manual_compaction(compact2);
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, EDITED_FILES_REMINDER_PREFIX).len(),
+            0,
+            "evicting compaction must have summarized the old copy away"
+        );
+
+        for round in 0..8 {
+            push_exchange_and_build(&mut runtime, &format!("post-evict-{round}"));
+        }
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, EDITED_FILES_REMINDER_PREFIX).len(),
+            1,
+            "evicted notice must re-persist once and stay deduped past 12 messages"
+        );
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, HISTORY_ATTRIBUTION_REMINDER_PREFIX)
+                .len(),
+            1,
+            "evicted history attribution must re-persist once and stay deduped past 12 messages"
+        );
+    }
+}
