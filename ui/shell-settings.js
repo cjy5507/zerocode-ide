@@ -1771,7 +1771,7 @@ let customTheme = null;
 let ideThemeCatalog = [];
 let ideThemeCatalogLoaded = false;
 let ideThemeLoadGeneration = 0;
-let appliedCustomThemeTokens = [];
+let customThemeStyleRule = null;
 let uiZoomSpec = null;
 let uiZoomLevel = 0;
 let appliedUiZoomLevel = null;
@@ -2330,11 +2330,30 @@ function setAgentActivityDisplay(mode) {
 /* Whether the machine is asking for light right now. */
 const asksForLight = window.matchMedia("(prefers-color-scheme: light)");
 
-function clearAppliedCustomThemeTokens() {
-  for (const token of appliedCustomThemeTokens) {
-    document.documentElement.style.removeProperty(token);
+function ensureCustomThemeStyleRule() {
+  if (customThemeStyleRule) return customThemeStyleRule;
+  let styleEl = document.getElementById("ide-custom-theme-style");
+  if (!styleEl) {
+    styleEl = document.createElement("style");
+    styleEl.id = "ide-custom-theme-style";
+    // Higher specificity than `:root[data-theme="light"]` in ui/tokens.css (0,2,0),
+    // while lower than inline styles set on `document.documentElement.style` by
+    // sidebar tint, terminal palette, font size, and zoom owners.
+    styleEl.textContent = ':root:root, :root:root[data-theme="light"] {}';
+    document.head.appendChild(styleEl);
   }
-  appliedCustomThemeTokens = [];
+  const sheet = styleEl.sheet;
+  if (sheet && sheet.cssRules.length === 0) {
+    sheet.insertRule(':root:root, :root:root[data-theme="light"] {}', 0);
+  }
+  customThemeStyleRule = sheet?.cssRules?.[0] ?? null;
+  return customThemeStyleRule;
+}
+
+function clearAppliedCustomThemeTokens() {
+  if (customThemeStyleRule) {
+    customThemeStyleRule.style.cssText = "";
+  }
 }
 
 function findSelectedIdeTheme() {
@@ -2354,10 +2373,12 @@ function applyTheme() {
   if (activeCustom) {
     if (activeCustom.appearance === "light") document.documentElement.dataset.theme = "light";
     else delete document.documentElement.dataset.theme;
-    for (const [token, value] of Object.entries(activeCustom.tokens ?? {})) {
-      if (typeof token === "string" && token.startsWith("--") && typeof value === "string") {
-        document.documentElement.style.setProperty(token, value);
-        appliedCustomThemeTokens.push(token);
+    const rule = ensureCustomThemeStyleRule();
+    if (rule) {
+      for (const [token, value] of Object.entries(activeCustom.tokens ?? {})) {
+        if (typeof token === "string" && token.startsWith("--") && typeof value === "string") {
+          rule.style.setProperty(token, value);
+        }
       }
     }
   } else {

@@ -3648,33 +3648,115 @@ ok(
 await page.waitForFunction(
   () => document.querySelectorAll("#app-custom-theme option").length >= 3,
 );
+const baseCustomTokens = await page.evaluate(() => {
+  const computed = getComputedStyle(document.documentElement);
+  return {
+    surfaceDeck: computed.getPropertyValue("--surface-deck").trim(),
+    inkChalk: computed.getPropertyValue("--ink-chalk").trim(),
+    navPlane: computed.getPropertyValue("--nav-plane").trim(),
+  };
+});
+const readCustomThemeState = () => page.evaluate(() => {
+  const root = document.documentElement;
+  const computed = getComputedStyle(root);
+  return {
+    dataTheme: root.dataset.theme ?? null,
+    computed: {
+      surfaceDeck: computed.getPropertyValue("--surface-deck").trim(),
+      inkChalk: computed.getPropertyValue("--ink-chalk").trim(),
+      navPlane: computed.getPropertyValue("--nav-plane").trim(),
+    },
+    inline: {
+      surfaceDeck: root.style.getPropertyValue("--surface-deck"),
+      inkChalk: root.style.getPropertyValue("--ink-chalk"),
+      navPlane: root.style.getPropertyValue("--nav-plane"),
+    },
+    writes: window.__IDE_THEME_WRITES__,
+  };
+});
+const waitCustomThemeSnapshot = async (writeCount, expectedId) => {
+  await page.waitForFunction(
+    ([count, id]) =>
+      (window.__IDE_THEME_WRITES__?.length ?? 0) === count &&
+      settingsMutationsInFlight === 0 &&
+      (JSON.parse(settingsAppliedJson ?? "{}").custom_theme ?? null) === id,
+    [writeCount, expectedId],
+  );
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+};
 await page.selectOption("#app-custom-theme", "solarized-light");
-const lightCustom = await page.evaluate(() => ({
-  dataTheme: document.documentElement.dataset.theme ?? null,
-  surfaceDeck: document.documentElement.style.getPropertyValue("--surface-deck"),
-  inkChalk: document.documentElement.style.getPropertyValue("--ink-chalk"),
-}));
+await waitCustomThemeSnapshot(1, "solarized-light");
+const lightCustom = await readCustomThemeState();
 ok(
-  "selecting a light custom IDE theme applies its appearance and CSS tokens",
+  "selecting a light custom IDE theme applies its appearance and CSS tokens via stylesheet rule without touching inline style",
   lightCustom.dataTheme === "light" &&
-    lightCustom.surfaceDeck === "#fdf6e3" &&
-    lightCustom.inkChalk === "#073642",
+    lightCustom.computed.surfaceDeck === "#fdf6e3" &&
+    lightCustom.computed.inkChalk === "#073642" &&
+    lightCustom.computed.navPlane === "#eee8d5" &&
+    lightCustom.inline.surfaceDeck === "" &&
+    lightCustom.inline.inkChalk === "" &&
+    lightCustom.inline.navPlane === "",
   JSON.stringify(lightCustom),
 );
-await page.selectOption("#app-custom-theme", "");
-const clearedCustom = await page.evaluate(() => ({
-  dataTheme: document.documentElement.dataset.theme ?? null,
-  surfaceDeck: document.documentElement.style.getPropertyValue("--surface-deck"),
-  inkChalk: document.documentElement.style.getPropertyValue("--ink-chalk"),
-  writes: window.__IDE_THEME_WRITES__,
-}));
+await page.selectOption("#app-custom-theme", "tokyo-night");
+await waitCustomThemeSnapshot(2, "tokyo-night");
+const darkCustom = await readCustomThemeState();
 ok(
-  "clearing the custom IDE theme removes inline tokens and restores base theme",
+  "selecting tokyo-night preserves --nav-plane after set_ide_theme snapshot runs paintLeftSidebarAppearance",
+  darkCustom.dataTheme === null &&
+    darkCustom.computed.surfaceDeck === "#1a1b26" &&
+    darkCustom.computed.inkChalk === "#c0caf5" &&
+    darkCustom.computed.navPlane === "#16161e" &&
+    darkCustom.inline.surfaceDeck === "" &&
+    darkCustom.inline.inkChalk === "" &&
+    darkCustom.inline.navPlane === "",
+  JSON.stringify(darkCustom),
+);
+const inlineOverride = await page.evaluate(() => {
+  const root = document.documentElement;
+  root.style.setProperty("--nav-plane", "#123456");
+  const computed = () => ({
+    inlineNavPlane: root.style.getPropertyValue("--nav-plane"),
+    computedNavPlane: getComputedStyle(root).getPropertyValue("--nav-plane").trim(),
+    computedSurfaceDeck: getComputedStyle(root).getPropertyValue("--surface-deck").trim(),
+  });
+  const whileDark = computed();
+  customTheme = "solarized-light";
+  applyTheme();
+  const whileLight = computed();
+  customTheme = null;
+  applyTheme();
+  const afterClear = computed();
+  root.style.removeProperty("--nav-plane");
+  return { whileDark, whileLight, afterClear };
+});
+ok(
+  "an inline --nav-plane override is preserved when switching or clearing custom themes",
+  inlineOverride.whileDark.inlineNavPlane === "#123456" &&
+    inlineOverride.whileDark.computedNavPlane === "#123456" &&
+    inlineOverride.whileLight.inlineNavPlane === "#123456" &&
+    inlineOverride.whileLight.computedNavPlane === "#123456" &&
+    inlineOverride.whileLight.computedSurfaceDeck === "#fdf6e3" &&
+    inlineOverride.afterClear.inlineNavPlane === "#123456" &&
+    inlineOverride.afterClear.computedNavPlane === "#123456" &&
+    inlineOverride.afterClear.computedSurfaceDeck === baseCustomTokens.surfaceDeck,
+  JSON.stringify(inlineOverride),
+);
+await page.selectOption("#app-custom-theme", "");
+await waitCustomThemeSnapshot(3, null);
+const clearedCustom = await readCustomThemeState();
+ok(
+  "clearing the custom IDE theme restores --surface-deck and --nav-plane cleanly",
   clearedCustom.dataTheme === null &&
-    clearedCustom.surfaceDeck === "" &&
-    clearedCustom.inkChalk === "" &&
+    clearedCustom.inline.surfaceDeck === "" &&
+    clearedCustom.inline.inkChalk === "" &&
+    clearedCustom.inline.navPlane === "" &&
+    clearedCustom.computed.surfaceDeck === baseCustomTokens.surfaceDeck &&
+    clearedCustom.computed.inkChalk === baseCustomTokens.inkChalk &&
+    clearedCustom.computed.navPlane === baseCustomTokens.navPlane &&
     JSON.stringify(clearedCustom.writes) === JSON.stringify([
       { themeId: "solarized-light" },
+      { themeId: "tokyo-night" },
       { themeId: null },
     ]),
   JSON.stringify(clearedCustom),

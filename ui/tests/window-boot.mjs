@@ -2154,6 +2154,7 @@ const stubBackend = ({ boot, pollers }) => {
           tokens: {
             "--surface-deck": "#1a1b26",
             "--ink-chalk": "#c0caf5",
+            "--nav-plane": "#16161e",
           },
         },
         {
@@ -2165,6 +2166,7 @@ const stubBackend = ({ boot, pollers }) => {
           tokens: {
             "--surface-deck": "#fdf6e3",
             "--ink-chalk": "#073642",
+            "--nav-plane": "#eee8d5",
           },
         },
       ],
@@ -2173,7 +2175,10 @@ const stubBackend = ({ boot, pollers }) => {
     set_ide_theme: (args) => {
       window.__IDE_THEME_WRITES__ = window.__IDE_THEME_WRITES__ ?? [];
       window.__IDE_THEME_WRITES__.push(JSON.parse(JSON.stringify(args)));
-      return null;
+      return {
+        ...boot,
+        custom_theme: args?.themeId ?? null,
+      };
     },
     sessions: () => [],
     // A fresh id per shell, the way the backend hands them out. A constant
