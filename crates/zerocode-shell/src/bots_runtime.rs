@@ -389,6 +389,8 @@ impl PendingRelayState {
 pub(crate) struct RelayWindow {
     pub(crate) generation: u64,
     pending: PendingRelayState,
+    pub(crate) independent_research: bool,
+    research_replies: Vec<ChannelMessage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1426,6 +1428,8 @@ impl BotsRuntime {
         let max_replies = u64::from(relay.reply_budget());
         Some(RelayWindow {
             generation,
+            independent_research: false,
+            research_replies: Vec::new(),
             pending: PendingRelayState {
                 channel_id: channel_id.to_string(),
                 hops,
@@ -1475,6 +1479,8 @@ impl BotsRuntime {
             .insert(channel_id.to_string(), generation);
         Ok(RelayWindow {
             generation,
+            independent_research: false,
+            research_replies: Vec::new(),
             pending: PendingRelayState {
                 channel_id: channel_id.to_string(),
                 hops,
@@ -1513,6 +1519,8 @@ impl BotsRuntime {
         Ok(Some(RelayWindow {
             generation,
             pending,
+            independent_research: false,
+            research_replies: Vec::new(),
         }))
     }
 
@@ -1542,6 +1550,126 @@ impl BotsRuntime {
         pending
     }
 
+    pub(crate) fn research_is_current(&self, channel_id: &str, generation: u64) -> bool {
+        let state = self.lock_state();
+        state.running_relays.get(channel_id) == Some(&generation)
+            && state
+                .relays
+                .get(channel_id)
+                .is_some_and(|relay| relay.generation == generation && relay.delegation_cap > 0)
+    }
+
+    /// Consume only a contiguous prefix of independent assignments. Leave a conflict,
+    /// an admission refusal and the single Report to the ordered runner.
+    pub(crate) fn run_research_batches<F>(
+        &self,
+        window: &mut RelayWindow,
+        now_ms: impl Fn() -> i64,
+        load_bots: impl Fn() -> Result<BotRegistry, String>,
+        account_selected: impl Fn(&BotSpec) -> bool,
+        run_hop: &F,
+    ) where
+        F: Fn(&BotRegistry, &BotSpec, &PendingRelayHop, RelayGrant<'_>) -> Option<ChannelMessage>
+            + Sync,
+    {
+        let pending = &mut window.pending;
+        let channel_id = pending.channel_id.as_str();
+        let generation = window.generation;
+        while window.independent_research && self.research_is_current(channel_id, generation) {
+            let capacity = {
+                let state = self.lock_state();
+                if !state.locks.is_empty() {
+                    return;
+                }
+                worker_process_budget().saturating_sub(count_active_processes(&state.active_turns))
+            };
+            if capacity < 2
+                || !matches!(
+                    pending.hops.get(1).and_then(|hop| hop.role),
+                    Some(DiscussionRole::Assigned { .. })
+                )
+            {
+                return;
+            }
+            let Ok(saved) = load_bots() else {
+                pending.hops.clear();
+                return;
+            };
+            let mut accounts = HashSet::new();
+            let mut providers = HashSet::new();
+            let mut candidates = Vec::new();
+            for hop in pending.hops.iter().take(capacity) {
+                let Some(bot) = saved.get(&hop.bot_id) else {
+                    break;
+                };
+                let Some(account) = research_account(bot, hop, &saved) else {
+                    break;
+                };
+                if !accounts.insert(account)
+                    || !providers.insert(bot.binding.provider)
+                    || !account_selected(bot)
+                {
+                    break;
+                }
+                candidates.push((bot, hop));
+            }
+            if candidates.len() < 2 {
+                return;
+            }
+            // Acquire the real slots in plan order before starting any worker. A lost
+            // race leaves the first unadmitted hop on the queue, without spending it.
+            let mut batch = Vec::new();
+            for (bot, hop) in candidates {
+                let Ok(RelayDecision::Allow { deadline_ms, .. }) = self.try_relay_reply(
+                    channel_id,
+                    &bot.id,
+                    &hop.source_text,
+                    now_ms(),
+                    Some(bot),
+                    Slot::Window {
+                        generation,
+                        closing: false,
+                        unbounded_source: true,
+                    },
+                ) else {
+                    break;
+                };
+                let grant = RelayGrant {
+                    system_hint: None,
+                    deadline_ms,
+                    admitted: true,
+                };
+                batch.push((bot, hop, grant, None));
+            }
+            let spent = batch.len();
+            if spent == 0 {
+                return;
+            }
+            std::thread::scope(|scope| {
+                let saved = &saved;
+                for (bot, hop, grant, reply) in &mut batch {
+                    scope.spawn(move || {
+                        if !self.research_is_current(channel_id, generation)
+                            || self.turn_cancel(channel_id, &bot.id).is_cancelled()
+                        {
+                            self.finish_turn(&bot.id, BotMood::Idle);
+                            return;
+                        }
+                        *reply = run_hop(saved, bot, hop, *grant);
+                    });
+                }
+            });
+            window
+                .research_replies
+                .extend(batch.into_iter().filter_map(|(_, _, _, reply)| reply));
+            pending.total_replies_used = pending.total_replies_used.saturating_add(spent as u64);
+            pending.hops.drain(..spent);
+            if spent < 2 {
+                return;
+            }
+        }
+    }
+
     pub(crate) fn run_relay_window(
         &self,
         mut window: RelayWindow,
@@ -1554,9 +1682,17 @@ impl BotsRuntime {
             RelayGrant<'_>,
         ) -> Option<ChannelMessage>,
     ) -> BotsRelayContinueResponse {
-        let mut response = BotsRelayContinueResponse::default();
+        let mut response = BotsRelayContinueResponse {
+            peer_replies: window.research_replies,
+            ..Default::default()
+        };
         let channel_id = &window.pending.channel_id;
         while let Some(hop) = window.pending.hops.pop_front() {
+            if window.independent_research
+                && !self.research_is_current(channel_id, window.generation)
+            {
+                break;
+            }
             let Ok(saved) = load_bots() else {
                 break;
             };
@@ -2894,6 +3030,36 @@ pub(crate) fn delegation_hops(
         .collect();
     hops.push_back(hop(chair, DiscussionRole::Report, None));
     hops
+}
+
+// Only the selected account of each provider can run. Backups may switch that
+// selection, and custom directories and browser profiles have no isolation proof.
+fn research_account<'a>(
+    bot: &'a BotSpec,
+    hop: &PendingRelayHop,
+    saved: &BotRegistry,
+) -> Option<&'a str> {
+    let binding = &bot.binding;
+    if !matches!(hop.role, Some(DiscussionRole::Assigned { .. }))
+        || !hop.source_is_person
+        || hop.bot_id == hop.triggered_by_bot_id
+        || !matches!(binding.provider, BotProvider::Claude | BotProvider::Codex)
+        || binding.yolo
+        || !binding.backup_account_ids.is_empty()
+        || bot.workspace_path.is_some()
+        || bot.custom_endpoint.is_some()
+    {
+        return None;
+    }
+    let share = hop.share.as_deref()?;
+    if share.is_empty() || !parse_mentioned_bot_ids(share, &saved.bots, "").is_empty() {
+        return None;
+    }
+    binding
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
 }
 
 pub(crate) use zerocode_core::bots::parse_mentioned_bot_ids;
@@ -5942,6 +6108,266 @@ mod tests {
 
     fn assigned(index: u8, of: u8) -> DiscussionRole {
         DiscussionRole::Assigned { index, of }
+    }
+
+    const LOOKUPS: &str = "DELEGATE:\nbot-b: Look up launch dates\nbot-c: Look up prices";
+
+    fn research_registry() -> BotRegistry {
+        let mut registry = relay_registry();
+        let other = &mut registry.bots[2].binding;
+        other.provider = BotProvider::Claude;
+        other.account_id = Some("profile-b".to_string());
+        registry
+    }
+
+    fn research_window(rt: &BotsRuntime, registry: &BotRegistry, reply: &str) -> RelayWindow {
+        use zerocode_core::bots::relay::{classify_chair_triage_reply, independent_research_plan};
+        let members = names(&["bot-a", "bot-b", "bot-c", "bot-d"]);
+        let outcome = classify_chair_triage_reply(reply, &members, false);
+        let mut window = open_delegation(rt, registry, &members, reply).0;
+        window.independent_research = independent_research_plan(reply, &outcome).is_some();
+        window
+    }
+
+    #[test]
+    fn independent_research_overlaps_and_reports_one_failure_once_or_stops_the_whole_room() {
+        use zerocode_core::bots::{delegation_ledger, delegation_outcomes, parse_delegation_plan};
+
+        for stop in [false, true] {
+            let rt = BotsRuntime::default();
+            let registry = research_registry();
+            let tail = if stop {
+                "\nbot-d: Look up locations"
+            } else {
+                ""
+            };
+            let reply = format!("INDEPENDENT_RESEARCH\n{LOOKUPS}{tail}");
+            let plan = parse_delegation_plan(&reply, &names(&["bot-b", "bot-c", "bot-d"])).unwrap();
+            let mut window = research_window(&rt, &registry, &reply);
+            let generation = window.generation;
+            let (entered, arrivals) = mpsc::channel();
+            let (release_b, wait_b) = mpsc::channel();
+            let (release_c, wait_c) = mpsc::channel();
+            let (done_c, first) = mpsc::channel();
+            let (wait_b, wait_c) = (Mutex::new(wait_b), Mutex::new(wait_c));
+            let timeout = Duration::from_secs(5);
+            let finished = Mutex::new(Vec::<(&str, ChannelMessageKind)>::new());
+            let load = || Ok(registry.clone());
+            let run = |_: &BotRegistry,
+                       bot: &BotSpec,
+                       hop: &PendingRelayHop,
+                       grant: RelayGrant<'_>| {
+                assert!(grant.admitted);
+                assert_eq!(grant.deadline_ms, 2_000 + DEFAULT_CHAIN_BUDGET_MS);
+                let kind = if hop.role == Some(DiscussionRole::Report) {
+                    assert!(!stop);
+                    let replies = finished.lock().unwrap();
+                    assert_eq!([replies[0].0, replies[1].0], ["bot-c", "bot-b"]);
+                    let ledger = delegation_ledger(&delegation_outcomes(&plan, &replies));
+                    assert!(ledger.contains("@bot-b: failed") && ledger.contains("@bot-c: done"));
+                    ChannelMessageKind::DelegationResult
+                } else {
+                    let cancel = rt.turn_cancel(RELAY_CHANNEL, &bot.id);
+                    let wait = if bot.id == "bot-b" { &wait_b } else { &wait_c };
+                    entered.send(bot.id.clone()).unwrap();
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(timeout)
+                        .expect("both calls must overlap");
+                    if stop {
+                        assert!(cancel.is_cancelled());
+                        rt.finish_turn(&bot.id, BotMood::Idle);
+                        return None;
+                    }
+                    let (id, kind) = match bot.id.as_str() {
+                        "bot-b" => ("bot-b", ChannelMessageKind::TurnFailed),
+                        "bot-c" => ("bot-c", ChannelMessageKind::Bot),
+                        _ => panic!("unexpected share"),
+                    };
+                    finished.lock().unwrap().push((id, kind));
+                    kind
+                };
+                rt.finish_turn(
+                    &bot.id,
+                    if kind == ChannelMessageKind::TurnFailed {
+                        BotMood::Failed
+                    } else {
+                        BotMood::Responded
+                    },
+                );
+                if bot.id == "bot-c" {
+                    done_c.send(()).unwrap();
+                }
+                Some(ChannelMessage {
+                    seq: PLAN_SEQ
+                        + match bot.id.as_str() {
+                            "bot-c" => 1,
+                            "bot-b" => 2,
+                            _ => 3,
+                        },
+                    channel_id: RELAY_CHANNEL.to_string(),
+                    sender_id: bot.id.clone(),
+                    kind,
+                    text: String::new(),
+                    reply_to_seq: Some(PLAN_SEQ),
+                    created_at_ms: 2_000,
+                    metrics: None,
+                    attachments: None,
+                })
+            };
+            let response = std::thread::scope(|scope| {
+                let turns = scope.spawn(|| {
+                    rt.run_research_batches(&mut window, || 2_000, load, |_| true, &run);
+                    rt.run_relay_window(window, || 2_000, load, run)
+                });
+                let mut started = [
+                    arrivals.recv_timeout(timeout).unwrap(),
+                    arrivals.recv_timeout(timeout).unwrap(),
+                ];
+                started.sort();
+                assert_eq!(started, ["bot-b", "bot-c"]);
+                assert_eq!(rt.budget_snapshot().active_turns, 2);
+                if stop {
+                    rt.cancel_turn(TurnHand::Person, RELAY_CHANNEL, "bot-a")
+                        .unwrap()
+                        .unwrap();
+                }
+                release_c.send(()).unwrap();
+                if !stop {
+                    first.recv_timeout(timeout).unwrap();
+                }
+                release_b.send(()).unwrap();
+                turns.join().unwrap()
+            });
+            rt.finish_relay_window(RELAY_CHANNEL, generation);
+            assert!(rt.lock_state().turn_cancels.is_empty());
+            assert_eq!(rt.budget_snapshot().active_turns, 0);
+            assert!(arrivals.try_recv().is_err());
+            assert!(response.pending_relay.is_none());
+            if stop {
+                assert!(response.peer_replies.is_empty());
+            } else {
+                assert_eq!(
+                    response
+                        .peer_replies
+                        .iter()
+                        .map(|line| line.kind)
+                        .collect::<Vec<_>>(),
+                    [
+                        ChannelMessageKind::TurnFailed,
+                        ChannelMessageKind::Bot,
+                        ChannelMessageKind::DelegationResult
+                    ]
+                );
+                assert_eq!(guard_of(&rt).replies_used, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn unmarked_or_conflicting_research_keeps_the_ordered_runner() {
+        for case in [
+            "plain",
+            "generic",
+            "unselected",
+            "same provider",
+            "yolo",
+            "account",
+            "unbound",
+            "backup",
+            "workspace",
+            "browser lock",
+            "provider",
+            "endpoint",
+            "budget",
+            "dependent",
+        ] {
+            let rt = BotsRuntime::default();
+            let mut registry = research_registry();
+            let mut reply = format!("INDEPENDENT_RESEARCH\n{LOOKUPS}");
+            match case {
+                "plain" => reply = LOOKUPS.to_string(),
+                "generic" => reply = PLAN_BC.to_string(),
+                "unselected" => (),
+                "same provider" => registry.bots[2].binding.provider = BotProvider::Codex,
+                "yolo" => registry.bots[2].binding.yolo = true,
+                "account" => registry.bots[2].binding.account_id = Some("profile-a".to_string()),
+                "unbound" => registry.bots[2].binding.account_id = None,
+                "backup" => registry.bots[2]
+                    .binding
+                    .backup_account_ids
+                    .push("profile-x".to_string()),
+                "workspace" => {
+                    for bot in &mut registry.bots[1..3] {
+                        bot.workspace_path = Some("/Users/dev/shared".to_string());
+                    }
+                }
+                "browser lock" => {
+                    rt.lock_state()
+                        .locks
+                        .acquire(
+                            ResourceKey::BrowserProfile("default".to_string()),
+                            "other",
+                            1_000,
+                            DEFAULT_RESOURCE_LEASE_MS,
+                        )
+                        .unwrap();
+                }
+                "provider" => registry.bots[2].binding.provider = BotProvider::Antigravity,
+                "endpoint" => registry = mixed_registry(&["bot-b", "bot-c"]),
+                "budget" => {
+                    for i in 1..worker_process_budget() {
+                        let mut bot = make_bot(&format!("other-{i}"), BotProvider::Claude, "other");
+                        bot.workspace_path = None;
+                        rt.begin_system_turn("other", &bot, 1_000).unwrap();
+                    }
+                }
+                "dependent" => reply = reply.replace("prices", "prices from @bot-b's results"),
+                _ => unreachable!(),
+            }
+            let mut window = research_window(&rt, &registry, &reply);
+            let generation = window.generation;
+            let load = || Ok(registry.clone());
+            let mut calls = Vec::new();
+            rt.run_research_batches(
+                &mut window,
+                || 2_000,
+                load,
+                |_| case != "unselected",
+                &|_, _, _, _| panic!("{case} must not overlap"),
+            );
+            rt.run_relay_window(
+                window,
+                || 2_000,
+                load,
+                |_, bot, _, grant| {
+                    assert!(grant.admitted, "{case}");
+                    calls.push(bot.id.clone());
+                    rt.finish_turn(&bot.id, BotMood::Responded);
+                    None
+                },
+            );
+            rt.finish_relay_window(RELAY_CHANNEL, generation);
+            assert_eq!(calls, ["bot-b", "bot-c", "bot-a"], "{case}");
+        }
+    }
+
+    #[test]
+    fn superseded_research_never_starts_or_finishes_another_generation() {
+        let rt = BotsRuntime::default();
+        let registry = research_registry();
+        let reply = format!("INDEPENDENT_RESEARCH\n{LOOKUPS}");
+        let mut old = research_window(&rt, &registry, &reply);
+        let generation = old.generation;
+        let next = research_window(&rt, &registry, &reply);
+        let load = || Ok(registry.clone());
+        rt.run_research_batches(&mut old, || 2_000, load, |_| true, &|_, _, _, _| {
+            panic!("stale research")
+        });
+        rt.run_relay_window(old, || 2_000, load, |_, _, _, _| panic!("stale result"));
+        rt.finish_relay_window(RELAY_CHANNEL, generation);
+        assert!(rt.research_is_current(RELAY_CHANNEL, next.generation));
+        assert_eq!(guard_of(&rt).replies_used, 0);
     }
 
     #[test]
