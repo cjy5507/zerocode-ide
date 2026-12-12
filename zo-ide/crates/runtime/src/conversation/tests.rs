@@ -16464,6 +16464,143 @@ fn streaming_acknowledged_window_notice_survives_empty_retry_failure() {
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct PairedToolResult {
+    id: String,
+    is_error: bool,
+    output: String,
+}
+
+fn collect_following_tool_results(
+    messages: &[ConversationMessage],
+    start_index: usize,
+) -> Result<(usize, Vec<String>, Vec<PairedToolResult>), String> {
+    let mut result_ids = Vec::new();
+    let mut result_details = Vec::new();
+    let mut seen_results = std::collections::BTreeSet::new();
+    let mut next_index = start_index;
+    let mut saw_non_result = false;
+    while let Some(next) = messages.get(next_index) {
+        if next.role != MessageRole::Tool {
+            break;
+        }
+        for block in &next.blocks {
+            match block {
+                ContentBlock::ToolUse { .. } => {
+                    return Err(format!(
+                        "tool message {next_index} contains a tool_use block"
+                    ));
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    output,
+                    is_error,
+                    ..
+                } => {
+                    if saw_non_result {
+                        return Err(format!(
+                            "tool message {next_index} has tool_result after non-tool_result content"
+                        ));
+                    }
+                    if tool_use_id.is_empty() {
+                        return Err(format!(
+                            "tool message {next_index} has a tool_result without tool_use_id"
+                        ));
+                    }
+                    if !seen_results.insert(tool_use_id.as_str()) {
+                        return Err(format!(
+                            "tool message {next_index} duplicates tool_result id {tool_use_id:?}"
+                        ));
+                    }
+                    result_ids.push(tool_use_id.clone());
+                    result_details.push(PairedToolResult {
+                        id: tool_use_id.clone(),
+                        is_error: *is_error,
+                        output: output.clone(),
+                    });
+                }
+                _ => saw_non_result = true,
+            }
+        }
+        next_index += 1;
+    }
+    Ok((next_index, result_ids, result_details))
+}
+
+/// Strictly validates `tool_use`/`tool_result` pairing on an outgoing runtime
+/// `ApiRequest`: every assistant `tool_use` must carry a non-empty unique id
+/// answered immediately by the following run of `MessageRole::Tool` messages
+/// (leading `ToolResult` blocks before any folded steering text), with exact
+/// id/count/order parity and no missing, duplicate, or stray blocks.
+fn validate_request_tool_call_pairs(
+    messages: &[ConversationMessage],
+) -> Result<Vec<PairedToolResult>, String> {
+    let mut paired = Vec::new();
+    let mut index = 0;
+    while index < messages.len() {
+        let message = &messages[index];
+        if message.role == MessageRole::Assistant {
+            let mut use_ids = Vec::new();
+            let mut seen_uses = std::collections::BTreeSet::new();
+            for block in &message.blocks {
+                match block {
+                    ContentBlock::ToolResult { .. } => {
+                        return Err(format!(
+                            "assistant message {index} contains a tool_result block"
+                        ));
+                    }
+                    ContentBlock::ToolUse { id, .. } => {
+                        if id.is_empty() {
+                            return Err(format!(
+                                "assistant message {index} has a tool_use without id"
+                            ));
+                        }
+                        if !seen_uses.insert(id.as_str()) {
+                            return Err(format!(
+                                "assistant message {index} duplicates tool_use id {id:?}"
+                            ));
+                        }
+                        use_ids.push(id.clone());
+                    }
+                    _ => {}
+                }
+            }
+            if !use_ids.is_empty() {
+                let (next_index, result_ids, result_details) =
+                    collect_following_tool_results(messages, index + 1)?;
+                if result_ids != use_ids {
+                    return Err(format!(
+                        "tool_result ids {result_ids:?} after message {index} do not match tool_use ids {use_ids:?}"
+                    ));
+                }
+                paired.extend(result_details);
+                index = next_index;
+                continue;
+            }
+        } else {
+            for block in &message.blocks {
+                match block {
+                    ContentBlock::ToolUse { .. } => {
+                        return Err(format!(
+                            "non-assistant message {index} ({:?}) contains a tool_use block",
+                            message.role
+                        ));
+                    }
+                    ContentBlock::ToolResult { .. } => {
+                        return Err(format!(
+                            "message {index} ({:?}) contains a stray tool_result without a preceding tool_use",
+                            message.role
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        index += 1;
+    }
+    Ok(paired)
+}
+
 #[test]
 fn streaming_later_iteration_failure_preserves_delivered_work_and_steering() {
     use std::sync::atomic::AtomicBool;
@@ -16488,31 +16625,49 @@ fn streaming_later_iteration_failure_preserves_delivered_work_and_steering() {
         }),
         Arc::clone(&calls),
         |call, request| {
-            let saw_tool_result = request.messages.iter().any(|message| {
-                message
-                    .blocks
-                    .iter()
-                    .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
-            });
+            let paired_tools = validate_request_tool_call_pairs(&request.messages);
             let saw_empty_retry = request.messages.iter().any(|message| {
                 message_contains_text(message, super::EMPTY_STREAM_RETRY_REMINDER_PREFIX)
             });
             Box::pin(async move {
                 match call {
-                    0 => Ok(compaction_summary_events()),
-                    1 => Ok(vec![
-                        AssistantEvent::ToolUse {
-                            id: "tool-1".to_string(),
-                            name: "work".to_string(),
-                            input: "go".to_string(),
-                        },
-                        AssistantEvent::MessageStop,
-                    ]),
+                    0 => {
+                        assert_eq!(paired_tools, Ok(Vec::new()));
+                        Ok(compaction_summary_events())
+                    }
+                    1 => {
+                        assert_eq!(paired_tools, Ok(Vec::new()));
+                        Ok(vec![
+                            AssistantEvent::ToolUse {
+                                id: "tool-1".to_string(),
+                                name: "work".to_string(),
+                                input: "go".to_string(),
+                            },
+                            AssistantEvent::MessageStop,
+                        ])
+                    }
                     2 => {
-                        assert!(saw_tool_result, "second iteration must carry tool result");
+                        assert_eq!(
+                            paired_tools,
+                            Ok(vec![PairedToolResult {
+                                id: "tool-1".to_string(),
+                                is_error: false,
+                                output: "applied work".to_string(),
+                            }]),
+                            "second iteration must carry exact paired tool_result for tool-1"
+                        );
                         Ok(vec![AssistantEvent::MessageStop])
                     }
                     3 => {
+                        assert_eq!(
+                            paired_tools,
+                            Ok(vec![PairedToolResult {
+                                id: "tool-1".to_string(),
+                                is_error: false,
+                                output: "applied work".to_string(),
+                            }]),
+                            "empty retry must keep exact paired tool_result for tool-1"
+                        );
                         assert!(saw_empty_retry, "third call must carry retry reminder");
                         Err(RuntimeError::new("400 bad request"))
                     }
@@ -16550,6 +16705,160 @@ fn streaming_later_iteration_failure_preserves_delivered_work_and_steering() {
             && message_contains_text(last, super::EMPTY_STREAM_RETRY_REMINDER_PREFIX)),
         "undispatched reminder from failed iteration must be withdrawn: {last:?}"
     );
+}
+
+#[test]
+fn validate_request_tool_call_pairs_rejects_missing_wrong_duplicate_and_stray_blocks() {
+    let tool_use = |id: &str| ContentBlock::ToolUse {
+        id: id.to_string(),
+        name: "work".to_string(),
+        input: "go".to_string(),
+    };
+    assert!(
+        validate_request_tool_call_pairs(&[ConversationMessage::assistant(vec![tool_use(
+            "tool-1"
+        )])])
+        .is_err()
+    );
+    assert!(validate_request_tool_call_pairs(&[
+        ConversationMessage::assistant(vec![tool_use("tool-1")]),
+        ConversationMessage::tool_result("tool-wrong", "work", "ok", false),
+    ])
+    .is_err());
+    assert!(validate_request_tool_call_pairs(&[
+        ConversationMessage::assistant(vec![tool_use("tool-1"), tool_use("tool-1")]),
+        ConversationMessage::tool_result("tool-1", "work", "ok", false),
+    ])
+    .is_err());
+    assert!(validate_request_tool_call_pairs(&[
+        ConversationMessage::assistant(vec![tool_use("tool-1")]),
+        ConversationMessage::tool_result("tool-1", "work", "ok", false),
+        ConversationMessage::tool_result("tool-1", "work", "ok", false),
+    ])
+    .is_err());
+    assert!(
+        validate_request_tool_call_pairs(&[ConversationMessage::tool_result(
+            "tool-stray",
+            "work",
+            "ok",
+            false,
+        )])
+        .is_err()
+    );
+}
+
+struct AbortOnToolPrompt(crate::hooks::HookAbortSignal);
+
+impl crate::permission::PermissionPrompter for AbortOnToolPrompt {
+    fn decide<'a>(
+        &'a self,
+        _request: crate::permission::PermissionRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        crate::permission::PermissionDecision,
+                        crate::permission::PermissionError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.0.abort();
+        Box::pin(async { Err(crate::permission::PermissionError::ResponderDropped) })
+    }
+}
+
+fn has_any_tool_result(messages: &[ConversationMessage]) -> bool {
+    messages.iter().any(|message| {
+        message
+            .blocks
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+    })
+}
+
+#[test]
+fn streaming_interrupted_tool_call_seals_exact_id_on_next_request_and_keeps_stored_file() {
+    let transcript = temp_transcript_path("interrupted-tool-pair");
+    let path = transcript.to_path_buf();
+    let session = Session::new().with_persistence_path(path.clone());
+    let abort = crate::hooks::HookAbortSignal::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        session,
+        NoopApiClient,
+        StaticToolExecutor::new().register("work", |_| Ok("should not run".to_string())),
+        PermissionPolicy::new(PermissionMode::Prompt),
+        vec!["system".to_string()],
+    )
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&calls),
+        |call, request| {
+            let paired = validate_request_tool_call_pairs(&request.messages);
+            Box::pin(async move {
+                match call {
+                    0 => {
+                        assert_eq!(paired, Ok(Vec::new()));
+                        Ok(vec![
+                            AssistantEvent::ToolUse {
+                                id: "tool-interrupted-42".to_string(),
+                                name: "work".to_string(),
+                                input: "go".to_string(),
+                            },
+                            AssistantEvent::MessageStop,
+                        ])
+                    }
+                    1 => {
+                        let pairs = paired.expect("follow-up must seal orphan tool_use");
+                        assert_eq!(pairs.len(), 1);
+                        assert_eq!(pairs[0].id, "tool-interrupted-42");
+                        assert!(pairs[0].is_error);
+                        assert!(pairs[0].output.contains("Interrupted"));
+                        Ok(vec![
+                            AssistantEvent::TextDelta("resumed cleanly".to_string()),
+                            AssistantEvent::MessageStop,
+                        ])
+                    }
+                    other => panic!("unexpected call {other}"),
+                }
+            })
+        },
+    )))
+    .with_hook_abort_signal(abort.clone());
+
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let first_err = tokio_rt
+        .block_on(async {
+            let (render_tx, _render_rx) = tokio::sync::mpsc::channel(64);
+            let prompter: Arc<dyn crate::permission::PermissionPrompter> =
+                Arc::new(AbortOnToolPrompt(abort));
+            runtime
+                .run_turn_streaming_with_images("run work", Vec::new(), render_tx, prompter)
+                .await
+        })
+        .expect_err("cancelled tool prompt must return Cancelled");
+    assert!(matches!(first_err, super::StreamingTurnError::Cancelled));
+
+    let mid_reloaded = Session::load_from_path(&path).expect("reload mid transcript");
+    assert_eq!(mid_reloaded.messages, runtime.session().messages);
+    assert!(mid_reloaded.messages.iter().any(|message| {
+        message.blocks.iter().any(|block| {
+            matches!(block, ContentBlock::ToolUse { id, .. } if id == "tool-interrupted-42")
+        })
+    }));
+    assert!(!has_any_tool_result(&mid_reloaded.messages));
+
+    runtime.set_hook_abort_signal(crate::hooks::HookAbortSignal::new());
+    let summary = run_streaming_test_turn(&mut runtime, "continue after stop")
+        .expect("follow-up turn must succeed with sealed interrupted result");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(summary.iterations, 1);
+    assert!(!has_any_tool_result(&runtime.session().messages));
+    assert_persisted_transcript_matches(&runtime, &path);
 }
 
 fn run_streaming_turn_aborting_on_retry<C: ApiClient, T: ToolExecutor>(
@@ -21358,6 +21667,10 @@ impl AsyncApiClient for RefuseOnceAsyncClient {
                 return Ok(vec![
                     AssistantEvent::StopReason("refusal".to_string()),
                     AssistantEvent::RefusalCategory("cyber".to_string()),
+                    AssistantEvent::Usage(TokenUsage {
+                        output_tokens: 4,
+                        ..TokenUsage::default()
+                    }),
                     AssistantEvent::MessageStop,
                 ]);
             }
@@ -22041,6 +22354,11 @@ fn a_switch_question_the_person_cancelled_is_not_answered_by_a_late_yes() {
         let _todo_store = HermeticTodoStore::pin();
         let (ended, blocks, put, mut runtime) = cancel_the_first_refusal_question(Vec::new(), late);
         assert_eq!(put, 1, "{late:?}: one question");
+        assert_eq!(
+            runtime.usage().cumulative_usage().output_tokens,
+            8,
+            "{late:?}: cancelled switch prompt must retain billed refusal output tokens"
+        );
         assert!(
             !runtime.refusal_switch_consented_for_turn
                 && !runtime.refusal_switch_consented_for_session,
@@ -22113,6 +22431,11 @@ fn an_images_question_the_person_cancelled_lets_no_image_go_on_a_late_yes() {
             "{late:?}: an answer to a cancelled question let the images go"
         );
         assert_eq!(put, 1, "{late:?}: one question");
+        assert_eq!(
+            runtime.usage().cumulative_usage().output_tokens,
+            4,
+            "{late:?}: cancelled image prompt must retain billed refusal output tokens"
+        );
         let requests = blocks
             .iter()
             .filter(|block| matches!(block, crate::message_stream::types::RenderBlock::WireModel(_)))
@@ -22123,6 +22446,302 @@ fn an_images_question_the_person_cancelled_lets_no_image_go_on_a_late_yes() {
             "{late:?}: a cancelled turn ended otherwise: {ended:?}"
         );
     }
+}
+
+fn refusal_usage_events(output_tokens: u32) -> Vec<AssistantEvent> {
+    let mut events = vec![
+        AssistantEvent::StopReason("refusal".to_string()),
+        AssistantEvent::RefusalCategory("cyber".to_string()),
+    ];
+    if output_tokens > 0 {
+        events.push(AssistantEvent::Usage(TokenUsage {
+            output_tokens,
+            ..TokenUsage::default()
+        }));
+    }
+    events.push(AssistantEvent::MessageStop);
+    events
+}
+
+fn text_usage_events(text: &str, output_tokens: u32) -> Vec<AssistantEvent> {
+    vec![
+        AssistantEvent::TextDelta(text.to_string()),
+        AssistantEvent::Usage(TokenUsage {
+            output_tokens,
+            ..TokenUsage::default()
+        }),
+        AssistantEvent::MessageStop,
+    ]
+}
+
+fn assert_refusal_followup_budget<C: ApiClient, T: ToolExecutor>(
+    runtime: &mut ConversationRuntime<C, T>,
+    rt: &tokio::runtime::Runtime,
+    calls: &AtomicUsize,
+    budget: u32,
+) {
+    let calls_before = calls.load(Ordering::SeqCst);
+    runtime.set_hook_abort_signal(crate::hooks::HookAbortSignal::new());
+    let followup = rt
+        .block_on(async {
+            let (render_tx, _render_rx) = tokio::sync::mpsc::channel(64);
+            let deny = Arc::new(RecordingPrompter {
+                answer: crate::permission::PermissionDecision::Deny,
+                asked: std::sync::Mutex::new(Vec::new()),
+            });
+            runtime
+                .run_turn_streaming_maybe_deep("follow up", Vec::new(), render_tx, deny)
+                .await
+        })
+        .expect("follow-up turn resolves within invocation budget");
+    if budget == 4 {
+        assert_eq!(followup.budget_exhausted, Some(BudgetExhausted::OutputTokens));
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before);
+        assert_eq!(runtime.invocation_usage(), (None, Some(4)));
+    } else {
+        assert_eq!(followup.budget_exhausted, None);
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
+        assert_eq!(runtime.invocation_usage(), (None, Some(5)));
+    }
+}
+
+fn run_refusal_prompt_budget_case(
+    images: Vec<(String, String)>,
+    budget: u32,
+    drop_on_select: bool,
+) {
+    let has_images = !images.is_empty();
+    let abort = crate::hooks::HookAbortSignal::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        StopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&calls),
+        move |call, _request| {
+            Box::pin(async move {
+                if has_images && call == 0 {
+                    return Ok(refusal_usage_events(4));
+                }
+                if !has_images && call == 0 {
+                    return Ok(refusal_usage_events(0));
+                }
+                if !has_images && call == 1 {
+                    return Ok(refusal_usage_events(4));
+                }
+                Ok(text_usage_events("allowed", 1))
+            })
+        },
+    )))
+    .with_hook_abort_signal(abort.clone());
+    runtime.set_context_model("claude-fable-5-1");
+    runtime.set_attendance(crate::Attendance::Attended);
+    runtime.set_classifier_fallback(crate::ClassifierFallback::Ask);
+    runtime.set_invocation_limits(None, Some(budget));
+    let prompter = Arc::new(ReleasedPrompter {
+        answer: crate::permission::PermissionDecision::AllowOnce,
+        asked: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        put: std::sync::Mutex::new(0),
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    if drop_on_select {
+        rt.block_on(async {
+            let (render_tx, _render_rx) = tokio::sync::mpsc::channel(64);
+            let turn = runtime.run_turn_streaming_maybe_deep(
+                "say hello",
+                images,
+                render_tx,
+                prompter.clone(),
+            );
+            tokio::select! {
+                outcome = turn => panic!("turn must stay waiting on refusal prompt: {outcome:?}"),
+                () = prompter.asked.notified() => {}
+            }
+        });
+    } else {
+        let ended = rt.block_on(async {
+            let (render_tx, _render_rx) = tokio::sync::mpsc::channel(64);
+            let turn = runtime.run_turn_streaming_maybe_deep(
+                "say hello",
+                images,
+                render_tx,
+                prompter.clone(),
+            );
+            let stop = async {
+                prompter.asked.notified().await;
+                abort.abort();
+                prompter.release.notify_one();
+            };
+            let (ended, ()) = tokio::join!(turn, stop);
+            ended
+        });
+        assert!(matches!(ended, Err(super::StreamingTurnError::Cancelled)));
+    }
+    assert_eq!(runtime.invocation_usage(), (None, Some(4)));
+    assert_refusal_followup_budget(&mut runtime, &rt, &calls, budget);
+}
+
+#[test]
+fn refusal_prompt_cancel_and_select_drop_account_output_tokens_once_at_budget_boundary() {
+    let _todo_store = HermeticTodoStore::pin();
+    let screenshot = vec![("image/png".to_string(), "c2NyZWVuc2hvdA==".to_string())];
+    for images in [Vec::new(), screenshot] {
+        run_refusal_prompt_budget_case(images.clone(), 4, false);
+        run_refusal_prompt_budget_case(images.clone(), 5, false);
+        run_refusal_prompt_budget_case(images, 4, true);
+    }
+}
+
+fn run_refusal_usage_accounting_case(
+    model: &str,
+    images: Vec<(String, String)>,
+    answer: crate::permission::PermissionDecision,
+    handler: impl Fn(usize, ApiRequest) -> ScriptedAsyncFuture + Send + Sync + 'static,
+) -> (Option<u32>, usize) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        StopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(Arc::clone(&calls), handler)));
+    runtime.set_context_model(model);
+    runtime.set_attendance(crate::Attendance::Attended);
+    runtime.set_classifier_fallback(crate::ClassifierFallback::Ask);
+    runtime.set_invocation_limits(None, Some(100));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let (render_tx, _render_rx) = tokio::sync::mpsc::channel(64);
+        let prompter = Arc::new(RecordingPrompter {
+            answer,
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        runtime
+            .run_turn_streaming_maybe_deep("say hello", images, render_tx, prompter)
+            .await
+            .expect("turn should complete")
+    });
+    (runtime.invocation_usage().1, calls.load(Ordering::SeqCst))
+}
+
+#[test]
+fn refusal_usage_is_never_double_counted_across_retry_accept_deny_normal_and_chains() {
+    use crate::permission::PermissionDecision;
+
+    let _todo_store = HermeticTodoStore::pin();
+    let screenshot = vec![("image/png".to_string(), "c2NyZWVuc2hvdA==".to_string())];
+
+    assert_eq!(
+        run_refusal_usage_accounting_case(
+            "claude-fable-5-1",
+            Vec::new(),
+            PermissionDecision::AllowOnce,
+            |call, _| Box::pin(async move {
+                match call {
+                    0 | 1 => Ok(refusal_usage_events(4)),
+                    2 => Ok(text_usage_events("switched", 3)),
+                    other => panic!("unexpected call {other}"),
+                }
+            }),
+        ),
+        (Some(11), 3)
+    );
+    assert_eq!(
+        run_refusal_usage_accounting_case(
+            "claude-fable-5-1",
+            screenshot.clone(),
+            PermissionDecision::AllowOnce,
+            |call, _| Box::pin(async move {
+                match call {
+                    0 => Ok(refusal_usage_events(4)),
+                    1 => Ok(text_usage_events("without image", 3)),
+                    other => panic!("unexpected call {other}"),
+                }
+            }),
+        ),
+        (Some(7), 2)
+    );
+    assert_eq!(
+        run_refusal_usage_accounting_case(
+            "claude-fable-5-1",
+            screenshot,
+            PermissionDecision::Deny,
+            |call, _| Box::pin(async move {
+                match call {
+                    0 | 1 => Ok(refusal_usage_events(4)),
+                    other => panic!("unexpected call {other}"),
+                }
+            }),
+        ),
+        (Some(8), 2)
+    );
+    assert_eq!(
+        run_refusal_usage_accounting_case(
+            "gpt-5.6-sol",
+            Vec::new(),
+            PermissionDecision::Deny,
+            |call, _| Box::pin(async move {
+                assert_eq!(call, 0);
+                Ok(vec![
+                    AssistantEvent::StopReason("refusal".to_string()),
+                    AssistantEvent::TextDelta("kept".to_string()),
+                    AssistantEvent::Usage(TokenUsage {
+                        output_tokens: 4,
+                        ..TokenUsage::default()
+                    }),
+                    AssistantEvent::MessageStop,
+                ])
+            }),
+        ),
+        (Some(4), 1)
+    );
+    assert_eq!(
+        run_refusal_usage_accounting_case(
+            "gpt-5.6-sol",
+            Vec::new(),
+            PermissionDecision::Deny,
+            |call, _| Box::pin(async move {
+                match call {
+                    0 => Ok(vec![
+                        AssistantEvent::StopReason("refusal".to_string()),
+                        AssistantEvent::Usage(TokenUsage {
+                            output_tokens: 4,
+                            ..TokenUsage::default()
+                        }),
+                        AssistantEvent::MessageStop,
+                    ]),
+                    1 => Ok(text_usage_events("recovered", 3)),
+                    other => panic!("unexpected call {other}"),
+                }
+            }),
+        ),
+        (Some(7), 2)
+    );
+    assert_eq!(
+        run_refusal_usage_accounting_case(
+            "claude-fable-5-1",
+            Vec::new(),
+            PermissionDecision::Deny,
+            |call, _| Box::pin(async move {
+                assert_eq!(call, 0);
+                Ok(text_usage_events("normal", 4))
+            }),
+        ),
+        (Some(4), 1)
+    );
 }
 
 /// A picture of a declined screen is sent again only if the person keeps it
@@ -24495,6 +25114,368 @@ fn invocation_usage_carries_nested_phases_into_the_next_outer_prompt() {
     let exhausted = replacement.run_turn("third outer prompt", None).unwrap();
     assert!(exhausted.budget_exhausted.is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 3, "nested phases and a new model cannot replenish the account");
+}
+
+struct BlockingRecallRetriever {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl core_types::MemoryRetriever for BlockingRecallRetriever {
+    fn recall(&self, _query: &str, _k: usize) -> Vec<core_types::MemoryHit> {
+        self.entered.notify_one();
+        let (lock, cvar) = &*self.release;
+        let mut guard = lock.lock().expect("recall release lock");
+        while !*guard {
+            guard = cvar.wait(guard).expect("recall release wait");
+        }
+        Vec::new()
+    }
+}
+
+struct ScriptedLegacyApi {
+    calls: Arc<AtomicUsize>,
+    handler: Box<dyn Fn(usize) -> Result<Vec<AssistantEvent>, RuntimeError> + Send>,
+}
+
+impl ApiClient for ScriptedLegacyApi {
+    fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        (self.handler)(call)
+    }
+}
+
+fn release_condvar(signal: &(Mutex<bool>, std::sync::Condvar)) {
+    let (lock, cvar) = signal;
+    *lock.lock().expect("recall release lock") = true;
+    cvar.notify_all();
+}
+
+fn assert_recall_followup_consumes_final_iteration<C: ApiClient, T: ToolExecutor>(
+    runtime: &mut ConversationRuntime<C, T>,
+    calls: &AtomicUsize,
+) {
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime.invocation_usage(), (Some(0), None));
+
+    runtime.set_memory_retriever(None);
+    runtime.set_hook_abort_signal(crate::hooks::HookAbortSignal::new());
+    let followup = run_streaming_test_turn(runtime, "after recall cancel")
+        .expect("follow-up turn must still have its full invocation iteration");
+    assert_eq!(followup.budget_exhausted, None);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.invocation_usage(), (Some(1), None));
+
+    let exhausted = run_streaming_test_turn(runtime, "past limit")
+        .expect("exhausted turn ends cleanly with budget marker");
+    assert_eq!(exhausted.budget_exhausted, Some(BudgetExhausted::Iterations));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+fn run_recall_cancel_case(use_async: bool, drop_on_select: bool) {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let abort = crate::hooks::HookAbortSignal::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let legacy_calls = Arc::clone(&calls);
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        ScriptedLegacyApi {
+            calls: legacy_calls,
+            handler: Box::new(|_| {
+                Ok(vec![
+                    AssistantEvent::TextDelta("legacy answer".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            }),
+        },
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_hook_abort_signal(abort.clone());
+    if use_async {
+        runtime = runtime.with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+            Arc::clone(&calls),
+            |_call, _request| {
+                Box::pin(async {
+                    Ok(vec![
+                        AssistantEvent::TextDelta("async answer".to_string()),
+                        AssistantEvent::MessageStop,
+                    ])
+                })
+            },
+        )));
+    }
+    runtime.set_invocation_limits(Some(1), None);
+    runtime.set_memory_retriever(Some(Arc::new(BlockingRecallRetriever {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    })));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    if drop_on_select {
+        rt.block_on(async {
+            let (render_tx, _render_rx) = tokio::sync::mpsc::channel(64);
+            let prompter: Arc<dyn crate::permission::PermissionPrompter> =
+                Arc::new(AllowAsyncPrompterForOverflow);
+            let turn = runtime.run_turn_streaming_with_images(
+                "parser bugs recall cancel",
+                Vec::new(),
+                render_tx,
+                prompter,
+            );
+            tokio::select! {
+                outcome = turn => panic!("turn must stay inside recall: {outcome:?}"),
+                () = entered.notified() => {}
+            }
+        });
+        release_condvar(&release);
+    } else {
+        let ended = rt.block_on(async {
+            let (render_tx, _render_rx) = tokio::sync::mpsc::channel(64);
+            let prompter: Arc<dyn crate::permission::PermissionPrompter> =
+                Arc::new(AllowAsyncPrompterForOverflow);
+            let turn = runtime.run_turn_streaming_with_images(
+                "parser bugs recall cancel",
+                Vec::new(),
+                render_tx,
+                prompter,
+            );
+            let stop = async {
+                entered.notified().await;
+                abort.abort();
+                release_condvar(&release);
+            };
+            let (ended, ()) = tokio::join!(turn, stop);
+            ended
+        });
+        assert!(matches!(ended, Err(super::StreamingTurnError::Cancelled)));
+    }
+    assert_recall_followup_consumes_final_iteration(&mut runtime, &calls);
+}
+
+#[test]
+fn streaming_cancel_during_recall_spends_no_invocation_iteration_on_async_and_legacy() {
+    for use_async in [true, false] {
+        for drop_on_select in [true, false] {
+            run_recall_cancel_case(use_async, drop_on_select);
+        }
+    }
+}
+
+fn assert_in_flight_async_cancel_consumes_invocation_iteration() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&calls),
+        {
+            let entered = Arc::clone(&entered);
+            let hold = Arc::clone(&hold);
+            move |_call, _request| {
+                let entered = Arc::clone(&entered);
+                let hold = Arc::clone(&hold);
+                Box::pin(async move {
+                    entered.notify_one();
+                    hold.notified().await;
+                    Ok(vec![
+                        AssistantEvent::TextDelta("late".to_string()),
+                        AssistantEvent::MessageStop,
+                    ])
+                })
+            }
+        },
+    )));
+    runtime.set_invocation_limits(Some(1), None);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let (render_tx, _render_rx) = tokio::sync::mpsc::channel(64);
+        let prompter: Arc<dyn crate::permission::PermissionPrompter> =
+            Arc::new(AllowAsyncPrompterForOverflow);
+        let turn = runtime.run_turn_streaming_with_images(
+            "in flight cancel",
+            Vec::new(),
+            render_tx,
+            prompter,
+        );
+        tokio::select! {
+            outcome = turn => panic!("in-flight request must stay pending: {outcome:?}"),
+            () = entered.notified() => {}
+        }
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.invocation_usage(), (Some(1), None));
+
+    let exhausted = run_streaming_test_turn(&mut runtime, "cannot bypass cap")
+        .expect("exhausted turn ends cleanly");
+    assert_eq!(exhausted.budget_exhausted, Some(BudgetExhausted::Iterations));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+fn assert_retry_backoff_cancel_consumes_invocation_iteration() {
+    let abort = crate::hooks::HookAbortSignal::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&calls),
+        |_call, _request| Box::pin(async { Err(RuntimeError::new("HTTP 429 Too Many Requests")) }),
+    )))
+    .with_hook_abort_signal(abort.clone());
+    runtime.set_invocation_limits(Some(1), None);
+    let err = run_streaming_turn_aborting_on_retry(&mut runtime, "retry backoff cancel", abort, false)
+        .expect_err("abort during retry backoff must cancel");
+    assert!(matches!(err, super::StreamingTurnError::Cancelled));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.invocation_usage(), (Some(1), None));
+
+    runtime.set_hook_abort_signal(crate::hooks::HookAbortSignal::new());
+    let exhausted = run_streaming_test_turn(&mut runtime, "after backoff cancel")
+        .expect("exhausted turn ends cleanly");
+    assert_eq!(exhausted.budget_exhausted, Some(BudgetExhausted::Iterations));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+fn post_response_tool_events() -> Vec<AssistantEvent> {
+    vec![
+        AssistantEvent::ToolUse {
+            id: "tool-post-1".to_string(),
+            name: "work".to_string(),
+            input: "go".to_string(),
+        },
+        AssistantEvent::MessageStop,
+    ]
+}
+
+fn assert_post_response_tool_prompt_cancel_consumes_invocation_iteration(use_async: bool) {
+    let abort = crate::hooks::HookAbortSignal::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        ScriptedLegacyApi {
+            calls: Arc::clone(&calls),
+            handler: Box::new(|_| Ok(post_response_tool_events())),
+        },
+        StaticToolExecutor::new().register("work", |_| Ok("unused".to_string())),
+        PermissionPolicy::new(PermissionMode::Prompt),
+        vec!["system".to_string()],
+    )
+    .with_hook_abort_signal(abort.clone());
+    if use_async {
+        runtime = runtime.with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+            Arc::clone(&calls),
+            |_call, _request| Box::pin(async { Ok(post_response_tool_events()) }),
+        )));
+    }
+    runtime.set_invocation_limits(Some(1), None);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let err = rt
+        .block_on(async {
+            let (render_tx, _render_rx) = tokio::sync::mpsc::channel(64);
+            let prompter: Arc<dyn crate::permission::PermissionPrompter> =
+                Arc::new(AbortOnToolPrompt(abort));
+            runtime
+                .run_turn_streaming_with_images("run work", Vec::new(), render_tx, prompter)
+                .await
+        })
+        .expect_err("cancelled tool prompt must return Cancelled");
+    assert!(matches!(err, super::StreamingTurnError::Cancelled));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.invocation_usage(), (Some(1), None));
+
+    runtime.set_hook_abort_signal(crate::hooks::HookAbortSignal::new());
+    let exhausted = run_streaming_test_turn(&mut runtime, "after post-response cancel")
+        .expect("exhausted turn ends cleanly");
+    assert_eq!(exhausted.budget_exhausted, Some(BudgetExhausted::Iterations));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+fn assert_retry_consistency_and_no_outer_retry_limit_bypass() {
+    let transport_calls = Arc::new(AtomicUsize::new(0));
+    let mut transport_rt = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&transport_calls),
+        |call, _request| {
+            Box::pin(async move {
+                match call {
+                    0 => Err(RuntimeError::new("HTTP 500 Internal Server Error")),
+                    1 => Ok(vec![
+                        AssistantEvent::TextDelta("recovered".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]),
+                    other => panic!("unexpected call {other}"),
+                }
+            })
+        },
+    )));
+    transport_rt.set_invocation_limits(Some(1), None);
+    let summary = run_streaming_test_turn(&mut transport_rt, "transient retry")
+        .expect("transport retry should count as one invocation iteration");
+    assert_eq!(transport_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(summary.iterations, 1);
+    assert_eq!(transport_rt.invocation_usage(), (Some(1), None));
+    let exhausted = run_streaming_test_turn(&mut transport_rt, "past transport retry")
+        .expect("exhausted turn ends cleanly");
+    assert_eq!(exhausted.budget_exhausted, Some(BudgetExhausted::Iterations));
+    assert_eq!(transport_calls.load(Ordering::SeqCst), 2);
+
+    let outer_calls = Arc::new(AtomicUsize::new(0));
+    let mut outer_rt = ConversationRuntime::new(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+        Arc::clone(&outer_calls),
+        |call, _request| {
+            assert_eq!(call, 0);
+            Box::pin(async { Ok(vec![AssistantEvent::MessageStop]) })
+        },
+    )));
+    outer_rt.set_invocation_limits(Some(1), None);
+    let capped = run_streaming_test_turn(&mut outer_rt, "empty retry capped")
+        .expect("outer retry cannot bypass invocation iteration cap");
+    assert_eq!(capped.budget_exhausted, Some(BudgetExhausted::Iterations));
+    assert_eq!(outer_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(outer_rt.invocation_usage(), (Some(1), None));
+}
+
+#[test]
+fn streaming_dispatch_boundary_contrasts_in_flight_post_response_cancel_and_retries() {
+    assert_in_flight_async_cancel_consumes_invocation_iteration();
+    assert_retry_backoff_cancel_consumes_invocation_iteration();
+    assert_post_response_tool_prompt_cancel_consumes_invocation_iteration(true);
+    assert_post_response_tool_prompt_cancel_consumes_invocation_iteration(false);
+    assert_retry_consistency_and_no_outer_retry_limit_bypass();
 }
 
 /// The preamble rides every steer into the history that each later request
