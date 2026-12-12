@@ -1986,8 +1986,11 @@ const STOP_FRAME_MS = 16;
 
 async function testHelperPage(page, ok) {
   const agentSource = await readFile(new URL("../../crates/zerocode-core/src/agent.rs", import.meta.url), "utf8");
-  const catalogIds = [...agentSource.matchAll(/^ {8}id: "([^"]+)"/gm)].map((one) => one[1]);
-  const catalogNames = [...agentSource.matchAll(/^ {8}name: "([^"]+)"/gm)].map((one) => one[1]);
+  // The catalog is the `AGENT_SPECS` table alone: other tables in agent.rs (the
+  // ACP bots' allowlist) name agents by `id:` too and are no rows of it.
+  const catalogSource = agentSource.match(/^pub static AGENT_SPECS: \[AgentSpec; \d+\] = \[$([\s\S]*?)^\];$/m)?.[1] ?? "";
+  const catalogIds = [...catalogSource.matchAll(/^ {8}id: "([^"]+)"/gm)].map((one) => one[1]);
+  const catalogNames = [...catalogSource.matchAll(/^ {8}name: "([^"]+)"/gm)].map((one) => one[1]);
   // The road each catalog row names to stop one helper (`AgentVoice.helper_stop`),
   // read from the voice table; a row the table does not voice has none.
   const voiced = [...agentSource.matchAll(/^ {8}"([^"]+)",\n {8}AgentVoice \{([\s\S]*?)^ {8}\},$/gm)];

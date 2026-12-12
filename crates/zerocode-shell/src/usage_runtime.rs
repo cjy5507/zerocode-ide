@@ -2467,6 +2467,16 @@ pub(crate) fn lock_codex_switch_line() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// [`lock_codex_switch_line`] without the wait, for a road that refuses while
+/// a Codex switch is in flight instead of queueing behind it.
+pub(crate) fn try_lock_codex_switch_line() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match CODEX_SWITCH_LINE.try_lock() {
+        Ok(line) => Some(line),
+        Err(std::sync::TryLockError::Poisoned(line)) => Some(line.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 const MAX_CODEX_SWITCH_FAILURES: usize = 64;
 
 fn codex_switch_failures() -> &'static Mutex<HashMap<(PathBuf, String), i64>> {
