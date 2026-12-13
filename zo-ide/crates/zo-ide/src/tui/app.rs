@@ -16251,9 +16251,9 @@ mod tests {
                         assert_eq!(event, if n == count { Event::Resize(101, 33) } else { Event::Resize(100, 32) });
                         assert!(matches!(ui.idle_event(&event), super::KeyOutcome::Nothing));
                     }
-                    let stale = stream.next().await.unwrap().unwrap();
-                    assert_eq!(stale, Event::Key(key));
-                    assert!(matches!(ui.idle_event(&stale), super::KeyOutcome::Nothing), "{count} {key:?}");
+                    let old_event = stream.next().await.unwrap().unwrap();
+                    assert_eq!(old_event, Event::Key(key));
+                    assert!(matches!(ui.idle_event(&old_event), super::KeyOutcome::Nothing), "{count} {key:?}");
                     assert_eq!(ui.composer.text(), "/rename draft");
                     assert_eq!(*live.lock().unwrap(), Some(super::PermissionMode::WorkspaceWrite));
                     let fresh = stream.next().await.unwrap().unwrap();
@@ -16327,6 +16327,128 @@ mod tests {
         assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
         assert!(state.input_lost);
         assert_eq!(control.cancels.get(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn d11_tui_pty_stop_separates_decoded_enter_from_the_next_enter() {
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg};
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+        const CHILD: &str = "ZO_TEST_PTY_STOP_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            tokio::time::timeout(Duration::from_secs(10), check_decoded_enter_on_pty()).await.unwrap();
+            return;
+        }
+        let pty = crate::tui::test_pty::open_pty(None).unwrap();
+        let mut mode = tcgetattr(&pty.slave).unwrap();
+        cfmakeraw(&mut mode);
+        tcsetattr(&pty.slave, SetArg::TCSANOW, &mode).unwrap();
+        // A single read fits all 257 keys, but only 256 fit in the inbox.
+        let mut bytes = b"\x1b[D".repeat(256);
+        bytes.push(b'\r');
+        assert_eq!(nix::unistd::write(&pty.master, &bytes).unwrap(), bytes.len());
+        let path = module_path!().split_once("::").unwrap().1;
+        let name = format!("{path}::d11_tui_pty_stop_separates_decoded_enter_from_the_next_enter");
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .stdin(Stdio::from(pty.slave))
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut stopped = false;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line == "stop-applied" {
+                    assert!(!stopped);
+                    stopped = true;
+                    assert_eq!(nix::unistd::write(&pty.master, b"\r").unwrap(), 1);
+                }
+            }
+            assert!(child.wait().await.unwrap().success());
+            assert!(stopped, "the isolated child must actually run");
+        }).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn check_decoded_enter_on_pty() {
+        use std::io::Write as _;
+
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use futures_util::StreamExt as _;
+        use runtime::message_stream::PermissionDecision;
+
+        let mut ui = marks_turn();
+        let mut control = ClosingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+        apply_turn_chars(&mut ui, "/rename draft", &mut control, None, &mut state);
+        let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_pty", "bash");
+        ui.block(prompt);
+        let mut stream = super::PeekableEvents::new(super::TerminalInbox::new());
+        while stream.inner.queued() < 256 {
+            tokio::task::yield_now().await;
+        }
+        assert!(super::apply_turn_ide_command(
+            super::Command::CancelTurn { turn_id: None }, &mut stream, &mut ui, &mut control, None, &mut state,
+        ));
+        assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+        finish_turn_for_test(&mut ui, None);
+        writeln!(std::io::stdout(), "\nstop-applied").unwrap();
+        std::io::stdout().flush().unwrap();
+        for _ in 0..256 {
+            let event = stream.next().await.unwrap().unwrap();
+            assert_eq!(event, Event::Key(KeyEvent::from(KeyCode::Left)));
+            assert!(matches!(ui.idle_event(&event), super::KeyOutcome::Nothing));
+        }
+        let enter = Event::Key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(stream.next().await.unwrap().unwrap(), enter);
+        assert!(matches!(ui.idle_event(&enter), super::KeyOutcome::Nothing), "decoded Enter submitted the draft");
+        assert_eq!(ui.composer.text(), "/rename draft");
+        assert_eq!(stream.next().await.unwrap().unwrap(), enter);
+        assert!(matches!(ui.idle_event(&enter), super::KeyOutcome::Submitted(sub) if sub.text == "/rename draft"));
+    }
+
+    #[tokio::test]
+    async fn d11_tui_next_permission_ignores_old_enter_but_accepts_first_fresh_enter() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use runtime::message_stream::PermissionDecision;
+
+        for already_peeked in [false, true] {
+            let ids = BlockIdGen::default();
+            let mut ui = marks_turn();
+            let mut control = ClosingTurnControl::default();
+            let mut state = super::TurnPriorityState::default();
+            let (old_prompt, mut previous) = permission_prompt(&ids, "toolu_previous", "bash");
+            ui.block(old_prompt);
+            let enter = KeyEvent::from(KeyCode::Enter);
+            let mut stream = closing_stream([Event::Key(enter)]);
+            if already_peeked {
+                assert!(stream.poll_one_ready());
+            }
+            assert!(super::apply_turn_ide_command(
+                super::Command::CancelTurn { turn_id: None }, &mut stream, &mut ui, &mut control, None, &mut state,
+            ));
+            assert_eq!(previous.try_recv(), Ok(PermissionDecision::Deny));
+            finish_turn_for_test(&mut ui, None);
+            let (next_prompt, mut next) = permission_prompt(&ids, "toolu_next", "bash");
+            ui.block(next_prompt);
+            stream.inner.items.push_back(Some(Ok(Event::Key(enter))));
+            let mut exit_after = false;
+            let next_control = ClosingTurnControl::default();
+            let Event::Key(old) = take_ready_closing_event(&mut stream) else { panic!("expected old key") };
+            ui.turn_key(&old, &next_control, &mut exit_after, None);
+            assert!(matches!(next.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+            assert!(ui.parked.is_some());
+            let Event::Key(fresh) = take_ready_closing_event(&mut stream) else { panic!("expected new key") };
+            ui.turn_key(&fresh, &next_control, &mut exit_after, None);
+            assert_eq!(next.try_recv(), Ok(PermissionDecision::AllowOnce));
+            assert!(!exit_after);
+        }
     }
 
     #[tokio::test]
