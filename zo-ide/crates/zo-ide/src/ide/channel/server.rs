@@ -1284,4 +1284,394 @@ mod tests {
             assert_eq!(code_of(&response), Some(CODE_INVALID_REQUEST), "{bad}");
         }
     }
+
+    #[tokio::test]
+    async fn cancel_turn_scope_omitted_and_explicit_cancels_do_not_stop_next_turn() {
+        let state = Arc::new(ChannelState::new("s".to_string()));
+        let mut subscribed = None;
+        let first_turn = state.begin_turn();
+
+        for params in [json!({}), json!({"turn_id": first_turn}), json!({})] {
+            let reply = dispatch(&state, &request(method::CANCEL_TURN, params), &mut subscribed);
+            assert!(reply.error.is_none(), "{reply:?}");
+            assert_eq!(
+                reply.result,
+                Some(json!({"cancelled": true, "turn_id": first_turn}))
+            );
+        }
+
+        state.end_turn();
+        let next_turn = state.begin_turn();
+
+        assert_eq!(
+            futures_util::future::FutureExt::now_or_never(state.wait_stop_command()),
+            None,
+            "previous turn cancels must not be ready on wait_stop_command in the next turn"
+        );
+        assert_eq!(
+            futures_util::future::FutureExt::now_or_never(state.wait_command()),
+            None,
+            "previous turn cancels must not be ready on wait_command in the next turn"
+        );
+
+        let stop_waiter = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.wait_stop_command().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!stop_waiter.is_finished());
+
+        let stale_explicit = dispatch(
+            &state,
+            &request(method::CANCEL_TURN, json!({"turn_id": first_turn})),
+            &mut subscribed,
+        );
+        assert!(stale_explicit.error.is_none(), "{stale_explicit:?}");
+        assert_eq!(
+            stale_explicit.result,
+            Some(json!({"cancelled": false, "turn_id": next_turn}))
+        );
+        tokio::task::yield_now().await;
+        assert!(!stop_waiter.is_finished());
+
+        let fresh_explicit = dispatch(
+            &state,
+            &request(method::CANCEL_TURN, json!({"turn_id": next_turn})),
+            &mut subscribed,
+        );
+        assert!(fresh_explicit.error.is_none(), "{fresh_explicit:?}");
+        assert_eq!(
+            fresh_explicit.result,
+            Some(json!({"cancelled": true, "turn_id": next_turn}))
+        );
+        assert_eq!(
+            stop_waiter.await.expect("join explicit stop waiter"),
+            Command::CancelTurn {
+                turn_id: Some(next_turn),
+            }
+        );
+
+        let omitted_waiter = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.wait_stop_command().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!omitted_waiter.is_finished());
+
+        let fresh_omitted =
+            dispatch(&state, &request(method::CANCEL_TURN, json!({})), &mut subscribed);
+        assert!(fresh_omitted.error.is_none(), "{fresh_omitted:?}");
+        assert_eq!(
+            fresh_omitted.result,
+            Some(json!({"cancelled": true, "turn_id": next_turn}))
+        );
+        assert_eq!(
+            omitted_waiter.await.expect("join omitted stop waiter"),
+            Command::CancelTurn { turn_id: None }
+        );
+        assert!(state.take_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_turn_scope_preserves_order_of_notice_steer_and_close_across_turns() {
+        let state = Arc::new(ChannelState::new("s".to_string()));
+        state.set_idle_steer(true);
+        let mut subscribed = None;
+        let first_turn = state.begin_turn();
+
+        let calls = [
+            request(method::CANCEL_TURN, json!({})),
+            request(method::STEER, json!({"id": "s", "text": "steer-1"})),
+            request(method::CANCEL_TURN, json!({"turn_id": first_turn})),
+            request(method::STEER, json!({"id": "s", "kind": "notice", "text": "notice-1"})),
+            request(method::TEAMMATE_CLOSE, json!({"reason": "delivered"})),
+            request(method::TEAMMATE_CLOSE, json!({"reason": "lane_done"})),
+            request(method::CANCEL_TURN, json!({})),
+            request(method::TEAMMATE_CLOSE, json!({"reason": "closed_by_parent"})),
+            request(method::STEER, json!({"id": "s", "text": "steer-2"})),
+        ];
+        for req in &calls {
+            let reply = dispatch(&state, req, &mut subscribed);
+            assert!(reply.error.is_none(), "{reply:?}");
+        }
+
+        state.end_turn();
+        let next_turn = state.begin_turn();
+
+        assert_eq!(
+            state.wait_stop_command().await,
+            Command::Close {
+                reason: "closed_by_parent".to_string(),
+            }
+        );
+        assert_eq!(
+            state.wait_command().await,
+            Command::Steer {
+                text: "steer-1".to_string(),
+            }
+        );
+        assert_eq!(
+            state.wait_command().await,
+            Command::Notice {
+                text: "notice-1".to_string(),
+            }
+        );
+        assert_eq!(
+            state.wait_command().await,
+            Command::Close {
+                reason: "delivered".to_string(),
+            }
+        );
+        assert_eq!(
+            state.wait_command().await,
+            Command::Close {
+                reason: "lane_done".to_string(),
+            }
+        );
+        assert_eq!(
+            state.wait_command().await,
+            Command::Steer {
+                text: "steer-2".to_string(),
+            }
+        );
+        assert_eq!(
+            futures_util::future::FutureExt::now_or_never(state.wait_command()),
+            None
+        );
+
+        let cmd_waiter = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.wait_command().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!cmd_waiter.is_finished());
+
+        let steer_next = dispatch(
+            &state,
+            &request(method::STEER, json!({"id": "s", "text": "steer-next", "turn_id": next_turn})),
+            &mut subscribed,
+        );
+        assert!(steer_next.error.is_none(), "{steer_next:?}");
+        assert_eq!(
+            cmd_waiter.await.expect("join command waiter"),
+            Command::Steer {
+                text: "steer-next".to_string(),
+            }
+        );
+        assert!(state.take_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancel_turn_scope_idle_and_mismatch_preserve_false_and_wake() {
+        let state = Arc::new(ChannelState::new("s".to_string()));
+        state.set_idle_steer(true);
+        let mut subscribed = None;
+
+        for idle_params in [json!({}), json!({"turn_id": 1})] {
+            let reply = dispatch(&state, &request(method::CANCEL_TURN, idle_params), &mut subscribed);
+            assert!(reply.error.is_none(), "{reply:?}");
+            assert_eq!(reply.result, Some(json!({"cancelled": false, "turn_id": null})));
+        }
+        assert!(state.take_commands().is_empty());
+
+        let first_turn = state.begin_turn();
+        let mismatch = dispatch(
+            &state,
+            &request(method::CANCEL_TURN, json!({"turn_id": first_turn + 99})),
+            &mut subscribed,
+        );
+        assert!(mismatch.error.is_none(), "{mismatch:?}");
+        assert_eq!(
+            mismatch.result,
+            Some(json!({"cancelled": false, "turn_id": first_turn}))
+        );
+        assert!(state.take_commands().is_empty());
+
+        for valid in [json!({}), json!({"turn_id": first_turn})] {
+            let reply = dispatch(&state, &request(method::CANCEL_TURN, valid), &mut subscribed);
+            assert_eq!(reply.result, Some(json!({"cancelled": true, "turn_id": first_turn})));
+        }
+        state.end_turn();
+
+        assert!(state.take_commands().is_empty());
+        assert_eq!(
+            futures_util::future::FutureExt::now_or_never(state.wait_command()),
+            None
+        );
+        assert_eq!(
+            futures_util::future::FutureExt::now_or_never(state.wait_stop_command()),
+            None
+        );
+
+        let after_end = dispatch(
+            &state,
+            &request(method::CANCEL_TURN, json!({"turn_id": first_turn})),
+            &mut subscribed,
+        );
+        assert_eq!(after_end.result, Some(json!({"cancelled": false, "turn_id": null})));
+
+        let cmd_waiter = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.wait_command().await }
+        });
+        let stop_waiter = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.wait_stop_command().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!cmd_waiter.is_finished());
+        assert!(!stop_waiter.is_finished());
+
+        let idle_notice = dispatch(
+            &state,
+            &request(method::STEER, json!({"id": "s", "kind": "notice", "text": "idle-mail"})),
+            &mut subscribed,
+        );
+        assert!(idle_notice.error.is_none(), "{idle_notice:?}");
+        assert_eq!(
+            cmd_waiter.await.expect("join idle notice waiter"),
+            Command::Notice {
+                text: "idle-mail".to_string(),
+            }
+        );
+        tokio::task::yield_now().await;
+        assert!(!stop_waiter.is_finished());
+
+        let real_close = dispatch(
+            &state,
+            &request(method::TEAMMATE_CLOSE, json!({"reason": "parent_lost"})),
+            &mut subscribed,
+        );
+        assert!(real_close.error.is_none(), "{real_close:?}");
+        assert_eq!(
+            stop_waiter.await.expect("join idle close waiter"),
+            Command::Close {
+                reason: "parent_lost".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_turn_scope_late_explicit_push_is_dropped_and_idle_none_compat_kept() {
+        let state = Arc::new(ChannelState::new("s".to_string()));
+        let first_turn = state.begin_turn();
+        state.end_turn();
+        let _next_turn = state.begin_turn();
+
+        state.push_command(Command::CancelTurn {
+            turn_id: Some(first_turn),
+        });
+        assert!(
+            state.take_commands().is_empty(),
+            "late explicit cancel for an ended turn must not appear in take_commands"
+        );
+
+        state.push_command(Command::CancelTurn {
+            turn_id: Some(first_turn),
+        });
+        state.push_command(Command::Steer {
+            text: "keep-steer".to_string(),
+        });
+        assert_eq!(
+            state.wait_command().await,
+            Command::Steer {
+                text: "keep-steer".to_string(),
+            }
+        );
+
+        state.push_command(Command::Notice {
+            text: "keep-notice".to_string(),
+        });
+        state.push_command(Command::CancelTurn {
+            turn_id: Some(first_turn),
+        });
+        assert_eq!(
+            futures_util::future::FutureExt::now_or_never(state.wait_stop_command()),
+            None,
+            "late explicit cancel must not wake wait_stop_command in a newer turn"
+        );
+        assert_eq!(
+            state.take_commands(),
+            vec![Command::Notice {
+                text: "keep-notice".to_string(),
+            }]
+        );
+
+        state.end_turn();
+        state.push_command(Command::CancelTurn { turn_id: None });
+        assert_eq!(
+            state.wait_stop_command().await,
+            Command::CancelTurn { turn_id: None }
+        );
+    }
+
+    #[test]
+    fn cancel_turn_scope_concurrent_rpc_and_end_turn_never_leaks_to_next_turn() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Barrier;
+
+        const ROUNDS: usize = 200;
+
+        let state = Arc::new(ChannelState::new("s".to_string()));
+        let active_turn = Arc::new(AtomicU64::new(0));
+        let start_barrier = Arc::new(Barrier::new(2));
+        let end_barrier = Arc::new(Barrier::new(2));
+
+        let rpc_channel = Arc::clone(&state);
+        let rpc_turn_id = Arc::clone(&active_turn);
+        let rpc_start = Arc::clone(&start_barrier);
+        let rpc_end = Arc::clone(&end_barrier);
+        let handle = std::thread::spawn(move || {
+            let mut responses = Vec::with_capacity(ROUNDS);
+            let mut subscribed = None;
+            let mut omit_turn_id = true;
+            for _ in 0..ROUNDS {
+                rpc_start.wait();
+                let target = rpc_turn_id.load(Ordering::Acquire);
+                let params = if omit_turn_id {
+                    json!({})
+                } else {
+                    json!({"turn_id": target})
+                };
+                omit_turn_id = !omit_turn_id;
+                responses.push(dispatch(
+                    &rpc_channel,
+                    &request(method::CANCEL_TURN, params),
+                    &mut subscribed,
+                ));
+                rpc_end.wait();
+            }
+            responses
+        });
+
+        let mut started_turns = Vec::with_capacity(ROUNDS);
+        let mut leaked = Vec::new();
+        for _ in 0..ROUNDS {
+            let first_turn = state.begin_turn();
+            started_turns.push(first_turn);
+            active_turn.store(first_turn, Ordering::Release);
+            start_barrier.wait();
+            state.end_turn();
+            end_barrier.wait();
+            let _next_turn = state.begin_turn();
+            let leftovers = state.take_commands();
+            if !leftovers.is_empty() {
+                leaked.push((first_turn, leftovers));
+            }
+            state.end_turn();
+        }
+
+        let responses = handle.join().expect("join cancel thread");
+        assert!(leaked.is_empty(), "stale cancel leaked into next turn: {leaked:?}");
+        for (first_turn, reply) in started_turns.into_iter().zip(responses) {
+            assert!(reply.error.is_none(), "{reply:?}");
+            let result = reply.result.expect("cancel_turn result");
+            if result["cancelled"] == json!(true) {
+                assert_eq!(result["turn_id"], json!(first_turn));
+            } else {
+                assert_eq!(result["cancelled"], json!(false));
+                assert!(result["turn_id"].is_null(), "{result:?}");
+            }
+        }
+    }
 }
