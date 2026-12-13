@@ -3081,6 +3081,30 @@ mod compaction_notice_dedupe_tests {
             .collect()
     }
 
+    fn text_message(role: MessageRole, text: &str) -> ConversationMessage {
+        ConversationMessage {
+            role,
+            blocks: vec![ContentBlock::Text { text: text.to_string() }],
+            usage: None,
+            thought_signature: None,
+            reasoning_replay: None,
+            model: None,
+            updated_at_ms: None,
+            decline: None,
+            origin: None,
+        }
+    }
+
+    fn raw_system_contains_count(session: &Session, needle: &str) -> usize {
+        session
+            .messages
+            .iter()
+            .filter(|message| message.role == MessageRole::System)
+            .flat_map(|message| message.blocks.iter())
+            .filter(|block| matches!(block, ContentBlock::Text { text } if text.contains(needle)))
+            .count()
+    }
+
     fn push_exchange_and_build(
         runtime: &mut ConversationRuntime<NoopApiClient, StaticToolExecutor>,
         turn_label: &str,
@@ -3411,5 +3435,151 @@ mod compaction_notice_dedupe_tests {
             1,
             "evicted history attribution must re-persist once and stay deduped past 12 messages"
         );
+    }
+
+    #[test]
+    fn persisted_system_block_texts_distinguishes_declared_notices_from_quoted_text_and_other_roles()
+    {
+        let prefix = EDITED_FILES_REMINDER_PREFIX;
+        let summary_quote = format!(
+            "This session is being continued from a previous conversation.\n\n\
+             Summary:\n- Key timeline:\n  - system: <system-reminder>\n\
+             {prefix} (state preserved across compaction)."
+        );
+        let prose_quote = format!("Earlier note mentioned {prefix} in passing.");
+        let other_wrapped_quote = crate::wrap_reminder(&format!(
+            "[zo:recalled-memory]\nMemory quoted {prefix} verbatim."
+        ));
+        let wrapped_notice = crate::wrap_reminder(&format!(
+            "{prefix} (state preserved across compaction). src/alpha.rs"
+        ));
+        let bare_notice = format!("{prefix} (state preserved across compaction). src/beta.rs");
+        assert!(wrapped_notice.starts_with(crate::session::REMINDER_TAG_OPEN));
+
+        let mut session = Session::new();
+        session
+            .push_message(text_message(MessageRole::System, &summary_quote))
+            .expect("push summary quote");
+        session
+            .push_message(text_message(MessageRole::System, &prose_quote))
+            .expect("push prose quote");
+        session
+            .push_message(text_message(MessageRole::System, &other_wrapped_quote))
+            .expect("push wrapped quoting reminder");
+        for role in [MessageRole::User, MessageRole::Assistant, MessageRole::Tool] {
+            session
+                .push_message(text_message(role, &wrapped_notice))
+                .expect("push non-system wrapped");
+            session
+                .push_message(text_message(role, &bare_notice))
+                .expect("push non-system bare");
+        }
+        assert_eq!(
+            persisted_system_block_texts(&session, prefix).len(),
+            0,
+            "quoted summary/prose and non-System messages must not count as persisted notices"
+        );
+
+        session
+            .push_message(text_message(MessageRole::System, &wrapped_notice))
+            .expect("push wrapped system notice");
+        let after_wrapped = persisted_system_block_texts(&session, prefix);
+        assert_eq!(
+            after_wrapped.len(),
+            1,
+            "wrapped System notice must count as 1: {after_wrapped:?}"
+        );
+        assert_eq!(after_wrapped[0], wrapped_notice);
+
+        session
+            .push_message(text_message(MessageRole::System, &bare_notice))
+            .expect("push bare system notice");
+        let after_bare = persisted_system_block_texts(&session, prefix);
+        assert_eq!(
+            after_bare.len(),
+            2,
+            "adding a bare-start System notice must count as 2 to detect duplicates: {after_bare:?}"
+        );
+        assert_eq!(after_bare[0], wrapped_notice);
+        assert_eq!(after_bare[1], bare_notice);
+    }
+
+    #[test]
+    fn real_compaction_separates_summary_quote_from_repersisted_notice() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _todo = TodoStoreGuard::absent_in(dir.path());
+        let config = CompactionConfig {
+            preserve_recent_messages: 2,
+            max_estimated_tokens: 1,
+            summary_shape: SummaryShape::ContinueLive,
+        };
+
+        let mut runtime = seed_compaction_runtime(
+            dir.path(),
+            vec!["src/alpha.rs".to_string()],
+            vec![HeadTransition {
+                old: Some("a".repeat(40)),
+                new: "b".repeat(40),
+                subject: "bbbbbbbb feat: initial".to_string(),
+            }],
+        );
+        let first_compact = compact_session(&runtime.session, config);
+        assert!(first_compact.removed_message_count > 0);
+        runtime.apply_manual_compaction(first_compact);
+        push_exchange_and_build(&mut runtime, "initial");
+        for round in 0..3 {
+            push_exchange_and_build(&mut runtime, &format!("pad-{round}"));
+        }
+
+        let evict_compact = compact_session(&runtime.session, config);
+        assert!(evict_compact.removed_message_count > 0);
+        runtime.apply_manual_compaction(evict_compact);
+
+        assert_eq!(persisted_system_messages(&runtime.session), 1);
+        assert_eq!(
+            raw_system_contains_count(&runtime.session, EDITED_FILES_REMINDER_PREFIX),
+            1,
+            "compaction summary must quote the evicted edited_files prefix"
+        );
+        assert_eq!(
+            raw_system_contains_count(&runtime.session, HISTORY_ATTRIBUTION_REMINDER_PREFIX),
+            1,
+            "compaction summary must quote the evicted history_attribution prefix"
+        );
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, EDITED_FILES_REMINDER_PREFIX).len(),
+            0,
+            "summary quote alone must not count as a persisted edited_files notice"
+        );
+        assert_eq!(
+            persisted_system_block_texts(&runtime.session, HISTORY_ATTRIBUTION_REMINDER_PREFIX)
+                .len(),
+            0,
+            "summary quote alone must not count as a persisted history_attribution notice"
+        );
+
+        push_exchange_and_build(&mut runtime, "after-evict");
+        assert_eq!(
+            raw_system_contains_count(&runtime.session, EDITED_FILES_REMINDER_PREFIX),
+            2,
+            "both summary quote and re-persisted edited_files notice must coexist"
+        );
+        assert_eq!(
+            raw_system_contains_count(&runtime.session, HISTORY_ATTRIBUTION_REMINDER_PREFIX),
+            2,
+            "both summary quote and re-persisted history_attribution notice must coexist"
+        );
+        let edited = persisted_system_block_texts(&runtime.session, EDITED_FILES_REMINDER_PREFIX);
+        assert_eq!(edited.len(), 1, "only the genuine edited_files notice may count: {edited:?}");
+        assert!(edited[0].starts_with(crate::session::REMINDER_TAG_OPEN));
+        let history =
+            persisted_system_block_texts(&runtime.session, HISTORY_ATTRIBUTION_REMINDER_PREFIX);
+        assert_eq!(
+            history.len(),
+            1,
+            "only the genuine history_attribution notice may count: {history:?}"
+        );
+        assert!(history[0].starts_with(crate::session::REMINDER_TAG_OPEN));
     }
 }
