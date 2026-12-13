@@ -56569,6 +56569,7 @@ const closeAsked = await page.evaluate(async () => {
   const seen = {};
   const tick = () => new Promise((done) => setTimeout(done, 40));
   const held = {
+    leave_shown: window.__ANSWER__.leave_shown,
     leave_when_idle: window.__ANSWER__.leave_when_idle,
     leave_now: window.__ANSWER__.leave_now,
     leave_cancel: window.__ANSWER__.leave_cancel,
@@ -56585,8 +56586,16 @@ const closeAsked = await page.evaluate(async () => {
     for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
   };
   const called = (kind) => calls.some(([seenKind, args]) => seenKind === kind && args?.road === "close" && args.closeId === census.closeId);
+  const waitShown = async () => {
+    for (let n = 0; n < 25 && !called("shown"); n += 1) await tick();
+    return called("shown");
+  };
   try {
     for (const note of document.querySelectorAll(".toast")) note.remove();
+    window.__ANSWER__.leave_shown = (args) => {
+      calls.push(["shown", { road: "close", ...args }]);
+      return true;
+    };
     window.__ANSWER__.leave_when_idle = (args) => {
       calls.push(["arm", args]);
       return { road: args.road, running: 1, unknown: 0, waitedMin: 0, waitMin: 10 };
@@ -56600,7 +56609,7 @@ const closeAsked = await page.evaluate(async () => {
     seen.restartLineBefore = standing().length === 1;
     fire("exit:ask", census);
     fire("exit:ask", census);
-    await tick();
+    seen.ack = await waitShown() && calls.length === 1;
     seen.restartLineGone = standing().length === 0;
     seen.asked = shown();
     seen.title = document.getElementById("ask-title").textContent
@@ -56635,8 +56644,8 @@ const closeAsked = await page.evaluate(async () => {
     seen.cancelledWait = calls.some(([kind]) => kind === "cancel") && standing().length === 0;
     // ③ 「지금 종료」 goes now.
     census.closeId += 1;
-    fire("exit:ask", census);
-    await tick();
+    fire("exit:overdue", census);
+    seen.overdue = await waitShown();
     document.getElementById("ask-no").click();
     await tick();
     seen.now = called("now");
@@ -56644,10 +56653,53 @@ const closeAsked = await page.evaluate(async () => {
     calls.length = 0;
     census.closeId += 1;
     fire("exit:ask", census);
-    await tick();
+    await waitShown();
     document.getElementById("ask-cancel").click();
     await tick();
     seen.stayed = !shown() && called("cancel") && !called("now");
+    // A different visible question cannot acknowledge a queued close. The
+    // native fallback withdraws only that close, even on a late delivery.
+    calls.length = 0;
+    const unrelated = askConfirm({ title: "Other", body: "Other", confirm: "Yes", deny: "No" });
+    census.closeId += 1;
+    fire("exit:ask", census);
+    await tick();
+    fire("exit:withdraw-close", census.closeId);
+    fire("exit:ask", census);
+    seen.queued = shown() && document.getElementById("ask-title").textContent === "Other";
+    document.getElementById("ask-cancel").click();
+    await unrelated;
+    await tick();
+    seen.queued = seen.queued && !shown() && !calls.length;
+    // The popup can also be active but not yet visible.
+    const scrim = document.getElementById("ask-scrim");
+    const visibility = scrim.style.visibility;
+    scrim.style.visibility = "hidden";
+    census.closeId += 1;
+    fire("exit:ask", census);
+    await tick();
+    seen.hidden = shown() && !calls.length;
+    scrim.style.visibility = visibility;
+    seen.hidden = seen.hidden && await waitShown();
+    document.getElementById("ask-cancel").click();
+    await tick();
+    calls.length = 0;
+    census.closeId += 1;
+    window.__ANSWER__.leave_shown = (args) => {
+      calls.push(["shown", { road: "close", ...args }]);
+      return false;
+    };
+    fire("exit:ask", census);
+    await waitShown();
+    seen.rejected = !shown() && called("shown") && calls.length === 1;
+    const notice = { road: "restart", requestId: 6, seconds: 10, held: false };
+    const notices = () => document.querySelectorAll('.toast[data-notice="exit-notice"]:not(.is-closing)').length;
+    fire("exit:notice", notice);
+    seen.retracted = notices() === 1;
+    fire("exit:withdraw-notice", notice.requestId);
+    fire("exit:notice", notice);
+    await tick();
+    seen.retracted = seen.retracted && notices() === 0;
     const KEYS = ["exit.closeTitle", "exit.closeNote", "exit.whenIdleClose", "exit.nowClose", "exit.waitingClose"];
     seen.catalogued = ["en", "ja", "zh", "es"].every((code) => KEYS.every((key) => typeof CATALOG[code]?.[key] === "string"));
   } catch (error) {
@@ -56673,6 +56725,12 @@ ok(
     closeAsked.restartLineBefore &&
     closeAsked.restartLineGone &&
     closeAsked.asked &&
+    closeAsked.ack &&
+    closeAsked.overdue &&
+    closeAsked.queued &&
+    closeAsked.hidden &&
+    closeAsked.rejected &&
+    closeAsked.retracted &&
     closeAsked.title &&
     closeAsked.census &&
     closeAsked.patience &&

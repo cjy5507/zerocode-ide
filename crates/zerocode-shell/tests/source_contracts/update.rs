@@ -489,6 +489,7 @@ fn the_way_out_waits_on_the_beat_and_goes_by_the_one_restart_road() {
     let main = strip_rust_comments(include_str!("../../src/main.rs"));
     for command in [
         "busy_census",
+        "cmd::appearance::leave_shown",
         "leave_when_idle",
         "leave_now",
         "leave_cancel",
@@ -532,6 +533,9 @@ fn closing_the_window_asks_the_one_census_first() {
     for needle in [
         "take_census(&self.0).busy()",
         "\"exit:ask\"",
+        "\"exit:overdue\"",
+        "exit_runtime::confirm_native(close_id,",
+        "crate::macos_close::confirm(locale)",
         "LeaveCensus::of(exit_runtime::Asking::Close, busy)",
         "leave(&handle, exit_runtime::Asking::Close)",
     ] {
@@ -542,6 +546,10 @@ fn closing_the_window_asks_the_one_census_first() {
     }
     let window = window_source();
     let heard = block_after(window, "listen(\"exit:ask\"");
+    assert!(
+        block_after(backend, "pub(crate) fn beat_leaving(").contains("exit_runtime::ask_overdue(")
+    );
+    assert!(block_after(window, "function watchClosePrompt(").contains("invoke(\"leave_shown\""));
     assert!(
         heard.contains("askLeaving(census"),
         "the window's close is asked some other way:\n{heard}"

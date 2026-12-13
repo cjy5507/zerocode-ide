@@ -212,6 +212,40 @@ function leavingWords(census) {
 // A retry may re-send the same question after a page reload missed it.
 // Never queue two dialogs for that request in the same page.
 let lastCloseId = null;
+let closePrompt = null;
+
+function withdrawClose(closeId) {
+  if (!Number.isSafeInteger(closeId)) return;
+  lastCloseId = Math.max(lastCloseId ?? 0, closeId);
+  if (!closePrompt || closePrompt.closeId > closeId) return;
+  const matches = (ask) => ask?.spec === closePrompt.spec;
+  const ask = matches(activeAsk) ? activeAsk : askQueue.find(matches);
+  closePrompt = null;
+  if (ask) {
+    settleAsk(ask);
+    ask.settle(null);
+  }
+}
+
+listen("exit:withdraw-close", (event) => withdrawClose(event?.payload));
+
+// askConfirm may be queued behind an unrelated question. Only acknowledge
+// our own painted dialog, not a queued ask or an obscured/hidden window.
+function watchClosePrompt(prompt) {
+  if (closePrompt !== prompt) return;
+  const button = el("ask-no");
+  const box = button.getBoundingClientRect();
+  if (activeAsk?.spec !== prompt.spec || document.hidden || !box.width || !box.height ||
+      button.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false ||
+      !button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))) {
+    requestAnimationFrame(() => watchClosePrompt(prompt));
+    return;
+  }
+  prompt.shown = invoke("leave_shown", { closeId: prompt.closeId }).catch(() => false);
+  prompt.shown.then((accepted) => {
+    if (!accepted) withdrawClose(prompt.closeId);
+  });
+}
 
 /* The question itself — asked by a restart door, by the window's close
  * (`exit:ask`), and again when a wait ran out: the census's words (or that
@@ -222,8 +256,10 @@ async function askLeaving(census, lead, started = "none") {
   const road = census.road;
   const door = census.door ?? null;
   const closeId = census.closeId ?? null;
-  if (closeId !== null) {
+  if (road === "close") {
+    if (!Number.isSafeInteger(closeId)) return;
     if (lastCloseId !== null && closeId <= lastCloseId) return;
+    if (closePrompt) withdrawClose(closePrompt.closeId);
     lastCloseId = closeId;
   }
   try {
@@ -233,15 +269,28 @@ async function askLeaving(census, lead, started = "none") {
     }
     const said = busyWords(census.busy) || t("exit.unread", "도는 일을 읽지 못했습니다");
     const words = leavingWords(census);
-    const answer = await askConfirm({
+    const spec = {
       title: words.title,
       body: lead ? `${lead} ${said}` : said,
       note: words.note,
       confirm: words.confirm,
       deny: words.deny,
-    });
+    };
+    const pending = askConfirm(spec);
+    if (road === "close") {
+      const prompt = { closeId, spec, shown: null };
+      closePrompt = prompt;
+      requestAnimationFrame(() => watchClosePrompt(prompt));
+    }
+    const answer = await pending;
     // The hand that answered, just after its own press (t-67936).
     const by = handSaid();
+    if (road === "close") {
+      if (closePrompt?.spec !== spec) return;
+      const shown = closePrompt.shown;
+      closePrompt = null;
+      if (!(await shown)) return;
+    }
     if (answer === true) {
       standExitWait(await invoke("leave_when_idle", { road, door, by, closeId }, { hand: flowHand(started) }));
     } else if (answer === false) {
@@ -250,8 +299,7 @@ async function askLeaving(census, lead, started = "none") {
       await invoke("leave_cancel", { closeId });
     }
   } catch (error) {
-    if (lastCloseId === closeId) lastCloseId = null;
-    if (road === "close") invoke("leave_cancel", { closeId }).catch(() => {});
+    if (road === "close") withdrawClose(closeId);
     showError(error);
   }
 }
@@ -312,6 +360,7 @@ listen("exit:waiting", (event) => standExitWait(event?.payload));
  * person's keys while the line stands (`leave_hold`) and keeps no clock. */
 const EXIT_NOTICE_MARK = "exit-notice";
 let exitNoticeToast = null;
+let withdrawnNotice = -1;
 /* Whether a key has been reported since the beat last said the line — one
  * report a line is all the backend's hold needs. */
 let exitNoticeKeyed = false;
@@ -341,6 +390,7 @@ function exitNoticeWords(line) {
  * notice holds it too. A road that went at once (`null`) stands nothing. */
 function standExitNotice(line) {
   if (!line || typeof line !== "object") return;
+  if (line.requestId <= withdrawnNotice) return;
   dropExitWait();
   const words = exitNoticeWords(line);
   const node = exitNoticeToast?.isConnected ? exitNoticeToast.querySelector(".toast-text") : null;
@@ -353,6 +403,7 @@ function standExitNotice(line) {
     });
     if (exitNoticeToast) exitNoticeToast.dataset.notice = EXIT_NOTICE_MARK;
   }
+  if (exitNoticeToast) exitNoticeToast.dataset.requestId = line.requestId;
   exitNoticeKeyed = false;
   holdExitNotice(performance.now() - handKeyedAt);
 }
@@ -376,6 +427,11 @@ function cancelExitNotice() {
 }
 
 listen("exit:notice", (event) => standExitNotice(event?.payload));
+listen("exit:withdraw-notice", (event) => {
+  // A delayed beat or leave_now reply must not put the old countdown back.
+  withdrawnNotice = Math.max(withdrawnNotice, event.payload);
+  if (Number(exitNoticeToast?.dataset.requestId) <= withdrawnNotice) dropExitNotice();
+});
 
 /* A key the person presses while the notice stands holds it — anywhere in
  * the window: a pane, a field, a conversation's composer. */

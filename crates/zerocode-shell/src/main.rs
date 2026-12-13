@@ -165,6 +165,8 @@ mod library_runtime;
 mod live_account_switch;
 mod low_memory;
 #[cfg(target_os = "macos")]
+mod macos_close;
+#[cfg(target_os = "macos")]
 mod macos_quit;
 mod model_connection_checks;
 #[path = "model_connections.rs"]
@@ -3591,6 +3593,7 @@ fn main() -> ExitCode {
             set_terminal_opacity,
             set_window_blur,
             busy_census,
+            cmd::appearance::leave_shown,
             leave_when_idle,
             leave_now,
             leave_cancel,
