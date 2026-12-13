@@ -231,6 +231,22 @@ fn read_snapshot(
 #[cfg(unix)]
 mod unix;
 
+#[cfg(all(test, unix))]
+pub(super) fn decode_with_gaps(reads: &[&[u8]]) -> Vec<Event> {
+    let mut decoder = unix::Decoder::default();
+    let mut events = Vec::new();
+    for bytes in reads {
+        decoder.feed(bytes, false, &mut |event| {
+            events.push(event);
+            Ok(())
+        }).expect("decode terminal read");
+        if let Some(deadline) = decoder.deadline() {
+            events.extend(decoder.expire(deadline));
+        }
+    }
+    events
+}
+
 // A shortcut or a key held across two prompts is not a new decision.
 pub(crate) fn is_plain_press(key: crossterm::event::KeyEvent) -> bool {
     key.kind == crossterm::event::KeyEventKind::Press && key.modifiers.is_empty()

@@ -16672,6 +16672,76 @@ mod tests {
         ]
     }
 
+    #[cfg(unix)]
+    fn send_terminal_reads(ui: &mut super::Ui, reads: &[&[u8]]) {
+        let mut exit_after = false;
+        for event in crate::tui::input::decode_with_gaps(reads) {
+            let _ = ui.turn_event(&event, &NoopTurnControl, &mut exit_after, None);
+            assert!(!exit_after, "{event:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_turn_input_only_the_fresh_denial_answers_permission() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for tail in [b"11\x07".as_slice(), b"11\x1b\\"] {
+            let mut ui = marks_turn();
+            let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_raw", "bash");
+            arrive(&mut ui, prompt);
+            send_terminal_reads(&mut ui, &[b"\x1b]11;rgb:00/00/", tail]);
+            assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
+            send_terminal_reads(&mut ui, &[b"\x1b[38:49;2u\x1b[13;1:2u", b"\x1b[200~1\r\x1b[201~"]);
+            assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
+            send_terminal_reads(&mut ui, &[b"2"]);
+            assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+            assert!(ui.parked.is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_turn_input_only_the_fresh_choice_moves_the_question() {
+        use runtime::message_stream::{QuestionMove, QuestionOption};
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let mut ui = marks_turn();
+        let questions = ["Which store?", "Which checks?"];
+        let (prompt, mut answer, mut moved) = step_prompt(
+            &BlockIdGen::default(), 0, unanswered(&questions), questions[0],
+            vec![QuestionOption::plain("Redis"), QuestionOption::plain("Memory")], false,
+        );
+        arrive(&mut ui, prompt);
+        send_terminal_reads(&mut ui, &[b"\x1b]11;rgb:00/00/", b"11\x07", b"\x1b[38:49;2u\x1b[13;1:2u"]);
+        assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(moved.try_recv(), Err(TryRecvError::Empty));
+        send_terminal_reads(&mut ui, &[b"2"]);
+        assert_eq!(moved.try_recv(), Ok(QuestionMove {
+            answer: Some(vec!["Memory".to_string()]), draft: String::new(), to: Some(1),
+        }));
+        assert!(answer.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_turn_input_only_one_shift_tab_press_changes_live_access() {
+        let (mut ui, live) = workspace_write_ui_with_cell();
+        let initial = ui.permission_mode;
+        let next = ui.next_permission_mode();
+        let queued = ui.deferred.len();
+        for bytes in [b"\x1b[9;2:2u".as_slice(), b"\x1b[9;2:3u", b"\x1b[9;4u", b"\x1b[9;6u"] {
+            send_terminal_reads(&mut ui, &[bytes]);
+            assert_eq!(*live.lock().unwrap(), Some(initial));
+            assert_eq!(ui.deferred.len(), queued);
+        }
+        send_terminal_reads(&mut ui, &[b"\x1b[9;2u\x1b[9;2:2u\x1b[9;2:3u"]);
+        assert_ne!(next, initial);
+        assert_eq!(*live.lock().unwrap(), Some(next));
+        assert_eq!(ui.deferred.len(), queued + 1);
+    }
+
     #[test]
     fn permission_dialog_and_mode_picker_require_a_plain_press() {
         use crossterm::event::KeyCode;

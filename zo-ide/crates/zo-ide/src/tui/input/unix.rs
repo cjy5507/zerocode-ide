@@ -18,6 +18,8 @@ pub(super) struct Decoder {
     pending: Vec<u8>,
     pasting: bool,
     stopped_key: bool,
+    late_opener: usize,
+    late_palette: Vec<u8>,
     deadline: Option<Instant>,
     pub(super) cursor_row: Option<u16>,
     pub(super) palette: Option<Vec<u8>>,
@@ -32,6 +34,9 @@ impl Decoder {
     pub(super) fn stop(&mut self) {
         self.stopped_key = !self.pasting && self.pending.starts_with(b"\x1b")
             && !self.pending.starts_with(b"\x1b]");
+        if self.stopped_key && self.deadline.is_none() {
+            self.deadline = Some(Instant::now() + ESC_DELAY);
+        }
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
@@ -43,14 +48,60 @@ impl Decoder {
             return None;
         }
         let escape = self.pending == b"\x1b" && !self.stopped_key;
+        if self.pending.starts_with(b"\x1b]") {
+            // A quiet tty is not an OSC terminator. Its tail may start with
+            // a digit that would answer the next permission prompt.
+            self.late_palette = std::mem::take(&mut self.pending);
+        } else if self.stopped_key && PASTE_START.starts_with(&self.pending) {
+            self.late_opener = self.pending.len();
+        }
         self.reset();
         escape.then(|| Event::Key(KeyCode::Esc.into()))
+    }
+
+    // After Stop a partial opener may still introduce a paste or a colour
+    // reply, but must never turn an independent key into an Alt chord.
+    fn resume_opener(&mut self, byte: u8) -> bool {
+        let n = self.late_opener;
+        if n == 0 {
+            return false;
+        }
+        self.late_opener = 0;
+        if n == 1 && byte == b']' {
+            self.pending.extend_from_slice(b"\x1b]");
+        } else if byte != PASTE_START[n] {
+            return false;
+        } else if n + 1 == PASTE_START.len() {
+            self.pasting = true;
+        } else {
+            self.late_opener = n + 1;
+        }
+        true
     }
 
     fn reset(&mut self) {
         self.pending.clear();
         self.stopped_key = false;
         self.deadline = None;
+    }
+
+    fn resume_palette(&mut self, bytes: &[u8]) {
+        if self.late_palette.is_empty() {
+            return;
+        }
+        let reply = std::mem::take(&mut self.late_palette);
+        // A colour component has at most four hex digits. If this read
+        // already rules it out, keep the user's letters from the first one.
+        if bytes[0].is_ascii_alphabetic() {
+            if let Some(rgb) = reply.splitn(2, |&b| b == b':').nth(1) {
+                let component = rgb.rsplit(|&b| b == b'/').next().unwrap_or_default();
+                let letters = bytes.iter().take_while(|b| b.is_ascii_hexdigit()).take(5).count();
+                if component.len() + letters > 4 {
+                    return;
+                }
+            }
+        }
+        self.pending = reply;
     }
 
     // The probe deadline stops colour collection, not recognition of a reply.
@@ -98,12 +149,16 @@ impl Decoder {
         if bytes.is_empty() {
             return Ok(());
         }
-        if self.deadline.take().is_some_and(|at| Instant::now() >= at)
-            && (self.stopped_key || self.pending.starts_with(b"\x1b]")) {
-            self.reset();
+        if self.stopped_key || self.pending.starts_with(b"\x1b]") {
+            self.expire(Instant::now());
         }
+        self.resume_palette(bytes);
+        self.deadline = None;
         for &byte in bytes {
             if !self.pasting {
+                if self.resume_opener(byte) {
+                    continue;
+                }
                 if self.pending.starts_with(b"\x1b]") {
                     self.stopped_key = false;
                     if self.consume_palette_byte(byte) {
@@ -178,8 +233,9 @@ impl Decoder {
         }
         if !more && !self.pasting {
             self.deadline = match self.pending.as_slice() {
-                b"\x1b" => Some(Instant::now() + ESC_DELAY),
                 [0x1b, b']', ..] => Some(Instant::now() + REPLY_GAP),
+                b"\x1b" => Some(Instant::now() + ESC_DELAY),
+                _ if self.stopped_key => Some(Instant::now() + ESC_DELAY),
                 _ => None,
             };
         }
@@ -187,6 +243,11 @@ impl Decoder {
     }
 
     fn recover_interrupted_input(&mut self, byte: u8) {
+        // Stop owns the Esc, not an Alt modifier on the next character.
+        if self.stopped_key && self.pending == b"\x1b" && !matches!(byte, b'[' | b']' | b'O') {
+            self.reset();
+            return;
+        }
         let data = self.pending.strip_prefix(b"\x1b").unwrap_or(&self.pending);
         // A new lead byte cannot complete a truncated scalar. X10 mouse
         // coordinates, unlike CSI parameters, are arbitrary bytes.
@@ -306,7 +367,6 @@ fn encoded_key(first: &str, modifiers: &mut KeyModifiers, state: &mut KeyEventSt
     let point = fields.next()?.parse::<u32>().ok()?;
     if modifiers.contains(KeyModifiers::SHIFT) {
         if let Some(shifted) = fields.next().and_then(|s| s.parse().ok()).and_then(char::from_u32) {
-            modifiers.remove(KeyModifiers::SHIFT);
             return Some(KeyCode::Char(shifted));
         }
     }
@@ -440,6 +500,98 @@ mod tests {
             let mut events = Vec::new();
             decoder.feed(b"\r", false, &mut |event| { events.push(event); Ok(()) }).unwrap();
             assert_eq!(events, [Event::Key(KeyCode::Enter.into())]);
+        }
+    }
+
+    #[test]
+    fn late_colour_tail_cannot_answer_a_prompt() {
+        for end in [b"11\x07".as_slice(), b"11\x1b\\"] {
+            let mut decoder = Decoder::default();
+            let mut events = Vec::new();
+            decoder.feed(b"\x1b]11;rgb:00/00/", false, &mut |_| panic!("early key")).unwrap();
+            if let Some(at) = decoder.deadline() {
+                assert_eq!(decoder.expire(at), None);
+            }
+            for byte in end.iter().chain(b"3") {
+                decoder.feed(&[*byte], false, &mut |event| { events.push(event); Ok(()) }).unwrap();
+            }
+            assert_eq!(events, [Event::Key(KeyCode::Char('3').into())]);
+        }
+    }
+
+    #[test]
+    fn delayed_colour_digits_stay_in_the_reply_across_every_gap() {
+        for reply in [b"\x1b]10;rgb:11/22/33\x07".as_slice(), b"\x1b]4;1;rgb:abcd/a111/21ff\x1b\\"] {
+            for stopped in [false, true] {
+                let mut decoder = Decoder::default();
+                let mut events = Vec::new();
+                for (index, byte) in reply.iter().chain(b"3").enumerate() {
+                    decoder.feed(&[*byte], false, &mut |event| { events.push(event); Ok(()) }).unwrap();
+                    if index == 0 {
+                        if !stopped {
+                            continue;
+                        }
+                        decoder.stop();
+                    }
+                    if let Some(at) = decoder.deadline() {
+                        assert_eq!(decoder.expire(at), None);
+                    }
+                    if index < reply.len() {
+                        assert!(!events.iter().any(|event| matches!(event, Event::Key(key) if matches!(key.code, KeyCode::Char('0'..='9') | KeyCode::Enter))), "byte {index}, {events:?}");
+                    }
+                }
+                assert_eq!(events.last(), Some(&Event::Key(KeyCode::Char('3').into())));
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_escape_does_not_modify_the_next_independent_key() {
+        for key in ["\r", "1", "한", "\u{3}"] {
+            let mut decoder = Decoder::default();
+            decoder.feed(b"\x1b", false, &mut |_| panic!("early key")).unwrap();
+            decoder.stop();
+            let mut events = Vec::new();
+            decoder.feed(key.as_bytes(), false, &mut |event| { events.push(event); Ok(()) }).unwrap();
+            assert_eq!(events, decode_split(key.as_bytes(), 0), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn stopped_paste_start_survives_expiry_without_exposing_enter() {
+        for split in 1..PASTE_START.len() {
+            let mut decoder = Decoder::default();
+            decoder.feed(&PASTE_START[..split], false, &mut |_| panic!("early key")).unwrap();
+            decoder.stop();
+            if let Some(at) = decoder.deadline() {
+                assert_eq!(decoder.expire(at), None);
+            }
+            let mut events = Vec::new();
+            for byte in PASTE_START[split..].iter().chain(b"1\r\x1b[201~3") {
+                decoder.feed(&[*byte], false, &mut |event| { events.push(event); Ok(()) }).unwrap();
+            }
+            assert_eq!(events, [Event::Paste("1\r".into()), Event::Key(KeyCode::Char('3').into())], "{split}");
+        }
+    }
+
+    #[test]
+    fn abandoned_stopped_csi_releases_a_new_digit_after_expiry() {
+        let mut decoder = Decoder::default();
+        decoder.feed(b"\x1b[4", false, &mut |_| panic!("early key")).unwrap();
+        decoder.stop();
+        if let Some(at) = decoder.deadline() {
+            assert_eq!(decoder.expire(at), None);
+        }
+        let mut events = Vec::new();
+        decoder.feed(b"1", false, &mut |event| { events.push(event); Ok(()) }).unwrap();
+        assert_eq!(events, [Event::Key(KeyCode::Char('1').into())]);
+    }
+
+    #[test]
+    fn shifted_alternate_glyph_retains_its_modifiers() {
+        for split in 0..=10 {
+            let keys = decode_split(b"\x1b[38:49;2u", split);
+            assert_eq!(keys, [Event::Key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::SHIFT))]);
         }
     }
 
