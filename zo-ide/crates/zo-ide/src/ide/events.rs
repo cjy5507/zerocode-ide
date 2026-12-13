@@ -1511,9 +1511,10 @@ mod tests {
             let turn = events.begin_turn();
             let mut expected = Vec::new();
             for text in ["first", "mail", "last"] {
-                let mut params = json!({"text": text, "turn_id": turn});
+                let mut params = json!({"text": text});
                 if text == "mail" {
                     params["kind"] = json!("notice");
+                    params["turn_id"] = json!(turn);
                     expected.push(Command::Notice { text: text.into() });
                 } else if keep {
                     expected.push(Command::Steer { text: text.into() });
@@ -1530,6 +1531,45 @@ mod tests {
             assert_eq!(events.take_incoming(), expected, "{teammate} {outcome:?} {stop}");
             events.end_turn(next, Completed, None);
             assert!(events.take_incoming().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn d6_completion_a_named_steer_expires_on_its_own_connection() {
+        use channel::wire::{method, CODE_STEER_DENIED};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for (teammate, stop) in [(false, false), (true, false), (true, true)] {
+            let events = open_channel().await;
+            events.set_idle_steer(teammate);
+            let turn = events.begin_turn();
+            let stream = tokio::net::TcpStream::connect(events.local_addr()).await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let steer = json!({"jsonrpc":"2.0", "id":1, "method":method::STEER,
+                "params":{"text":"only now", "turn_id":turn}});
+            // A second request proves the steer has reached the queue without
+            // relying on a delay or waiting for the turn to finish first.
+            let barrier = json!({"jsonrpc":"2.0", "id":2,
+                "method":if stop { method::CANCEL_TURN } else { method::INFO }, "params":{}});
+            write.write_all(format!("{steer}\n{barrier}\n").as_bytes()).await.unwrap();
+            let read_reply = |line: &str| serde_json::from_str::<serde_json::Value>(line).unwrap();
+            let deadline = std::time::Duration::from_secs(5);
+            let first = tokio::time::timeout(deadline, lines.next_line()).await.unwrap().unwrap().unwrap();
+            let reply = read_reply(&first);
+            assert_eq!(reply["id"], 2, "{reply}");
+            assert!(reply.get("error").is_none(), "{reply}");
+            if stop {
+                assert_eq!(reply["result"]["cancelled"], true);
+            }
+            events.end_turn(turn, TurnOutcome::Completed, None);
+            let next = events.begin_turn();
+            assert!(events.take_incoming().is_empty());
+            let last = tokio::time::timeout(deadline, lines.next_line()).await.unwrap().unwrap().unwrap();
+            let expired = read_reply(&last);
+            assert_eq!(expired["id"], 1);
+            assert_eq!(expired["error"]["code"], CODE_STEER_DENIED, "{expired}");
+            events.end_turn(next, TurnOutcome::Completed, None);
         }
     }
 
