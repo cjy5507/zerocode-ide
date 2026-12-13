@@ -290,7 +290,7 @@ impl Decoder {
             if self.consume_payload(byte, publish)? {
                 continue;
             }
-            if std::mem::take(&mut self.expired_escape) && matches!(byte, b'[' | b']' | b'O') {
+            if std::mem::take(&mut self.expired_escape) && matches!(byte, b'[' | b']') {
                 self.pending.push(0x1b);
                 self.protected = Some(1);
             }
@@ -944,6 +944,117 @@ mod tests {
                         vec![enter.clone()]
                     };
                     assert_eq!(events, expected, "{prefix:?} {expire} {tail:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expired_escape_does_not_swallow_following_o_keys() {
+        for (tail, expected) in [
+            (b"OK".as_slice(), vec![
+                InputEvent::fresh(Event::Key(KeyCode::Char('O').into())),
+                InputEvent::fresh(Event::Key(KeyCode::Char('K').into())),
+            ]),
+            (b"O2\r", vec![
+                InputEvent::fresh(Event::Key(KeyCode::Char('O').into())),
+                InputEvent::fresh(Event::Key(KeyCode::Char('2').into())),
+                InputEvent::fresh(Event::Key(KeyCode::Enter.into())),
+            ]),
+        ] {
+            let mut decoder = Decoder::default();
+            decoder.feed(b"\x1b", false, &mut |_| panic!("early key")).unwrap();
+            assert_eq!(
+                decoder.expire(decoder.deadline().unwrap()),
+                Some(InputEvent::fresh(Event::Key(KeyCode::Esc.into()))),
+            );
+            let mut events = Vec::new();
+            decoder.feed(tail, false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+            assert_eq!(events, expected, "{tail:?}");
+        }
+    }
+
+    fn named_fresh_key_exception(prefix: &[u8], state: &str, tail: &[u8], first_events: &[InputEvent]) -> Option<&'static str> {
+        if prefix == b"\x1bO" && state != "esc_expired" {
+            // Matches 1.1.211: raw/stopped/expired ESC O consumes one byte before CR.
+            return Some("ss3_matches_1_1_211");
+        }
+        if prefix == b"\x1bO" && state == "esc_expired" && !first_events.is_empty() {
+            // After an expired lone ESC, O is plain text (not re-attached as SS3), matching 1.1.211.
+            return Some("expired_escape_o_is_plain_text");
+        }
+        let starts_digit = tail.first().copied().is_some_and(|b| matches!(b, b'1'..=b'3'));
+        let cannot_continue_osc = (matches!(prefix, b"\x1b]" | b"\x1b]1") && matches!(tail.first(), Some(b'2' | b'3')))
+            || (matches!(prefix, b"\x1b]10" | b"\x1b]11" | b"\x1b]4") && starts_digit);
+        if cannot_continue_osc {
+            // Byte cannot continue any OSC 10;/11;/4;...; reply zo queries, so it must be a fresh user key.
+            return Some("cannot_continue_any_queried_colour_reply");
+        }
+        let full_rgb = prefix.starts_with(b"\x1b]")
+            && prefix.contains(&b':')
+            && prefix.rsplit(|&b| matches!(b, b':' | b'/')).next().is_some_and(|c| c.len() == 4);
+        if full_rgb && starts_digit && (state != "raw" || (tail.len() == 2 && first_events.iter().all(|e| e.ambiguous) && !first_events.is_empty())) {
+            // 5th hex digit after a full 4-digit RGB channel cannot belong to the channel (raw emits ambiguous digit first, clearing prompt defaults).
+            return Some("fifth_hex_digit_after_full_colour_component");
+        }
+        None
+    }
+
+    #[test]
+    fn truncated_control_sequences_never_emit_unexpected_fresh_approval_keys() {
+        let mut prefixes: Vec<Vec<u8>> = Vec::new();
+        for seq in [
+            b"\x1b[12;34R".as_slice(),
+            b"\x1b]10;rgb:1234/5678/9abc\x07",
+            b"\x1b]11;rgb:1234/5678/9abc\x07",
+            b"\x1b]4;1;rgb:1234/5678/9abc\x07",
+            b"\x1bO",
+            b"\x1b[[",
+            b"\x1b[200~",
+        ] {
+            let end = if seq == b"\x1bO" || seq == b"\x1b[[" { seq.len() } else { seq.len() - 1 };
+            for len in 1..=end {
+                if !prefixes.iter().any(|p| p.as_slice() == &seq[..len]) {
+                    prefixes.push(seq[..len].to_vec());
+                }
+            }
+        }
+        for prefix in &prefixes {
+            for state in ["raw", "stop", "expire", "esc_expired"] {
+                if state == "esc_expired" && prefix.len() < 2 {
+                    continue;
+                }
+                for tail in [b"1".as_slice(), b"2", b"3", b"\r", b"1\r", b"2\r", b"3\r"] {
+                    let mut dec = Decoder::default();
+                    if state == "esc_expired" {
+                        dec.feed(b"\x1b", false, &mut |_| Ok(())).unwrap();
+                        let _ = dec.expire(dec.deadline().unwrap());
+                        dec.feed(&prefix[1..], false, &mut |_| Ok(())).unwrap();
+                    } else {
+                        dec.feed(prefix, false, &mut |_| Ok(())).unwrap();
+                        if state == "stop" {
+                            dec.stop();
+                        } else if state == "expire" {
+                            if let Some(at) = dec.deadline() {
+                                let _ = dec.expire(at);
+                            }
+                        }
+                    }
+                    let mut steps = Vec::new();
+                    for &byte in tail {
+                        let mut evs = Vec::new();
+                        dec.feed(&[byte], false, &mut |e| { evs.push(e); Ok(()) }).unwrap();
+                        steps.push(evs);
+                    }
+                    let is_fresh_enter = |evs: &[InputEvent]| evs.iter().any(|e| !e.ambiguous && matches!(e.event, Event::Key(k) if k.code == KeyCode::Enter));
+                    let is_fresh_key = |evs: &[InputEvent]| evs.iter().any(|e| !e.ambiguous && matches!(e.event, Event::Key(k) if k.code == KeyCode::Enter || matches!(k.code, KeyCode::Char('0'..='9'))));
+                    let exc = named_fresh_key_exception(prefix, state, tail, &steps[0]);
+                    if tail.len() == 2 && steps[0].is_empty() && is_fresh_enter(&steps[1]) {
+                        assert_eq!(exc, Some("ss3_matches_1_1_211"), "cond1: {prefix:?} {state} {tail:?} -> {steps:?}");
+                    }
+                    if prefix.len() > 1 && steps.iter().any(|evs| is_fresh_key(evs)) {
+                        assert!(exc.is_some(), "cond2: {prefix:?} {state} {tail:?} -> {steps:?}");
+                    }
                 }
             }
         }
