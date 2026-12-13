@@ -68,31 +68,37 @@ pub struct PasteAccumulator {
 impl PasteAccumulator {
     /// 개행이 벗겨진 줄 하나를 먹이고, 제출이 완성되면 돌려준다.
     pub fn push_line(&mut self, raw: &str) -> Option<String> {
-        if let Some(buffer) = self.open.as_mut() {
-            if let Some(end) = raw.find(PASTE_END) {
-                buffer.push('\n');
-                buffer.push_str(&raw[..end]);
-                buffer.push_str(&raw[end + PASTE_END.len()..]);
-                return self.open.take();
+        let (mut buffer, mut in_paste) = if let Some(mut open) = self.open.take() {
+            open.push('\n');
+            (open, true)
+        } else {
+            if !raw.contains(PASTE_START) {
+                return Some(raw.to_string());
             }
-            buffer.push('\n');
-            buffer.push_str(raw);
-            return None;
-        }
-        let Some(start) = raw.find(PASTE_START) else {
-            return Some(raw.to_string());
+            (String::new(), false)
         };
-        let mut text = String::new();
-        text.push_str(&raw[..start]);
-        let rest = &raw[start + PASTE_START.len()..];
-        if let Some(end) = rest.find(PASTE_END) {
-            text.push_str(&rest[..end]);
-            text.push_str(&rest[end + PASTE_END.len()..]);
-            return Some(text);
+
+        let mut rest = raw;
+        loop {
+            if in_paste {
+                let Some((inside, after)) = rest.split_once(PASTE_END) else {
+                    buffer.push_str(rest);
+                    self.open = Some(buffer);
+                    return None;
+                };
+                buffer.push_str(inside);
+                rest = after;
+                in_paste = false;
+            } else {
+                let Some((before, after)) = rest.split_once(PASTE_START) else {
+                    buffer.push_str(rest);
+                    return Some(buffer);
+                };
+                buffer.push_str(before);
+                rest = after;
+                in_paste = true;
+            }
         }
-        text.push_str(rest);
-        self.open = Some(text);
-        None
     }
 
     /// EOF 시 열린 봉투가 있으면 그대로 제출로 만든다.
@@ -901,5 +907,85 @@ mod tests {
         let tty = prepare_stdin_source(true, || unreachable!("TTY must not clone stdin"))
             .expect("TTY mode succeeds");
         assert!(matches!(tty, StdinSource::Tty));
+    }
+
+    #[test]
+    fn same_line_multiple_pastes_complete_and_unclosed_preserve_affixes() {
+        let mut acc = PasteAccumulator::default();
+        let completed = format!("pre{PASTE_START}A{PASTE_END}mid{PASTE_START}B{PASTE_END}post");
+        assert_eq!(acc.push_line(&completed), Some("preAmidBpost".to_string()));
+
+        let opened = format!(
+            "p0{PASTE_START}A{PASTE_END}m1{PASTE_START}B{PASTE_END}m2{PASTE_START}C"
+        );
+        assert_eq!(acc.push_line(&opened), None);
+        assert_eq!(acc.push_line("line2"), None);
+        assert_eq!(
+            acc.push_line(&format!("D{PASTE_END}s0")),
+            Some("p0Am1Bm2C\nline2\nDs0".to_string())
+        );
+        assert_eq!(acc.push_line("plain"), Some("plain".to_string()));
+    }
+
+    #[test]
+    fn multi_line_paste_close_followed_by_second_paste_on_same_line() {
+        let mut acc = PasteAccumulator::default();
+        assert_eq!(acc.push_line(&format!("pre{PASTE_START}one")), None);
+        assert_eq!(
+            acc.push_line(&format!(
+                "two{PASTE_END}mid{PASTE_START}three{PASTE_END}post"
+            )),
+            Some("preone\ntwomidthreepost".to_string())
+        );
+
+        assert_eq!(acc.push_line(&format!("head{PASTE_START}l1")), None);
+        assert_eq!(
+            acc.push_line(&format!("l2{PASTE_END}gap{PASTE_START}l3")),
+            None
+        );
+        assert_eq!(acc.push_line("l4"), None);
+        assert_eq!(
+            acc.push_line(&format!("l5{PASTE_END}tail")),
+            Some("headl1\nl2gapl3\nl4\nl5tail".to_string())
+        );
+    }
+
+    #[test]
+    fn pump_tty_and_pipe_handle_same_line_second_unclosed_paste_per_eof_policy() {
+        let same_line = format!("{PASTE_START}A{PASTE_END}{PASTE_START}B\no\n");
+
+        let mut eof_cursor = io::Cursor::new(same_line.as_bytes());
+        let (tx, rx) = mpsc::channel(8);
+        pump_tty_reader(&mut eof_cursor, &tx);
+        drop(tx);
+        assert_eq!(drain_non_exit_events(rx), vec![RecordedEvent::Eof]);
+
+        let mut error_reader = BufReader::new(FailAfterChunkReader {
+            chunk: Some(same_line.as_bytes().to_vec()),
+        });
+        let (tx, rx) = mpsc::channel(8);
+        pump_tty_reader(&mut error_reader, &tx);
+        drop(tx);
+        assert_eq!(drain_non_exit_events(rx), vec![RecordedEvent::Eof]);
+
+        let mut multiline_cursor = io::Cursor::new(
+            format!("{PASTE_START}L1\nL2{PASTE_END}{PASTE_START}L3\no\n").into_bytes(),
+        );
+        let (tx, rx) = mpsc::channel(8);
+        pump_tty_reader(&mut multiline_cursor, &tx);
+        drop(tx);
+        assert_eq!(drain_non_exit_events(rx), vec![RecordedEvent::Eof]);
+
+        let mut pipe_cursor = io::Cursor::new(same_line.into_bytes());
+        let (tx, rx) = mpsc::channel(8);
+        pump_unbuffered(&mut pipe_cursor, &tx);
+        drop(tx);
+        assert_eq!(
+            drain_non_exit_events(rx),
+            vec![
+                RecordedEvent::Submit("AB\no".to_string()),
+                RecordedEvent::Eof,
+            ]
+        );
     }
 }

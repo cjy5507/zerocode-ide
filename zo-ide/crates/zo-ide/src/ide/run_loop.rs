@@ -1443,12 +1443,13 @@ fn drain_ready_input_before_prompt<W: Write, H: TurnLoopHooks>(
     renderer: &mut Renderer<W>,
     hooks: &mut H,
 ) {
-    if state.pending.is_some() || !state.input_open {
+    if policy.unattended || state.pending.is_some() || !state.input_open {
         return;
     }
-    // Drain only what is already queued when a new prompt arrives (plus one
-    // probe for closure) so an earlier `/exit`, EOF, or ordinary steer line is
-    // handled before the prompt parks without letting input starve rendering.
+    // Drain only what is already queued on an interactive terminal when a new
+    // prompt arrives (plus one probe for closure) so an earlier `/exit`, EOF,
+    // or ordinary steer line is handled before the prompt parks without
+    // letting input starve rendering or steering piped prompt answers.
     let mut remaining = input_rx.len().saturating_add(1);
     while state.input_open && state.pending.is_none() && remaining > 0 {
         remaining -= 1;
@@ -1475,7 +1476,7 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
 ) -> Option<PromptKind> {
     let is_permission = matches!(&block, RenderBlock::PermissionPrompt(_));
     let is_question = matches!(&block, RenderBlock::UserQuestionPrompt(_));
-    if is_permission || is_question {
+    if !policy.unattended && (is_permission || is_question) {
         drain_ready_input_before_prompt(input_rx, state, policy, renderer, hooks);
     }
     hooks.observe_block(&block);
@@ -3478,6 +3479,21 @@ mod tests {
         assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
     }
 
+    fn pipe_prompt_policy() -> super::TurnPromptPolicy {
+        super::TurnPromptPolicy {
+            unattended: true,
+            autonomous: false,
+            permission_mode: core_types::PermissionMode::WorkspaceWrite,
+        }
+    }
+
+    fn plain_test_options() -> super::RenderOptions {
+        super::RenderOptions {
+            color: false,
+            ..super::RenderOptions::default()
+        }
+    }
+
     #[tokio::test]
     async fn turn_loop_preserves_completion_ctrl_c_priority_and_unattended_pipe_policy() {
         use runtime::message_stream::PermissionDecision;
@@ -3528,33 +3544,295 @@ mod tests {
             super::TurnEvent::Interrupt
         ));
 
-        let pipe_policy = super::TurnPromptPolicy {
-            unattended: true,
-            autonomous: false,
-            permission_mode: core_types::PermissionMode::WorkspaceWrite,
-        };
+        let policy = pipe_prompt_policy();
         let mut out = Vec::new();
-        let mut renderer = super::Renderer::new(
-            &mut out,
-            super::RenderOptions {
-                color: false,
-                ..super::RenderOptions::default()
-            },
-        );
+        let mut renderer = super::Renderer::new(&mut out, plain_test_options());
         let mut hooks = RecordingTurnHooks::default();
-        step_ready_block(
-            &mut block_rx,
-            &mut input_rx,
-            &mut state,
-            pipe_policy,
-            &mut renderer,
-            &mut hooks,
-        )
-        .await;
-        assert!(state.exit_after && !state.input_open);
-        assert!(state.pending.is_none());
-        assert_eq!(continue_rx.try_recv(), Err(TryRecvError::Closed));
+        // On a pipe, simultaneous `Block` + `/exit` parks the prompt first
+        // (matching `f532221ac` select priority); `/exit` is not a permission
+        // key so reading continues and the trailing EOF settles unattended.
+        step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+        assert!(state.pending.is_some() && state.input_open && !state.exit_after);
+        assert_eq!(perm_rx.try_recv(), Err(TryRecvError::Empty));
+        step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+        assert!(state.pending.is_some() && state.input_open && !state.exit_after);
+        assert_eq!(continue_rx.try_recv(), Ok(()));
+        input_tx.send(super::InputEvent::Eof).await.expect("queue trailing EOF");
+        step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+        assert!(state.exit_after && !state.input_open && state.pending.is_none());
         assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
         assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+
+        // When `/exit` arrives on a pipe before the prompt, two events close
+        // input first and settle the subsequent prompt via unattended policy.
+        let (late_block_tx, mut late_block_rx) = mpsc::channel(4);
+        let (early_input_tx, mut early_input_rx) = mpsc::channel(4);
+        let (early_gate, mut early_continue_rx) = super::ContinueReading::pair();
+        early_input_tx
+            .send(super::InputEvent::Submit {
+                text: "/exit".to_string(),
+                continue_reading: Some(early_gate),
+            })
+            .await
+            .expect("queue early /exit");
+        let mut early_out = Vec::new();
+        let mut early_renderer = super::Renderer::new(&mut early_out, plain_test_options());
+        let mut early_state = super::TurnLoopState::new();
+        let mut early_hooks = RecordingTurnHooks::default();
+        step_ready_input(&mut late_block_rx, &mut early_input_rx, &mut early_state, policy, &mut early_renderer, &mut early_hooks).await;
+        assert!(early_state.exit_after && !early_state.input_open);
+        assert_eq!(early_continue_rx.try_recv(), Err(TryRecvError::Closed));
+        let (late_perm, mut late_perm_rx) = test_permission_prompt(false);
+        late_block_tx.send(prompt_to_block(late_perm)).await.expect("queue late permission");
+        step_ready_block(&mut late_block_rx, &mut early_input_rx, &mut early_state, policy, &mut early_renderer, &mut early_hooks).await;
+        assert!(early_state.pending.is_none());
+        assert_eq!(late_perm_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
+        assert_eq!(early_hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+    }
+
+    #[tokio::test]
+    async fn turn_loop_pipe_ready_deny_with_and_without_eof_denies_without_steering() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = pipe_prompt_policy();
+
+        let mut eof_out = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut eof_out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            block_tx
+                .send(prompt_to_block(perm_prompt))
+                .await
+                .expect("queue permission prompt");
+            input_tx
+                .send(super::InputEvent::submit("n".to_string()))
+                .await
+                .expect("queue piped deny");
+            input_tx
+                .send(super::InputEvent::Eof)
+                .await
+                .expect("queue piped EOF");
+
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.pending.is_some() && state.pending_id == Some(1));
+            assert_eq!(perm_rx.try_recv(), Err(TryRecvError::Empty));
+            assert!(hooks.steered.is_empty() && hooks.retired.is_empty());
+
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert!(state.pending.is_none() && state.pending_id.is_none());
+            assert!(state.input_open && !state.exit_after);
+            assert!(hooks.steered.is_empty());
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.exit_after && !state.input_open);
+            assert!(state.pending.is_none() && state.pending_id.is_none());
+            assert!(hooks.steered.is_empty());
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+        }
+        let eof_notes = String::from_utf8_lossy(&eof_out);
+        assert!(!eof_notes.contains("approved once"), "{eof_notes}");
+
+        let mut open_out = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut open_out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            block_tx
+                .send(prompt_to_block(perm_prompt))
+                .await
+                .expect("queue permission prompt");
+            input_tx
+                .send(super::InputEvent::submit("n".to_string()))
+                .await
+                .expect("queue piped deny without EOF");
+
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.pending.is_some() && state.pending_id == Some(1));
+            assert_eq!(perm_rx.try_recv(), Err(TryRecvError::Empty));
+            assert!(hooks.steered.is_empty());
+
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert!(state.pending.is_none() && state.pending_id.is_none());
+            assert!(state.input_open && !state.exit_after);
+            assert!(hooks.steered.is_empty());
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+            drop(input_tx);
+        }
+        let open_notes = String::from_utf8_lossy(&open_out);
+        assert!(!open_notes.contains("approved once"), "{open_notes}");
+    }
+
+    #[tokio::test]
+    async fn turn_loop_pipe_ready_positive_answer_contrasts_with_eof_only_unattended() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = pipe_prompt_policy();
+
+        let mut explicit_out = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut explicit_out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            block_tx
+                .send(prompt_to_block(perm_prompt))
+                .await
+                .expect("queue permission prompt");
+            input_tx
+                .send(super::InputEvent::submit("y".to_string()))
+                .await
+                .expect("queue explicit positive answer");
+            input_tx
+                .send(super::InputEvent::Eof)
+                .await
+                .expect("queue trailing EOF");
+
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.pending.is_some() && state.pending_id == Some(1));
+            assert!(hooks.steered.is_empty());
+
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::AllowAlways));
+            assert!(state.pending.is_none() && state.pending_id.is_none());
+            assert!(hooks.steered.is_empty());
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.exit_after && !state.input_open);
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+        }
+        let explicit_notes = String::from_utf8_lossy(&explicit_out);
+        assert!(!explicit_notes.contains("unattended:"), "{explicit_notes}");
+
+        let mut eof_only_out = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut eof_only_out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            block_tx
+                .send(prompt_to_block(perm_prompt))
+                .await
+                .expect("queue permission prompt");
+            input_tx
+                .send(super::InputEvent::Eof)
+                .await
+                .expect("queue EOF-only input");
+
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.pending.is_some() && state.pending_id == Some(1));
+            assert_eq!(perm_rx.try_recv(), Err(TryRecvError::Empty));
+
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.exit_after && !state.input_open);
+            assert!(state.pending.is_none() && state.pending_id.is_none());
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
+            assert!(hooks.steered.is_empty());
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+        }
+        let eof_only_notes = String::from_utf8_lossy(&eof_only_out);
+        assert!(eof_only_notes.contains("unattended:"), "{eof_only_notes}");
+        assert!(eof_only_notes.contains("approved once"), "{eof_only_notes}");
+    }
+
+    #[tokio::test]
+    async fn turn_loop_pipe_ready_question_receives_ordinary_and_exit_answers() {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = pipe_prompt_policy();
+
+        let mut answer_out = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut answer_out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let (question_prompt, mut question_rx) = test_question_prompt();
+            block_tx
+                .send(prompt_to_block(question_prompt))
+                .await
+                .expect("queue question prompt");
+            input_tx
+                .send(super::InputEvent::submit("custom answer".to_string()))
+                .await
+                .expect("queue piped question answer");
+            input_tx
+                .send(super::InputEvent::Eof)
+                .await
+                .expect("queue piped EOF");
+
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.pending.is_some() && state.pending_id == Some(1));
+            assert_eq!(question_rx.try_recv(), Err(TryRecvError::Empty));
+            assert!(hooks.steered.is_empty());
+
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(question_rx.try_recv(), Ok(vec!["custom answer".to_string()]));
+            assert!(state.pending.is_none() && state.pending_id.is_none());
+            assert!(hooks.steered.is_empty());
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.exit_after && !state.input_open);
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+        }
+        let answer_notes = String::from_utf8_lossy(&answer_out);
+        assert!(
+            !answer_notes.contains("unattended: a question had nobody to answer it"),
+            "{answer_notes}"
+        );
+
+        let mut exit_answer_out = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut exit_answer_out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let (question_prompt, mut question_rx) = test_question_prompt();
+            let (gate, mut continue_rx) = super::ContinueReading::pair();
+            block_tx
+                .send(prompt_to_block(question_prompt))
+                .await
+                .expect("queue question prompt");
+            input_tx
+                .send(super::InputEvent::Submit {
+                    text: "/exit".to_string(),
+                    continue_reading: Some(gate),
+                })
+                .await
+                .expect("queue /exit answer");
+
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.pending.is_some() && state.pending_id == Some(1));
+            assert_eq!(question_rx.try_recv(), Err(TryRecvError::Empty));
+
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(question_rx.try_recv(), Ok(vec!["/exit".to_string()]));
+            assert_eq!(continue_rx.try_recv(), Ok(()));
+            assert!(!state.exit_after && state.input_open);
+            assert!(state.pending.is_none() && state.pending_id.is_none());
+            assert!(hooks.steered.is_empty());
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+        }
+        let exit_answer_notes = String::from_utf8_lossy(&exit_answer_out);
+        assert!(!exit_answer_notes.contains("unattended:"), "{exit_answer_notes}");
     }
 }
