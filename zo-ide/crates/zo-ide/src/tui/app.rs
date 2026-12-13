@@ -14717,6 +14717,311 @@ mod tests {
         harness.channel.end_turn(turn_id, events::TurnOutcome::Completed, None);
     }
 
+    #[tokio::test]
+    async fn tui_closing_ide_stop_beats_ready_permission_key_ide_allow_and_prior_steer() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use runtime::message_stream::PermissionDecision;
+
+        let ids = BlockIdGen::default();
+        let mut harness = IdeTestHarness::open().await;
+        let turn_id = harness.channel.begin_turn();
+        let _ = harness.next_frame().await;
+        harness.channel.set_idle_steer(true);
+
+        let mut ui = marks_turn();
+        let mut control = ClosingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+        apply_turn_chars(&mut ui, "/rename draft", &mut control, Some(&harness.channel), &mut state);
+        let (perm_block, mut decision_rx) = permission_prompt(&ids, "toolu_stop_perm", "bash");
+        let perm_id = harness.park_block(&mut ui, perm_block).await;
+
+        assert!(harness.rpc("permission.respond", json!({ "prompt_id": perm_id, "decision": "allow_always" })).await.get("error").is_none());
+        assert!(harness.rpc("session.steer", json!({ "id": "tui-test-session", "text": "prior-steer" })).await.get("error").is_none());
+        assert!(harness.rpc("teammate.close", json!({ "reason": "delivered" })).await.get("error").is_none());
+        assert!(harness.rpc("session.cancel_turn", json!({})).await.get("error").is_none());
+
+        let mut stream = closing_events([Event::Key(KeyEvent::from(KeyCode::Enter))]);
+        let mut pending_turn = std::future::pending::<()>();
+        let first = poll_closing_priority_event(
+            &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+        ).await;
+        assert!(matches!(&first, super::TurnPriorityEvent::IdeCommand(super::Command::CancelTurn { .. })));
+        assert_eq!(stream.polls, 0, "CancelTurn must beat queued Enter without polling stream");
+
+        let _ = apply_one(first, &mut ui, &mut control, Some(&harness.channel), &mut state);
+        assert!(ui.parked.is_none());
+        assert_eq!(decision_rx.try_recv(), Ok(PermissionDecision::Deny));
+        assert_eq!(control.cancels.get(), 1);
+        assert!(control.steers.borrow().is_empty());
+        assert_retired_dismissed_and_rejected(
+            &mut harness, perm_id, "permission.respond",
+            json!({ "prompt_id": perm_id, "decision": "allow_always" }),
+        ).await;
+
+        let stale_enter = poll_closing_priority_event(
+            &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+        ).await;
+        assert!(matches!(&stale_enter, super::TurnPriorityEvent::TerminalEvent(Some(Ok(Event::Key(_))))));
+        let _ = apply_one(stale_enter, &mut ui, &mut control, Some(&harness.channel), &mut state);
+        assert!(ui.deferred.is_empty(), "concurrent Enter must not trigger /rename");
+        assert!(control.steers.borrow().is_empty());
+        assert!(ui.pending_input.pop_next_turn().is_none());
+        assert_eq!(ui.composer.text(), "/rename draft");
+
+        let steer = poll_closing_priority_event(
+            &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+        ).await;
+        assert!(matches!(&steer, super::TurnPriorityEvent::IdeCommand(super::Command::Steer { .. })));
+        let _ = apply_one(steer, &mut ui, &mut control, Some(&harness.channel), &mut state);
+        assert_eq!(control.steers.borrow().as_slice(), ["prior-steer"]);
+
+        let release = poll_closing_priority_event(
+            &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+        ).await;
+        assert!(matches!(&release, super::TurnPriorityEvent::IdeCommand(super::Command::Close { .. })));
+        let _ = apply_one(release, &mut ui, &mut control, Some(&harness.channel), &mut state);
+        assert!(state.close_requested.is_none() && control.cancels.get() == 1);
+
+        ui.composer.clear();
+        apply_turn_line(&mut ui, "normal follow-up", &mut control, Some(&harness.channel), &mut state);
+        assert_eq!(control.steers.borrow().as_slice(), ["prior-steer", "normal follow-up"]);
+        harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
+    }
+
+    #[tokio::test]
+    async fn tui_closing_ide_stop_isolates_permission_digit_before_idle() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use runtime::message_stream::PermissionDecision;
+
+        let ids = BlockIdGen::default();
+        let mut harness = IdeTestHarness::open().await;
+        let turn_id = harness.channel.begin_turn();
+        let _ = harness.next_frame().await;
+
+        let mut ui = marks_turn();
+        let mut control = ClosingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+        let (perm_block, mut decision_rx) = permission_prompt(&ids, "toolu_stop_digit", "bash");
+        let perm_id = harness.park_block(&mut ui, perm_block).await;
+
+        assert!(harness.rpc("permission.respond", json!({ "prompt_id": perm_id, "decision": "allow_always" })).await.get("error").is_none());
+        assert!(harness.rpc("session.cancel_turn", json!({})).await.get("error").is_none());
+
+        let key_1 = Event::Key(KeyEvent::from(KeyCode::Char('1')));
+        let mut stream = closing_events([key_1.clone()]);
+        let mut pending_turn = std::future::pending::<()>();
+        let cancel = poll_closing_priority_event(
+            &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+        ).await;
+        assert!(matches!(&cancel, super::TurnPriorityEvent::IdeCommand(super::Command::CancelTurn { .. })));
+        assert_eq!(stream.polls, 0);
+        let _ = apply_one(cancel, &mut ui, &mut control, Some(&harness.channel), &mut state);
+        assert_eq!(decision_rx.try_recv(), Ok(PermissionDecision::Deny));
+        assert_retired_dismissed_and_rejected(
+            &mut harness, perm_id, "permission.respond",
+            json!({ "prompt_id": perm_id, "decision": "allow_always" }),
+        ).await;
+
+        assert!(matches!(ui.idle_event(&key_1), super::KeyOutcome::Nothing));
+        assert!(ui.composer.is_empty(), "concurrent `1` must not pollute idle composer");
+        let _ = ui.idle_event(&Event::Key(KeyEvent::from(KeyCode::Char('a'))));
+        assert_eq!(ui.composer.text(), "a");
+        harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
+    }
+
+    #[tokio::test]
+    async fn tui_closing_ide_stop_beats_ready_question_enter_and_keeps_release_open() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let ids = BlockIdGen::default();
+
+        // 1. CancelTurn beats prior Steer, queued question Enter, and IDE answer; isolates draft.
+        {
+            let mut harness = IdeTestHarness::open().await;
+            let turn_id = harness.channel.begin_turn();
+            let _ = harness.next_frame().await;
+
+            let mut ui = marks_turn();
+            let mut control = ClosingTurnControl::default();
+            let mut state = super::TurnPriorityState::default();
+            let (q_block, mut answer_rx) = freeform_question_prompt(&ids, "세션 이름은?");
+            let q_id = harness.park_block(&mut ui, q_block).await;
+            apply_turn_chars(&mut ui, "/rename draft", &mut control, Some(&harness.channel), &mut state);
+
+            assert!(harness.rpc("question.respond", json!({ "prompt_id": q_id, "answers": ["ide-yes"] })).await.get("error").is_none());
+            assert!(harness.rpc("session.steer", json!({ "id": "tui-test-session", "text": "prior-steer" })).await.get("error").is_none());
+            assert!(harness.rpc("session.cancel_turn", json!({})).await.get("error").is_none());
+
+            let mut stream = closing_events([Event::Key(KeyEvent::from(KeyCode::Enter))]);
+            let mut pending_turn = std::future::pending::<()>();
+            let cancel = poll_closing_priority_event(
+                &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+            ).await;
+            assert!(matches!(&cancel, super::TurnPriorityEvent::IdeCommand(super::Command::CancelTurn { .. })));
+            assert_eq!(stream.polls, 0);
+            let _ = apply_one(cancel, &mut ui, &mut control, Some(&harness.channel), &mut state);
+            assert!(ui.parked.is_none());
+            assert_eq!(answer_rx.try_recv(), Err(TryRecvError::Closed));
+            assert_eq!(control.cancels.get(), 1);
+            assert_retired_dismissed_and_rejected(
+                &mut harness, q_id, "question.respond",
+                json!({ "prompt_id": q_id, "answers": ["ide-yes"] }),
+            ).await;
+
+            let stale_enter = poll_closing_priority_event(
+                &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+            ).await;
+            let _ = apply_one(stale_enter, &mut ui, &mut control, Some(&harness.channel), &mut state);
+            assert!(ui.deferred.is_empty(), "question draft must not run /rename after cancel");
+            assert!(control.steers.borrow().is_empty());
+            assert!(ui.pending_input.pop_next_turn().is_none());
+
+            let steer = poll_closing_priority_event(
+                &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+            ).await;
+            let _ = apply_one(steer, &mut ui, &mut control, Some(&harness.channel), &mut state);
+            assert_eq!(control.steers.borrow().as_slice(), ["prior-steer"]);
+
+            apply_turn_line(&mut ui, "normal follow-up", &mut control, Some(&harness.channel), &mut state);
+            assert_eq!(control.steers.borrow().as_slice(), ["prior-steer", "normal follow-up"]);
+            assert!(ui.deferred.is_empty());
+            harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
+        }
+
+        // 2. Release Close (`delivered`) must not preempt a ready terminal approval key.
+        {
+            let mut harness = IdeTestHarness::open().await;
+            let turn_id = harness.channel.begin_turn();
+            let _ = harness.next_frame().await;
+            harness.channel.set_idle_steer(true);
+
+            let mut ui = marks_turn();
+            let mut control = ClosingTurnControl::default();
+            let mut state = super::TurnPriorityState::default();
+            let (perm_block, mut decision_rx) = permission_prompt(&ids, "toolu_rel_open", "bash");
+            let _perm_id = harness.park_block(&mut ui, perm_block).await;
+            assert!(harness.rpc("teammate.close", json!({ "reason": "delivered" })).await.get("error").is_none());
+
+            let mut stream = closing_events([Event::Key(KeyEvent::from(KeyCode::Char('1')))]);
+            let mut pending_turn = std::future::pending::<()>();
+            let first = poll_closing_priority_event(
+                &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+            ).await;
+            assert!(matches!(&first, super::TurnPriorityEvent::TerminalEvent(Some(Ok(Event::Key(_))))));
+            let _ = apply_one(first, &mut ui, &mut control, Some(&harness.channel), &mut state);
+            assert_eq!(decision_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
+            assert!(ui.parked.is_none());
+            harness.channel.end_turn(turn_id, events::TurnOutcome::Completed, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn tui_closing_actual_close_beats_prior_steer_and_ready_approval_without_key_poll() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use runtime::message_stream::PermissionDecision;
+
+        let ids = BlockIdGen::default();
+        let mut harness = IdeTestHarness::open().await;
+        let turn_id = harness.channel.begin_turn();
+        let _ = harness.next_frame().await;
+        harness.channel.set_idle_steer(true);
+
+        let mut ui = marks_turn();
+        let mut control = ClosingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+        let (perm_block, mut decision_rx) = permission_prompt(&ids, "toolu_close_race", "bash");
+        let perm_id = harness.park_block(&mut ui, perm_block).await;
+
+        assert!(harness.rpc("permission.respond", json!({ "prompt_id": perm_id, "decision": "allow_always" })).await.get("error").is_none());
+        assert!(harness.rpc("session.steer", json!({ "id": "tui-test-session", "text": "prior-steer" })).await.get("error").is_none());
+        assert!(harness.rpc("teammate.close", json!({ "reason": "closed_by_parent" })).await.get("error").is_none());
+
+        let mut stream = closing_events([Event::Key(KeyEvent::from(KeyCode::Char('1')))]);
+        let mut pending_turn = std::future::pending::<()>();
+        let close = poll_closing_priority_event(
+            &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+        ).await;
+        assert!(matches!(
+            &close,
+            super::TurnPriorityEvent::IdeCommand(super::Command::Close { reason })
+                if reason == "closed_by_parent"
+        ));
+        assert_eq!(stream.polls, 0);
+        let _ = apply_one(close, &mut ui, &mut control, Some(&harness.channel), &mut state);
+        assert_eq!(decision_rx.try_recv(), Ok(PermissionDecision::Deny));
+        assert_eq!(state.close_requested.as_deref(), Some("closed_by_parent"));
+        assert_eq!(control.cancels.get(), 1);
+        assert_retired_dismissed_and_rejected(
+            &mut harness, perm_id, "permission.respond",
+            json!({ "prompt_id": perm_id, "decision": "allow_always" }),
+        ).await;
+
+        let next = poll_closing_priority_event(
+            &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+        ).await;
+        assert!(matches!(&next, super::TurnPriorityEvent::IdeCommand(super::Command::Steer { .. })));
+        assert_eq!(stream.polls, 0, "actual close must not pre-consume terminal keys");
+        let _ = apply_one(next, &mut ui, &mut control, Some(&harness.channel), &mut state);
+        assert!(control.steers.borrow().is_empty());
+        harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
+    }
+
+    #[tokio::test]
+    async fn tui_closing_late_permission_after_cancel_dismisses_without_approval_or_rename() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use runtime::message_stream::PermissionDecision;
+
+        let ids = BlockIdGen::default();
+        let mut harness = IdeTestHarness::open().await;
+        let turn_id = harness.channel.begin_turn();
+        let _ = harness.next_frame().await;
+
+        let mut ui = marks_turn();
+        let mut control = ClosingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+        assert!(harness.rpc("session.cancel_turn", json!({})).await.get("error").is_none());
+
+        let mut stream = closing_events([Event::Key(KeyEvent::from(KeyCode::Char('1')))]);
+        let mut pending_turn = std::future::pending::<()>();
+        let cancel = poll_closing_priority_event(
+            &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+        ).await;
+        assert!(matches!(&cancel, super::TurnPriorityEvent::IdeCommand(super::Command::CancelTurn { .. })));
+        let _ = apply_one(cancel, &mut ui, &mut control, Some(&harness.channel), &mut state);
+        assert_eq!(control.cancels.get(), 1);
+
+        let (late_perm, mut late_decision) = permission_prompt(&ids, "toolu_late_cancel", "bash");
+        let (_tx, mut block_rx) = tokio::sync::mpsc::channel(4);
+        let mut last_assistant = String::new();
+        let mut permission_blocked = false;
+        let mut question_blocked = false;
+        let mut batch = super::TurnBlockBatchContext {
+            session_id: "tui-test-session",
+            last_assistant: &mut last_assistant,
+            autonomous_writes: false,
+            closing: state.is_closing(ui.exit.is_some()),
+            permission_blocked: &mut permission_blocked,
+            question_blocked: &mut question_blocked,
+            last_draw: std::time::Instant::now(),
+            now: None,
+        };
+        let _ = super::process_turn_block_batch(
+            &mut ui,
+            late_perm,
+            &mut block_rx,
+            &mut batch,
+            |block| harness.channel.publish(block),
+            || {},
+        );
+        assert_eq!(late_decision.try_recv(), Ok(PermissionDecision::Deny));
+        assert!(ui.parked.is_none());
+        assert_eq!(harness.channel.live_prompts(), 0);
+        assert!(ui.deferred.is_empty());
+        harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
+    }
+
     #[test]
     fn tui_turn_final_answer_preserves_split_blocks_across_reconnect_copy_and_last_message() {
         use base64::Engine as _;
