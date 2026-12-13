@@ -15370,9 +15370,9 @@ mod tests {
             ).await;
 
             finish_turn_for_test(&mut ui, Some(&harness.channel));
-            let stale = take_ready_closing_event(&mut stream);
-            assert_eq!(stale, key_1);
-            assert!(matches!(ui.idle_event(&stale), super::KeyOutcome::Nothing));
+            let queued_key = take_ready_closing_event(&mut stream);
+            assert_eq!(queued_key, key_1);
+            assert!(matches!(ui.idle_event(&queued_key), super::KeyOutcome::Nothing));
             assert!(ui.composer.is_empty(), "concurrent `1` must stay isolated in idle");
 
             let _ = ui.idle_event(&Event::Key(KeyEvent::from(KeyCode::Char('1'))));
@@ -15460,9 +15460,9 @@ mod tests {
             ).await;
 
             finish_turn_for_test(&mut ui, Some(&harness.channel));
-            let stale = take_ready_closing_event(&mut stream);
-            assert_eq!(stale, enter);
-            assert!(matches!(ui.idle_event(&stale), super::KeyOutcome::Nothing));
+            let queued_key = take_ready_closing_event(&mut stream);
+            assert_eq!(queued_key, enter);
+            assert!(matches!(ui.idle_event(&queued_key), super::KeyOutcome::Nothing));
             assert_eq!(ui.composer.text(), "keep draft", "concurrent Enter must not submit restored draft");
 
             let submitted = ui.idle_event(&enter);
