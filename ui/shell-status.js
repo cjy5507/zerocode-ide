@@ -5713,26 +5713,26 @@ function tabDragOver(event) {
     }
   }
   if (to === from || to < 0) return;
+  tabDrag.startIndex ??= from;
   tabs.splice(to > from ? to - 1 : to, 0, ...tabs.splice(from, 1));
   renderTabs();
 }
 
 function endTabDrag() {
   if (tabDrag === null) return;
-  const { id, target } = tabDrag;
+  const { id, target, startIndex } = tabDrag;
   tabDrag = null;
   tabstrip.classList.remove("is-dragging");
   showDropZone(null);
-  // A drag that stayed in its own strip reordered it while it moved, and the
-  // order is part of what the stage looks like — terminals' seats included
-  // (t-14036).
-  if (!target) {
-    persistStageLayouts();
-    return;
-  }
   const tab = tabs.find((held) => held.id === id);
   if (!tab) return;
   const source = tab.pane;
+  // A plain click also ends here, before the click handler selects the tab.
+  // Only a changed order (including terminal seats) belongs to the drag.
+  if (!target || (target.zone === "center" && target.group === source)) {
+    if (startIndex !== undefined && tabs.indexOf(tab) !== startIndex) persistStageLayouts();
+    return;
+  }
   // A worker's own tab, dragged by the person: the placement seat's label
   // reads the move (t-5806). A tab holding a split is the coordinator's.
   const draggedTerm =
@@ -5740,10 +5740,6 @@ function endTabDrag() {
   // Dropped in another group's middle: the tab joins that group — Orca's
   // `moveUnifiedTabToGroup` — and the group it left folds if it emptied.
   if (target.zone === "center") {
-    if (target.group === source) {
-      persistStageLayouts();
-      return;
-    }
     tab.pane = target.group;
     collapseStageGroup(source);
     setActiveTab(tab.id);
@@ -5901,6 +5897,7 @@ function syncWatchedFiles() {
 }
 
 function setActiveTab(id) {
+  const changed = activeTabId !== id && activeTabByWorktree.get(activeWorktreePath) !== id;
   activeTabId = id;
   const owner = tabs.find((tab) => tab.id === id);
   // A restore is not a pick. Nor is the fallback tab selected when this
@@ -5934,6 +5931,11 @@ function setActiveTab(id) {
     // And looking at it moves it up the group's recency order — the order
     // that decides where the eye lands when a tab closes.
     if (owner.pane !== undefined) pushRecentTab(owner.pane, owner.id);
+    // Opening, closing and moving a tab already flush the whole layout.
+    // Share the draft deadline so those operations still write only once.
+    if (changed && owner.worktree === activeWorktreePath && storedInStage(owner)) {
+      persistStageLayouts({ deferred: true });
+    }
     // A terminal the person brought forward is a place ⌘J can go back to.
     if (owner.kind === "term") rememberRecentPlace({ kind: "pane", id: owner.id, label: tabLabel(owner) });
   }

@@ -643,9 +643,19 @@ async function testComparisonRoundTrip(browser, origin, ok) {
   for (const restore of [false, true]) {
     const { page, faults } = await openWindowTestPage(browser, origin);
     try {
-      await page.evaluate(async ({ restore, saved, commit, subject }) => {
+      const takeSaves = async () => {
+        await page.waitForFunction(() => !savingStageLayouts && !pendingStageLayouts.has(activeWorktreePath) &&
+          [...changesLoads.values()].every((load) => !load.busy && !load.queue.length));
+        return page.evaluate(() => __COMPARISONS__.writes.splice(0));
+      };
+      const commitId = await page.evaluate(async ({ restore, saved, commit, subject }) => {
         const answer = window.__ANSWER__;
-        const test = window.__COMPARISONS__ = { reads: [] };
+        const test = window.__COMPARISONS__ = { reads: [], writes: [] };
+        answer.save_stage_layouts = (args) => {
+          if (args.worktree !== activeWorktreePath) return;
+          test.writes.push(structuredClone(args));
+          if (test.hold && !test.release) return new Promise((resolve) => { test.release = resolve; });
+        };
         answer.scm_status = () => ({ changed: [
           { path: "edit", changed: true, code: " M" }, { path: "stage", staged: true, code: "A " }, { path: "new", code: "??" },
         ] });
@@ -662,27 +672,32 @@ async function testComparisonRoundTrip(browser, origin, ok) {
         if (restore) {
           answer.stage_layouts = ({ worktree }) => worktree === saved.worktree ? saved.layout : null;
           await restoreStageLayout(activeWorktreePath);
-          return;
+        } else {
+          await openChangesArea();
+          await openChangesArea("changed");
+          await openChangesArea("staged");
+          pinTab(currentTab());
+          await openChangesArea("untracked");
+          await openCommitChanges(commit, subject);
+          await openCommittedChanges();
         }
-        answer.save_stage_layouts = (args) => {
-          if (args.worktree === activeWorktreePath) test.last = structuredClone(args);
-        };
-        await openChangesArea();
-        await openChangesArea("changed");
-        await openChangesArea("staged");
-        const staged = currentTab();
-        await openChangesArea("untracked");
-        await openCommitChanges(commit, subject);
-        const selected = currentTab();
-        await openCommittedChanges();
-        setActiveTab(selected.id);
-        pinTab(staged);
-        await flushStageLayouts();
+        return changesTabId("commit", null, commit);
       }, { restore, saved, commit, subject });
-      await page.waitForFunction(() => !savingStageLayouts && !pendingStageLayouts.has(activeWorktreePath) &&
-        [...changesLoads.values()].every((load) => !load.busy && !load.queue.length));
+      const before = await takeSaves();
+      const pick = page.locator(`.tab[data-tab="${commitId}"]`);
+      const selection = ({ layout }) => {
+        const group = layout.groups[layout.focused];
+        return [group.active, group.recent?.at(-1)];
+      };
       if (!restore) {
-        saved = await page.evaluate(() => __COMPARISONS__.last);
+        // Only the click may save the new selection. A later pin or close would hide a missing write.
+        await pick.click();
+        const clicks = await takeSaves();
+        saved = clicks.at(-1) ?? before.at(-1);
+        const live = await page.evaluate(() => currentTab()?.commit);
+        ok("clicking a comparison saves its active and recent indices once, never the previous selection",
+          live === commit && isDeepStrictEqual(clicks.map(selection), [[4, 4]]) && !faults.length,
+          JSON.stringify({ live, writes: clicks.map(selection), faults }));
         const group = saved?.layout?.groups[saved.layout.focused];
         const records = group?.tabs.filter((tab) => tab.kind === "changes");
         ok("the last stage save keeps only Git targets, selection and pin, not diff contents",
@@ -700,11 +715,51 @@ async function testComparisonRoundTrip(browser, origin, ok) {
           views: views.map((tab) => [tab.area ?? tab.source, !!tab.pinned, tab.sections.map((section) => section.path)]) };
       });
       ok("a fresh window restores the six comparisons in order and re-reads the selected commit's files and diffs",
-        !faults.length && seen.selected === 4 && seen.subject === subject && isDeepStrictEqual(seen.reads, [commit, `${commit}:history`]) &&
+        !faults.length && !before.length && seen.selected === 4 && seen.subject === subject && isDeepStrictEqual(seen.reads, [commit, `${commit}:history`]) &&
         isDeepStrictEqual(seen.views, [
           ["staged", true, ["stage"]], ["worktree", false, ["edit", "stage", "new"]], ["changed", false, ["edit"]],
           ["untracked", false, ["new"]], ["commit", false, ["history"]], ["committed", false, ["branch"]],
-        ]), JSON.stringify({ seen, faults }));
+        ]), JSON.stringify({ seen, writes: before.length, faults }));
+      await page.locator(".tab.is-active[data-tab]").click();
+      const repeat = await takeSaves();
+      await page.evaluate(() => setActiveTab(changesTabId("worktree", "untracked")));
+      const direct = await takeSaves();
+      ok("reselecting the same tab writes nothing; a direct selection saves once",
+        !repeat.length && isDeepStrictEqual(direct.map(selection), [[3, 3]]) && !faults.length,
+        JSON.stringify({ repeat: repeat.map(selection), direct: direct.map(selection), faults }));
+      await page.evaluate(async () => {
+        editingPrefs.editor_auto_save = false;
+        __ANSWER__.read_text_file = () => ({ text: "on disk", version: 1 });
+        await openFile(`${activeWorktreePath}/draft.txt`);
+      });
+      const opened = await takeSaves();
+      await page.evaluate(() => {
+        __COMPARISONS__.hold = true;
+        editorTyped(currentTab(), "still typing");
+      });
+      await page.waitForFunction(() => !!__COMPARISONS__.release);
+      await pick.press("Enter");
+      await page.evaluate(() => __COMPARISONS__.release());
+      const during = await takeSaves();
+      const draft = during.at(-1)?.layout.groups[0].tabs[6].draft;
+      ok("a keyboard selection made while a draft is saving keeps the draft and the new selection",
+        isDeepStrictEqual(during.map(selection), [[6, 6], [4, 4]]) && draft === "still typing" && !faults.length,
+        JSON.stringify({ draft, writes: during.map(selection), faults }));
+      await page.evaluate(() => dropTab(activeTabId, { closed: true }));
+      const closed = await takeSaves();
+      ok("opening a file and closing a comparison each save the resulting selection once",
+        isDeepStrictEqual(opened.map(selection), [[6, 6]]) && isDeepStrictEqual(closed.map(selection), [[5, 5]]) && !faults.length,
+        JSON.stringify({ opened: opened.map(selection), closed: closed.map(selection), faults }));
+      const from = await page.locator(".tab.is-active[data-tab]").boundingBox();
+      const to = await page.locator('.tab[data-tab^="committed-changes:"]').boundingBox();
+      await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(to.x + to.width / 4, to.y + to.height / 2, { steps: 6 });
+      await page.mouse.up();
+      const dragged = await takeSaves();
+      ok("dragging the selected file before its neighbour saves the new order",
+        isDeepStrictEqual(dragged.map(selection), [[4, 4]]) && dragged[0].layout.groups[0].tabs[4].draft === "still typing" && !faults.length,
+        JSON.stringify({ writes: dragged.map(selection), faults }));
     } finally { await page.close(); }
   }
 }
