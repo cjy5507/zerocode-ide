@@ -248,6 +248,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     # above). Both classes are compiled into this binary through wry already.
     "NSApplication",
     "NSResponder",
+    # NSAlert's addButtonWithTitle also needs NSButton and NSControl.
+    "NSAlert",
+    "NSButton",
+    "NSControl",
     # The hang report's view census walks the main window's `NSView` tree and
     # counts its `NSTrackingArea`s (`view_census.rs`); all three classes are
     # already compiled into this binary through wry.

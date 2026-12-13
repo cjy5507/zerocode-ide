@@ -24,7 +24,7 @@ fn macos_quit_installs_the_close_decision_before_the_event_loop_runs() {
     assert!(main[guard..run].contains("cmd::appearance::quit_asks_first(&handle)"));
     assert!(!main[guard..run].contains("return ExitCode::FAILURE"));
     let quit = block_after(shipped_backend(), "pub(crate) fn quit_asks_first(");
-    assert!(quit.contains("exit_runtime::quit_pressed(MainWindowClose(app.clone()))"));
+    assert!(quit.contains("exit_runtime::quit_pressed(") && quit.contains("ExitRoad::Terminate"));
     let native = strip_rust_comments(include_str!("../../src/macos_quit.rs"));
     assert!(native.contains("sel!(applicationShouldTerminate:)"));
     assert!(native.contains("app.setDelegate(None)"));
@@ -141,16 +141,11 @@ fn every_restart_stands_its_notice_first_and_says_its_door() {
         "the restart goes before it says its door or leaves its note:\n{road}"
     );
     // And every other road out says whose hand moved it, once per exit.
-    let tray = include_str!("../../src/native_tray.rs");
-    for (source, opens) in [
-        (
-            main.as_str(),
-            "tauri::RunEvent::ExitRequested { api, code, .. } => {",
-        ),
-        (main.as_str(), "tauri::RunEvent::Exit => {"),
-        (tray, "QUIT_ID => {"),
+    for opens in [
+        "tauri::RunEvent::ExitRequested { api, code, .. } => {",
+        "tauri::RunEvent::Exit => {",
     ] {
-        let arm = block_after(source, opens);
+        let arm = block_after(&main, opens);
         assert!(
             arm.contains("exit_runtime::door_line(road)"),
             "a road out of the window says no door line:\n{arm}"

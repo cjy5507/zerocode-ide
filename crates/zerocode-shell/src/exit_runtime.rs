@@ -260,6 +260,7 @@ struct Notice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NoticeLine {
+    pub(crate) request_id: u64,
     pub(crate) road: &'static str,
     pub(crate) door: Option<&'static str>,
     pub(crate) seconds: i64,
@@ -267,8 +268,9 @@ pub(crate) struct NoticeLine {
 }
 
 impl NoticeLine {
-    fn of(asking: Asking, seconds: i64, held: bool) -> Self {
+    fn of(request_id: u64, asking: Asking, seconds: i64, held: bool) -> Self {
         Self {
+            request_id,
             road: asking.word(),
             door: match asking {
                 Asking::Restart(door) => door.map(RestartDoor::word),
@@ -306,17 +308,29 @@ pub(crate) enum ExitBeat {
     Unread(Asking),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Display {
+    Pending,
+    Web,
+    Native,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Question {
+    busy: Busy,
+    display: Display,
+}
+
 /// The window's way out, as far as it has got.
 #[derive(Debug, Default)]
 struct Exiting {
     road: Option<ExitRoad>,
-    /// The close question to re-send if the webview was not listening yet.
-    question: Option<Busy>,
+    question: Option<Question>,
     /// A cancelled census or a late answer must not authorize a later close.
     request: u64,
     /// Quit ends the app even if another window is open. It is not an exit
     /// road until the shared close decision has actually approved it.
-    quit: bool,
+    quit: Option<ExitRoad>,
     wait: Option<Wait>,
     choice: Choice,
     /// The person chose to go, or the census found
@@ -346,7 +360,7 @@ static EXITING: Mutex<Exiting> = Mutex::new(Exiting {
     road: None,
     question: None,
     request: 0,
-    quit: false,
+    quit: None,
     wait: None,
     choice: Choice::Unasked,
     confirmed: false,
@@ -471,24 +485,51 @@ fn next_request(state: &mut Exiting) {
 }
 
 fn asked(state: &mut Exiting, busy: Busy) -> u64 {
-    state.question = Some(busy);
+    state.question = Some(Question {
+        busy,
+        display: Display::Pending,
+    });
     state.wait = None;
     state.notice = None;
     state.request
 }
 
+fn current(state: &Exiting, id: u64, display: Display) -> bool {
+    state.request == id
+        && !state.confirmed
+        && state.road.is_none()
+        && state
+            .question
+            .is_some_and(|question| question.display == display)
+}
+
+pub(crate) fn close_shown(id: u64) -> bool {
+    claim(&mut exiting(), id, Display::Web)
+}
+
+/// Only one of the visible web question and the native fallback can win.
+fn claim(state: &mut Exiting, id: u64, display: Display) -> bool {
+    if !current(state, id, Display::Pending) {
+        return false;
+    }
+    if let Some(question) = &mut state.question {
+        question.display = display;
+    }
+    true
+}
+
 /// Only the answer to the current question can authorize a close. Restart
 /// buttons ask in the webview and must not inherit a pending system quit.
 fn answer(state: &mut Exiting, asking: Asking, close_id: Option<u64>) -> Result<(), String> {
-    if state.road.is_some()
-        || state.confirmed
-        || (asking == Asking::Close
-            && (state.question.is_none() || close_id != Some(state.request)))
-    {
+    let valid = match asking {
+        Asking::Close => close_id.is_some_and(|id| current(state, id, Display::Web)),
+        Asking::Restart(_) => close_id.is_none() && !state.reading && state.question.is_none(),
+    };
+    if !valid || state.road.is_some() || state.confirmed {
         return Err("이미 끝난 종료 요청입니다".into());
     }
     if asking != Asking::Close {
-        state.quit = false;
+        state.quit = None;
     }
     next_request(state);
     Ok(())
@@ -503,7 +544,7 @@ pub(crate) fn arm(
     close_id: Option<u64>,
 ) -> Result<Option<Busy>, String> {
     let mut state = exiting();
-    let busy = state.question.filter(|_| asking == Asking::Close);
+    let busy = state.question.map(|question| question.busy);
     answer(&mut state, asking, close_id)?;
     state.notice = None;
     state.by = Some((asking, crate::cmd::board::window_word(by)));
@@ -542,20 +583,28 @@ pub(crate) fn cancel(close_id: Option<u64>) {
 }
 
 fn cancel_request(state: &mut Exiting, close_id: Option<u64>) {
-    if state.confirmed || state.road.is_some() || close_id.is_some_and(|id| id != state.request) {
+    let valid = match close_id {
+        Some(id) => current(state, id, Display::Web),
+        None => state.wait.is_some() || state.notice.is_some(),
+    };
+    if !valid || state.confirmed || state.road.is_some() {
         return;
     }
+    reset(state);
+}
+
+fn reset(state: &mut Exiting) {
     next_request(state);
-    state.quit = false;
+    state.quit = None;
     state.wait = None;
     state.notice = None;
     state.hand_ms = None;
     state.by = None;
 }
 
-pub(crate) fn approved_quit() -> bool {
+pub(crate) fn approved_quit() -> Option<ExitRoad> {
     let state = exiting();
-    state.quit && state.confirmed
+    state.quit.filter(|_| state.confirmed)
 }
 
 /// Failing to post an approved close must not let a future press skip its census.
@@ -564,7 +613,7 @@ pub(crate) fn close_failed() {
     if state.road.is_none() {
         state.confirmed = false;
         state.choice = Choice::Unasked;
-        cancel_request(&mut state, None);
+        reset(&mut state);
     }
 }
 
@@ -613,7 +662,9 @@ fn door_said(state: &Exiting, road: ExitRoad) -> String {
             && match road {
                 ExitRoad::Restart(_) => matches!(asking, Asking::Restart(_)),
                 ExitRoad::Close => *asking == Asking::Close,
-                ExitRoad::Terminate if state.quit => *asking == Asking::Close,
+                ExitRoad::Terminate | ExitRoad::Tray if state.quit == Some(road) => {
+                    *asking == Asking::Close
+                }
                 _ => false,
             }
     });
@@ -740,8 +791,10 @@ pub(crate) trait Closing: Send + Sync + 'static {
     /// holds four commands and waits when full, and runs the host's `ps` —
     /// so it is read on a thread of its own, never in the close event.
     fn census(&self) -> Busy;
-    /// False if the question could not be sent. A later press can try again.
-    fn ask(&self, busy: Busy, close_id: u64) -> bool;
+    fn withdraw_notice(&self, request_id: u64);
+    fn ask(&self, busy: Busy, close_id: u64, overdue: bool) -> bool;
+    /// False if there is no native prompt or it couldn't be scheduled.
+    fn fallback(&self, close_id: u64) -> bool;
     /// Nothing in progress: the window closes again, and passes.
     fn close(&self);
 }
@@ -756,12 +809,12 @@ pub(crate) trait Closing: Send + Sync + 'static {
 /// (2,027 ms) until it was started again 20 and 34 s later, and the person
 /// saw a crash.
 pub(crate) fn close_pressed(window: impl Closing) -> bool {
-    press_close(&EXITING, window, false)
+    press_close(&EXITING, window, None)
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn quit_pressed(window: impl Closing) -> bool {
-    press_close(&EXITING, window, true)
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn quit_pressed(window: impl Closing, road: ExitRoad) -> bool {
+    press_close(&EXITING, window, Some(road))
 }
 
 /// The thread a close's census is read on, by the name a sample shows.
@@ -772,8 +825,12 @@ const CLOSE_THREAD: &str = "zerocode-close";
 const WAIT_CENSUS_THREAD: &str = "zerocode-wait-census";
 
 /// [`close_pressed`], on the way out `cell` holds.
-fn press_close(cell: &'static Mutex<Exiting>, window: impl Closing, quit: bool) -> bool {
-    let (reading, question) = {
+fn press_close(
+    cell: &'static Mutex<Exiting>,
+    window: impl Closing,
+    quit: Option<ExitRoad>,
+) -> bool {
+    let (reading, question, withdrawn) = {
         let mut state = lock(cell);
         if state.road.is_some() {
             return false;
@@ -781,31 +838,48 @@ fn press_close(cell: &'static Mutex<Exiting>, window: impl Closing, quit: bool) 
         if state.confirmed {
             // Let the approved window.close() through. A concurrent Quit
             // must not preempt the already scheduled close or restart.
-            return quit;
+            return quit.is_some();
         }
-        if state.reading || state.wait.is_some() || state.notice.is_some() {
+        if state.wait.is_some() || (state.notice.is_some() && quit.is_none()) {
             return true;
         }
-        // emit_to can succeed without a listener during page load. Re-send
-        // the same question on retry, never a second decision or census.
-        if state.question.is_none() {
-            next_request(&mut state);
-            state.quit = quit;
+        let withdrawn = state.notice.take().map(|_| state.request);
+        if withdrawn.is_some() {
+            state.hand_ms = None;
+            state.by = None;
         }
+        if !state.reading && state.question.is_none() {
+            state.quit = quit;
+        } else {
+            state.quit = state.quit.or(quit);
+        }
+        // Never postpone a pending fallback or stack native dialogs. If the
+        // page froze *after* displaying the question, retry with a fresh ID.
+        if state.reading || state.question.is_some_and(|q| q.display != Display::Web) {
+            return true;
+        }
+        let question = state.question.map(|q| q.busy);
+        next_request(&mut state);
         state.reading = true;
         (
             Reading {
                 cell,
                 id: state.request,
             },
-            state.question,
+            question,
+            withdrawn,
         )
     };
     // Even if spawning fails the closure drops Reading and the next press
     // can retry. Never turn an unavailable thread into permission to quit.
     if let Err(error) = std::thread::Builder::new()
         .name(CLOSE_THREAD.to_string())
-        .spawn(move || read_close(reading, question, window))
+        .spawn(move || {
+            if let Some(id) = withdrawn {
+                window.withdraw_notice(id);
+            }
+            read_close(reading, question, window);
+        })
     {
         eprintln!("exit: cannot start close census: {error}");
     }
@@ -830,11 +904,79 @@ fn read_close(reading: Reading, question: Option<Busy>, window: impl Closing) {
             settle(&mut state, Asking::Close, Choice::Unasked);
         }
     }
-    if !busy.busy {
+    if busy.busy {
+        let (cell, id) = (reading.cell, reading.id);
+        drop(reading);
+        show_question(cell, window, busy, id, false);
+    } else {
         window.close();
-    } else if !window.ask(busy, reading.id) {
-        cancel_request(&mut lock(reading.cell), Some(reading.id));
     }
+}
+
+pub(crate) fn ask_overdue(window: impl Closing, busy: Busy, id: u64) {
+    show_question(&EXITING, Arc::new(window), busy, id, true);
+}
+
+const DISPLAY_PATIENCE: Duration = Duration::from_secs(3);
+
+/// Arm before emitting: a stuck delivery and a successful emit to a dead
+/// webview both need a way out. No deadline ever approves a close.
+fn show_question(
+    cell: &'static Mutex<Exiting>,
+    window: Arc<impl Closing>,
+    busy: Busy,
+    id: u64,
+    overdue: bool,
+) {
+    let pending = Arc::clone(&window);
+    let timer = std::thread::Builder::new()
+        .name("zerocode-close-display".into())
+        .spawn(move || {
+            std::thread::sleep(DISPLAY_PATIENCE);
+            fallback(cell, &*pending, id);
+        });
+    if timer.is_err() || !window.ask(busy, id, overdue) {
+        fallback(cell, &*window, id);
+    }
+}
+
+fn fallback(cell: &Mutex<Exiting>, window: &impl Closing, id: u64) {
+    if !claim(&mut lock(cell), id, Display::Native) {
+        return;
+    }
+    if !window.fallback(id) {
+        let mut state = lock(cell);
+        if current(&state, id, Display::Native) {
+            reset(&mut state);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn confirm_native(id: u64, ask: impl FnOnce() -> bool) -> bool {
+    native_answer(&EXITING, id, ask)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn native_answer(cell: &Mutex<Exiting>, id: u64, ask: impl FnOnce() -> bool) -> bool {
+    if !current(&lock(cell), id, Display::Native) {
+        return false;
+    }
+    // A modal AppKit loop can re-enter the application. Never hold the
+    // exit lock across it, and check ownership again before committing.
+    let approved = ask();
+    let mut state = lock(cell);
+    if !current(&state, id, Display::Native) {
+        return false;
+    }
+    if approved {
+        next_request(&mut state);
+        state.by = Some((Asking::Close, "native quit".into()));
+        settle(&mut state, Asking::Close, Choice::Now);
+    } else {
+        reset(&mut state);
+    }
+    approved
 }
 
 /// A close's census being read, until the reading ends however it ends —
@@ -854,7 +996,7 @@ impl Drop for Reading {
     }
 }
 
-/// A question needs no timer. Only waits and restart notices need the beat.
+/// Only waits and restart notices need the beat.
 pub(crate) fn watching() -> bool {
     let state = exiting();
     state.wait.is_some() || state.notice.is_some()
@@ -1034,7 +1176,7 @@ fn noticed(state: &mut Exiting, now_ms: i64) -> ExitBeat {
     if let Some(standing) = state.notice.as_mut() {
         standing.told = Some(told);
     }
-    ExitBeat::Notice(NoticeLine::of(notice.asking, told.0, told.1))
+    ExitBeat::Notice(NoticeLine::of(state.request, notice.asking, told.0, told.1))
 }
 
 fn settle(state: &mut Exiting, asking: Asking, choice: Choice) -> ExitBeat {
@@ -1122,6 +1264,7 @@ mod tests {
         assert_eq!(
             step(&mut state, MINUTE + 6_000, Some(census(0, 0))),
             ExitBeat::Notice(NoticeLine {
+                request_id: 0,
                 road: "restart",
                 door: Some("update-toast"),
                 seconds: 10,
@@ -1150,6 +1293,7 @@ mod tests {
         let mut state = Exiting::default();
         let line = |seconds, held| {
             ExitBeat::Notice(NoticeLine {
+                request_id: 0,
                 road: "restart",
                 door: Some("update-toast"),
                 seconds,
@@ -1291,10 +1435,8 @@ mod tests {
 
     #[test]
     fn a_close_question_nobody_answers_never_gives_consent() {
-        let mut close = Exiting {
-            question: Some(UNREAD),
-            ..Exiting::default()
-        };
+        let mut close = Exiting::default();
+        asked(&mut close, UNREAD);
         assert_eq!(step(&mut close, MINUTE - 1, None), ExitBeat::Nothing);
         assert_eq!(step(&mut close, MINUTE, None), ExitBeat::Nothing);
         assert_eq!(step(&mut close, 24 * 60 * MINUTE, None), ExitBeat::Nothing);
@@ -1448,7 +1590,7 @@ mod tests {
     fn a_window_is_leaving_once_a_road_is_named_and_not_while_it_only_asks() {
         let mut state = Exiting::default();
         assert!(state.road.is_none(), "a fresh window is already leaving");
-        state.question = Some(UNREAD);
+        asked(&mut state, UNREAD);
         state.question = None;
         assert!(state.road.is_none(), "an answered question is leaving");
         assert_eq!(
@@ -1481,6 +1623,8 @@ mod tests {
         census: Census,
         read: mpsc::Sender<std::thread::Thread>,
         asked: mpsc::Sender<Busy>,
+        native: mpsc::Sender<u64>,
+        withdrawn: mpsc::Sender<u64>,
         closed: mpsc::Sender<()>,
     }
 
@@ -1501,6 +1645,8 @@ mod tests {
     struct Said {
         read: mpsc::Receiver<std::thread::Thread>,
         asked: mpsc::Receiver<Busy>,
+        native: mpsc::Receiver<u64>,
+        withdrawn: mpsc::Receiver<u64>,
         closed: mpsc::Receiver<()>,
     }
 
@@ -1513,16 +1659,22 @@ mod tests {
             let (read, reads) = mpsc::channel();
             let (asked, asks) = mpsc::channel();
             let (closed, closes) = mpsc::channel();
+            let (native, alerts) = mpsc::channel();
+            let (withdrawn, notices) = mpsc::channel();
             (
                 Self {
                     census,
                     read,
                     asked,
+                    native,
+                    withdrawn,
                     closed,
                 },
                 Said {
                     read: reads,
                     asked: asks,
+                    native: alerts,
+                    withdrawn: notices,
                     closed: closes,
                 },
             )
@@ -1542,7 +1694,15 @@ mod tests {
             }
         }
 
-        fn ask(&self, busy: Busy, _: u64) -> bool {
+        fn withdraw_notice(&self, id: u64) {
+            let _ = self.withdrawn.send(id);
+        }
+
+        fn fallback(&self, id: u64) -> bool {
+            self.native.send(id).is_ok()
+        }
+
+        fn ask(&self, busy: Busy, _: u64, _: bool) -> bool {
             self.asked.send(busy).is_ok()
         }
 
@@ -1573,7 +1733,7 @@ mod tests {
         let (answer, answered) = mpsc::channel();
         let main = std::thread::spawn(move || {
             let started = std::time::Instant::now();
-            let held = press_close(cell, window, false);
+            let held = press_close(cell, window, None);
             let _ = answer.send((held, started.elapsed()));
         });
         (answered, main)
@@ -1651,7 +1811,7 @@ mod tests {
         let (mailbox, _actor) = an_idle_actor();
         let (window, said) = Window::new(mailbox, Busy::default());
         assert!(
-            press_close(cell, window, false),
+            press_close(cell, window, None),
             "the close went before its census was read"
         );
         assert_eq!(
@@ -1678,7 +1838,7 @@ mod tests {
         let (mailbox, _actor) = an_idle_actor();
         let (window, again) = Window::new(mailbox, Busy::default());
         assert!(
-            !press_close(cell, window, false),
+            !press_close(cell, window, None),
             "the close the census let go was held again"
         );
         assert!(
@@ -1695,7 +1855,7 @@ mod tests {
         let (mailbox, actor) = a_busy_actor();
         let (window, said) = Window::new(mailbox, census(1, 0));
         assert!(
-            press_close(cell, window, true),
+            press_close(cell, window, Some(ExitRoad::Terminate)),
             "the first press let the close go"
         );
         // The census stands in the actor's full mailbox from here on.
@@ -1706,7 +1866,7 @@ mod tests {
         let (mailbox, _idle) = an_idle_actor();
         let (window, again) = Window::new(mailbox, Busy::default());
         assert!(
-            press_close(cell, window, true),
+            press_close(cell, window, Some(ExitRoad::Terminate)),
             "a second press let the close go while its census was read"
         );
         assert!(
@@ -1730,13 +1890,13 @@ mod tests {
         let cell = a_window();
         let (mailbox, actor) = a_busy_actor();
         let (window, first) = Window::new(mailbox, Busy::default());
-        assert!(press_close(cell, window, true));
+        assert!(press_close(cell, window, Some(ExitRoad::Terminate)));
         first.read.recv_timeout(ANSWER).unwrap();
-        cancel_request(&mut lock(cell), None);
+        reset(&mut lock(cell));
 
         let (mailbox, _idle) = an_idle_actor();
         let (window, retry) = Window::new(mailbox, UNREAD);
-        assert!(press_close(cell, window, false));
+        assert!(press_close(cell, window, None));
         assert_eq!(retry.asked.recv_timeout(ANSWER), Ok(UNREAD));
         drop(actor);
         assert_eq!(
@@ -1744,7 +1904,11 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
         let state = lock(cell);
-        assert!(!state.confirmed && !state.quit && state.question == Some(UNREAD));
+        assert!(
+            !state.confirmed
+                && state.quit.is_none()
+                && state.question.map(|q| q.busy) == Some(UNREAD)
+        );
     }
 
     #[test]
@@ -1753,7 +1917,8 @@ mod tests {
         let (mailbox, _idle) = an_idle_actor();
         let (window, failed) = Window::new(mailbox, UNREAD);
         drop(failed.asked);
-        assert!(press_close(cell, window, true));
+        drop(failed.native);
+        assert!(press_close(cell, window, Some(ExitRoad::Terminate)));
         assert_eq!(
             failed.closed.recv_timeout(ANSWER),
             Err(mpsc::RecvTimeoutError::Disconnected)
@@ -1770,17 +1935,23 @@ mod tests {
         };
         let (mailbox, _idle) = an_idle_actor();
         let (window, retry) = Window::new(mailbox, busy);
-        assert!(press_close(cell, window, true));
+        assert!(press_close(cell, window, Some(ExitRoad::Terminate)));
         assert_eq!(retry.asked.recv_timeout(ANSWER), Ok(busy));
         let stale = lock(cell).request;
+        assert!(claim(&mut lock(cell), stale, Display::Web));
         cancel_request(&mut lock(cell), Some(stale));
         let (mailbox, _idle) = an_idle_actor();
         let (window, current) = Window::new(mailbox, UNREAD);
-        assert!(press_close(cell, window, true));
+        assert!(press_close(cell, window, Some(ExitRoad::Terminate)));
         assert_eq!(current.asked.recv_timeout(ANSWER), Ok(UNREAD));
         let mut state = lock(cell);
         let id = state.request;
         assert_ne!(id, stale);
+        assert!(!claim(&mut state, stale, Display::Web));
+        assert!(answer(&mut state, Asking::Close, Some(id)).is_err());
+        assert!(claim(&mut state, id, Display::Web));
+        assert!(!claim(&mut state, id, Display::Web));
+        assert!(!claim(&mut state, id, Display::Native));
         cancel_request(&mut state, Some(stale));
         assert!(answer(&mut state, Asking::Close, Some(stale)).is_err());
         assert!(answer(&mut state, Asking::Close, None).is_err());
@@ -1791,30 +1962,140 @@ mod tests {
             go(&mut state, Asking::Close, Choice::Now, 0),
             ExitBeat::Leave(Asking::Close)
         );
-        assert!(state.confirmed && state.quit);
+        assert!(state.confirmed && state.quit == Some(ExitRoad::Terminate));
         assert!(door_said(&state, ExitRoad::Terminate).contains("person"));
         assert!(answer(&mut state, Asking::Close, Some(id)).is_err());
     }
 
     #[test]
-    fn quit_does_not_replace_a_restart_notice_or_interrupt_teardown() {
+    fn a_silent_webview_hands_both_initial_and_overdue_questions_to_native_once() {
+        let cell = a_window();
+        let (mailbox, _actor) = an_idle_actor();
+        let (window, first) = Window::new(mailbox, UNREAD);
+        assert!(press_close(cell, window, Some(ExitRoad::Tray)));
+        assert_eq!(first.asked.recv_timeout(ANSWER), Ok(UNREAD));
+        let id = lock(cell).request;
+        let (window, again) = Window::answering(Census::Panics);
+        assert!(press_close(cell, window, Some(ExitRoad::Tray)));
+        assert!(again.read.try_recv().is_err());
+
+        let overdue = a_window();
+        *lock(overdue) = waiting_on(Asking::Close);
+        let ExitBeat::AskAgain(_, busy, Some(late)) =
+            step(&mut lock(overdue), 10 * MINUTE, Some(UNREAD))
+        else {
+            panic!("an expired close must ask again");
+        };
+        let (window, second) = Window::answering(Census::Panics);
+        show_question(overdue, Arc::new(window), busy, late, true);
+        assert_eq!(second.asked.recv_timeout(ANSWER), Ok(UNREAD));
+        assert_eq!(first.native.recv_timeout(ANSWER), Ok(id));
+        assert_eq!(second.native.recv_timeout(ANSWER), Ok(late));
+        for (cell, id) in [(cell, id), (overdue, late)] {
+            let mut state = lock(cell);
+            assert!(!claim(&mut state, id, Display::Web));
+            assert!(!claim(&mut state, id, Display::Native));
+            assert!(answer(&mut state, Asking::Close, Some(id)).is_err());
+            assert!(answer(&mut state, Asking::Restart(None), None).is_err());
+            cancel_request(&mut state, Some(id));
+            cancel_request(&mut state, None);
+            assert!(current(&state, id, Display::Native));
+            assert!(!state.confirmed && state.road.is_none());
+        }
+        assert!(!native_answer(overdue, late, || false));
+        assert!(!native_answer(overdue, late, || panic!("stale alert")));
+        let (mailbox, _actor) = an_idle_actor();
+        let (window, retry) = Window::new(mailbox, Busy::default());
+        assert!(press_close(overdue, window, Some(ExitRoad::Tray)));
+        assert_eq!(retry.closed.recv_timeout(ANSWER), Ok(()));
+        assert_eq!(lock(overdue).choice, Choice::Unasked);
+        assert!(native_answer(cell, id, || true));
+        assert!(!native_answer(cell, id, || panic!("duplicate alert")));
+        let state = lock(cell);
+        assert!(state.confirmed && state.quit == Some(ExitRoad::Tray));
+        assert_eq!(state.choice, Choice::Now);
+        assert!(door_said(&state, ExitRoad::Tray).contains("exit door tray · by native quit"));
+    }
+
+    #[test]
+    fn failed_delivery_asks_natively_and_stale_modal_results_cannot_approve_a_retry() {
+        let cell = a_window();
+        let (mailbox, _actor) = an_idle_actor();
+        let (window, failed) = Window::new(mailbox, UNREAD);
+        drop(failed.asked);
+        assert!(press_close(cell, window, Some(ExitRoad::Tray)));
+        let id = failed.native.recv_timeout(ANSWER).unwrap();
+        assert!(!native_answer(cell, id, || {
+            // The modal can process events: the lock must be available here.
+            reset(&mut cell.try_lock().unwrap());
+            true
+        }));
+        let (mailbox, _actor) = an_idle_actor();
+        let (window, retry) = Window::new(mailbox, UNREAD);
+        assert!(press_close(cell, window, None));
+        assert_eq!(retry.asked.recv_timeout(ANSWER), Ok(UNREAD));
+        let mut state = lock(cell);
+        assert!(!state.confirmed && state.quit.is_none());
+        let fresh = state.request;
+        assert!(claim(&mut state, fresh, Display::Web));
+        cancel_request(&mut state, Some(id));
+        assert!(current(&state, fresh, Display::Web));
+    }
+
+    #[test]
+    fn a_page_stalled_after_ack_can_be_replaced_without_a_second_census() {
+        let cell = a_window();
+        go(&mut lock(cell), Asking::Restart(None), Choice::Now, 0);
+        let (mailbox, _actor) = an_idle_actor();
+        let (window, asked) = Window::new(mailbox, UNREAD);
+        assert!(press_close(cell, window, Some(ExitRoad::Tray)));
+        assert_eq!(asked.withdrawn.recv_timeout(ANSWER), Ok(0));
+        assert_eq!(asked.asked.recv_timeout(ANSWER), Ok(UNREAD));
+        let old = lock(cell).request;
+        assert!(claim(&mut lock(cell), old, Display::Web));
+        let (window, retry) = Window::answering(Census::Panics);
+        assert!(press_close(cell, window, Some(ExitRoad::Terminate)));
+        assert_eq!(retry.asked.recv_timeout(ANSWER), Ok(UNREAD));
+        assert!(retry.read.try_recv().is_err());
+        let mut state = lock(cell);
+        assert_eq!(step(&mut state, 10 * SECOND_MS, None), ExitBeat::Nothing);
+        assert!(!state.confirmed && state.quit == Some(ExitRoad::Tray));
+        let fresh = state.request;
+        assert_ne!(fresh, old);
+        assert!(!claim(&mut state, old, Display::Native));
+        assert!(claim(&mut state, fresh, Display::Web));
+        cancel_request(&mut state, Some(fresh));
+        assert!(state.road.is_none() && state.quit.is_none() && state.question.is_none());
+    }
+
+    #[test]
+    fn quit_retracts_a_restart_notice_but_does_not_interrupt_teardown() {
         let cell = a_window();
         let restart = Asking::Restart(Some(RestartDoor::UpdateToast));
         go(&mut lock(cell), restart, Choice::Now, 0);
         let (mailbox, _idle) = an_idle_actor();
         let (window, said) = Window::new(mailbox.clone(), Busy::default());
-        assert!(press_close(cell, window, true));
-        assert!(said.read.try_recv().is_err());
+        assert!(press_close(cell, window, Some(ExitRoad::Terminate)));
+        assert_eq!(said.withdrawn.recv_timeout(ANSWER), Ok(0));
+        assert_eq!(said.closed.recv_timeout(ANSWER), Ok(()));
+        assert_eq!(
+            step(&mut lock(cell), 10 * SECOND_MS, None),
+            ExitBeat::Nothing
+        );
+        assert_eq!(lock(cell).quit, Some(ExitRoad::Terminate));
+
+        let cell = a_window();
+        go(&mut lock(cell), restart, Choice::Now, 0);
         assert_eq!(
             step(&mut lock(cell), 10 * SECOND_MS, None),
             ExitBeat::Leave(restart)
         );
         let (window, _) = Window::new(mailbox.clone(), UNREAD);
-        assert!(press_close(cell, window, true));
+        assert!(press_close(cell, window, Some(ExitRoad::Terminate)));
         lock(cell).road = Some(ExitRoad::Restart(Some(RestartDoor::UpdateToast)));
         let (window, _) = Window::new(mailbox, UNREAD);
-        assert!(!press_close(cell, window, true));
-        assert!(!lock(cell).quit);
+        assert!(!press_close(cell, window, Some(ExitRoad::Terminate)));
+        assert!(lock(cell).quit.is_none());
     }
 
     /// A census the ledger's actor never answers: its thread parks for good,
@@ -1831,7 +2112,7 @@ mod tests {
         let (window, said) = Window::answering(Census::Never);
         let pressed = std::time::Instant::now();
         assert!(
-            press_close(cell, window, true),
+            press_close(cell, window, Some(ExitRoad::Terminate)),
             "the close went before its census was read"
         );
         assert_eq!(
@@ -1855,7 +2136,7 @@ mod tests {
         let cell = a_window();
         let (window, said) = Window::answering(Census::Panics);
         assert!(
-            press_close(cell, window, false),
+            press_close(cell, window, None),
             "the close went before its census was read"
         );
         assert_eq!(said.asked.recv_timeout(ANSWER), Ok(UNREAD));

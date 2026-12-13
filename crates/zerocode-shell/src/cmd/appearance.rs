@@ -1346,7 +1346,15 @@ pub(crate) fn close_asks_first(app: &AppHandle) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn quit_asks_first(app: &AppHandle) -> bool {
-    exit_runtime::quit_pressed(MainWindowClose(app.clone()))
+    exit_runtime::quit_pressed(
+        MainWindowClose(app.clone()),
+        exit_runtime::ExitRoad::Terminate,
+    )
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn tray_quit_asks_first(app: &AppHandle) {
+    exit_runtime::quit_pressed(MainWindowClose(app.clone()), exit_runtime::ExitRoad::Tray);
 }
 
 /// The main window's doors for a press of its close: the one census, the
@@ -1359,14 +1367,53 @@ impl exit_runtime::Closing for MainWindowClose {
         take_census(&self.0).busy()
     }
 
-    fn ask(&self, busy: crate::orchestration::restart_census::Busy, close_id: u64) -> bool {
+    fn withdraw_notice(&self, request_id: u64) {
+        let _ = self
+            .0
+            .emit_to(crate::MAIN_WINDOW_LABEL, "exit:withdraw-notice", request_id);
+    }
+
+    fn ask(
+        &self,
+        busy: crate::orchestration::restart_census::Busy,
+        close_id: u64,
+        overdue: bool,
+    ) -> bool {
         let mut census = LeaveCensus::of(exit_runtime::Asking::Close, busy);
         census.close_id = Some(close_id);
+        let event = if overdue { "exit:overdue" } else { "exit:ask" };
         bring_main_window_forward(&self.0)
             && self
                 .0
-                .emit_to(crate::MAIN_WINDOW_LABEL, "exit:ask", census)
+                .emit_to(crate::MAIN_WINDOW_LABEL, event, census)
                 .is_ok()
+    }
+
+    fn fallback(&self, close_id: u64) -> bool {
+        #[cfg(target_os = "macos")]
+        let scheduled = {
+            let app = self.0.clone();
+            self.0
+                .run_on_main_thread(move || {
+                    if exit_runtime::confirm_native(close_id, || {
+                        let settings = remembered_settings(app.state::<AppState>().settings());
+                        let locale = match settings.document.locale.as_str() {
+                            "system" => &settings.system_locale,
+                            language => language,
+                        };
+                        crate::macos_close::confirm(locale)
+                    }) {
+                        leave(&app, exit_runtime::Asking::Close);
+                    }
+                })
+                .is_ok()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let scheduled = false;
+        let _ = self
+            .0
+            .emit_to(crate::MAIN_WINDOW_LABEL, "exit:withdraw-close", close_id);
+        scheduled
     }
 
     fn close(&self) {
@@ -1379,6 +1426,11 @@ impl exit_runtime::Closing for MainWindowClose {
             exit_runtime::close_failed();
         }
     }
+}
+
+#[tauri::command]
+pub(crate) fn leave_shown(webview: tauri::Webview, close_id: u64) -> bool {
+    crate::from_the_main_webview(&webview).is_ok() && exit_runtime::close_shown(close_id)
 }
 
 /// 「끝나면」: wait on this road for the first gap (t-6428), answering the
@@ -1512,16 +1564,15 @@ pub(crate) fn beat_leaving(app: &AppHandle) {
         exit_runtime::ExitBeat::Notice(line) => {
             let _ = app.emit_to(crate::MAIN_WINDOW_LABEL, "exit:notice", line);
         }
-        exit_runtime::ExitBeat::AskAgain(asking, busy, close_id) => {
-            let mut census = LeaveCensus::of(asking, busy);
-            census.close_id = close_id;
-            if app
-                .emit_to(crate::MAIN_WINDOW_LABEL, "exit:overdue", census)
-                .is_err()
-                && close_id.is_some()
-            {
-                exit_runtime::cancel(close_id);
-            }
+        exit_runtime::ExitBeat::AskAgain(_, busy, Some(id)) => {
+            exit_runtime::ask_overdue(MainWindowClose(app.clone()), busy, id);
+        }
+        exit_runtime::ExitBeat::AskAgain(asking, busy, None) => {
+            let _ = app.emit_to(
+                crate::MAIN_WINDOW_LABEL,
+                "exit:overdue",
+                LeaveCensus::of(asking, busy),
+            );
         }
         exit_runtime::ExitBeat::Leave(asking) => {
             let handle = app.clone();
@@ -1553,10 +1604,9 @@ fn leave(app: &AppHandle, asking: exit_runtime::Asking) {
             relaunch_window(app.clone(), door.map(|door| door.word().to_string()));
         }
         exit_runtime::Asking::Close => {
-            if exit_runtime::approved_quit() {
-                // AppKit already cancelled the original Quit. Ask Tauri to
-                // exit all windows, including a hidden secondary window.
-                exit_runtime::begin(exit_runtime::ExitRoad::Terminate);
+            if let Some(road) = exit_runtime::approved_quit() {
+                // ExitRequested logs this origin and runs the shared goodbye.
+                exit_runtime::begin(road);
                 app.exit(0);
             } else if app
                 .get_webview_window(crate::MAIN_WINDOW_LABEL)

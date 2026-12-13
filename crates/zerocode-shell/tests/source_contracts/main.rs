@@ -6381,11 +6381,30 @@ mod tests {
                 "the normal shutdown road does not record `{reason}`"
             );
         }
-        assert!(
-            native.contains("exit requested: native tray quit")
-                && native.find("exit requested: native tray quit") < native.find("app.exit(0)"),
-            "the tray quit gesture reaches app.exit without naming its reason"
+        let quit = block_after(native, "QUIT_ID => {");
+        let guard = block_after(shipped, "pub(crate) fn tray_quit_asks_first(");
+        let leave = block_after(
+            shipped,
+            "fn leave(app: &AppHandle, asking: exit_runtime::Asking)",
         );
+        assert!(
+            quit.contains("exit requested: native tray quit")
+                && quit.contains("crate::cmd::appearance::tray_quit_asks_first(app)")
+                && guard.contains("exit_runtime::quit_pressed(")
+                && guard.contains("ExitRoad::Tray")
+                && leave.contains("if let Some(road) = exit_runtime::approved_quit()")
+                && leave.contains("exit_runtime::begin(road);")
+                && leave.contains("app.exit(0)"),
+            "the tray must keep its origin through the shared quit decision"
+        );
+        for early in [
+            "begin_exit(",
+            "exit_runtime::begin(",
+            "goodbye_within(",
+            "app.exit(",
+        ] {
+            assert!(!quit.contains(early), "the tray bypassed approval: {quit}");
+        }
     }
 
     /// The change row speaks Orca's whole sentence, and the diff header
