@@ -17065,6 +17065,90 @@ mod tests {
         harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
     }
 
+    async fn select_named_steer(
+        harness: &mut IdeTestHarness,
+        stream: &mut (impl futures_util::Stream<Item = std::io::Result<crossterm::event::Event>> + Unpin),
+        ui: &super::Ui,
+        state: &super::TurnPriorityState,
+    ) -> (u64, super::TurnPriorityEvent<()>) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let turn_id = harness.channel.begin_turn();
+        let request = json!({
+            "jsonrpc":"2.0", "id":1, "method":"session.steer",
+            "params":{"text":"named", "turn_id":turn_id},
+        });
+        harness.rpc_write.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        let info = harness.rpc("session.info", json!({})).await;
+        assert!(info.get("error").is_none(), "{info}");
+        let selected = tokio::time::timeout(Duration::from_secs(2), poll_closing_priority_event(
+            &mut std::future::pending::<()>(), std::future::pending(), stream, ui, state, Some(&harness.channel),
+        )).await.expect("queued steer not selected");
+        (turn_id, selected)
+    }
+
+    async fn assert_named_result(harness: &mut IdeTestHarness, turn_id: u64, accepted: bool) {
+        let line = tokio::time::timeout(Duration::from_secs(2), harness.rpc_lines.next_line())
+            .await.expect("missing steer receipt").unwrap().unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], 1);
+        if accepted {
+            assert_eq!(reply["result"], json!({"turn_id":turn_id, "receipt":"consumed"}));
+        } else {
+            assert_eq!(reply["error"]["code"], crate::ide::channel::wire::CODE_STEER_DENIED, "{reply}");
+        }
+        assert!(harness.rpc("session.info", json!({})).await.get("error").is_none());
+        assert!(harness.channel.take_incoming().is_empty());
+        harness.channel.end_turn(turn_id, events::TurnOutcome::Completed, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn d13_tui_named_steer_checks_pty_after_selection() {
+        use std::os::fd::AsFd as _;
+
+        for hangup in [false, true] {
+            let pty = crate::tui::test_pty::open_pty(None).unwrap();
+            let inbox = super::TerminalInbox::on_test_pty(
+                futures_util::stream::pending(), pty.slave.as_fd().try_clone_to_owned().unwrap(),
+            );
+            let mut stream = super::PeekableEvents::new(inbox);
+            let mut harness = IdeTestHarness::open().await;
+            let mut ui = marks_turn();
+            let mut state = super::TurnPriorityState::default();
+            let mut control = ClosingTurnControl::default();
+            let (turn_id, event) = select_named_steer(&mut harness, &mut stream, &ui, &state).await;
+            if hangup {
+                disconnect_terminal(pty).await;
+            }
+            let _ = super::apply_turn_priority_event(
+                event, &mut stream, &mut ui, &mut control, Some(&harness.channel), &mut state,
+            );
+            assert_named_result(&mut harness, turn_id, !hangup).await;
+            assert_eq!(state.input_lost, hangup);
+            assert_eq!(control.cancels.get(), usize::from(hangup));
+            if hangup {
+                assert!(control.steers.borrow().is_empty());
+            } else {
+                assert_eq!(control.steers.borrow().as_slice(), ["named"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn d13_tui_named_steer_refused_by_turn_never_reports_success() {
+        let mut harness = IdeTestHarness::open().await;
+        let mut ui = marks_turn();
+        let mut state = super::TurnPriorityState::default();
+        let mut stream = pending_closing_stream();
+        let (turn_id, event) = select_named_steer(&mut harness, &mut stream, &ui, &state).await;
+        let _ = super::apply_turn_priority_event(
+            event, &mut stream, &mut ui, &mut NoopTurnControl, Some(&harness.channel), &mut state,
+        );
+        assert_named_result(&mut harness, turn_id, false).await;
+        assert!(!state.input_lost);
+    }
+
     async fn check_tui_steer_receipt(
         ui: &super::Ui,
         state: &super::TurnPriorityState,
