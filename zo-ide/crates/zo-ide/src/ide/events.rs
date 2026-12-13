@@ -495,6 +495,17 @@ impl EventsChannel {
         shells: usize,
         helpers: usize,
     ) {
+        self.finish_turn(turn_id, outcome, error, (shells, helpers), false);
+    }
+
+    pub(crate) fn finish_turn(
+        &self,
+        turn_id: u64,
+        outcome: TurnOutcome,
+        error: Option<&str>,
+        (shells, helpers): (usize, usize),
+        stopped: bool,
+    ) {
         for prompt_id in self.state.drain_prompts() {
             self.state
                 .publish(&channel::wire::PromptResolvedFrame::new(
@@ -502,7 +513,7 @@ impl EventsChannel {
                     ResolvedBy::Dismissed,
                 ));
         }
-        self.state.end_turn();
+        self.state.finish_turn(!stopped && outcome == TurnOutcome::Completed);
         self.state.told_shells(shells);
         self.state.publish_snapshot(
             FRAME_TURN,

@@ -12,10 +12,11 @@
 
 use std::sync::Arc;
 
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use super::auth::TokenPolicy;
 use super::state::{Answer, AnswerRefusal, ChannelState, Command, SteerRefusal};
@@ -73,11 +74,15 @@ async fn connection(
     let mut reader = BufReader::new(read);
     let mut line: Vec<u8> = Vec::new();
     let mut subscribed: Option<broadcast::Receiver<Arc<String>>> = None;
+    let mut deliveries = FuturesUnordered::new();
 
     loop {
         tokio::select! {
             // 요청이 프레임보다 먼저다: 답을 기다리는 사람이 있다.
             biased;
+            Some(response) = deliveries.next(), if !deliveries.is_empty() => {
+                write_line(&mut write, &serde_json::to_string(&response)?).await?;
+            },
             read = read_request_line(&mut reader, &mut line) => match read {
                 Ok(true) => {
                     let request = String::from_utf8_lossy(&line).trim().to_string();
@@ -85,8 +90,20 @@ async fn connection(
                     if request.is_empty() {
                         continue;
                     }
-                    let response = handle_line(&state, &auth, &request, &mut subscribed);
-                    write_line(&mut write, &serde_json::to_string(&response)?).await?;
+                    let mut receipt = None;
+                    let response = handle_line(&state, &auth, &request, &mut subscribed, &mut receipt);
+                    if let Some(delivered) = receipt {
+                        // Waiting inline would also hold the stop or denial that ends this turn.
+                        deliveries.push(async move {
+                            if delivered.await.is_ok() {
+                                response
+                            } else {
+                                RpcResponse::err(response.id, CODE_STEER_DENIED, "turn ended before steer delivery")
+                            }
+                        });
+                    } else {
+                        write_line(&mut write, &serde_json::to_string(&response)?).await?;
+                    }
                 }
                 Ok(false) | Err(_) => return Ok(()),
             },
@@ -164,6 +181,7 @@ fn handle_line(
     auth: &TokenPolicy,
     line: &str,
     subscribed: &mut Option<broadcast::Receiver<Arc<String>>>,
+    receipt: &mut Option<oneshot::Receiver<()>>,
 ) -> RpcResponse {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return RpcResponse::err(0, CODE_INVALID_REQUEST, "line is not JSON");
@@ -182,6 +200,16 @@ fn handle_line(
             CODE_UNAUTHORIZED,
             "missing or wrong token for this events channel",
         );
+    }
+    if request.method == method::STEER && request.params["kind"].is_null()
+        && request.params["turn_id"].is_u64()
+    {
+        let (tx, rx) = oneshot::channel();
+        let response = steer(state, &request.params, id, Some(tx));
+        if response.error.is_none() {
+            *receipt = Some(rx);
+        }
+        return response;
     }
     dispatch(state, &request, subscribed)
 }
@@ -256,7 +284,7 @@ fn dispatch(
         method::PERMISSION_RESPOND => permission_respond(state, params, id),
         method::QUESTION_RESPOND => question_respond(state, params, id),
         method::CANCEL_TURN => cancel_turn(state, params, id),
-        method::STEER => steer(state, params, id),
+        method::STEER => steer(state, params, id, None),
         zerocode_core::conversation_control::REQUEST_METHOD => conversation_action(state, params, id),
         zerocode_core::conversation_control::RESULT_METHOD => conversation_result(state, params, id),
         zerocode_core::run_link::OPEN_METHOD => open_run(state, params, id),
@@ -550,7 +578,7 @@ fn cancel_turn(state: &ChannelState, params: &Value, id: u64) -> RpcResponse {
     RpcResponse::ok(id, json!({ "cancelled": cancelled, "turn_id": running }))
 }
 
-fn steer(state: &ChannelState, params: &Value, id: u64) -> RpcResponse {
+fn steer(state: &ChannelState, params: &Value, id: u64, receipt: Option<oneshot::Sender<()>>) -> RpcResponse {
     if let Err(response) = session_matches(state, params, id) {
         return response;
     }
@@ -574,9 +602,12 @@ fn steer(state: &ChannelState, params: &Value, id: u64) -> RpcResponse {
         }
     }
     let asked = params.get("turn_id").and_then(Value::as_u64);
+    if asked.is_none() && !params["turn_id"].is_null() {
+        return RpcResponse::err(id, CODE_INVALID_PARAMS, "session.steer needs an unsigned turn_id");
+    }
     // `receipt` is appended for the parent's reader (t-2513 §2.3); the
     // `turn_id` older callers read is unchanged.
-    match state.steer(asked, text.to_string()) {
+    match state.queue_steer(asked, text.to_string(), receipt) {
         Ok(None) => RpcResponse::ok(
             id,
             json!({
@@ -736,7 +767,7 @@ mod tests {
         let invalid = dispatch(&state, &request("session.capabilities", json!([])), &mut None);
         assert_eq!(code_of(&invalid), Some(CODE_INVALID_PARAMS));
         let response = handle_line(&state, &TokenPolicy::new(Some("canary-secret".into())),
-            r#"{"jsonrpc":"2.0","id":1,"method":"session.capabilities","params":{}}"#, &mut None);
+            r#"{"jsonrpc":"2.0","id":1,"method":"session.capabilities","params":{}}"#, &mut None, &mut None);
         assert_eq!(code_of(&response), Some(CODE_UNAUTHORIZED));
     }
 

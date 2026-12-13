@@ -277,7 +277,7 @@ impl TurnScaffold<'_> {
             return;
         };
         let (result, error) = outcome.turn_outcome();
-        channel.end_turn_leaving(turn_id, result, error, self.shells, self.helpers);
+        channel.finish_turn(turn_id, result, error, (self.shells, self.helpers), self.cancelled());
     }
 
     /// The turn leaves `shells` and `helpers` of its own running. Told before

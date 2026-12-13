@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use runtime::message_stream::{PermissionDecision, RenderBlock, ToolCallStatus};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch, Notify};
+use tokio::sync::{broadcast, oneshot, watch, Notify};
 
 /// 구독자가 뒤처졌을 때 버퍼가 붙드는 줄 수. 한 턴의 델타는 이보다 훨씬
 /// 많지만, 뒤처진 구독자에게 중요한 것은 최신 상태이지 놓친 델타가 아니다 —
@@ -265,6 +265,13 @@ struct PromptSlot {
 struct QueuedCommand {
     command: Command,
     bound_turn: Option<u64>,
+    delivery: Delivery,
+}
+
+enum Delivery {
+    Ordinary,
+    TeammateHandoff,
+    Named(oneshot::Sender<()>),
 }
 
 impl QueuedCommand {
@@ -272,12 +279,24 @@ impl QueuedCommand {
         Self {
             command,
             bound_turn,
+            delivery: Delivery::Ordinary,
         }
     }
 
     fn is_stale(&self, current_turn: Option<u64>) -> bool {
         self.bound_turn
             .is_some_and(|bound| current_turn != Some(bound))
+    }
+
+    fn into_live(self, current_turn: Option<u64>) -> Option<Command> {
+        if self.is_stale(current_turn) {
+            return None;
+        }
+        if let Delivery::Named(receipt) = self.delivery {
+            // A disconnected caller can already have retried elsewhere.
+            receipt.send(()).ok()?;
+        }
+        Some(self.command)
     }
 }
 
@@ -323,9 +342,9 @@ impl CommandQueue {
         Some(queued)
     }
 
-    fn retain<F: FnMut(&QueuedCommand) -> bool>(&mut self, mut keep: F) {
+    fn retain<F: FnMut(&mut QueuedCommand) -> bool>(&mut self, mut keep: F) {
         let stop_count = &mut self.stop_count;
-        self.items.retain(|queued| {
+        self.items.retain_mut(|queued| {
             let kept = keep(queued);
             if !kept && queued.command.is_turn_stop() {
                 debug_assert!(*stop_count > 0);
@@ -366,15 +385,14 @@ impl CommandQueue {
         self.stop_count = 0;
         std::mem::take(&mut self.items)
             .into_iter()
-            .filter(|queued| !queued.is_stale(current_turn))
-            .map(|queued| queued.command)
+            .filter_map(|queued| queued.into_live(current_turn))
             .collect()
     }
 
     fn pop_live(&mut self, current_turn: Option<u64>) -> Option<Command> {
         while let Some(queued) = self.pop_front() {
-            if !queued.is_stale(current_turn) {
-                return Some(queued.command);
+            if let Some(command) = queued.into_live(current_turn) {
+                return Some(command);
             }
         }
         None
@@ -998,12 +1016,18 @@ impl ChannelState {
 
     /// Atomically checks the active turn and queues a [`Command::Steer`].
     ///
-    /// While a turn is running, the steer is bound to that turn id so
-    /// [`Self::end_turn`], [`Self::begin_turn`], and dequeue paths drop it if
-    /// the turn ends before the frontend reads it. While idle, a teammate pane
-    /// (`accepts_idle_steer`) queues an unscoped steer for its next turn unless
-    /// a `turn_id` was named; a root pane refuses it.
+    /// Only unnamed teammate instructions can outlive a successful turn.
+    /// While idle a teammate accepts them for its next turn; a root refuses.
     pub fn steer(&self, asked: Option<u64>, text: String) -> Result<Option<u64>, SteerRefusal> {
+        self.queue_steer(asked, text, None)
+    }
+
+    pub(super) fn queue_steer(
+        &self,
+        asked: Option<u64>,
+        text: String,
+        receipt: Option<oneshot::Sender<()>>,
+    ) -> Result<Option<u64>, SteerRefusal> {
         let accepted = {
             let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
             let running = *turn;
@@ -1024,13 +1048,16 @@ impl ChannelState {
                     });
                 }
                 (_, Some(running_id)) => {
+                    let mut queued = QueuedCommand::new(Command::Steer { text }, Some(running_id));
+                    queued.delivery = match receipt {
+                        Some(sender) => Delivery::Named(sender),
+                        None if asked.is_none() && self.accepts_idle_steer() => Delivery::TeammateHandoff,
+                        None => Delivery::Ordinary,
+                    };
                     self.commands
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .push_back(QueuedCommand::new(
-                            Command::Steer { text },
-                            Some(running_id),
-                        ));
+                        .push_back(queued);
                     Some(running_id)
                 }
             }
@@ -1225,13 +1252,24 @@ impl ChannelState {
     /// 다음 턴까지 「일하는 중」으로 서서 멈춘 판이 영영 안 끊긴다(t-12076).
     /// 이 턴에 묶인 `CancelTurn` 과 `Steer` 도 같은 잠금 안에서 거둔다.
     pub fn end_turn(&self) {
+        self.finish_turn(false);
+    }
+
+    pub(crate) fn finish_turn(&self, completed: bool) {
         {
             let mut turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-            *turn = None;
-            self.commands
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|queued| !queued.is_stale(None));
+            let mut commands = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
+            let handoff = completed && self.accepts_idle_steer()
+                && (commands.stop_count == 0 || !commands.items.iter().any(|queued| {
+                    queued.command.is_turn_stop() && !queued.is_stale(*turn)
+                }));
+            let ended = turn.take();
+            commands.retain(|queued| {
+                if handoff && queued.bound_turn == ended && matches!(queued.delivery, Delivery::TeammateHandoff) {
+                    queued.bound_turn = None;
+                }
+                !queued.is_stale(None)
+            });
         }
         self.running_calls
             .lock()
@@ -1248,6 +1286,28 @@ impl ChannelState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn d6_channel_disconnected_named_steer_skips_only_its_own_command() {
+        use super::{ChannelState, Command};
+        for batch in [false, true] {
+            let state = ChannelState::new("test".into());
+            let turn = state.begin_turn();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.queue_steer(Some(turn), "abandoned".into(), Some(tx)).unwrap();
+            drop(rx);
+            let (live_tx, mut live_rx) = tokio::sync::oneshot::channel();
+            state.queue_steer(Some(turn), "live".into(), Some(live_tx)).unwrap();
+            let expected = Command::Steer { text: "live".into() };
+            if batch {
+                assert_eq!(state.take_commands(), [expected]);
+            } else {
+                assert_eq!(state.pop_command(), Some(expected));
+            }
+            assert_eq!(live_rx.try_recv(), Ok(()));
+            assert!(state.take_commands().is_empty());
+        }
+    }
+
     #[test]
     fn conversation_controls_are_bounded_and_a_receipt_is_not_a_second_execution() {
         use zerocode_core::conversation_control::Action;
