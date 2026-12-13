@@ -31366,6 +31366,39 @@ mod tests {
              handed:\n{judgment}"
         );
 
+        let restoring = block_after(
+            window,
+            "async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {",
+        );
+        // Only the terminals may yield. Each read must reject its own stale
+        // reply before the next read or the choice of agent.
+        let (stage, panes) = restoring
+            .split_once("  const stored = ")
+            .expect("workspace activation reads the stored terminals");
+        let current = block_after(stage, "const current = () => {");
+        assert!(
+            current.contains(concat!(
+                "    if (pendingPaneVisits.get(worktree) !== visit) return false;\n",
+                "    if (worktree === activeWorktreePath) return true;"
+            )) && current.ends_with("\n    return false;"),
+            "a superseded visit or a different worktree can accept a reply:\n{current}"
+        );
+        assert!(
+            stage.contains(concat!(
+                "  const docsRestored = visit.stageReady || await restoreStageLayout(worktree);\n",
+                "  if (!visit.stageReady) markBootPhase(\"stage_restored\");\n",
+                "  if (!current()) return;"
+            )),
+            "the documents must be restored and checked before reading terminals:\n{stage}"
+        );
+        assert!(
+            panes.starts_with(concat!(
+                "visit.panesReady ? [] : await storedPaneLayouts(worktree);\n",
+                "  if (!current()) return;"
+            )),
+            "the stored terminals must be checked as soon as they arrive:\n{panes}"
+        );
+
         // The wiring, whole: read the stored set once, ask the rule, and let
         // a set of nothing but plain shells step aside for the chosen agent.
         // Every arm is one keystroke from a different product — dropping
@@ -31375,8 +31408,6 @@ mod tests {
         // a workspace that stored nothing skip a restore it was never going
         // to do — so the block travels as one.
         let wiring = [
-            "  const stored = await storedPaneLayouts(activeWorktreePath);",
-            "  if (visitInterrupted()) return;",
             "  const yieldsToDefaultAgent =",
             "    stored.length > 0 && !storedLayoutsHoldProgram(stored) \
              && defaultAgentChosen();",
@@ -31392,28 +31423,16 @@ mod tests {
             "  }",
         ]
         .join("\n");
-        let restoring = block_after(
-            window,
-            "async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {",
-        );
-        assert!(
-            restoring.contains(&wiring),
+        let (before_choice, _) = panes.split_once(&wiring).expect(
             "workspace activation no longer weighs its stored terminals \
              against the default agent — a workspace of plain shells never \
              opens on the agent that was chosen, or a sleeping conversation \
-             is thrown away for one:\n{restoring}"
+             is thrown away for one",
         );
-
-        // The documents are not part of the bargain: the stage comes back
-        // first and unconditionally, and only the TERMINALS ever yield.
-        let stage = restoring
-            .find("const docsRestored = await restoreStageLayout(activeWorktreePath);")
-            .expect("the stage is still restored");
+        let failed = block_after(before_choice, "if (docsRestored === null || !stored) {");
         assert!(
-            stage < restoring.find("const stored =").unwrap_or(0),
-            "the documents were folded into the terminal decision — a \
-             workspace can now open without the files somebody left \
-             open:\n{restoring}"
+            failed.ends_with("\n    return;"),
+            "a failed read must return from the visit before choosing an agent:\n{failed}"
         );
 
         // One spelling of "an agent was chosen", asked by both doors: what a
