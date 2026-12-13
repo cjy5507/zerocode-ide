@@ -1090,7 +1090,7 @@ impl driver::AutonomyFrontend for TuiFrontend<'_> {
     }
 
     fn leaving(&self) -> bool {
-        self.app.ui.exit.is_some()
+        self.app.is_closing()
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
@@ -5701,6 +5701,7 @@ impl Ui {
                     }
                     if self.is_turn_cancel_key(key) {
                         self.dismiss_parked();
+                        self.turn_prompt_guard.mark_turn_cancelled();
                         turn.on_cancel_turn();
                         self.note(SystemLevel::Info, "interrupted");
                         return true;
@@ -5832,12 +5833,12 @@ impl Ui {
         }
         let esc = key.code == KeyCode::Esc;
         if esc || action == Some(Action::InterruptOrQuit) {
+            self.turn_prompt_guard.mark_turn_cancelled();
             if esc && self.pending_input.has_pending_steers() {
                 self.pending_input.interrupt_and_submit_steers();
                 turn.on_interrupt_to_send();
                 return true;
             }
-            self.turn_prompt_guard.mark_turn_cancelled();
             turn.on_cancel_turn();
             self.note(SystemLevel::Info, "interrupted");
             return true;
@@ -7423,8 +7424,11 @@ impl App {
             let rest = self.ui.idle_tend();
             tokio::select! {
                 biased;
-                event = events.next() => match event {
-                    Some(Ok(event)) => {
+                input = poll_idle_input_event(
+                    TerminationSignals::delivered(&mut self.signals),
+                    &mut events,
+                ) => match input {
+                    IdleInputEvent::TerminalEvent(Some(Ok(event))) => {
                         match self.ui.idle_event(&event) {
                             KeyOutcome::Submitted(line) => {
                                 if let Some(work) = self.submit(&line) {
@@ -7453,9 +7457,11 @@ impl App {
                         self.after_idle_event(&mut events).await;
                         self.ui.draw();
                     }
-                    Some(Err(_)) | None => break ExitReason::UserExit,
+                    IdleInputEvent::Terminated
+                    | IdleInputEvent::TerminalEvent(Some(Err(_)) | None) => {
+                        break ExitReason::UserExit;
+                    }
                 },
-                () = TerminationSignals::delivered(&mut self.signals) => break ExitReason::UserExit,
                 event = next_opening(&mut self.opening) => self.on_opening_event(event),
                 result = next_session_scan(&mut self.ui.session_scan) => self.ui.on_session_scan(result),
                 Some(result) = self.file_search_rx.recv() => {
@@ -7743,8 +7749,11 @@ impl App {
         loop {
             tokio::select! {
                 biased;
-                event = events.next() => match event {
-                    Some(Ok(event)) => {
+                input = poll_idle_input_event(
+                    TerminationSignals::delivered(&mut self.signals),
+                    events,
+                ) => match input {
+                    IdleInputEvent::TerminalEvent(Some(Ok(event))) => {
                         if let KeyOutcome::Submitted(_) = self.ui.idle_event(&event) {
                             self.ui.note(SystemLevel::Info, super::strings::TEAMMATE_PARENT_DRIVES);
                         }
@@ -7753,12 +7762,12 @@ impl App {
                         }
                         self.ui.draw();
                     }
-                    // The terminal is gone: the pane was closed under us.
-                    Some(Err(_)) | None => return IdleOutcome::Close(CloseReason::UserExit),
+                    // Termination signal or terminal loss ends the wait before any queued key.
+                    IdleInputEvent::Terminated
+                    | IdleInputEvent::TerminalEvent(Some(Err(_)) | None) => {
+                        return IdleOutcome::Close(CloseReason::UserExit);
+                    }
                 },
-                () = TerminationSignals::delivered(&mut self.signals) => {
-                    return IdleOutcome::Close(CloseReason::UserExit);
-                }
                 Some(result) = self.file_search_rx.recv() => {
                     self.ui.on_file_search_result(result);
                     self.ui.draw();
@@ -8906,6 +8915,19 @@ impl App {
         self.ui.helpers_available = self.session().helpers_available();
     }
 
+    fn is_closing(&self) -> bool {
+        self.ui.exit.is_some() || self.close_requested.is_some() || self.session.is_none()
+    }
+
+    fn can_drive_autonomy(&self) -> bool {
+        can_drive_autonomy_parts(
+            self.opening.is_some(),
+            &self.ui,
+            self.close_requested.as_deref(),
+            self.session.is_some(),
+        )
+    }
+
     /// Run one submitted turn and any follow-ups which become runnable at its
     /// boundary. Codex starts exactly one queued message per completed turn;
     /// the loop repeats only after that next turn also completes.
@@ -8923,7 +8945,13 @@ impl App {
                 }
                 Work::Compact(focus) => Box::pin(self.compaction(focus, events)).await,
             };
-            if self.ui.exit.is_some() || self.close_requested.is_some() || self.session.is_none() {
+            if !resolve_turn_boundary(
+                TerminationSignals::take_ready(&mut self.signals),
+                events,
+                &mut self.ui,
+                self.close_requested.as_deref(),
+                self.session.is_some(),
+            ) {
                 break;
             }
 
@@ -8944,15 +8972,16 @@ impl App {
                 }
             }
 
-            let mut pending = self.next_input_after_turn(completion.cancelled);
-            while let Some(submission) = pending {
-                if let Some(work) = self.submit(&submission) {
-                    next_turn = Some((work, None));
-                    break;
-                }
-                // A queued slash command may finish without starting a model
-                // turn. Keep draining until one starts or the queue is empty.
-                pending = self.ui.pending_input.pop_next_turn();
+            let first = self.next_input_after_turn(completion.cancelled);
+            if let Some(work) = drain_pending_after_turn(
+                self,
+                first,
+                Self::is_closing,
+                |app| app.ui.pending_input.clear(),
+                |app| app.ui.pending_input.pop_next_turn(),
+                Self::submit,
+            ) {
+                next_turn = Some((work, None));
             }
         }
     }
@@ -9014,7 +9043,9 @@ impl App {
     }
 
     async fn drive_autonomy(&mut self, events: &mut AppEvents) {
-        if self.opening.is_some() || self.ui.recovery().is_some() { return; }
+        if !self.can_drive_autonomy() {
+            return;
+        }
         let mut front = TuiFrontend { app: self, events };
         driver::drive(&mut front).await;
     }
@@ -9648,7 +9679,7 @@ impl Ui {
                 self.composer.restore_submission(aside);
             }
         }
-        keys
+        Some(keys)
     }
 
     fn consume_cancelled_prompt_key(&mut self, key: KeyEvent) -> bool {
@@ -9735,29 +9766,37 @@ impl TurnControl for TurnScaffold<'_> {
     }
 }
 
+const MAX_READY_EVENT_PEEK: usize = 32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CancelledPromptKeys {
-    Confirm { enter: bool, max_digit: usize },
+struct CancelledPromptKeys {
+    max_digit: usize,
 }
 
 impl CancelledPromptKeys {
-    fn for_screen(screen: &ParkedScreen) -> Option<Self> {
-        let (enter, max_digit) = match screen {
-            ParkedScreen::Dialog(dialog) => (dialog.selected.is_some(), dialog.options.len()),
-            ParkedScreen::Question(question) if question.is_review() => (true, 2),
+    fn for_screen(screen: &ParkedScreen) -> Self {
+        let max_digit = match screen {
+            ParkedScreen::Dialog(dialog) => dialog.options.len(),
+            ParkedScreen::Question(question) if question.is_review() => 2,
             ParkedScreen::Question(question)
                 if question.is_freeform() || question.is_other_input() =>
             {
-                (true, 0)
+                0
             }
             ParkedScreen::Question(question) => {
-                (true, question.other_index.unwrap_or(question.rows.len()))
+                question.other_index.unwrap_or(question.rows.len())
             }
         };
-        (enter || max_digit > 0).then_some(Self::Confirm { enter, max_digit })
+        Self { max_digit }
     }
 
     fn matches(self, key: KeyEvent) -> bool {
+        if key.kind == KeyEventKind::Release {
+            return false;
+        }
+        if keymap::match_shortcut(&key, true, false) == Some(Action::CyclePermissions) {
+            return true;
+        }
         let modifiers = KeyModifiers::CONTROL
             | KeyModifiers::ALT
             | KeyModifiers::SUPER
@@ -9766,26 +9805,25 @@ impl CancelledPromptKeys {
         if key.modifiers.intersects(modifiers) {
             return false;
         }
-        let Self::Confirm { enter, max_digit } = self;
         match key.code {
-            KeyCode::Enter => enter,
-            KeyCode::Char(ch) if max_digit > 0 => ch
+            KeyCode::Enter => true,
+            KeyCode::Char(ch) if self.max_digit > 0 => ch
                 .to_digit(10)
                 .and_then(|digit| usize::try_from(digit).ok())
-                .is_some_and(|pick| (1..=max_digit).contains(&pick)),
+                .is_some_and(|pick| (1..=self.max_digit).contains(&pick)),
             _ => false,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TurnPromptGuard {
     turn_cancelled: bool,
-    cancelled_prompt_key: Option<CancelledPromptKeys>,
+    cancelled_prompt_keys: VecDeque<KeyEvent>,
 }
 
 impl TurnPromptGuard {
-    const fn is_turn_cancelled(self) -> bool {
+    const fn is_turn_cancelled(&self) -> bool {
         self.turn_cancelled
     }
 
@@ -9797,42 +9835,53 @@ impl TurnPromptGuard {
         self.turn_cancelled = false;
     }
 
-    fn arm_cancelled_prompt_key(&mut self, keys: CancelledPromptKeys) {
-        self.cancelled_prompt_key = Some(keys);
+    fn arm_cancelled_prompt_keys(&mut self, keys: VecDeque<KeyEvent>) {
+        self.cancelled_prompt_keys = keys;
     }
 
     fn consume_cancelled_prompt_key(&mut self, key: KeyEvent) -> bool {
-        self.cancelled_prompt_key
-            .take()
-            .is_some_and(|keys| keys.matches(key))
+        if self.cancelled_prompt_keys.front().copied() == Some(key) {
+            self.cancelled_prompt_keys.pop_front();
+            true
+        } else {
+            self.cancelled_prompt_keys.clear();
+            false
+        }
     }
 
     fn clear_cancelled_prompt_key(&mut self) {
-        self.cancelled_prompt_key = None;
+        self.cancelled_prompt_keys.clear();
     }
 
     fn reset(&mut self) {
         self.turn_cancelled = false;
-        self.cancelled_prompt_key = None;
+        self.cancelled_prompt_keys.clear();
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnBoundaryEvents {
+    Continue,
+    InputLost,
+}
+
 enum PeekedEvent {
-    Empty,
     Eof,
     Item(std::io::Result<Event>),
 }
 
 struct PeekableEvents<S> {
     inner: S,
-    peeked: PeekedEvent,
+    peeked: VecDeque<PeekedEvent>,
+    inner_ended: bool,
 }
 
 impl<S> PeekableEvents<S> {
     const fn new(inner: S) -> Self {
         Self {
             inner,
-            peeked: PeekedEvent::Empty,
+            peeked: VecDeque::new(),
+            inner_ended: false,
         }
     }
 }
@@ -9841,15 +9890,79 @@ impl<S> PeekableEvents<S>
 where
     S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
 {
-    fn peek_ready(&mut self) -> &PeekedEvent {
-        if matches!(self.peeked, PeekedEvent::Empty) {
-            if let Some(polled) =
-                futures_util::future::FutureExt::now_or_never(self.inner.next())
-            {
-                self.peeked = polled.map_or(PeekedEvent::Eof, PeekedEvent::Item);
+    fn poll_one_ready(&mut self) -> bool {
+        if self.inner_ended {
+            return false;
+        }
+        let Some(polled) = futures_util::future::FutureExt::now_or_never(self.inner.next()) else {
+            return false;
+        };
+        match polled {
+            None => {
+                self.inner_ended = true;
+                self.peeked.push_back(PeekedEvent::Eof);
+            }
+            Some(Err(err)) => {
+                self.inner_ended = true;
+                self.peeked.push_back(PeekedEvent::Item(Err(err)));
+            }
+            Some(Ok(event)) => {
+                self.peeked.push_back(PeekedEvent::Item(Ok(event)));
             }
         }
-        &self.peeked
+        true
+    }
+
+    fn peek_cancelled_prompt_keys(&mut self, keys: CancelledPromptKeys) -> VecDeque<KeyEvent> {
+        let mut matched = VecDeque::new();
+        let mut index = 0usize;
+        while index < MAX_READY_EVENT_PEEK {
+            if index == self.peeked.len() && !self.poll_one_ready() {
+                break;
+            }
+            match &self.peeked[index] {
+                PeekedEvent::Item(Ok(event))
+                    if matches!(
+                        event,
+                        Event::Resize(..) | Event::FocusGained | Event::FocusLost
+                    ) || matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release) =>
+                {
+                    index += 1;
+                }
+                PeekedEvent::Item(Ok(Event::Key(key))) if keys.matches(*key) => {
+                    matched.push_back(*key);
+                    index += 1;
+                }
+                PeekedEvent::Eof | PeekedEvent::Item(_) => break,
+            }
+        }
+        matched
+    }
+
+    fn scrub_turn_boundary(&mut self) -> TurnBoundaryEvents {
+        let mut index = 0usize;
+        let mut scanned = 0usize;
+        while scanned < MAX_READY_EVENT_PEEK {
+            if index == self.peeked.len() && !self.poll_one_ready() {
+                break;
+            }
+            scanned += 1;
+            match &self.peeked[index] {
+                PeekedEvent::Eof | PeekedEvent::Item(Err(_)) => {
+                    return TurnBoundaryEvents::InputLost;
+                }
+                PeekedEvent::Item(Ok(Event::Key(key)))
+                    if keymap::match_shortcut(key, true, true)
+                        == Some(Action::InterruptOrQuit) =>
+                {
+                    self.peeked.remove(index);
+                }
+                PeekedEvent::Item(Ok(_)) => {
+                    index += 1;
+                }
+            }
+        }
+        TurnBoundaryEvents::Continue
     }
 }
 
@@ -9864,12 +9977,100 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        match std::mem::replace(&mut this.peeked, PeekedEvent::Empty) {
-            PeekedEvent::Empty => std::pin::Pin::new(&mut this.inner).poll_next(cx),
-            PeekedEvent::Eof => std::task::Poll::Ready(None),
-            PeekedEvent::Item(item) => std::task::Poll::Ready(Some(item)),
+        if let Some(peeked) = this.peeked.pop_front() {
+            return match peeked {
+                PeekedEvent::Item(item) => std::task::Poll::Ready(Some(item)),
+                PeekedEvent::Eof => std::task::Poll::Ready(None),
+            };
         }
+        if this.inner_ended {
+            return std::task::Poll::Ready(None);
+        }
+        std::pin::Pin::new(&mut this.inner).poll_next(cx)
     }
+}
+
+enum IdleInputEvent {
+    Terminated,
+    TerminalEvent(Option<std::io::Result<Event>>),
+}
+
+async fn poll_idle_input_event<S>(
+    termination: impl std::future::Future<Output = ()>,
+    events: &mut S,
+) -> IdleInputEvent
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    tokio::select! {
+        biased;
+        () = termination => IdleInputEvent::Terminated,
+        event = events.next() => IdleInputEvent::TerminalEvent(event),
+    }
+}
+
+fn can_drive_autonomy_parts(
+    opening: bool,
+    ui: &Ui,
+    close_requested: Option<&str>,
+    has_session: bool,
+) -> bool {
+    !opening
+        && ui.recovery().is_none()
+        && ui.exit.is_none()
+        && close_requested.is_none()
+        && has_session
+}
+
+fn resolve_turn_boundary<S>(
+    termination_ready: bool,
+    events: &mut PeekableEvents<S>,
+    ui: &mut Ui,
+    close_requested: Option<&str>,
+    has_session: bool,
+) -> bool
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    if ui.exit.is_some() || close_requested.is_some() || !has_session {
+        ui.pending_input.clear();
+        return false;
+    }
+    if termination_ready || events.scrub_turn_boundary() == TurnBoundaryEvents::InputLost {
+        ui.exit = Some(ExitReason::UserExit);
+        ui.pending_input.clear();
+        return false;
+    }
+    true
+}
+
+fn drain_pending_after_turn<C, W>(
+    ctx: &mut C,
+    first: Option<Submission>,
+    mut is_closing: impl FnMut(&C) -> bool,
+    mut clear_pending: impl FnMut(&mut C),
+    mut pop_next: impl FnMut(&mut C) -> Option<Submission>,
+    mut submit: impl FnMut(&mut C, &Submission) -> Option<W>,
+) -> Option<W> {
+    let mut pending = first;
+    while let Some(submission) = pending {
+        if is_closing(ctx) {
+            clear_pending(ctx);
+            return None;
+        }
+        let work = submit(ctx, &submission);
+        if is_closing(ctx) {
+            clear_pending(ctx);
+            return None;
+        }
+        if let Some(work) = work {
+            return Some(work);
+        }
+        // A queued slash command may finish without starting a model
+        // turn. Keep draining until one starts or the queue is empty.
+        pending = pop_next(ctx);
+    }
+    None
 }
 
 #[derive(Default)]
@@ -9962,13 +10163,9 @@ where
             // IDE 의 Stop — Esc 와 같은 길.
             let keys = ui.cancel_turn_prompts(ide);
             if let Some(keys) = keys.filter(|_| !closing) {
-                let ready_confirm = matches!(
-                    events.peek_ready(),
-                    PeekedEvent::Item(Ok(Event::Key(key)))
-                        if key.kind != KeyEventKind::Release && keys.matches(*key)
-                );
-                if ready_confirm {
-                    ui.turn_prompt_guard.arm_cancelled_prompt_key(keys);
+                let matched = events.peek_cancelled_prompt_keys(keys);
+                if !matched.is_empty() {
+                    ui.turn_prompt_guard.arm_cancelled_prompt_keys(matched);
                 }
             }
             turn.on_cancel_turn();
@@ -10051,6 +10248,7 @@ where
                     should_draw = true;
                 } else if ui.is_turn_cancel_key(&key) {
                     ui.dismiss_parked_prompt(ide);
+                    ui.turn_prompt_guard.mark_turn_cancelled();
                     turn.on_cancel_turn();
                     ui.note(SystemLevel::Info, "interrupted");
                     should_draw = true;
@@ -10357,6 +10555,10 @@ impl TerminationSignals {
             }
             _ => std::future::pending::<()>().await,
         }
+    }
+
+    fn take_ready(signals: &mut Option<Self>) -> bool {
+        futures_util::future::FutureExt::now_or_never(Self::delivered(signals)).is_some()
     }
 }
 
@@ -14601,10 +14803,7 @@ mod tests {
         ui.status = None;
     }
 
-    enum TestIdleInput {
-        Terminated,
-        TerminalEvent(Option<std::io::Result<crossterm::event::Event>>),
-    }
+    type TestIdleInput = super::IdleInputEvent;
 
     async fn poll_idle_input_for_test<S>(
         termination: impl std::future::Future<Output = ()>,
@@ -14613,11 +14812,7 @@ mod tests {
     where
         S: futures_util::Stream<Item = std::io::Result<crossterm::event::Event>> + Unpin,
     {
-        tokio::select! {
-            biased;
-            event = futures_util::StreamExt::next(events) => TestIdleInput::TerminalEvent(event),
-            () = termination => TestIdleInput::Terminated,
-        }
+        super::poll_idle_input_event(termination, events).await
     }
 
     fn queue_turn_line(
@@ -14681,11 +14876,10 @@ mod tests {
         ui: &mut super::Ui,
         cancelled: bool,
     ) -> PostTurnStep {
-        let _ = (termination_ready, events);
-        if ui.exit.is_some() {
+        if !super::resolve_turn_boundary(termination_ready, events, ui, None, true) {
             return PostTurnStep {
                 next_turn: None,
-                autonomy_allowed: ui.recovery().is_none(),
+                autonomy_allowed: super::can_drive_autonomy_parts(false, ui, None, true),
             };
         }
         let first = if cancelled {
@@ -14695,18 +14889,17 @@ mod tests {
             let _ = ui.pending_input.reject_unacknowledged_steers();
             ui.pending_input.pop_next_turn()
         };
-        let mut next_turn = None;
-        let mut pending = first;
-        while let Some(submission) = pending {
-            if let Some(prompt) = submit_queued_for_test(ui, &submission) {
-                next_turn = Some(prompt);
-                break;
-            }
-            pending = ui.pending_input.pop_next_turn();
-        }
+        let next_turn = super::drain_pending_after_turn(
+            ui,
+            first,
+            |ui| ui.exit.is_some(),
+            |ui| ui.pending_input.clear(),
+            |ui| ui.pending_input.pop_next_turn(),
+            submit_queued_for_test,
+        );
         PostTurnStep {
             next_turn,
-            autonomy_allowed: ui.recovery().is_none(),
+            autonomy_allowed: super::can_drive_autonomy_parts(false, ui, None, true),
         }
     }
 
