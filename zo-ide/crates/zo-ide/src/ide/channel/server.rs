@@ -1288,6 +1288,7 @@ mod tests {
             &auth,
             r#"{"jsonrpc":"2.0","id":7,"method":"session.list","params":{}}"#,
             &mut subscribed,
+            &mut None,
         );
         assert_eq!(code_of(&refused), Some(CODE_UNAUTHORIZED));
         assert_eq!(refused.id, 7, "클라이언트가 자기 요청과 맞출 수 있어야 한다");
@@ -1297,6 +1298,7 @@ mod tests {
             &auth,
             r#"{"jsonrpc":"2.0","id":8,"method":"session.list","params":{},"token":"s3cret"}"#,
             &mut subscribed,
+            &mut None,
         );
         assert!(allowed.error.is_none(), "{allowed:?}");
     }
@@ -1311,7 +1313,7 @@ mod tests {
             r#"{"id":3,"method":"session.list"}"#,
             r#"{"jsonrpc":"1.0","id":3,"method":"session.list"}"#,
         ] {
-            let response = handle_line(&state, &auth, bad, &mut subscribed);
+            let response = handle_line(&state, &auth, bad, &mut subscribed, &mut None);
             assert_eq!(code_of(&response), Some(CODE_INVALID_REQUEST), "{bad}");
         }
     }
