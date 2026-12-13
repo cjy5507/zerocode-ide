@@ -13193,6 +13193,428 @@ mod tests {
         fixture.ui.flush_transcript_reasoning();
     }
 
+    struct NoopTurnControl;
+
+    impl super::TurnControl for NoopTurnControl {
+        fn on_interrupt_to_send(&self) {}
+
+        fn on_cancel_turn(&self) {}
+
+        fn on_steer(&self, _text: String) -> bool {
+            false
+        }
+    }
+
+    fn send_turn_line(ui: &mut super::Ui, line: &str, exit_after: &mut bool) {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+
+        for ch in line.chars() {
+            let event = Event::Key(KeyEvent::from(KeyCode::Char(ch)));
+            let _ = ui.turn_event(&event, &NoopTurnControl, exit_after);
+        }
+        let enter = Event::Key(KeyEvent::from(KeyCode::Enter));
+        let _ = ui.turn_event(&enter, &NoopTurnControl, exit_after);
+    }
+
+    fn freeform_question_prompt(
+        ids: &BlockIdGen,
+        prompt_text: &str,
+    ) -> (RenderBlock, tokio::sync::oneshot::Receiver<Vec<String>>) {
+        use runtime::message_stream::UserQuestionPrompt;
+
+        let (responder, answer_rx) = tokio::sync::oneshot::channel();
+        let block = RenderBlock::UserQuestionPrompt(UserQuestionPrompt {
+            id: ids.next(),
+            question: prompt_text.to_string(),
+            header: None,
+            options: Vec::new(),
+            multi_select: false,
+            step: None,
+            moves: None,
+            responder,
+        });
+        (block, answer_rx)
+    }
+
+    fn summary_with_messages(
+        messages: Vec<core_types::ConversationMessage>,
+    ) -> runtime::TurnSummary {
+        let mut summary = crate::session::stream::tests::test_summary(4);
+        summary.assistant_messages = messages;
+        summary
+    }
+
+    fn capture_copy(ui: &mut super::Ui) -> (Option<String>, Option<String>) {
+        let mut local_copy = None;
+        let mut remote_copy = None;
+        ui.copy_last_answer_with(
+            |text| {
+                local_copy = Some(text.to_string());
+                true
+            },
+            true,
+            |osc52| {
+                remote_copy = Some(osc52.to_string());
+            },
+        );
+        (local_copy, remote_copy)
+    }
+
+    #[test]
+    fn tui_mid_turn_exit_dismisses_late_permission_and_question_without_escalation() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let ids = BlockIdGen::default();
+        let mut fixture = StreamFixture::new(marks_turn());
+        fixture.ui.permission_mode = super::PermissionMode::DangerFullAccess;
+        let mut exit_after = false;
+
+        send_turn_line(&mut fixture.ui, "/exit", &mut exit_after);
+        assert!(exit_after, "bare /exit mid-turn must schedule exit");
+        assert_eq!(fixture.ui.exit, Some(super::ExitReason::UserExit));
+
+        let (perm_block, mut perm_decision) = permission_prompt(&ids, "toolu_late_perm", "bash");
+        let mut perm_batch = QueuedBatch::new(
+            4,
+            [
+                RenderBlock::TextDelta {
+                    id: ids.next(),
+                    text: "종료 대기".to_string(),
+                    done: false,
+                },
+                perm_block,
+            ],
+        );
+        let perm_probe = fixture.run_batch(&mut perm_batch.rx, false, std::time::Instant::now());
+        assert!(perm_probe.should_draw);
+        assert!(!perm_probe.permission_blocked && !perm_probe.question_blocked);
+        assert_eq!(perm_probe.cancelled, 0);
+        assert!(fixture.ui.parked.is_none(), "late permission after /exit must not park");
+        assert_eq!(perm_decision.try_recv(), Ok(PermissionDecision::Deny));
+
+        let (question_block, mut question_answer) =
+            freeform_question_prompt(&ids, "계속할까요?");
+        let mut question_batch = QueuedBatch::new(4, [question_block]);
+        let question_probe =
+            fixture.run_batch(&mut question_batch.rx, false, std::time::Instant::now());
+        assert!(question_probe.should_draw);
+        assert!(!question_probe.permission_blocked && !question_probe.question_blocked);
+        assert_eq!(question_probe.cancelled, 0);
+        assert!(fixture.ui.parked.is_none(), "late question after /exit must not park");
+        assert_eq!(question_answer.try_recv(), Err(TryRecvError::Closed));
+
+        let (drain_perm_block, mut drain_perm_decision) =
+            permission_prompt(&ids, "toolu_drain_perm", "bash");
+        let (drain_question_block, mut drain_question_answer) =
+            freeform_question_prompt(&ids, "드레인 질문?");
+        let (drain_sender, mut drain_receiver) = tokio::sync::mpsc::channel(4);
+        drain_sender.try_send(drain_perm_block).expect("queue drain permission");
+        drain_sender.try_send(drain_question_block).expect("queue drain question");
+        let drain_outcome = Ok(summary_with_messages(Vec::new()));
+        fixture.ui.apply_turn_drain_and_outcome(
+            |handle| {
+                while let Ok(block) = drain_receiver.try_recv() {
+                    handle(block);
+                }
+            },
+            "test-session",
+            &mut fixture.assistant,
+            "",
+            &drain_outcome,
+        );
+        assert!(fixture.ui.parked.is_none(), "drained prompts must not park");
+        assert_eq!(drain_perm_decision.try_recv(), Ok(PermissionDecision::Deny));
+        assert_eq!(drain_question_answer.try_recv(), Err(TryRecvError::Closed));
+    }
+
+    #[test]
+    fn tui_parked_question_takes_slash_exit_answer_and_keeps_modal_and_autonomous_policy() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let ids = BlockIdGen::default();
+        let mut fixture = StreamFixture::new(marks_turn());
+        let mut exit_after = false;
+
+        let (initial_question, mut initial_answer) =
+            freeform_question_prompt(&ids, "입력할 명령은?");
+        let mut initial_batch = QueuedBatch::new(4, [initial_question]);
+        let initial_probe =
+            fixture.run_batch(&mut initial_batch.rx, false, std::time::Instant::now());
+        assert!(initial_probe.should_draw);
+        assert!(fixture.ui.parked_question().is_some());
+
+        send_turn_line(&mut fixture.ui, "/exit", &mut exit_after);
+        assert_eq!(initial_answer.try_recv(), Ok(vec!["/exit".to_string()]));
+        assert!(!exit_after, "answering a parked question with /exit must not schedule exit");
+        assert_eq!(fixture.ui.exit, None);
+        assert!(fixture.ui.parked.is_none());
+
+        let (kept_perm, mut kept_decision) = permission_prompt(&ids, "toolu_kept", "bash");
+        let mut kept_batch = QueuedBatch::new(4, [kept_perm]);
+        let _ = fixture.run_batch(&mut kept_batch.rx, false, std::time::Instant::now());
+        assert!(fixture.ui.parked.is_some(), "subsequent prompt still parks when exit is not scheduled");
+        fixture.ui.tag_parked(Some(41));
+        assert_eq!(kept_decision.try_recv(), Err(TryRecvError::Empty));
+
+        fixture.ui.exit = Some(super::ExitReason::UserExit);
+        let (late_perm, mut late_decision) = permission_prompt(&ids, "toolu_late_over_modal", "bash");
+        let mut late_batch = QueuedBatch::new(4, [late_perm]);
+        let late_probe = fixture.run_batch(&mut late_batch.rx, false, std::time::Instant::now());
+        assert!(late_probe.should_draw);
+        assert_eq!(late_decision.try_recv(), Ok(PermissionDecision::Deny));
+        assert_eq!(
+            fixture.ui.parked.as_ref().and_then(|parked| parked.prompt_id),
+            Some(41),
+            "already displayed modal must stay intact"
+        );
+        assert_eq!(kept_decision.try_recv(), Err(TryRecvError::Empty));
+
+        let mut auto = StreamFixture::new(marks_turn());
+        let mut auto_exit = false;
+        send_turn_line(&mut auto.ui, "/exit", &mut auto_exit);
+        assert!(auto_exit);
+        let (auto_perm, mut auto_decision) = permission_prompt(&ids, "toolu_auto_exit", "bash");
+        let mut auto_batch = QueuedBatch::new(4, [auto_perm]);
+        let auto_probe = auto.run_batch(&mut auto_batch.rx, true, std::time::Instant::now());
+        assert!(auto_probe.permission_blocked);
+        assert!(!auto_probe.question_blocked);
+        assert_eq!(auto_probe.cancelled, 1);
+        assert!(auto.ui.parked.is_none());
+        assert_eq!(auto_decision.try_recv(), Ok(PermissionDecision::Deny));
+        let auto_rows = history(&auto.ui);
+        assert!(
+            auto_rows
+                .iter()
+                .any(|row| row.contains("autonomous turn stopped: approval requires a person")),
+            "{auto_rows:#?}"
+        );
+    }
+
+    #[test]
+    fn tui_turn_final_answer_preserves_split_blocks_across_reconnect_copy_and_last_message() {
+        use base64::Engine as _;
+        use core_types::{ContentBlock, ConversationMessage};
+
+        let ids = BlockIdGen::default();
+        let mut fixture = StreamFixture::new(test_ui());
+        let first_id = ids.next();
+        let second_id = ids.next();
+
+        fixture.ui.block(RenderBlock::TextDelta { id: first_id, text: "가".into(), done: false });
+        for block in crate::session::runtime_bridge::stream_notice_blocks(&reconnect_notice(1, 4), &ids) {
+            fixture.ui.block(block);
+        }
+        fixture.ui.block(RenderBlock::TextDelta { id: first_id, text: String::new(), done: true });
+
+        let (drain_sender, mut drain_receiver) = tokio::sync::mpsc::channel(4);
+        drain_sender
+            .try_send(RenderBlock::TextDelta { id: second_id, text: "나".into(), done: true })
+            .expect("queue second done block");
+        let outcome = Ok(summary_with_messages(vec![ConversationMessage::assistant(vec![
+            ContentBlock::Text { text: "가".into() },
+            ContentBlock::Text { text: "나".into() },
+        ])]));
+        fixture.ui.apply_turn_drain_and_outcome(
+            |handle| {
+                while let Ok(block) = drain_receiver.try_recv() {
+                    handle(block);
+                }
+            },
+            "test-session",
+            &mut fixture.assistant,
+            "",
+            &outcome,
+        );
+        end_test_turn(&mut fixture);
+
+        assert_eq!(fixture.ui.last_answer, "가나");
+        assert_eq!(assistant_entries(&fixture.ui), vec!["가", "나"]);
+        let rendered = fixture.full_rows().join("\n");
+        assert_eq!(rendered.matches('가').count(), 1, "{rendered}");
+        assert_eq!(rendered.matches('나').count(), 1, "{rendered}");
+
+        let (copied_local, copied_remote) = capture_copy(&mut fixture.ui);
+        assert_eq!(copied_local.as_deref(), Some("가나"));
+        let encoded = copied_remote
+            .as_deref()
+            .and_then(|frame| frame.strip_prefix("\u{1b}]52;c;"))
+            .and_then(|tail| tail.strip_suffix('\u{7}'))
+            .expect("OSC 52 frame");
+        let decoded = String::from_utf8(
+            base64::engine::general_purpose::STANDARD.decode(encoded).expect("base64 decode"),
+        )
+        .expect("UTF-8 clipboard payload");
+        assert_eq!(decoded, "가나");
+        assert!(history(&fixture.ui)
+            .iter()
+            .any(|row| row.contains(&crate::tui::strings::copied_answer(1))));
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let last_message_path = temp_dir.path().join("last-message.txt");
+        crate::ide::run_loop::write_last_message(Some(&last_message_path), &fixture.ui.last_answer);
+        assert_eq!(std::fs::read_to_string(&last_message_path).expect("read last-message"), "가나");
+
+        // Post-decision late cancel still carries `Ok(summary)` and preserves the full answer.
+        let mut late = StreamFixture::new(test_ui());
+        let (late_sender, mut late_receiver) = tokio::sync::mpsc::channel(4);
+        for piece in ["가", "나"] {
+            late_sender
+                .try_send(RenderBlock::TextDelta { id: ids.next(), text: piece.into(), done: true })
+                .expect("queue late block");
+        }
+        late.ui.apply_turn_drain_and_outcome(
+            |handle| {
+                while let Ok(block) = late_receiver.try_recv() {
+                    handle(block);
+                }
+            },
+            "test-session",
+            &mut late.assistant,
+            "이전",
+            &outcome,
+        );
+        end_test_turn(&mut late);
+        assert_eq!(late.ui.last_answer, "가나");
+        assert_eq!(assistant_entries(&late.ui), vec!["가", "나"]);
+        assert_eq!(capture_copy(&mut late.ui).0.as_deref(), Some("가나"));
+    }
+
+    #[test]
+    fn tui_turn_final_answer_keeps_prior_on_pre_decision_cancel_error_and_schema_failure() {
+        use core_types::{ContentBlock, ConversationMessage};
+
+        let ids = BlockIdGen::default();
+        let mut fixture = StreamFixture::new(test_ui());
+
+        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: true });
+        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "나".into(), done: true });
+        let initial_summary = summary_with_messages(vec![ConversationMessage::assistant(vec![
+            ContentBlock::Text { text: "가".into() },
+            ContentBlock::Text { text: "나".into() },
+        ])]);
+        fixture.ui.apply_turn_drain_and_outcome(
+            |_| {},
+            "test-session",
+            &mut fixture.assistant,
+            "",
+            &Ok(initial_summary),
+        );
+        end_test_turn(&mut fixture);
+        assert_eq!(fixture.ui.last_answer, "가나");
+
+        for (streamed, outcome) in [
+            ("취소 전 예고", Err(super::TurnAborted::UserCancelled)),
+            ("오류 전 답", Err(super::TurnAborted::Failed("provider 500".into()))),
+            ("{\"broken\":", Err(super::TurnAborted::Failed("output did not match schema".into()))),
+        ] {
+            let prior = fixture.ui.last_answer.clone();
+            fixture.ui.block(RenderBlock::TextDelta {
+                id: ids.next(),
+                text: streamed.into(),
+                done: true,
+            });
+            fixture.ui.apply_turn_drain_and_outcome(
+                |_| {},
+                "test-session",
+                &mut fixture.assistant,
+                &prior,
+                &outcome,
+            );
+            end_test_turn(&mut fixture);
+            assert_eq!(fixture.ui.last_answer, "가나");
+        }
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let last_message_path = temp_dir.path().join("preserved.txt");
+        crate::ide::run_loop::write_last_message(Some(&last_message_path), &fixture.ui.last_answer);
+        assert_eq!(std::fs::read_to_string(&last_message_path).expect("read preserved"), "가나");
+        assert_eq!(capture_copy(&mut fixture.ui).0.as_deref(), Some("가나"));
+    }
+
+    #[test]
+    fn tui_turn_final_answer_excludes_past_turn_tool_preamble_and_thinking() {
+        use core_types::{ContentBlock, ConversationMessage};
+
+        let ids = BlockIdGen::default();
+        let mut fixture = StreamFixture::new(test_ui());
+
+        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "이전 답".into(), done: true });
+        let turn_one = summary_with_messages(vec![ConversationMessage::assistant(vec![
+            ContentBlock::Text { text: "이전 답".into() },
+        ])]);
+        fixture.ui.apply_turn_drain_and_outcome(
+            |_| {},
+            "test-session",
+            &mut fixture.assistant,
+            "",
+            &Ok(turn_one),
+        );
+        end_test_turn(&mut fixture);
+        assert_eq!(fixture.ui.last_answer, "이전 답");
+
+        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "도구 예고".into(), done: true });
+        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: true });
+        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "나".into(), done: true });
+        let turn_two = summary_with_messages(vec![
+            ConversationMessage::assistant(vec![
+                ContentBlock::Text { text: "도구 예고".into() },
+                ContentBlock::ToolUse {
+                    id: "toolu_1".into(),
+                    name: "read_file".into(),
+                    input: "{}".into(),
+                },
+            ]),
+            ConversationMessage::assistant(vec![
+                ContentBlock::Thinking { thinking: "내부 추론".into(), signature: String::new() },
+                ContentBlock::Text { text: "가".into() },
+                ContentBlock::Thinking { thinking: "중간 추론".into(), signature: String::new() },
+                ContentBlock::Text { text: "나".into() },
+            ]),
+        ]);
+        fixture.ui.apply_turn_drain_and_outcome(
+            |_| {},
+            "test-session",
+            &mut fixture.assistant,
+            "이전 답",
+            &Ok(turn_two),
+        );
+        end_test_turn(&mut fixture);
+        assert_eq!(fixture.ui.last_answer, "가나");
+
+        let prior = fixture.ui.last_answer.clone();
+        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "도구 전".into(), done: true });
+        let tool_only = summary_with_messages(vec![
+            ConversationMessage::assistant(vec![ContentBlock::Text { text: "도구 전".into() }]),
+            ConversationMessage::assistant(vec![
+                ContentBlock::Thinking { thinking: "생각만".into(), signature: String::new() },
+                ContentBlock::ToolUse {
+                    id: "toolu_2".into(),
+                    name: "read_file".into(),
+                    input: "{}".into(),
+                },
+            ]),
+        ]);
+        fixture.ui.apply_turn_drain_and_outcome(
+            |_| {},
+            "test-session",
+            &mut fixture.assistant,
+            &prior,
+            &Ok(tool_only),
+        );
+        end_test_turn(&mut fixture);
+        assert_eq!(fixture.ui.last_answer, "");
+        assert_eq!(capture_copy(&mut fixture.ui), (None, None));
+        assert!(history(&fixture.ui)
+            .iter()
+            .any(|row| row.contains(crate::tui::strings::COPY_NOTHING)));
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let last_message_path = temp_dir.path().join("empty.txt");
+        crate::ide::run_loop::write_last_message(Some(&last_message_path), &fixture.ui.last_answer);
+        assert_eq!(std::fs::read_to_string(&last_message_path).expect("read empty"), "");
+    }
+
     #[test]
     fn same_id_text_survives_reconnect_warning_and_keeps_copy_and_screen_intact() {
         use runtime::message_stream::types::StreamPhase;
@@ -18661,428 +19083,6 @@ mod model_window_tests {
         ));
         assert_eq!(super::turn_end_kind(&failed), super::TurnEndKind::Error);
         assert!(!failed.completed());
-    }
-
-    struct NoopTurnControl;
-
-    impl super::TurnControl for NoopTurnControl {
-        fn on_interrupt_to_send(&self) {}
-
-        fn on_cancel_turn(&self) {}
-
-        fn on_steer(&self, _text: String) -> bool {
-            false
-        }
-    }
-
-    fn send_turn_line(ui: &mut super::Ui, line: &str, exit_after: &mut bool) {
-        use crossterm::event::{Event, KeyCode, KeyEvent};
-
-        for ch in line.chars() {
-            let event = Event::Key(KeyEvent::from(KeyCode::Char(ch)));
-            let _ = ui.turn_event(&event, &NoopTurnControl, exit_after);
-        }
-        let enter = Event::Key(KeyEvent::from(KeyCode::Enter));
-        let _ = ui.turn_event(&enter, &NoopTurnControl, exit_after);
-    }
-
-    fn freeform_question_prompt(
-        ids: &BlockIdGen,
-        prompt_text: &str,
-    ) -> (RenderBlock, tokio::sync::oneshot::Receiver<Vec<String>>) {
-        use runtime::message_stream::UserQuestionPrompt;
-
-        let (responder, answer_rx) = tokio::sync::oneshot::channel();
-        let block = RenderBlock::UserQuestionPrompt(UserQuestionPrompt {
-            id: ids.next(),
-            question: prompt_text.to_string(),
-            header: None,
-            options: Vec::new(),
-            multi_select: false,
-            step: None,
-            moves: None,
-            responder,
-        });
-        (block, answer_rx)
-    }
-
-    fn summary_with_messages(
-        messages: Vec<core_types::ConversationMessage>,
-    ) -> runtime::TurnSummary {
-        let mut summary = crate::session::stream::tests::test_summary(4);
-        summary.assistant_messages = messages;
-        summary
-    }
-
-    fn capture_copy(ui: &mut super::Ui) -> (Option<String>, Option<String>) {
-        let mut local_copy = None;
-        let mut remote_copy = None;
-        ui.copy_last_answer_with(
-            |text| {
-                local_copy = Some(text.to_string());
-                true
-            },
-            true,
-            |osc52| {
-                remote_copy = Some(osc52.to_string());
-            },
-        );
-        (local_copy, remote_copy)
-    }
-
-    #[test]
-    fn tui_mid_turn_exit_dismisses_late_permission_and_question_without_escalation() {
-        use runtime::message_stream::PermissionDecision;
-        use tokio::sync::oneshot::error::TryRecvError;
-
-        let ids = BlockIdGen::default();
-        let mut fixture = StreamFixture::new(marks_turn());
-        fixture.ui.permission_mode = super::PermissionMode::DangerFullAccess;
-        let mut exit_after = false;
-
-        send_turn_line(&mut fixture.ui, "/exit", &mut exit_after);
-        assert!(exit_after, "bare /exit mid-turn must schedule exit");
-        assert_eq!(fixture.ui.exit, Some(super::ExitReason::UserExit));
-
-        let (perm_block, mut perm_decision) = permission_prompt(&ids, "toolu_late_perm", "bash");
-        let mut perm_batch = QueuedBatch::new(
-            4,
-            [
-                RenderBlock::TextDelta {
-                    id: ids.next(),
-                    text: "종료 대기".to_string(),
-                    done: false,
-                },
-                perm_block,
-            ],
-        );
-        let perm_probe = fixture.run_batch(&mut perm_batch.rx, false, std::time::Instant::now());
-        assert!(perm_probe.should_draw);
-        assert!(!perm_probe.permission_blocked && !perm_probe.question_blocked);
-        assert_eq!(perm_probe.cancelled, 0);
-        assert!(fixture.ui.parked.is_none(), "late permission after /exit must not park");
-        assert_eq!(perm_decision.try_recv(), Ok(PermissionDecision::Deny));
-
-        let (question_block, mut question_answer) =
-            freeform_question_prompt(&ids, "계속할까요?");
-        let mut question_batch = QueuedBatch::new(4, [question_block]);
-        let question_probe =
-            fixture.run_batch(&mut question_batch.rx, false, std::time::Instant::now());
-        assert!(question_probe.should_draw);
-        assert!(!question_probe.permission_blocked && !question_probe.question_blocked);
-        assert_eq!(question_probe.cancelled, 0);
-        assert!(fixture.ui.parked.is_none(), "late question after /exit must not park");
-        assert_eq!(question_answer.try_recv(), Err(TryRecvError::Closed));
-
-        let (drain_perm_block, mut drain_perm_decision) =
-            permission_prompt(&ids, "toolu_drain_perm", "bash");
-        let (drain_question_block, mut drain_question_answer) =
-            freeform_question_prompt(&ids, "드레인 질문?");
-        let (drain_sender, mut drain_receiver) = tokio::sync::mpsc::channel(4);
-        drain_sender.try_send(drain_perm_block).expect("queue drain permission");
-        drain_sender.try_send(drain_question_block).expect("queue drain question");
-        let drain_outcome = Ok(summary_with_messages(Vec::new()));
-        fixture.ui.apply_turn_drain_and_outcome(
-            |handle| {
-                while let Ok(block) = drain_receiver.try_recv() {
-                    handle(block);
-                }
-            },
-            "test-session",
-            &mut fixture.assistant,
-            "",
-            &drain_outcome,
-        );
-        assert!(fixture.ui.parked.is_none(), "drained prompts must not park");
-        assert_eq!(drain_perm_decision.try_recv(), Ok(PermissionDecision::Deny));
-        assert_eq!(drain_question_answer.try_recv(), Err(TryRecvError::Closed));
-    }
-
-    #[test]
-    fn tui_parked_question_takes_slash_exit_answer_and_keeps_modal_and_autonomous_policy() {
-        use runtime::message_stream::PermissionDecision;
-        use tokio::sync::oneshot::error::TryRecvError;
-
-        let ids = BlockIdGen::default();
-        let mut fixture = StreamFixture::new(marks_turn());
-        let mut exit_after = false;
-
-        let (initial_question, mut initial_answer) =
-            freeform_question_prompt(&ids, "입력할 명령은?");
-        let mut initial_batch = QueuedBatch::new(4, [initial_question]);
-        let initial_probe =
-            fixture.run_batch(&mut initial_batch.rx, false, std::time::Instant::now());
-        assert!(initial_probe.should_draw);
-        assert!(fixture.ui.parked_question().is_some());
-
-        send_turn_line(&mut fixture.ui, "/exit", &mut exit_after);
-        assert_eq!(initial_answer.try_recv(), Ok(vec!["/exit".to_string()]));
-        assert!(!exit_after, "answering a parked question with /exit must not schedule exit");
-        assert_eq!(fixture.ui.exit, None);
-        assert!(fixture.ui.parked.is_none());
-
-        let (kept_perm, mut kept_decision) = permission_prompt(&ids, "toolu_kept", "bash");
-        let mut kept_batch = QueuedBatch::new(4, [kept_perm]);
-        let _ = fixture.run_batch(&mut kept_batch.rx, false, std::time::Instant::now());
-        assert!(fixture.ui.parked.is_some(), "subsequent prompt still parks when exit is not scheduled");
-        fixture.ui.tag_parked(Some(41));
-        assert_eq!(kept_decision.try_recv(), Err(TryRecvError::Empty));
-
-        fixture.ui.exit = Some(super::ExitReason::UserExit);
-        let (late_perm, mut late_decision) = permission_prompt(&ids, "toolu_late_over_modal", "bash");
-        let mut late_batch = QueuedBatch::new(4, [late_perm]);
-        let late_probe = fixture.run_batch(&mut late_batch.rx, false, std::time::Instant::now());
-        assert!(late_probe.should_draw);
-        assert_eq!(late_decision.try_recv(), Ok(PermissionDecision::Deny));
-        assert_eq!(
-            fixture.ui.parked.as_ref().and_then(|parked| parked.prompt_id),
-            Some(41),
-            "already displayed modal must stay intact"
-        );
-        assert_eq!(kept_decision.try_recv(), Err(TryRecvError::Empty));
-
-        let mut auto = StreamFixture::new(marks_turn());
-        let mut auto_exit = false;
-        send_turn_line(&mut auto.ui, "/exit", &mut auto_exit);
-        assert!(auto_exit);
-        let (auto_perm, mut auto_decision) = permission_prompt(&ids, "toolu_auto_exit", "bash");
-        let mut auto_batch = QueuedBatch::new(4, [auto_perm]);
-        let auto_probe = auto.run_batch(&mut auto_batch.rx, true, std::time::Instant::now());
-        assert!(auto_probe.permission_blocked);
-        assert!(!auto_probe.question_blocked);
-        assert_eq!(auto_probe.cancelled, 1);
-        assert!(auto.ui.parked.is_none());
-        assert_eq!(auto_decision.try_recv(), Ok(PermissionDecision::Deny));
-        let auto_rows = history(&auto.ui);
-        assert!(
-            auto_rows
-                .iter()
-                .any(|row| row.contains("autonomous turn stopped: approval requires a person")),
-            "{auto_rows:#?}"
-        );
-    }
-
-    #[test]
-    fn tui_turn_final_answer_preserves_split_blocks_across_reconnect_copy_and_last_message() {
-        use base64::Engine as _;
-        use core_types::{ContentBlock, ConversationMessage};
-
-        let ids = BlockIdGen::default();
-        let mut fixture = StreamFixture::new(test_ui());
-        let first_id = ids.next();
-        let second_id = ids.next();
-
-        fixture.ui.block(RenderBlock::TextDelta { id: first_id, text: "가".into(), done: false });
-        for block in crate::session::runtime_bridge::stream_notice_blocks(&reconnect_notice(1, 4), &ids) {
-            fixture.ui.block(block);
-        }
-        fixture.ui.block(RenderBlock::TextDelta { id: first_id, text: String::new(), done: true });
-
-        let (drain_sender, mut drain_receiver) = tokio::sync::mpsc::channel(4);
-        drain_sender
-            .try_send(RenderBlock::TextDelta { id: second_id, text: "나".into(), done: true })
-            .expect("queue second done block");
-        let outcome = Ok(summary_with_messages(vec![ConversationMessage::assistant(vec![
-            ContentBlock::Text { text: "가".into() },
-            ContentBlock::Text { text: "나".into() },
-        ])]));
-        fixture.ui.apply_turn_drain_and_outcome(
-            |handle| {
-                while let Ok(block) = drain_receiver.try_recv() {
-                    handle(block);
-                }
-            },
-            "test-session",
-            &mut fixture.assistant,
-            "",
-            &outcome,
-        );
-        end_test_turn(&mut fixture);
-
-        assert_eq!(fixture.ui.last_answer, "가나");
-        assert_eq!(assistant_entries(&fixture.ui), vec!["가", "나"]);
-        let rendered = fixture.full_rows().join("\n");
-        assert_eq!(rendered.matches('가').count(), 1, "{rendered}");
-        assert_eq!(rendered.matches('나').count(), 1, "{rendered}");
-
-        let (copied_local, copied_remote) = capture_copy(&mut fixture.ui);
-        assert_eq!(copied_local.as_deref(), Some("가나"));
-        let encoded = copied_remote
-            .as_deref()
-            .and_then(|frame| frame.strip_prefix("\u{1b}]52;c;"))
-            .and_then(|tail| tail.strip_suffix('\u{7}'))
-            .expect("OSC 52 frame");
-        let decoded = String::from_utf8(
-            base64::engine::general_purpose::STANDARD.decode(encoded).expect("base64 decode"),
-        )
-        .expect("UTF-8 clipboard payload");
-        assert_eq!(decoded, "가나");
-        assert!(history(&fixture.ui)
-            .iter()
-            .any(|row| row.contains(&crate::tui::strings::copied_answer(1))));
-
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let last_message_path = temp_dir.path().join("last-message.txt");
-        crate::ide::run_loop::write_last_message(Some(&last_message_path), &fixture.ui.last_answer);
-        assert_eq!(std::fs::read_to_string(&last_message_path).expect("read last-message"), "가나");
-
-        // Post-decision late cancel still carries `Ok(summary)` and preserves the full answer.
-        let mut late = StreamFixture::new(test_ui());
-        let (late_sender, mut late_receiver) = tokio::sync::mpsc::channel(4);
-        for piece in ["가", "나"] {
-            late_sender
-                .try_send(RenderBlock::TextDelta { id: ids.next(), text: piece.into(), done: true })
-                .expect("queue late block");
-        }
-        late.ui.apply_turn_drain_and_outcome(
-            |handle| {
-                while let Ok(block) = late_receiver.try_recv() {
-                    handle(block);
-                }
-            },
-            "test-session",
-            &mut late.assistant,
-            "이전",
-            &outcome,
-        );
-        end_test_turn(&mut late);
-        assert_eq!(late.ui.last_answer, "가나");
-        assert_eq!(assistant_entries(&late.ui), vec!["가", "나"]);
-        assert_eq!(capture_copy(&mut late.ui).0.as_deref(), Some("가나"));
-    }
-
-    #[test]
-    fn tui_turn_final_answer_keeps_prior_on_pre_decision_cancel_error_and_schema_failure() {
-        use core_types::{ContentBlock, ConversationMessage};
-
-        let ids = BlockIdGen::default();
-        let mut fixture = StreamFixture::new(test_ui());
-
-        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: true });
-        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "나".into(), done: true });
-        let initial_summary = summary_with_messages(vec![ConversationMessage::assistant(vec![
-            ContentBlock::Text { text: "가".into() },
-            ContentBlock::Text { text: "나".into() },
-        ])]);
-        fixture.ui.apply_turn_drain_and_outcome(
-            |_| {},
-            "test-session",
-            &mut fixture.assistant,
-            "",
-            &Ok(initial_summary),
-        );
-        end_test_turn(&mut fixture);
-        assert_eq!(fixture.ui.last_answer, "가나");
-
-        for (streamed, outcome) in [
-            ("취소 전 예고", Err(super::TurnAborted::UserCancelled)),
-            ("오류 전 답", Err(super::TurnAborted::Failed("provider 500".into()))),
-            ("{\"broken\":", Err(super::TurnAborted::Failed("output did not match schema".into()))),
-        ] {
-            let prior = fixture.ui.last_answer.clone();
-            fixture.ui.block(RenderBlock::TextDelta {
-                id: ids.next(),
-                text: streamed.into(),
-                done: true,
-            });
-            fixture.ui.apply_turn_drain_and_outcome(
-                |_| {},
-                "test-session",
-                &mut fixture.assistant,
-                &prior,
-                &outcome,
-            );
-            end_test_turn(&mut fixture);
-            assert_eq!(fixture.ui.last_answer, "가나");
-        }
-
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let last_message_path = temp_dir.path().join("preserved.txt");
-        crate::ide::run_loop::write_last_message(Some(&last_message_path), &fixture.ui.last_answer);
-        assert_eq!(std::fs::read_to_string(&last_message_path).expect("read preserved"), "가나");
-        assert_eq!(capture_copy(&mut fixture.ui).0.as_deref(), Some("가나"));
-    }
-
-    #[test]
-    fn tui_turn_final_answer_excludes_past_turn_tool_preamble_and_thinking() {
-        use core_types::{ContentBlock, ConversationMessage};
-
-        let ids = BlockIdGen::default();
-        let mut fixture = StreamFixture::new(test_ui());
-
-        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "이전 답".into(), done: true });
-        let turn_one = summary_with_messages(vec![ConversationMessage::assistant(vec![
-            ContentBlock::Text { text: "이전 답".into() },
-        ])]);
-        fixture.ui.apply_turn_drain_and_outcome(
-            |_| {},
-            "test-session",
-            &mut fixture.assistant,
-            "",
-            &Ok(turn_one),
-        );
-        end_test_turn(&mut fixture);
-        assert_eq!(fixture.ui.last_answer, "이전 답");
-
-        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "도구 예고".into(), done: true });
-        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: true });
-        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "나".into(), done: true });
-        let turn_two = summary_with_messages(vec![
-            ConversationMessage::assistant(vec![
-                ContentBlock::Text { text: "도구 예고".into() },
-                ContentBlock::ToolUse {
-                    id: "toolu_1".into(),
-                    name: "read_file".into(),
-                    input: "{}".into(),
-                },
-            ]),
-            ConversationMessage::assistant(vec![
-                ContentBlock::Thinking { thinking: "내부 추론".into(), signature: String::new() },
-                ContentBlock::Text { text: "가".into() },
-                ContentBlock::Thinking { thinking: "중간 추론".into(), signature: String::new() },
-                ContentBlock::Text { text: "나".into() },
-            ]),
-        ]);
-        fixture.ui.apply_turn_drain_and_outcome(
-            |_| {},
-            "test-session",
-            &mut fixture.assistant,
-            "이전 답",
-            &Ok(turn_two),
-        );
-        end_test_turn(&mut fixture);
-        assert_eq!(fixture.ui.last_answer, "가나");
-
-        let prior = fixture.ui.last_answer.clone();
-        fixture.ui.block(RenderBlock::TextDelta { id: ids.next(), text: "도구 전".into(), done: true });
-        let tool_only = summary_with_messages(vec![
-            ConversationMessage::assistant(vec![ContentBlock::Text { text: "도구 전".into() }]),
-            ConversationMessage::assistant(vec![
-                ContentBlock::Thinking { thinking: "생각만".into(), signature: String::new() },
-                ContentBlock::ToolUse {
-                    id: "toolu_2".into(),
-                    name: "read_file".into(),
-                    input: "{}".into(),
-                },
-            ]),
-        ]);
-        fixture.ui.apply_turn_drain_and_outcome(
-            |_| {},
-            "test-session",
-            &mut fixture.assistant,
-            &prior,
-            &Ok(tool_only),
-        );
-        end_test_turn(&mut fixture);
-        assert_eq!(fixture.ui.last_answer, "");
-        assert_eq!(capture_copy(&mut fixture.ui), (None, None));
-        assert!(history(&fixture.ui)
-            .iter()
-            .any(|row| row.contains(crate::tui::strings::COPY_NOTHING)));
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let last_message_path = temp_dir.path().join("empty.txt");
-        crate::ide::run_loop::write_last_message(Some(&last_message_path), &fixture.ui.last_answer);
-        assert_eq!(std::fs::read_to_string(&last_message_path).expect("read empty"), "");
     }
 }
 
