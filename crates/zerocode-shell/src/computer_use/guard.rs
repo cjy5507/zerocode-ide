@@ -68,25 +68,63 @@ pub fn snapshot() -> (Option<String>, u64) {
     (held.reason.clone(), held.revision)
 }
 
+/// Confirmation can clear the mark without changing the revision. A wait
+/// must say who stopped it and who can resume from the same read.
+pub(crate) struct ObservedStop {
+    reason: String,
+    unconfirmed: bool,
+}
+
+pub(crate) fn observe_stop() -> Option<ObservedStop> {
+    let held = stopped();
+    Some(ObservedStop {
+        reason: held.reason.clone()?,
+        unconfirmed: held.unconfirmed,
+    })
+}
+
+impl ObservedStop {
+    pub(crate) fn refusal(&self) -> (&'static str, ComputerUseError) {
+        refusal_with(&self.reason, || self.unconfirmed)
+    }
+}
+
 /// The refusal an action gets while stopped: a stop the person made is
 /// theirs to lift, and so is one they may have made (t-62469 S2) — the
 /// band's resume lifts it; any other is lifted by `resume`.
 #[must_use]
 pub fn refusal(reason: &str) -> ComputerUseError {
-    let lifted = if zerocode_core::computer_use::persons_stop(reason) {
-        "the person stopped it — only they lift it; report where you were and wait".to_string()
-    } else if unconfirmed_stop_stands() {
-        "the helper was busy when this stop came, so the person may have stopped it — only they lift it, from the band's resume; report where you were and wait".to_string()
+    refusal_with(reason, unconfirmed_stop_stands).1
+}
+
+fn refusal_with(
+    reason: &str,
+    unconfirmed: impl FnOnce() -> bool,
+) -> (&'static str, ComputerUseError) {
+    use zerocode_core::computer_use::{COMPUTER_CLI, STOPPED_BY_AGENT, STOPPED_BY_PERSON};
+    let (by, lifted) = if zerocode_core::computer_use::persons_stop(reason) {
+        (
+            STOPPED_BY_PERSON,
+            "the person stopped it — only they lift it; report where you were and wait".to_string(),
+        )
+    } else if unconfirmed() {
+        (
+            STOPPED_BY_PERSON,
+            "the helper was busy when this stop came, so the person may have stopped it — \
+             only they lift it, from the band's resume; report where you were and wait"
+                .to_string(),
+        )
     } else {
-        format!(
-            "`{} resume` lifts it",
-            zerocode_core::computer_use::COMPUTER_CLI
+        (
+            STOPPED_BY_AGENT,
+            format!("`{COMPUTER_CLI} resume` lifts it"),
         )
     };
-    ComputerUseError::new(
+    let error = ComputerUseError::new(
         error_code::STOPPED,
         format!("the operator is stopped ({reason}); {lifted}"),
-    )
+    );
+    (by, error)
 }
 
 /// Take in a stop the helper made on its own — the person's chord heard on
