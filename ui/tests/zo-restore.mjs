@@ -267,13 +267,15 @@ async function exerciseEditedSplit() {
   return tab.id;
 }
 
-// The pane file replaces the entire list on every save. Hold one real visit
-// between the document and terminal restores, then click the document again.
+// Each save replaces a whole file. Interrupt each of the three reads in a
+// real visit and inspect what the two writers actually handed the backend.
 async function testInterruptedVisit(browser, origin, ok) {
-  for (const when of ["after read", "during read", "during stage", "leave", "return early", "empty"]) {
+  const splitCases = ["during stage", "during file", "during panes", "newer edit", "stage leave", "stage retry", "stage return early"];
+  for (const when of ["after read", "during read", ...splitCases, "leave", "return early", "empty"]) {
     const { page, faults } = await openWindowTestPage(browser, origin);
     try {
-      const pick = await page.evaluate(async (when) => {
+      const split = splitCases.includes(when);
+      const pick = await page.evaluate(async ({ when, split }) => {
         const A = activeWorktreePath;
         const B = `${A}/wt-b`;
         const records = when === "empty" ? [] : [1, 2].map((id) => ({
@@ -290,11 +292,40 @@ async function testInterruptedVisit(browser, origin, ok) {
           path, branch: path === A ? "a" : "b", active: path === activeWorktreePath, is_main: path === A,
         })) }];
         answer.set_active_worktree = ({ path }) => path === A ? "a" : "b";
-        answer.read_text_file = () => ({ text: "read me", version: 1 });
+        test.path = `${B}/readme.txt`;
+        test.original = "only the recovery record has this paragraph";
+        test.draft = test.original;
+        test.stageWrites = [];
+        editingPrefs.editor_auto_save = false;
+        answer.file_version = () => 1;
+        test.split = split;
+        test.stageReads = 0;
+        answer.read_text_file = async ({ path }) => {
+          if (["during file", "newer edit"].includes(when) && path === test.path && !test.release) await hold();
+          return { text: "read me", version: 1 };
+        };
+        test.stage = split ? {
+          root: { type: "split", direction: "horizontal", first: { type: "leaf" }, second: { type: "leaf" }, ratio: 0.6 },
+          groups: [
+            { tabs: [], terms: [{ id: 1, at: 0 }], active: 0 },
+            { tabs: [{ kind: "file", path: test.path, draft: test.draft }], terms: [{ id: 2, at: 0 }], active: 0 },
+          ],
+          focused: 1,
+        } : { root: { type: "leaf" }, groups: [{ tabs: [{ kind: "file", path: test.path }], active: 0 }], focused: 0 };
         answer.stage_layouts = async ({ worktree }) => {
           if (worktree !== B) return null;
-          if (when === "during stage" && !test.release) await hold();
-          return { root: { type: "leaf" }, groups: [{ tabs: [{ kind: "file", path: `${B}/readme.txt` }], active: 0 }], focused: 0 };
+          test.stageReads++;
+          const snapshot = structuredClone(test.stage);
+          if (when.includes("stage") && !test.release) {
+            await hold();
+            if (when === "stage retry") throw new Error("stage unavailable");
+          }
+          return snapshot;
+        };
+        answer.save_stage_layouts = ({ worktree, layout }) => {
+          if (worktree !== B) return;
+          test.stage = structuredClone(layout);
+          test.stageWrites.push(test.stage);
         };
         answer.pane_layouts = async ({ worktree }) => {
           if (worktree !== B) return [];
@@ -314,10 +345,20 @@ async function testInterruptedVisit(browser, origin, ok) {
         test.visit = activateWorktree(B);
         await pending;
         test.navigation = latestNavigation;
-        if (when === "during stage") await openTermTab({ door: "terminal" });
+        if (when === "newer edit") {
+          await openFile(test.path);
+          test.draft = "newer typing in the same file";
+          editorTyped(currentTab(), test.draft);
+        }
+        if (test.split) {
+          await openTermTab({ door: "terminal" });
+          test.picks = [];
+          test.activate = setActiveTab;
+          setActiveTab = (id) => { test.picks.push(id); test.activate(id); };
+        }
         return currentTab().id;
-      }, when);
-      if (when !== "empty" && when !== "during stage") await page.locator(`.tab[data-tab="${pick}"]`).click();
+      }, { when, split });
+      if (!split && when !== "empty") await page.locator(`.tab[data-tab="${pick}"]`).click();
       const seen = await page.evaluate(async (when) => {
         const test = window.__VISIT__;
         const { A, B, records } = test;
@@ -333,8 +374,27 @@ async function testInterruptedVisit(browser, origin, ok) {
         }
         const selected = activeTabId;
         const early = test.saves.length;
+        const stageEarly = test.stageWrites.length;
+        const retry = when.startsWith("stage ");
+        if (retry) {
+          setActiveTab = test.activate;
+          if (when !== "stage retry") await activateWorktree(A);
+          if (when === "stage return early") {
+            await activateWorktree(B);
+            const restored = tabs.find((tab) => tab.path === test.path);
+            test.draft = "typed on the return visit";
+            if (restored) editorTyped(restored, test.draft);
+          }
+        }
         test.release();
         await test.visit;
+        if (retry && when !== "stage return early") {
+          await paneSaveSettled(B);
+          test.quiet = !test.stageWrites.length && !test.saves.length &&
+            activeWorktreePath === (when === "stage retry" ? B : A);
+          if (when === "stage retry") await activateWorktree(A);
+          await activateWorktree(B);
+        }
         await storedWakesSettled(B);
         const kept = selected === activeTabId && activeWorktreePath === (when === "leave" ? A : B);
         if (when === "return early") {
@@ -360,6 +420,33 @@ async function testInterruptedVisit(browser, origin, ok) {
         const asleep = labels();
         const writes = structuredClone(saves);
         const safe = writes.every((write) => records.every((record) => write.includes(record.agents[0].id)));
+        let stage;
+        if (test.split) {
+          setActiveTab = test.activate;
+          const files = tabs.filter((tab) => tab.path === test.path);
+          const seated = stageGroups().map((group) => paneTabs(group).map((tab) => tab.storedId ?? tab.kind));
+          const saved = (layout) => layout?.root.ratio === 0.6 && layout.groups.length === 2 &&
+            layout.groups.flatMap((group) => group.tabs).some((tab) => tab.path === test.path &&
+              (tab.draft === test.draft || (when === "stage return early" && tab.draft === test.original))) &&
+            layout.groups[1].terms?.some(({ id, at }) => id === 2 && at === 0) &&
+            layout.groups[0].terms?.some(({ id, at }) => id === 1 && at === 0);
+          const named = test.stageWrites.at(-1);
+          const owns = keyboardTarget()?.term === 9931 && document.activeElement === keySink && focusedPane === tabOfTerm(9931).pane;
+          const later = `${B}/later.txt`;
+          await openFile(later);
+          const last = test.stageWrites.at(-1);
+          const pane = when === "during panes" ? 1 : 0;
+          const fresh = (layout) => layout?.groups[pane].terms?.some(({ id, at }) => id === 3 && at === seated[pane].indexOf(3));
+          stage = { stageEarly, picks: test.picks, owns, seated, reads: test.stageReads, quiet: test.quiet,
+            dirty: files.length === 1 && files[0].text === "read me" &&
+            files[0].draft === test.draft && isDirty(files[0]), named, last,
+            safe: test.stageWrites.every(saved) && fresh(named) && named.focused === pane && fresh(last) &&
+              last.groups[pane].tabs.some((tab) => tab.path === later) &&
+              last.groups.flatMap((group) => group.tabs).some((tab) => tab.draft === test.draft) };
+          if (files[0]) dropTab(files[0].id, { closed: true });
+          stage.closed = !test.stageWrites.at(-1)?.groups.some((group) => group.tabs.some((tab) => tab.path === test.path));
+          setActiveTab(selected);
+        }
         await activateWorktree(A);
         await activateWorktree(B);
         await storedWakesSettled(B);
@@ -371,7 +458,7 @@ async function testInterruptedVisit(browser, origin, ok) {
         const closed = test.file.map((tab) => tab.id);
         dropTab(tabOfTerm(9931).id, { closed: true });
         await paneSaveSettled(B);
-        return { picked, kept, early, complete, writes, safe, asleep, back, term, ids, closed, last: test.file.length,
+        return { stage, picked, kept, early, complete, writes, safe, asleep, back, term, ids, closed, last: test.file.length,
           shells: test.shells, resumes: test.resumes };
       }, when);
       if (when === "return early") {
@@ -387,11 +474,20 @@ async function testInterruptedVisit(browser, origin, ok) {
         continue;
       }
       const empty = when === "empty";
+      if (seen.stage) {
+        const stage = seen.stage;
+        const order = when === "newer edit" ? [[1, "file", 3], [2]] :
+          when === "during panes" ? [[1], [2, "file", 3]] : [[1, 3], [2, "file"]];
+        ok(`a terminal opened ${when} keeps the keyboard, the unsaved file and both groups in every stage save`,
+          seen.kept && !stage.stageEarly && stage.owns && !stage.picks.length && stage.dirty && stage.safe &&
+            stage.closed && stage.quiet !== false && stage.reads === (when.startsWith("stage ") ? 2 : 1) &&
+            JSON.stringify(stage.seated) === JSON.stringify(order), JSON.stringify(stage));
+      }
       const ids = empty ? "3" : "1,2,3";
       const labels = empty ? "" : "stored-1,stored-2";
       ok(empty ? "an empty first read allows a new terminal to be saved and the last tab to be closed" :
         `a terminal opened ${when} saves the whole set without waking or selecting a stored conversation`,
-        (empty || when === "during stage" || seen.picked) && seen.kept && !seen.early && seen.complete &&
+        (empty || seen.stage || seen.picked) && seen.kept && !seen.early && seen.complete &&
           seen.writes.length > 0 && seen.safe && seen.asleep.join() === labels &&
           seen.back.join() === labels && seen.ids.join() === ids && seen.term === 9931 && seen.shells === 1 &&
           !seen.resumes.length && seen.closed.join() === "3" && !seen.last && !faults.length,
@@ -400,7 +496,189 @@ async function testInterruptedVisit(browser, origin, ok) {
   }
 }
 
+// Stop the actual read, not a timer. A late viewer must never borrow the
+// keyboard, even if the final selection would hide the detour.
+async function testLateViewers(browser, origin, ok) {
+  for (const when of ["stage", "image", "mdview", "csv", "ipynb", "worktree", "commit", "committed", "leave", "close", "move"]) {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    try {
+      await page.evaluate((when) => {
+        const A = activeWorktreePath;
+        const B = `${A}/viewers`;
+        const answer = window.__ANSWER__;
+        const test = window.__LATE__ = { A, B, keys: [], picks: [], writes: [], diffs: [] };
+        const kind = ["stage", "leave", "move"].includes(when) ? "image" : when === "close" ? "csv" : when;
+        const ext = { image: "png", mdview: "md", csv: "csv", ipynb: "ipynb" }[kind];
+        const path = `${B}/view.${ext}`;
+        const viewer = test.viewer = ext ? { kind, path } : { kind: "changes", source: kind,
+          area: kind === "worktree" ? "staged" : null, commit: kind === "commit" ? "abc1234" : null, subject: "test" };
+        const file = test.file = { kind: "file", path: `${B}/note.txt` };
+        // A dirty file asks for a decision on departure. Test the independent
+        // save in A without that prompt blocking the switch itself.
+        if (when !== "leave") file.draft = "recovered";
+        const hold = async (step) => {
+          if (!test.release && (when === "stage" ? step === "stage" : step === kind)) {
+            await new Promise((resolve) => { test.release = resolve; });
+          }
+        };
+        editingPrefs.editor_auto_save = false;
+        keybindingOverrides = {};
+        rebuildBound();
+        answer.project_catalog = () => [{ name: "visit", path: A, worktrees: [A, B].map((path) => ({
+          path, branch: path === A ? "a" : "b", active: path === activeWorktreePath, is_main: path === A,
+        })) }];
+        answer.set_active_worktree = ({ path }) => path === A ? "a" : "b";
+        answer.pane_layouts = () => [];
+        answer.save_pane_layouts = ({ layouts }) => layouts.map((tab, i) => tab.id ?? i + 1);
+        answer.open_term_tab = () => 9759;
+        answer.term_key = ({ term, press }) => test.keys.push([term, press.key]);
+        answer.stage_layouts = async ({ worktree }) => {
+          if (worktree !== B) return null;
+          await hold("stage");
+          return { root: { type: "leaf" }, groups: [{ tabs: [file, viewer], active: 1 }], focused: 0 };
+        };
+        answer.save_stage_layouts = ({ worktree, layout }) => {
+          test.writes.push({ worktree, docs: layout?.groups.flatMap((group) => group.tabs) ?? [] });
+        };
+        answer.read_image_file = async () => {
+          await hold("image");
+          return { mime: "image/png", bytes: 68, data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAwMBAYW7muwAAAAASUVORK5CYII=" };
+        };
+        answer.read_text_file = async (args) => {
+          if (args.path === path) await hold(kind);
+          return { text: args.path !== path ? "disk" : kind === "ipynb" ? '{"cells":[]}' : "a,b\n1,2", version: 1 };
+        };
+        const entry = { path: "new.txt", origin: "old.txt", code: "R", staged: true };
+        answer.scm_status = async (args) => {
+          if (args.uncapped) await hold("worktree");
+          return { changed: [entry, { path: "other", code: "??" }], ignored: [] };
+        };
+        answer.commit_files = async () => { await hold("commit"); return { entries: [entry] }; };
+        answer.worktree_committed_diff = async () => {
+          await hold("committed");
+          return { base_ref: "main", sections: [{ ...entry, lines: [] }] };
+        };
+        answer.file_diff = answer.commit_file_diff = (args) => { test.diffs.push(args); return { lines: [] }; };
+        test.visit = activateWorktree(B, { firstTerminal: false });
+      }, when);
+      await page.waitForFunction(() => !!__LATE__.release);
+      await page.evaluate(async (when) => {
+        const test = __LATE__;
+        if (when === "leave") {
+          await activateWorktree(test.A, { firstTerminal: false });
+          await openFile(`${test.A}/typing.txt`);
+          editorTyped(currentTab(), "typed in A");
+        } else {
+          if (when === "close") {
+            await openCsv(test.viewer.path);
+            dropTab(activeTabId, { closed: true });
+          }
+          if (when === "committed") {
+            scmCompareContext = { base_ref: "new base" };
+            diffNotes = [{ file_path: "new note" }];
+          }
+          await openTermTab({ door: "terminal" });
+          if (when === "move") {
+            const term = activeTabId;
+            await openFile(test.file.path);
+            editorTyped(currentTab(), "new typing");
+            pinTab(currentTab());
+            tabDrag = { id: activeTabId, target: { group: 0, zone: "right" } };
+            endTabDrag();
+            test.moved = focusedPane;
+            setActiveTab(term);
+          }
+        }
+        test.kept = activeTabId;
+        const activate = setActiveTab;
+        setActiveTab = (id) => { test.picks.push(id); activate(id); };
+      }, when);
+      if (when === "leave") await page.waitForFunction(() => !stageLayoutTimers.has(__LATE__.A) && !savingStageLayouts);
+      await page.evaluate(async () => {
+        const test = __LATE__;
+        test.saved = test.writes.some(({ worktree, docs }) => worktree === test.A &&
+          docs.some((tab) => tab.path === `${test.A}/typing.txt` && tab.draft === "typed in A"));
+        test.release();
+        await test.visit;
+        await paneSaveSettled(test.B);
+        await flushStageLayouts();
+        await __PAINTED__();
+      });
+      if (when !== "leave") await page.keyboard.press("ArrowDown");
+      const seen = await page.evaluate((when) => {
+        const { A, B, file, viewer, keys, picks, kept, saved, writes, moved, diffs } = __LATE__;
+        const matches = (tab) => tab.kind === viewer.kind && (viewer.path ? tab.path === viewer.path :
+          tab.source === viewer.source && tab.area === viewer.area && tab.commit === viewer.commit);
+        const views = tabs.filter(matches);
+        const doc = tabs.find((tab) => tab.path === file.path && tab.worktree === B);
+        const held = kept === activeTabId && !picks.length;
+        const wrong = (tab) => tab.path === file.path || tab.path === viewer.path;
+        if (when === "leave") return { held, saved, picks, writes, clean: activeWorktreePath === A &&
+          !tabs.some(wrong) && !writes.some(({ worktree, docs }) => worktree === A && docs.some(wrong)) };
+        const view = views[0];
+        const loaded = viewer.path || (view?.sections.length === 1 && view.sections[0].path === "new.txt" &&
+          (viewer.source === "committed" ? view.baseRef === "main" && !diffs.length &&
+            scmCompareContext?.base_ref === "new base" && diffNotes[0]?.file_path === "new note" :
+            diffs.length === 1 && diffs[0].path === "new.txt" && (viewer.source !== "commit" ||
+              (diffs[0].id === viewer.commit && diffs[0].origin === "old.txt" && view.subject === viewer.subject))));
+        return { held, picks, keys, diffs, owns: keyboardTarget()?.term === 9759 && document.activeElement === keySink,
+          restored: when === "close" ? !views.length : views.length === 1 && view.worktree === B && !!loaded,
+          draft: isDirty(doc) && (when === "move" ? doc.draft === "new typing" && doc.pinned && doc.pane === moved &&
+            moved !== 0 && stageGroups().includes(moved) : doc.draft === file.draft) };
+      }, when);
+      const good = when === "leave" ? seen.saved && seen.clean : seen.restored && seen.draft && seen.owns &&
+        seen.keys.length === 1 && seen.keys[0][0] === 9759 && seen.keys[0][1] === "ArrowDown";
+      ok(when === "leave" ? "A saves typing before B's image returns and never takes B's documents" :
+        `late ${when} restore leaves the new terminal selected for the actual key and respects newer documents`,
+        good && seen.held && !faults.length, JSON.stringify({ seen, faults }));
+    } finally { await page.close(); }
+  }
+}
+
+async function testRestoredComparisons(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    const seen = await page.evaluate(async () => {
+      const answer = window.__ANSWER__;
+      const commit = "abc2345";
+      const path = "same.txt";
+      const entry = { path, code: "M", staged: true };
+      answer.stage_layouts = () => ({ root: { type: "leaf" }, focused: 0, groups: [{ active: 1, tabs: [
+        { kind: "changes", source: "worktree", area: "staged" },
+        { kind: "changes", source: "commit", commit, subject: "one commit", pinned: true },
+        { kind: "changes", source: "committed" },
+      ] }] });
+      answer.scm_status = () => ({ changed: [entry] });
+      answer.commit_files = () => ({ entries: [entry] });
+      answer.worktree_committed_diff = () => ({ sections: [{ ...entry, lines: [] }] });
+      answer.commit_file_diff = () => ({ lines: [] });
+      const diff = (text) => ({ lines: [{ kind: "add", text, old: null, new: 1 }] });
+      let release;
+      let stale = false;
+      answer.file_diff = () => {
+        if (!release) return new Promise((resolve) => { release = resolve; });
+        stale = currentTab().sections[0].lines !== null;
+        return diff("new");
+      };
+      await restoreStageLayout(activeWorktreePath);
+      const selected = currentTab();
+      const exact = selected?.commit === commit && selected.pinned && selected.subject === "one commit" &&
+        tabs.filter((tab) => tab.kind === "changes").length === 3;
+      await openChangesArea("staged");
+      const newer = currentTab();
+      release(diff("old"));
+      await __PAINTED__();
+      return { exact, stale, area: newer.area, text: newer.sections[0].lines?.[0].text, active: newer === currentTab() };
+    });
+    ok("the saved comparison is selected by source and commit; an old diff cannot update its replacement",
+      seen.exact && !seen.stale && seen.active && seen.area === "staged" && seen.text === "new" && !faults.length,
+      JSON.stringify({ seen, faults }));
+  } finally { await page.close(); }
+}
+
 export async function testZoRestore(browser, origin, ok) {
+  await testLateViewers(browser, origin, ok);
+  await testRestoredComparisons(browser, origin, ok);
   await testInterruptedVisit(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
