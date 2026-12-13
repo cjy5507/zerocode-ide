@@ -988,4 +988,170 @@ mod tests {
             ]
         );
     }
+
+    struct FailAfterEofRead {
+        chunk: Option<Vec<u8>>,
+        eof_returned: bool,
+    }
+
+    impl FailAfterEofRead {
+        fn new(bytes: impl Into<Vec<u8>>) -> Self {
+            Self {
+                chunk: Some(bytes.into()),
+                eof_returned: false,
+            }
+        }
+    }
+
+    impl Read for FailAfterEofRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(chunk) = self.chunk.take() {
+                let count = chunk.len().min(buf.len());
+                buf[..count].copy_from_slice(&chunk[..count]);
+                if count < chunk.len() {
+                    self.chunk = Some(chunk[count..].to_vec());
+                }
+                return Ok(count);
+            }
+            assert!(
+                !self.eof_returned,
+                "TTY reader must not read again after returning EOF"
+            );
+            self.eof_returned = true;
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn plain_closing_tty_discards_unterminated_trailing_fragment_without_extra_read() {
+        let cases: Vec<(Vec<u8>, Vec<RecordedEvent>)> = vec![
+            (b"o".to_vec(), vec![RecordedEvent::Eof]),
+            (format!("{PASTE_START}o").into_bytes(), vec![RecordedEvent::Eof]),
+            (
+                format!("{PASTE_START}o{PASTE_END}").into_bytes(),
+                vec![RecordedEvent::Eof],
+            ),
+            (
+                b"first\no".to_vec(),
+                vec![RecordedEvent::Submit("first".to_string()), RecordedEvent::Eof],
+            ),
+            (
+                format!("{PASTE_START}line1\no").into_bytes(),
+                vec![RecordedEvent::Eof],
+            ),
+        ];
+
+        for (bytes, expected) in cases {
+            let (tx, rx) = mpsc::channel(8);
+            let mut reader = BufReader::new(FailAfterEofRead::new(bytes));
+            pump_tty_reader(&mut reader, &tx);
+            drop(tx);
+            assert_eq!(drain_non_exit_events(rx), expected);
+        }
+
+        // Unterminated `/exit` at TTY EOF must not submit an exit candidate or
+        // wait on `ContinueReading`, and must emit EOF once without extra reads.
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(FailAfterEofRead::new(b"/exit"));
+            pump_tty_reader(&mut reader, &tx);
+        });
+        let first = rx.blocking_recv();
+        assert!(
+            matches!(first, Some(InputEvent::Eof)),
+            "unterminated TTY /exit must yield EOF only, got {first:?}"
+        );
+        assert!(rx.blocking_recv().is_none());
+        handle
+            .join()
+            .expect("TTY pump must stop cleanly after unterminated /exit");
+    }
+
+    #[test]
+    fn plain_closing_preserves_tty_newline_and_non_tty_unterminated_lines() {
+        for bytes in [
+            b"o\n".to_vec(),
+            b"o\r\n".to_vec(),
+            format!("{PASTE_START}o{PASTE_END}\n").into_bytes(),
+        ] {
+            let (tx, rx) = mpsc::channel(8);
+            let mut reader = BufReader::new(FailAfterEofRead::new(bytes));
+            pump_tty_reader(&mut reader, &tx);
+            drop(tx);
+            assert_eq!(
+                drain_non_exit_events(rx),
+                vec![RecordedEvent::Submit("o".to_string()), RecordedEvent::Eof]
+            );
+        }
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(FailAfterEofRead::new(b"/exit\n"));
+            pump_tty_reader(&mut reader, &tx);
+        });
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/exit");
+        drop(gate.expect("newline-terminated TTY /exit carries continue gate"));
+        handle.join().expect("TTY pump stops when /exit gate drops");
+        assert!(rx.blocking_recv().is_none());
+
+        for (bytes, expected) in [
+            (
+                b"n".to_vec(),
+                vec![RecordedEvent::Submit("n".to_string()), RecordedEvent::Eof],
+            ),
+            (
+                b"first\nlast".to_vec(),
+                vec![
+                    RecordedEvent::Submit("first".to_string()),
+                    RecordedEvent::Submit("last".to_string()),
+                    RecordedEvent::Eof,
+                ],
+            ),
+            (
+                format!("{PASTE_START}open").into_bytes(),
+                vec![
+                    RecordedEvent::Submit("open".to_string()),
+                    RecordedEvent::Eof,
+                ],
+            ),
+        ] {
+            let (tx, rx) = mpsc::channel(8);
+            let mut cursor = io::Cursor::new(bytes);
+            pump_unbuffered(&mut cursor, &tx);
+            drop(tx);
+            assert_eq!(drain_non_exit_events(rx), expected);
+        }
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let handle = std::thread::spawn(move || {
+            let mut cursor = io::Cursor::new(b"/exit".to_vec());
+            pump_unbuffered(&mut cursor, &tx);
+        });
+        let (text, gate) = recv_submit(&mut rx);
+        assert_eq!(text, "/exit");
+        gate.expect("unterminated pipe /exit carries continue gate")
+            .allow_next();
+        assert!(matches!(rx.blocking_recv(), Some(InputEvent::Eof)));
+        assert!(rx.blocking_recv().is_none());
+        handle.join().expect("pipe pump finishes after EOF");
+
+        let mut file = tempfile::tempfile().expect("create temp file");
+        file.write_all(b"first\nlast").expect("write temp file");
+        file.seek(io::SeekFrom::Start(0)).expect("rewind temp file");
+        let (tx, rx) = mpsc::channel(8);
+        let mut source = SeekableFileLineSource {
+            buffered: BufReader::new(file),
+        };
+        pump_lines(&mut source, &tx, OpenPasteOnEof::Flush);
+        drop(tx);
+        assert_eq!(
+            drain_non_exit_events(rx),
+            vec![
+                RecordedEvent::Submit("first".to_string()),
+                RecordedEvent::Submit("last".to_string()),
+                RecordedEvent::Eof,
+            ]
+        );
+    }
 }

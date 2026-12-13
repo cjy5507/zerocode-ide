@@ -15416,3 +15416,320 @@ async fn e2e_plain_closed_tty_second_incomplete_paste_on_same_line_does_not_answ
         bodies[1]
     );
 }
+
+/// Typing `o` on a real PTY without Enter and then closing with double Ctrl-D
+/// must discard the unterminated fragment, deny the parked approval without
+/// running the tool or persisting any lasting allow, and exit 0 cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closing_tty_unterminated_o_double_ctrl_d_denies_without_running_or_lasting_allow() {
+    let layout = Layout::new();
+    layout.model_led();
+    let git = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&layout.cwd)
+        .status()
+        .expect("git init");
+    assert!(git.success(), "workspace git init must succeed");
+    let settings = layout.cwd.join(".zo").join("settings.local.json");
+    fs::create_dir_all(settings.parent().expect(".zo dir")).expect("create .zo dir");
+    let before = "{\"permissions\":{\"allow\":[]}}\n";
+    fs::write(&settings, before).expect("seed local settings");
+
+    let bash_call = serde_json::json!({
+        "command": "touch unterminated-o-should-not-run.txt && printf should-not-run"
+    });
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call)],
+        "Unterminated o denied.",
+    )
+    .await
+    .expect("start scripted unterminated-o provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Run bash without Enter\r")
+        .expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let choices = run.wait_for_after("(Enter = deny)", parked, TEST_TIMEOUT);
+
+    run.send(b"o").expect("send unterminated o");
+    let _echoed = run.wait_for_after("o", choices, TEST_TIMEOUT);
+    run.send(&[0x04]).expect("send first Ctrl-D");
+    run.send(&[0x04]).expect("send second Ctrl-D");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "unterminated TTY o followed by double Ctrl-D must exit 0:\n{shown}"
+    );
+    assert!(
+        !layout.cwd.join("unterminated-o-should-not-run.txt").exists(),
+        "unterminated TTY o must not approve or run bash:\n{shown}"
+    );
+    assert_eq!(
+        fs::read_to_string(&settings).expect("read local settings"),
+        before,
+        "unterminated TTY input must not persist any lasting allow:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never auto-approve:\n{shown}"
+    );
+    let denied_note = format!(
+        "input closed: {} denied",
+        core_types::tool_names::CoreTool::Bash.wire()
+    );
+    assert!(shown.contains(&denied_note), "{shown}");
+    assert!(shown.contains("Unterminated o denied."), "{shown}");
+    assert_eq!(service.request_bodies().await.len(), 2);
+}
+
+/// An unterminated bracketed paste on a real PTY without Enter followed by
+/// double Ctrl-D must dismiss a parked `AskUserQuestion` without sending the
+/// partial answer to the provider, and exit 0 cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closing_tty_unterminated_paste_double_ctrl_d_dismisses_question_without_sending_answer() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Which release label?", "header": "Release", "options": [
+            { "label": "alpha", "description": "Alpha label." },
+            { "label": "beta", "description": "Beta label." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question)],
+        "Unterminated paste question dismissed.",
+    )
+    .await
+    .expect("start scripted unterminated-paste provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask without Enter\r")
+        .expect("send initial prompt");
+    let asked = run.wait_for_after("[1]-[2] or free text", initial_idle, TEST_TIMEOUT);
+
+    run.send(b"\x1b[200~unterminated-paste-answer")
+        .expect("send unterminated bracketed paste");
+    let _echoed = run.wait_for_after("unterminated-paste-answer", asked, TEST_TIMEOUT);
+    run.send(&[0x04]).expect("send first Ctrl-D");
+    run.send(&[0x04]).expect("send second Ctrl-D");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "unterminated TTY paste followed by double Ctrl-D must exit 0:\n{shown}"
+    );
+    assert!(
+        shown.contains("input closed: question dismissed"),
+        "closed TTY must dismiss question instead of submitting partial paste:\n{shown}"
+    );
+    assert!(
+        shown.contains("Unterminated paste question dismissed."),
+        "{shown}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(bodies.len(), 2);
+    let follow_up = parse_body(&bodies[1]);
+    assert!(
+        !e2e::scripted::body_text_contains(&follow_up, "unterminated-paste-answer"),
+        "unterminated paste must not reach the provider: {}",
+        bodies[1]
+    );
+}
+
+/// Contrast: an Enter-confirmed TTY `o` before EOF approves and runs the tool,
+/// while an explicit piped `n` denies the tool without unattended approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closing_tty_enter_confirmed_answer_before_eof_succeeds_and_pipe_n_denies() {
+    let tty_layout = Layout::new();
+    tty_layout.model_led();
+    let tty_bash = serde_json::json!({
+        "command": "touch enter-confirmed-approved.txt && printf enter-ran"
+    });
+    let tty_service = ScriptedAnthropicService::tool_calls(
+        &[("bash", tty_bash)],
+        "Enter confirmed finished.",
+    )
+    .await
+    .expect("start scripted enter-confirmed provider");
+
+    let mut run = pty(
+        &tty_layout,
+        tty_service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Run bash with Enter\r")
+        .expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let _choices = run.wait_for_after("(Enter = deny)", parked, TEST_TIMEOUT);
+    run.send(b"o\r").expect("send Enter-confirmed allow once");
+    run.send(&[0x04]).expect("send trailing TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+    assert_eq!(code, Some(0), "Enter-confirmed answer + EOF must exit 0:\n{shown}");
+    assert!(
+        tty_layout.cwd.join("enter-confirmed-approved.txt").exists(),
+        "Enter-confirmed o must approve and run bash:\n{shown}"
+    );
+    assert!(shown.contains("Enter confirmed finished."), "{shown}");
+
+    let pipe_layout = Layout::new();
+    pipe_layout.model_led();
+    let pipe_bash = serde_json::json!({
+        "command": "touch pipe-n-should-not-run.txt && printf pipe-n-ran"
+    });
+    let pipe_service = ScriptedAnthropicService::tool_calls(
+        &[("bash", pipe_bash)],
+        "Pipe explicit deny finished.",
+    )
+    .await
+    .expect("start scripted pipe-deny provider");
+    let pipe_output = run_pipe(
+        &pipe_layout.cwd,
+        &pipe_layout.home,
+        &pipe_layout.sessions,
+        &pipe_layout.state,
+        pipe_service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+        b"Run bash then deny\nn\n",
+    )
+    .expect("run plain pipe with explicit n");
+    let pipe_screen = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pipe_output.stdout),
+        String::from_utf8_lossy(&pipe_output.stderr)
+    );
+    assert!(pipe_output.status.success(), "{pipe_screen}");
+    assert!(
+        !pipe_layout.cwd.join("pipe-n-should-not-run.txt").exists(),
+        "explicit piped n must deny bash:\n{pipe_screen}"
+    );
+    assert!(
+        !pipe_screen.contains("approved once"),
+        "explicit piped n must not fall back to unattended approval:\n{pipe_screen}"
+    );
+    assert!(pipe_screen.contains("Pipe explicit deny finished."), "{pipe_screen}");
+}
+
+async fn wait_for_prompt_frame(
+    subscriber: &mut Client,
+    kind: &str,
+    deadline: tokio::time::Instant,
+) -> u64 {
+    use zerocode_harness::Incoming;
+
+    loop {
+        let incoming = tokio::time::timeout_at(deadline, subscriber.next_incoming())
+            .await
+            .expect("prompt frame within timeout")
+            .expect("read frame")
+            .expect("stream open");
+        if let Incoming::Frame(frame) = incoming {
+            if frame["type"] == kind {
+                return frame["prompt_id"].as_u64().expect("prompt_id");
+            }
+        }
+    }
+}
+
+/// Contrast: with an open plain PTY and no TTY input, answering solely over
+/// the real IDE events channel approves the tool, allows a follow-up question,
+/// and rejects a late duplicate response for the retired prompt ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closing_normal_ide_only_answer_runs_tool_and_allows_followup_question() {
+    use zerocode_harness::{HarnessError, ServeErrorKind};
+
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch ide-only-approved.txt && printf ide-only-ran"
+    });
+    let question = serde_json::json!({ "questions": [
+        { "question": "Follow-up after IDE approval?", "header": "Followup", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call), ("AskUserQuestion", question)],
+        "IDE only turn finished.",
+    )
+    .await
+    .expect("start scripted ide-only provider");
+
+    let addr_file = layout.root.path().join("plain-closing-ide.addr");
+    let addr_text = addr_file.to_string_lossy().into_owned();
+    let token = "plain-closing-ide-token";
+    let mut run = PtyRun::spawn_with_env(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &["--plain", "--events-bind", "127.0.0.1:0", "--permission-mode", "workspace-write"],
+        &[("ZO_EVENTS_ADDR_FILE", &addr_text), ("ZO_SERVE_TOKEN", token)],
+    )
+    .expect("spawn plain PTY with events channel");
+
+    let mut subscriber = connect_to_addr_file(&addr_file, token).await;
+    let info = subscriber.call(method::INFO, serde_json::json!({})).await.expect("session.info");
+    let session_id = info["id"].as_str().expect("session id").to_string();
+    subscriber.subscribe(&session_id, true).await.expect("subscribe events");
+    let mut answerer = connect_to_addr_file(&addr_file, token).await;
+
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Approve via IDE then answer question\r").expect("send initial prompt");
+
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    let perm_id = wait_for_prompt_frame(&mut subscriber, "permission_prompt", deadline).await;
+    answerer.respond_to_permission(perm_id, "allow_once").await.expect("IDE allow_once");
+
+    let question_id =
+        wait_for_prompt_frame(&mut subscriber, "user_question_prompt", deadline).await;
+    let late = answerer.respond_to_permission(perm_id, "deny").await;
+    assert!(
+        matches!(late, Err(HarnessError::Rpc { kind: ServeErrorKind::NoSuchSession, .. })),
+        "late duplicate permission response must be rejected, got {late:?}"
+    );
+    answerer
+        .call(
+            zo_ide::ide::channel::wire::method::QUESTION_RESPOND,
+            serde_json::json!({ "prompt_id": question_id, "answers": ["beta"] }),
+        )
+        .await
+        .expect("IDE question.respond");
+
+    let _done = run.wait_for_after("IDE only turn finished.", initial_idle, TEST_TIMEOUT);
+    run.send(b"/exit\r").expect("send /exit");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(code, Some(0), "IDE-only turn must exit 0:\n{shown}");
+    assert!(layout.cwd.join("ide-only-approved.txt").exists(), "IDE allow_once must run bash:\n{shown}");
+    let bodies = service.request_bodies().await;
+    assert_eq!(bodies.len(), 3);
+    assert!(
+        e2e::scripted::body_text_contains(&parse_body(&bodies[2]), "beta"),
+        "IDE question answer must reach the provider: {}",
+        bodies[2]
+    );
+}
