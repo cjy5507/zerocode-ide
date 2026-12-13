@@ -1555,6 +1555,51 @@ mod tests {
         assert!(events.take_incoming().is_empty());
     }
 
+    async fn check_write_half_close(consume: bool) {
+        use channel::wire::{method, CODE_STEER_DENIED};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let events = open_channel().await;
+        let turn = events.begin_turn();
+        let stream = tokio::net::TcpStream::connect(events.local_addr()).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let steer = json!({"jsonrpc":"2.0", "id":1, "method":method::STEER,
+            "params":{"text":"current", "turn_id":turn}});
+        let barrier = json!({"jsonrpc":"2.0", "id":2, "method":method::INFO, "params":{}});
+        // No trailing newline: the server can only answer INFO after seeing EOF.
+        write.write_all(format!("{steer}\n{barrier}").as_bytes()).await.unwrap();
+        write.shutdown().await.unwrap();
+        let first = lines.next_line().await.unwrap().unwrap();
+        let info: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(info["id"], 2, "{info}");
+        assert!(info.get("error").is_none());
+        if consume {
+            assert_eq!(events.take_incoming(), [Command::Steer { text: "current".into() }]);
+        }
+        events.end_turn(turn, TurnOutcome::Completed, None);
+        let line = lines.next_line().await.unwrap().expect("missing steer response after write shutdown");
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], 1);
+        if consume {
+            assert_eq!(response["result"], json!({"turn_id":turn,"receipt":"consumed"}));
+        } else {
+            assert_eq!(response["error"]["code"], CODE_STEER_DENIED);
+        }
+        assert!(events.take_incoming().is_empty());
+        assert!(lines.next_line().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn d7_channel_half_close_keeps_delivery_and_response() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), check_write_half_close(true)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn d7_channel_half_close_keeps_expiry_response() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), check_write_half_close(false)).await.unwrap();
+    }
+
     #[tokio::test]
     async fn d6_completion_a_named_steer_expires_on_its_own_connection() {
         use channel::wire::{method, CODE_STEER_DENIED};

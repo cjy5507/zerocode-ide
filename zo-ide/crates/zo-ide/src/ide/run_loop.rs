@@ -5863,6 +5863,232 @@ mod tests {
         assert!(stale.is_none());
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum SteerTarget {
+        Open,
+        Exit,
+        Eof,
+        Stop,
+        Compact,
+    }
+
+    async fn check_plain_steer_receipt(target: SteerTarget, policy: super::TurnPromptPolicy) {
+        use crate::ide::channel::wire::{method, CODE_STEER_DENIED};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (ide, mut client, _window) = open_live_events_channel().await;
+        let turn = ide.begin_turn();
+        let mut renderer = super::Renderer::new(Vec::new(), plain_test_options());
+        let (_blocks, mut block_rx) = mpsc::channel(2);
+        let (input, mut input_rx) = mpsc::channel(2);
+        let mut state = super::TurnLoopState::new();
+        let mut hooks = LiveChannelTestHooks::new(&ide);
+        match target {
+            SteerTarget::Open | SteerTarget::Compact => {}
+            SteerTarget::Exit => input.send(super::InputEvent::submit("/exit".into())).await.unwrap(),
+            SteerTarget::Eof => input.send(super::InputEvent::Eof).await.unwrap(),
+            SteerTarget::Stop => send_ide_stop(&ide, &mut client, IdeStopKind::CancelTurn).await,
+        }
+        if !matches!(target, SteerTarget::Open | SteerTarget::Compact) {
+            step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.exit_after || state.is_cancelled());
+        }
+        let stream = tokio::net::TcpStream::connect(ide.local_addr()).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let request = |id: u64, params: Value| json!({"jsonrpc":"2.0", "id":id,
+            "token":PLAIN_CLOSING_TOKEN, "method":method::STEER, "params":params});
+        let named = request(1, json!({"text":"only now", "turn_id":turn}));
+        let ordinary = request(2, json!({"text":"ordinary"}));
+        write.write_all(format!("{named}\n{ordinary}\n").as_bytes()).await.unwrap();
+        let first = lines.next_line().await.unwrap().unwrap();
+        let accepted: Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(accepted["id"], 2, "{accepted}");
+        assert_eq!(accepted["result"]["receipt"], "consumed");
+        if matches!(target, SteerTarget::Compact) {
+            let next = super::events::next_unscoped_command(Some(&ide)).await;
+            assert_eq!(next, super::Command::Steer { text: "ordinary".into() });
+        } else {
+            for _ in 0..=usize::from(matches!(target, SteerTarget::Open)) {
+                let step = step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+                assert_eq!(step, ObservedStep::IdeCommand);
+            }
+        }
+        let last = lines.next_line().await.unwrap().unwrap();
+        let response: Value = serde_json::from_str(&last).unwrap();
+        assert_eq!(response["id"], 1);
+        if matches!(target, SteerTarget::Open) {
+            assert_eq!(response["result"]["receipt"], "consumed");
+            assert_eq!(hooks.steered, ["only now", "ordinary"]);
+        } else {
+            assert_eq!(response["error"]["code"], CODE_STEER_DENIED, "{target:?} {response}");
+            assert!(!hooks.steered.iter().any(|line| line == "only now"));
+        }
+        assert!(ide.take_incoming().is_empty());
+    }
+
+    #[tokio::test]
+    async fn d7_plain_only_active_turns_acknowledge_named_steers() {
+        for policy in [interactive_tty_policy(), pipe_prompt_policy()] {
+            for target in [SteerTarget::Open, SteerTarget::Exit, SteerTarget::Eof, SteerTarget::Stop] {
+                tokio::time::timeout(Duration::from_secs(5), check_plain_steer_receipt(target, policy)).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn d7_plain_compaction_never_queues_a_named_steer_as_a_followup() {
+        let check = check_plain_steer_receipt(SteerTarget::Compact, interactive_tty_policy());
+        tokio::time::timeout(Duration::from_secs(5), check).await.unwrap();
+    }
+
+    async fn check_ready_permission_answers(policy: super::TurnPromptPolicy) {
+        use runtime::message_stream::PermissionDecision;
+
+        for (line, decision, expected) in [
+            ("n", "allow_always", PermissionDecision::Deny),
+            ("o", "allow_once", PermissionDecision::AllowOnce),
+            ("y", "deny", PermissionDecision::Deny),
+            ("o", "deny", PermissionDecision::Deny),
+        ] {
+            for pane_first in [false, true] {
+                let (ide, mut client, mut window) = open_live_events_channel().await;
+                let _turn = ide.begin_turn();
+                let mut renderer = super::Renderer::new(Vec::new(), plain_test_options());
+                let (blocks, mut block_rx) = mpsc::channel(2);
+                let (input, mut input_rx) = mpsc::channel(2);
+                let mut state = super::TurnLoopState::new();
+                let mut hooks = LiveChannelTestHooks::new(&ide);
+                let (prompt, mut answer) = test_permission_prompt(false);
+                blocks.send(prompt_to_block(prompt)).await.unwrap();
+                assert_eq!(
+                    step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+                    ObservedStep::Block
+                );
+                let id = state.pending_id.unwrap();
+                let (gate, mut continued) = super::ContinueReading::pair();
+                let submission = super::InputEvent::Submit {
+                    text: line.into(),
+                    continue_reading: Some(gate),
+                };
+                if pane_first {
+                    input.send(submission).await.unwrap();
+                    client.respond_to_permission(id, decision).await.unwrap();
+                } else {
+                    client.respond_to_permission(id, decision).await.unwrap();
+                    input.send(submission).await.unwrap();
+                }
+                step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+                assert_eq!(answer.try_recv(), Ok(expected), "{line} vs {decision}, pane first: {pane_first}");
+                assert_eq!(continued.try_recv(), Ok(()));
+                assert!(input_rx.is_empty() && hooks.steered.is_empty());
+                assert_eq!(state.early_pipe_denies, 0);
+                assert!(state.pending.is_none() && state.pending_id.is_none());
+                assert_eq!(ide.live_prompts(), 0);
+                let resolved = next_prompt_resolved(&mut window, id).await;
+                assert_eq!(resolved["by"], if decision == "deny" { "ide" } else { "pane" });
+                assert_not_waiting(&client.respond_to_permission(id, "allow_always").await);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn d7_plain_pipe_denial_on_either_side_wins_in_both_orders() {
+        check_ready_permission_answers(pipe_prompt_policy()).await;
+    }
+
+    #[tokio::test]
+    async fn d7_plain_tty_denial_on_either_side_wins_in_both_orders() {
+        check_ready_permission_answers(interactive_tty_policy()).await;
+    }
+
+    #[tokio::test]
+    async fn d7_plain_pipe_eof_with_ide_answer_closes_before_more_commands() {
+        use runtime::message_stream::PermissionDecision;
+
+        for eof in [true, false] {
+            let (ide, mut client, _window) = open_live_events_channel().await;
+            let _turn = ide.begin_turn();
+            let mut renderer = super::Renderer::new(Vec::new(), plain_test_options());
+            let (blocks, mut block_rx) = mpsc::channel(2);
+            let (input, mut input_rx) = mpsc::channel(2);
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = LiveChannelTestHooks::new(&ide);
+            let policy = pipe_prompt_policy();
+            let (prompt, mut answer) = test_permission_prompt(false);
+            blocks.send(prompt_to_block(prompt)).await.unwrap();
+            step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            client.respond_to_permission(state.pending_id.unwrap(), "deny").await.unwrap();
+            if eof {
+                input.send(super::InputEvent::Eof).await.unwrap();
+            }
+            drop(input);
+            send_ide_steer(&mut client, "after EOF").await;
+            send_ide_notice(&mut client, "late mail").await;
+            step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(answer.try_recv(), Ok(PermissionDecision::Deny));
+            assert!(state.exit_after && !state.input_open, "EOF was already read");
+            for _ in 0..2 {
+                assert_eq!(
+                    step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+                    ObservedStep::IdeCommand
+                );
+            }
+            assert!(hooks.steered.is_empty() && hooks.notices.is_empty());
+        }
+    }
+
+    async fn check_late_pipe_permission(explicit_exit: bool, stop: Option<IdeStopKind>) {
+        use runtime::message_stream::PermissionDecision;
+
+        let (ide, mut client, _window) = open_live_events_channel().await;
+        let _turn = ide.begin_turn();
+        let mut renderer = super::Renderer::new(Vec::new(), plain_test_options());
+        let (blocks, mut block_rx) = mpsc::channel(2);
+        let (input, mut input_rx) = mpsc::channel(2);
+        let policy = pipe_prompt_policy();
+        let mut state = super::TurnLoopState::new();
+        let mut hooks = LiveChannelTestHooks::new(&ide);
+        let close = if explicit_exit {
+            super::InputEvent::submit("/exit".into())
+        } else {
+            super::InputEvent::Eof
+        };
+        input.send(close).await.unwrap();
+        step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+        assert!(state.exit_after && !state.input_open);
+        if let Some(kind) = stop {
+            send_ide_stop(&ide, &mut client, kind).await;
+        }
+        let (prompt, mut answer) = test_permission_prompt(false);
+        blocks.send(prompt_to_block(prompt)).await.unwrap();
+        for _ in 0..=usize::from(stop.is_some()) {
+            step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+        }
+        let expected = if explicit_exit || stop.is_some() {
+            PermissionDecision::Deny
+        } else {
+            PermissionDecision::AllowOnce
+        };
+        assert_eq!(answer.try_recv(), Ok(expected), "exit={explicit_exit}, stop={stop:?}");
+        assert_eq!(hooks.cancelled, stop.is_some());
+        assert_eq!(ide.live_prompts(), 0);
+        assert!(state.pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn d7_plain_pipe_exit_is_not_unattended_eof() {
+        check_late_pipe_permission(false, None).await;
+        check_late_pipe_permission(true, None).await;
+    }
+
+    #[tokio::test]
+    async fn d7_plain_pipe_ready_stop_prevents_unattended_approval_after_eof() {
+        for stop in [IdeStopKind::CancelTurn, IdeStopKind::Close] {
+            check_late_pipe_permission(false, Some(stop)).await;
+        }
+    }
+
     #[tokio::test]
     async fn d6_plain_pipe_queued_deny_beats_late_ide_approval_and_preserves_eof_policy() {
         use runtime::message_stream::PermissionDecision;
@@ -5929,7 +6155,13 @@ mod tests {
             assert!(state.exit_after && !state.input_open);
             assert_eq!(state.early_pipe_denies, 0);
         }
+    }
 
+    #[tokio::test]
+    async fn d6_plain_pipe_eof_preserves_ide_answer_or_unattended_policy() {
+        use runtime::message_stream::PermissionDecision;
+
+        let pipe_policy = pipe_prompt_policy();
         // Normal contrasts: pipe EOF-only without deny still yields to an already-submitted
         // IDE answer, and EOF-only with no IDE answer still uses unattended allow-once.
         for with_ide_answer in [true, false] {
@@ -6335,7 +6567,6 @@ mod tests {
     #[tokio::test]
     async fn d6_plain_cancelled_prompt_bounds_preserve_eof_disconnect_exit_and_person_only() {
         use std::ops::ControlFlow;
-        use tokio::sync::oneshot::error::TryRecvError;
 
         let policy = interactive_tty_policy();
 
@@ -6398,8 +6629,15 @@ mod tests {
             }
             assert!(idle_stale.is_none());
         }
+    }
 
-        // 3. Person-only permission skips blank then `o`; empty-queue cancel preserves fresh input;
+    #[tokio::test]
+    async fn d6_plain_cancelled_person_only_prompt_preserves_fresh_and_exit_input() {
+        use std::ops::ControlFlow;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = interactive_tty_policy();
+        // Person-only permission skips blank then `o`; empty-queue cancel preserves fresh input;
         // unrelated `/exit` on permission keeps `ContinueReading` owned by caller.
         {
             let (ide, mut ide_client, _window) = open_live_events_channel().await;
@@ -6709,8 +6947,15 @@ mod tests {
             assert_eq!(question_rx.borrow_mut().try_recv(), Err(TryRecvError::Closed));
             assert_not_waiting(&send_ide_question(&mut ide_client, hooks.retired[0].0, &["yes"]).await);
         }
+    }
 
-        // 2. Closed interactive TTY (EOF on parked permission + late question after `/exit`)
+    #[tokio::test]
+    async fn d6_plain_retires_prompt_id_before_send_on_closed_tty() {
+        use std::cell::{Cell, RefCell};
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        // Closed interactive TTY (EOF on parked permission + late question after `/exit`)
         // retires prompt_id before dismissing.
         let tty_policy = interactive_tty_policy();
         {
