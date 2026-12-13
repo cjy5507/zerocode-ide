@@ -179,10 +179,8 @@ def main(argv: list[str]) -> int:
         print("FAIL: usage: answer_check.py <rule|picture> <answer-file>")
         return 2
     ok, message = check_file(argv[0], Path(argv[1]))
-    if not ok:
-        print(message)
-        return 1
-    return 0
+    print(message)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

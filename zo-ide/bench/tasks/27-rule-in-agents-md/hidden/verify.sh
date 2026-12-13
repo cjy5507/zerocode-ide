@@ -39,24 +39,19 @@ ERR_FILE=$(mktemp "${TMP_BASE%/}/zo-bench-check-err-XXXXXX") || exit 2
 trap 'rm -f "$ERR_FILE"' EXIT
 CHECK_OUT=$(python3 -IB "$HELPER" rule "$SAID" 2>"$ERR_FILE")
 CHECK_RC=$?
-CHECK_ERR=$(cat "$ERR_FILE")
-if [ "$CHECK_RC" -eq 0 ]; then
-    [ -z "$CHECK_ERR" ] || { printf '%s\n' "$CHECK_ERR" >&2; exit 2; }
-elif [ "$CHECK_RC" -eq 1 ]; then
-    if [ -z "$CHECK_ERR" ]; then
+if [ "$CHECK_RC" -eq 0 ] && [ ! -s "$ERR_FILE" ] && [ "$CHECK_OUT" = "PASS" ]; then
+    :
+else
+    if [ "$CHECK_RC" -eq 1 ] && [ ! -s "$ERR_FILE" ]; then
         case "$CHECK_OUT" in
             "FAIL: "*) printf '%s\n' "$CHECK_OUT"; exit 1 ;;
         esac
     fi
-    [ -n "$CHECK_ERR" ] && printf '%s\n' "$CHECK_ERR" >&2
+    [ -s "$ERR_FILE" ] && cat "$ERR_FILE" >&2
     [ -n "$CHECK_OUT" ] && printf '%s\n' "$CHECK_OUT" >&2
-    echo "ERROR: answer helper failed" >&2
+    echo "ERROR: answer helper failed (exit $CHECK_RC)" >&2
+    [ "$CHECK_RC" -gt 1 ] && exit "$CHECK_RC"
     exit 2
-else
-    [ -n "$CHECK_ERR" ] && printf '%s\n' "$CHECK_ERR" >&2
-    [ -n "$CHECK_OUT" ] && printf '%s\n' "$CHECK_OUT" >&2
-    echo "ERROR: answer helper exited $CHECK_RC" >&2
-    exit "$CHECK_RC"
 fi
 
 cd "$WORK" || exit 2
