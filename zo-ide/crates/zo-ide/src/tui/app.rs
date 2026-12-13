@@ -16911,6 +16911,31 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn truncated_colour_prefix_cannot_turn_denial_into_enter_on_the_default() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for expire in [false, true] {
+            let mut ui = marks_turn();
+            let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_osc_prefix", "bash");
+            arrive(&mut ui, prompt);
+            let mut tty = crate::tui::input::TestTerminal::default();
+            if expire {
+                dispatch_terminal(&mut ui, tty.read(b"\x1b]11;"));
+                dispatch_terminal(&mut ui, tty.at_deadline(0));
+                dispatch_terminal(&mut ui, tty.read(b"2"));
+                dispatch_terminal(&mut ui, tty.read(b"\r"));
+            } else {
+                dispatch_terminal(&mut ui, tty.read(b"\x1b]11;2\r"));
+            }
+            assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{expire}");
+            dispatch_terminal(&mut ui, tty.read(b"2"));
+            assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny), "{expire}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn fragment_stop_release_does_not_approve_the_next_tool() {
         check_stopped_reply(b"\x1b[49;", b"1:3u");
     }

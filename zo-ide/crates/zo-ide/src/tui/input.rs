@@ -1019,6 +1019,8 @@ mod tests {
             ("\x1b]11;rgb:abc", "3\r", false, KeyCode::Enter),
             ("\x1b]11;rgb:abc", "3\r", true, KeyCode::Char('3')),
             ("\x1b]11;rgb:0000/0000/abc", "13\x07", true, KeyCode::Char('1')),
+            ("\x1b]11;", "3\r", false, KeyCode::Enter),
+            ("\x1b]11;", "3\r", true, KeyCode::Enter),
             ("\x1b[1", "3\r", false, KeyCode::Enter),
         ] {
             let pty = open_pty();

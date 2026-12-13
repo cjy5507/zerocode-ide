@@ -219,7 +219,7 @@ impl Decoder {
                 }
             }
             self.reset();
-            if in_value && byte == b'\r' {
+            if byte == b'\r' {
                 publish(InputEvent::ambiguous(Event::Key(KeyCode::Enter.into())))?;
                 return Ok(true);
             }
@@ -908,6 +908,44 @@ mod tests {
                 decoder.feed(&[byte], false, &mut |e| { events.push(e); Ok(()) }).unwrap();
             }
             assert_eq!(events, [InputEvent::ambiguous(Event::Key(KeyCode::Enter.into()))], "{tail:?}");
+        }
+    }
+
+    #[test]
+    fn truncated_colour_prefix_enter_is_never_fresh_before_or_after_expiry() {
+        let enter = InputEvent::ambiguous(Event::Key(KeyCode::Enter.into()));
+        let fresh_two = InputEvent::fresh(Event::Key(KeyCode::Char('2').into()));
+        let fresh_enter = InputEvent::fresh(Event::Key(KeyCode::Enter.into()));
+        for (prefix, swallows_two) in [
+            (b"\x1b]".as_slice(), false),
+            (b"\x1b]1", false),
+            (b"\x1b]11", false),
+            (b"\x1b]11;", true),
+            (b"\x1b]11;rgb", true),
+            (b"\x1b]4;", true),
+            (b"\x1b]4;1;", true),
+        ] {
+            for expire in [false, true] {
+                for tail in [b"2\r".as_slice(), b"\r"] {
+                    let mut decoder = Decoder::default();
+                    let mut events = Vec::new();
+                    decoder.feed(prefix, false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+                    if expire {
+                        if let Some(at) = decoder.deadline() {
+                            assert_eq!(decoder.expire(at), None, "{prefix:?}");
+                        }
+                    }
+                    for &byte in tail {
+                        decoder.feed(&[byte], false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+                    }
+                    let expected = if tail == b"2\r" && !swallows_two {
+                        vec![fresh_two.clone(), fresh_enter.clone()]
+                    } else {
+                        vec![enter.clone()]
+                    };
+                    assert_eq!(events, expected, "{prefix:?} {expire} {tail:?}");
+                }
+            }
         }
     }
 
