@@ -20,9 +20,17 @@ impl PendingPrompt {
     /// 이 줄은 답이 아니었다(프롬프트 유지, 호출자가 `hint()` 로 재안내).
     #[must_use]
     pub fn answer(self, line: &str) -> Option<PendingPrompt> {
+        self.answer_after(line, || {})
+    }
+
+    /// Invalid input leaves the same prompt open. A valid answer must first
+    /// retire the matching window prompt, before waking the runtime.
+    #[must_use]
+    pub(super) fn answer_after(self, line: &str, retire: impl FnOnce()) -> Option<PendingPrompt> {
         match self {
             PendingPrompt::Permission(prompt) => match parse_permission_answer(line, &prompt) {
                 Some(decision) => {
+                    retire();
                     let _ = prompt.responder.send(decision);
                     None
                 }
@@ -30,6 +38,7 @@ impl PendingPrompt {
             },
             PendingPrompt::Question(prompt) => match parse_question_answer(line, &prompt) {
                 Some(answers) => {
+                    retire();
                     let _ = prompt.responder.send(answers);
                     None
                 }

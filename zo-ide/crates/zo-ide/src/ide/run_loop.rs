@@ -15,6 +15,7 @@ use std::io::Write;
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
 use runtime::message_stream::{BlockIdGen, RenderBlock, SystemLevel, ToolCallStatus};
 use tokio::sync::mpsc;
 
@@ -297,8 +298,8 @@ fn dismiss_closed_tty_prompt<W: Write>(
             "input closed: question dismissed; the turn goes on".to_string()
         }
     };
-    prompt.dismiss();
     retire(prompt_id, ResolvedBy::Dismissed);
+    prompt.dismiss();
     note(renderer, &message);
 }
 
@@ -317,7 +318,13 @@ enum TurnCancelState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum CancelledPrompt {
+struct CancelledPrompt {
+    input: CancelledInput,
+    remaining: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CancelledInput {
     Permission {
         keys: Vec<char>,
         person_only: bool,
@@ -329,9 +336,9 @@ enum CancelledPrompt {
 }
 
 impl CancelledPrompt {
-    fn from_pending(prompt: &PendingPrompt) -> Self {
-        match prompt {
-            PendingPrompt::Permission(prompt) => Self::Permission {
+    fn from_pending(prompt: &PendingPrompt, remaining: usize) -> Self {
+        let input = match prompt {
+            PendingPrompt::Permission(prompt) => CancelledInput::Permission {
                 keys: prompt
                     .choices
                     .iter()
@@ -339,13 +346,16 @@ impl CancelledPrompt {
                     .collect(),
                 person_only: prompt.person_only,
             },
-            PendingPrompt::Question(prompt) => Self::Question {
+            PendingPrompt::Question(prompt) => CancelledInput::Question {
                 options_len: prompt.options.len(),
                 multi_select: prompt.multi_select,
             },
-        }
+        };
+        Self { input, remaining }
     }
+}
 
+impl CancelledInput {
     fn matches(&self, line: &str) -> bool {
         let trimmed = line.trim();
         match self {
@@ -418,10 +428,6 @@ impl TurnLoopState {
         })
     }
 
-    fn prioritize_tty_input(&self) -> bool {
-        self.input_open && self.pending.is_some() && self.pending_interactive_tty
-    }
-
     fn is_cancelled(&self) -> bool {
         self.cancel_state == TurnCancelState::Cancelled
     }
@@ -444,14 +450,12 @@ impl TurnLoopState {
 
     fn dismiss_pending_for_cancel(
         &mut self,
-        capture_stale: bool,
+        queued: usize,
         retire: impl FnOnce(Option<u64>, ResolvedBy),
     ) {
-        let stale = if capture_stale && self.prioritize_tty_input() {
-            self.pending.as_ref().map(CancelledPrompt::from_pending)
-        } else {
-            None
-        };
+        let stale = self.pending.as_ref()
+            .filter(|_| queued > 0 && self.input_open)
+            .map(|prompt| CancelledPrompt::from_pending(prompt, queued));
         self.dismiss_pending(retire);
         if stale.is_some() {
             self.stale_prompt = stale;
@@ -463,19 +467,26 @@ fn consume_stale_prompt_input(
     event: Option<InputEvent>,
     stale_prompt: &mut Option<CancelledPrompt>,
 ) -> ControlFlow<(), Option<InputEvent>> {
-    let Some(stale) = stale_prompt.take() else {
+    let Some(mut stale) = stale_prompt.take() else {
         return ControlFlow::Continue(event);
     };
-    match event {
-        Some(InputEvent::Submit {
-            text,
-            continue_reading,
-        }) if stale.matches(&text) => {
-            allow_continue(continue_reading);
-            ControlFlow::Break(())
+    let Some(InputEvent::Submit { text, continue_reading }) = event else {
+        return ControlFlow::Continue(event);
+    };
+    // A blank or invalid choice doesn't finish the old question. Only
+    // inspect the prefix already in the FIFO at the instant of cancellation.
+    if !stale.input.matches(&text) {
+        let prefix = text.trim().is_empty() || matches!(stale.input, CancelledInput::Question { .. });
+        if stale.remaining > 1 {
+            stale.remaining -= 1;
+            *stale_prompt = Some(stale);
         }
-        other => ControlFlow::Continue(other),
+        if !prefix {
+            return ControlFlow::Continue(Some(InputEvent::Submit { text, continue_reading }));
+        }
     }
+    allow_continue(continue_reading);
+    ControlFlow::Break(())
 }
 
 fn settle_or_park_prompt_with_retire<W: Write>(
@@ -492,14 +503,8 @@ fn settle_or_park_prompt_with_retire<W: Write>(
         // may answer is decided — refused — while the pipe is
         // still open too: a line a program writes into it is
         // no person's answer (t-105031).
-        let parked = decide_unattended(prompt, policy.permission_mode, renderer);
-        let parked_id = if parked.is_some() {
-            prompt_id
-        } else {
-            retire(prompt_id, ResolvedBy::Pane);
-            None
-        };
-        (parked, parked_id)
+        retire(prompt_id, ResolvedBy::Pane);
+        (decide_unattended(prompt, policy.permission_mode, renderer), None)
     } else if input_open {
         (Some(prompt), prompt_id)
     } else {
@@ -1458,14 +1463,25 @@ where
 {
     let input_open = state.input_open;
     let waiting = state.waiting();
-    if state.prioritize_tty_input() {
+    tokio::pin!(ctrl_c);
+    let event = if input_open && state.pending.is_some() {
         tokio::select! {
             biased;
             result = turn => TurnEvent::TurnDone(Box::new(result)),
-            () = ctrl_c => TurnEvent::Interrupt,
+            () = &mut ctrl_c => TurnEvent::Interrupt,
             Some(block) = block_rx.recv() => TurnEvent::Block(block),
             command = events::next_stop_command(ide) => TurnEvent::IdeCommand(command),
-            event = input_rx.recv() => TurnEvent::Input(event),
+            event = input_rx.recv() => {
+                if !state.pending_interactive_tty && matches!(event, Some(InputEvent::Eof) | None) {
+                    // Pipe EOF is not a veto. Keep closure observable on the
+                    // next recv even if the window had already replied.
+                    if let Some(Some(answer)) = events::wait_answer(ide, waiting).now_or_never() {
+                        input_rx.close();
+                        return TurnEvent::IdeAnswer(answer);
+                    }
+                }
+                TurnEvent::Input(event)
+            },
             Some(answer) = events::wait_answer(ide, waiting) => TurnEvent::IdeAnswer(answer),
             command = events::next_command(ide) => TurnEvent::IdeCommand(command),
         }
@@ -1473,13 +1489,19 @@ where
         tokio::select! {
             biased;
             result = turn => TurnEvent::TurnDone(Box::new(result)),
-            () = ctrl_c => TurnEvent::Interrupt,
+            () = &mut ctrl_c => TurnEvent::Interrupt,
             Some(block) = block_rx.recv() => TurnEvent::Block(block),
             Some(answer) = events::wait_answer(ide, waiting) => TurnEvent::IdeAnswer(answer),
             command = events::next_command(ide) => TurnEvent::IdeCommand(command),
             event = input_rx.recv(), if input_open => TurnEvent::Input(event),
         }
+    };
+    if matches!(event, TurnEvent::TurnDone(_)) {
+        // The listener is reused by the next automatic turn. Never wait for
+        // another interrupt, but consume one already racing this completion.
+        let _ = ctrl_c.now_or_never();
     }
+    event
 }
 
 /// 턴 진행 중 도착한 stdin 제출 하나를 처리하고, 턴 종료 뒤 세션을 끝내야
@@ -1494,12 +1516,11 @@ fn handle_turn_submission_with_hooks<W: Write, H: TurnLoopHooks>(
 ) -> bool {
     let trimmed = line.trim();
     if let Some(prompt) = pending.take() {
-        match prompt.answer(&line) {
-            None => hooks.retire_prompt(pending_id.take(), ResolvedBy::Pane),
-            Some(prompt) => {
-                note(renderer, &prompt.hint());
-                *pending = Some(prompt);
-            }
+        if let Some(prompt) = prompt.answer_after(&line, || {
+            hooks.retire_prompt(pending_id.take(), ResolvedBy::Pane);
+        }) {
+            note(renderer, &prompt.hint());
+            *pending = Some(prompt);
         }
         allow_continue(continue_reading);
         false
@@ -1563,13 +1584,14 @@ fn is_early_pipe_deny(line: &str) -> bool {
     line.trim().eq_ignore_ascii_case("n")
 }
 
-fn try_apply_early_pipe_deny(prompt: PendingPrompt) -> Option<PendingPrompt> {
+fn try_apply_early_pipe_deny(prompt: PendingPrompt, retire: impl FnOnce()) -> Option<PendingPrompt> {
     match prompt {
         PendingPrompt::Permission(inner)
             if !inner.person_only
                 && super::prompt::parse_permission_answer("n", &inner)
                     == Some(runtime::message_stream::PermissionDecision::Deny) =>
         {
+            retire();
             let _ = inner
                 .responder
                 .send(runtime::message_stream::PermissionDecision::Deny);
@@ -1691,8 +1713,8 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
         return None;
     }
     if policy.autonomous && (is_permission || is_question) {
-        prompt.dismiss();
         hooks.retire_prompt(published, ResolvedBy::Dismissed);
+        prompt.dismiss();
         hooks.cancel_turn();
         note(
             renderer,
@@ -1709,9 +1731,10 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
         });
     }
     let prompt = if policy.unattended && !policy.autonomous && state.early_pipe_denies > 0 {
-        let Some(prompt) = try_apply_early_pipe_deny(prompt) else {
-            state.early_pipe_denies -= 1;
+        let Some(prompt) = try_apply_early_pipe_deny(prompt, || {
             hooks.retire_prompt(published, ResolvedBy::Pane);
+        }) else {
+            state.early_pipe_denies -= 1;
             return None;
         };
         prompt
@@ -1735,11 +1758,11 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
 
 fn handle_turn_cancel<H: TurnLoopHooks>(
     state: &mut TurnLoopState,
-    input_ready: bool,
+    queued: usize,
     hooks: &mut H,
 ) {
     state.cancel_state = TurnCancelState::Cancelled;
-    state.dismiss_pending_for_cancel(input_ready, |id, by| hooks.retire_prompt(id, by));
+    state.dismiss_pending_for_cancel(queued, |id, by| hooks.retire_prompt(id, by));
     hooks.cancel_turn();
 }
 
@@ -1759,15 +1782,13 @@ fn handle_turn_ide_answer<W: Write, H: TurnLoopHooks>(
                 hooks.retire_prompt(id, by);
             });
         } else {
-            let resolved = events::resolve_pending(prompt, answer);
-            hooks.retire_prompt(
-                prompt_id,
-                if resolved {
-                    ResolvedBy::Ide
-                } else {
-                    ResolvedBy::Dismissed
-                },
+            let matches = matches!(
+                (&prompt, answer),
+                (PendingPrompt::Permission(_), events::Answer::Permission(_))
+                    | (PendingPrompt::Question(_), events::Answer::Question(_))
             );
+            hooks.retire_prompt(prompt_id, if matches { ResolvedBy::Ide } else { ResolvedBy::Dismissed });
+            let _ = events::resolve_pending(prompt, answer);
         }
     }
 }
@@ -1775,7 +1796,7 @@ fn handle_turn_ide_answer<W: Write, H: TurnLoopHooks>(
 fn handle_turn_ide_command<W: Write, H: TurnLoopHooks>(
     command: Command,
     state: &mut TurnLoopState,
-    input_ready: bool,
+    queued: usize,
     renderer: &mut Renderer<W>,
     hooks: &mut H,
 ) {
@@ -1786,8 +1807,9 @@ fn handle_turn_ide_command<W: Write, H: TurnLoopHooks>(
         // teammate pane (a teammate is interactive by construction),
         // so the server refuses the method before it could arrive.
         Command::CancelTurn { .. } | Command::Close { .. } => {
-            handle_turn_cancel(state, input_ready, hooks);
+            handle_turn_cancel(state, queued, hooks);
         }
+        Command::Steer { .. } | Command::Notice { .. } if state.exit_after => {}
         // The window's notice goes into the running turn as a steer
         // does, and is reclaimed back onto the channel if the turn ends
         // before draining it (t-75726).
@@ -1890,7 +1912,7 @@ async fn run_one_turn<W: Write>(
                     tool_names: &mut tool_names,
                     last_assistant: &mut last_assistant,
                 };
-                handle_turn_cancel(&mut state, !input_rx.is_empty(), &mut hooks);
+                handle_turn_cancel(&mut state, input_rx.len(), &mut hooks);
             }
             TurnEvent::Block(block) => {
                 let mut hooks = LiveTurnHooks {
@@ -1934,7 +1956,7 @@ async fn run_one_turn<W: Write>(
                     tool_names: &mut tool_names,
                     last_assistant: &mut last_assistant,
                 };
-                handle_turn_ide_command(command, &mut state, !input_rx.is_empty(), renderer, &mut hooks);
+                handle_turn_ide_command(command, &mut state, input_rx.len(), renderer, &mut hooks);
             }
             TurnEvent::Input(event) => {
                 let mut hooks = LiveTurnHooks {
@@ -4377,7 +4399,7 @@ mod tests {
         .await
         {
             super::TurnEvent::Interrupt => {
-                super::handle_turn_cancel(state, !input_rx.is_empty(), hooks);
+                super::handle_turn_cancel(state, input_rx.len(), hooks);
                 ObservedStep::Interrupt
             }
             super::TurnEvent::Block(block) => {
@@ -4396,7 +4418,7 @@ mod tests {
                 ObservedStep::IdeAnswer
             }
             super::TurnEvent::IdeCommand(command) => {
-                super::handle_turn_ide_command(command, state, !input_rx.is_empty(), renderer, hooks);
+                super::handle_turn_ide_command(command, state, input_rx.len(), renderer, hooks);
                 ObservedStep::IdeCommand
             }
             super::TurnEvent::TurnDone(_) => unreachable!("pending turn never resolves"),
@@ -5793,7 +5815,7 @@ mod tests {
         use tokio::sync::oneshot::error::TryRecvError;
 
         let (perm, _perm_rx) = test_permission_prompt(false);
-        let template = super::CancelledPrompt::from_pending(&perm);
+        let template = super::CancelledPrompt::from_pending(&perm, 1);
 
         // 1. Matching cancelled prompt answer is skipped and releases `ContinueReading` once.
         let mut stale = Some(template.clone());
@@ -6406,7 +6428,7 @@ mod tests {
             ));
 
             let (perm_prompt, _perm_rx) = test_permission_prompt(false);
-            let mut exit_stale = Some(super::CancelledPrompt::from_pending(&perm_prompt));
+            let mut exit_stale = Some(super::CancelledPrompt::from_pending(&perm_prompt, 1));
             let (gate, mut continue_rx) = super::ContinueReading::pair();
             match super::consume_stale_prompt_input(
                 Some(super::InputEvent::Submit {
