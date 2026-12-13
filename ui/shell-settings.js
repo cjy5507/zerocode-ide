@@ -6896,6 +6896,7 @@ function codexLoginMoved() {
   void refreshCodexUsage(true);
   void refreshAgents();
   if (!settingsView.hidden && settingsPane === "provider-accounts") {
+    if (codexAccountReport.accounts?.length) void verifyCodexAccounts();
     void refreshCodexSwitchPlan();
   }
 }

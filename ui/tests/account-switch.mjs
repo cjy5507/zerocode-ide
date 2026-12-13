@@ -990,14 +990,14 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     }, token);
     await page.waitForFunction((token) => codexSwitchPlan?.token === token, token);
   };
-  const expiration = () => page.evaluate(() => {
-    const row = document.querySelector('#codex-account-list [data-settings-row="codex-beta-2222"]');
+  const expiration = (id = "codex-beta-2222") => page.evaluate((id) => {
+    const row = document.querySelector(`#codex-account-list [data-settings-row="${id}"]`);
     return {
       alarm: row.classList.contains("is-alarmed") && Boolean(row.querySelector(".account-alarm")),
       expired: row.querySelector(".agent-row-cmd").textContent === t("settings.codexAccounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요"),
       hidden: document.getElementById("codex-switch-note").hidden,
     };
-  });
+  }, id);
   await page.evaluate(() => {
     window.__ANSWER__.codex_account_list = () => structuredClone(window.__CODEX_ACCOUNTS__);
     window.__ANSWER__.verify_codex_accounts = () => new Promise((resolve) => {
@@ -1181,11 +1181,18 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   );
 
   // After cooldown the same account and usage can yield the very same proposal.
-  await page.evaluate(({ accounts, plan }) => {
+  // A third login has expired. Only verification reports that, never the list.
+  const third = "codex-gamma-3333";
+  await page.evaluate(({ accounts, plan, third }) => {
+    accounts.accounts.push({ id: third, label: "Third", added_at: 3, signed_in: true });
     window.__CODEX_ACCOUNTS__ = accounts;
+    window.__ANSWER__.codex_account_list = () => structuredClone(window.__CODEX_ACCOUNTS__);
+    window.__CODEX_VERDICTS__ = [[third, false]];
     window.__CODEX_SWITCH_PLAN__ = plan;
     return refreshCodexAccounts();
-  }, { accounts: codexAccounts, plan: codexPlan("ask", codexSwitchDecision, "tok-codex-accept-2") });
+  }, { accounts: codexAccounts, plan: codexPlan("ask", codexSwitchDecision, "tok-codex-accept-2"), third });
+  await page.waitForSelector(`#codex-account-list [data-settings-row="${third}"] .account-alarm`);
+  const beforeAccept = await expiration(third);
   await page.click("#codex-switch-now");
   await page.waitForFunction(() => !applyingCodexSwitch &&
     codexAccountReport.active === window.__CODEX_ACCOUNTS__.active);
@@ -1197,6 +1204,26 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     "the same Codex proposal after cooldown can be accepted again exactly once",
     again.active === "codex-beta-2222" && again.count === 2,
     JSON.stringify(again),
+  );
+
+  const afterAccept = await expiration(third);
+  const from = "codex-beta-2222";
+  const next = { id: third, room_percent: 90, unfit: null, next_reset_ms: null };
+  await page.evaluate(async (plan) => {
+    window.__CODEX_SWITCH_PLAN__ = plan;
+    await refreshCodexSwitchPlan();
+    delete window.__ANSWER__.codex_account_list;
+    window.__CODEX_VERDICTS__ = [];
+  }, codexPlan("ask", { ...codexSwitchDecision, from, to: third }, "offer-third", {
+    active: from, next, fitness: [{ id: from, room_percent: 7, unfit: null }, next],
+  }));
+  const later = await expiration(third);
+  ok(
+    "accepting a Codex switch keeps the third login expired and excludes it from later proposals",
+    beforeAccept.alarm && beforeAccept.expired && !beforeAccept.hidden &&
+      again.active === from && afterAccept.alarm && afterAccept.expired &&
+      later.alarm && later.expired && later.hidden,
+    JSON.stringify({ beforeAccept, afterAccept, later }),
   );
 
   // Apply failure keeps controls operational and refreshes plan.
