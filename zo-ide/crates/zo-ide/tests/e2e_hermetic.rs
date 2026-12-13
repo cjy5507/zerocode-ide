@@ -14995,6 +14995,58 @@ async fn e2e_plain_pipe_explicit_exit_dismisses_late_question_and_denies_executi
     check_plain_pipe_question_and_permission(b"Ask then run bash\n/exit\n", true).await;
 }
 
+async fn run_pipe_until_explicit_exit(
+    layout: &Layout,
+    base_url: &str,
+    input: &[u8],
+    first_reply: &tokio::sync::Notify,
+) -> std::process::Output {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt as _;
+    use zerocode_harness::{HarnessError, Incoming, ServeErrorKind};
+
+    let address = layout.state.join("exit-before-question.addr");
+    let binary = std::env::var_os("ZO_E2E_BIN")
+        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_zo")), PathBuf::from);
+    let mut command = tokio::process::Command::new(binary);
+    configure_hermetic_zo_command(
+        &mut command, layout, base_url,
+        &["--plain", "--events-bind", "127.0.0.1:0", "--permission-mode", "workspace-write"],
+    );
+    let mut child = command.env("ZO_EVENTS_ADDR_FILE", &address)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .kill_on_drop(true).spawn().expect("start plain pipe");
+    let mut writer = child.stdin.take().unwrap();
+    let mut client = connect_to_addr_file(&address, "").await;
+    let info = client.call(method::INFO, serde_json::json!({})).await.unwrap();
+    let session = info["id"].as_str().unwrap();
+    client.subscribe(session, true).await.unwrap();
+    writer.write_all(input).await.unwrap();
+    let turn = loop {
+        if let Incoming::Frame(frame) = client.next_incoming().await.unwrap().unwrap() {
+            if frame["type"] == "turn" && frame["phase"] == "start" {
+                break frame["turn_id"].as_u64().unwrap();
+            }
+        }
+    };
+    // The provider cannot finish this turn and stdin has not reached EOF.
+    // Refusal for this live turn witnesses the frontend processing /exit.
+    loop {
+        match client.steer(session, "exit barrier", Some(turn)).await {
+            Ok(receipt) => {
+                assert_eq!(receipt["turn_id"], turn);
+                tokio::task::yield_now().await;
+            }
+            Err(HarnessError::Rpc { kind: ServeErrorKind::SteerDenied, .. }) => break,
+            Err(error) => panic!("exit barrier: {error}"),
+        }
+    }
+    first_reply.notify_one();
+    let output = child.wait_with_output().await.unwrap();
+    drop(writer);
+    output
+}
+
 async fn check_plain_pipe_question_and_permission(input: &[u8], explicit_exit: bool) {
     let layout = Layout::new();
     layout.model_led();
@@ -15007,23 +15059,25 @@ async fn check_plain_pipe_question_and_permission(input: &[u8], explicit_exit: b
     let bash_call = serde_json::json!({
         "command": "touch pipe-approved.txt && printf pipe-ran"
     });
-    let service = ScriptedAnthropicService::tool_calls(
+    let first_reply = explicit_exit.then(|| std::sync::Arc::new(tokio::sync::Notify::new()));
+    let service = ScriptedAnthropicService::spawn_tool_calls(
         &[("AskUserQuestion", question), ("bash", bash_call)],
         "Pipe policy kept.",
+        false,
+        first_reply.clone(),
     )
     .await
     .expect("start scripted pipe provider");
 
-    let output = run_pipe(
-        &layout.cwd,
-        &layout.home,
-        &layout.sessions,
-        &layout.state,
-        service.base_url(),
-        &["--plain", "--permission-mode", "workspace-write"],
-        input,
-    )
-    .expect("run plain pipe");
+    let output = if let Some(door) = first_reply {
+        tokio::time::timeout(TEST_TIMEOUT, run_pipe_until_explicit_exit(&layout, service.base_url(), input, &door))
+            .await.expect("plain pipe must process /exit before the question and finish without EOF")
+    } else {
+        run_pipe(
+            &layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
+            &["--plain", "--permission-mode", "workspace-write"], input,
+        ).expect("run plain pipe")
+    };
     let screen = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),

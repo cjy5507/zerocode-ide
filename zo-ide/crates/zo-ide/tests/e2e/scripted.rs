@@ -144,7 +144,12 @@ enum Script {
     /// a turn that calls the scheduling tools one after another, and the
     /// turn the session's scheduler opens later, which gets a plain answer.
     #[allow(dead_code)] // e2e_hermetic only; the module is shared by every e2e binary.
-    ToolCalls { calls: Vec<(String, String)>, final_text: String, strict_sequence: bool },
+    ToolCalls {
+        calls: Vec<(String, String)>,
+        final_text: String,
+        strict_sequence: bool,
+        first_reply: Option<Arc<Notify>>,
+    },
     /// `files` written with `write_file` and, after them, one `bash` running
     /// `command` — all announced in ONE assistant message, the batch shape
     /// whose `bash` announce used to close the running writes as failed —
@@ -289,6 +294,7 @@ impl Script {
     /// for a script whose answer waits for the test and not for a clock.
     fn door_before(&self, request_index: usize) -> Option<Arc<Notify>> {
         match self {
+            Self::ToolCalls { first_reply, .. } if request_index == 0 => first_reply.clone(),
             Self::WritesThenBash { door, .. } if request_index == 1 => door.clone(),
             _ => None,
         }
@@ -692,7 +698,7 @@ impl ScriptedAnthropicService {
         calls: &[(&str, Value)],
         final_text: impl Into<String>,
     ) -> io::Result<Self> {
-        Self::spawn_tool_calls(calls, final_text, false).await
+        Self::spawn_tool_calls(calls, final_text, false, None).await
     }
 
     /// Like [`Self::tool_calls`], and also refuses any request whose paired
@@ -703,14 +709,15 @@ impl ScriptedAnthropicService {
         calls: &[(&str, Value)],
         final_text: impl Into<String>,
     ) -> io::Result<Self> {
-        Self::spawn_tool_calls(calls, final_text, true).await
+        Self::spawn_tool_calls(calls, final_text, true, None).await
     }
 
     #[allow(dead_code)] // e2e_hermetic only; the module is shared by every e2e binary.
-    async fn spawn_tool_calls(
+    pub async fn spawn_tool_calls(
         calls: &[(&str, Value)],
         final_text: impl Into<String>,
         strict_sequence: bool,
+        first_reply: Option<Arc<Notify>>,
     ) -> io::Result<Self> {
         Self::spawn(Script::ToolCalls {
             calls: calls
@@ -719,6 +726,7 @@ impl ScriptedAnthropicService {
                 .collect(),
             final_text: final_text.into(),
             strict_sequence,
+            first_reply,
         })
         .await
     }
