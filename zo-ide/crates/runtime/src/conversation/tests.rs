@@ -26052,6 +26052,310 @@ fn wire_model_backpressure_cancel_preserves_compaction_notice_for_next_real_requ
     }
 }
 
+const SELECT_DROP_PRIOR_USER: &str = "earlier question";
+const SELECT_DROP_PRIOR_TOOL_ID: &str = "prior-tool-1";
+const SELECT_DROP_PRIOR_TOOL_OUTPUT: &str = "prior tool output";
+const SELECT_DROP_PRIOR_ASSISTANT: &str = "earlier answer";
+const SELECT_DROP_CANCELLED_USER: &str = "dropped during wire model send";
+const SELECT_DROP_FIRST_REAL_USER: &str = "first real request after select drop";
+const SELECT_DROP_SECOND_REAL_USER: &str = "second real request after select drop";
+const SELECT_DROP_EXTRA_REMINDER: &str =
+    "[zo:wire-model-select-drop-extra] Follow-up transient guidance.";
+
+fn count_system_reminder_in_messages(messages: &[ConversationMessage], needle: &str) -> usize {
+    messages
+        .iter()
+        .filter(|message| message.role == MessageRole::System)
+        .flat_map(|message| message.blocks.iter())
+        .filter(|block| matches!(block, ContentBlock::Text { text } if text.contains(needle)))
+        .count()
+}
+
+fn assert_wire_model_select_drop_history_preserved(
+    messages: &[ConversationMessage],
+    expected_users: &[&str],
+) {
+    for expected in expected_users {
+        assert!(
+            messages.iter().any(|message| {
+                message.role == MessageRole::User && message_contains_text(message, expected)
+            }),
+            "expected user message {expected:?} in transcript: {messages:?}"
+        );
+    }
+    assert!(
+        messages.iter().any(|message| {
+            message.role == MessageRole::Assistant
+                && message.blocks.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolUse { id, name, .. }
+                            if id == SELECT_DROP_PRIOR_TOOL_ID && name == "read"
+                    )
+                })
+        }),
+        "prior tool_use must remain in transcript: {messages:?}"
+    );
+    assert!(
+        messages.iter().any(|message| {
+            message.role == MessageRole::Tool
+                && message.blocks.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolResult {
+                            tool_use_id,
+                            tool_name,
+                            output,
+                            is_error: false,
+                            ..
+                        } if tool_use_id == SELECT_DROP_PRIOR_TOOL_ID
+                            && tool_name == "read"
+                            && output == SELECT_DROP_PRIOR_TOOL_OUTPUT
+                    )
+                })
+        }),
+        "prior tool_result must remain in transcript: {messages:?}"
+    );
+    assert!(
+        messages.iter().any(|message| {
+            message.role == MessageRole::Assistant
+                && message_contains_text(message, SELECT_DROP_PRIOR_ASSISTANT)
+        }),
+        "prior assistant answer must remain in transcript: {messages:?}"
+    );
+}
+
+fn build_bound_compacted_wire_model_runtime(
+    transport: BackpressureTransport,
+    path: PathBuf,
+    calls: &Arc<AtomicUsize>,
+    requests: &Arc<Mutex<Vec<ApiRequest>>>,
+) -> ConversationRuntime<RecordingLegacyApi, StaticToolExecutor> {
+    let mut session = Session::new().with_persistence_path(path);
+    session
+        .push_user_text(SELECT_DROP_PRIOR_USER)
+        .expect("seed user message");
+    session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+            id: SELECT_DROP_PRIOR_TOOL_ID.to_string(),
+            name: "read".to_string(),
+            input: r#"{"path":"README.md"}"#.to_string(),
+        }]))
+        .expect("seed prior tool use");
+    session
+        .push_message(ConversationMessage::tool_result(
+            SELECT_DROP_PRIOR_TOOL_ID,
+            "read",
+            SELECT_DROP_PRIOR_TOOL_OUTPUT,
+            false,
+        ))
+        .expect("seed prior tool result");
+    session
+        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
+            text: SELECT_DROP_PRIOR_ASSISTANT.to_string(),
+        }]))
+        .expect("seed assistant message");
+    let mut runtime = ConversationRuntime::new(
+        session,
+        RecordingLegacyApi {
+            calls: Arc::clone(calls),
+            requests: Arc::clone(requests),
+        },
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    if matches!(transport, BackpressureTransport::Async) {
+        let async_requests = Arc::clone(requests);
+        runtime = runtime.with_async_api_client(Arc::new(ScriptedAsyncApi::new(
+            Arc::clone(calls),
+            move |call, request| {
+                async_requests.lock().expect("requests lock").push(request);
+                Box::pin(async move { Ok(text_usage_events(&format!("async answer {call}"), 1)) })
+            },
+        )));
+    }
+    runtime.set_context_model("claude-fable-5-1");
+    runtime.set_invocation_limits(Some(2), None);
+    runtime.apply_manual_compaction(CompactionResult {
+        cleared_tool_results: 0,
+        summary: "compacted state".to_string(),
+        formatted_summary: "compacted state".to_string(),
+        compacted_session: runtime.session.clone(),
+        removed_message_count: 1,
+    });
+    assert!(
+        runtime
+            .transient_reminders
+            .iter()
+            .any(|reminder| reminder == COMPACTION_RESUME_REMINDER),
+        "manual compaction must seed the one-shot recovery notice"
+    );
+    runtime
+}
+
+fn drop_turn_during_wire_model_backpressure<C: ApiClient, T: ToolExecutor>(
+    runtime: &mut ConversationRuntime<C, T>,
+    input: &str,
+) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(1);
+        render_tx
+            .try_send(crate::message_stream::types::RenderBlock::System {
+                id: crate::message_stream::types::BlockId(0),
+                level: crate::message_stream::types::SystemLevel::Info,
+                text: "hold 1-slot render channel".to_string(),
+            })
+            .expect("pre-fill 1-slot render channel");
+        let prompter: Arc<dyn crate::permission::PermissionPrompter> =
+            Arc::new(AllowAsyncPrompterForOverflow);
+        let turn = runtime.run_turn_streaming_with_images(
+            input,
+            Vec::new(),
+            render_tx,
+            prompter,
+        );
+        tokio::select! {
+            biased;
+            outcome = turn => panic!("turn must block on WireModel backpressure: {outcome:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        let held = render_rx
+            .try_recv()
+            .expect("pre-filled block must remain in 1-slot render channel");
+        assert!(matches!(
+            held,
+            crate::message_stream::types::RenderBlock::System { text, .. }
+                if text == "hold 1-slot render channel"
+        ));
+        assert!(
+            matches!(
+                render_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+            ),
+            "dropping the streaming future must release render_tx without sending WireModel"
+        );
+    });
+}
+
+fn assert_wire_model_select_drop_post_drop_state<C: ApiClient, T: ToolExecutor>(
+    runtime: &ConversationRuntime<C, T>,
+    path: &std::path::Path,
+    calls: &AtomicUsize,
+) {
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime.invocation_usage(), (Some(0), None));
+    assert!(
+        runtime
+            .transient_reminders
+            .iter()
+            .any(|reminder| reminder == COMPACTION_RESUME_REMINDER),
+        "select drop during WireModel wait must keep pending compaction notice"
+    );
+    assert_eq!(
+        count_system_reminder_in_messages(&runtime.session().messages, COMPACTION_RESUME_REMINDER),
+        0,
+        "select drop before dispatch must not leave an undispatched compaction notice in memory"
+    );
+    let reloaded_after_drop =
+        Session::load_from_path(path).expect("reload bound transcript after select drop");
+    assert_eq!(reloaded_after_drop.messages, runtime.session().messages);
+    assert_eq!(
+        count_system_reminder_in_messages(&reloaded_after_drop.messages, COMPACTION_RESUME_REMINDER),
+        0,
+        "select drop before dispatch must not persist an undispatched compaction notice to disk"
+    );
+    assert_wire_model_select_drop_history_preserved(
+        &reloaded_after_drop.messages,
+        &[SELECT_DROP_PRIOR_USER, SELECT_DROP_CANCELLED_USER],
+    );
+}
+
+fn run_wire_model_select_drop_compaction_notice_case(transport: BackpressureTransport) {
+    let label = match transport {
+        BackpressureTransport::Async => "wire-model-select-drop-async",
+        BackpressureTransport::Legacy => "wire-model-select-drop-legacy",
+    };
+    let transcript = temp_transcript_path(label);
+    let path = transcript.to_path_buf();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut runtime =
+        build_bound_compacted_wire_model_runtime(transport, path.clone(), &calls, &requests);
+
+    drop_turn_during_wire_model_backpressure(&mut runtime, SELECT_DROP_CANCELLED_USER);
+    assert_wire_model_select_drop_post_drop_state(&runtime, &path, &calls);
+
+    runtime.set_transient_system_reminder(SELECT_DROP_EXTRA_REMINDER, true);
+    let first = run_streaming_test_turn(&mut runtime, SELECT_DROP_FIRST_REAL_USER)
+        .expect("first real request after select drop must succeed");
+    assert_eq!(first.budget_exhausted, None);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.invocation_usage(), (Some(1), None));
+    assert!(
+        !runtime
+            .transient_reminders
+            .iter()
+            .any(|reminder| reminder == COMPACTION_RESUME_REMINDER),
+        "actual dispatch must consume the one-shot compaction notice"
+    );
+
+    let second = run_streaming_test_turn(&mut runtime, SELECT_DROP_SECOND_REAL_USER)
+        .expect("second real request after delivery must succeed");
+    assert_eq!(second.budget_exhausted, None);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime.invocation_usage(), (Some(2), None));
+
+    {
+        let captured = requests.lock().expect("requests lock");
+        assert_eq!(captured.len(), 2);
+        assert_eq!(count_compaction_notice_in_current_turn(&captured[0]), 1);
+        assert_eq!(count_compaction_notice_in_request(&captured[0]), 1);
+        assert_eq!(
+            count_system_reminder_in_messages(&captured[0].messages, SELECT_DROP_EXTRA_REMINDER),
+            1
+        );
+        assert_wire_model_select_drop_history_preserved(
+            &captured[0].messages,
+            &[
+                SELECT_DROP_PRIOR_USER,
+                SELECT_DROP_CANCELLED_USER,
+                SELECT_DROP_FIRST_REAL_USER,
+            ],
+        );
+        assert_eq!(count_compaction_notice_in_current_turn(&captured[1]), 0);
+        assert_eq!(count_compaction_notice_in_request(&captured[1]), 1);
+        assert_wire_model_select_drop_history_preserved(
+            &captured[1].messages,
+            &[
+                SELECT_DROP_PRIOR_USER,
+                SELECT_DROP_CANCELLED_USER,
+                SELECT_DROP_FIRST_REAL_USER,
+                SELECT_DROP_SECOND_REAL_USER,
+            ],
+        );
+    }
+
+    assert_eq!(
+        count_system_reminder_in_messages(&runtime.session().messages, COMPACTION_RESUME_REMINDER),
+        1
+    );
+    assert_persisted_transcript_matches(&runtime, &path);
+}
+
+#[test]
+fn wire_model_backpressure_select_drop_preserves_compaction_notice_without_duplication() {
+    let _todo_store = HermeticTodoStore::pin();
+    for transport in [BackpressureTransport::Async, BackpressureTransport::Legacy] {
+        run_wire_model_select_drop_compaction_notice_case(transport);
+    }
+}
+
 /// The preamble rides every steer into the history that each later request
 /// reads again, so it keeps its rules in few words: 409 characters, against
 /// 740 for the wording before 2026-11-05.
