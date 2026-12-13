@@ -717,7 +717,8 @@ fn prepare_with(
         Ok(PendingCodexRoute {
             sidecar: Some(sidecar),
             notifier: Arc::new(CodexNotifier {
-                program: program.to_path_buf(),
+                // A later PATH lookup could select a different CLI than the running server.
+                program: vendor,
                 cwd: cwd.to_path_buf(),
                 endpoint,
                 socket: route_socket,
@@ -2038,6 +2039,7 @@ mod tests {
     fn sidecar_fixture(body: &str) -> (tempfile::TempDir, Vec<(String, String)>) {
         let script = format!(
             r#"case "$*" in *--help) test -z "$WORKER_ONLY"; exit $? ;; esac
+if test "$1" = queue; then printf '%s\0' "$@" > queue.args; exit $?; fi
 test "$#:$1:$2:$WORKER_ONLY" = '3:app-server:--listen:yes' || exit 90
 test "$CODEX_HOME" -ef . || exit 91
 printf '%s\n' "${{3#unix://}}" >> attempts
@@ -2133,39 +2135,72 @@ printf '%s\n' "${{3#unix://}}" >> attempts
     }
 
     #[cfg(unix)]
-    #[test]
-    fn a_temporary_sidecar_exit_gets_one_fresh_socket_and_one_remote_prefix() {
+    fn prepare_listening_fixture(
+        root: &Path,
+        env: &[(String, String)],
+        args: &mut Vec<String>,
+    ) -> (PendingCodexRoute, std::os::unix::net::UnixListener) {
         use std::os::unix::net::UnixListener;
 
-        let (root, env) = sidecar_fixture(
-            r#"if ! test -f first; then : > first; exit 75; fi
-printf '%s\n' "${3#unix://}" > ready
-exec /bin/sleep 60"#,
-        );
-        let mut args = vec!["--model".into(), "test-model".into()];
-        let pending = std::thread::scope(|scope| {
-            let start = scope.spawn(|| {
-                prepare_with(
-                    Path::new("fake-codex"),
-                    &mut args,
-                    root.path(),
-                    &env,
-                    LOADED_MACHINE,
-                )
-            });
+        std::thread::scope(|scope| {
+            let start = scope
+                .spawn(|| prepare_with(Path::new("fake-codex"), args, root, env, LOADED_MACHINE));
             // Stand in for the server without requiring an installed CLI or an interpreter.
             let mut listener = None;
             while !start.is_finished() {
                 if listener.is_none()
-                    && let Ok(path) = std::fs::read_to_string(root.path().join("ready"))
+                    && let Ok(path) = std::fs::read_to_string(root.join("ready"))
                     && !path.trim().is_empty()
                 {
                     listener = Some(UnixListener::bind(path.trim()).unwrap());
                 }
                 std::thread::sleep(PROCESS_POLL_INTERVAL);
             }
-            start.join().unwrap().expect("the second server listened")
-        });
+            let pending = start.join().unwrap().expect("the fake server listened");
+            (pending, listener.unwrap())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_uses_the_sidecar_executable_when_the_bare_name_is_shadowed() {
+        let (root, mut env) = sidecar_fixture(
+            r#"printf '%s\n' "${3#unix://}" > ready
+exec /bin/sleep 60"#,
+        );
+        let first = fixture_cli_running("zcx-first-", "standby", "exit 99");
+        let path = format!("{}:{}", first.path().display(), root.path().display());
+        env.push(("PATH".into(), path));
+        let mut args = Vec::new();
+        let (pending, _listener) = prepare_listening_fixture(root.path(), &env, &mut args);
+
+        let shadow = first.path().join("fake-codex");
+        std::fs::rename(first.path().join("standby"), &shadow).unwrap();
+        let notifier = &pending.notifier;
+        assert_eq!(
+            command_under(Path::new("fake-codex"), Some(&notifier.queue_env)).get_program(),
+            shadow.as_os_str()
+        );
+        *notifier.thread_id.lock().unwrap() = Some("test-thread".into());
+        let notice = test_notice();
+        let _stood = crate::standing_clock::stand_still();
+        assert_eq!(notifier.notify(&notice), NotificationOutcome::Confirmed);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("queue.args")).unwrap(),
+            queue_args(&args[1], "test-thread", notice.text()).join("\0") + "\0"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_sidecar_exit_gets_one_fresh_socket_and_one_remote_prefix() {
+        let (root, env) = sidecar_fixture(
+            r#"if ! test -f first; then : > first; exit 75; fi
+printf '%s\n' "${3#unix://}" > ready
+exec /bin/sleep 60"#,
+        );
+        let mut args = vec!["--model".into(), "test-model".into()];
+        let (pending, _listener) = prepare_listening_fixture(root.path(), &env, &mut args);
         let attempts = std::fs::read_to_string(root.path().join("attempts")).unwrap();
         let paths = attempts.lines().map(Path::new).collect::<Vec<_>>();
         assert_eq!(paths.len(), 2);
