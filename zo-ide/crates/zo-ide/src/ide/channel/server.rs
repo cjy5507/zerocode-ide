@@ -1443,8 +1443,8 @@ mod tests {
         );
 
         let wakes = WakeCounter::new();
-        let waker = Waker::from(Arc::clone(&wakes));
-        let mut cx = Context::from_waker(&waker);
+        let task_waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&task_waker);
         let mut cmd_wait = std::pin::pin!(state.wait_command());
         assert_eq!(cmd_wait.as_mut().poll(&mut cx), Poll::Pending);
         let before = wakes.count();
@@ -1712,8 +1712,8 @@ mod tests {
             );
 
             let wakes = WakeCounter::new();
-            let waker = Waker::from(Arc::clone(&wakes));
-            let mut cx = Context::from_waker(&waker);
+            let task_waker = Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&task_waker);
             let expected_wire_id = explicit_turn_id.then_some(first_turn);
             {
                 let mut wait_stop = std::pin::pin!(state.wait_stop_command());
@@ -1762,10 +1762,10 @@ mod tests {
         let state = ChannelState::new("s".to_string());
         let mut subscribed = None;
         let wakes = WakeCounter::new();
-        let waker = Waker::from(Arc::clone(&wakes));
-        let mut cx = Context::from_waker(&waker);
+        let task_waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&task_waker);
 
-        let mut wait_cmd = std::pin::pin!(state.wait_command());
+        let mut wait_cmd = Box::pin(state.wait_command());
         assert_eq!(wait_cmd.as_mut().poll(&mut cx), Poll::Pending);
 
         for idle_params in [
@@ -1814,7 +1814,7 @@ mod tests {
             explicit.result,
             Some(json!({"turn_id": turn, "receipt": "consumed"}))
         );
-        let mut wait_second = std::pin::pin!(state.wait_command());
+        let mut wait_second = Box::pin(state.wait_command());
         assert_eq!(
             wait_second.as_mut().poll(&mut cx),
             Poll::Ready(Command::Steer {
@@ -1901,8 +1901,8 @@ mod tests {
         assert_eq!(idle_next.result, Some(json!({"turn_id": null, "receipt": "queued"})));
 
         let wakes = WakeCounter::new();
-        let waker = Waker::from(Arc::clone(&wakes));
-        let mut cx = Context::from_waker(&waker);
+        let task_waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&task_waker);
         {
             let mut wait_stop = std::pin::pin!(state.wait_stop_command());
             assert_eq!(wait_stop.as_mut().poll(&mut cx), Poll::Pending);
@@ -1996,8 +1996,8 @@ mod tests {
         let state = ChannelState::new("s".to_string());
         let mut subscribed = None;
         let wakes = WakeCounter::new();
-        let waker = Waker::from(Arc::clone(&wakes));
-        let mut cx = Context::from_waker(&waker);
+        let task_waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&task_waker);
 
         {
             let mut wait_cmd = std::pin::pin!(state.wait_command());

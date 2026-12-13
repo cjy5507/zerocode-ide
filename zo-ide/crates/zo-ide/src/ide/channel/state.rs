@@ -1531,8 +1531,8 @@ mod tests {
 
         state.push_command(Command::Steer { text: "only".to_string() });
         let wakes = WakeCounter::new();
-        let waker = Waker::from(Arc::clone(&wakes));
-        let mut cx = Context::from_waker(&waker);
+        let task_waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&task_waker);
         {
             let mut wait = std::pin::pin!(state.wait_stop_command());
             assert_eq!(wait.as_mut().poll(&mut cx), Poll::Pending);
@@ -1575,8 +1575,8 @@ mod tests {
         state.restore_notice("older-notice".to_string());
 
         let wakes = WakeCounter::new();
-        let waker = Waker::from(Arc::clone(&wakes));
-        let mut cx = Context::from_waker(&waker);
+        let task_waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&task_waker);
         {
             let mut wait_stop = std::pin::pin!(state.wait_stop_command());
             assert_eq!(wait_stop.as_mut().poll(&mut cx), Poll::Pending);
@@ -1632,8 +1632,8 @@ mod tests {
     fn d6_channel_queue_retain_on_turn_boundaries_drops_running_steer_and_stops() {
         let state = ChannelState::new("s".to_string());
         let wakes = WakeCounter::new();
-        let waker = Waker::from(Arc::clone(&wakes));
-        let mut cx = Context::from_waker(&waker);
+        let task_waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&task_waker);
 
         let first_turn = state.begin_turn();
         state.push_command(Command::Steer {
