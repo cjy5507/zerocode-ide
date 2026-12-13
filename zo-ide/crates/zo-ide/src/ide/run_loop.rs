@@ -5346,4 +5346,381 @@ mod tests {
         );
         assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
     }
+
+    fn test_person_only_permission_prompt(
+    ) -> (
+        super::PendingPrompt,
+        tokio::sync::oneshot::Receiver<runtime::message_stream::PermissionDecision>,
+    ) {
+        use runtime::message_stream::{
+            BlockId, PermissionChoice, PermissionDecision, PermissionPrompt, ToolCallId,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let prompt = super::PendingPrompt::Permission(PermissionPrompt {
+            id: BlockId(12),
+            tool_call_id: ToolCallId(String::new()),
+            file_target: None,
+            tool_name: "bash".to_string(),
+            reasoning: "kill process".to_string(),
+            audit_hint: None,
+            risk_level: None,
+            choices: vec![
+                PermissionChoice {
+                    key: 'o',
+                    label: "allow once".to_string(),
+                    decision: PermissionDecision::AllowOnce,
+                },
+                PermissionChoice {
+                    key: 'n',
+                    label: "deny".to_string(),
+                    decision: PermissionDecision::Deny,
+                },
+            ],
+            person_only: true,
+            question: None,
+            responder: tx,
+        });
+        (prompt, rx)
+    }
+
+    #[tokio::test]
+    async fn turn_loop_pipe_early_deny_before_permission_denies_with_and_without_eof() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = pipe_prompt_policy();
+
+        // 1. Early `n` + EOF before a delayed permission block denies without steering or allow-once.
+        let mut eof_out = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut eof_out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let (gate, mut continue_rx) = super::ContinueReading::pair();
+            let submit_n = super::InputEvent::Submit {
+                text: "n".to_string(),
+                continue_reading: Some(gate),
+            };
+            input_tx.send(submit_n).await.expect("queue early deny");
+            input_tx.send(super::InputEvent::Eof).await.expect("queue EOF");
+
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(continue_rx.try_recv(), Ok(()));
+            assert!(state.input_open && !state.exit_after && hooks.steered.is_empty());
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.exit_after && !state.input_open && hooks.steered.is_empty());
+
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            block_tx.send(prompt_to_block(perm_prompt)).await.expect("queue delayed permission");
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert!(state.pending.is_none() && state.pending_id.is_none() && hooks.steered.is_empty());
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+        }
+        let eof_notes = String::from_utf8_lossy(&eof_out);
+        assert!(!eof_notes.contains("steer queued"), "{eof_notes}");
+        assert!(!eof_notes.contains("approved once"), "{eof_notes}");
+        assert!(!eof_notes.contains("unattended:"), "{eof_notes}");
+
+        // 2. Early trimmed uppercase `N` on an open pipe denies only the first delayed prompt;
+        // subsequent steer and prompts work normally.
+        let mut open_out = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut open_out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let (gate, mut continue_rx) = super::ContinueReading::pair();
+            let submit_upper = super::InputEvent::Submit {
+                text: "  N  ".to_string(),
+                continue_reading: Some(gate),
+            };
+            input_tx.send(submit_upper).await.expect("queue early uppercase deny");
+
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(continue_rx.try_recv(), Ok(()));
+            assert!(state.input_open && !state.exit_after && hooks.steered.is_empty());
+
+            let (first_prompt, mut first_rx) = test_permission_prompt(false);
+            block_tx.send(prompt_to_block(first_prompt)).await.expect("queue first delayed permission");
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(first_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert!(state.pending.is_none() && state.pending_id.is_none() && state.input_open && !state.exit_after);
+
+            input_tx.send(super::InputEvent::submit("follow up".to_string())).await.expect("queue follow-up");
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(hooks.steered, vec!["follow up".to_string()]);
+
+            let (second_prompt, mut second_rx) = test_permission_prompt(false);
+            block_tx.send(prompt_to_block(second_prompt)).await.expect("queue second permission");
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.pending.is_some() && state.pending_id == Some(2));
+            assert_eq!(second_rx.try_recv(), Err(TryRecvError::Empty));
+            input_tx.send(super::InputEvent::submit("o".to_string())).await.expect("queue allow once");
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(second_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane), (2, super::ResolvedBy::Pane)]);
+        }
+        let open_notes = String::from_utf8_lossy(&open_out);
+        assert!(!open_notes.contains("approved once"), "{open_notes}");
+        assert!(!open_notes.contains("unattended:"), "{open_notes}");
+    }
+
+    #[tokio::test]
+    async fn turn_loop_pipe_early_deny_retires_live_prompt_id_on_events_channel() {
+        use runtime::message_stream::PermissionDecision;
+
+        let policy = pipe_prompt_policy();
+        let (ide, mut ide_client, mut window) = open_live_events_channel().await;
+        let _turn_id = ide.begin_turn();
+        let mut out = Vec::new();
+        let mut renderer = super::Renderer::new(&mut out, plain_test_options());
+        let (block_tx, mut block_rx) = mpsc::channel(4);
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        let mut state = super::TurnLoopState::new();
+        let mut hooks = LiveChannelTestHooks::new(&ide);
+
+        input_tx.send(super::InputEvent::submit("n".to_string())).await.expect("queue early n");
+        input_tx.send(super::InputEvent::Eof).await.expect("queue EOF");
+        assert_eq!(
+            step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+            ObservedStep::Input
+        );
+        assert_eq!(
+            step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+            ObservedStep::Input
+        );
+
+        let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+        block_tx.send(prompt_to_block(perm_prompt)).await.expect("queue delayed permission");
+        assert_eq!(
+            step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+            ObservedStep::Block
+        );
+        assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+        assert!(state.pending.is_none() && state.pending_id.is_none() && hooks.steered.is_empty());
+        assert_eq!(hooks.retired.len(), 1);
+        let (prompt_id, by) = hooks.retired[0];
+        assert_eq!(by, super::ResolvedBy::Pane);
+        assert_eq!(ide.live_prompts(), 0);
+        assert_eq!(next_prompt_resolved(&mut window, prompt_id).await["by"], "pane");
+        assert_not_waiting(&ide_client.respond_to_permission(prompt_id, "allow_once").await);
+    }
+
+    #[tokio::test]
+    async fn turn_loop_pipe_early_deny_keeps_multi_denies_and_isolates_next_turn() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = pipe_prompt_policy();
+
+        // 1. Two early denies deny two delayed prompts without loss; a third falls back to EOF policy.
+        {
+            let mut out = Vec::new();
+            let mut renderer = super::Renderer::new(&mut out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            input_tx.send(super::InputEvent::submit("n".to_string())).await.expect("queue first n");
+            input_tx.send(super::InputEvent::submit("N".to_string())).await.expect("queue second N");
+            input_tx.send(super::InputEvent::Eof).await.expect("queue EOF");
+
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            for _ in 0..3 {
+                step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            }
+            assert!(state.exit_after && !state.input_open && hooks.steered.is_empty());
+
+            let (first_prompt, mut first_rx) = test_permission_prompt(false);
+            let (second_prompt, mut second_rx) = test_permission_prompt(false);
+            let (third_prompt, mut third_rx) = test_permission_prompt(false);
+            for prompt in [first_prompt, second_prompt, third_prompt] {
+                block_tx.send(prompt_to_block(prompt)).await.expect("queue delayed permission");
+                step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            }
+            assert_eq!(first_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert_eq!(second_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert_eq!(third_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
+            assert_eq!(
+                hooks.retired,
+                vec![
+                    (1, super::ResolvedBy::Pane),
+                    (2, super::ResolvedBy::Pane),
+                    (3, super::ResolvedBy::Pane),
+                ]
+            );
+        }
+
+        // 2. Unused early `n` in turn 1 does not leak into a fresh turn 2.
+        {
+            let mut out = Vec::new();
+            let mut renderer = super::Renderer::new(&mut out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            {
+                let mut first_state = super::TurnLoopState::new();
+                let mut first_hooks = RecordingTurnHooks::default();
+                input_tx.send(super::InputEvent::submit("n".to_string())).await.expect("queue unused turn 1 n");
+                step_ready_input(&mut block_rx, &mut input_rx, &mut first_state, policy, &mut renderer, &mut first_hooks).await;
+                assert!(first_hooks.steered.is_empty());
+            }
+
+            let mut next_state = super::TurnLoopState::new();
+            let mut next_hooks = RecordingTurnHooks::default();
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            block_tx.send(prompt_to_block(perm_prompt)).await.expect("queue turn 2 permission");
+            step_ready_block(&mut block_rx, &mut input_rx, &mut next_state, policy, &mut renderer, &mut next_hooks).await;
+            assert!(next_state.pending.is_some() && next_state.pending_id == Some(1));
+            assert_eq!(perm_rx.try_recv(), Err(TryRecvError::Empty));
+            input_tx.send(super::InputEvent::submit("o".to_string())).await.expect("queue turn 2 allow once");
+            step_ready_input(&mut block_rx, &mut input_rx, &mut next_state, policy, &mut renderer, &mut next_hooks).await;
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_loop_pipe_early_deny_skips_question_and_person_only_and_keeps_exit_gate() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = pipe_prompt_policy();
+        let mut boundary_out = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut boundary_out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+
+            input_tx.send(super::InputEvent::submit("n".to_string())).await.expect("queue early n");
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(hooks.steered.is_empty());
+
+            let (question_prompt, mut question_rx) = test_question_prompt();
+            block_tx.send(prompt_to_block(question_prompt)).await.expect("queue question");
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.pending.is_some() && state.pending_id == Some(1));
+            assert_eq!(question_rx.try_recv(), Err(TryRecvError::Empty));
+            input_tx.send(super::InputEvent::submit("yes".to_string())).await.expect("queue question answer");
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(question_rx.try_recv(), Ok(vec!["yes".to_string()]));
+
+            let (person_prompt, mut person_rx) = test_person_only_permission_prompt();
+            block_tx.send(prompt_to_block(person_prompt)).await.expect("queue person-only prompt");
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(person_rx.try_recv(), Ok(PermissionDecision::Deny));
+
+            let (exit_gate, mut exit_continue_rx) = super::ContinueReading::pair();
+            let submit_exit = super::InputEvent::Submit {
+                text: "/exit".to_string(),
+                continue_reading: Some(exit_gate),
+            };
+            input_tx.send(submit_exit).await.expect("queue /exit");
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.exit_after && !state.input_open);
+            assert_eq!(exit_continue_rx.try_recv(), Err(TryRecvError::Closed));
+
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            block_tx.send(prompt_to_block(perm_prompt)).await.expect("queue normal permission");
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert_eq!(
+                hooks.retired,
+                vec![
+                    (1, super::ResolvedBy::Pane),
+                    (2, super::ResolvedBy::Pane),
+                    (3, super::ResolvedBy::Pane),
+                ]
+            );
+        }
+        let boundary_notes = String::from_utf8_lossy(&boundary_out);
+        assert!(boundary_notes.contains("only a person may allow it"), "{boundary_notes}");
+        assert!(!boundary_notes.contains("approved once"), "{boundary_notes}");
+    }
+
+    #[tokio::test]
+    async fn turn_loop_pipe_early_deny_preserves_non_deny_steer_tty_and_autonomous_rules() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = pipe_prompt_policy();
+        let mut steer_out = Vec::new();
+        {
+            let mut renderer = super::Renderer::new(&mut steer_out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            for text in ["y", "o", "a", "1", "no"] {
+                input_tx.send(super::InputEvent::submit(text.to_string())).await.expect("queue non-deny");
+                step_ready_input(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            }
+            assert_eq!(
+                hooks.steered,
+                vec![
+                    "y".to_string(),
+                    "o".to_string(),
+                    "a".to_string(),
+                    "1".to_string(),
+                    "no".to_string(),
+                ]
+            );
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            block_tx.send(prompt_to_block(perm_prompt)).await.expect("queue permission");
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+            assert!(state.pending.is_some());
+            assert_eq!(perm_rx.try_recv(), Err(TryRecvError::Empty));
+        }
+
+        let mut tty_out = Vec::new();
+        {
+            let tty_policy = interactive_tty_policy();
+            let mut renderer = super::Renderer::new(&mut tty_out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            input_tx.send(super::InputEvent::submit("n".to_string())).await.expect("queue tty n");
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, tty_policy, &mut renderer, &mut hooks).await;
+            assert_eq!(hooks.steered, vec!["n".to_string()]);
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            block_tx.send(prompt_to_block(perm_prompt)).await.expect("queue tty permission");
+            step_ready_block(&mut block_rx, &mut input_rx, &mut state, tty_policy, &mut renderer, &mut hooks).await;
+            assert!(state.pending.is_some());
+            assert_eq!(perm_rx.try_recv(), Err(TryRecvError::Empty));
+        }
+
+        let mut auto_out = Vec::new();
+        {
+            let auto_policy = super::TurnPromptPolicy {
+                unattended: true,
+                autonomous: true,
+                permission_mode: core_types::PermissionMode::WorkspaceWrite,
+            };
+            let mut renderer = super::Renderer::new(&mut auto_out, plain_test_options());
+            let (_block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = RecordingTurnHooks::default();
+            input_tx.send(super::InputEvent::submit("n".to_string())).await.expect("queue autonomous n");
+            step_ready_input(&mut block_rx, &mut input_rx, &mut state, auto_policy, &mut renderer, &mut hooks).await;
+            assert_eq!(hooks.steered, vec!["n".to_string()]);
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            let blocked = super::handle_turn_block(
+                prompt_to_block(perm_prompt),
+                &mut input_rx,
+                &mut state,
+                auto_policy,
+                &mut renderer,
+                &mut hooks,
+            );
+            assert_eq!(blocked, Some(super::PromptKind::Permission));
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert!(hooks.cancelled);
+            assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Dismissed)]);
+        }
+    }
 }
