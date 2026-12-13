@@ -34172,6 +34172,17 @@ body:has(
   align-items: flex-start;
 }
 
+/* The worktree footer has controls at both ends. Stack above the form and
+ * leave the header's close button and its two gaps free on narrow windows. */
+body:has(> #wt-new-scrim:not([hidden])) > .toasts {
+  top: var(--space-4);
+  bottom: auto;
+}
+
+body:has(> #wt-new-scrim:not([hidden])) > .toasts > .toast {
+  max-width: calc(var(--palette-width) - var(--control-height-sm) - 2 * var(--space-3));
+}
+
 .toast {
   width: var(--toast-width);
   padding: var(--space-3) var(--space-4);

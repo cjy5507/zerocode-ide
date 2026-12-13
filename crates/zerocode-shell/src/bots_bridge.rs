@@ -218,6 +218,28 @@ mod tests {
     }
 
     #[test]
+    fn ide_draft_keeps_repeated_multiline_steps_and_open_work_in_order() {
+        let goal =
+            "Draft ready\n\nRemaining: Review\n- Design · failed\n- Studio · waiting for approval";
+        let steps = [
+            "Review\n   Desktop",
+            "Review\n   Mobile",
+            "Save",
+            "Check",
+            "Save",
+            "Approve",
+            "Publish",
+        ]
+        .map(str::to_owned);
+        let spec = build_ide_handoff_spec("Room", goal, &steps, &[]);
+        let expected = format!(
+            "## Goal\n{goal}\n\n## Acceptance Criteria\n- [ ] {}\n\n",
+            steps.join("\n- [ ] ")
+        );
+        assert!(spec.starts_with(&expected));
+    }
+
+    #[test]
     fn search_vault_in_reads_wiki_only_and_never_touches_raw() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wiki = dir.path().join("wiki");
