@@ -201,6 +201,19 @@ const INBOX_CAPACITY: usize = 256;
 // Crossterm's Unix parser can produce one event per byte in a 1024-byte read.
 const DECODE_BATCH: usize = 1024;
 
+enum Source {
+    Stream(TerminalEvents<DecodedEvents>),
+    #[cfg(unix)]
+    Terminal { has_tail: bool },
+}
+
+#[cfg(unix)]
+fn key_ready() -> io::Result<bool> {
+    // use-dev-tty skips its parser at zero. The underlying poll(2) rounds
+    // sub-millisecond budgets down to zero; don't wait for a future key.
+    crossterm::event::poll(std::time::Duration::from_micros(200))
+}
+
 // With use-dev-tty, a zero-time poll skips the parser even when it contains
 // complete keys. Keep poll/read on one thread, never alongside EventStream.
 // Only the reader enters the parser; Stop observes the published FIFO under
@@ -209,7 +222,7 @@ const DECODE_BATCH: usize = 1024;
 async fn read_terminal(
     terminal: Arc<OwnedFd>,
     sender: &mpsc::Sender<io::Result<Event>>,
-    publication: &Mutex<Option<TerminalEvents<DecodedEvents>>>,
+    publication: &Mutex<Source>,
 ) -> io::Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
 
@@ -231,24 +244,29 @@ async fn read_terminal(
                 _ = resize.recv() => {}
             }
         }
-        // A read may straddle two parser buffers. Use every free slot before
-        // waiting for the consumer; only a full inbox needs backpressure.
-        let available = sender.capacity().max(1);
+        // Once the ordinary inbox fills, a read can still have a complete
+        // decoder batch behind its first key. Reserve that space up front.
+        let available = sender.capacity().max(DECODE_BATCH + 1);
         let Ok(slots) = sender.reserve_many(available).await else { return Ok(()) };
-        let _guard = publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if sender.is_closed() || super::tty::hung_up_on(input.get_ref().as_fd()) {
             return Ok(());
         }
-        probe = true;
+        let Source::Terminal { has_tail } = &mut *guard else { return Ok(()) };
+        *has_tail = true;
         for slot in slots {
-            // The positive budget lets use-dev-tty consult its parser; this
-            // is not a grace period applied to keys after Stop.
-            if !crossterm::event::poll(std::time::Duration::from_micros(200))? {
-                probe = false;
+            if !key_ready()? {
+                *has_tail = false;
                 break;
             }
             slot.send(Ok(crossterm::event::read()?));
         }
+        // A full publication is not evidence that the parser is empty.
+        // poll retains the next key for read; don't take it without space.
+        if *has_tail {
+            *has_tail = key_ready()?;
+        }
+        probe = *has_tail;
     }
 }
 
@@ -274,7 +292,7 @@ impl TerminalEvents<DecodedEvents> {
 pub(super) struct TerminalInbox {
     events: mpsc::Receiver<io::Result<Event>>,
     reader: tokio::task::JoinHandle<()>,
-    source: Arc<Mutex<Option<TerminalEvents<DecodedEvents>>>>,
+    source: Arc<Mutex<Source>>,
     prefix: VecDeque<io::Result<Event>>,
     #[cfg(unix)]
     terminal: Option<Arc<OwnedFd>>,
@@ -308,8 +326,8 @@ impl TerminalInbox {
         mode.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
         tcsetattr(terminal.as_fd(), SetArg::TCSANOW, &mode)?;
 
-        let (sender, events) = mpsc::channel(INBOX_CAPACITY + DECODE_BATCH);
-        let source = Arc::new(Mutex::new(None));
+        let (sender, events) = mpsc::channel(INBOX_CAPACITY + 2 * DECODE_BATCH);
+        let source = Arc::new(Mutex::new(Source::Terminal { has_tail: false }));
         let publication = Arc::clone(&source);
         let fd = Arc::clone(&terminal);
         let runtime = tokio::runtime::Handle::current();
@@ -346,7 +364,7 @@ impl TerminalInbox {
             _ => None,
         };
         let inner: DecodedEvents = Box::new(source.inner);
-        let source = Arc::new(Mutex::new(Some(TerminalEvents {
+        let source = Arc::new(Mutex::new(Source::Stream(TerminalEvents {
             inner,
             wakeup: source.wakeup,
             armed: source.armed,
@@ -365,7 +383,11 @@ impl TerminalInbox {
                 let mut slot = Some(slot);
                 let done = std::future::poll_fn(|cx| {
                     let mut locked = publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let Some(input) = locked.as_mut() else { return Poll::Ready(true) };
+                    let input = match &mut *locked {
+                        Source::Stream(input) => input,
+                        #[cfg(unix)]
+                        Source::Terminal { .. } => return Poll::Ready(true),
+                    };
                     let item = std::task::ready!(Pin::new(&mut *input).poll_next(cx));
                     input.ended = !matches!(item, Some(Ok(_)));
                     if let (Some(event), Some(permit)) = (item, slot.take()) {
@@ -408,7 +430,20 @@ impl TerminalInbox {
         // One Crossterm read can decode 1024 bytes. Repeated stops must not
         // move another full channel into the prefix before it is consumed.
         let mut locked = self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(source) = locked.as_mut() else { return self.events.len() };
+        let source = match &mut *locked {
+            Source::Stream(source) => source,
+            #[cfg(unix)]
+            Source::Terminal { has_tail } => {
+                if *has_tail && self.prefix.is_empty() {
+                    // Continuous input exhausted even the decoder reserve.
+                    // Closing a receiver alone still delivers its queued keys.
+                    self.events.close();
+                    while self.events.try_recv().is_ok() {}
+                    self.prefix.push_back(Err(io::Error::other("terminal input overflow at Stop")));
+                }
+                return self.events.len();
+            }
+        };
         let limit = self.events.max_capacity() + DECODE_BATCH;
         while self.prefix.len() < limit {
             if let Ok(item) = self.events.try_recv() {
@@ -445,7 +480,7 @@ impl TerminalInbox {
         // HUP may arrive during the last publication, which can fill the
         // channel and leave the reader waiting for space rather than input.
         let source = self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        source.as_ref().is_some_and(|input| input.ended) || self.events.is_closed() || self.hung_up()
+        matches!(&*source, Source::Stream(input) if input.ended) || self.events.is_closed() || self.hung_up()
     }
 }
 
@@ -526,6 +561,39 @@ mod tests {
             } else {
                 terminal.waker = Some(cx.waker().clone());
                 Poll::Pending
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_at_capacity_requires_a_known_decoder_boundary() {
+        use futures_util::StreamExt as _;
+
+        let enter = Event::Key(KeyEvent::from(KeyCode::Enter));
+        for has_tail in [false, true] {
+            let (sender, events) = mpsc::channel(1);
+            sender.try_send(Ok(enter.clone())).unwrap();
+            let mut inbox = TerminalInbox {
+                events,
+                reader: tokio::spawn(std::future::pending()),
+                source: Arc::new(Mutex::new(Source::Terminal { has_tail })),
+                prefix: VecDeque::new(),
+                terminal: None,
+                before_publication_check: None,
+            };
+            for _ in 0..2 {
+                assert_eq!(inbox.stop_prefix(), usize::from(!has_tail));
+                assert_eq!(inbox.disconnected(), has_tail);
+            }
+            if has_tail {
+                assert!(sender.is_closed());
+                assert!(inbox.next().await.unwrap().is_err());
+                assert!(inbox.next().await.is_none(), "an old Enter followed the error");
+            } else {
+                assert_eq!(inbox.next().await.unwrap().unwrap(), enter);
+                sender.try_send(Ok(enter.clone())).unwrap();
+                assert_eq!(inbox.next().await.unwrap().unwrap(), enter);
             }
         }
     }

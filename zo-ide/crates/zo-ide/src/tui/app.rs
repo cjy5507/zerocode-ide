@@ -16374,7 +16374,7 @@ mod tests {
         let mut mode = tcgetattr(&pty.slave).unwrap();
         cfmakeraw(&mut mode);
         tcsetattr(&pty.slave, SetArg::TCSANOW, &mode).unwrap();
-        // A single read fits all 257 keys, but only 256 fit in the inbox.
+        // One decoder read crosses the ordinary 256-event inbox boundary.
         let mut bytes = b"\x1b[D".repeat(256);
         bytes.push(b'\r');
         assert_eq!(nix::unistd::write(&pty.master, &bytes).unwrap(), bytes.len());
@@ -16399,17 +16399,12 @@ mod tests {
                     assert_eq!(nix::unistd::write(&pty.master, b"x\xed").unwrap(), 2);
                 } else if line == "send-utf8-rest" {
                     assert_eq!(nix::unistd::write(&pty.master, b"\x95\x9c").unwrap(), 2);
-                } else if line == "send-batch" || line == "leave-one-slot" {
-                    let mut batch = vec![b'x'; if line == "send-batch" { 1024 } else { 1279 }];
-                    if line == "send-batch" {
-                        batch.push(b'\r');
-                    }
-                    let mut pending = batch.as_slice();
-                    while !pending.is_empty() {
-                        let sent = nix::unistd::write(&pty.master, pending).unwrap();
-                        assert_ne!(sent, 0);
-                        pending = &pending[sent..];
-                    }
+                } else if line == "send-batch" {
+                    write_pty_batch(&pty.master, 1024, true);
+                } else if line == "leave-one-slot" {
+                    write_pty_batch(&pty.master, 1279, false);
+                } else if line == "continuous-input" {
+                    write_pty_batch(&pty.master, 4096, true);
                 } else if line == "fill-last-slot" {
                     assert_eq!(nix::unistd::write(&pty.master, b"x\r").unwrap(), 2);
                 } else if line == "batch-stopped" {
@@ -16419,6 +16414,20 @@ mod tests {
             assert!(child.wait().await.unwrap().success());
             assert!(stopped, "the isolated child must actually run");
         }).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    fn write_pty_batch(master: &impl std::os::fd::AsFd, count: usize, enter: bool) {
+        let mut batch = vec![b'x'; count];
+        if enter {
+            batch.push(b'\r');
+        }
+        let mut pending = batch.as_slice();
+        while !pending.is_empty() {
+            let sent = nix::unistd::write(master, pending).unwrap();
+            assert_ne!(sent, 0);
+            pending = &pending[sent..];
+        }
     }
 
     #[cfg(unix)]
@@ -16490,8 +16499,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Enter));
         }
-        // Both keys in the last write are decoded together, with just one
-        // publication slot free. A second Stop cannot enlarge the prefix.
+        // The last write straddles the ordinary inbox plus one decoder batch.
         request("leave-one-slot");
         while inbox.queued() < 1279 {
             tokio::task::yield_now().await;
@@ -16509,6 +16517,13 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Enter));
         }
+        // Without Stop even input larger than the entire reserve stays FIFO.
+        request("continuous-input");
+        for _ in 0..4096 {
+            assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Char('x')));
+        }
+        assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Enter));
+        assert!(!inbox.disconnected());
     }
 
     #[tokio::test]
