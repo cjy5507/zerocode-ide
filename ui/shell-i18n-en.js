@@ -2229,7 +2229,7 @@ registerI18nCatalog("en", {
     "settings.codexAccounts.systemNone": "~/.codex has no login in it",
     "settings.codexAccounts.signedOut": "no login — remove it and add it again",
     "settings.codexAccounts.expired": "This sign-in has expired — log in again",
-    "settings.codexAccounts.autoSwitchHint": "Reads your active account's usage and switches new launches to the managed account with the most room as it nears its limit. Working panes keep their login; in Ask mode, it switches only when you confirm the proposal.",
+    "settings.codexAccounts.autoSwitchHint": "Reads your active account's usage and, as it nears its limit, switches to the managed account with the most room. After a switch, idle Codex panes continue the same conversation on the new account at once and working panes do so when their turn ends; ledger workers keep their login. In Ask mode, it switches only when you confirm the proposal.",
     "settings.codexAccounts.dismissProposal": "Dismiss",
     "settings.accounts.none": "No accounts added. Whatever sign-in you already had is used as before.",
     "settings.accounts.noClaude": "claude is not on your PATH, so no account can be added",
