@@ -1492,46 +1492,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn d6_completion_successful_teammate_delivers_unnamed_steers_once() {
+        check_unread_steers(true, TurnOutcome::Completed, false, true).await;
+    }
+
+    #[tokio::test]
     async fn d6_completion_only_a_successful_teammate_keeps_unread_steers() {
-        use channel::wire::method;
         use TurnOutcome::{Cancelled, Completed, Failed};
 
-        for (teammate, outcome, stop, keep) in [
-            (false, Completed, false, false),
-            (true, Cancelled, false, false),
-            (true, Failed, false, false),
-            (true, Completed, true, false),
-            (true, Completed, false, true),
+        for (teammate, outcome, stop) in [
+            (false, Completed, false),
+            (true, Cancelled, false),
+            (true, Failed, false),
+            (true, Completed, true),
         ] {
-            let events = open_channel().await;
-            events.set_idle_steer(teammate);
-            let mut client = zerocode_harness::Client::connect(&events.local_addr().to_string(), None)
-                .await
-                .expect("connect to the session");
-            let turn = events.begin_turn();
-            let mut expected = Vec::new();
-            for text in ["first", "mail", "last"] {
-                let mut params = json!({"text": text});
-                if text == "mail" {
-                    params["kind"] = json!("notice");
-                    params["turn_id"] = json!(turn);
-                    expected.push(Command::Notice { text: text.into() });
-                } else if keep {
-                    expected.push(Command::Steer { text: text.into() });
-                }
-                let reply = client.call(method::STEER, params).await.unwrap();
-                assert_eq!(reply["turn_id"], turn);
-            }
-            if stop {
-                let reply = client.call(method::CANCEL_TURN, json!({"turn_id": turn})).await.unwrap();
-                assert_eq!(reply["cancelled"], true);
-            }
-            events.end_turn(turn, outcome, None);
-            let next = events.begin_turn();
-            assert_eq!(events.take_incoming(), expected, "{teammate} {outcome:?} {stop}");
-            events.end_turn(next, Completed, None);
-            assert!(events.take_incoming().is_empty());
+            check_unread_steers(teammate, outcome, stop, false).await;
         }
+    }
+
+    async fn check_unread_steers(teammate: bool, outcome: TurnOutcome, stop: bool, keep: bool) {
+        use channel::wire::method;
+        let events = open_channel().await;
+        events.set_idle_steer(teammate);
+        let mut client = zerocode_harness::Client::connect(&events.local_addr().to_string(), None)
+            .await
+            .expect("connect to the session");
+        let turn = events.begin_turn();
+        let mut expected = Vec::new();
+        for text in ["first", "mail", "last"] {
+            let mut params = json!({"text": text});
+            if text == "mail" {
+                params["kind"] = json!("notice");
+                params["turn_id"] = json!(turn);
+                expected.push(Command::Notice { text: text.into() });
+            } else if keep {
+                expected.push(Command::Steer { text: text.into() });
+            }
+            let reply = client.call(method::STEER, params).await.unwrap();
+            assert_eq!(reply["turn_id"], turn);
+        }
+        if stop {
+            let reply = client.call(method::CANCEL_TURN, json!({"turn_id": turn})).await.unwrap();
+            assert_eq!(reply["cancelled"], true);
+        }
+        events.end_turn(turn, outcome, None);
+        let next = events.begin_turn();
+        assert_eq!(events.take_incoming(), expected, "{teammate} {outcome:?} {stop}");
+        events.end_turn(next, TurnOutcome::Completed, None);
+        assert!(events.take_incoming().is_empty());
     }
 
     #[tokio::test]
@@ -1539,7 +1547,10 @@ mod tests {
         use channel::wire::{method, CODE_STEER_DENIED};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        for (teammate, stop) in [(false, false), (true, false), (true, true)] {
+        for (teammate, control) in [
+            (false, method::INFO), (true, method::INFO),
+            (true, method::CANCEL_TURN), (false, method::PERMISSION_RESPOND),
+        ] {
             let events = open_channel().await;
             events.set_idle_steer(teammate);
             let turn = events.begin_turn();
@@ -1550,8 +1561,12 @@ mod tests {
                 "params":{"text":"only now", "turn_id":turn}});
             // A second request proves the steer has reached the queue without
             // relying on a delay or waiting for the turn to finish first.
-            let barrier = json!({"jsonrpc":"2.0", "id":2,
-                "method":if stop { method::CANCEL_TURN } else { method::INFO }, "params":{}});
+            let mut barrier = json!({"jsonrpc":"2.0", "id":2, "method":control, "params":{}});
+            let prompt = (control == method::PERMISSION_RESPOND)
+                .then(|| events.publish(&permission_block(0)).unwrap());
+            if let Some(prompt_id) = prompt {
+                barrier["params"] = json!({"prompt_id":prompt_id, "decision":"deny"});
+            }
             write.write_all(format!("{steer}\n{barrier}\n").as_bytes()).await.unwrap();
             let read_reply = |line: &str| serde_json::from_str::<serde_json::Value>(line).unwrap();
             let deadline = std::time::Duration::from_secs(5);
@@ -1559,8 +1574,12 @@ mod tests {
             let reply = read_reply(&first);
             assert_eq!(reply["id"], 2, "{reply}");
             assert!(reply.get("error").is_none(), "{reply}");
-            if stop {
+            if control == method::CANCEL_TURN {
                 assert_eq!(reply["result"]["cancelled"], true);
+            }
+            if let Some(prompt_id) = prompt {
+                let decision = tokio::time::timeout(deadline, events.answer(prompt_id)).await.unwrap();
+                assert_eq!(decision, Some(Answer::Permission(runtime::message_stream::PermissionDecision::Deny)));
             }
             events.end_turn(turn, TurnOutcome::Completed, None);
             let next = events.begin_turn();
