@@ -16881,8 +16881,32 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn interrupted_cursor_and_enter_do_not_approve_the_next_tool() {
+        check_stopped_reply(b"\x1b", b"[1\r");
+        check_stopped_reply(b"\x1b[", b"1\r");
         check_stopped_reply(b"\x1b[4", b"1\r");
+        check_stopped_reply(b"\x1b[4", "1한".as_bytes());
         check_stopped_reply(b"\x1b[4;", b"1\r");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncated_csi_cannot_turn_denial_into_enter_on_the_default() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let mut ui = marks_turn();
+        let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_csi_trunc", "bash");
+        arrive(&mut ui, prompt);
+        let mut tty = crate::tui::input::TestTerminal::default();
+        dispatch_terminal(&mut ui, tty.read(b"\x1b[1"));
+        dispatch_terminal(&mut ui, tty.read(b"2"));
+        dispatch_terminal(&mut ui, tty.read(b"\r"));
+        assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
+        // A following Enter cannot confirm the cleared default either.
+        dispatch_terminal(&mut ui, tty.read(b"\r"));
+        assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
+        dispatch_terminal(&mut ui, tty.read(b"2"));
+        assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
     }
 
     #[cfg(unix)]
@@ -17041,11 +17065,12 @@ mod tests {
             });
             arrive(&mut ui, block);
             let mut tty = crate::tui::input::TestTerminal::default();
-            dispatch_terminal(&mut ui, tty.read(b"\x1b]11;rgb:abc"));
-            for byte in tail {
-                dispatch_terminal(&mut ui, tty.read(&[*byte]));
-                assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{tail:?}");
-            }
+            // Feed prefix and tail in one read so the test never races the
+            // real 150 ms REPLY_GAP clock under load.
+            let mut combined = b"\x1b]11;rgb:abc".to_vec();
+            combined.extend_from_slice(tail);
+            dispatch_terminal(&mut ui, tty.read(&combined));
+            assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{tail:?}");
             dispatch_terminal(&mut ui, tty.read(b"3"));
             assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
         }

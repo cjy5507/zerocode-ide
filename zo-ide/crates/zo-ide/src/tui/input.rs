@@ -1019,15 +1019,22 @@ mod tests {
             ("\x1b]11;rgb:abc", "3\r", false, KeyCode::Enter),
             ("\x1b]11;rgb:abc", "3\r", true, KeyCode::Char('3')),
             ("\x1b]11;rgb:0000/0000/abc", "13\x07", true, KeyCode::Char('1')),
+            ("\x1b[1", "3\r", false, KeyCode::Enter),
         ] {
             let pty = open_pty();
             let mut input = TrustInput::default();
-            input.0.feed(prefix.as_bytes(), false, &mut |_| panic!("early key")).unwrap();
-            if expire {
-                assert_eq!(input.0.expire(input.0.deadline().unwrap()), None);
-            }
             let mut master = std::fs::File::from(pty.master);
-            master.write_all(tail.as_bytes()).unwrap();
+            if expire {
+                input.0.feed(prefix.as_bytes(), false, &mut |_| panic!("early key")).unwrap();
+                assert_eq!(input.0.expire(input.0.deadline().unwrap()), None);
+                master.write_all(tail.as_bytes()).unwrap();
+            } else {
+                // Feed prefix and tail in one buffered PTY read so the test
+                // never races the real 150 ms REPLY_GAP clock under load.
+                let combined = format!("{prefix}{tail}");
+                master.write_all(combined.as_bytes()).unwrap();
+                wait_for_bytes(&pty.slave, combined.len());
+            }
             master.write_all(b"\x03").unwrap();
             let answer = input.read_trust_event(pty.slave.as_fd()).unwrap();
             assert_eq!(answer, InputEvent::ambiguous(Event::Key(expected.into())), "{prefix:?} {tail:?} {expire}");

@@ -297,13 +297,15 @@ impl Decoder {
             if self.pending.starts_with(b"\x1b]") && self.consume_palette_byte(byte, publish)? {
                 continue;
             }
-            // Digits that extend a stopped cursor coordinate are not a new
-            // selection, and the Enter interrupting it cannot accept a default.
-            if byte == b'\r' && self.protected.is_some_and(|start| start > 2)
-                && self.pending.starts_with(b"\x1b[")
-            {
+            // Digits extending an unfinished CSI are not a fresh selection, and
+            // the Enter interrupting it cannot accept a preselected default.
+            if byte == b'\r' && self.pending.starts_with(b"\x1b[") && !self.pending.starts_with(b"\x1b[M") {
+                let stopped = self.protected.is_some();
                 self.interrupted_colour = None;
                 self.reset();
+                if !stopped {
+                    publish(InputEvent::ambiguous(Event::Key(KeyCode::Enter.into())))?;
+                }
                 continue;
             }
             self.recover_interrupted_input(byte, publish)?;
@@ -355,7 +357,7 @@ impl Decoder {
             let stopped = self.protected.is_some();
             if let (Some(digit), Some(Event::Key(key))) = (self.awaiting_release, &event) {
                 if key.kind == KeyEventKind::Release && key.modifiers.is_empty() && key.code == KeyCode::Char(digit) {
-                    publish(InputEvent::fresh(Event::Key(raw_key(digit, false))))?;
+                    publish(InputEvent::ambiguous(Event::Key(raw_key(digit, false))))?;
                 }
             }
             self.reset();
@@ -409,7 +411,7 @@ impl Decoder {
                 self.awaiting_release = digit;
             } else if bare && byte != 3 {
                 if let Some(ch) = digit {
-                    publish(InputEvent::fresh(Event::Key(raw_key(ch, false))))?;
+                    publish(InputEvent::ambiguous(Event::Key(raw_key(ch, false))))?;
                 }
             }
         }
@@ -853,7 +855,14 @@ mod tests {
 
     #[test]
     fn stopped_csi_releases_new_digits_only_after_disambiguation() {
-        for (tail, expected) in [(";2R3", "3"), (";1:3u2", "2"), ("한", "1한")] {
+        for (tail, expected) in [
+            (";2R3", vec![InputEvent::fresh(Event::Key(KeyCode::Char('3').into()))]),
+            (";1:3u2", vec![InputEvent::fresh(Event::Key(KeyCode::Char('2').into()))]),
+            ("한", vec![
+                InputEvent::ambiguous(Event::Key(KeyCode::Char('1').into())),
+                InputEvent::fresh(Event::Key(KeyCode::Char('한').into())),
+            ]),
+        ] {
             let mut decoder = Decoder::default();
             decoder.feed(b"\x1b[4", false, &mut |_| panic!("early key")).unwrap();
             decoder.stop();
@@ -866,15 +875,15 @@ mod tests {
                 if let Some(at) = decoder.deadline() {
                     assert_eq!(decoder.expire(at), None);
                 }
-                decoder.feed(&[byte], false, &mut |event| { events.push(event.event); Ok(()) }).unwrap();
+                decoder.feed(&[byte], false, &mut |event| { events.push(event); Ok(()) }).unwrap();
             }
-            assert_eq!(events, decode_split(expected.as_bytes(), 0), "{tail:?}");
+            assert_eq!(events, expected, "{tail:?}");
         }
     }
 
     #[test]
     fn stopped_coordinate_cannot_submit_with_enter() {
-        for head in [b"\x1b[4".as_slice(), b"\x1b[4;"] {
+        for head in [b"\x1b[".as_slice(), b"\x1b[4", b"\x1b[4;"] {
             for tail in [b"1\r".as_slice(), b"\r", b"1;1R"] {
                 let mut decoder = Decoder::default();
                 decoder.feed(head, false, &mut |_| panic!("early key")).unwrap();
@@ -886,6 +895,19 @@ mod tests {
                 decoder.feed(b"2", false, &mut |event| { keys.push(event.event); Ok(()) }).unwrap();
                 assert_eq!(keys, [Event::Key(KeyCode::Char('2').into())]);
             }
+        }
+    }
+
+    #[test]
+    fn truncated_csi_enter_is_ambiguous_and_cannot_accept_a_default() {
+        for tail in [b"2\r".as_slice(), b"3\r", b"\r"] {
+            let mut decoder = Decoder::default();
+            let mut events = Vec::new();
+            decoder.feed(b"\x1b[1", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+            for &byte in tail {
+                decoder.feed(&[byte], false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+            }
+            assert_eq!(events, [InputEvent::ambiguous(Event::Key(KeyCode::Enter.into()))], "{tail:?}");
         }
     }
 
