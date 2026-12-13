@@ -4538,6 +4538,22 @@
         </div>
         <div class="agent-list" id="codex-account-list"></div>
         <p class="settings-hint" id="codex-account-note"></p>
+        <div class="settings-grid">
+          <label class="settings-field">
+            <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
+            <select class="settings-input" id="codex-autoswitch" data-person-only>
+              <option value="off" data-i18n="settings.accounts.autoSwitchOff">끔</option>
+              <option value="ask" data-i18n="settings.accounts.autoSwitchAsk">물어보기</option>
+              <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
+            </select>
+          </label>
+        </div>
+        <p class="settings-hint" data-i18n="settings.codexAccounts.autoSwitchHint">고른 계정의 사용량을 읽어 한도에 가까워지면 남은 몫이 가장 큰 관리 계정으로 바꿉니다. 바꾸면 쉬는 Codex 판은 바로, 일하는 판은 턴이 끝난 뒤 같은 대화로 새 계정에서 이어지고, 원장 워커는 제 로그인으로 계속합니다. 물어보기에서는 제안 줄의 확인을 누를 때만 바꿉니다.</p>
+        <p class="settings-hint account-switch-note" id="codex-switch-note" role="status" aria-live="polite" hidden>
+          <span id="codex-switch-said"></span>
+          <button class="btn" id="codex-switch-now" type="button" data-person-only data-i18n="settings.accounts.switchNow">지금 바꾸기</button>
+          <button class="btn" id="codex-switch-dismiss" type="button" data-i18n="settings.codexAccounts.dismissProposal">닫기</button>
+        </p>
 
         <!-- Antigravity (`agy`) uses a single machine-wide credential slot, so
              multi-profile switching vaults each profile's OAuth payload in the

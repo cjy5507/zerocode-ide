@@ -401,6 +401,11 @@ function applyAgentSettingsSnapshot(snapshot) {
     claudeAutoSwitchMode = snapshot.claude_autoswitch_mode ?? "ask";
     el("account-autoswitch").value = claudeAutoSwitchMode;
   }
+  if (hasSetting(snapshot, "codex_autoswitch_mode")) {
+    codexAutoSwitchMode = snapshot.codex_autoswitch_mode ?? "ask";
+    el("codex-autoswitch").value = codexAutoSwitchMode;
+    paintCodexSwitchNote();
+  }
   if (hasSetting(snapshot, "antigravity_usage_enabled")) {
     antigravityUsageEnabled = snapshot.antigravity_usage_enabled === true;
     const toggle = el("antigravity-usage-enabled");
@@ -6282,8 +6287,16 @@ function offerAccountSwitch() {
 function switchReasonWords(reason) {
   if (!reason) return "";
   if (reason === "walled") return t("settings.accounts.reasonWalled", "판이 사용 한도에 닿았습니다");
+  const windowName = reason.near_limit?.window;
+  const windowLabel = windowName === "session"
+    ? t("settings.accounts.gaugeSession", "세션")
+    : windowName === "weekly"
+      ? t("settings.accounts.gaugeWeekly", "주")
+      : windowName === "fable_weekly"
+        ? t("settings.accounts.gaugeFable", "Fable")
+        : (windowName ?? "");
   return t("settings.accounts.reasonNearLimit", "{{window}} {{used}}% 사용", {
-    window: reason.near_limit?.window ?? "",
+    window: windowLabel,
     used: reason.near_limit?.used_percent ?? "",
   });
 }
@@ -6648,17 +6661,131 @@ el("account-add").addEventListener("click", async () => {
  * and reads `~/.codex` live to say whose it is (:215812) — so it is drawn as a
  * row a person can pick, not as the absence of one. */
 let codexAccountReport = { accounts: [], can_add: false };
+let codexLoginRevision = 0;
 let addingCodexAccount = false;
+let codexAutoSwitchMode = "ask";
+let codexSwitchPlan = null;
+let codexSwitchPlanError = false;
+let codexPlanSeq = 0;
+let applyingCodexSwitch = false;
+let offeredCodexSwitchToken = null;
+let dismissedCodexSwitchToken = null;
 
-async function refreshCodexAccounts() {
+function codexShortId(id) {
+  return shortAccountId(id, (codexAccountReport.accounts ?? []).map((row) => row.id));
+}
+
+function codexAccountBadge(id) {
+  const row = (codexAccountReport.accounts ?? []).find((one) => one.id === id);
+  const short = codexShortId(id);
+  return [row?.workspace_label, short].filter(Boolean).join(" ") || short;
+}
+
+function codexSwitchPlanValid(plan) {
+  const decision = plan?.decision;
+  if (!plan || !decision || codexSwitchPlanError) return false;
+  if (plan.mode !== "ask" || codexAutoSwitchMode !== "ask" || decision.kind !== "switch") return false;
+  if (!plan.token || (plan.active ?? null) !== (codexAccountReport.active ?? null)) return false;
+  if (decision.from !== plan.active || !decision.to || decision.to === decision.from) return false;
+  const rows = codexAccountReport.accounts ?? [];
+  if (rows.length > 0) {
+    const target = rows.find((row) => row.id === decision.to);
+    if (!target || !target.signed_in || target.login_expired) return false;
+  }
+  const sourceFitness = (plan.fitness ?? []).find((row) => row.id === decision.from);
+  if (sourceFitness && ["stale", "unknown", "future_read"].includes(sourceFitness.unfit)) return false;
+  const targetFitness = (plan.fitness ?? []).find((row) => row.id === decision.to);
+  if (targetFitness?.unfit) return false;
+  return true;
+}
+
+function paintCodexSwitchNote() {
+  const note = el("codex-switch-note");
+  const said = el("codex-switch-said");
+  const nowBtn = el("codex-switch-now");
+  const dismissBtn = el("codex-switch-dismiss");
+  const plan = codexSwitchPlan;
+  const decision = plan?.decision ?? null;
+  const paint = (shown, offered, words = "") => {
+    if (note.hidden !== !shown) note.hidden = !shown;
+    if (!shown) {
+      offeredCodexSwitchToken = null;
+      return;
+    }
+    if (nowBtn.hidden !== !offered) nowBtn.hidden = !offered;
+    if (dismissBtn.hidden !== !offered) dismissBtn.hidden = !offered;
+    if (said.textContent !== words) said.textContent = words;
+    if (!offered) {
+      offeredCodexSwitchToken = null;
+      return;
+    }
+    offeredCodexSwitchToken = plan.token;
+    if (nowBtn.disabled !== applyingCodexSwitch) nowBtn.disabled = applyingCodexSwitch;
+    if (dismissBtn.disabled !== applyingCodexSwitch) dismissBtn.disabled = applyingCodexSwitch;
+  };
+  if (codexSwitchPlanError || !plan || !decision || plan.mode === "off" || codexAutoSwitchMode === "off") {
+    paint(false, false);
+    return;
+  }
+  if (decision.kind === "wait") {
+    paint(true, false, t("settings.accounts.switchWait", "리셋까지 {{minutes}}분 — 기다립니다", {
+      minutes: decision.minutes,
+    }));
+    return;
+  }
+  if (decision.why === "picked") {
+    paint(true, false, t("settings.accounts.switchPicked", "직접 고른 계정이라 한도에 닿을 때까지 자동으로 바꾸지 않습니다"));
+    return;
+  }
+  if (!codexSwitchPlanValid(plan) || plan.token === dismissedCodexSwitchToken) {
+    paint(false, false);
+    return;
+  }
+  paint(true, true, t("settings.accounts.switchAsk", "계정을 {{to}}(으)로 바꿀까요? {{why}}", {
+    to: codexAccountBadge(decision.to),
+    why: switchReasonWords(decision.reason),
+  }));
+}
+
+async function refreshCodexSwitchPlan() {
+  const seq = ++codexPlanSeq;
   try {
-    codexAccountReport = (await invoke("codex_account_list")) ?? { accounts: [], can_add: false };
+    const plan = await invoke("codex_account_switch_plan");
+    if (seq !== codexPlanSeq) return null;
+    codexSwitchPlan = plan ?? null;
+    codexSwitchPlanError = false;
   } catch (error) {
+    if (seq !== codexPlanSeq) return null;
+    codexSwitchPlan = null;
+    codexSwitchPlanError = true;
+    showError(String(error));
+  }
+  paintCodexSwitchNote();
+  return codexSwitchPlan;
+}
+
+async function refreshCodexAccounts({ verify = true } = {}) {
+  // Usage polls refresh the selection, but only the CLI knows which logins
+  // expired. Keep its verdicts and let a pending check finish across polls.
+  const revision = verify ? ++codexLoginRevision : codexLoginRevision;
+  try {
+    const report = (await invoke("codex_account_list")) ?? { accounts: [], can_add: false };
+    if (revision !== codexLoginRevision) return;
+    if (!verify) {
+      const expired = new Set((codexAccountReport.accounts ?? []).filter(row => row.login_expired).map(row => row.id));
+      for (const row of report.accounts ?? []) {
+        if (row.signed_in && expired.has(row.id)) row.login_expired = true;
+      }
+    }
+    codexAccountReport = report;
+  } catch (error) {
+    if (revision !== codexLoginRevision) return;
     showError(error);
     codexAccountReport = { accounts: [], can_add: false };
   }
   paintCodexAccounts();
-  if (codexAccountReport.accounts?.length) void verifyCodexAccounts();
+  await refreshCodexSwitchPlan();
+  if (verify && revision === codexLoginRevision && codexAccountReport.accounts?.length) void verifyCodexAccounts();
 }
 
 /* The truth about the TOKENS, asked of the CLI after the rows are on screen.
@@ -6666,18 +6793,17 @@ async function refreshCodexAccounts() {
  * same reason: the store only knows whether `auth.json` has something in it,
  * and a token that has died leaves that file exactly as it was — so a dead
  * account read as a healthy row with a workspace label on it. Rows repaint
- * only when the verdict changes something, and a report replaced while the ask
- * was in flight is left alone: the answer belongs to the rows it was asked
- * about. */
+ * only when the verdict changes something. A new check or login change
+ * supersedes the old answer, even if the same account id is still present. */
 async function verifyCodexAccounts() {
-  const asked = codexAccountReport;
+  const revision = codexLoginRevision;
   let verdicts;
   try {
     verdicts = (await invoke("verify_codex_accounts")) ?? [];
   } catch {
     return;
   }
-  if (codexAccountReport !== asked || verdicts.length === 0) return;
+  if (revision !== codexLoginRevision || verdicts.length === 0) return;
   const dead = new Map(verdicts);
   let moved = false;
   for (const row of codexAccountReport.accounts ?? []) {
@@ -6705,6 +6831,7 @@ function paintCodexAccounts() {
   ]);
   paintCodexAccountAdd();
   say(el("codex-account-note"), () => codexAccountNote(rows));
+  paintCodexSwitchNote();
 }
 
 function paintCodexAccountAdd() {
@@ -6764,9 +6891,58 @@ function codexSystemRow() {
  * verbs below all wait for the CLI's browser round trip before they answer, so
  * by the time this runs the new login is on disk. */
 function codexLoginMoved() {
+  codexLoginRevision += 1;
   paintCodexAccounts();
   void refreshCodexUsage(true);
   void refreshAgents();
+  if (!settingsView.hidden && settingsPane === "provider-accounts") {
+    if (codexAccountReport.accounts?.length) void verifyCodexAccounts();
+    void refreshCodexSwitchPlan();
+  }
+}
+
+async function applyCodexAccountSwitch(token, hand = handNow()) {
+  // A later plan can have the same token after cooldown. Only block overlapping presses.
+  if (!token || applyingCodexSwitch) return;
+  if (token !== codexSwitchPlan?.token) {
+    showError(t("settings.accounts.switchStale", "제안이 바뀌어 그 제안으로는 바꾸지 않았습니다 — 지금 제안을 확인하세요"));
+    await refreshCodexSwitchPlan();
+    return;
+  }
+  applyingCodexSwitch = true;
+  paintCodexSwitchNote();
+  let nextPlan;
+  try {
+    nextPlan = await invoke("apply_codex_account_switch", { token }, { hand });
+  } catch (error) {
+    showError(String(error));
+    applyingCodexSwitch = false;
+    paintCodexSwitchNote();
+    await refreshCodexAccounts();
+    return;
+  }
+  dismissedCodexSwitchToken = null;
+  if (nextPlan && typeof nextPlan === "object") {
+    codexPlanSeq += 1;
+    codexSwitchPlan = nextPlan;
+    codexSwitchPlanError = false;
+  }
+  try {
+    codexAccountReport = (await invoke("codex_account_list")) ?? codexAccountReport;
+  } catch (error) {
+    showError(String(error));
+  }
+  applyingCodexSwitch = false;
+  codexLoginMoved();
+  const targetId = nextPlan?.active ?? codexAccountReport.active;
+  if (targetId) {
+    toast(
+      t("settings.accounts.switched", "계정을 {{to}}(으)로 바꿨습니다", {
+        to: codexAccountBadge(targetId),
+      }),
+      "",
+    );
+  }
 }
 
 /* Log the machine's own login in again — the same road `reloginCodexAccount`
@@ -6964,6 +7140,29 @@ el("codex-account-add").addEventListener("click", async () => {
     addingCodexAccount = false;
   }
   codexLoginMoved();
+});
+
+el("codex-autoswitch").addEventListener("change", async (event) => {
+  const hand = handNow();
+  const resolvedHand = hand === "none" && event.isTrusted ? "person" : hand;
+  codexAutoSwitchMode = event.target.value;
+  dismissedCodexSwitchToken = null;
+  paintCodexSwitchNote();
+  const snapshot = await commitSetting("codex_autoswitch_mode", "set_codex_autoswitch_mode", {
+    mode: codexAutoSwitchMode,
+  }, { hand: resolvedHand });
+  if (snapshot && !settingsView.hidden && settingsPane === "provider-accounts") {
+    void refreshCodexSwitchPlan();
+  }
+});
+
+el("codex-switch-now").addEventListener("click", () =>
+  void applyCodexAccountSwitch(offeredCodexSwitchToken, handNow()));
+
+el("codex-switch-dismiss").addEventListener("click", () => {
+  if (!offeredCodexSwitchToken) return;
+  dismissedCodexSwitchToken = offeredCodexSwitchToken;
+  paintCodexSwitchNote();
 });
 
 /* ---- and Antigravity (`agy`): single machine-wide slot, native swap ----

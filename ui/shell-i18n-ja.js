@@ -2229,6 +2229,8 @@ registerI18nCatalog("ja", {
     "settings.codexAccounts.systemNone": "~/.codex にログインがありません",
     "settings.codexAccounts.signedOut": "ログインがありません — 削除して追加し直してください",
     "settings.codexAccounts.expired": "サインインの有効期限が切れました — 再度ログインしてください",
+    "settings.codexAccounts.autoSwitchHint": "選択中のアカウントの使用量を読み取り、上限に近づくと残りが最も多い管理アカウントへ切り替えます。切り替えると、待機中の Codex ペインはすぐに、作業中のペインはターンが終わってから、同じ会話のまま新しいアカウントで続き、台帳のワーカーは元のログインのまま続けます。確認するモードでは提案の確定を押したときだけ切り替えます。",
+    "settings.codexAccounts.dismissProposal": "閉じる",
     "settings.accounts.none": "追加されたアカウントはありません。今までのサインインがそのまま使われます。",
     "settings.accounts.noClaude": "claude が PATH に見つからないためアカウントを追加できません",
     "settings.antigravityAccounts.title": "Antigravity アカウント",

@@ -3226,6 +3226,20 @@ fn switch_codex_account(
     Ok(())
 }
 
+/// Point the shared Codex runtime home at `to` for a bot failover and drop the
+/// stale gauge cache without touching manual pick or autoswitch cooldown.
+/// Callers must already hold the Codex switch line.
+pub(super) fn select_codex_account_for_bot_under_line(
+    _codex_line: &std::sync::MutexGuard<'static, ()>,
+    config_root: &Path,
+    local_data_root: &Path,
+    to: &str,
+) -> Result<(), String> {
+    codex_accounts::select_account(config_root, local_data_root, Some(to))?;
+    clear_codex_usage_cache(local_data_root);
+    Ok(())
+}
+
 pub(super) fn evaluate_codex_autoswitch(
     config_root: &Path,
     local_data_root: &Path,
@@ -4173,5 +4187,102 @@ mod tests {
         assert_eq!(errs.len(), 1);
         assert_eq!(ok_plans[0].active.as_deref(), Some("c2"));
         assert!(errs[0].contains("변경"));
+    }
+
+    #[test]
+    fn bot_codex_failover_preserves_manual_pick_and_cooldown_and_invalidates_gauge() {
+        let config = tempfile::tempdir().expect("config dir");
+        let local = tempfile::tempdir().expect("local dir");
+        let now = 1_700_000_000_000;
+        seed_codex_accounts(
+            config.path(),
+            vec![
+                codex_account(local.path(), "c1", "first@example.com", "acct-1", true),
+                codex_account(local.path(), "c2", "second@example.com", "acct-2", true),
+                codex_account(local.path(), "c3", "third@example.com", "acct-3", false),
+            ],
+            Some("c1"),
+        );
+        codex_accounts::materialize(config.path(), local.path()).expect("materialize c1");
+
+        let pick = crate::account_switch::PersonPick {
+            account: "c1".to_string(),
+            at_ms: now - 5_000,
+        };
+        remember_codex_pick(local.path(), Some(&pick));
+        record_codex_last_switch(config.path(), now - 10_000, "c1".to_string());
+        std::fs::write(codex_usage_file(local.path()), "{}").expect("write stale gauge");
+
+        let assert_state = |expected_active: &str, expect_gauge_exists: bool| {
+            assert_eq!(
+                codex_accounts::read_store(config.path())
+                    .selection
+                    .active
+                    .as_deref(),
+                Some(expected_active)
+            );
+            assert_eq!(codex_usage_file(local.path()).exists(), expect_gauge_exists);
+            assert_eq!(codex_person_pick(local.path()).as_ref(), Some(&pick));
+            assert_eq!(
+                codex_last_switch(config.path()),
+                Some((now - 10_000, "c1".to_string()))
+            );
+        };
+
+        // Hold the real Codex switch line once across the bot failover mutations, then
+        // release it before calling `evaluate_codex_autoswitch`.
+        {
+            let codex_line = lock_codex_switch_line();
+
+            // Failure leaves the previous gauge, manual pick, cooldown, and selection intact.
+            let err = select_codex_account_for_bot_under_line(
+                &codex_line,
+                config.path(),
+                local.path(),
+                "c3",
+            )
+            .unwrap_err();
+            assert_ne!(err, "account_switch_in_flight");
+            assert_eq!(err, "계정의 자격 증명을 읽지 못했습니다");
+            assert_state("c1", true);
+            assert!(!codex_switch_failure_active(config.path(), "c3", now));
+
+            // Success moves to backup, clears the stale gauge, and preserves pick and cooldown.
+            select_codex_account_for_bot_under_line(&codex_line, config.path(), local.path(), "c2")
+                .expect("bot failover to c2");
+            assert_state("c2", false);
+            assert!(
+                compute_codex_plan(config.path(), local.path(), AutoSwitchMode::Auto, now)
+                    .picked_at_ms
+                    .is_none()
+            );
+
+            // Returning to the manual account invalidates the backup gauge and restores pick policy.
+            std::fs::write(codex_usage_file(local.path()), "{}").expect("write backup gauge");
+            select_codex_account_for_bot_under_line(&codex_line, config.path(), local.path(), "c1")
+                .expect("bot return to c1");
+            assert_state("c1", false);
+        }
+
+        let after_cooldown = now + CODEX_ACCOUNT_AUTOSWITCH.cooldown_ms;
+        land_codex_account_usage(
+            local.path(),
+            "c1",
+            &codex_snapshot("c1", 95, 20, after_cooldown),
+        );
+        land_codex_account_usage(
+            local.path(),
+            "c2",
+            &codex_snapshot("c2", 10, 10, after_cooldown),
+        );
+        let (plan, switched) = evaluate_codex_autoswitch(
+            config.path(),
+            local.path(),
+            AutoSwitchMode::Auto,
+            after_cooldown,
+        );
+        assert!(!switched);
+        assert_eq!(plan.picked_at_ms, Some(pick.at_ms));
+        assert_eq!(plan.decision, Decision::Stay { why: "picked" });
     }
 }
