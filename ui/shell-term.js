@@ -8078,7 +8078,8 @@ async function flushStageLayouts() {
   savingStageLayouts = true;
   try {
     for (;;) {
-      const next = [...pendingStageLayouts].find(([worktree]) => !stageLayoutTimers.has(worktree));
+      const next = [...pendingStageLayouts].find(([worktree]) =>
+        !stageLayoutTimers.has(worktree) && !pendingPaneVisits.has(worktree));
       if (!next) break;
       const [worktree, layout] = next;
       pendingStageLayouts.delete(worktree);
@@ -8095,6 +8096,16 @@ async function flushStageLayouts() {
 
 function persistStageLayouts({ deferred = false, worktree = activeWorktreePath } = {}) {
   if (restoringStage || restoringPanes || !worktree) return;
+  const visit = pendingPaneVisits.get(worktree);
+  if (visit) {
+    // This replaces the whole stage, even for a single keystroke or an ID
+    // assigned by a pane save. Rebuild it from the merged tabs at the end.
+    visit.stageSave = true;
+    for (const tab of tabs) {
+      if (tab.worktree === worktree && storedInStage(tab)) visit.seen.add(tab.id);
+    }
+    return;
+  }
   const inFront = worktree === activeWorktreePath;
   const tree = inFront ? stageTree() : stageTrees.get(worktree);
   if (!tree) return;
@@ -8164,7 +8175,7 @@ function persistStageLayouts({ deferred = false, worktree = activeWorktreePath }
 async function reopenStageTab(tab) {
   const opts = tab.preview ? { preview: true } : {};
   if (tab.kind === "file") {
-    return openFile(tab.path, { ...opts, allowMissing: typeof tab.draft === "string" });
+    return openFile(tab.path, { ...opts, prepareOnly: true, allowMissing: typeof tab.draft === "string" });
   }
   if (tab.kind === "image") return openImage(tab.path, opts);
   if (tab.kind === "mdview") return openMarkdownPreview(tab.path, opts);
@@ -8189,20 +8200,41 @@ async function reopenStageTab(tab) {
 }
 
 /* The documents this worktree had when it was last looked at, back in their
- * groups, under the same tree. Answers whether anything mounted. */
+ * groups, under the same tree. A failed or superseded read (null) is not
+ * an empty stage (false): the visit must not replace its recovery record. */
 async function restoreStageLayout(worktree) {
+  const visit = pendingPaneVisits.get(worktree);
+  const current = () => worktree === activeWorktreePath && pendingPaneVisits.get(worktree) === visit;
   const navigation = latestNavigation;
   const selected = activeTabId;
+  const keepFocus = () => visit?.preserveFocus || navigation !== latestNavigation || selected !== activeTabId;
   let record;
   try {
     record = await invoke("stage_layouts", { worktree });
   } catch {
+    return null;
+  }
+  if (!current()) return null;
+  if (!record || !Array.isArray(record.groups) || record.groups.length === 0) {
+    if (visit) visit.preserveFocus = keepFocus();
     return false;
   }
-  // Reopening a document selects it. A newer pick or a terminal opened while
-  // the stage was being read must keep the keyboard.
-  if (worktree !== activeWorktreePath || navigation !== latestNavigation || selected !== activeTabId) return false;
-  if (!record || !Array.isArray(record.groups) || record.groups.length === 0) return false;
+  // Read before touching the tree. A tab opened and closed during the read
+  // stays closed; a still-open copy owns any newer typing or save.
+  const files = new Map();
+  for (const group of record.groups) {
+    for (const tab of group.tabs ?? []) {
+      if (tab.kind !== "file" || files.has(tab.path)) continue;
+      const id = `file:${tab.path}`;
+      if (visit?.seen.has(id) || tabs.some((held) => held.id === id && held.worktree === worktree)) continue;
+      const file = await reopenStageTab(tab);
+      if (!current()) return null;
+      if (!file && typeof tab.draft === "string" && !visit?.seen.has(id)) return null;
+      files.set(tab.path, file);
+    }
+  }
+  const preserveFocus = keepFocus();
+  if (visit) visit.preserveFocus = preserveFocus;
   restoringStage = true;
   try {
     // Fresh group ids for the stored ordinals — except the first, which is
@@ -8221,11 +8253,27 @@ async function restoreStageLayout(worktree) {
       for (const seat of group.terms ?? []) seats.set(seat.id, { pane: ids[at], at: seat.at });
     }
     if (seats.size > 0) storedTermSeats.set(worktree, seats);
+    else storedTermSeats.delete(worktree);
     let focusTab = null;
     for (const [at, group] of record.groups.entries()) {
+      const docs = [];
       for (const tab of group.tabs ?? []) {
-        focusedPane = ids[at];
-        await reopenStageTab(tab);
+        if (tab.kind === "file") {
+          const id = `file:${tab.path}`;
+          const held = tabs.find((one) => one.id === id);
+          const file = files.get(tab.path);
+          if (file && !visit?.seen.has(id) && (!held || (held.worktree !== worktree && !isDirty(held)))) {
+            // A saved preview must not displace a newer preview.
+            if (tabs.some((one) => one.worktree === worktree && one.preview)) file.preview = false;
+            openTab({ ...file, pane: ids[at] }, { focus: false });
+          }
+        } else if (preserveFocus && !tab.path && tab.kind !== "changes") {
+          if (!visit?.seen.has(tab.kind)) openTab({ id: tab.kind, kind: tab.kind, pane: ids[at] }, { focus: false });
+        } else {
+          focusedPane = ids[at];
+          await reopenStageTab(tab);
+          if (!current()) return null;
+        }
         // The door may have REUSED a tab that already existed — the board
         // is one tab, and a file can be open under another worktree's
         // group — and a reused tab keeps the group it had. The record says
@@ -8236,14 +8284,15 @@ async function restoreStageLayout(worktree) {
             held.kind === tab.kind &&
             (tab.path === undefined || held.path === tab.path),
         );
+        docs.push(opened);
         if (opened) {
-          opened.pane = ids[at];
+          if (!visit?.seen.has(opened.id)) opened.pane = ids[at];
           if (tab.pinned) opened.pinned = true;
           // The unsaved typing comes back INTO the field it left. Dirty
           // follows from the comparison — and if the disk caught up with
           // the draft while the window was closed, the same comparison
           // makes it clean again, which is the honest answer.
-          if (typeof tab.draft === "string" && opened.kind === "file") {
+          if (typeof tab.draft === "string" && opened.kind === "file" && !isDirty(opened) && !opened.saved) {
             opened.draft = tab.draft;
             if (opened.gone || isDirty(opened)) opened.raw = true;
             opened.saved = false;
@@ -8254,11 +8303,17 @@ async function restoreStageLayout(worktree) {
       // indices name documents, and the door above just gave each one an
       // id. Restored per group so the first close after a restart already
       // knows where the eye had been.
-      const docs = paneTabs(ids[at]);
       const recent = (group.recent ?? [])
         .map((index) => docs[index]?.id)
         .filter((id) => id !== undefined);
-      if (recent.length > 0) groupRecents.set(ids[at], recent);
+      if (recent.length > 0) {
+        if (preserveFocus) {
+          for (const id of groupRecents.get(ids[at]) ?? []) {
+            if (!recent.includes(id)) recent.push(id);
+          }
+        }
+        groupRecents.set(ids[at], recent);
+      }
       // Which of the group's tabs had the eye, remembered for the group the
       // FOCUS comes back to — the single active-tab register is the
       // window's, so the other groups fall back to their last tab.
@@ -8266,8 +8321,14 @@ async function restoreStageLayout(worktree) {
         focusTab = docs[group.active] ?? docs[docs.length - 1] ?? null;
       }
     }
-    focusedPane = ids[record.focused] ?? ids[0];
-    if (focusTab) setActiveTab(focusTab.id);
+    if (!preserveFocus) {
+      focusedPane = ids[record.focused] ?? ids[0];
+      if (focusTab) setActiveTab(focusTab.id);
+    }
+    if (preserveFocus || !focusTab) {
+      renderTabs();
+      updateStage();
+    }
   } finally {
     restoringStage = false;
   }
@@ -8897,6 +8958,8 @@ async function wakeStoredTab(tab) {
   // stage. Waking from those repaints would spawn every tab in the set —
   // which is the eager open this slice exists to stop.
   if ((!tab.asleep && !tab.partialWake) || tab.wakeRefused || restoringPanes || !tabs.includes(tab)) return;
+  if (tab.waitForPick && tab.id !== activeTabId) return;
+  delete tab.waitForPick;
   const held = waking.get(tab.id);
   if (held) {
     await held;
@@ -9089,6 +9152,17 @@ async function restoreWorktreeLayouts(
   stored,
   { behind = false, inactive = false, road = behind ? "restore-behind" : "visit" } = {},
 ) {
+  // A split can put a sleeping tab on screen in another group. Repaint its
+  // real position, but leave waking it to a pick, not that group's repaint.
+  const seatInactive = (held) => {
+    for (const tab of held) if (tab.asleep) tab.waitForPick = true;
+    seatStoredTerms(worktree);
+    if (worktree === activeWorktreePath) {
+      renderTabs();
+      updateStage();
+    }
+    return held.length > 0;
+  };
   // Already on the strip — the boot put it there, and now somebody stepped
   // in. Reading the file again would open every tab a second time; what a
   // visit adds is the stage's seats, the eye, and the conversations that
@@ -9098,7 +9172,7 @@ async function restoreWorktreeLayouts(
     const owned = tabs.filter((tab) => tab.worktree === worktree && tab.kind === "term");
     if (inactive) {
       paneSetsBehind.delete(worktree);
-      return owned.length > 0;
+      return seatInactive(owned);
     }
     if (owned.length === 0) return false;
     // The tabs still asleep come back on this visit's road now.
@@ -9142,7 +9216,10 @@ async function restoreWorktreeLayouts(
   // Asked again after the read: somebody may have stepped into this workspace
   // while it was in flight, and then the set is the visit's to put back.
   if (behind && restoredWorkspaces.has(worktree)) return false;
-  if (records.length === 0) return false;
+  if (records.length === 0) {
+    if (inactive) return seatInactive([]);
+    return false;
+  }
   restoringPanes = true;
   let made = [];
   try {
@@ -9153,7 +9230,7 @@ async function restoreWorktreeLayouts(
   }
   // The person already picked a tab. Even an `awake` record must wait for
   // an explicit selection, unlike the boot's restore behind the front.
-  if (inactive) return true;
+  if (inactive) return seatInactive(made);
   const looked = records.findIndex((record) => record?.focused);
   // Behind the front: the eye is only remembered, for the visit and for the
   // saves before it, and only the conversations the exit found running wake.

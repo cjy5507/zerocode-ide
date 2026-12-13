@@ -267,13 +267,15 @@ async function exerciseEditedSplit() {
   return tab.id;
 }
 
-// The pane file replaces the entire list on every save. Hold one real visit
-// between the document and terminal restores, then click the document again.
+// Each save replaces a whole file. Interrupt each of the three reads in a
+// real visit and inspect what the two writers actually handed the backend.
 async function testInterruptedVisit(browser, origin, ok) {
-  for (const when of ["after read", "during read", "during stage", "leave", "return early", "empty"]) {
+  const splitCases = ["during stage", "during file", "during panes", "newer edit", "stage leave", "stage retry", "stage return early"];
+  for (const when of ["after read", "during read", ...splitCases, "leave", "return early", "empty"]) {
     const { page, faults } = await openWindowTestPage(browser, origin);
     try {
-      const pick = await page.evaluate(async (when) => {
+      const split = splitCases.includes(when);
+      const pick = await page.evaluate(async ({ when, split }) => {
         const A = activeWorktreePath;
         const B = `${A}/wt-b`;
         const records = when === "empty" ? [] : [1, 2].map((id) => ({
@@ -290,11 +292,40 @@ async function testInterruptedVisit(browser, origin, ok) {
           path, branch: path === A ? "a" : "b", active: path === activeWorktreePath, is_main: path === A,
         })) }];
         answer.set_active_worktree = ({ path }) => path === A ? "a" : "b";
-        answer.read_text_file = () => ({ text: "read me", version: 1 });
+        test.path = `${B}/readme.txt`;
+        test.original = "only the recovery record has this paragraph";
+        test.draft = test.original;
+        test.stageWrites = [];
+        editingPrefs.editor_auto_save = false;
+        answer.file_version = () => 1;
+        test.split = split;
+        test.stageReads = 0;
+        answer.read_text_file = async ({ path }) => {
+          if (["during file", "newer edit"].includes(when) && path === test.path && !test.release) await hold();
+          return { text: "read me", version: 1 };
+        };
+        test.stage = split ? {
+          root: { type: "split", direction: "horizontal", first: { type: "leaf" }, second: { type: "leaf" }, ratio: 0.6 },
+          groups: [
+            { tabs: [], terms: [{ id: 1, at: 0 }], active: 0 },
+            { tabs: [{ kind: "file", path: test.path, draft: test.draft }], terms: [{ id: 2, at: 0 }], active: 0 },
+          ],
+          focused: 1,
+        } : { root: { type: "leaf" }, groups: [{ tabs: [{ kind: "file", path: test.path }], active: 0 }], focused: 0 };
         answer.stage_layouts = async ({ worktree }) => {
           if (worktree !== B) return null;
-          if (when === "during stage" && !test.release) await hold();
-          return { root: { type: "leaf" }, groups: [{ tabs: [{ kind: "file", path: `${B}/readme.txt` }], active: 0 }], focused: 0 };
+          test.stageReads++;
+          const snapshot = structuredClone(test.stage);
+          if (when.includes("stage") && !test.release) {
+            await hold();
+            if (when === "stage retry") throw new Error("stage unavailable");
+          }
+          return snapshot;
+        };
+        answer.save_stage_layouts = ({ worktree, layout }) => {
+          if (worktree !== B) return;
+          test.stage = structuredClone(layout);
+          test.stageWrites.push(test.stage);
         };
         answer.pane_layouts = async ({ worktree }) => {
           if (worktree !== B) return [];
@@ -314,10 +345,20 @@ async function testInterruptedVisit(browser, origin, ok) {
         test.visit = activateWorktree(B);
         await pending;
         test.navigation = latestNavigation;
-        if (when === "during stage") await openTermTab({ door: "terminal" });
+        if (when === "newer edit") {
+          await openFile(test.path);
+          test.draft = "newer typing in the same file";
+          editorTyped(currentTab(), test.draft);
+        }
+        if (test.split) {
+          await openTermTab({ door: "terminal" });
+          test.picks = [];
+          test.activate = setActiveTab;
+          setActiveTab = (id) => { test.picks.push(id); test.activate(id); };
+        }
         return currentTab().id;
-      }, when);
-      if (when !== "empty" && when !== "during stage") await page.locator(`.tab[data-tab="${pick}"]`).click();
+      }, { when, split });
+      if (!split && when !== "empty") await page.locator(`.tab[data-tab="${pick}"]`).click();
       const seen = await page.evaluate(async (when) => {
         const test = window.__VISIT__;
         const { A, B, records } = test;
@@ -333,8 +374,27 @@ async function testInterruptedVisit(browser, origin, ok) {
         }
         const selected = activeTabId;
         const early = test.saves.length;
+        const stageEarly = test.stageWrites.length;
+        const retry = when.startsWith("stage ");
+        if (retry) {
+          setActiveTab = test.activate;
+          if (when !== "stage retry") await activateWorktree(A);
+          if (when === "stage return early") {
+            await activateWorktree(B);
+            const restored = tabs.find((tab) => tab.path === test.path);
+            test.draft = "typed on the return visit";
+            if (restored) editorTyped(restored, test.draft);
+          }
+        }
         test.release();
         await test.visit;
+        if (retry && when !== "stage return early") {
+          await paneSaveSettled(B);
+          test.quiet = !test.stageWrites.length && !test.saves.length &&
+            activeWorktreePath === (when === "stage retry" ? B : A);
+          if (when === "stage retry") await activateWorktree(A);
+          await activateWorktree(B);
+        }
         await storedWakesSettled(B);
         const kept = selected === activeTabId && activeWorktreePath === (when === "leave" ? A : B);
         if (when === "return early") {
@@ -360,6 +420,33 @@ async function testInterruptedVisit(browser, origin, ok) {
         const asleep = labels();
         const writes = structuredClone(saves);
         const safe = writes.every((write) => records.every((record) => write.includes(record.agents[0].id)));
+        let stage;
+        if (test.split) {
+          setActiveTab = test.activate;
+          const files = tabs.filter((tab) => tab.path === test.path);
+          const seated = stageGroups().map((group) => paneTabs(group).map((tab) => tab.storedId ?? tab.kind));
+          const saved = (layout) => layout?.root.ratio === 0.6 && layout.groups.length === 2 &&
+            layout.groups.flatMap((group) => group.tabs).some((tab) => tab.path === test.path &&
+              (tab.draft === test.draft || (when === "stage return early" && tab.draft === test.original))) &&
+            layout.groups[1].terms?.some(({ id, at }) => id === 2 && at === 0) &&
+            layout.groups[0].terms?.some(({ id, at }) => id === 1 && at === 0);
+          const named = test.stageWrites.at(-1);
+          const owns = keyboardTarget()?.term === 9931 && document.activeElement === keySink && focusedPane === tabOfTerm(9931).pane;
+          const later = `${B}/later.txt`;
+          await openFile(later);
+          const last = test.stageWrites.at(-1);
+          const pane = when === "during panes" ? 1 : 0;
+          const fresh = (layout) => layout?.groups[pane].terms?.some(({ id, at }) => id === 3 && at === seated[pane].indexOf(3));
+          stage = { stageEarly, picks: test.picks, owns, seated, reads: test.stageReads, quiet: test.quiet,
+            dirty: files.length === 1 && files[0].text === "read me" &&
+            files[0].draft === test.draft && isDirty(files[0]), named, last,
+            safe: test.stageWrites.every(saved) && fresh(named) && named.focused === pane && fresh(last) &&
+              last.groups[pane].tabs.some((tab) => tab.path === later) &&
+              last.groups.flatMap((group) => group.tabs).some((tab) => tab.draft === test.draft) };
+          if (files[0]) dropTab(files[0].id, { closed: true });
+          stage.closed = !test.stageWrites.at(-1)?.groups.some((group) => group.tabs.some((tab) => tab.path === test.path));
+          setActiveTab(selected);
+        }
         await activateWorktree(A);
         await activateWorktree(B);
         await storedWakesSettled(B);
@@ -371,7 +458,7 @@ async function testInterruptedVisit(browser, origin, ok) {
         const closed = test.file.map((tab) => tab.id);
         dropTab(tabOfTerm(9931).id, { closed: true });
         await paneSaveSettled(B);
-        return { picked, kept, early, complete, writes, safe, asleep, back, term, ids, closed, last: test.file.length,
+        return { stage, picked, kept, early, complete, writes, safe, asleep, back, term, ids, closed, last: test.file.length,
           shells: test.shells, resumes: test.resumes };
       }, when);
       if (when === "return early") {
@@ -387,11 +474,20 @@ async function testInterruptedVisit(browser, origin, ok) {
         continue;
       }
       const empty = when === "empty";
+      if (seen.stage) {
+        const stage = seen.stage;
+        const order = when === "newer edit" ? [[1, "file", 3], [2]] :
+          when === "during panes" ? [[1], [2, "file", 3]] : [[1, 3], [2, "file"]];
+        ok(`a terminal opened ${when} keeps the keyboard, the unsaved file and both groups in every stage save`,
+          seen.kept && !stage.stageEarly && stage.owns && !stage.picks.length && stage.dirty && stage.safe &&
+            stage.closed && stage.quiet !== false && stage.reads === (when.startsWith("stage ") ? 2 : 1) &&
+            JSON.stringify(stage.seated) === JSON.stringify(order), JSON.stringify(stage));
+      }
       const ids = empty ? "3" : "1,2,3";
       const labels = empty ? "" : "stored-1,stored-2";
       ok(empty ? "an empty first read allows a new terminal to be saved and the last tab to be closed" :
         `a terminal opened ${when} saves the whole set without waking or selecting a stored conversation`,
-        (empty || when === "during stage" || seen.picked) && seen.kept && !seen.early && seen.complete &&
+        (empty || seen.stage || seen.picked) && seen.kept && !seen.early && seen.complete &&
           seen.writes.length > 0 && seen.safe && seen.asleep.join() === labels &&
           seen.back.join() === labels && seen.ids.join() === ids && seen.term === 9931 && seen.shells === 1 &&
           !seen.resumes.length && seen.closed.join() === "3" && !seen.last && !faults.length,

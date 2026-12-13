@@ -1162,13 +1162,13 @@ el("nav-forward").addEventListener("click", () => walkNavHistory(1));
 
 async function openFile(path, opts = {}) {
   // What the sheet was opened for is on stage now, and a sheet over it would hide that it came (t-84803).
-  closeRailSheet("aside");
+  if (!opts.prepareOnly) closeRailSheet("aside");
   // Already open with edits in it: show that, do not re-read. The second
   // open would otherwise hand the tab the text on disk and the person's
   // typing would be gone, from a click that only meant "go there".
   const held = tabs.find((tab) => tab.id === `file:${path}`);
   if (isDirty(held)) {
-    setActiveTab(held.id);
+    if (!opts.prepareOnly) setActiveTab(held.id);
     return;
   }
   const mode = renderedAs(path);
@@ -1195,11 +1195,10 @@ async function openFile(path, opts = {}) {
   // Review notes are part of the first Markdown frame. Painting them a beat
   // later makes the document jump and briefly lies about the note count.
   if (mode === "markdown") await refreshDiffNotes();
-  markFirstRun("opened_file");
   // `draft` and `saved` are set rather than left off: re-opening a tab merges
   // onto the one that is there, and an old draft left behind would be shown
   // as edits to a file that has since been re-read.
-  openTab({
+  const file = {
     id: `file:${path}`,
     kind: "file",
     path,
@@ -1214,7 +1213,12 @@ async function openFile(path, opts = {}) {
     saved: false,
     mode,
     preview: Boolean(opts.preview),
-  });
+  };
+  // A restore checks its visit and merges the draft after the last read,
+  // before the editor can be mounted or take the keyboard.
+  if (opts.prepareOnly) return file;
+  markFirstRun("opened_file");
+  openTab(file);
   // A caller that named a line meant that line — a terminal printed
   // `src/foo.rs:42` and somebody clicked it. Asked for AFTER the tab exists,
   // because the editor is built from the tab and there is nothing to move

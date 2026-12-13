@@ -6043,41 +6043,50 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   // holds, and a second reading of the same file opens it a second time.
   restoredWorkspaces.add(worktree);
   const navigation = latestNavigation;
-  const visit = { save: pending?.save ?? false };
+  const visit = {
+    save: pending?.save ?? false,
+    stageSave: pendingStageLayouts.has(worktree) || (pending?.stageSave && owned.length > 0),
+    seen: new Set(),
+    preserveFocus: Boolean(pending && remembered && owned.some((tab) => tab.id === remembered)),
+  };
   pendingPaneVisits.set(worktree, visit);
 
   // Hide the previous workspace immediately. Its PTYs keep running in the
   // registry, but none may remain visible while the new cwd is being opened.
-  activeTabId = null;
-  focusedPane = stageGroups()[0];
-  updateStage();
-  renderTabs();
+  if (visit.preserveFocus) setActiveTab(remembered);
+  else {
+    activeTabId = null;
+    focusedPane = stageGroups()[0];
+    updateStage();
+    renderTabs();
+  }
   // What this worktree looked like when it was last looked at, before the
   // plain first terminal: the documents in their groups under their tree,
   // then the terminal tabs with fresh shells in them.
   const docsRestored = await restoreStageLayout(activeWorktreePath);
   markBootPhase("stage_restored");
   if (pendingPaneVisits.get(worktree) !== visit) return;
-  // A pick cancels taking focus, not the saved tabs. If the person left,
-  // defer the read to their return unless a new tab already needs a save.
-  const finishInterrupted = async (records) => {
-    if (pendingPaneVisits.get(worktree) !== visit) return;
-    const left = worktree !== activeWorktreePath;
-    if (left || !records) restoredWorkspaces.delete(worktree);
-    // A failed read is not an empty set. Keep writes pending for the retry.
-    if (!records) return;
-    pendingPaneVisits.delete(worktree);
-    if (left && !visit.save) return;
-    await restoreWorktreeLayouts(worktree, records, { inactive: true, road: "stage" });
-    if (visit.save) persistPaneLayouts(worktree);
-  };
-  if (worktree !== activeWorktreePath) {
-    await finishInterrupted(visit.save ? await storedPaneLayouts(worktree) : []);
+  // Neither file can replace the whole set on a failed or abandoned read.
+  // Keep both writes with the visit until a return can merge the live tabs.
+  if (docsRestored === null || worktree !== activeWorktreePath) {
+    restoredWorkspaces.delete(worktree);
     return;
   }
+  const selected = activeTabId;
+  const finishInterrupted = async (records) => {
+    await restoreWorktreeLayouts(worktree, records, { inactive: true, road: "stage" });
+    if (pendingPaneVisits.get(worktree) !== visit) return;
+    pendingPaneVisits.delete(worktree);
+    if (visit.save) persistPaneLayouts(worktree);
+    if (visit.stageSave) persistStageLayouts({ worktree });
+  };
   const visitInterrupted = () => {
     if (pendingPaneVisits.get(worktree) !== visit) return true;
-    if (!stored || navigation !== latestNavigation || worktree !== activeWorktreePath || visit.save) {
+    if (!stored || worktree !== activeWorktreePath) {
+      restoredWorkspaces.delete(worktree);
+      return true;
+    }
+    if (visit.preserveFocus || navigation !== latestNavigation || selected !== activeTabId || visit.save || visit.stageSave) {
       void finishInterrupted(stored).catch(showError);
       return true;
     }
