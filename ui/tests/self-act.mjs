@@ -405,10 +405,17 @@ export async function testSelfAct(browser, origin, ok) {
     await page.evaluate(() => {
       const T = window.__SELF_T__;
       T.hands = [];
+      T.shownCloseIds = [];
+      window.__ANSWER__.leave_shown = (args) => {
+        T.shownCloseIds.push(args?.closeId ?? null);
+        return true;
+      };
       const census = [];
       T.census = census;
       const said = (command) => (args, options) => {
-        T.hands.push([command, options?.headers?.["zerocode-hand"] ?? null]);
+        const hand = options?.headers?.["zerocode-hand"] ?? null;
+        T.hands.push([command, hand]);
+        if (command === "leave_now" && args?.road === "close") T.closeNow = { closeId: args.closeId, hand };
         if (command === "busy_census") return new Promise((done) => census.push(done));
         return command === "leave_now" || command === "leave_when_idle" ? null : true;
       };
@@ -501,13 +508,15 @@ export async function testSelfAct(browser, origin, ok) {
     // answers 「지금 종료」.
     await page.evaluate(() => {
       for (const handler of window.__LISTENERS__["exit:ask"] ?? []) {
-        handler({ payload: { road: "close", door: null, busy: { busy: true }, waitMin: null } });
+        handler({ payload: { closeId: 1, road: "close", door: null, busy: { busy: true }, waitMin: null } });
       }
     });
     await page.waitForSelector("#ask-no", { state: "visible" });
+    await page.waitForFunction(() => window.__SELF_T__.shownCloseIds.includes(1));
     await page.click("#ask-no");
     await settle();
     const closed = await take();
+    const [shownCloseIds, closeNow] = await page.evaluate(() => [window.__SELF_T__.shownCloseIds, window.__SELF_T__.closeNow]);
     // The person's Enter right after an agent's press, through the page's own
     // click(); and the same button pressed by the agent.
     await press("Flow elsewhere");
@@ -524,6 +533,8 @@ export async function testSelfAct(browser, origin, ok) {
     ok("a question the agent's flow opened stays the agent's when the person answers", hand(answered, "leave_now").join() === "agent", JSON.stringify(answered));
     ok("the person's 「제어권 가져오기」 right after an agent's press says person", hand(band, "computer_take_control").join() === "person", JSON.stringify(band));
     ok("the person's own restart door says person through its census", hand(own, "leave_now").join() === "person", JSON.stringify(own));
+    ok("leave_shown acknowledges the window's close ID once", shownCloseIds.length === 1 && shownCloseIds[0] === 1, JSON.stringify(shownCloseIds));
+    ok("leave_now carries the same close ID as person", closeNow?.closeId === 1 && closeNow.hand === "person", JSON.stringify(closeNow));
     ok("the person's answer to the window's close says person", hand(closed, "leave_now").join() === "person", JSON.stringify(closed));
     ok("the person's Enter that presses a button by click() says person", hand(entered, "computer_give_back").join() === "person", JSON.stringify(entered));
     ok("the same button the agent pressed says agent", hand(agentPressed, "computer_give_back").join() === "agent", JSON.stringify(agentPressed));
