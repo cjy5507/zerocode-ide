@@ -16430,6 +16430,10 @@ mod tests {
                     write_pty_batch(&pty.master, 1024, true);
                 } else if line == "leave-one-slot" {
                     write_pty_batch(&pty.master, 1279, false);
+                } else if line == "fill-ordinary-and-batch" {
+                    write_pty_batch(&pty.master, 1280, false);
+                } else if line == "send-separate-enter" {
+                    assert_eq!(nix::unistd::write(&pty.master, b"\r").unwrap(), 1);
                 } else if line == "continuous-input" {
                     write_pty_batch(&pty.master, 4096, true);
                 } else if line == "fill-last-slot" {
@@ -16554,6 +16558,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Enter));
         }
+        check_separate_enter_at_stop(inbox, request).await;
         // Without Stop even input larger than the entire reserve stays FIFO.
         request("continuous-input");
         for _ in 0..4096 {
@@ -16561,6 +16566,31 @@ mod tests {
         }
         assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Enter));
         assert!(!inbox.disconnected());
+    }
+
+    #[cfg(unix)]
+    async fn check_separate_enter_at_stop(inbox: &mut super::TerminalInbox, request: impl Fn(&str)) {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use futures_util::StreamExt as _;
+
+        request("fill-ordinary-and-batch");
+        while inbox.queued() < 1280 {
+            tokio::task::yield_now().await;
+        }
+        request("send-separate-enter");
+        // Observe the write on either side of the reader, not via a delay.
+        while inbox.queued() == 1280 && rustix::io::ioctl_fionread(std::io::stdin()).unwrap() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(inbox.stop_prefix(), 1281, "an Enter already waiting at Stop");
+        assert_eq!(inbox.stop_prefix(), 1281);
+        request("batch-stopped");
+        for _ in 0..1280 {
+            assert_eq!(inbox.next().await.unwrap().unwrap(), Event::Key(KeyEvent::from(KeyCode::Char('x'))));
+        }
+        let enter = Event::Key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(inbox.next().await.unwrap().unwrap(), enter);
+        assert_eq!(inbox.next().await.unwrap().unwrap(), enter);
     }
 
     #[tokio::test]
