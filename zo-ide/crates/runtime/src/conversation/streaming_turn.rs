@@ -1627,11 +1627,43 @@ where
                         .mark_steering_folded(len_before_fold, self.session.messages.len());
                 }
             }
+            // Reserve the WireModel render slot before absorbing reminders so
+            // dropping this future under render backpressure cannot leave an
+            // undispatched reminder persisted behind an unconsumed one-shot
+            // compaction notice.
+            let wire_model = self.wire_model().map(|(model, source)| WireModel {
+                model: model.to_string(),
+                source,
+            });
+            let wire_model_permit = if wire_model.is_some() {
+                let wire_abort = self.hook_abort_signal.clone();
+                until_answered_or_aborted(render_tx.reserve(), &wire_abort)
+                    .await
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
+                iterations,
+                "turn cancelled before provider request",
+            ) {
+                self.clear_empty_retry_reminder(empty_retries);
+                return Err(cancelled);
+            }
+            if render_tx.is_closed() {
+                self.clear_empty_retry_reminder(empty_retries);
+                return Err(self.cancel_streaming_turn(
+                    iterations,
+                    "render channel closed before request",
+                    rollback_boundary.rollback_index(),
+                ));
+            }
             let undispatched_from = self.session.messages.len();
             self.absorb_wire_reminders_into_session(&wire_reminders);
             let notice = self.window_notices.snapshot();
             let notice_text = notice.as_ref().map(|text| format!("[Window notice]\n{text}"));
             if let Err(error) = self.ensure_request_context_budget(notice_text.as_slice()) {
+                drop(wire_model_permit);
                 self.clear_empty_retry_reminder(empty_retries);
                 self.record_turn_failed(iterations, &error);
                 self.withdraw_undispatched_reminders_with_feedback(
@@ -1659,6 +1691,7 @@ where
                 iterations,
                 "turn cancelled before provider request",
             ) {
+                drop(wire_model_permit);
                 self.clear_empty_retry_reminder(empty_retries);
                 self.withdraw_undispatched_reminders_with_feedback(
                     undispatched_from,
@@ -1674,29 +1707,8 @@ where
             // swap (refusal fallback, quota fallback, a deep-gate leg) shows as
             // it happens instead of after the reply. Each swap's explanation is
             // already a `System` row above; this adds no transcript row.
-            if let Some(wire_model) = self.wire_model().map(|(model, source)| WireModel {
-                model: model.to_string(),
-                source,
-            }) {
-                let wire_abort = self.hook_abort_signal.clone();
-                let _ = until_answered_or_aborted(
-                    render_tx.send(RenderBlock::WireModel(wire_model)),
-                    &wire_abort,
-                )
-                .await;
-            }
-            if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
-                iterations,
-                "turn cancelled before provider request",
-            ) {
-                self.clear_empty_retry_reminder(empty_retries);
-                self.withdraw_undispatched_reminders_with_feedback(
-                    undispatched_from,
-                    &render_tx,
-                    &id_gen,
-                )
-                .await;
-                return Err(cancelled);
+            if let (Some(permit), Some(wire_model)) = (wire_model_permit, wire_model) {
+                permit.send(RenderBlock::WireModel(wire_model));
             }
             if render_tx.is_closed() {
                 self.clear_empty_retry_reminder(empty_retries);
