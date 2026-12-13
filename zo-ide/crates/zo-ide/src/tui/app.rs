@@ -730,6 +730,7 @@ struct Ui {
     /// Concrete effort resolved for the active wire request while a turn runs.
     active_effort: Option<api::EffortLevel>,
     parked: Option<Parked>,
+    turn_prompt_guard: TurnPromptGuard,
     /// Keys typed after a question moved to another of its call and before
     /// that one arrived (t-174220): they belong to it, not to the turn.
     moving_keys: Option<Vec<KeyEvent>>,
@@ -3554,6 +3555,7 @@ impl Ui {
                 KeyOutcome::Nothing
             }
             Event::Paste(text) => {
+                self.clear_cancelled_prompt_keys(false);
                 if self.parked.is_some() {
                     if self.parked_question().is_some()
                         && !self.composer.handle_paste_image_path(text)
@@ -3587,6 +3589,9 @@ impl Ui {
                 // at this keyboard, whatever the key does next.
                 tools::KeyboardPresence::process().note_input();
                 if self.swallow_late_osc_reply(key) {
+                    return KeyOutcome::Nothing;
+                }
+                if self.parked.is_none() && self.consume_cancelled_prompt_key(*key, false) {
                     return KeyOutcome::Nothing;
                 }
                 if self.session_opening.is_some() && (key.code == KeyCode::Esc || keymap::match_shortcut(key, false, false) == Some(Action::InterruptOrQuit)) {
@@ -5619,6 +5624,7 @@ impl Ui {
         if question && self.question_aside.is_none() && (!self.composer.is_empty() || self.composer.has_images()) {
             self.question_aside = Some(self.composer.take_draft());
         }
+        self.turn_prompt_guard = TurnPromptGuard::Active;
         self.parked = Some(Parked {
             prompt,
             screen,
@@ -5663,6 +5669,7 @@ impl Ui {
             }
             Event::Paste(_) if closing => false,
             Event::Paste(text) => {
+                self.clear_cancelled_prompt_keys(true);
                 if self.parked.is_some() {
                     if self.parked_question().is_some()
                         && !self.composer.handle_paste_image_path(text)
@@ -5785,6 +5792,9 @@ impl Ui {
         if self.swallow_late_osc_reply(key) {
             return true;
         }
+        if self.parked.is_none() && self.consume_cancelled_prompt_key(*key, true) {
+            return false;
+        }
         if self.parked.is_some() {
             self.parked_key(*key);
             return true;
@@ -5825,6 +5835,7 @@ impl Ui {
                 turn.on_interrupt_to_send();
                 return true;
             }
+            self.turn_prompt_guard = TurnPromptGuard::TurnCancelled;
             turn.on_cancel_turn();
             self.note(SystemLevel::Info, "interrupted");
             return true;
@@ -7234,6 +7245,7 @@ impl App {
                 route_fact: None,
                 active_effort: None,
                 parked: None,
+                turn_prompt_guard: TurnPromptGuard::Active,
                 moving_keys: None,
                 question_aside: None,
                 recent_models: Vec::new(),
@@ -9084,6 +9096,7 @@ impl App {
         ui.status = Some(status);
         ui.thinking_said.clear();
         ui.thinking_row = thinking::HeldRow::default();
+        ui.turn_prompt_guard = TurnPromptGuard::Active;
         ui.publish_working_activity(turn_scaffold.ide);
         ui.draw_with_queue(|| block_rx.len());
 
@@ -9283,6 +9296,9 @@ impl App {
         ui.retire_tool_cell();
         ui.retire_unseated_tools();
         ui.dismiss_parked_prompt(turn_scaffold.ide);
+        if matches!(ui.turn_prompt_guard, TurnPromptGuard::TurnCancelled) {
+            ui.turn_prompt_guard = TurnPromptGuard::Active;
+        }
         ui.moving_keys = None;
         ui.give_back_question_aside();
         let cancelled = verdict.cancelled;
@@ -9612,6 +9628,47 @@ impl Ui {
         }
     }
 
+    fn cancel_turn_prompts(&mut self, ide: Option<&events::EventsChannel>) {
+        let Some(parked) = self.parked.take() else {
+            self.turn_prompt_guard = TurnPromptGuard::TurnCancelled;
+            return;
+        };
+        let keys = CancelledPromptKeys::for_screen(&parked.screen);
+        let is_question = matches!(parked.screen, ParkedScreen::Question(_));
+        retire_prompt_on(ide, parked.prompt_id, ResolvedBy::Dismissed);
+        parked.prompt.dismiss();
+        if is_question {
+            self.composer.clear();
+            if let Some(aside) = self.question_aside.take() {
+                self.composer.restore_submission(aside);
+            }
+        }
+        self.turn_prompt_guard =
+            keys.map_or(TurnPromptGuard::TurnCancelled, TurnPromptGuard::PromptCancelled);
+    }
+
+    fn consume_cancelled_prompt_key(&mut self, key: KeyEvent, keep_turn_cancelled: bool) -> bool {
+        let TurnPromptGuard::PromptCancelled(keys) = self.turn_prompt_guard else {
+            return false;
+        };
+        self.turn_prompt_guard = if keep_turn_cancelled {
+            TurnPromptGuard::TurnCancelled
+        } else {
+            TurnPromptGuard::Active
+        };
+        keys.matches(key)
+    }
+
+    fn clear_cancelled_prompt_keys(&mut self, keep_turn_cancelled: bool) {
+        if matches!(self.turn_prompt_guard, TurnPromptGuard::PromptCancelled(_)) {
+            self.turn_prompt_guard = if keep_turn_cancelled {
+                TurnPromptGuard::TurnCancelled
+            } else {
+                TurnPromptGuard::Active
+            };
+        }
+    }
+
     fn dismiss_incoming_prompt(
         &mut self,
         block: RenderBlock,
@@ -9688,6 +9745,63 @@ impl TurnControl for TurnScaffold<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelledPromptKeys {
+    Confirm { enter: bool, max_digit: usize },
+}
+
+impl CancelledPromptKeys {
+    fn for_screen(screen: &ParkedScreen) -> Option<Self> {
+        let (enter, max_digit) = match screen {
+            ParkedScreen::Dialog(dialog) => (dialog.selected.is_some(), dialog.options.len()),
+            ParkedScreen::Question(question) if question.is_review() => (true, 2),
+            ParkedScreen::Question(question)
+                if question.is_freeform() || question.is_other_input() =>
+            {
+                (true, 0)
+            }
+            ParkedScreen::Question(question) => {
+                (true, question.other_index.unwrap_or(question.rows.len()))
+            }
+        };
+        (enter || max_digit > 0).then_some(Self::Confirm { enter, max_digit })
+    }
+
+    fn matches(self, key: KeyEvent) -> bool {
+        let modifiers = KeyModifiers::CONTROL
+            | KeyModifiers::ALT
+            | KeyModifiers::SUPER
+            | KeyModifiers::HYPER
+            | KeyModifiers::META;
+        if key.modifiers.intersects(modifiers) {
+            return false;
+        }
+        let Self::Confirm { enter, max_digit } = self;
+        match key.code {
+            KeyCode::Enter => enter,
+            KeyCode::Char(ch) if max_digit > 0 => ch
+                .to_digit(10)
+                .and_then(|digit| usize::try_from(digit).ok())
+                .is_some_and(|pick| (1..=max_digit).contains(&pick)),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TurnPromptGuard {
+    #[default]
+    Active,
+    TurnCancelled,
+    PromptCancelled(CancelledPromptKeys),
+}
+
+impl TurnPromptGuard {
+    const fn is_turn_cancelled(self) -> bool {
+        !matches!(self, Self::Active)
+    }
+}
+
 #[derive(Default)]
 struct TurnPriorityState {
     exit_after: bool,
@@ -9738,6 +9852,7 @@ where
         biased;
         result = turn => TurnPriorityEvent::TurnDone(Box::new(result)),
         () = termination, if !hard_closing => TurnPriorityEvent::Terminated,
+        command = events::next_stop_command(ide), if !hard_closing => TurnPriorityEvent::IdeCommand(command),
         // Keyboard input (`Esc`, steer typing) and IDE commands outrank
         // high-rate token deltas so rapid streaming never starves cancellation.
         event = events.next(), if !hard_closing => TurnPriorityEvent::TerminalEvent(event),
@@ -9771,7 +9886,7 @@ fn apply_turn_ide_command(
         _ if hard_closing => false,
         Command::CancelTurn { .. } => {
             // IDE 의 Stop — Esc 와 같은 길.
-            ui.dismiss_parked_prompt(ide);
+            ui.cancel_turn_prompts(ide);
             turn.on_cancel_turn();
             true
         }
@@ -9780,6 +9895,7 @@ fn apply_turn_ide_command(
         // kept for the closing document the teammate loop writes.
         Command::Close { reason } => {
             ui.dismiss_parked_prompt(ide);
+            ui.turn_prompt_guard = TurnPromptGuard::TurnCancelled;
             state.close_requested = Some(reason);
             turn.on_cancel_turn();
             true
@@ -9940,10 +10056,10 @@ fn process_turn_block_batch(
             active_text_id = None;
         }
         ui.observe(&block, ctx.session_id, ctx.last_assistant);
-        let published = publish(&block);
-        let dismiss_late_prompt = !ctx.autonomous_writes && (ui.exit.is_some() || ctx.closing);
+        let dismiss_late_prompt = !ctx.autonomous_writes
+            && (ui.exit.is_some() || ctx.closing || ui.turn_prompt_guard.is_turn_cancelled());
         let block = if dismiss_late_prompt {
-            let Some(block) = ui.dismiss_incoming_prompt(block, published) else {
+            let Some(block) = ui.dismiss_incoming_prompt(block, None) else {
                 urgent = true;
                 break;
             };
@@ -9951,6 +10067,7 @@ fn process_turn_block_batch(
         } else {
             block
         };
+        let published = publish(&block);
         if let RenderBlock::TextDelta { id, text, done: false } = block {
             if matches_open_text {
                 ui.block_deferred_text_delta(id.0, &text);
@@ -10321,6 +10438,7 @@ fn test_ui() -> Ui {
         route_fact: None,
         active_effort: None,
         parked: None,
+        turn_prompt_guard: TurnPromptGuard::Active,
         moving_keys: None,
         question_aside: None,
         overlay: None,

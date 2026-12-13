@@ -308,12 +308,88 @@ struct TurnPromptPolicy {
     permission_mode: core_types::PermissionMode,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TurnCancelState {
+    #[default]
+    Active,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CancelledPrompt {
+    Permission {
+        keys: Vec<char>,
+        person_only: bool,
+    },
+    Question {
+        options_len: usize,
+        multi_select: bool,
+    },
+}
+
+impl CancelledPrompt {
+    fn from_pending(prompt: &PendingPrompt) -> Self {
+        match prompt {
+            PendingPrompt::Permission(prompt) => Self::Permission {
+                keys: prompt
+                    .choices
+                    .iter()
+                    .map(|choice| choice.key.to_ascii_lowercase())
+                    .collect(),
+                person_only: prompt.person_only,
+            },
+            PendingPrompt::Question(prompt) => Self::Question {
+                options_len: prompt.options.len(),
+                multi_select: prompt.multi_select,
+            },
+        }
+    }
+
+    fn matches(&self, line: &str) -> bool {
+        let trimmed = line.trim();
+        match self {
+            Self::Permission { keys, person_only } => {
+                if trimmed.is_empty() {
+                    return !person_only;
+                }
+                let mut chars = trimmed.chars();
+                let Some(key) = chars.next().map(|ch| ch.to_ascii_lowercase()) else {
+                    return false;
+                };
+                chars.next().is_none() && keys.contains(&key)
+            }
+            Self::Question {
+                options_len,
+                multi_select,
+            } => {
+                if trimmed.is_empty() {
+                    return false;
+                }
+                let picks: Option<Vec<usize>> = trimmed
+                    .split(',')
+                    .map(|part| part.trim().parse::<usize>().ok())
+                    .collect();
+                picks.is_none_or(|picks| {
+                    let valid = !picks.is_empty()
+                        && picks.iter().all(|pick| {
+                            pick.checked_sub(1)
+                                .is_some_and(|index| index < *options_len)
+                        });
+                    valid && (*multi_select || picks.len() == 1)
+                })
+            }
+        }
+    }
+}
+
 struct TurnLoopState {
     pending: Option<PendingPrompt>,
     pending_id: Option<u64>,
     pending_interactive_tty: bool,
     exit_after: bool,
     input_open: bool,
+    cancel_state: TurnCancelState,
+    stale_prompt: Option<CancelledPrompt>,
 }
 
 impl TurnLoopState {
@@ -324,6 +400,8 @@ impl TurnLoopState {
             pending_interactive_tty: false,
             exit_after: false,
             input_open: true,
+            cancel_state: TurnCancelState::Active,
+            stale_prompt: None,
         }
     }
 
@@ -341,6 +419,10 @@ impl TurnLoopState {
         self.input_open && self.pending.is_some() && self.pending_interactive_tty
     }
 
+    fn is_cancelled(&self) -> bool {
+        self.cancel_state == TurnCancelState::Cancelled
+    }
+
     fn clear_pending_if_settled(&mut self) {
         if self.pending.is_none() {
             self.pending_interactive_tty = false;
@@ -355,6 +437,41 @@ impl TurnLoopState {
         if let Some(prompt) = self.pending.take() {
             prompt.dismiss();
         }
+    }
+
+    fn dismiss_pending_for_cancel(
+        &mut self,
+        capture_stale: bool,
+        retire: impl FnOnce(Option<u64>, ResolvedBy),
+    ) {
+        let stale = if capture_stale && self.prioritize_tty_input() {
+            self.pending.as_ref().map(CancelledPrompt::from_pending)
+        } else {
+            None
+        };
+        self.dismiss_pending(retire);
+        if stale.is_some() {
+            self.stale_prompt = stale;
+        }
+    }
+}
+
+fn consume_stale_prompt_input(
+    event: Option<InputEvent>,
+    stale_prompt: &mut Option<CancelledPrompt>,
+) -> Option<Option<InputEvent>> {
+    let Some(stale) = stale_prompt.take() else {
+        return Some(event);
+    };
+    match event {
+        Some(InputEvent::Submit {
+            text,
+            continue_reading,
+        }) if stale.matches(&text) => {
+            allow_continue(continue_reading);
+            None
+        }
+        other => Some(other),
     }
 }
 
@@ -561,6 +678,7 @@ async fn run_frontend(
         CancelPolicy::InteractivePlain
     };
     let mut last_turn_cancelled = false;
+    let mut stale_prompt: Option<CancelledPrompt> = None;
 
     // 첫 idle 표시 전에 지속 수신기를 등록해 유휴 Ctrl-C 가 기본 시그널로
     // 프로세스를 죽이거나 유실되지 않게 한다.
@@ -599,11 +717,12 @@ async fn run_frontend(
                 note(&mut renderer, "Ctrl-C 한 번 더 누르면 종료합니다 (또는 /exit)");
                 renderer.idle_marker();
             }
-            IdleEvent::Input(event) => match event {
-                Some(InputEvent::Submit {
+            IdleEvent::Input(event) => match consume_stale_prompt_input(event, &mut stale_prompt) {
+                None => renderer.idle_marker(),
+                Some(Some(InputEvent::Submit {
                     text: line,
                     continue_reading,
-                }) => {
+                })) => {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         allow_continue(continue_reading);
@@ -649,6 +768,7 @@ async fn run_frontend(
                                 if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
                                     break reason;
                                 }
+                                stale_prompt = completion.stale_prompt;
                             }
                             SlashOutcome::Compact(focus) => {
                                 allow_continue(continue_reading);
@@ -662,6 +782,7 @@ async fn run_frontend(
                         if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
                             break reason;
                         }
+                        stale_prompt = completion.stale_prompt;
                     }
                     if drive_autonomy(
                         &mut session,
@@ -682,7 +803,7 @@ async fn run_frontend(
                     // 턴이든 슬래시든 여기가 유휴 복귀 지점이다.
                     renderer.idle_marker();
                 }
-                Some(InputEvent::Eof) | None => {
+                Some(Some(InputEvent::Eof) | None) => {
                     input_open = false;
                     if headless_loop.as_ref().and_then(HeadlessLoopRun::id).is_none() {
                         if headless_loop.is_some() {
@@ -732,6 +853,7 @@ async fn run_frontend(
                     if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
                         break reason;
                     }
+                    stale_prompt = completion.stale_prompt;
                     if drive_autonomy(
                         &mut session,
                         &mut renderer,
@@ -756,6 +878,7 @@ async fn run_frontend(
                     if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
                         break reason;
                     }
+                    stale_prompt = completion.stale_prompt;
                     if drive_autonomy(
                         &mut session,
                         &mut renderer,
@@ -1247,6 +1370,7 @@ enum TurnExit {
 struct TurnCompletion {
     exit: TurnExit,
     outcome: TurnOutcome,
+    stale_prompt: Option<CancelledPrompt>,
 }
 
 fn allow_continue(continue_reading: Option<ContinueReading>) {
@@ -1337,9 +1461,10 @@ where
             result = turn => TurnEvent::TurnDone(Box::new(result)),
             () = ctrl_c => TurnEvent::Interrupt,
             Some(block) = block_rx.recv() => TurnEvent::Block(block),
-            command = events::next_command(ide) => TurnEvent::IdeCommand(command),
+            command = events::next_stop_command(ide) => TurnEvent::IdeCommand(command),
             event = input_rx.recv() => TurnEvent::Input(event),
             Some(answer) = events::wait_answer(ide, waiting) => TurnEvent::IdeAnswer(answer),
+            command = events::next_command(ide) => TurnEvent::IdeCommand(command),
         }
     } else {
         tokio::select! {
@@ -1438,6 +1563,9 @@ fn handle_turn_input_event<W: Write, H: TurnLoopHooks>(
     renderer: &mut Renderer<W>,
     hooks: &mut H,
 ) {
+    let Some(event) = consume_stale_prompt_input(event, &mut state.stale_prompt) else {
+        return;
+    };
     match event {
         Some(InputEvent::Submit {
             text: line,
@@ -1519,12 +1647,17 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
 ) -> Option<PromptKind> {
     let is_permission = matches!(&block, RenderBlock::PermissionPrompt(_));
     let is_question = matches!(&block, RenderBlock::UserQuestionPrompt(_));
-    if !policy.unattended && (is_permission || is_question) {
+    if !policy.unattended && !state.is_cancelled() && (is_permission || is_question) {
         drain_ready_input_before_prompt(input_rx, state, policy, renderer, hooks);
     }
     hooks.observe_block(&block);
     let published = hooks.publish_block(&block);
     let prompt = renderer.push(block)?;
+    if state.is_cancelled() && (is_permission || is_question) {
+        hooks.retire_prompt(published, ResolvedBy::Dismissed);
+        prompt.dismiss();
+        return None;
+    }
     if policy.autonomous && (is_permission || is_question) {
         prompt.dismiss();
         hooks.retire_prompt(published, ResolvedBy::Dismissed);
@@ -1552,11 +1685,19 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
         |id, by| hooks.retire_prompt(id, by),
     );
     state.pending_interactive_tty = state.pending.is_some() && !policy.unattended;
+    if state.pending.is_some() {
+        state.stale_prompt = None;
+    }
     None
 }
 
-fn handle_turn_cancel<H: TurnLoopHooks>(state: &mut TurnLoopState, hooks: &mut H) {
-    state.dismiss_pending(|id, by| hooks.retire_prompt(id, by));
+fn handle_turn_cancel<H: TurnLoopHooks>(
+    state: &mut TurnLoopState,
+    input_ready: bool,
+    hooks: &mut H,
+) {
+    state.cancel_state = TurnCancelState::Cancelled;
+    state.dismiss_pending_for_cancel(input_ready, |id, by| hooks.retire_prompt(id, by));
     hooks.cancel_turn();
 }
 
@@ -1592,15 +1733,18 @@ fn handle_turn_ide_answer<W: Write, H: TurnLoopHooks>(
 fn handle_turn_ide_command<W: Write, H: TurnLoopHooks>(
     command: Command,
     state: &mut TurnLoopState,
+    input_ready: bool,
     renderer: &mut Renderer<W>,
     hooks: &mut H,
 ) {
     match command {
+        Command::Close { reason }
+            if crate::teammate::close_reason_from(&reason).is_release() => {}
         // A `Close` is a stop here: the plain front-end is never a
         // teammate pane (a teammate is interactive by construction),
         // so the server refuses the method before it could arrive.
         Command::CancelTurn { .. } | Command::Close { .. } => {
-            handle_turn_cancel(state, hooks);
+            handle_turn_cancel(state, input_ready, hooks);
         }
         // The window's notice goes into the running turn as a steer
         // does, and is reclaimed back onto the channel if the turn ends
@@ -1704,7 +1848,7 @@ async fn run_one_turn<W: Write>(
                     tool_names: &mut tool_names,
                     last_assistant: &mut last_assistant,
                 };
-                handle_turn_cancel(&mut state, &mut hooks);
+                handle_turn_cancel(&mut state, !input_rx.is_empty(), &mut hooks);
             }
             TurnEvent::Block(block) => {
                 let mut hooks = LiveTurnHooks {
@@ -1748,7 +1892,7 @@ async fn run_one_turn<W: Write>(
                     tool_names: &mut tool_names,
                     last_assistant: &mut last_assistant,
                 };
-                handle_turn_ide_command(command, &mut state, renderer, &mut hooks);
+                handle_turn_ide_command(command, &mut state, !input_rx.is_empty(), renderer, &mut hooks);
             }
             TurnEvent::Input(event) => {
                 let mut hooks = LiveTurnHooks {
@@ -1821,6 +1965,9 @@ async fn run_one_turn<W: Write>(
         TurnExit::Continue
     };
     let (summary, error) = TurnAborted::into_parts(outcome);
+    let stale_prompt = (!input_rx.is_empty())
+        .then(|| state.stale_prompt.take())
+        .flatten();
     TurnCompletion {
         exit,
         outcome: TurnOutcome {
@@ -1830,6 +1977,7 @@ async fn run_one_turn<W: Write>(
             question_blocked,
             cancelled: verdict.cancelled,
         },
+        stale_prompt,
     }
 }
 
@@ -2084,6 +2232,8 @@ async fn run_compaction<W: Write>(
                     let _ = renderer.push(block);
                 }
                 command = events::next_command(turn_scaffold.ide) => match command {
+                    Command::Close { reason }
+                        if crate::teammate::close_reason_from(&reason).is_release() => {}
                     Command::CancelTurn { .. } | Command::Close { .. } => turn_scaffold.cancel_turn(),
                     // Both steer drafts and window notices wait for the next turn (t-75726).
                     Command::Steer { text } | Command::Notice { text } => {
@@ -2762,6 +2912,7 @@ mod tests {
                 cancelled,
                 ..Default::default()
             },
+            stale_prompt: None,
         };
         let mut last_cancelled = false;
         assert_eq!(
@@ -4167,7 +4318,7 @@ mod tests {
         .await
         {
             super::TurnEvent::Interrupt => {
-                super::handle_turn_cancel(state, hooks);
+                super::handle_turn_cancel(state, !input_rx.is_empty(), hooks);
                 ObservedStep::Interrupt
             }
             super::TurnEvent::Block(block) => {
@@ -4186,7 +4337,7 @@ mod tests {
                 ObservedStep::IdeAnswer
             }
             super::TurnEvent::IdeCommand(command) => {
-                super::handle_turn_ide_command(command, state, renderer, hooks);
+                super::handle_turn_ide_command(command, state, !input_rx.is_empty(), renderer, hooks);
                 ObservedStep::IdeCommand
             }
             super::TurnEvent::TurnDone(_) => unreachable!("pending turn never resolves"),
