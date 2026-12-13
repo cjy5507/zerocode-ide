@@ -5090,8 +5090,6 @@ impl Ui {
     }
 
     fn answer_dialog(&mut self, ide: Option<&events::EventsChannel>) {
-        use futures_util::FutureExt as _;
-
         let chosen = match self.parked.as_ref().map(|parked| &parked.screen) {
             Some(ParkedScreen::Dialog(dialog)) => dialog.selected,
             Some(ParkedScreen::Question(_)) => Some(0),
@@ -5104,22 +5102,19 @@ impl Ui {
         let Some(parked) = self.parked.take() else {
             return;
         };
-        // Read the registered answer only after consuming the confirming key.
-        // An IDE allow never overrides a pane denial. Keep the exact denial
-        // (including DenyAlways) and never wait for an answer from the IDE.
+        // Consume the key before retiring the prompt. No denial can be
+        // accepted between the decision and closing the matching slot.
         if let (PendingPrompt::Permission(_), Some(channel), Some(id)) =
             (&parked.prompt, ide, parked.prompt_id)
         {
-            if let Some(denial @ (PermissionDecision::Deny | PermissionDecision::DenyAlways)) =
-                channel.permission_decision(id).now_or_never().flatten()
-            {
-                retire_prompt_on(ide, parked.prompt_id, ResolvedBy::Ide);
+            if let Some(denial) = channel.retire_pane_prompt(id) {
                 let _ = events::resolve_pending(parked.prompt, &events::Answer::Permission(denial));
                 self.note(SystemLevel::Info, "answered in the IDE");
                 return;
             }
+        } else {
+            retire_prompt_on(ide, parked.prompt_id, ResolvedBy::Pane);
         }
-        retire_prompt_on(ide, parked.prompt_id, ResolvedBy::Pane);
         let label = match &parked.screen {
             ParkedScreen::Dialog(dialog) => dialog.options.get(selected).cloned().unwrap_or_default(),
             ParkedScreen::Question(_) => String::new(),
