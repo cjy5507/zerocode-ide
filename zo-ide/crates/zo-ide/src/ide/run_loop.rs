@@ -1480,9 +1480,7 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
     }
     hooks.observe_block(&block);
     let published = hooks.publish_block(&block);
-    let Some(prompt) = renderer.push(block) else {
-        return None;
-    };
+    let prompt = renderer.push(block)?;
     if policy.autonomous && (is_permission || is_question) {
         prompt.dismiss();
         hooks.retire_prompt(published, ResolvedBy::Dismissed);
