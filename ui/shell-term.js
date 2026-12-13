@@ -8134,6 +8134,11 @@ function persistStageLayouts({ deferred = false, worktree = activeWorktreePath }
       tabs: docs.map((tab) => ({
         kind: tab.kind,
         ...(tab.path && { path: tab.path }),
+        ...(tab.kind === "changes" && {
+          source: tab.source,
+          ...(tab.source === "worktree" && tab.area && { area: tab.area }),
+          ...(tab.source === "commit" && { commit: tab.commit, subject: tab.subject }),
+        }),
         ...(tab.preview && { preview: true }),
         ...(tab.pinned && { pinned: true }),
         // The unsaved typing rides the record the way Orca's

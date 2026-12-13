@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { openWindowTestPage } from "./window-boot.mjs";
 
 /* The zo panes a restart brings back (t-12063).
@@ -635,6 +636,79 @@ async function testLateViewers(browser, origin, ok) {
   }
 }
 
+async function testComparisonRoundTrip(browser, origin, ok) {
+  const commit = "abc2345";
+  const subject = "one commit";
+  let saved;
+  for (const restore of [false, true]) {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    try {
+      await page.evaluate(async ({ restore, saved, commit, subject }) => {
+        const answer = window.__ANSWER__;
+        const test = window.__COMPARISONS__ = { reads: [] };
+        answer.scm_status = () => ({ changed: [
+          { path: "edit", changed: true, code: " M" }, { path: "stage", staged: true, code: "A " }, { path: "new", code: "??" },
+        ] });
+        answer.file_diff = () => ({ lines: [] });
+        answer.worktree_committed_diff = () => ({ base_ref: "main", sections: [{ path: "branch", lines: [] }] });
+        answer.commit_files = ({ id }) => {
+          test.reads.push(id);
+          return { entries: [{ path: "history", status: "M" }] };
+        };
+        answer.commit_file_diff = ({ id, path }) => {
+          test.reads.push(`${id}:${path}`);
+          return { lines: [] };
+        };
+        if (restore) {
+          answer.stage_layouts = ({ worktree }) => worktree === saved.worktree ? saved.layout : null;
+          await restoreStageLayout(activeWorktreePath);
+          return;
+        }
+        answer.save_stage_layouts = (args) => {
+          if (args.worktree === activeWorktreePath) test.last = structuredClone(args);
+        };
+        await openChangesArea();
+        await openChangesArea("changed");
+        await openChangesArea("staged");
+        const staged = currentTab();
+        await openChangesArea("untracked");
+        await openCommitChanges(commit, subject);
+        const selected = currentTab();
+        await openCommittedChanges();
+        setActiveTab(selected.id);
+        pinTab(staged);
+        await flushStageLayouts();
+      }, { restore, saved, commit, subject });
+      await page.waitForFunction(() => !savingStageLayouts && !pendingStageLayouts.has(activeWorktreePath) &&
+        [...changesLoads.values()].every((load) => !load.busy && !load.queue.length));
+      if (!restore) {
+        saved = await page.evaluate(() => __COMPARISONS__.last);
+        const group = saved?.layout?.groups[saved.layout.focused];
+        const records = group?.tabs.filter((tab) => tab.kind === "changes");
+        ok("the last stage save keeps only Git targets, selection and pin, not diff contents",
+          !faults.length && group?.tabs[group.active]?.commit === commit && isDeepStrictEqual(records, [
+            { kind: "changes", source: "worktree", area: "staged", pinned: true },
+            { kind: "changes", source: "worktree" }, { kind: "changes", source: "worktree", area: "changed" },
+            { kind: "changes", source: "worktree", area: "untracked" },
+            { kind: "changes", source: "commit", commit, subject }, { kind: "changes", source: "committed" },
+          ]), JSON.stringify({ records, active: group?.active, faults }));
+        continue;
+      }
+      const seen = await page.evaluate(() => {
+        const views = tabs.filter((tab) => tab.kind === "changes");
+        return { reads: __COMPARISONS__.reads, selected: views.indexOf(currentTab()), subject: currentTab()?.subject,
+          views: views.map((tab) => [tab.area ?? tab.source, !!tab.pinned, tab.sections.map((section) => section.path)]) };
+      });
+      ok("a fresh window restores the six comparisons in order and re-reads the selected commit's files and diffs",
+        !faults.length && seen.selected === 4 && seen.subject === subject && isDeepStrictEqual(seen.reads, [commit, `${commit}:history`]) &&
+        isDeepStrictEqual(seen.views, [
+          ["staged", true, ["stage"]], ["worktree", false, ["edit", "stage", "new"]], ["changed", false, ["edit"]],
+          ["untracked", false, ["new"]], ["commit", false, ["history"]], ["committed", false, ["branch"]],
+        ]), JSON.stringify({ seen, faults }));
+    } finally { await page.close(); }
+  }
+}
+
 async function testRestoredComparisons(browser, origin, ok) {
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
@@ -678,6 +752,7 @@ async function testRestoredComparisons(browser, origin, ok) {
 
 export async function testZoRestore(browser, origin, ok) {
   await testLateViewers(browser, origin, ok);
+  await testComparisonRoundTrip(browser, origin, ok);
   await testRestoredComparisons(browser, origin, ok);
   await testInterruptedVisit(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin);
