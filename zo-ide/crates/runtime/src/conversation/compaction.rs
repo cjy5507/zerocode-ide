@@ -3068,14 +3068,23 @@ mod compaction_notice_dedupe_tests {
             .count()
     }
 
-    fn persisted_system_block_texts(session: &Session, needle: &str) -> Vec<String> {
+    fn system_block_declares_prefix(text: &str, prefix: &str) -> bool {
+        let body = text
+            .strip_prefix(crate::session::REMINDER_TAG_OPEN)
+            .map_or(text, |rest| rest.trim_start_matches('\n'));
+        !prefix.is_empty() && body.starts_with(prefix)
+    }
+
+    fn persisted_system_block_texts(session: &Session, prefix: &str) -> Vec<String> {
         session
             .messages
             .iter()
             .filter(|message| message.role == MessageRole::System)
             .flat_map(|message| message.blocks.iter())
             .filter_map(|block| match block {
-                ContentBlock::Text { text } if text.contains(needle) => Some(text.clone()),
+                ContentBlock::Text { text } if system_block_declares_prefix(text, prefix) => {
+                    Some(text.clone())
+                }
                 _ => None,
             })
             .collect()
