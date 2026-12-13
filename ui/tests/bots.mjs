@@ -1471,11 +1471,13 @@ async function checkRoomReturns(page, baseUrl) {
     await page.evaluate((snap) => { Object.assign(window.__TEST_STATE__, { activeTurnsSnapshot: snap, holdSnapshot: true }); }, pending);
     await events("blur", "focus");
     await page.clock.runFor(120);
+    const separate = await snapshots();
+    expect(separate === paired + 3, "focus alone must start just one read");
     await page.evaluate(() => { window.__TEST_STATE__.failSnapshot = true; });
     await events("hidden", "visible", "focus");
     await page.clock.runFor(120);
     await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
-    expect(await snapshots() === paired + 4 && await page.locator("#btn-stop-turn").isHidden(), "a failed separate return must not revive the earlier snapshot");
+    expect(await snapshots() === separate + 2 && await page.locator("#btn-stop-turn").isHidden(), "a failed separate return must retry once without reviving the earlier snapshot");
   });
 
   const holdReturn = async () => {
@@ -1483,6 +1485,31 @@ async function checkRoomReturns(page, baseUrl) {
     await events("hidden", "visible");
     await page.evaluate(() => { window.__TEST_STATE__.failSnapshot = true; });
   };
+  for (const failAgain of [false, true]) {
+    const name = `visible read rejects after focus; recovery ${failAgain ? "fails" : "succeeds"}`;
+    await windowReturn(name, async () => {
+      const before = await snapshots();
+      await holdReturn();
+      await page.clock.runFor(420);
+      await events("focus");
+      expect(await snapshots() === before + 1 && await page.locator("#btn-stop-turn").isHidden(), `${name}: focus must wait for the first read`);
+      await page.evaluate((failAgain) => {
+        const state = window.__TEST_STATE__;
+        state.failSnapshot = failAgain;
+        state.rejectSnapshot();
+      }, failAgain);
+      await page.clock.runFor(420);
+      const reads = await snapshots() - before;
+      expect(reads === 2, `${name}: expected exactly two snapshots, got ${reads}`);
+      if (failAgain) {
+        expect(await page.locator("#btn-stop-turn").isHidden() && !await page.locator('[data-approval-id="ask-now"]').count(), `${name}: keep the room idle`);
+        await page.evaluate(() => { window.__TEST_STATE__.failSnapshot = false; });
+        await events("blur", "focus");
+        expect(await snapshots() === before + 3, `${name}: the next independent return must read once`);
+      }
+      expect(await working(), `${name}: restore the question, stream, progress and enabled Stop`);
+    });
+  }
   for (const delay of [40, 420]) {
     const name = `focus ${delay} ms after showing the window`;
     await windowReturn(name, async () => {
@@ -1511,7 +1538,8 @@ async function checkRoomReturns(page, baseUrl) {
       } else if (reason === "hidden") await events("hidden", "visible", "focus");
       else await events("blur", "focus");
       await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
-      expect(await snapshots() === before + 2 && await page.locator("#btn-stop-turn").isHidden()
+      const recovery = reason === "hidden" ? 1 : 0; // Only the new visible read suppressed a focus.
+      expect(await snapshots() === before + 2 + recovery && await page.locator("#btn-stop-turn").isHidden()
         && !await page.locator('[data-approval-id="ask-now"]').count(), `${reason}: a failed new read must not revive the old turn`);
     });
   }
@@ -9432,7 +9460,10 @@ async function main() {
             const snap = state.activeTurnsSnapshot ? structuredClone(state.activeTurnsSnapshot) : null;
             if (!state.holdSnapshot) return snap;
             state.holdSnapshot = false;
-            return new Promise((resolve) => { state.releaseSnapshot = () => resolve(snap); });
+            return new Promise((resolve, reject) => {
+              state.releaseSnapshot = () => resolve(snap);
+              state.rejectSnapshot = () => reject(new Error("snapshot failed"));
+            });
           }
           case "open_ide_accounts_settings":
           case "focus_ide_window":

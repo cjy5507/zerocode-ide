@@ -2852,6 +2852,7 @@
 
   // A live event can arrive before an earlier snapshot returns, even before the frame that paints it.
   let activeSnapshot = null;
+  let shownSnapshot = null;
   async function rehydrateActiveChannelSnapshot(channelId = state.activeChannelId) {
     if (!channelId || channelId !== state.activeChannelId) return;
     const request = { channelId, current: currentChannelRead(channelId), updatedBots: new Set() };
@@ -2860,7 +2861,18 @@
       if (matchesTurnChannel(botId, channelId)) request.updatedBots.add(botId);
     }
     activeSnapshot = request;
-    const snap = await invokeCmd("bots_active_turns_snapshot", { channel_id: channelId }).catch(() => null);
+    const read = () => invokeCmd("bots_active_turns_snapshot", { channel_id: channelId });
+    let snap;
+    try {
+      snap = await read();
+    } catch {
+      // Only replace a skipped focus read. Keep the live changes recorded since the first call.
+      if (request.focusSuppressed && activeSnapshot === request && shownSnapshot === request
+        && !document.hidden && request.current() && !deletedChannelIds.has(channelId)) {
+        snap = await read().catch(() => null);
+        if (shownSnapshot !== request || document.hidden) snap = null;
+      }
+    }
     if (activeSnapshot !== request) return;
     activeSnapshot = null;
     if (!snap || typeof snap !== "object" || !request.current()
@@ -6646,7 +6658,6 @@
     dom.viewport.addEventListener("auxclick", openBotLink);
     // The bubble of a turn still being written grows below the rows: a reader at the end is carried along with it.
     if (typeof ResizeObserver === "function") new ResizeObserver(() => vlist.followEnd()).observe(dom.liveStreamBanner);
-    let shownSnapshot = null;
     document.addEventListener("visibilitychange", () => {
       document.documentElement.dataset.windowHidden = String(document.hidden);
       if (document.hidden) {
@@ -6681,7 +6692,10 @@
     window.addEventListener("blur", () => { shownSnapshot = null; });
     window.addEventListener("focus", () => {
       if (document.hidden) return;
-      if (activeSnapshot && activeSnapshot === shownSnapshot && activeSnapshot.current()) return;
+      if (activeSnapshot && activeSnapshot === shownSnapshot && activeSnapshot.current()) {
+        activeSnapshot.focusSuppressed = true;
+        return;
+      }
       void rehydrateActiveChannelSnapshot();
     });
     window.addEventListener("pagehide", () => {
