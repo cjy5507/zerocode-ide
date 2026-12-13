@@ -1077,7 +1077,32 @@ mod tests {
         assert!(state.queue_conversation_action(action, "control-test".into()).is_err());
     }
     use super::*;
+    use std::future::Future;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll, Wake, Waker};
     use runtime::message_stream::{BlockId, ToolCallId, ToolPreview, ToolResultBody};
+
+    struct WakeCounter(AtomicUsize);
+
+    impl WakeCounter {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(AtomicUsize::new(0)))
+        }
+
+        fn count(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     fn call(id: &str, status: ToolCallStatus) -> RenderBlock {
         RenderBlock::ToolCall {
@@ -1313,25 +1338,150 @@ mod tests {
         );
 
         state.push_command(Command::Steer { text: "only".to_string() });
-        let waiter = tokio::spawn({
-            let state = Arc::clone(&state);
-            async move { state.wait_stop_command().await }
-        });
-        tokio::task::yield_now().await;
-        state.push_command(Command::Steer { text: "still-not-stop".to_string() });
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished());
-        state.push_command(Command::Close { reason: "parent_lost".to_string() });
-        assert_eq!(
-            waiter.await.expect("join stop waiter"),
-            Command::Close { reason: "parent_lost".to_string() }
-        );
+        let wakes = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut wait = std::pin::pin!(state.wait_stop_command());
+            assert_eq!(wait.as_mut().poll(&mut cx), Poll::Pending);
+            assert_eq!(wakes.count(), 0);
+            state.push_command(Command::Steer { text: "still-not-stop".to_string() });
+            assert_eq!(wait.as_mut().poll(&mut cx), Poll::Pending);
+            let before_stop = wakes.count();
+            state.push_command(Command::Close { reason: "parent_lost".to_string() });
+            assert!(
+                wakes.count() > before_stop,
+                "pushing a real stop must wake the registered wait_stop_command waiter"
+            );
+            assert_eq!(
+                wait.as_mut().poll(&mut cx),
+                Poll::Ready(Command::Close { reason: "parent_lost".to_string() })
+            );
+        }
         assert_eq!(
             state.take_commands(),
             vec![
                 Command::Steer { text: "only".to_string() },
                 Command::Steer { text: "still-not-stop".to_string() },
             ]
+        );
+    }
+
+    #[test]
+    fn d6_channel_queue_stop_tracking_across_push_pop_replace_and_take() {
+        let state = ChannelState::new("s".to_string());
+        for i in 0..32 {
+            state.push_command(Command::OpenRun {
+                id: format!("run-{i}"),
+            });
+        }
+        state.push_command(Command::Close {
+            reason: "delivered".to_string(),
+        });
+        assert_eq!(state.queue_notice("notice-1".to_string()), 0);
+        assert_eq!(state.queue_notice("notice-2".to_string()), 1);
+        state.restore_notice("older-notice".to_string());
+
+        let wakes = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut wait_stop = std::pin::pin!(state.wait_stop_command());
+            assert_eq!(wait_stop.as_mut().poll(&mut cx), Poll::Pending);
+            assert_eq!(wakes.count(), 0);
+            for i in 0..32 {
+                let mut wait_cmd = std::pin::pin!(state.wait_command());
+                assert_eq!(
+                    wait_cmd.as_mut().poll(&mut cx),
+                    Poll::Ready(Command::OpenRun {
+                        id: format!("run-{i}"),
+                    })
+                );
+            }
+            assert_eq!(wait_stop.as_mut().poll(&mut cx), Poll::Pending);
+            let before_stop = wakes.count();
+            state.push_command(Command::Close {
+                reason: "closed_by_parent".to_string(),
+            });
+            assert!(wakes.count() > before_stop);
+            assert_eq!(
+                wait_stop.as_mut().poll(&mut cx),
+                Poll::Ready(Command::Close {
+                    reason: "closed_by_parent".to_string(),
+                })
+            );
+        }
+        assert_eq!(
+            state.take_commands(),
+            vec![
+                Command::Close {
+                    reason: "delivered".to_string(),
+                },
+                Command::Notice {
+                    text: "notice-2".to_string(),
+                },
+            ]
+        );
+
+        state.push_command(Command::Close {
+            reason: "parent_lost".to_string(),
+        });
+        assert_eq!(
+            state.take_commands(),
+            vec![Command::Close {
+                reason: "parent_lost".to_string(),
+            }]
+        );
+        let mut wait_stop = std::pin::pin!(state.wait_stop_command());
+        assert_eq!(wait_stop.as_mut().poll(&mut cx), Poll::Pending);
+    }
+
+    #[test]
+    fn d6_channel_queue_retain_on_turn_boundaries_drops_running_steer_and_stops() {
+        let state = ChannelState::new("s".to_string());
+        let wakes = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+
+        let first_turn = state.begin_turn();
+        state.push_command(Command::Steer {
+            text: "turn-steer".to_string(),
+        });
+        state.push_command(Command::CancelTurn { turn_id: None });
+        state.restore_notice("surviving-notice".to_string());
+        state.push_command(Command::Close {
+            reason: "lane_done".to_string(),
+        });
+        state.end_turn();
+
+        {
+            let mut wait_stop = std::pin::pin!(state.wait_stop_command());
+            assert_eq!(wait_stop.as_mut().poll(&mut cx), Poll::Pending);
+        }
+        assert_eq!(
+            state.take_commands(),
+            vec![
+                Command::Notice {
+                    text: "surviving-notice".to_string(),
+                },
+                Command::Close {
+                    reason: "lane_done".to_string(),
+                },
+            ]
+        );
+
+        state.push_command(Command::CancelTurn {
+            turn_id: Some(first_turn),
+        });
+        let _next_turn = state.begin_turn();
+        let mut wait_stop = std::pin::pin!(state.wait_stop_command());
+        assert_eq!(wait_stop.as_mut().poll(&mut cx), Poll::Pending);
+        let before = wakes.count();
+        state.push_command(Command::CancelTurn { turn_id: None });
+        assert!(wakes.count() > before);
+        assert_eq!(
+            wait_stop.as_mut().poll(&mut cx),
+            Poll::Ready(Command::CancelTurn { turn_id: None })
         );
     }
 
