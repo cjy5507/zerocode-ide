@@ -326,10 +326,11 @@ export async function testRestartNotice({ browser, origin, ok, faults }) {
       window.__ANSWER__.relaunch_window = heard("relaunch");
       window.__ANSWER__.leave_hold = heard("hold");
       window.__ANSWER__.leave_cancel = heard("cancel");
-      window.__ANSWER__.leave_when_idle = heard("arm", (args) => ({ road: args.road, running: 1, unknown: 0, waitedMin: 0, waitMin: 30 }));
+      let requestId = 0;
+      window.__ANSWER__.leave_when_idle = heard("arm", (args) => ({ requestId: ++requestId, road: args.road, running: 1, unknown: 0, waitedMin: 0, waitMin: 30 }));
       // The backend's first notice line for a restart; a close went at once.
       window.__ANSWER__.leave_now = heard("now", (args) => (args.road === "restart"
-        ? { road: "restart", door: args.door ?? null, seconds: 10, held: false }
+        ? { requestId: ++requestId, road: "restart", door: args.door ?? null, seconds: 10, held: false }
         : null));
       window.__IDLE__ = { busy: false, workers: 0, turning: 0, background: 0, unknown: 0, running: 0, gap: true };
       window.__BUSY__ = { busy: true, workers: 2, turning: 1, background: 1, unknown: 0, running: 1, gap: false };
@@ -383,7 +384,7 @@ export async function testRestartNotice({ browser, origin, ok, faults }) {
     const holdsBefore = (await road()).filter(([kind]) => kind === "hold").length;
     await page.evaluate(() => {
       for (const handler of window.__LISTENERS__["exit:notice"] ?? []) {
-        handler({ payload: { road: "restart", door: "update-toast", seconds: 4, held: true } });
+        handler({ payload: { requestId: 1, road: "restart", door: "update-toast", seconds: 4, held: true } });
       }
     });
     await page.waitForTimeout(80);
@@ -412,7 +413,7 @@ export async function testRestartNotice({ browser, origin, ok, faults }) {
     const cancelled = { notices: await notices(), road: await road() };
     ok(
       "「취소」 takes the notice down and tells the backend",
-      cancelled.notices.length === 0 && cancelled.road.some(([kind]) => kind === "cancel"),
+      cancelled.notices.length === 0 && cancelled.road.some(([kind, args]) => kind === "cancel" && args.noticeId === 1),
       JSON.stringify(cancelled),
     );
 

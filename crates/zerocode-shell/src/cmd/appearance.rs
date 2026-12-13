@@ -1297,6 +1297,9 @@ pub(crate) struct LeaveCensus {
     wait_min: i64,
     /// A reply only applies to the close that raised this question.
     close_id: Option<u64>,
+    /// A restart that timed out replaces only its own wait line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<u64>,
 }
 
 impl LeaveCensus {
@@ -1312,6 +1315,7 @@ impl LeaveCensus {
             busy,
             wait_min: patience.gap_wait_ms / exit_runtime::MINUTE_MS,
             close_id: None,
+            request_id: None,
         }
     }
 }
@@ -1446,8 +1450,10 @@ pub(crate) fn leave_when_idle(
 ) -> Result<exit_runtime::WaitLine, String> {
     let _crumb = crate::crumbs::Command::enter("leave_when_idle");
     let asking = asking_of(&road, door.as_deref())?;
-    let busy = exit_runtime::arm(asking, crate::now_epoch_ms(), by.as_deref(), close_id)?;
+    let (request_id, busy) =
+        exit_runtime::arm(asking, crate::now_epoch_ms(), by.as_deref(), close_id)?;
     Ok(exit_runtime::WaitLine::of(
+        request_id,
         asking,
         busy.unwrap_or_else(|| take_census(&app).busy()),
         0,
@@ -1488,11 +1494,11 @@ pub(crate) fn leave_now(
     Ok(line)
 }
 
-/// 「취소」: nothing waits, no question stands and no notice runs.
+/// 「취소」 applies only to the question, wait or notice that sent it.
 #[tauri::command]
-pub(crate) fn leave_cancel(close_id: Option<u64>) {
+pub(crate) fn leave_cancel(close_id: Option<u64>, wait_id: Option<u64>, notice_id: Option<u64>) {
     let _crumb = crate::crumbs::Command::enter("leave_cancel");
-    exit_runtime::cancel(close_id);
+    exit_runtime::cancel(close_id, wait_id, notice_id);
 }
 
 /// The person's hands moved `ago_ms` ago, as the window saw them, while a
@@ -1564,15 +1570,13 @@ pub(crate) fn beat_leaving(app: &AppHandle) {
         exit_runtime::ExitBeat::Notice(line) => {
             let _ = app.emit_to(crate::MAIN_WINDOW_LABEL, "exit:notice", line);
         }
-        exit_runtime::ExitBeat::AskAgain(_, busy, Some(id)) => {
+        exit_runtime::ExitBeat::AskAgain(exit_runtime::Asking::Close, busy, id) => {
             exit_runtime::ask_overdue(MainWindowClose(app.clone()), busy, id);
         }
-        exit_runtime::ExitBeat::AskAgain(asking, busy, None) => {
-            let _ = app.emit_to(
-                crate::MAIN_WINDOW_LABEL,
-                "exit:overdue",
-                LeaveCensus::of(asking, busy),
-            );
+        exit_runtime::ExitBeat::AskAgain(asking, busy, id) => {
+            let mut census = LeaveCensus::of(asking, busy);
+            census.request_id = Some(id);
+            let _ = app.emit_to(crate::MAIN_WINDOW_LABEL, "exit:overdue", census);
         }
         exit_runtime::ExitBeat::Leave(asking) => {
             let handle = app.clone();

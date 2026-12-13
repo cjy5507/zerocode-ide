@@ -157,7 +157,6 @@ function restartToInstall() {
  * takes the event away, and carries that hand to the way out (`flowHand`,
  * t-75209). */
 const EXIT_WAIT_MARK = "exit-wait";
-let exitWaitToast = null;
 
 async function askBeforeRestart(door) {
   const by = handSaid();
@@ -209,22 +208,31 @@ function leavingWords(census) {
   };
 }
 
-// A retry may re-send the same question after a page reload missed it.
-// Never queue two dialogs for that request in the same page.
-let lastCloseId = null;
+// A wait keeps its ID when it expires or reaches a restart notice. Neither
+// a late beat nor a delayed command reply may take the page back a phase.
+let exitView = { id: -1, phase: "done", toast: null };
 let closePrompt = null;
 
-function withdrawClose(closeId) {
-  if (!Number.isSafeInteger(closeId)) return;
-  lastCloseId = Math.max(lastCloseId ?? 0, closeId);
-  if (!closePrompt || closePrompt.closeId > closeId) return;
-  const matches = (ask) => ask?.spec === closePrompt.spec;
-  const ask = matches(activeAsk) ? activeAsk : askQueue.find(matches);
-  closePrompt = null;
-  if (ask) {
-    settleAsk(ask);
-    ask.settle(null);
+function advanceExit(id, phase, replaces = []) {
+  if (!Number.isSafeInteger(id) || id < exitView.id) return false;
+  if (id === exitView.id && !replaces.includes(exitView.phase)) return false;
+  dropExitLine();
+  exitView = { id, phase, toast: null };
+  if (closePrompt) {
+    const matches = (ask) => ask?.spec === closePrompt.spec;
+    const ask = matches(activeAsk) ? activeAsk : askQueue.find(matches);
+    closePrompt = null;
+    if (ask) {
+      settleAsk(ask);
+      ask.settle(null);
+    }
   }
+  return true;
+}
+
+function withdrawClose(closeId) {
+  // Native fallback can also win before a timed-out wait's question arrives.
+  advanceExit(closeId, "done", ["close", "wait"]);
 }
 
 listen("exit:withdraw-close", (event) => withdrawClose(event?.payload));
@@ -256,17 +264,8 @@ async function askLeaving(census, lead, started = "none") {
   const road = census.road;
   const door = census.door ?? null;
   const closeId = census.closeId ?? null;
-  if (road === "close") {
-    if (!Number.isSafeInteger(closeId)) return;
-    if (lastCloseId !== null && closeId <= lastCloseId) return;
-    if (closePrompt) withdrawClose(closePrompt.closeId);
-    lastCloseId = closeId;
-  }
+  if (road === "close" && !advanceExit(closeId, "close", ["wait"])) return;
   try {
-    if (road === "close") {
-      dropExitWait();
-      dropExitNotice();
-    }
     const said = busyWords(census.busy) || t("exit.unread", "도는 일을 읽지 못했습니다");
     const words = leavingWords(census);
     const spec = {
@@ -324,35 +323,49 @@ function exitWaitWords(line) {
     : t("exit.waitingRestart", "끝나면 다시 시작합니다 · {{state}}", { state });
 }
 
-/* One line stands for the wait: said again in place when the beat moves it,
- * never a second toast. */
-function standExitWait(line) {
-  if (!line || typeof line !== "object") return;
-  const words = exitWaitWords(line);
-  const node = exitWaitToast?.isConnected ? exitWaitToast.querySelector(".toast-text") : null;
-  if (node) {
-    node.textContent = words;
-    return;
+/* Only a beat can update an existing line. It may arrive before the initial
+ * command reply, or after the person has already cancelled that line. */
+function standExitLine(line, phase, words, update) {
+  const id = line?.requestId;
+  if (id === exitView.id && phase === exitView.phase) {
+    if (!update || !exitView.toast) return false;
+    exitView.toast.querySelector(".toast-text").textContent = words(line);
+    return true;
   }
-  exitWaitToast = toast(words, "", {
+  if (!advanceExit(id, phase, phase === "notice" ? ["wait"] : [])) return false;
+  const view = exitView;
+  view.toast = toast(words(line), "", {
     sticky: true,
-    action: { label: t("app.cancel", "취소"), run: cancelExitWait },
+    action: { label: t("app.cancel", "취소"), run: () => cancelExitLine(view) },
   });
-  if (exitWaitToast) exitWaitToast.dataset.notice = EXIT_WAIT_MARK;
+  if (!view.toast) return false;
+  view.toast.dataset.notice = phase === "wait" ? EXIT_WAIT_MARK : EXIT_NOTICE_MARK;
+  view.toast.dataset.requestId = id;
+  return true;
 }
 
-function dropExitWait() {
-  const note = exitWaitToast;
-  exitWaitToast = null;
-  if (note?.isConnected) closing(note, () => note.remove());
+function standExitWait(line, update = false) {
+  standExitLine(line, "wait", exitWaitWords, update);
 }
 
-function cancelExitWait() {
-  dropExitWait();
-  invoke("leave_cancel").catch(() => {});
+function dropExitLine() {
+  const note = exitView.toast;
+  exitView.toast = null;
+  if (note?.isConnected) {
+    note.inert = true;
+    closing(note, () => note.remove());
+  }
 }
 
-listen("exit:waiting", (event) => standExitWait(event?.payload));
+function cancelExitLine(view) {
+  if (exitView !== view || !view.toast) return;
+  dropExitLine();
+  const target = view.phase === "wait" ? { waitId: view.id } : { noticeId: view.id };
+  invoke("leave_cancel", target).catch(() => {});
+}
+
+listen("exit:waiting", (event) => standExitWait(event?.payload, true));
+listen("exit:withdraw-notice", (event) => advanceExit(event?.payload, "done", ["wait", "notice"]));
 
 /* ---- 다시 시작 예고 (t-67936) ----
  *
@@ -365,8 +378,6 @@ listen("exit:waiting", (event) => standExitWait(event?.payload));
  * hold are the backend's (`exit_runtime`'s table); this file reports the
  * person's keys while the line stands (`leave_hold`) and keeps no clock. */
 const EXIT_NOTICE_MARK = "exit-notice";
-let exitNoticeToast = null;
-let withdrawnNotice = -1;
 /* Whether a key has been reported since the beat last said the line — one
  * report a line is all the backend's hold needs. */
 let exitNoticeKeyed = false;
@@ -394,22 +405,8 @@ function exitNoticeWords(line) {
 /* One line stands for the notice, said again in place — and the person's
  * last key reported with each saying, so a word typed just before the
  * notice holds it too. A road that went at once (`null`) stands nothing. */
-function standExitNotice(line) {
-  if (!line || typeof line !== "object") return;
-  if (line.requestId <= withdrawnNotice) return;
-  dropExitWait();
-  const words = exitNoticeWords(line);
-  const node = exitNoticeToast?.isConnected ? exitNoticeToast.querySelector(".toast-text") : null;
-  if (node) {
-    node.textContent = words;
-  } else {
-    exitNoticeToast = toast(words, "", {
-      sticky: true,
-      action: { label: t("app.cancel", "취소"), run: cancelExitNotice },
-    });
-    if (exitNoticeToast) exitNoticeToast.dataset.notice = EXIT_NOTICE_MARK;
-  }
-  if (exitNoticeToast) exitNoticeToast.dataset.requestId = line.requestId;
+function standExitNotice(line, update = false) {
+  if (!standExitLine(line, "notice", exitNoticeWords, update)) return;
   exitNoticeKeyed = false;
   holdExitNotice(performance.now() - handKeyedAt);
 }
@@ -421,28 +418,12 @@ function holdExitNotice(agoMs) {
   invoke("leave_hold", { agoMs: Math.max(0, Math.round(agoMs)) }).catch(() => {});
 }
 
-function dropExitNotice() {
-  const note = exitNoticeToast;
-  exitNoticeToast = null;
-  if (note?.isConnected) closing(note, () => note.remove());
-}
-
-function cancelExitNotice() {
-  dropExitNotice();
-  invoke("leave_cancel").catch(() => {});
-}
-
-listen("exit:notice", (event) => standExitNotice(event?.payload));
-listen("exit:withdraw-notice", (event) => {
-  // A delayed beat or leave_now reply must not put the old countdown back.
-  withdrawnNotice = Math.max(withdrawnNotice, event.payload);
-  if (Number(exitNoticeToast?.dataset.requestId) <= withdrawnNotice) dropExitNotice();
-});
+listen("exit:notice", (event) => standExitNotice(event?.payload, true));
 
 /* A key the person presses while the notice stands holds it — anywhere in
  * the window: a pane, a field, a conversation's composer. */
 window.addEventListener("keydown", (event) => {
-  if (!event.isTrusted || exitNoticeKeyed || !exitNoticeToast?.isConnected) return;
+  if (!event.isTrusted || exitNoticeKeyed || exitView.phase !== "notice" || !exitView.toast?.isConnected) return;
   exitNoticeKeyed = true;
   holdExitNotice(0);
 }, { capture: true });
@@ -491,7 +472,7 @@ listen("exit:ask", (event) => {
 listen("exit:overdue", (event) => {
   const census = event?.payload;
   if (!census || typeof census !== "object") return;
-  if (census.road !== "close") dropExitWait();
+  if (census.road !== "close" && !advanceExit(census.requestId, "overdue", ["wait"])) return;
   void askLeaving(
     census,
     t("exit.overdue", "{{minutes}}분을 기다렸지만 아직 도는 명령이 있습니다.", { minutes: census.waitMin }),
