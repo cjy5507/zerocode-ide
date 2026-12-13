@@ -569,6 +569,12 @@ impl EventsChannel {
         self.state.wait_command().await
     }
 
+    /// 큐에서 첫 턴 중지 명령(`CancelTurn` 또는 release 가 아닌 `Close`)만
+    /// 기다린다(`select!` 갈래 쪽).
+    pub async fn next_stop_command(&self) -> Command {
+        self.state.wait_stop_command().await
+    }
+
     /// 등록부에 살아 있는 프롬프트 수 — 테스트·진단용.
     #[must_use]
     pub fn live_prompts(&self) -> usize {
@@ -847,6 +853,15 @@ pub fn retire_prompt(prompt_id: Option<u64>, by: ResolvedBy) {
 pub async fn next_command(ide: Option<&EventsChannel>) -> Command {
     match ide {
         Some(channel) => channel.next_command().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// IDE 의 턴 중지 명령(`CancelTurn` 또는 실제 `Close`) 하나만 기다린다 —
+/// 채널이 없으면 영원히 기다린다([`wait_answer`] 와 같은 이유다).
+pub async fn next_stop_command(ide: Option<&EventsChannel>) -> Command {
+    match ide {
+        Some(channel) => channel.next_stop_command().await,
         None => std::future::pending().await,
     }
 }

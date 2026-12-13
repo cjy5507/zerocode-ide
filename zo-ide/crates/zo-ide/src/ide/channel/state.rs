@@ -115,6 +115,23 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// Whether this command stops a running turn (`CancelTurn`, or a `Close`
+    /// that is not a parent release such as `delivered` or `lane_done`).
+    #[must_use]
+    pub fn is_turn_stop(&self) -> bool {
+        match self {
+            Self::CancelTurn { .. } => true,
+            Self::Close { reason } => !crate::teammate::close_reason_from(reason).is_release(),
+            Self::ConversationAction { .. }
+            | Self::Steer { .. }
+            | Self::Notice { .. }
+            | Self::AccountSwitch { .. }
+            | Self::OpenRun { .. } => false,
+        }
+    }
+}
+
 /// The parent side of `auth.reload`: told the params the window sent, it
 /// carries them to every live pane child (t-2513 §2.6). Installed by the host
 /// that knows the children — the frontend with the session's registry — and
@@ -846,18 +863,44 @@ impl ChannelState {
             .collect()
     }
 
+    fn pop_command(&self) -> Option<Command> {
+        self.commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+    }
+
+    fn pop_stop_command(&self) -> Option<Command> {
+        let mut commands = self
+            .commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let index = commands.iter().position(Command::is_turn_stop)?;
+        commands.remove(index)
+    }
+
     /// 명령 하나가 올 때까지 기다린다.
     pub async fn wait_command(&self) -> Command {
         loop {
             // 기다림을 **먼저** 등록한다 — 확인과 대기 사이에 들어온 명령이
             // 알림을 놓치는 창을 없앤다.
-            let arrived = self.commands_arrived.notified();
-            if let Some(command) = self
-                .commands
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pop_front()
-            {
+            let mut arrived = std::pin::pin!(self.commands_arrived.notified());
+            arrived.as_mut().enable();
+            if let Some(command) = self.pop_command() {
+                return command;
+            }
+            arrived.await;
+        }
+    }
+
+    /// 큐에서 첫 턴 중지 명령(`CancelTurn` 또는 release 가 아닌 `Close`)만
+    /// 선별해 기다린다. 앞에 놓인 일반 명령은 상대 순서를 유지한 채 큐에
+    /// 남긴다.
+    pub async fn wait_stop_command(&self) -> Command {
+        loop {
+            let mut arrived = std::pin::pin!(self.commands_arrived.notified());
+            arrived.as_mut().enable();
+            if let Some(command) = self.pop_stop_command() {
                 return command;
             }
             arrived.await;
@@ -1113,6 +1156,60 @@ mod tests {
         assert_eq!(
             state.wait_command().await,
             Command::CancelTurn { turn_id: None }
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_stop_command_selects_first_real_stop_preserves_order_and_wakes_on_push() {
+        let state = Arc::new(ChannelState::new("s".to_string()));
+        state.push_command(Command::Steer { text: "a".to_string() });
+        state.push_command(Command::Close { reason: "delivered".to_string() });
+        state.push_command(Command::Close { reason: "lane_done".to_string() });
+        state.push_command(Command::CancelTurn { turn_id: None });
+        state.push_command(Command::Steer { text: "b".to_string() });
+        state.push_command(Command::Close { reason: "closed_by_parent".to_string() });
+
+        let unpolled = tokio::select! {
+            biased;
+            () = std::future::ready(()) => true,
+            _ = state.wait_stop_command() => false,
+        };
+        assert!(unpolled, "unpolled branch must not consume a queued stop");
+        assert_eq!(state.wait_stop_command().await, Command::CancelTurn { turn_id: None });
+        assert_eq!(
+            state.wait_stop_command().await,
+            Command::Close { reason: "closed_by_parent".to_string() }
+        );
+        assert_eq!(
+            state.take_commands(),
+            vec![
+                Command::Steer { text: "a".to_string() },
+                Command::Close { reason: "delivered".to_string() },
+                Command::Close { reason: "lane_done".to_string() },
+                Command::Steer { text: "b".to_string() },
+            ]
+        );
+
+        state.push_command(Command::Steer { text: "only".to_string() });
+        let waiter = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.wait_stop_command().await }
+        });
+        tokio::task::yield_now().await;
+        state.push_command(Command::Steer { text: "still-not-stop".to_string() });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        state.push_command(Command::Close { reason: "parent_lost".to_string() });
+        assert_eq!(
+            waiter.await.expect("join stop waiter"),
+            Command::Close { reason: "parent_lost".to_string() }
+        );
+        assert_eq!(
+            state.take_commands(),
+            vec![
+                Command::Steer { text: "only".to_string() },
+                Command::Steer { text: "still-not-stop".to_string() },
+            ]
         );
     }
 
