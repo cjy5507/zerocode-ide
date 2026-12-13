@@ -9721,6 +9721,7 @@ fn apply_turn_priority_event<T>(
         TurnPriorityEvent::Terminated => {
             // The same road as Esc followed by exit: the turn is
             // cancelled now and the session ends once it has folded.
+            ui.dismiss_parked_prompt(ide);
             turn.on_cancel_turn();
             state.exit_after = true;
             ui.exit = Some(ExitReason::UserExit);
@@ -9730,6 +9731,7 @@ fn apply_turn_priority_event<T>(
                 should_draw = ui.turn_event(&terminal_event, turn, &mut state.exit_after);
             } else {
                 state.input_lost = true;
+                ui.dismiss_parked_prompt(ide);
                 turn.on_cancel_turn();
                 state.exit_after = true;
                 ui.exit = Some(ExitReason::UserExit);
