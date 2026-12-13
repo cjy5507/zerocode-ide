@@ -1090,7 +1090,7 @@ impl driver::AutonomyFrontend for TuiFrontend<'_> {
     }
 
     fn leaving(&self) -> bool {
-        self.app.is_closing()
+        self.app.is_closing() || self.events.inner.disconnected()
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
@@ -1106,6 +1106,10 @@ impl driver::AutonomyFrontend for TuiFrontend<'_> {
         prompt: &str,
         writes: crate::autonomy::TurnWrites,
     ) -> Option<TurnOutcome> {
+        if self.events.inner.disconnected() {
+            self.app.ui.exit = Some(ExitReason::UserExit);
+            return None;
+        }
         let input = Submission {
             text: prompt.to_string(),
             image_paths: Vec::new(),
@@ -7455,6 +7459,9 @@ impl App {
                     &mut events,
                 ) => match input {
                     IdleInputEvent::TerminalEvent(Some(Ok(event))) => {
+                        if events.inner.disconnected() {
+                            break ExitReason::UserExit;
+                        }
                         match self.ui.idle_event(&event) {
                             KeyOutcome::Submitted(line) => {
                                 if let Some(work) = self.submit(&line) {
@@ -7646,6 +7653,9 @@ impl App {
         let mut prior_output_tokens = 0_u64;
         let mut next_prompt = Some(prompt);
         let reason = loop {
+            if events.inner.disconnected() {
+                break CloseReason::UserExit;
+            }
             if let Some(prompt) = next_prompt.take() {
                 // Both futures hold a screen's worth of state; on the heap,
                 // like every other turn future in this file.
@@ -7780,6 +7790,9 @@ impl App {
                     events,
                 ) => match input {
                     IdleInputEvent::TerminalEvent(Some(Ok(event))) => {
+                        if events.inner.disconnected() {
+                            return IdleOutcome::Close(CloseReason::UserExit);
+                        }
                         if let KeyOutcome::Submitted(_) = self.ui.idle_event(&event) {
                             self.ui.note(SystemLevel::Info, super::strings::TEAMMATE_PARENT_DRIVES);
                         }
@@ -8965,6 +8978,11 @@ impl App {
     ) {
         let mut next_turn = Some((initial, initial_followup));
         while let Some((work, followup)) = next_turn.take() {
+            if events.inner.disconnected() {
+                self.ui.pending_input.clear();
+                self.ui.exit = Some(ExitReason::UserExit);
+                break;
+            }
             let completion = match work {
                 Work::Turn(input) => {
                     Box::pin(self.turn(&input, events, None, followup.as_ref())).await
@@ -9069,7 +9087,7 @@ impl App {
     }
 
     async fn drive_autonomy(&mut self, events: &mut AppEvents) {
-        if !self.can_drive_autonomy() {
+        if !self.can_drive_autonomy() || events.inner.disconnected() {
             return;
         }
         let mut front = TuiFrontend { app: self, events };
@@ -9915,11 +9933,19 @@ enum PeekedEvent {
 
 trait BufferedInput: futures_util::Stream<Item = std::io::Result<Event>> + Unpin {
     fn queued_len(&self) -> usize;
+
+    fn input_lost(&self) -> bool {
+        false
+    }
 }
 
 impl BufferedInput for TerminalInbox {
     fn queued_len(&self) -> usize {
         self.queued()
+    }
+
+    fn input_lost(&self) -> bool {
+        self.disconnected()
     }
 }
 
@@ -10097,13 +10123,13 @@ fn resolve_turn_boundary<S>(
     has_session: bool,
 ) -> bool
 where
-    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+    S: BufferedInput,
 {
     if ui.exit.is_some() || close_requested.is_some() || !has_session {
         ui.pending_input.clear();
         return false;
     }
-    if termination_ready || events.scrub_turn_boundary() == TurnBoundaryEvents::InputLost {
+    if termination_ready || events.inner.input_lost() || events.scrub_turn_boundary() == TurnBoundaryEvents::InputLost {
         ui.exit = Some(ExitReason::UserExit);
         ui.pending_input.clear();
         return false;
@@ -10304,6 +10330,12 @@ where
     let hard_closing = state.is_hard_closing();
     let closing = state.is_closing(ui.exit.is_some());
     let mut should_draw = false;
+    // A key or IDE answer may already have won selection before the hangup.
+    let event = match event {
+        TurnPriorityEvent::TerminalEvent(Some(Ok(_))) | TurnPriorityEvent::IdeAnswer(_)
+            if !hard_closing && events.inner.input_lost() => TurnPriorityEvent::TerminalEvent(None),
+        other => other,
+    };
     match event {
         TurnPriorityEvent::TurnDone(result) => return TurnPriorityOutcome::TurnDone(result),
         TurnPriorityEvent::Terminated => {

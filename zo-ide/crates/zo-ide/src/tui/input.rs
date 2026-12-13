@@ -19,12 +19,12 @@ use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
 use crossterm::event::{Event, EventStream};
 use futures_util::task::AtomicWaker;
-use futures_util::{Stream, StreamExt as _};
+use futures_util::Stream;
 use tokio::sync::mpsc;
 #[cfg(unix)]
 use tokio::io::{unix::AsyncFd, Interest};
@@ -62,8 +62,8 @@ enum Watch {
     Off,
     /// 아직 걸지 않았다 — 반응기는 런타임 안에서만 쓸 수 있어 런타임 안의 첫
     /// 폴링에 건다.
-    Unarmed(OwnedFd),
-    Armed(AsyncFd<OwnedFd>),
+    Unarmed(Arc<OwnedFd>),
+    Armed(AsyncFd<Arc<OwnedFd>>),
 }
 
 #[cfg(unix)]
@@ -157,7 +157,7 @@ impl<S> TerminalEvents<S> {
     /// `terminal` 이 닫히면 흐름이 끝난다 — zo 에서는 판의 pty.
     #[cfg(unix)]
     fn watching(mut self, terminal: OwnedFd) -> Self {
-        self.watch = Watch::Unarmed(terminal);
+        self.watch = Watch::Unarmed(Arc::new(terminal));
         self
     }
 }
@@ -200,30 +200,63 @@ where
 pub(super) struct TerminalInbox {
     events: mpsc::Receiver<io::Result<Event>>,
     reader: tokio::task::JoinHandle<()>,
+    ended: Arc<Mutex<bool>>,
+    #[cfg(unix)]
+    terminal: Option<Arc<OwnedFd>>,
 }
 
 impl TerminalInbox {
     pub(super) fn new() -> Self {
-        Self::from_stream(TerminalEvents::new())
+        Self::from_terminal(TerminalEvents::new())
     }
 
+    #[cfg(test)]
     pub(super) fn from_stream(
-        mut source: impl Stream<Item = io::Result<Event>> + Unpin + Send + 'static,
+        source: impl Stream<Item = io::Result<Event>> + Unpin + Send + 'static,
     ) -> Self {
+        Self::from_terminal(TerminalEvents::over(source))
+    }
+
+    fn from_terminal<S>(mut source: TerminalEvents<S>) -> Self
+    where
+        S: Stream<Item = io::Result<Event>> + Unpin + Send + 'static,
+    {
+        #[cfg(unix)]
+        let terminal = match &source.watch {
+            Watch::Unarmed(fd) => Some(Arc::clone(fd)),
+            _ => None,
+        };
         let (sender, events) = mpsc::channel(256);
+        let ended = Arc::new(Mutex::new(false));
+        let publication = Arc::clone(&ended);
         let reader = tokio::spawn(async move {
             // Reserve before reading so no event waits outside the inbox
             // for space, and a closed UI cannot start another read.
             while let Ok(slot) = sender.reserve().await {
-                let Some(event) = source.next().await else { break };
-                let failed = event.is_err();
-                slot.send(event);
-                if failed {
+                // Stop takes the same lock to count unread keys. Hold it for
+                // one nonblocking poll and publication, never across a wait.
+                let mut slot = Some(slot);
+                let done = std::future::poll_fn(|cx| {
+                    let mut closed = publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let item = std::task::ready!(Pin::new(&mut source).poll_next(cx));
+                    *closed = !matches!(item, Some(Ok(_)));
+                    if let (Some(event), Some(permit)) = (item, slot.take()) {
+                        permit.send(event);
+                    }
+                    Poll::Ready(*closed)
+                }).await;
+                if done {
                     break;
                 }
             }
         });
-        Self { events, reader }
+        Self {
+            events,
+            reader,
+            ended,
+            #[cfg(unix)]
+            terminal,
+        }
     }
 
     #[cfg(all(test, unix))]
@@ -231,11 +264,21 @@ impl TerminalInbox {
         source: impl Stream<Item = io::Result<Event>> + Unpin + Send + 'static,
         terminal: OwnedFd,
     ) -> Self {
-        Self::from_stream(TerminalEvents::over(source).watching(terminal))
+        Self::from_terminal(TerminalEvents::over(source).watching(terminal))
     }
 
     pub(super) fn queued(&self) -> usize {
+        let _publication = self.ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.events.len()
+    }
+
+    pub(super) fn disconnected(&self) -> bool {
+        // A full inbox can keep the reader waiting for space even after HUP.
+        #[cfg(unix)]
+        if self.terminal.as_ref().is_some_and(|fd| super::tty::hung_up_on(fd.as_fd())) {
+            return true;
+        }
+        self.events.is_closed() || *self.ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
