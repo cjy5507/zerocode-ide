@@ -5750,6 +5750,7 @@ mod tests {
             step_ready_block(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
             assert_eq!(person_rx.try_recv(), Ok(PermissionDecision::Deny));
 
+            assert_eq!(state.early_pipe_denies, 1);
             let (exit_gate, mut exit_continue_rx) = super::ContinueReading::pair();
             let submit_exit = super::InputEvent::Submit {
                 text: "/exit".to_string(),
@@ -5769,12 +5770,13 @@ mod tests {
                 vec![
                     (1, super::ResolvedBy::Pane),
                     (2, super::ResolvedBy::Pane),
-                    (3, super::ResolvedBy::Pane),
+                    (3, super::ResolvedBy::Dismissed),
                 ]
             );
         }
         let boundary_notes = String::from_utf8_lossy(&boundary_out);
         assert!(boundary_notes.contains("only a person may allow it"), "{boundary_notes}");
+        assert!(boundary_notes.contains("input closed:"), "{boundary_notes}");
         assert!(!boundary_notes.contains("approved once"), "{boundary_notes}");
     }
 

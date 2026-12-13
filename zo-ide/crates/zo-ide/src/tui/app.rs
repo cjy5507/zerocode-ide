@@ -14260,7 +14260,7 @@ mod tests {
         control: &mut RecordingTurnControl,
         channel: &events::EventsChannel,
         state: &mut super::TurnPriorityState,
-    ) -> (super::TurnPriorityOutcome<&'static str>, ClosingEventStream) {
+    ) -> (super::TurnPriorityOutcome<&'static str>, ClosingInput) {
         let mut pending_turn = std::future::pending::<&'static str>();
         let waiting = ui.waiting_prompt();
         let (event, mut stream) = match kind {
@@ -14325,7 +14325,7 @@ mod tests {
 
     async fn assert_no_repoll_after_input_loss(
         harness: &mut IdeTestHarness,
-        stream: &mut ClosingEventStream,
+        stream: &mut ClosingInput,
         state: &super::TurnPriorityState,
         waiting: Option<(u64, super::PromptKind)>,
     ) {
@@ -14842,32 +14842,32 @@ mod tests {
         super::apply_turn_priority_event(event, &mut pending, ui, control, ide, state)
     }
 
-    type ClosingEventStream = super::PeekableEvents<ScriptedEvents>;
+    type ClosingInput = super::PeekableEvents<ScriptedEvents>;
 
-    fn pending_closing_stream() -> ClosingEventStream {
+    fn pending_closing_stream() -> ClosingInput {
         super::PeekableEvents::new(ScriptedEvents::pending())
     }
 
     fn closing_stream(
         events: impl IntoIterator<Item = crossterm::event::Event>,
-    ) -> ClosingEventStream {
+    ) -> ClosingInput {
         super::PeekableEvents::new(closing_events(events))
     }
 
     fn closing_raw_stream(
         items: impl IntoIterator<Item = Option<std::io::Result<crossterm::event::Event>>>,
-    ) -> ClosingEventStream {
+    ) -> ClosingInput {
         super::PeekableEvents::new(ScriptedEvents {
             items: items.into_iter().collect(),
             polls: 0,
         })
     }
 
-    fn closing_stream_polls(stream: &ClosingEventStream) -> usize {
+    fn closing_stream_polls(stream: &ClosingInput) -> usize {
         stream.inner.polls
     }
 
-    fn take_ready_closing_event(stream: &mut ClosingEventStream) -> crossterm::event::Event {
+    fn take_ready_closing_event(stream: &mut ClosingInput) -> crossterm::event::Event {
         futures_util::future::FutureExt::now_or_never(futures_util::StreamExt::next(stream))
             .expect("concurrent event must remain ready on the same stream")
             .expect("stream must stay open")
@@ -14876,7 +14876,7 @@ mod tests {
 
     fn apply_closing_event<T>(
         event: super::TurnPriorityEvent<T>,
-        events: &mut ClosingEventStream,
+        events: &mut ClosingInput,
         ui: &mut super::Ui,
         control: &mut ClosingTurnControl,
         ide: Option<&events::EventsChannel>,
@@ -14962,7 +14962,7 @@ mod tests {
 
     fn step_post_turn_chain_for_test(
         termination_ready: bool,
-        events: &mut ClosingEventStream,
+        events: &mut ClosingInput,
         ui: &mut super::Ui,
         cancelled: bool,
     ) -> PostTurnStep {
@@ -16049,6 +16049,124 @@ mod tests {
             assert!(state.input_lost && state.exit_after);
             assert_eq!(ui.exit, Some(super::ExitReason::UserExit));
             harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn d9_tui_stop_isolates_a_key_already_read_before_publication() {
+        use std::sync::mpsc;
+        use std::task::Poll;
+        use std::time::Duration;
+
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use futures_util::StreamExt as _;
+        use runtime::message_stream::PermissionDecision;
+
+        let (mut ui, live) = workspace_write_ui_with_cell();
+        let mut state = super::TurnPriorityState::default();
+        let mut control = ClosingTurnControl::default();
+        let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_stop_read", "bash");
+        ui.block(prompt);
+        let key = Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        let mut read = Some(key.clone());
+        let (started, reading) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let source = futures_util::stream::poll_fn(move |_| {
+            let Some(event) = read.take() else { return Poll::Pending };
+            started.send(()).unwrap();
+            // If Stop waits for the read to finish, let the reader complete independently.
+            let _ = release.recv_timeout(Duration::from_millis(250));
+            Poll::Ready(Some(Ok(event)))
+        });
+        let mut stream = super::PeekableEvents::new(super::TerminalInbox::from_stream(source));
+        reading.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(super::apply_turn_ide_command(
+            super::Command::CancelTurn { turn_id: None }, &mut stream, &mut ui, &mut control, None, &mut state,
+        ));
+        let _ = resume.send(());
+        assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+        finish_turn_for_test(&mut ui, None);
+        let event = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(event, key);
+        assert!(matches!(ui.idle_event(&event), super::KeyOutcome::Nothing));
+        assert_eq!(*live.lock().unwrap(), Some(super::PermissionMode::WorkspaceWrite));
+    }
+
+    #[cfg(unix)]
+    async fn terminal_backlog(count: usize, first: crossterm::event::Event) -> (super::AppEvents, nix::pty::OpenptyResult) {
+        use std::os::fd::AsFd as _;
+
+        use futures_util::StreamExt as _;
+
+        let pty = crate::tui::test_pty::open_pty(None).unwrap();
+        let events = std::iter::once(first).chain(std::iter::repeat_n(crossterm::event::Event::Resize(104, 32), count - 1));
+        let source = futures_util::stream::iter(events.map(Ok)).chain(futures_util::stream::pending());
+        let inbox = super::TerminalInbox::on_test_pty(source, pty.slave.as_fd().try_clone_to_owned().unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while inbox.queued() != count {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        (super::PeekableEvents::new(inbox), pty)
+    }
+
+    #[cfg(unix)]
+    async fn disconnect_terminal(pty: nix::pty::OpenptyResult) {
+        use std::os::fd::AsFd as _;
+
+        drop(pty.master);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !crate::tui::tty::hung_up_on(pty.slave.as_fd()) {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn d9_tui_terminal_loss_beats_a_buffered_or_already_selected_approval() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use runtime::message_stream::PermissionDecision;
+
+        for (count, selected, disconnected) in [(1, false, false), (1, false, true), (1, true, true), (256, false, true)] {
+            let mut ui = marks_turn();
+            let mut control = ClosingTurnControl::default();
+            let mut state = super::TurnPriorityState::default();
+            let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_close_read", "bash");
+            ui.block(prompt);
+            let key = Event::Key(KeyEvent::from(KeyCode::Char('1')));
+            let (mut events, pty) = terminal_backlog(count, key).await;
+            let mut tty = Some(pty);
+            if disconnected && !selected {
+                disconnect_terminal(tty.take().unwrap()).await;
+            }
+            let event = poll_closing_priority_event(
+                &mut std::future::pending::<()>(), std::future::pending(), &mut events, &ui, &state, None,
+            ).await;
+            if selected {
+                assert!(matches!(event, super::TurnPriorityEvent::TerminalEvent(Some(Ok(Event::Key(_))))));
+                disconnect_terminal(tty.take().unwrap()).await;
+            }
+            let _ = super::apply_turn_priority_event(event, &mut events, &mut ui, &mut control, None, &mut state);
+            let expected = if disconnected { PermissionDecision::Deny } else { PermissionDecision::AllowOnce };
+            assert_eq!(decision.try_recv(), Ok(expected), "count={count}, selected={selected}");
+            assert_eq!(state.input_lost, disconnected);
+            assert_eq!(control.cancels.get(), usize::from(disconnected));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn d9_tui_full_inbox_cannot_hide_a_hangup_at_turn_completion() {
+        for count in [256, super::MAX_READY_EVENT_PEEK + 1] {
+            let mut ui = marks_turn();
+            let (mut events, pty) = terminal_backlog(count, crossterm::event::Event::Resize(104, 32)).await;
+            ui.pending_input.push_queued(super::Submission { text: "next".to_owned(), image_paths: Vec::new() });
+            disconnect_terminal(pty).await;
+            assert!(!super::resolve_turn_boundary(false, &mut events, &mut ui, None, true));
+            assert_eq!(ui.exit, Some(super::ExitReason::UserExit));
+            assert!(ui.pending_input.pop_next_turn().is_none());
+            assert!(!super::can_drive_autonomy_parts(false, &ui, None, true));
         }
     }
 

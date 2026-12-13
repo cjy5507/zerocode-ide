@@ -226,6 +226,14 @@ impl TerminalInbox {
         Self { events, reader }
     }
 
+    #[cfg(all(test, unix))]
+    pub(super) fn on_test_pty(
+        source: impl Stream<Item = io::Result<Event>> + Unpin + Send + 'static,
+        terminal: OwnedFd,
+    ) -> Self {
+        Self::from_stream(TerminalEvents::over(source).watching(terminal))
+    }
+
     pub(super) fn queued(&self) -> usize {
         self.events.len()
     }
