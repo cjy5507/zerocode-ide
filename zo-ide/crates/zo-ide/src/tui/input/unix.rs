@@ -16,26 +16,52 @@ const REPLY_GAP: Duration = Duration::from_millis(150);
 #[derive(Default)]
 pub(super) struct Decoder {
     pending: Vec<u8>,
+    // Restoring an interrupted sequence may produce more keys than bytes read.
+    // Stop and the next reservation must see the same unpublished keys.
+    pub(super) deferred: std::collections::VecDeque<Event>,
     pasting: bool,
-    stopped_key: bool,
-    late_opener: usize,
-    late_palette: Vec<u8>,
+    // Only bytes after this boundary can belong to an interrupted new input.
+    protected: Option<usize>,
+    expired_escape: bool,
     deadline: Option<Instant>,
     pub(super) cursor_row: Option<u16>,
     pub(super) palette: Option<Vec<u8>>,
 }
 
 impl Decoder {
+    pub(super) fn feed_reserved(
+        &mut self,
+        bytes: &[u8],
+        more: bool,
+        slots: &mut usize,
+        publish: &mut impl FnMut(Event) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut deferred = std::mem::take(&mut self.deferred);
+        let result = self.feed(bytes, more, &mut |event| {
+            if *slots != 0 {
+                *slots -= 1;
+                return publish(event);
+            }
+            // Only a suffix of the one sequence begun before this read can
+            // exceed the byte budget. Drain it before reading another batch.
+            if deferred.len() >= MAX_SEQUENCE {
+                return Err(io::Error::other("terminal recovery overflow"));
+            }
+            deferred.push_back(event);
+            Ok(())
+        });
+        self.deferred = deferred;
+        result
+    }
+
     pub(super) fn at_boundary(&self) -> bool {
-        !self.pasting && self.pending.is_empty()
+        !self.pasting && (self.pending.is_empty() || (self.pending.starts_with(b"\x1b]") && self.deadline.is_none()))
     }
 
     // Keep parsing the prefix: it may still be the start of a paste or report.
     pub(super) fn stop(&mut self) {
-        self.stopped_key = !self.pasting && self.pending.starts_with(b"\x1b")
-            && !self.pending.starts_with(b"\x1b]");
-        if self.stopped_key && self.deadline.is_none() {
-            self.deadline = Some(Instant::now() + ESC_DELAY);
+        if !self.pasting && self.pending.starts_with(b"\x1b") {
+            self.protected = Some(self.pending.len());
         }
     }
 
@@ -47,66 +73,28 @@ impl Decoder {
         if self.deadline.is_none_or(|at| now < at) {
             return None;
         }
-        let escape = self.pending == b"\x1b" && !self.stopped_key;
-        if self.pending.starts_with(b"\x1b]") {
-            // A quiet tty is not an OSC terminator. Its tail may start with
-            // a digit that would answer the next permission prompt.
-            self.late_palette = std::mem::take(&mut self.pending);
-        } else if self.stopped_key && PASTE_START.starts_with(&self.pending) {
-            self.late_opener = self.pending.len();
+        self.deadline = None;
+        if self.pending == b"\x1b" {
+            let emit = self.protected.is_none();
+            self.reset();
+            self.expired_escape = true;
+            return emit.then(|| Event::Key(KeyCode::Esc.into()));
         }
-        self.reset();
-        escape.then(|| Event::Key(KeyCode::Esc.into()))
-    }
-
-    // After Stop a partial opener may still introduce a paste or a colour
-    // reply, but must never turn an independent key into an Alt chord.
-    fn resume_opener(&mut self, byte: u8) -> bool {
-        let n = self.late_opener;
-        if n == 0 {
-            return false;
-        }
-        self.late_opener = 0;
-        if n == 1 && byte == b']' {
-            self.pending.extend_from_slice(b"\x1b]");
-        } else if byte != PASTE_START[n] {
-            return false;
-        } else if n + 1 == PASTE_START.len() {
-            self.pasting = true;
-        } else {
-            self.late_opener = n + 1;
-        }
-        true
+        // Silence is not a terminator. Repeated gaps cannot move the first
+        // ambiguous byte into the part of the reply that we own.
+        self.protected.get_or_insert(self.pending.len());
+        None
     }
 
     fn reset(&mut self) {
         self.pending.clear();
-        self.stopped_key = false;
+        self.protected = None;
         self.deadline = None;
-    }
-
-    fn resume_palette(&mut self, bytes: &[u8]) {
-        if self.late_palette.is_empty() {
-            return;
-        }
-        let reply = std::mem::take(&mut self.late_palette);
-        // A colour component has at most four hex digits. If this read
-        // already rules it out, keep the user's letters from the first one.
-        if bytes[0].is_ascii_alphabetic() {
-            if let Some(rgb) = reply.splitn(2, |&b| b == b':').nth(1) {
-                let component = rgb.rsplit(|&b| b == b'/').next().unwrap_or_default();
-                let letters = bytes.iter().take_while(|b| b.is_ascii_hexdigit()).take(5).count();
-                if component.len() + letters > 4 {
-                    return;
-                }
-            }
-        }
-        self.pending = reply;
     }
 
     // The probe deadline stops colour collection, not recognition of a reply.
     // On a truncated reply, let the caller decode the interrupting byte once.
-    fn consume_palette_byte(&mut self, byte: u8) -> bool {
+    fn consume_palette_byte(&mut self, byte: u8, publish: &mut impl FnMut(Event) -> io::Result<()>) -> io::Result<bool> {
         let payload = &self.pending[2..];
         if byte == 7 || (payload.ends_with(b"\x1b") && byte == b'\\') {
             if let Some(replies) = &mut self.palette {
@@ -115,13 +103,24 @@ impl Decoder {
                     replies.push(byte);
                 }
             }
-            self.pending.clear();
-            return true;
+            self.reset();
+            return Ok(true);
         }
         if payload.ends_with(b"\x1b") {
             // The apparent terminator was the start of another escape sequence.
-            self.pending.truncate(1);
-            return false;
+            let stopped = self.protected == Some(self.pending.len());
+            self.reset();
+            self.pending.push(0x1b);
+            self.protected = stopped.then_some(1);
+            return Ok(false);
+        }
+        if byte.is_ascii_hexdigit() && payload.contains(&b':') {
+            let component = payload.rsplit(|&b| matches!(b, b':' | b'/')).next().unwrap_or_default();
+            if component.len() >= 4 {
+                self.restore_suffix(component.len(), publish)?;
+                self.reset();
+                return Ok(false);
+            }
         }
         let continues = match payload {
             b"" => matches!(byte, b'1' | b'4'),
@@ -129,17 +128,29 @@ impl Decoder {
             b"10" | b"11" | b"4" => byte == b';',
             _ => matches!(byte.to_ascii_lowercase(), b'0'..=b'9' | b'a'..=b'f' | b'r' | b'g' | b':' | b'/' | b';' | b' ' | 0x1b),
         };
-        if continues && self.pending.len() < MAX_SEQUENCE {
+        if continues {
+            if self.pending.len() >= MAX_SEQUENCE {
+                return Err(io::Error::other("unterminated terminal colour reply"));
+            }
             self.pending.push(byte);
-            true
+            Ok(true)
         } else {
-            self.pending.clear();
-            false
+            self.reset();
+            Ok(false)
         }
     }
 
-    // Each consumed byte completes at most one event, including when the
-    // preceding bytes were consumed under a different reservation.
+    fn restore_suffix(&self, count: usize, publish: &mut impl FnMut(Event) -> io::Result<()>) -> io::Result<()> {
+        if let Some(boundary) = self.protected {
+            let start = boundary.max(self.pending.len() - count);
+            for &byte in &self.pending[start..] {
+                publish(Event::Key(raw_key(char::from(byte), false)))?;
+            }
+        }
+        Ok(())
+    }
+
+    // A byte that rules out a reply can also release its buffered suffix.
     pub(super) fn feed(
         &mut self,
         bytes: &[u8],
@@ -149,23 +160,20 @@ impl Decoder {
         if bytes.is_empty() {
             return Ok(());
         }
-        if self.stopped_key || self.pending.starts_with(b"\x1b]") {
+        if self.protected.is_some() || self.pending.starts_with(b"\x1b]") {
             self.expire(Instant::now());
         }
-        self.resume_palette(bytes);
         self.deadline = None;
         for &byte in bytes {
             if !self.pasting {
-                if self.resume_opener(byte) {
+                if std::mem::take(&mut self.expired_escape) && matches!(byte, b'[' | b']' | b'O') {
+                    self.pending.push(0x1b);
+                    self.protected = Some(1);
+                }
+                if self.pending.starts_with(b"\x1b]") && self.consume_palette_byte(byte, publish)? {
                     continue;
                 }
-                if self.pending.starts_with(b"\x1b]") {
-                    self.stopped_key = false;
-                    if self.consume_palette_byte(byte) {
-                        continue;
-                    }
-                }
-                self.recover_interrupted_input(byte);
+                self.recover_interrupted_input(byte, publish)?;
             }
             self.pending.push(byte);
             if self.pasting {
@@ -188,10 +196,10 @@ impl Decoder {
             let event = match self.pending.as_slice() {
                 b"\x1b" | b"\x1b]" | b"\x1bO" | b"\x1b[" | b"\x1b[[" => continue,
                 b"\x1b\x1b" => {
-                    if !self.stopped_key {
+                    if self.protected.is_none() {
                         publish(Event::Key(KeyCode::Esc.into()))?;
                     }
-                    self.stopped_key = false;
+                    self.protected = None;
                     self.pending.truncate(1);
                     continue;
                 }
@@ -225,7 +233,7 @@ impl Decoder {
                     text.chars().next().map(|ch| Event::Key(raw_key(ch, alt)))
                 }
             };
-            let stopped = self.stopped_key;
+            let stopped = self.protected.is_some();
             self.reset();
             if let Some(event) = event.filter(|event| !stopped || !matches!(event, Event::Key(_))) {
                 publish(event)?;
@@ -235,18 +243,17 @@ impl Decoder {
             self.deadline = match self.pending.as_slice() {
                 [0x1b, b']', ..] => Some(Instant::now() + REPLY_GAP),
                 b"\x1b" => Some(Instant::now() + ESC_DELAY),
-                _ if self.stopped_key => Some(Instant::now() + ESC_DELAY),
                 _ => None,
             };
         }
         Ok(())
     }
 
-    fn recover_interrupted_input(&mut self, byte: u8) {
+    fn recover_interrupted_input(&mut self, byte: u8, publish: &mut impl FnMut(Event) -> io::Result<()>) -> io::Result<()> {
         // Stop owns the Esc, not an Alt modifier on the next character.
-        if self.stopped_key && self.pending == b"\x1b" && !matches!(byte, b'[' | b']' | b'O') {
+        if self.protected.is_some() && self.pending == b"\x1b" && !matches!(byte, b'[' | b']' | b'O') {
             self.reset();
-            return;
+            return Ok(());
         }
         let data = self.pending.strip_prefix(b"\x1b").unwrap_or(&self.pending);
         // A new lead byte cannot complete a truncated scalar. X10 mouse
@@ -254,8 +261,13 @@ impl Decoder {
         if (data.first().is_some_and(|b| !b.is_ascii()) && byte & 0xc0 != 0x80)
             || (matches!(data, [b'[', ..] | [b'O']) && !data.starts_with(b"[M")
                 && !(0x20..=0x7e).contains(&byte)) {
+            // An explicit cancel must not first replay a pending answer.
+            if data.starts_with(b"[") && !matches!(byte, 3 | 0x1b) {
+                self.restore_suffix(data.len() - 1, publish)?;
+            }
             self.reset();
         }
+        Ok(())
     }
 }
 
@@ -575,16 +587,24 @@ mod tests {
     }
 
     #[test]
-    fn abandoned_stopped_csi_releases_a_new_digit_after_expiry() {
-        let mut decoder = Decoder::default();
-        decoder.feed(b"\x1b[4", false, &mut |_| panic!("early key")).unwrap();
-        decoder.stop();
-        if let Some(at) = decoder.deadline() {
-            assert_eq!(decoder.expire(at), None);
+    fn stopped_csi_releases_new_digits_only_after_disambiguation() {
+        for (tail, expected) in [(";2R3", "3"), (";1:3u2", "2"), ("한", "1한")] {
+            let mut decoder = Decoder::default();
+            decoder.feed(b"\x1b[4", false, &mut |_| panic!("early key")).unwrap();
+            decoder.stop();
+            if let Some(at) = decoder.deadline() {
+                assert_eq!(decoder.expire(at), None);
+            }
+            decoder.feed(b"1", false, &mut |_| panic!("ambiguous digit")).unwrap();
+            let mut events = Vec::new();
+            for byte in tail.bytes() {
+                if let Some(at) = decoder.deadline() {
+                    assert_eq!(decoder.expire(at), None);
+                }
+                decoder.feed(&[byte], false, &mut |event| { events.push(event); Ok(()) }).unwrap();
+            }
+            assert_eq!(events, decode_split(expected.as_bytes(), 0), "{tail:?}");
         }
-        let mut events = Vec::new();
-        decoder.feed(b"1", false, &mut |event| { events.push(event); Ok(()) }).unwrap();
-        assert_eq!(events, [Event::Key(KeyCode::Char('1').into())]);
     }
 
     #[test]

@@ -253,7 +253,7 @@ impl TestTerminal {
     pub(super) fn at_deadline(&mut self, offset: i32) -> Option<Event> {
         let at = self.0.deadline()?;
         let delta = std::time::Duration::from_nanos(u64::from(offset.unsigned_abs()));
-        self.0.expire(if offset < 0 { at - delta } else { at + delta })
+        self.0.expire(if offset < 0 { at.checked_sub(delta).unwrap() } else { at + delta })
     }
 }
 
@@ -295,30 +295,42 @@ fn readable_until(fd: std::os::fd::BorrowedFd<'_>, deadline: std::time::Instant)
 // The trust prompt precedes the inbox. A buffered read could strand the
 // first command in a reader that is never polled again after the answer.
 #[cfg(unix)]
-pub(crate) fn read_trust_event(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<Event> {
-    use rustix::io::{read, retry_on_intr};
+#[derive(Default)]
+pub(crate) struct TrustInput(unix::Decoder);
 
-    let mut decoder = unix::Decoder::default();
-    let mut byte = [0];
-    loop {
-        if let Some(at) = decoder.deadline() {
-            if !readable_until(fd, at)? {
-                if let Some(event) = decoder.expire(std::time::Instant::now()) {
-                    return Ok(event);
-                }
-                continue;
-            }
-        }
-        if retry_on_intr(|| read(fd, &mut byte[..]))? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        let mut event = None;
-        decoder.feed(&byte, false, &mut |decoded| {
-            event = Some(decoded);
-            Ok(())
-        })?;
-        if let Some(event) = event {
+#[cfg(unix)]
+impl TrustInput {
+    pub(crate) fn read_event(&mut self, fd: std::os::fd::BorrowedFd<'_>) -> io::Result<Event> {
+        use rustix::io::{read, retry_on_intr};
+
+        let decoder = &mut self.0;
+        // One byte can disambiguate several keys. Finish that batch before
+        // taking another byte from the terminal, even across prompt redraws.
+        if let Some(event) = decoder.deferred.pop_front() {
             return Ok(event);
+        }
+        let mut byte = [0];
+        loop {
+            if let Some(at) = decoder.deadline() {
+                if !readable_until(fd, at)? {
+                    if let Some(event) = decoder.expire(std::time::Instant::now()) {
+                        return Ok(event);
+                    }
+                    continue;
+                }
+            }
+            if retry_on_intr(|| read(fd, &mut byte[..]))? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let mut event = None;
+            let mut slots = 1;
+            decoder.feed_reserved(&byte, false, &mut slots, &mut |decoded| {
+                event = Some(decoded);
+                Ok(())
+            })?;
+            if let Some(event) = event {
+                return Ok(event);
+            }
         }
     }
 }
@@ -361,8 +373,9 @@ impl Startup<'_> {
                 break;
             }
             let limit = available.min(self.sender.capacity()).min(DECODE_BATCH);
+            let mut slots = self.sender.capacity();
             read_snapshot(self.terminal, limit, |bytes, more| {
-                self.decoder.feed(bytes, more || available > limit, &mut publish)
+                self.decoder.feed_reserved(bytes, more || available > limit, &mut slots, &mut publish)
             })?;
         }
         Ok(())
@@ -412,6 +425,7 @@ async fn read_terminal(
     let mut resize = signal(SignalKind::window_change())?;
     let mut probe = true;
     let mut deadline = None;
+    let mut resize_pending = false;
     loop {
         let resized = tokio::select! {
             biased;
@@ -445,22 +459,34 @@ async fn read_terminal(
             slot.send(Ok(event));
             Ok(())
         };
-        if resized {
+        resize_pending |= resized;
+        let mut free = slots;
+        while free != 0 {
+            let Some(event) = decoder.deferred.pop_front() else { break };
+            publish(event)?;
+            free -= 1;
+        }
+        if resize_pending && free != 0 {
             let size = rustix::termios::tcgetwinsize(fd.as_fd())?;
             publish(Event::Resize(size.ws_col, size.ws_row))?;
+            free -= 1;
+            resize_pending = false;
+        }
+        if free == 0 {
+            probe = true;
+            continue;
         }
         // A resize and a readable edge can coincide. Probe after either,
         // and after every nonempty read, until the descriptor is empty.
         let available = pending_bytes(fd)?;
-        let free = slots - usize::from(resized);
-        if available == 0 && free != 0 {
+        if available == 0 {
             if let Some(event) = decoder.expire(std::time::Instant::now()) {
                 publish(event)?;
             }
         }
         let limit = available.min(free);
         read_snapshot(fd, limit, |bytes, more| {
-            decoder.feed(bytes, more || available > limit, &mut publish)
+            decoder.feed_reserved(bytes, more || available > limit, &mut free, &mut publish)
         })?;
         probe = available != 0;
         deadline = decoder.deadline();
@@ -475,18 +501,19 @@ fn snapshot_terminal(
     prefix: &mut VecDeque<io::Result<Event>>,
 ) -> io::Result<()> {
     let count = pending_bytes(fd)?;
-    if count == 0 {
+    if count == 0 && decoder.deferred.is_empty() {
         decoder.stop();
         return Ok(());
     }
     let capacity = events.max_capacity();
     let overflow = || io::Error::other("terminal input overflow at Stop");
-    if prefix.len() + events.len() > capacity {
+    if prefix.len() + events.len() + decoder.deferred.len() > capacity {
         return Err(overflow());
     }
     while let Ok(item) = events.try_recv() {
         prefix.push_back(item);
     }
+    prefix.extend(decoder.deferred.drain(..).map(Ok));
     read_snapshot(fd, count, |bytes, more| {
         decoder.feed(bytes, more, &mut |event| {
             if prefix.len() >= capacity {
@@ -882,18 +909,66 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn one_slot_reader_keeps_recovered_keys_before_later_input() {
+        let pty = open_pty();
+        let mut master = std::fs::File::from(pty.master);
+        let mut decoder = unix::Decoder::default();
+        decoder.feed(b"\x1b[", false, &mut |_| panic!("early key")).unwrap();
+        decoder.stop();
+        decoder.feed(b"2", false, &mut |_| panic!("ambiguous digit")).unwrap();
+        let publication = Mutex::new(Source::Terminal(decoder));
+        let (sender, mut events) = mpsc::channel::<io::Result<Event>>(1);
+        master.write_all("\r한".as_bytes()).unwrap();
+        wait_for_bytes(&pty.slave, 4);
+        let receive = async {
+            for key in [KeyCode::Char('2'), KeyCode::Enter, KeyCode::Char('한')] {
+                assert_eq!(events.recv().await.unwrap().unwrap(), Event::Key(key.into()));
+            }
+            events.close();
+        };
+        let read = read_terminal(Arc::new(pty.slave), &sender, &publication);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = read => panic!("reader ended early: {result:?}"),
+                () = receive => {}
+            }
+        }).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_prompt_reads_recovered_keys_in_order_before_the_next_command() {
+        for pair in ["31", "32", "a3"] {
+            let pty = open_pty();
+            let mut input = TrustInput::default();
+            input.0.feed(b"\x1b]11;rgb:abc", false, &mut |_| panic!("early key")).unwrap();
+            assert_eq!(input.0.expire(input.0.deadline().unwrap()), None);
+            let mut master = std::fs::File::from(pty.master);
+            let tail = "한\r";
+            master.write_all(format!("{pair}{tail}").as_bytes()).unwrap();
+            wait_for_bytes(&pty.slave, pair.len() + tail.len());
+            for ch in pair.chars() {
+                assert_eq!(input.read_event(pty.slave.as_fd()).unwrap(), Event::Key(KeyCode::Char(ch).into()), "{pair}");
+                assert_eq!(pending_bytes(&pty.slave).unwrap(), tail.len());
+            }
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn trust_prompt_leaves_the_first_command_on_the_pty() {
         let pty = open_pty();
         let mut master = std::fs::File::from(pty.master);
         let fd = pty.slave.as_fd();
         for tail in ["한\r", "abc\r", "\x1b[200~한\r\x1b[201~"] {
+            let mut input = TrustInput::default();
             let batch = format!("\x1b[B\x1b[200~1\r\x1b[201~3{tail}");
             master.write_all(batch.as_bytes()).unwrap();
             wait_for_bytes(&pty.slave, batch.len());
-            assert_eq!(read_trust_event(fd).unwrap(), Event::Key(KeyCode::Down.into()));
-            assert_eq!(read_trust_event(fd).unwrap(), Event::Paste("1\r".into()));
-            assert_eq!(read_trust_event(fd).unwrap(), Event::Key(KeyCode::Char('3').into()));
+            assert_eq!(input.read_event(fd).unwrap(), Event::Key(KeyCode::Down.into()));
+            assert_eq!(input.read_event(fd).unwrap(), Event::Paste("1\r".into()));
+            assert_eq!(input.read_event(fd).unwrap(), Event::Key(KeyCode::Char('3').into()));
             assert_eq!(pending_bytes(&pty.slave).unwrap(), tail.len());
             let mut remaining = Vec::new();
             read_snapshot(&pty.slave, tail.len(), |bytes, _| {

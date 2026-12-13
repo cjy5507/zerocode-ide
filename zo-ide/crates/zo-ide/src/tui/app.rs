@@ -16731,6 +16731,58 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn fragment_second_choice_is_not_always_denial() {
+        use runtime::message_stream::types::PermissionChoice;
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for (key, expected) in [(b'2', PermissionDecision::AllowOnce), (b'3', PermissionDecision::Deny)] {
+            let mut tty = crate::tui::input::TestTerminal::default();
+            let mut ui = marks_turn();
+            assert!(tty.read(b"\x1b[4;").is_empty());
+            tty.stop();
+            let (mut block, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_three", "bash");
+            let RenderBlock::PermissionPrompt(prompt) = &mut block else { unreachable!() };
+            prompt.choices[0].key = 'o';
+            prompt.choices.insert(0, PermissionChoice {
+                key: 'y', label: "Allow".to_string(), decision: PermissionDecision::AllowAlways,
+            });
+            arrive(&mut ui, block);
+            for byte in b"2R" {
+                dispatch_terminal(&mut ui, tty.at_deadline(0));
+                dispatch_terminal(&mut ui, tty.read(&[*byte]));
+                assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
+            }
+            dispatch_terminal(&mut ui, tty.read(&[key]));
+            assert_eq!(decision.try_recv(), Ok(expected));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fragment_interrupted_paste_opener_preserves_denial_and_explicit_cancel() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for next in ["한", "\u{3}", "\u{1b}"] {
+            let mut tty = crate::tui::input::TestTerminal::default();
+            let mut ui = marks_turn();
+            assert!(tty.read(b"\x1b[").is_empty());
+            tty.stop();
+            let (block, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_cut", "bash");
+            arrive(&mut ui, block);
+            dispatch_terminal(&mut ui, tty.at_deadline(1));
+            dispatch_terminal(&mut ui, tty.read(b"2"));
+            dispatch_terminal(&mut ui, tty.at_deadline(1));
+            assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
+            dispatch_terminal(&mut ui, tty.read(next.as_bytes()));
+            dispatch_terminal(&mut ui, tty.at_deadline(0));
+            assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny), "{next:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn fragment_idle_paste_cannot_cycle_access_after_escape_timeout() {
         let tail = b"[200~\x1b[Z\x1b[201~";
         for width in 1..=tail.len() {

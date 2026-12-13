@@ -342,6 +342,8 @@ fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
     let mut selected = TRUST_DEFAULT;
     let mut drawn = 0usize;
     let mut interrupted = false;
+    #[cfg(unix)]
+    let mut input = crate::tui::input::TrustInput::default();
     let answer = loop {
         let rows = trust_rows(&folder, selected, width, color);
         // The mark on the chosen row says where the person is; the cursor
@@ -360,7 +362,7 @@ fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
         }
         drawn = rows.len();
         #[cfg(unix)]
-        let event = crate::tui::input::read_trust_event(std::io::stdin().as_fd());
+        let event = input.read_event(std::io::stdin().as_fd());
         #[cfg(not(unix))]
         let event = crossterm::event::read();
         let key = match event {
