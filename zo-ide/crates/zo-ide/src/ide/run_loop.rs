@@ -390,6 +390,7 @@ struct TurnLoopState {
     input_open: bool,
     cancel_state: TurnCancelState,
     stale_prompt: Option<CancelledPrompt>,
+    early_pipe_denies: usize,
 }
 
 impl TurnLoopState {
@@ -402,6 +403,7 @@ impl TurnLoopState {
             input_open: true,
             cancel_state: TurnCancelState::Active,
             stale_prompt: None,
+            early_pipe_denies: 0,
         }
     }
 
@@ -1556,6 +1558,26 @@ fn handle_turn_submission<W: Write>(
     )
 }
 
+fn is_early_pipe_deny(line: &str) -> bool {
+    line.trim().eq_ignore_ascii_case("n")
+}
+
+fn try_apply_early_pipe_deny(prompt: PendingPrompt) -> Option<PendingPrompt> {
+    match prompt {
+        PendingPrompt::Permission(inner)
+            if !inner.person_only
+                && super::prompt::parse_permission_answer("n", &inner)
+                    == Some(runtime::message_stream::PermissionDecision::Deny) =>
+        {
+            let _ = inner
+                .responder
+                .send(runtime::message_stream::PermissionDecision::Deny);
+            None
+        }
+        other => Some(other),
+    }
+}
+
 fn handle_turn_input_event<W: Write, H: TurnLoopHooks>(
     event: Option<InputEvent>,
     state: &mut TurnLoopState,
@@ -1571,7 +1593,14 @@ fn handle_turn_input_event<W: Write, H: TurnLoopHooks>(
             text: line,
             continue_reading,
         }) => {
-            if handle_turn_submission_with_hooks(
+            if policy.unattended
+                && !policy.autonomous
+                && state.pending.is_none()
+                && is_early_pipe_deny(&line)
+            {
+                state.early_pipe_denies = state.early_pipe_denies.saturating_add(1);
+                allow_continue(continue_reading);
+            } else if handle_turn_submission_with_hooks(
                 line,
                 continue_reading,
                 &mut state.pending,
@@ -1676,6 +1705,16 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
             PromptKind::Question
         });
     }
+    let prompt = if policy.unattended && !policy.autonomous && state.early_pipe_denies > 0 {
+        let Some(prompt) = try_apply_early_pipe_deny(prompt) else {
+            state.early_pipe_denies -= 1;
+            hooks.retire_prompt(published, ResolvedBy::Pane);
+            return None;
+        };
+        prompt
+    } else {
+        prompt
+    };
     (state.pending, state.pending_id) = settle_or_park_prompt_with_retire(
         prompt,
         published,
