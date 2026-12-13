@@ -2854,8 +2854,7 @@
   let activeSnapshot = null;
   async function rehydrateActiveChannelSnapshot(channelId = state.activeChannelId) {
     if (!channelId || channelId !== state.activeChannelId) return;
-    const current = currentChannelRead(channelId);
-    const request = { channelId, updatedBots: new Set() };
+    const request = { channelId, current: currentChannelRead(channelId), updatedBots: new Set() };
     // A snapshot taken during Stop may still list the old turn or omit it before it finishes.
     for (const botId of state.stopActions) {
       if (matchesTurnChannel(botId, channelId)) request.updatedBots.add(botId);
@@ -2864,7 +2863,7 @@
     const snap = await invokeCmd("bots_active_turns_snapshot", { channel_id: channelId }).catch(() => null);
     if (activeSnapshot !== request) return;
     activeSnapshot = null;
-    if (!snap || typeof snap !== "object" || !current()
+    if (!snap || typeof snap !== "object" || !request.current()
       || (snap.channel_id && snap.channel_id !== channelId) || deletedChannelIds.has(channelId)) return;
 
     if (Array.isArray(snap.streams)) {
@@ -6647,10 +6646,13 @@
     dom.viewport.addEventListener("auxclick", openBotLink);
     // The bubble of a turn still being written grows below the rows: a reader at the end is carried along with it.
     if (typeof ResizeObserver === "function") new ResizeObserver(() => vlist.followEnd()).observe(dom.liveStreamBanner);
-    let shownVisit = null;
+    let shownSnapshot = null;
     document.addEventListener("visibilitychange", () => {
       document.documentElement.dataset.windowHidden = String(document.hidden);
-      if (document.hidden) return;
+      if (document.hidden) {
+        shownSnapshot = null;
+        return;
+      }
       if (sharedContextDirtyWhileHidden) {
         sharedContextDirtyWhileHidden = false;
         void refreshSharedContext();
@@ -6672,15 +6674,15 @@
         renderQueueTray();
         void refreshChannelUsageRollup(state.activeChannelId);
       }
-      // Showing the window can also focus it before the first paint. Read once, without delaying either event.
-      shownVisit = channelVisit;
-      requestAnimationFrame(() => { shownVisit = null; });
+      // Focus can follow a paint, or the read can fail before the first paint.
       void rehydrateActiveChannelSnapshot();
+      shownSnapshot = activeSnapshot;
     });
-    window.addEventListener("blur", () => { shownVisit = null; });
+    window.addEventListener("blur", () => { shownSnapshot = null; });
     window.addEventListener("focus", () => {
-      if (!document.hidden && shownVisit !== channelVisit) void rehydrateActiveChannelSnapshot();
-      shownVisit = null;
+      if (document.hidden) return;
+      if (activeSnapshot && activeSnapshot === shownSnapshot && activeSnapshot.current()) return;
+      void rehydrateActiveChannelSnapshot();
     });
     window.addEventListener("pagehide", () => {
       vlist.destroy();

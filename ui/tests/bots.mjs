@@ -1427,17 +1427,21 @@ async function checkRoomReturns(page, baseUrl) {
   });
 
   await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
-  await stageB2Case(page, baseUrl, "one snapshot per window return", async () => {
-    await page.clock.pauseAt(new Date("2026-01-01T01:00:00Z"));
-    const events = (...types) => page.evaluate((types) => {
-      for (const type of types) {
-        if (type === "focus" || type === "blur") window.dispatchEvent(new Event(type));
-        else {
-          Object.defineProperty(document, "hidden", { configurable: true, value: type === "hidden" });
-          document.dispatchEvent(new Event("visibilitychange"));
-        }
+  let hour = 1;
+  const windowReturn = (name, run) => stageB2Case(page, baseUrl, name, async () => {
+    await page.clock.pauseAt(new Date(Date.UTC(2026, 0, 1, hour++)));
+    try { await run(); } finally { await page.clock.resume(); }
+  });
+  const events = (...types) => page.evaluate((types) => {
+    for (const type of types) {
+      if (type === "focus" || type === "blur") window.dispatchEvent(new Event(type));
+      else {
+        Object.defineProperty(document, "hidden", { configurable: true, value: type === "hidden" });
+        document.dispatchEvent(new Event("visibilitychange"));
       }
-    }, types);
+    }
+  }, types);
+  await windowReturn("one snapshot per window return", async () => {
     const before = await snapshots();
     await page.evaluate((snap) => {
       const state = window.__TEST_STATE__;
@@ -1473,7 +1477,59 @@ async function checkRoomReturns(page, baseUrl) {
     await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
     expect(await snapshots() === paired + 4 && await page.locator("#btn-stop-turn").isHidden(), "a failed separate return must not revive the earlier snapshot");
   });
-  await page.clock.resume();
+
+  const holdReturn = async () => {
+    await page.evaluate((snap) => { Object.assign(window.__TEST_STATE__, { activeTurnsSnapshot: snap, holdSnapshot: true }); }, pending);
+    await events("hidden", "visible");
+    await page.evaluate(() => { window.__TEST_STATE__.failSnapshot = true; });
+  };
+  for (const delay of [40, 420]) {
+    const name = `focus ${delay} ms after showing the window`;
+    await windowReturn(name, async () => {
+      const before = await snapshots();
+      await holdReturn();
+      await page.evaluate(() => { requestAnimationFrame(() => { window.__TEST_STATE__.painted = true; }); });
+      await page.clock.runFor(delay);
+      expect(await snapshots() === before + 1 && await page.evaluate(() => window.__TEST_STATE__.painted && !!window.__TEST_STATE__.releaseSnapshot),
+        `${name}: the first read must still be pending after a frame`);
+      await events("focus");
+      await page.clock.runFor(120);
+      const reads = await snapshots() - before;
+      expect(reads === 1, `${name}: expected one snapshot, got ${reads}`);
+      await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+      expect(await working(), `${name}: keep the question, stream, progress and enabled Stop`);
+    });
+  }
+
+  for (const reason of ["blur", "hidden", "channel_cleared"]) {
+    await windowReturn(`focus after ${reason}`, async () => {
+      const before = await snapshots();
+      await holdReturn();
+      if (reason === "channel_cleared") {
+        await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "channel_cleared", channel_id: "ch-main" }));
+        await events("focus");
+      } else if (reason === "hidden") await events("hidden", "visible", "focus");
+      else await events("blur", "focus");
+      await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+      expect(await snapshots() === before + 2 && await page.locator("#btn-stop-turn").isHidden()
+        && !await page.locator('[data-approval-id="ask-now"]').count(), `${reason}: a failed new read must not revive the old turn`);
+    });
+  }
+
+  for (const fail of [true, false]) {
+    const name = `focus before paint after the first snapshot ${fail ? "fails" : "finishes"}`;
+    await windowReturn(name, async () => {
+      const before = await snapshots();
+      await page.evaluate((fail) => {
+        window.__TEST_STATE__.failSnapshot = fail;
+        window.__TEST_STATE__.activeTurnsSnapshot = { streams: [], pending_approvals: [] };
+      }, fail);
+      await events("hidden", "visible");
+      await page.evaluate((snap) => { Object.assign(window.__TEST_STATE__, { activeTurnsSnapshot: snap, failSnapshot: false }); }, pending);
+      await events("focus");
+      expect(await snapshots() === before + 2 && await working(), `${name}: read again and restore the current turn`);
+    });
+  }
 }
 
 async function checkRoomActivity(page, baseUrl) {
