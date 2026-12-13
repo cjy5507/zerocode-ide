@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use crate::orchestration::restart_census::Busy;
+
 /// A road out of this window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExitRoad {
@@ -24,8 +26,7 @@ pub(crate) enum ExitRoad {
     /// The last window closed — its red button, ⌘W. tauri says so only
     /// once the window is gone (`ExitRequested` without a code).
     Close,
-    /// `terminate:` — ⌘Q, the Dock's Quit, a logout or a shutdown. The app
-    /// hears it only as it ends (`RunEvent::Exit`), so nothing can ask first.
+    /// `terminate:` — ⌘Q, the Dock's Quit, a logout or a shutdown.
     Terminate,
     /// The menu-bar icon's Quit.
     Tray,
@@ -83,9 +84,7 @@ impl fmt::Display for ExitRoad {
     }
 }
 
-/// The two roads that ask before they go (t-6428): a restart button, and
-/// the main window's close. The others cannot ask — `terminate:` is heard
-/// only as the app ends — or are the window's own.
+/// A restart button, or the main window's close (also used by macOS Quit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Asking {
     Restart(Option<RestartDoor>),
@@ -130,12 +129,6 @@ pub(crate) struct Patience {
     /// The longest 「끝나면」 waits for the first gap: nothing running under
     /// any worker's pane and nothing the window could not read.
     pub(crate) gap_wait_ms: i64,
-    /// How long the question stands unanswered before the road goes anyway;
-    /// `None` stands until someone answers.
-    pub(crate) answer_ms: Option<i64>,
-    /// Whether a wait that runs out leaves anyway — the person asked to go —
-    /// or asks again.
-    pub(crate) overdue_leaves: bool,
     /// How long the road's notice stands on the screen before it goes, once
     /// it has been decided (t-67936) — by a press, or by a wait that found
     /// its gap; `None` goes at once.
@@ -164,20 +157,14 @@ pub(crate) struct Patience {
 /// stopped that long is reading, not mid-word.
 const RESTART_PATIENCE: Patience = Patience {
     gap_wait_ms: 30 * MINUTE_MS,
-    answer_ms: None,
-    overdue_leaves: false,
     notice_ms: Some(10 * SECOND_MS),
     rest_ms: 5 * SECOND_MS,
 };
 
-/// A close waits ten minutes (82 % of those commands end within it) and then
-/// goes, because closing is the person leaving; and its question stands one
-/// minute, so a close nobody is there to answer still closes. It shows no
-/// notice: the person pressed the close of the window they are looking at.
+/// A close waits ten minutes (82 % of those commands end within it) and
+/// then asks again. Silence is not permission to interrupt work.
 const CLOSE_PATIENCE: Patience = Patience {
     gap_wait_ms: 10 * MINUTE_MS,
-    answer_ms: Some(MINUTE_MS),
-    overdue_leaves: true,
     notice_ms: None,
     rest_ms: 0,
 };
@@ -192,23 +179,13 @@ pub(crate) enum Choice {
     Now,
     /// 「끝나면」, and the first gap came.
     Gap,
-    /// 「끝나면」, and the wait ran out on a road that leaves anyway.
-    Overdue,
-    /// The question stood unanswered for its whole time.
-    Unanswered,
-    /// The census did not answer within [`LEDGER_PATIENCE`] (t-49062): a way
-    /// out the person took went on without asking.
-    Unread,
 }
 
 /// Each choice's word in the goodbye's line, in one table.
-const CHOICES: [(Choice, &str); 6] = [
+const CHOICES: [(Choice, &str); 3] = [
     (Choice::Unasked, "unasked"),
     (Choice::Now, "now"),
     (Choice::Gap, "gap"),
-    (Choice::Overdue, "overdue"),
-    (Choice::Unanswered, "unanswered"),
-    (Choice::Unread, "unread"),
 ];
 
 impl Choice {
@@ -320,7 +297,7 @@ pub(crate) enum ExitBeat {
     /// The notice's line moved — or it was just raised (t-67936).
     Notice(NoticeLine),
     /// The wait ran out on a road that asks again.
-    AskAgain(Asking),
+    AskAgain(Asking, Busy, Option<u64>),
     /// Go, by this road.
     Leave(Asking),
     /// The census did not answer the wait on this road within
@@ -333,11 +310,16 @@ pub(crate) enum ExitBeat {
 #[derive(Debug, Default)]
 struct Exiting {
     road: Option<ExitRoad>,
-    /// A question standing, and since when.
-    question: Option<(Asking, i64)>,
+    /// The close question to re-send if the webview was not listening yet.
+    question: Option<Busy>,
+    /// A cancelled census or a late answer must not authorize a later close.
+    request: u64,
+    /// Quit ends the app even if another window is open. It is not an exit
+    /// road until the shared close decision has actually approved it.
+    quit: bool,
     wait: Option<Wait>,
     choice: Choice,
-    /// The person chose to go, the road went for them, or the census found
+    /// The person chose to go, or the census found
     /// nothing a close would cut: the next close passes without a question.
     confirmed: bool,
     /// A close's census being read off the close event (t-49062): the close
@@ -363,6 +345,8 @@ struct Exiting {
 static EXITING: Mutex<Exiting> = Mutex::new(Exiting {
     road: None,
     question: None,
+    request: 0,
+    quit: false,
     wait: None,
     choice: Choice::Unasked,
     confirmed: false,
@@ -479,19 +463,48 @@ pub(crate) fn choice() -> Choice {
     exiting().choice
 }
 
-/// A question stands on this road, from now: the close's minute runs — in
-/// place of any wait or notice another road had going.
-fn asked(state: &mut Exiting, asking: Asking, now_ms: i64) {
-    state.question = Some((asking, now_ms));
+/// Invalidate outstanding reads and webview replies together, under the lock.
+fn next_request(state: &mut Exiting) {
+    state.request += 1;
+    state.reading = false;
+    state.question = None;
+}
+
+fn asked(state: &mut Exiting, busy: Busy) -> u64 {
+    state.question = Some(busy);
     state.wait = None;
     state.notice = None;
+    state.request
+}
+
+/// Only the answer to the current question can authorize a close. Restart
+/// buttons ask in the webview and must not inherit a pending system quit.
+fn answer(state: &mut Exiting, asking: Asking, close_id: Option<u64>) -> Result<(), String> {
+    if state.road.is_some()
+        || state.confirmed
+        || (asking == Asking::Close
+            && (state.question.is_none() || close_id != Some(state.request)))
+    {
+        return Err("이미 끝난 종료 요청입니다".into());
+    }
+    if asking != Asking::Close {
+        state.quit = false;
+    }
+    next_request(state);
+    Ok(())
 }
 
 /// 「끝나면」: wait on this road for the first gap, from now — armed by
 /// `by`, the window's word for the hand that pressed it (t-67936).
-pub(crate) fn arm(asking: Asking, now_ms: i64, by: Option<&str>) {
+pub(crate) fn arm(
+    asking: Asking,
+    now_ms: i64,
+    by: Option<&str>,
+    close_id: Option<u64>,
+) -> Result<Option<Busy>, String> {
     let mut state = exiting();
-    state.question = None;
+    let busy = state.question.filter(|_| asking == Asking::Close);
+    answer(&mut state, asking, close_id)?;
     state.notice = None;
     state.by = Some((asking, crate::cmd::board::window_word(by)));
     state.wait = Some(Wait {
@@ -500,6 +513,7 @@ pub(crate) fn arm(asking: Asking, now_ms: i64, by: Option<&str>) {
         told: None,
         unread_said: false,
     });
+    Ok(busy)
 }
 
 /// 「지금」 — or a door that asked nothing, because nothing it would cut was
@@ -511,23 +525,47 @@ pub(crate) fn leave_now(
     choice: Choice,
     by: Option<&str>,
     now_ms: i64,
-) -> Option<NoticeLine> {
+    close_id: Option<u64>,
+) -> Result<Option<NoticeLine>, String> {
     let mut state = exiting();
+    answer(&mut state, asking, close_id)?;
     state.by = Some((asking, crate::cmd::board::window_word(by)));
-    match go(&mut state, asking, choice, now_ms) {
+    Ok(match go(&mut state, asking, choice, now_ms) {
         ExitBeat::Notice(line) => Some(line),
         _ => None,
-    }
+    })
 }
 
 /// 「취소」: no question stands, nothing waits and no notice runs.
-pub(crate) fn cancel() {
-    let mut state = exiting();
-    state.question = None;
+pub(crate) fn cancel(close_id: Option<u64>) {
+    cancel_request(&mut exiting(), close_id);
+}
+
+fn cancel_request(state: &mut Exiting, close_id: Option<u64>) {
+    if state.confirmed || state.road.is_some() || close_id.is_some_and(|id| id != state.request) {
+        return;
+    }
+    next_request(state);
+    state.quit = false;
     state.wait = None;
     state.notice = None;
     state.hand_ms = None;
     state.by = None;
+}
+
+pub(crate) fn approved_quit() -> bool {
+    let state = exiting();
+    state.quit && state.confirmed
+}
+
+/// Failing to post an approved close must not let a future press skip its census.
+pub(crate) fn close_failed() {
+    let mut state = exiting();
+    if state.road.is_none() {
+        state.confirmed = false;
+        state.choice = Choice::Unasked;
+        cancel_request(&mut state, None);
+    }
 }
 
 /// The person's hands moved at `at_ms`, as the window saw them (t-67936): a
@@ -575,6 +613,7 @@ fn door_said(state: &Exiting, road: ExitRoad) -> String {
             && match road {
                 ExitRoad::Restart(_) => matches!(asking, Asking::Restart(_)),
                 ExitRoad::Close => *asking == Asking::Close,
+                ExitRoad::Terminate if state.quit => *asking == Asking::Close,
                 _ => false,
             }
     });
@@ -700,25 +739,15 @@ pub(crate) trait Closing: Send + Sync + 'static {
     /// Who leaving would cut. It asks the ledger's actor, whose mailbox
     /// holds four commands and waits when full, and runs the host's `ps` —
     /// so it is read on a thread of its own, never in the close event.
-    fn census(&self) -> crate::orchestration::restart_census::Busy;
-    /// Work in progress: the close's question goes to the person.
-    fn ask(&self, busy: crate::orchestration::restart_census::Busy);
-    /// Nothing in progress, or a census that did not answer: the window
-    /// closes again, and passes.
+    fn census(&self) -> Busy;
+    /// False if the question could not be sent. A later press can try again.
+    fn ask(&self, busy: Busy, close_id: u64) -> bool;
+    /// Nothing in progress: the window closes again, and passes.
     fn close(&self);
 }
 
-/// Whether a press of the main window's close is held (t-6428) — the road
-/// the window was left by nine times in nine before this. A close the
-/// person chose, or one the road went for them, passes; a close that
-/// already has a question standing, a wait armed or its census being read
-/// keeps it; otherwise the close is held while the census is read on a
-/// thread of its own, and the census answers: work in progress asks, the
-/// question's minute running on the beat, and nothing in progress closes
-/// the window again, unasked. A census that does not answer within
-/// [`LEDGER_PATIENCE`] closes it all the same: the person pressed it, and a
-/// close that waits on the ledger's actor for good is a close that does not
-/// work — the goodbye's line says the census went unread.
+/// Hold the close while the census runs. Only known idle or an explicit
+/// decision lets the window close; a missing census counts as unknown.
 ///
 /// The close event runs on the main thread, so nothing here waits on
 /// another thread (t-49062): twice on 2026-10-12 a close's census put its
@@ -727,7 +756,12 @@ pub(crate) trait Closing: Send + Sync + 'static {
 /// (2,027 ms) until it was started again 20 and 34 s later, and the person
 /// saw a crash.
 pub(crate) fn close_pressed(window: impl Closing) -> bool {
-    press_close(&EXITING, window)
+    press_close(&EXITING, window, false)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn quit_pressed(window: impl Closing) -> bool {
+    press_close(&EXITING, window, true)
 }
 
 /// The thread a close's census is read on, by the name a sample shows.
@@ -738,83 +772,92 @@ const CLOSE_THREAD: &str = "zerocode-close";
 const WAIT_CENSUS_THREAD: &str = "zerocode-wait-census";
 
 /// [`close_pressed`], on the way out `cell` holds.
-fn press_close(cell: &'static Mutex<Exiting>, window: impl Closing) -> bool {
-    {
+fn press_close(cell: &'static Mutex<Exiting>, window: impl Closing, quit: bool) -> bool {
+    let (reading, question) = {
         let mut state = lock(cell);
-        if state.confirmed {
+        if state.road.is_some() {
             return false;
         }
-        if holds_close(&state) {
+        if state.confirmed {
+            // Let the approved window.close() through. A concurrent Quit
+            // must not preempt the already scheduled close or restart.
+            return quit;
+        }
+        if state.reading || state.wait.is_some() || state.notice.is_some() {
             return true;
         }
+        // emit_to can succeed without a listener during page load. Re-send
+        // the same question on retry, never a second decision or census.
+        if state.question.is_none() {
+            next_request(&mut state);
+            state.quit = quit;
+        }
         state.reading = true;
-    }
-    let spawned = std::thread::Builder::new()
+        (
+            Reading {
+                cell,
+                id: state.request,
+            },
+            state.question,
+        )
+    };
+    // Even if spawning fails the closure drops Reading and the next press
+    // can retry. Never turn an unavailable thread into permission to quit.
+    if let Err(error) = std::thread::Builder::new()
         .name(CLOSE_THREAD.to_string())
-        .spawn(move || read_close(cell, window));
-    if spawned.is_err() {
-        // No thread to read it on: the close goes as it came, and the
-        // goodbye still reads the census and puts every seated worker to
-        // sleep on the way out.
-        lock(cell).reading = false;
-        return false;
+        .spawn(move || read_close(reading, question, window))
+    {
+        eprintln!("exit: cannot start close census: {error}");
     }
     true
 }
 
 /// A close's census, read off the close event, and what it answers.
-fn read_close(cell: &'static Mutex<Exiting>, window: impl Closing) {
-    let _reading = Reading(cell);
+fn read_close(reading: Reading, question: Option<Busy>, window: impl Closing) {
     let window = Arc::new(window);
-    let reader = Arc::clone(&window);
-    match census_within(CENSUS_THREAD, move || reader.census()) {
-        Some(busy) if busy.busy => {
-            asked(&mut lock(cell), Asking::Close, crate::now_epoch_ms());
-            window.ask(busy);
+    let busy = question.unwrap_or_else(|| {
+        let reader = Arc::clone(&window);
+        census_within(CENSUS_THREAD, move || reader.census()).unwrap_or(UNREAD)
+    });
+    {
+        let mut state = lock(reading.cell);
+        if state.request != reading.id || state.road.is_some() || state.confirmed {
+            return;
         }
-        answered => {
-            {
-                let mut state = lock(cell);
-                state.confirmed = true;
-                if answered.is_none() {
-                    state.choice = Choice::Unread;
-                }
-            }
-            window.close();
+        if busy.busy {
+            asked(&mut state, busy);
+        } else {
+            settle(&mut state, Asking::Close, Choice::Unasked);
         }
+    }
+    if !busy.busy {
+        window.close();
+    } else if !window.ask(busy, reading.id) {
+        cancel_request(&mut lock(reading.cell), Some(reading.id));
     }
 }
 
 /// A close's census being read, until the reading ends however it ends —
 /// answered, unanswered, or a door that panicked — so the press after it
 /// reads again rather than being held by a reading nobody is doing.
-struct Reading(&'static Mutex<Exiting>);
+struct Reading {
+    cell: &'static Mutex<Exiting>,
+    id: u64,
+}
 
 impl Drop for Reading {
     fn drop(&mut self) {
-        lock(self.0).reading = false;
+        let mut state = lock(self.cell);
+        if state.request == self.id {
+            state.reading = false;
+        }
     }
 }
 
-/// Whether the close already has a question standing, a wait armed or its
-/// census being read: a second press of the close keeps it rather than
-/// asking twice.
-fn holds_close(state: &Exiting) -> bool {
-    state.reading
-        || state
-            .question
-            .is_some_and(|(asking, _)| asking == Asking::Close)
-        || state
-            .wait
-            .as_ref()
-            .is_some_and(|wait| wait.asking == Asking::Close)
-}
-
-/// Whether anything on the way out needs the beat: a question standing, a
-/// wait armed or a notice running.
+/// A question needs no timer. Only waits and restart notices need the beat.
 pub(crate) fn watching() -> bool {
     let state = exiting();
-    state.question.is_some() || state.wait.is_some() || state.notice.is_some()
+    state.wait.is_some() || state.notice.is_some()
 }
 
 /// The beat's second (t-6428): `read` is the census, read only while a wait
@@ -855,9 +898,13 @@ fn beat_on(
     now_ms: i64,
     read: impl FnOnce() -> crate::orchestration::restart_census::Busy + Send + 'static,
 ) -> ExitBeat {
-    if lock(cell).wait.is_none() {
-        return step(&mut lock(cell), now_ms, None);
-    }
+    let request = {
+        let mut state = lock(cell);
+        if state.wait.is_none() {
+            return step(&mut state, now_ms, None);
+        }
+        state.request
+    };
     let busy = if out.swap(true, Ordering::AcqRel) {
         None
     } else {
@@ -870,6 +917,9 @@ fn beat_on(
         })
     };
     let mut state = lock(cell);
+    if state.request != request || state.road.is_some() {
+        return ExitBeat::Nothing;
+    }
     let Some(asking) = state.wait.as_ref().map(|wait| wait.asking) else {
         return step(&mut state, now_ms, None);
     };
@@ -912,27 +962,18 @@ fn step(
     if state.notice.is_some() {
         return noticed(state, now_ms);
     }
-    if let Some((asking, since_ms)) = state.question
-        && asking
-            .patience()
-            .answer_ms
-            .is_some_and(|limit| now_ms.saturating_sub(since_ms) >= limit)
-    {
-        return go(state, asking, Choice::Unanswered, now_ms);
-    }
     let (Some(wait), Some(busy)) = (state.wait.clone(), busy) else {
         return ExitBeat::Nothing;
     };
-    if busy.gap {
+    // A restart can resume a worker between commands. Quit cannot.
+    if busy.gap && (wait.asking != Asking::Close || !busy.busy) {
         return go(state, wait.asking, Choice::Gap, now_ms);
     }
     let patience = wait.asking.patience();
     if now_ms.saturating_sub(wait.since_ms) >= patience.gap_wait_ms {
-        if patience.overdue_leaves {
-            return go(state, wait.asking, Choice::Overdue, now_ms);
-        }
         state.wait = None;
-        return ExitBeat::AskAgain(wait.asking);
+        let close_id = (wait.asking == Asking::Close).then(|| asked(state, busy));
+        return ExitBeat::AskAgain(wait.asking, busy, close_id);
     }
     let line = WaitLine::of(wait.asking, busy, now_ms.saturating_sub(wait.since_ms));
     let told = (line.running, line.unknown, line.waited_min);
@@ -1142,10 +1183,8 @@ mod tests {
         assert_eq!(idle.hand_ms, None);
     }
 
-    /// t-67936: a close shows no notice — the person pressed the close of
-    /// the window they are looking at — so 「지금 종료」 and a close's
-    /// unanswered minute still go at once; and a question standing replaces
-    /// a restart's notice rather than leaving it counting under the question.
+    /// An explicit close needs no notice. A question must never leave a
+    /// notice counting down behind it.
     #[test]
     fn a_close_goes_without_a_notice_and_a_question_takes_a_notices_place() {
         let mut close = Exiting::default();
@@ -1157,7 +1196,7 @@ mod tests {
         let mut state = Exiting::default();
         let _ = go(&mut state, Asking::Restart(None), Choice::Unasked, 0);
         assert!(state.notice.is_some());
-        asked(&mut state, Asking::Close, 1_000);
+        asked(&mut state, UNREAD);
         assert!(state.notice.is_none() && state.question.is_some());
     }
 
@@ -1227,20 +1266,20 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_wait_that_runs_out_asks_again_and_a_close_wait_goes() {
+    fn a_wait_that_runs_out_asks_again_instead_of_cutting_work() {
         let mut restart = waiting_on(Asking::Restart(None));
         assert_eq!(
             step(&mut restart, 30 * MINUTE, Some(census(1, 0))),
-            ExitBeat::AskAgain(Asking::Restart(None))
+            ExitBeat::AskAgain(Asking::Restart(None), census(1, 0), None)
         );
         assert!(restart.wait.is_none() && !restart.confirmed);
         assert_eq!(restart.choice, Choice::Unasked);
         let mut close = waiting_on(Asking::Close);
         assert_eq!(
             step(&mut close, 10 * MINUTE, Some(census(1, 0))),
-            ExitBeat::Leave(Asking::Close)
+            ExitBeat::AskAgain(Asking::Close, census(1, 0), Some(0))
         );
-        assert_eq!(close.choice, Choice::Overdue);
+        assert!(!close.confirmed && close.wait.is_none());
         // A worker nobody could read holds the gap back: unknown is busy.
         let mut unread = waiting_on(Asking::Close);
         assert!(matches!(
@@ -1251,48 +1290,43 @@ mod tests {
     }
 
     #[test]
-    fn a_close_question_nobody_answers_goes_when_its_minute_is_up() {
+    fn a_close_question_nobody_answers_never_gives_consent() {
         let mut close = Exiting {
-            question: Some((Asking::Close, 0)),
+            question: Some(UNREAD),
             ..Exiting::default()
         };
         assert_eq!(step(&mut close, MINUTE - 1, None), ExitBeat::Nothing);
-        assert_eq!(
-            step(&mut close, MINUTE, None),
-            ExitBeat::Leave(Asking::Close)
-        );
-        assert_eq!(close.choice, Choice::Unanswered);
-        assert!(close.confirmed && close.question.is_none());
-        // A restart's question stands until somebody answers it.
-        let mut restart = Exiting {
-            question: Some((Asking::Restart(None), 0)),
-            ..Exiting::default()
-        };
-        assert_eq!(
-            step(&mut restart, 24 * 60 * MINUTE, None),
-            ExitBeat::Nothing
-        );
+        assert_eq!(step(&mut close, MINUTE, None), ExitBeat::Nothing);
+        assert_eq!(step(&mut close, 24 * 60 * MINUTE, None), ExitBeat::Nothing);
+        assert!(!close.confirmed && close.question.is_some());
     }
 
     #[test]
-    fn a_second_close_keeps_its_question_or_its_wait_and_a_chosen_close_passes() {
-        let mut state = Exiting::default();
-        assert!(!holds_close(&state) && !state.confirmed);
-        state.question = Some((Asking::Close, 0));
-        assert!(holds_close(&state), "a question standing holds the close");
+    fn a_close_wait_does_not_mistake_a_worker_between_commands_for_idle() {
         let mut waiting = waiting_on(Asking::Close);
-        assert!(holds_close(&waiting), "「끝나면 종료」 holds the close");
-        assert!(
-            !holds_close(&waiting_on(Asking::Restart(None))),
-            "a restart's wait is not the close's"
-        );
-        // 「지금 종료」: nothing holds it, and the close it makes passes.
+        let worker = Busy {
+            busy: true,
+            turning: 1,
+            workers: 1,
+            ..Busy::default()
+        };
+        assert!(worker.gap && worker.running == 0);
+        assert!(matches!(
+            step(&mut waiting, MINUTE, Some(worker)),
+            ExitBeat::Tell(_)
+        ));
+        assert!(!waiting.confirmed);
         assert_eq!(
-            settle(&mut waiting, Asking::Close, Choice::Now),
+            step(&mut waiting, 2 * MINUTE, Some(Busy::default())),
             ExitBeat::Leave(Asking::Close)
         );
-        assert!(!holds_close(&waiting) && waiting.confirmed);
-        assert_eq!(waiting.choice, Choice::Now);
+        assert!(waiting.confirmed && waiting.wait.is_none());
+        assert_eq!(waiting.choice, Choice::Gap);
+        let mut restart = waiting_on(Asking::Restart(None));
+        assert!(matches!(
+            step(&mut restart, MINUTE, Some(worker)),
+            ExitBeat::Notice(_)
+        ));
     }
 
     #[test]
@@ -1414,7 +1448,7 @@ mod tests {
     fn a_window_is_leaving_once_a_road_is_named_and_not_while_it_only_asks() {
         let mut state = Exiting::default();
         assert!(state.road.is_none(), "a fresh window is already leaving");
-        state.question = Some((Asking::Close, 0));
+        state.question = Some(UNREAD);
         state.question = None;
         assert!(state.road.is_none(), "an answered question is leaving");
         assert_eq!(
@@ -1508,8 +1542,8 @@ mod tests {
             }
         }
 
-        fn ask(&self, busy: Busy) {
-            let _ = self.asked.send(busy);
+        fn ask(&self, busy: Busy, _: u64) -> bool {
+            self.asked.send(busy).is_ok()
         }
 
         fn close(&self) {
@@ -1539,7 +1573,7 @@ mod tests {
         let (answer, answered) = mpsc::channel();
         let main = std::thread::spawn(move || {
             let started = std::time::Instant::now();
-            let held = press_close(cell, window);
+            let held = press_close(cell, window, false);
             let _ = answer.send((held, started.elapsed()));
         });
         (answered, main)
@@ -1588,7 +1622,7 @@ mod tests {
             "the census, read off the close event, never asked"
         );
         assert!(
-            holds_close(&lock(cell)),
+            lock(cell).question.is_some(),
             "the question it asked does not hold the next press"
         );
         assert!(
@@ -1617,7 +1651,7 @@ mod tests {
         let (mailbox, _actor) = an_idle_actor();
         let (window, said) = Window::new(mailbox, Busy::default());
         assert!(
-            press_close(cell, window),
+            press_close(cell, window, false),
             "the close went before its census was read"
         );
         assert_eq!(
@@ -1644,7 +1678,7 @@ mod tests {
         let (mailbox, _actor) = an_idle_actor();
         let (window, again) = Window::new(mailbox, Busy::default());
         assert!(
-            !press_close(cell, window),
+            !press_close(cell, window, false),
             "the close the census let go was held again"
         );
         assert!(
@@ -1661,7 +1695,7 @@ mod tests {
         let (mailbox, actor) = a_busy_actor();
         let (window, said) = Window::new(mailbox, census(1, 0));
         assert!(
-            press_close(cell, window),
+            press_close(cell, window, true),
             "the first press let the close go"
         );
         // The census stands in the actor's full mailbox from here on.
@@ -1672,7 +1706,7 @@ mod tests {
         let (mailbox, _idle) = an_idle_actor();
         let (window, again) = Window::new(mailbox, Busy::default());
         assert!(
-            press_close(cell, window),
+            press_close(cell, window, true),
             "a second press let the close go while its census was read"
         );
         assert!(
@@ -1691,6 +1725,98 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_cancelled_quits_late_idle_census_cannot_close_the_window() {
+        let cell = a_window();
+        let (mailbox, actor) = a_busy_actor();
+        let (window, first) = Window::new(mailbox, Busy::default());
+        assert!(press_close(cell, window, true));
+        first.read.recv_timeout(ANSWER).unwrap();
+        cancel_request(&mut lock(cell), None);
+
+        let (mailbox, _idle) = an_idle_actor();
+        let (window, retry) = Window::new(mailbox, UNREAD);
+        assert!(press_close(cell, window, false));
+        assert_eq!(retry.asked.recv_timeout(ANSWER), Ok(UNREAD));
+        drop(actor);
+        assert_eq!(
+            first.closed.recv_timeout(ANSWER),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let state = lock(cell);
+        assert!(!state.confirmed && !state.quit && state.question == Some(UNREAD));
+    }
+
+    #[test]
+    fn failed_delivery_and_cancellation_allow_retry_but_only_the_current_answer_can_quit() {
+        let cell = a_window();
+        let (mailbox, _idle) = an_idle_actor();
+        let (window, failed) = Window::new(mailbox, UNREAD);
+        drop(failed.asked);
+        assert!(press_close(cell, window, true));
+        assert_eq!(
+            failed.closed.recv_timeout(ANSWER),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(lock(cell).question.is_none());
+
+        let busy = Busy {
+            busy: true,
+            conversations: 1,
+            workers: 1,
+            turning: 1,
+            gap: false,
+            ..Busy::default()
+        };
+        let (mailbox, _idle) = an_idle_actor();
+        let (window, retry) = Window::new(mailbox, busy);
+        assert!(press_close(cell, window, true));
+        assert_eq!(retry.asked.recv_timeout(ANSWER), Ok(busy));
+        let stale = lock(cell).request;
+        cancel_request(&mut lock(cell), Some(stale));
+        let (mailbox, _idle) = an_idle_actor();
+        let (window, current) = Window::new(mailbox, UNREAD);
+        assert!(press_close(cell, window, true));
+        assert_eq!(current.asked.recv_timeout(ANSWER), Ok(UNREAD));
+        let mut state = lock(cell);
+        let id = state.request;
+        assert_ne!(id, stale);
+        cancel_request(&mut state, Some(stale));
+        assert!(answer(&mut state, Asking::Close, Some(stale)).is_err());
+        assert!(answer(&mut state, Asking::Close, None).is_err());
+        assert!(!state.confirmed && state.road.is_none());
+        answer(&mut state, Asking::Close, Some(id)).unwrap();
+        state.by = Some((Asking::Close, "person".into()));
+        assert_eq!(
+            go(&mut state, Asking::Close, Choice::Now, 0),
+            ExitBeat::Leave(Asking::Close)
+        );
+        assert!(state.confirmed && state.quit);
+        assert!(door_said(&state, ExitRoad::Terminate).contains("person"));
+        assert!(answer(&mut state, Asking::Close, Some(id)).is_err());
+    }
+
+    #[test]
+    fn quit_does_not_replace_a_restart_notice_or_interrupt_teardown() {
+        let cell = a_window();
+        let restart = Asking::Restart(Some(RestartDoor::UpdateToast));
+        go(&mut lock(cell), restart, Choice::Now, 0);
+        let (mailbox, _idle) = an_idle_actor();
+        let (window, said) = Window::new(mailbox.clone(), Busy::default());
+        assert!(press_close(cell, window, true));
+        assert!(said.read.try_recv().is_err());
+        assert_eq!(
+            step(&mut lock(cell), 10 * SECOND_MS, None),
+            ExitBeat::Leave(restart)
+        );
+        let (window, _) = Window::new(mailbox.clone(), UNREAD);
+        assert!(press_close(cell, window, true));
+        lock(cell).road = Some(ExitRoad::Restart(Some(RestartDoor::UpdateToast)));
+        let (window, _) = Window::new(mailbox, UNREAD);
+        assert!(!press_close(cell, window, true));
+        assert!(!lock(cell).quit);
+    }
+
     /// A census the ledger's actor never answers: its thread parks for good,
     /// as one standing in a mailbox nobody drains does.
     fn never() -> Busy {
@@ -1699,77 +1825,48 @@ mod tests {
         }
     }
 
-    /// t-49062: a close whose census the ledger's actor never answers goes
-    /// all the same once the ledger's patience is out. The person pressed it,
-    /// so it proceeds unasked, and the goodbye's line says the census went
-    /// unread. (A wait, which goes by itself, stands instead — two tests on.)
     #[test]
-    fn a_close_whose_census_never_answers_goes_unasked_on_the_ledgers_patience() {
+    fn a_close_whose_census_never_answers_asks_about_unknown_work() {
         let cell = a_window();
         let (window, said) = Window::answering(Census::Never);
         let pressed = std::time::Instant::now();
         assert!(
-            press_close(cell, window),
+            press_close(cell, window, true),
             "the close went before its census was read"
         );
         assert_eq!(
-            said.closed.recv_timeout(LEDGER_PATIENCE + ANSWER),
-            Ok(()),
-            "a close whose census never answered never went"
+            said.asked.recv_timeout(LEDGER_PATIENCE + ANSWER),
+            Ok(UNREAD),
+            "silence from the ledger is not permission to quit"
         );
         let waited = pressed.elapsed();
         assert!(
             waited >= LEDGER_PATIENCE,
-            "the close went before the ledger's patience was out: {} ms",
+            "the close asked before the ledger's patience was out: {} ms",
             waited.as_millis()
         );
-        assert!(
-            said.asked.try_recv().is_err(),
-            "a census that never answered asked"
-        );
+        assert!(said.closed.try_recv().is_err());
         let state = lock(cell);
-        assert!(
-            state.confirmed && state.question.is_none(),
-            "the close that went is held: {state:?}"
-        );
-        assert_eq!(
-            state.choice,
-            Choice::Unread,
-            "the goodbye would not say the census went unread"
-        );
+        assert!(!state.confirmed && state.question.is_some());
     }
 
-    /// t-49062: a census that panics is one that did not answer — the close
-    /// goes unasked on it at once, and nothing is left holding the next
-    /// press.
     #[test]
-    fn a_census_that_panics_lets_the_close_go_as_one_that_never_answers() {
+    fn a_census_that_panics_is_unknown_not_idle() {
         let cell = a_window();
         let (window, said) = Window::answering(Census::Panics);
         assert!(
-            press_close(cell, window),
+            press_close(cell, window, false),
             "the close went before its census was read"
         );
-        assert_eq!(
-            said.closed.recv_timeout(ANSWER),
-            Ok(()),
-            "a close whose census panicked never went"
-        );
-        assert!(
-            said.asked.try_recv().is_err(),
-            "a census that panicked asked"
-        );
+        assert_eq!(said.asked.recv_timeout(ANSWER), Ok(UNREAD));
+        assert!(said.closed.try_recv().is_err());
         // The reading ends as the close's thread lets go of it.
         let deadline = std::time::Instant::now() + ANSWER;
         while lock(cell).reading && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
         let state = lock(cell);
-        assert!(
-            !state.reading && state.confirmed,
-            "a census that panicked left the close held: {state:?}"
-        );
-        assert_eq!(state.choice, Choice::Unread);
+        assert!(!state.reading && !state.confirmed && state.question.is_some());
     }
 
     /// t-49062: a wait — 「끝나면」, which goes by itself with nobody pressing
@@ -1778,7 +1875,6 @@ mod tests {
     /// restart does not go on it, and when the wait's own patience is out it
     /// asks the person again rather than restarting. The log is told once,
     /// and the beats after it neither ask the actor again nor wait on it.
-    /// (A close the person pressed goes instead — two tests back.)
     #[test]
     fn a_wait_whose_census_never_answers_stands_as_busy_and_is_said_once() {
         static OUT: AtomicBool = AtomicBool::new(false);
@@ -1812,7 +1908,7 @@ mod tests {
         );
         assert_eq!(
             beat_on(cell, &OUT, 30 * MINUTE, never),
-            ExitBeat::AskAgain(restart),
+            ExitBeat::AskAgain(restart, UNREAD, None),
             "a restart whose census nobody read went by itself"
         );
         assert!(!lock(cell).confirmed, "a wait went on a census nobody read");

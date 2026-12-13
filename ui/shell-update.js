@@ -179,9 +179,7 @@ async function askBeforeRestart(door) {
   await askLeaving(census ?? { road: "restart", door, busy: null, waitMin: null }, "", started);
 }
 
-/* How each road asks: a restart and the window's close say the same
- * census and ask it differently — the close with the minute its question
- * stands before it goes anyway. */
+/* A close, unlike a restart, waits for workers to finish their turns too. */
 function leavingWords(census) {
   if (census.road === "close") {
     return {
@@ -190,8 +188,8 @@ function leavingWords(census) {
         ? ""
         : t(
             "exit.closeNote",
-            "「끝나면 종료」는 워커 판 아래 도는 명령이 없고 턴 중인 대화도 없는 첫 틈에 종료합니다 · 최대 {{minutes}}분 · {{seconds}}초 안에 답이 없으면 지금 종료합니다",
-            { minutes: census.waitMin, seconds: census.answerSec },
+            "「끝나면 종료」는 워커와 대화가 모두 쉬고 실행 중인 명령이 없을 때 종료합니다. {{minutes}}분이 지나도 일이 남아 있으면 다시 묻습니다.",
+            { minutes: census.waitMin },
           ),
       confirm: t("exit.whenIdleClose", "끝나면 종료"),
       deny: t("exit.nowClose", "지금 종료"),
@@ -211,6 +209,10 @@ function leavingWords(census) {
   };
 }
 
+// A retry may re-send the same question after a page reload missed it.
+// Never queue two dialogs for that request in the same page.
+let lastCloseId = null;
+
 /* The question itself — asked by a restart door, by the window's close
  * (`exit:ask`), and again when a wait ran out: the census's words (or that
  * nobody could read it), the road's patience, and the two ways on. `lead`
@@ -219,32 +221,38 @@ function leavingWords(census) {
 async function askLeaving(census, lead, started = "none") {
   const road = census.road;
   const door = census.door ?? null;
-  const said = busyWords(census.busy) || t("exit.unread", "도는 일을 읽지 못했습니다");
-  const words = leavingWords(census);
-  const answer = await askConfirm({
-    title: words.title,
-    body: lead ? `${lead} ${said}` : said,
-    note: words.note,
-    confirm: words.confirm,
-    deny: words.deny,
-  });
-  // The hand that answered, just after its own press (t-67936).
-  const by = handSaid();
-  if (answer === true) {
-    try {
-      standExitWait(await invoke("leave_when_idle", { road, door, by }, { hand: flowHand(started) }));
-    } catch (error) {
-      showError(error);
+  const closeId = census.closeId ?? null;
+  if (closeId !== null) {
+    if (lastCloseId !== null && closeId <= lastCloseId) return;
+    lastCloseId = closeId;
+  }
+  try {
+    if (road === "close") {
+      dropExitWait();
+      dropExitNotice();
     }
-  } else if (answer === false) {
-    try {
-      standExitNotice(await invoke("leave_now", { road, door, by }, { hand: flowHand(started) }));
-    } catch (error) {
-      showError(error);
+    const said = busyWords(census.busy) || t("exit.unread", "도는 일을 읽지 못했습니다");
+    const words = leavingWords(census);
+    const answer = await askConfirm({
+      title: words.title,
+      body: lead ? `${lead} ${said}` : said,
+      note: words.note,
+      confirm: words.confirm,
+      deny: words.deny,
+    });
+    // The hand that answered, just after its own press (t-67936).
+    const by = handSaid();
+    if (answer === true) {
+      standExitWait(await invoke("leave_when_idle", { road, door, by, closeId }, { hand: flowHand(started) }));
+    } else if (answer === false) {
+      standExitNotice(await invoke("leave_now", { road, door, by, closeId }, { hand: flowHand(started) }));
+    } else if (road === "close") {
+      await invoke("leave_cancel", { closeId });
     }
-  } else if (road === "close") {
-    // The close waits on this question; 「취소」 keeps the window.
-    invoke("leave_cancel").catch(() => {});
+  } catch (error) {
+    if (lastCloseId === closeId) lastCloseId = null;
+    if (road === "close") invoke("leave_cancel", { closeId }).catch(() => {});
+    showError(error);
   }
 }
 
@@ -411,21 +419,17 @@ function restartBackWords(back) {
   return t("exit.back", "다시 시작했습니다");
 }
 
-/* The window's close held by the backend because it would cut work: the
- * same question, in the close's words. A restart's wait or notice standing
- * before it is gone — the backend put the close's question in its place. */
+/* The window's close held by the backend because it would cut work. */
 listen("exit:ask", (event) => {
   const census = event?.payload;
   if (!census || typeof census !== "object") return;
-  dropExitWait();
-  dropExitNotice();
   void askLeaving(census, "");
 });
 
 listen("exit:overdue", (event) => {
   const census = event?.payload;
-  dropExitWait();
   if (!census || typeof census !== "object") return;
+  if (census.road !== "close") dropExitWait();
   void askLeaving(
     census,
     t("exit.overdue", "{{minutes}}분을 기다렸지만 아직 도는 명령이 있습니다.", { minutes: census.waitMin }),

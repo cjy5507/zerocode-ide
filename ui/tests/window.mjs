@@ -56562,7 +56562,7 @@ ok(
  * The window's close — the road the window was left by nine times in nine
  * before this — asks the same census when it would cut work: the backend
  * holds the close and says `exit:ask`, and the window asks in the close's
- * words, with the close's patience and the minute the question stands.
+ * words, without taking silence for permission to quit.
  * 「끝나면 종료」 arms the close's wait and stands the close's line, 「지금
  * 종료」 goes now, 「취소」 lets the window stay. Five catalogs. */
 const closeAsked = await page.evaluate(async () => {
@@ -56575,7 +56575,7 @@ const closeAsked = await page.evaluate(async () => {
   };
   const calls = [];
   const busy = { busy: true, workers: 2, turning: 2, background: 0, unknown: 0, running: 1, gap: false };
-  const census = { road: "close", door: null, busy, waitMin: 10, answerSec: 60 };
+  const census = { road: "close", door: null, busy, waitMin: 10, closeId: 1 };
   const standing = () =>
     [...document.querySelectorAll(".toast")].filter(
       (one) => one.dataset.notice === "exit-wait" && !one.classList.contains("is-closing"),
@@ -56584,7 +56584,7 @@ const closeAsked = await page.evaluate(async () => {
   const fire = (name, payload) => {
     for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
   };
-  const called = (kind) => calls.some(([seenKind, args]) => seenKind === kind && args?.road === "close");
+  const called = (kind) => calls.some(([seenKind, args]) => seenKind === kind && args?.road === "close" && args.closeId === census.closeId);
   try {
     for (const note of document.querySelectorAll(".toast")) note.remove();
     window.__ANSWER__.leave_when_idle = (args) => {
@@ -56592,12 +56592,13 @@ const closeAsked = await page.evaluate(async () => {
       return { road: args.road, running: 1, unknown: 0, waitedMin: 0, waitMin: 10 };
     };
     window.__ANSWER__.leave_now = (args) => { calls.push(["now", args]); return null; };
-    window.__ANSWER__.leave_cancel = () => { calls.push(["cancel", { road: "close" }]); return null; };
+    window.__ANSWER__.leave_cancel = (args) => { calls.push(["cancel", { road: "close", ...args }]); return null; };
     // ① The backend held the close: the close's question, in place of a
     // restart's wait standing before it.
     fire("exit:waiting", { road: "restart", running: 2, unknown: 0, waitedMin: 3, waitMin: 30 });
     await tick();
     seen.restartLineBefore = standing().length === 1;
+    fire("exit:ask", census);
     fire("exit:ask", census);
     await tick();
     seen.restartLineGone = standing().length === 0;
@@ -56608,15 +56609,20 @@ const closeAsked = await page.evaluate(async () => {
     seen.census = body.includes(busyWords(busy));
     seen.patience = body.includes(t(
       "exit.closeNote",
-      "「끝나면 종료」는 워커 판 아래 도는 명령이 없고 턴 중인 대화도 없는 첫 틈에 종료합니다 · 최대 {{minutes}}분 · {{seconds}}초 안에 답이 없으면 지금 종료합니다",
-      { minutes: 10, seconds: 60 },
+      "「끝나면 종료」는 워커와 대화가 모두 쉬고 실행 중인 명령이 없을 때 종료합니다. {{minutes}}분이 지나도 일이 남아 있으면 다시 묻습니다.",
+      { minutes: 10 },
     ));
     seen.yes = document.getElementById("ask-yes").textContent === t("exit.whenIdleClose", "끝나면 종료");
     seen.no = document.getElementById("ask-no").textContent === t("exit.nowClose", "지금 종료");
     // ② 「끝나면 종료」: the close's wait, and the close's line.
     document.getElementById("ask-yes").click();
     await tick();
-    seen.armed = called("arm");
+    seen.armed = called("arm") && !shown();
+    // A delivery queued before the answer must not reopen the question or
+    // remove the wait's cancel button after the answer.
+    fire("exit:ask", census);
+    await tick();
+    seen.armed = seen.armed && !shown();
     seen.line = standing()[0]?.querySelector(".toast-text")?.textContent
       === t("exit.waitingClose", "끝나면 종료합니다 · {{state}}", {
         state: [
@@ -56626,8 +56632,9 @@ const closeAsked = await page.evaluate(async () => {
       });
     standing()[0]?.querySelector(".toast-action")?.click();
     await tick();
-    seen.cancelledWait = called("cancel") && standing().length === 0;
+    seen.cancelledWait = calls.some(([kind]) => kind === "cancel") && standing().length === 0;
     // ③ 「지금 종료」 goes now.
+    census.closeId += 1;
     fire("exit:ask", census);
     await tick();
     document.getElementById("ask-no").click();
@@ -56635,6 +56642,7 @@ const closeAsked = await page.evaluate(async () => {
     seen.now = called("now");
     // ④ 「취소」: the window stays, and the backend hears it.
     calls.length = 0;
+    census.closeId += 1;
     fire("exit:ask", census);
     await tick();
     document.getElementById("ask-cancel").click();
@@ -56659,7 +56667,7 @@ const closeAsked = await page.evaluate(async () => {
   return seen;
 });
 ok(
-  "the window's close asks the same census when it would cut work (t-6428): the close's words, its ten-minute wait and its one-minute question, 「끝나면 종료」 arming the close's wait with the close's line, 「지금 종료」 going now, 「취소」 keeping the window — in five catalogs",
+  "the window's close asks once per request: 「끝나면 종료」 waits ten minutes before asking again, 「지금 종료」 goes now, 「취소」 keeps the window — in five catalogs",
   !closeAsked.error &&
     !closeAsked.cleanupError &&
     closeAsked.restartLineBefore &&

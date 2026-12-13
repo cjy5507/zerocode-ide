@@ -164,6 +164,8 @@ mod launch_budget_door;
 mod library_runtime;
 mod live_account_switch;
 mod low_memory;
+#[cfg(target_os = "macos")]
+mod macos_quit;
 mod model_connection_checks;
 #[path = "model_connections.rs"]
 mod model_connection_store;
@@ -4141,6 +4143,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    #[cfg(target_os = "macos")]
+    {
+        let handle = app.handle().clone();
+        if let Err(error) = macos_quit::install(move || {
+            handle.try_state::<AppState>().is_none() || cmd::appearance::quit_asks_first(&handle)
+        }) {
+            eprintln!(
+                "zerocode-shell: macOS Quit guard unavailable: {error}. Use the window close button to check for active work."
+            );
+        }
+    }
     app.run(|handle, event| {
         let _scope = crumbs::MainScope::enter(hang_watchdog::event_name(&event));
         // The one moment every shell is still alive and nothing more will be
@@ -4205,8 +4218,7 @@ fn main() -> ExitCode {
                 // Again, idempotently: a restart from the main thread skips
                 // `ExitRequested` (tauri's own note on `restart`), and the
                 // log of every restart today shows exactly that. With no
-                // road named before it this is `terminate:` — ⌘Q, the Dock,
-                // a logout — which the app hears only here (t-6428). Its
+                // road named before it this is a system termination. Its
                 // order is `exit_runtime::terminate`'s (t-7812 D1): the
                 // goodbye and everything the next window restores from come
                 // before the embedded browser's shutdown, which can stall.
