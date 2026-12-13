@@ -13,6 +13,26 @@
 use super::support::{block_after, shipped_backend, strip_rust_comments, window_source};
 
 #[test]
+fn macos_quit_installs_the_close_decision_before_the_event_loop_runs() {
+    let main = strip_rust_comments(include_str!("../../src/main.rs"));
+    let guard = main
+        .find("macos_quit::install(")
+        .expect("the native Quit guard");
+    let run = main
+        .find("app.run(|handle, event|")
+        .expect("the event loop");
+    assert!(main[guard..run].contains("cmd::appearance::quit_asks_first(&handle)"));
+    assert!(!main[guard..run].contains("return ExitCode::FAILURE"));
+    let quit = block_after(shipped_backend(), "pub(crate) fn quit_asks_first(");
+    assert!(quit.contains("exit_runtime::quit_pressed(MainWindowClose(app.clone()))"));
+    let native = strip_rust_comments(include_str!("../../src/macos_quit.rs"));
+    assert!(native.contains("sel!(applicationShouldTerminate:)"));
+    assert!(native.contains("app.setDelegate(None)"));
+    assert!(native.contains("app.setDelegate(Some(&delegate))"));
+    assert!(!native.contains("class_replaceMethod"));
+}
+
+#[test]
 fn a_tab_holding_a_seat_asks_first_and_refuses_a_close_no_hand_made() {
     let window = window_source();
     let closing = block_after(window, "function closeTab(id, started = handNow()) {");
@@ -160,8 +180,9 @@ fn every_restart_stands_its_notice_first_and_says_its_door() {
         "listen(\"exit:notice\"",
         "invoke(\"leave_hold\"",
         "invoke(\"boot_after_restart\")",
-        "standExitNotice(await invoke(\"leave_now\", { road, door, by }, { hand: flowHand(started) }))",
-        "invoke(\"leave_when_idle\", { road, door, by }, { hand: flowHand(started) })",
+        "standExitNotice(await invoke(\"leave_now\", { road, door, by, closeId }, { hand: flowHand(started) }))",
+        "invoke(\"leave_when_idle\", { road, door, by, closeId }, { hand: flowHand(started) })",
+        "invoke(\"leave_cancel\", { closeId })",
     ] {
         assert!(
             window.contains(needle),

@@ -3244,7 +3244,7 @@ registerI18nCatalog("ja", {
     "exit.waited": "{{minutes}} 分経過",
     "exit.overdue": "{{minutes}} 分待ちましたが、まだ実行中のコマンドがあります。",
     "exit.closeTitle": "今閉じると進行中の作業が中断されます",
-    "exit.closeNote": "「終わったら終了」はワーカーの下で動くコマンドがなく、ターン中の会話もない最初の瞬間に終了します · 最長 {{minutes}} 分 · {{seconds}} 秒以内に答えがなければ今すぐ終了します",
+    "exit.closeNote": "「終わったら終了」は、すべてのワーカーと会話が待機中になり、実行中のコマンドがなくなるまで待ちます。{{minutes}} 分経っても作業が残っていれば、もう一度確認します。",
     "exit.whenIdleClose": "終わったら終了",
     "exit.nowClose": "今すぐ終了",
     "exit.waitingClose": "終わったら終了します · {{state}}",
