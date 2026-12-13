@@ -5910,6 +5910,11 @@ function setActiveTab(id) {
     // that asks again — the stage stopped asking on its own so that a repaint
     // could not turn one failure into an error per frame.
     delete owner.wakeRefused;
+    // A partial tab is already visible. Only a pick on that tab, not a
+    // programmatic selection or a repaint, retries its missing panes.
+    if (owner.partialWake && handNow() === "person" && window.event?.currentTarget?.dataset?.tab === id) {
+      void wakeStoredTab(owner);
+    }
     // Not awaited: bringing a tab forward must not wait on the disk. The
     // answer repaints when it arrives.
     checkFileMoved(owner);

@@ -159,6 +159,114 @@ export async function exerciseZoRestore() {
   return seen;
 }
 
+async function exerciseSplitRestore() {
+  const worktree = "/tmp/zo-restore/split";
+  const leaf = { type: "leaf" };
+  const pair = { type: "split", direction: "horizontal", first: leaf, second: leaf, ratio: 0.6 };
+  const wake = (n) => ({ agent: "zo", key: "session_id", id: `session-179000000010${n}-0` });
+  const record = {
+    id: 17, root: { type: "split", direction: "vertical", first: pair, second: pair, ratio: 0.4 },
+    active: 3, expanded: 3, pinned: true, focused: true, owed: [wake(9)],
+    agents: { 0: wake(0), 1: wake(1), 2: { ...wake(2), interrupted: true }, 3: wake(3) },
+    running: { 0: "zo", 1: "zo", 2: "zo", 3: "zo" },
+    titles: { 0: "zero", 1: "one", 2: "two", 3: "three" }, names: { 0: "start", 3: "last" },
+  };
+  const saves = [];
+  const calls = [];
+  const leaders = [];
+  let retry = false;
+  let release;
+  const barrier = new Promise((done) => { release = done; });
+  window.__ANSWER__.save_pane_layouts = ({ layouts }) => {
+    saves.push(structuredClone(layouts.find((one) => one.id === record.id)));
+    return layouts.map((one) => one.id);
+  };
+  window.__ANSWER__.restore_orchestration_workers = ({ leader }) => leaders.push(leader);
+  window.__ANSWER__.resume_session = async ({ session, restore, road }) => {
+    const at = restore.ordinal;
+    calls.push(`${road}:${restore.id}:${at}:${session.id}`);
+    if (retry) await barrier;
+    if (!retry && at === 1) {
+      for (const handler of window.__LISTENERS__["term:exited"] ?? []) handler({ payload: { term: 9700 } });
+    }
+    if (!retry && at === 2) throw new Error("not available yet");
+    return { term: (retry ? 9800 : 9700) + at, standing: false };
+  };
+  window.__ANSWER__.open_term_tab = () => { throw new Error("no shell this once"); };
+  activeWorktreePath = worktree;
+  await restoreWorktreeLayouts(worktree, [structuredClone(record)]);
+  await storedWakesSettled(worktree);
+  const tab = tabs.find((one) => one.worktree === worktree && one.storedId === record.id);
+  updateStage();
+  setActiveTab(tab.id);
+  persistPaneLayouts(worktree);
+  await paneSaveSettled(worktree);
+  const partial = {
+    live: paneLeaves(tab.layout), active: tab.activePane, expanded: tab.expandedPane,
+    titles: tab.paneTitles, names: tab.paneNames, saved: saves.at(-1), calls: calls.length,
+  };
+  retry = true;
+  window.__FINISH_SPLIT__ = async () => {
+    // A later choice while the first request is waiting owns the keyboard.
+    if (tab.expandedPane) togglePaneExpanded(tab, tab.expandedPane);
+    if (paneLeaves(tab.layout).includes(9701)) setActivePane(tab, 9701);
+    tab.layout.ratio = 0.58;
+    setPaneTitle(tab, 9701, "renamed");
+    release();
+    await storedWakesSettled(worktree);
+    persistPaneLayouts(worktree);
+    await paneSaveSettled(worktree);
+    return {
+      partial, record, calls, leaders, live: paneLeaves(tab.layout), active: tab.activePane,
+      saved: saves.at(-1), expected: [0, 1, 2, 3, 0, 2].map((at, n) => `${n < 4 ? "visit" : "stage"}:17:${at}:${wake(at).id}`),
+    };
+  };
+  return tab.id;
+}
+
+// A retry answers after the person has changed the split. The old layout
+// cannot replace the new pane and the delayed conversation is still owed.
+async function exerciseEditedSplit() {
+  const worktree = "/tmp/zo-restore/edited";
+  const record = {
+    id: 23, focused: true, active: 0, expanded: 0,
+    root: { type: "split", direction: "vertical", first: { type: "leaf" }, second: { type: "leaf" } },
+    agents: { 0: { agent: "zo", key: "session_id", id: "session-1790000000123-0" } },
+  };
+  let release;
+  let retries = 0;
+  let saved;
+  const closed = [];
+  window.__ANSWER__.save_pane_layouts = ({ layouts }) => {
+    saved = structuredClone(layouts[0]);
+    return [record.id];
+  };
+  window.__ANSWER__.resume_session = ({ road }) => {
+    if (road === "visit") throw new Error("not ready");
+    retries += 1;
+    return new Promise((done) => { release = () => done({ term: 9912, standing: false }); });
+  };
+  window.__ANSWER__.open_term_tab = ({ restore }) => {
+    if (!restore.ordinal) throw new Error("not ready");
+    return 9911;
+  };
+  window.__ANSWER__.close_term = ({ term }) => { closed.push(term); };
+  activeWorktreePath = worktree;
+  await restoreWorktreeLayouts(worktree, [record]);
+  await storedWakesSettled(worktree);
+  const tab = currentTab();
+  const before = saved;
+  window.__EDIT_SPLIT__ = async () => {
+    tileTermPane(tab, 9913, {}, "down", true);
+    release?.();
+    await storedWakesSettled(worktree);
+    persistPaneLayouts(worktree);
+    await paneSaveSettled(worktree);
+    return { before, saved, closed, retries, live: paneLeaves(tab.layout), missing: record.agents[0].id };
+  };
+  return tab.id;
+}
+
 export async function testZoRestore(browser, origin, ok) {
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
@@ -188,6 +296,42 @@ export async function testZoRestore(browser, origin, ok) {
       "Claude and Codex panes come back on the same road with the same agent, session and grid",
       seen.vendorsBack,
       JSON.stringify(seen),
+    );
+    const tab = await page.evaluate(exerciseSplitRestore);
+    const pick = page.locator(`[data-tab="${tab}"]`);
+    await pick.click();
+    await pick.click();
+    const split = await page.evaluate(() => window.__FINISH_SPLIT__());
+    const { partial, record } = split;
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    ok(
+      "a pane that exits early and a refused shell leave later panes usable with their own titles, names and focus",
+      same(partial.live, [9701, 9703]) && partial.calls === 4 && partial.active === 9703 && partial.expanded === 9703 &&
+        same(partial.titles, { 9701: "one", 9703: "three" }) && same(partial.names, { 9703: "last" }),
+      JSON.stringify(partial),
+    );
+    ok(
+      "another save keeps the full split, conversations and original screen ordinals but only living terminal IDs",
+      same(partial.saved?.root, record.root) && same(partial.saved.agents, record.agents) && same(partial.saved.owed, record.owed) &&
+        same(partial.saved.terms, { 1: 9701, 3: 9703 }) && partial.saved.active === 3 && partial.saved.expanded === 3 && partial.saved.pinned,
+      JSON.stringify(partial.saved),
+    );
+    ok(
+      "picking the tab again retries only missing leaves once, preserves a newer selection and restores each coordinator once",
+      same(split.calls, split.expected) && same(split.live, [9800, 9701, 9802, 9703]) && same(split.leaders, [9701, 9703, 9800, 9802]) &&
+        split.active === 9701 && split.saved?.active === 1 && split.saved.root.ratio === 0.58 && split.saved.expanded == null &&
+        same(split.saved.titles, { ...record.titles, 1: "renamed" }) && same(split.saved.owed, record.owed),
+      JSON.stringify(split),
+    );
+    const editedTab = await page.evaluate(exerciseEditedSplit);
+    await page.locator(`[data-tab="${editedTab}"]`).click();
+    const edit = await page.evaluate(() => window.__EDIT_SPLIT__());
+    ok(
+      "a temporary focus does not replace the missing selection and a later split edit wins over a pending retry",
+      edit.before?.active === 0 && edit.before.expanded === 0 && same(edit.before.terms, { 1: 9911 }) &&
+        edit.retries === 1 && same(edit.closed, [9912]) && same(edit.live, [9911, 9913]) && edit.saved.active === 1 &&
+        edit.saved.root.direction === "horizontal" && edit.saved.owed?.[0]?.id === edit.missing,
+      JSON.stringify(edit),
     );
     ok("restoring zo panes raised no renderer errors", faults.length === 0, faults.join("\n"));
   } finally {
