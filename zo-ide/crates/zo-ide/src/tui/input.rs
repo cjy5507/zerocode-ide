@@ -231,21 +231,52 @@ fn read_snapshot(
 #[cfg(unix)]
 mod unix;
 
+// A shortcut or a key held across two prompts is not a new decision.
+pub(crate) fn is_plain_press(key: crossterm::event::KeyEvent) -> bool {
+    key.kind == crossterm::event::KeyEventKind::Press && key.modifiers.is_empty()
+}
+
+#[cfg(unix)]
+fn readable_until(fd: std::os::fd::BorrowedFd<'_>, deadline: std::time::Instant) -> io::Result<bool> {
+    use nix::errno::Errno;
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+
+    let mut fds = [PollFd::new(fd, PollFlags::POLLIN)];
+    loop {
+        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+        // poll works in whole milliseconds. Round up to avoid spinning on the last fraction.
+        let millis = wait.as_nanos().div_ceil(1_000_000);
+        let timeout = PollTimeout::try_from(millis).unwrap_or(PollTimeout::MAX);
+        match poll(&mut fds, timeout) {
+            Ok(n) => return Ok(n != 0),
+            Err(Errno::EINTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 // The trust prompt precedes the inbox. A buffered read could strand the
 // first command in a reader that is never polled again after the answer.
 #[cfg(unix)]
 pub(crate) fn read_trust_event(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<Event> {
-    use rustix::io::{ioctl_fionread, read, retry_on_intr};
+    use rustix::io::{read, retry_on_intr};
 
     let mut decoder = unix::Decoder::default();
     let mut byte = [0];
     loop {
+        if let Some(at) = decoder.deadline() {
+            if !readable_until(fd, at)? {
+                if let Some(event) = decoder.expire(std::time::Instant::now()) {
+                    return Ok(event);
+                }
+                continue;
+            }
+        }
         if retry_on_intr(|| read(fd, &mut byte[..]))? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        let more = byte[0] == 0x1b && retry_on_intr(|| ioctl_fionread(fd))? != 0;
         let mut event = None;
-        decoder.feed(&byte, more, &mut |decoded| {
+        decoder.feed(&byte, false, &mut |decoded| {
             event = Some(decoded);
             Ok(())
         })?;
@@ -271,19 +302,22 @@ impl Startup<'_> {
         timeout: std::time::Duration,
         mut complete: impl FnMut(&unix::Decoder) -> bool,
     ) -> io::Result<()> {
-        use nix::errno::Errno;
-        use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
         use std::time::Instant;
 
         let deadline = Instant::now() + timeout;
         while !complete(&self.decoder) && self.sender.capacity() != 0 {
-            let Some(wait) = deadline.checked_duration_since(Instant::now()) else { break };
-            let mut fds = [PollFd::new(self.terminal.as_fd(), PollFlags::POLLIN)];
-            match poll(&mut fds, PollTimeout::try_from(wait).unwrap_or(PollTimeout::MAX)) {
-                Ok(0) => break,
-                Err(Errno::EINTR) => continue,
-                Err(error) => return Err(error.into()),
-                Ok(_) => {}
+            if Instant::now() >= deadline {
+                break;
+            }
+            let until = self.decoder.deadline().map_or(deadline, |at| at.min(deadline));
+            let mut publish = |key| {
+                self.sender.try_send(Ok(key)).map_err(|_| io::Error::other("startup input overflow"))
+            };
+            if !readable_until(self.terminal.as_fd(), until)? {
+                if let Some(event) = self.decoder.expire(Instant::now()) {
+                    publish(event)?;
+                }
+                continue;
             }
             let available = pending_bytes(self.terminal)?;
             if available == 0 {
@@ -291,9 +325,7 @@ impl Startup<'_> {
             }
             let limit = available.min(self.sender.capacity()).min(DECODE_BATCH);
             read_snapshot(self.terminal, limit, |bytes, more| {
-                self.decoder.feed(bytes, more || available > limit, &mut |key| {
-                    self.sender.try_send(Ok(key)).map_err(|_| io::Error::other("startup input overflow"))
-                })
+                self.decoder.feed(bytes, more || available > limit, &mut publish)
             })?;
         }
         Ok(())
@@ -342,6 +374,7 @@ async fn read_terminal(
     let input = AsyncFd::with_interest(terminal, Interest::READABLE)?;
     let mut resize = signal(SignalKind::window_change())?;
     let mut probe = true;
+    let mut deadline = None;
     loop {
         let resized = tokio::select! {
             biased;
@@ -356,6 +389,11 @@ async fn read_terminal(
                 ready.clear_ready();
                 false
             }
+            () = async {
+                if let Some(at) = deadline {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+                }
+            }, if deadline.is_some() => false,
         };
         let slots = sender.capacity().clamp(1, DECODE_BATCH);
         let Ok(mut permits) = sender.reserve_many(slots).await else { return Ok(()) };
@@ -377,11 +415,18 @@ async fn read_terminal(
         // A resize and a readable edge can coincide. Probe after either,
         // and after every nonempty read, until the descriptor is empty.
         let available = pending_bytes(fd)?;
-        let limit = available.min(slots - usize::from(resized));
+        let free = slots - usize::from(resized);
+        if available == 0 && free != 0 {
+            if let Some(event) = decoder.expire(std::time::Instant::now()) {
+                publish(event)?;
+            }
+        }
+        let limit = available.min(free);
         read_snapshot(fd, limit, |bytes, more| {
             decoder.feed(bytes, more || available > limit, &mut publish)
         })?;
         probe = available != 0;
+        deadline = decoder.deadline();
     }
 }
 
@@ -394,11 +439,12 @@ fn snapshot_terminal(
 ) -> io::Result<()> {
     let count = pending_bytes(fd)?;
     if count == 0 {
+        decoder.stop();
         return Ok(());
     }
     let capacity = events.max_capacity();
     let overflow = || io::Error::other("terminal input overflow at Stop");
-    if count > capacity || prefix.len() + events.len() > capacity {
+    if prefix.len() + events.len() > capacity {
         return Err(overflow());
     }
     while let Ok(item) = events.try_recv() {
@@ -412,7 +458,9 @@ fn snapshot_terminal(
             prefix.push_back(Ok(event));
             Ok(())
         })
-    })
+    })?;
+    decoder.stop();
+    Ok(())
 }
 
 impl TerminalEvents<DecodedEvents> {
@@ -743,6 +791,57 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "pty input not visible");
             std::thread::yield_now();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_owns_an_unfinished_key_but_not_the_next_one() {
+        for (sequence, key) in [(b"\x1b[49u", KeyCode::Char('1')), (b"\x1b[13u", KeyCode::Enter)] {
+            for split in (1..sequence.len()).rev() {
+                for already_read in [false, true] {
+                    let pty = open_pty();
+                    let mut decoder = unix::Decoder::default();
+                    let (_sender, mut events) = mpsc::channel(16);
+                    let mut prefix = VecDeque::new();
+                    let mut master = std::fs::File::from(pty.master);
+                    if already_read {
+                        decoder.feed(&sequence[..split], false, &mut |_| panic!("early key")).unwrap();
+                    } else {
+                        master.write_all(&sequence[..split]).unwrap();
+                        wait_for_bytes(&pty.slave, split);
+                    }
+                    for _ in 0..2 {
+                        snapshot_terminal(&pty.slave, &mut decoder, &mut events, &mut prefix).unwrap();
+                        assert!(prefix.is_empty());
+                    }
+                    let mut keys = Vec::new();
+                    for bytes in [&sequence[split..], sequence.as_slice()] {
+                        decoder.feed(bytes, false, &mut |event| { keys.push(event); Ok(()) }).unwrap();
+                    }
+                    assert_eq!(keys, [Event::Key(key.into())], "{split} {already_read}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_limits_events_not_the_byte_length_of_one_paste() {
+        let pty = open_pty();
+        let mut decoder = unix::Decoder::default();
+        let (_sender, mut events) = mpsc::channel(8);
+        let mut prefix = VecDeque::new();
+        let mut master = std::fs::File::from(pty.master);
+        let bytes = "\x1b[200~한\r\x1b[201~";
+        master.write_all(bytes.as_bytes()).unwrap();
+        wait_for_bytes(&pty.slave, bytes.len());
+        snapshot_terminal(&pty.slave, &mut decoder, &mut events, &mut prefix).unwrap();
+        assert_eq!(prefix.pop_front().unwrap().unwrap(), Event::Paste("한\r".into()));
+        assert!(prefix.is_empty());
+        master.write_all(b"\r").unwrap();
+        wait_for_bytes(&pty.slave, 1);
+        snapshot_terminal(&pty.slave, &mut decoder, &mut events, &mut prefix).unwrap();
+        assert_eq!(prefix.pop_front().unwrap().unwrap(), Event::Key(KeyCode::Enter.into()));
     }
 
     #[cfg(unix)]

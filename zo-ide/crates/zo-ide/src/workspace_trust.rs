@@ -223,11 +223,16 @@ enum TrustKey {
     Nothing,
 }
 
-fn trust_choice_key(selected: usize, code: crossterm::event::KeyCode, control: bool) -> TrustKey {
-    use crossterm::event::KeyCode;
+fn trust_choice_key(selected: usize, key: crossterm::event::KeyEvent) -> TrustKey {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return TrustKey::Interrupt;
+    }
+    if !crate::tui::input::is_plain_press(key) {
+        return TrustKey::Nothing;
+    }
     let last = TRUST_CHOICES.len() - 1;
-    match code {
-        KeyCode::Char('c') if control => TrustKey::Interrupt,
+    match key.code {
         KeyCode::Up | KeyCode::Char('k') => TrustKey::Move(selected.saturating_sub(1)),
         KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => TrustKey::Move((selected + 1).min(last)),
         KeyCode::Char(digit @ '1'..='3') => TrustKey::Answer(usize::from(digit as u8 - b'1')),
@@ -316,7 +321,7 @@ fn back_to_first_row(drawn: usize) -> String {
 /// terminal that will not give its keys this way is asked the typed question
 /// instead ([`prompt_workspace_trust_typed`]).
 fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
-    use crossterm::event::{Event, KeyEventKind, KeyModifiers};
+    use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event};
     use std::io::Write;
     #[cfg(unix)]
     use std::os::fd::AsFd as _;
@@ -328,6 +333,12 @@ fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
     let color = std::env::var_os("NO_COLOR").is_none();
     let folder = crate::tui::sessions::directory_display(cwd);
     let mut out = std::io::stdout();
+    // This prompt runs before the TUI takes ownership of paste mode.
+    if crossterm::execute!(out, EnableBracketedPaste).is_err() {
+        let _ = crossterm::execute!(out, DisableBracketedPaste);
+        let _ = crossterm::terminal::disable_raw_mode();
+        return None;
+    }
     let mut selected = TRUST_DEFAULT;
     let mut drawn = 0usize;
     let mut interrupted = false;
@@ -353,11 +364,11 @@ fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
         #[cfg(not(unix))]
         let event = crossterm::event::read();
         let key = match event {
-            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => key,
+            Ok(Event::Key(key)) => key,
             Ok(_) => continue,
             Err(_) => break None,
         };
-        match trust_choice_key(selected, key.code, key.modifiers.contains(KeyModifiers::CONTROL)) {
+        match trust_choice_key(selected, key) {
             TrustKey::Move(to) => selected = to,
             TrustKey::Answer(index) => break Some(index),
             TrustKey::Leave => break None,
@@ -374,7 +385,7 @@ fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
     frame.push_str("\r\x1b[J");
     frame.push_str(SHOW_CURSOR);
     let _ = out.write_all(frame.as_bytes());
-    let _ = out.flush();
+    let _ = crossterm::execute!(out, DisableBracketedPaste);
     let _ = crossterm::terminal::disable_raw_mode();
     if interrupted {
         // ctrl+c before the session exists: there is nothing to save.
@@ -414,20 +425,37 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn trust_choices_ignore_shortcuts_and_held_keys() {
+        use super::{trust_choice_key, TrustKey, TRUST_DEFAULT};
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        for code in [KeyCode::Char('1'), KeyCode::Enter, KeyCode::Up] {
+            for modifier in [KeyModifiers::ALT, KeyModifiers::CONTROL, KeyModifiers::SHIFT] {
+                let key = KeyEvent::new(code, modifier);
+                assert_eq!(trust_choice_key(TRUST_DEFAULT, key), TrustKey::Nothing, "{key:?}");
+            }
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let key = KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+                assert_eq!(trust_choice_key(TRUST_DEFAULT, key), TrustKey::Nothing, "{key:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_trust_question_is_a_choice_the_arrows_move_and_the_numbers_pick() {
         use super::{trust_choice_key, trust_rows, TrustKey, TRUST_CHOICES, TRUST_DEFAULT};
-        use crossterm::event::KeyCode;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use runtime::PermissionMode;
 
         assert_eq!(TRUST_CHOICES[TRUST_DEFAULT].0, PermissionMode::WorkspaceWrite, "Enter alone keeps the old default");
-        assert_eq!(trust_choice_key(1, KeyCode::Up, false), TrustKey::Move(0));
-        assert_eq!(trust_choice_key(0, KeyCode::Up, false), TrustKey::Move(0), "the first row holds");
-        assert_eq!(trust_choice_key(2, KeyCode::Down, false), TrustKey::Move(2), "the last row holds");
-        assert_eq!(trust_choice_key(1, KeyCode::Enter, false), TrustKey::Answer(1));
-        assert_eq!(trust_choice_key(1, KeyCode::Char('3'), false), TrustKey::Answer(2));
-        assert_eq!(trust_choice_key(1, KeyCode::Esc, false), TrustKey::Leave);
-        assert_eq!(trust_choice_key(1, KeyCode::Char('c'), true), TrustKey::Interrupt);
-        assert_eq!(trust_choice_key(1, KeyCode::Char('x'), false), TrustKey::Nothing);
+        assert_eq!(trust_choice_key(1, KeyCode::Up.into()), TrustKey::Move(0));
+        assert_eq!(trust_choice_key(0, KeyCode::Up.into()), TrustKey::Move(0), "the first row holds");
+        assert_eq!(trust_choice_key(2, KeyCode::Down.into()), TrustKey::Move(2), "the last row holds");
+        assert_eq!(trust_choice_key(1, KeyCode::Enter.into()), TrustKey::Answer(1));
+        assert_eq!(trust_choice_key(1, KeyCode::Char('3').into()), TrustKey::Answer(2));
+        assert_eq!(trust_choice_key(1, KeyCode::Esc.into()), TrustKey::Leave);
+        assert_eq!(trust_choice_key(1, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)), TrustKey::Interrupt);
+        assert_eq!(trust_choice_key(1, KeyCode::Char('x').into()), TrustKey::Nothing);
 
         let rows = trust_rows("~/work/acme-api", 1, 100, false);
         assert_eq!(rows[0], "✻ Trust this folder?");

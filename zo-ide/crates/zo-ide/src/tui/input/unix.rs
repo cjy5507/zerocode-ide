@@ -2,6 +2,7 @@
 //! of a character, a control sequence or a bracketed paste.
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MediaKeyCode, ModifierKeyCode, MouseButton, MouseEvent, MouseEventKind};
 
@@ -9,11 +10,15 @@ const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 const MAX_SEQUENCE: usize = 256;
 const MAX_PASTE: usize = 16 * 1024 * 1024;
+const ESC_DELAY: Duration = Duration::from_millis(50);
+const REPLY_GAP: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
 pub(super) struct Decoder {
     pending: Vec<u8>,
     pasting: bool,
+    stopped_key: bool,
+    deadline: Option<Instant>,
     pub(super) cursor_row: Option<u16>,
     pub(super) palette: Option<Vec<u8>>,
 }
@@ -21,6 +26,31 @@ pub(super) struct Decoder {
 impl Decoder {
     pub(super) fn at_boundary(&self) -> bool {
         !self.pasting && self.pending.is_empty()
+    }
+
+    // Keep parsing the prefix: it may still be the start of a paste or report.
+    pub(super) fn stop(&mut self) {
+        self.stopped_key = !self.pasting && self.pending.starts_with(b"\x1b")
+            && !self.pending.starts_with(b"\x1b]");
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) -> Option<Event> {
+        if self.deadline.is_none_or(|at| now < at) {
+            return None;
+        }
+        let escape = self.pending == b"\x1b" && !self.stopped_key;
+        self.reset();
+        escape.then(|| Event::Key(KeyCode::Esc.into()))
+    }
+
+    fn reset(&mut self) {
+        self.pending.clear();
+        self.stopped_key = false;
+        self.deadline = None;
     }
 
     // The probe deadline stops colour collection, not recognition of a reply.
@@ -65,9 +95,22 @@ impl Decoder {
         more: bool,
         publish: &mut impl FnMut(Event) -> io::Result<()>,
     ) -> io::Result<()> {
-        for (index, &byte) in bytes.iter().enumerate() {
-            if !self.pasting && self.pending.starts_with(b"\x1b]") && self.consume_palette_byte(byte) {
-                continue;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.deadline.take().is_some_and(|at| Instant::now() >= at)
+            && (self.stopped_key || self.pending.starts_with(b"\x1b]")) {
+            self.reset();
+        }
+        for &byte in bytes {
+            if !self.pasting {
+                if self.pending.starts_with(b"\x1b]") {
+                    self.stopped_key = false;
+                    if self.consume_palette_byte(byte) {
+                        continue;
+                    }
+                }
+                self.recover_interrupted_input(byte);
             }
             self.pending.push(byte);
             if self.pasting {
@@ -87,11 +130,16 @@ impl Decoder {
             if self.pending.len() > MAX_SEQUENCE {
                 return Err(io::Error::other("unterminated terminal sequence"));
             }
-            let input_follows = more || index + 1 < bytes.len();
             let event = match self.pending.as_slice() {
-                b"\x1b" if input_follows => continue,
-                b"\x1b" | b"\x1b\x1b" => Some(Event::Key(KeyCode::Esc.into())),
-                b"\x1b]" | b"\x1bO" | b"\x1b[" | b"\x1b[[" => continue,
+                b"\x1b" | b"\x1b]" | b"\x1bO" | b"\x1b[" | b"\x1b[[" => continue,
+                b"\x1b\x1b" => {
+                    if !self.stopped_key {
+                        publish(Event::Key(KeyCode::Esc.into()))?;
+                    }
+                    self.stopped_key = false;
+                    self.pending.truncate(1);
+                    continue;
+                }
                 [0x1b, b'O', last] => navigation(*last).map(|code| Event::Key(code.into())),
                 [0x1b, b'[', b'[', key @ b'A'..=b'E'] => {
                     Some(Event::Key(KeyCode::F(key - b'A' + 1).into()))
@@ -115,19 +163,38 @@ impl Decoder {
                         Ok(text) => text,
                         Err(err) if err.error_len().is_none() => continue,
                         Err(_) => {
-                            self.pending.clear();
+                            self.reset();
                             continue;
                         }
                     };
                     text.chars().next().map(|ch| Event::Key(raw_key(ch, alt)))
                 }
             };
-            self.pending.clear();
-            if let Some(event) = event {
+            let stopped = self.stopped_key;
+            self.reset();
+            if let Some(event) = event.filter(|event| !stopped || !matches!(event, Event::Key(_))) {
                 publish(event)?;
             }
         }
+        if !more && !self.pasting {
+            self.deadline = match self.pending.as_slice() {
+                b"\x1b" => Some(Instant::now() + ESC_DELAY),
+                [0x1b, b']', ..] => Some(Instant::now() + REPLY_GAP),
+                _ => None,
+            };
+        }
         Ok(())
+    }
+
+    fn recover_interrupted_input(&mut self, byte: u8) {
+        let data = self.pending.strip_prefix(b"\x1b").unwrap_or(&self.pending);
+        // A new lead byte cannot complete a truncated scalar. X10 mouse
+        // coordinates, unlike CSI parameters, are arbitrary bytes.
+        if (data.first().is_some_and(|b| !b.is_ascii()) && byte & 0xc0 != 0x80)
+            || (matches!(data, [b'[', ..] | [b'O']) && !data.starts_with(b"[M")
+                && !(0x20..=0x7e).contains(&byte)) {
+            self.reset();
+        }
     }
 }
 
@@ -355,6 +422,61 @@ mod tests {
         decoder.feed(&bytes[..split], split < bytes.len(), &mut publish).unwrap();
         decoder.feed(&bytes[split..], false, &mut publish).unwrap();
         events
+    }
+
+    #[test]
+    fn lone_escape_expires_once_unless_stopped() {
+        for stopped in [false, true] {
+            let mut decoder = Decoder::default();
+            decoder.feed(b"\x1b", false, &mut |_| panic!("premature Esc")).unwrap();
+            let at = decoder.deadline().unwrap();
+            if stopped {
+                decoder.stop();
+            }
+            assert_eq!(decoder.expire(at.checked_sub(Duration::from_nanos(1)).unwrap()), None);
+            assert_eq!(decoder.expire(at), (!stopped).then(|| Event::Key(KeyCode::Esc.into())));
+            assert_eq!(decoder.expire(at), None);
+            assert!(decoder.at_boundary());
+            let mut events = Vec::new();
+            decoder.feed(b"\r", false, &mut |event| { events.push(event); Ok(()) }).unwrap();
+            assert_eq!(events, [Event::Key(KeyCode::Enter.into())]);
+        }
+    }
+
+    #[test]
+    fn expired_palette_fragment_releases_the_first_hex_letters() {
+        let mut decoder = Decoder::default();
+        decoder.feed(b"\x1b]11;rgb:11", false, &mut |_| panic!("reply became a key")).unwrap();
+        assert_eq!(decoder.expire(decoder.deadline().unwrap()), None);
+        assert!(decoder.at_boundary());
+        let mut events = Vec::new();
+        decoder.feed(b"abc", false, &mut |event| { events.push(event); Ok(()) }).unwrap();
+        assert_eq!(events, ['a', 'b', 'c'].map(|ch| Event::Key(KeyCode::Char(ch).into())));
+    }
+
+    #[test]
+    fn paste_prefix_across_independent_reads_never_submits() {
+        let bytes = "\x1b[200~한\r\x1b[201~\r".as_bytes();
+        for split in 1..bytes.len() {
+            let mut decoder = Decoder::default();
+            let mut events = Vec::new();
+            for part in [&bytes[..split], &bytes[split..]] {
+                decoder.feed(part, false, &mut |event| { events.push(event); Ok(()) }).unwrap();
+            }
+            assert_eq!(events, [Event::Paste("한\r".into()), Event::Key(KeyCode::Enter.into())], "{split}");
+        }
+    }
+
+    #[test]
+    fn broken_utf8_does_not_consume_the_next_character() {
+        for (text, key) in [("x", KeyCode::Char('x')), ("한", KeyCode::Char('한')), ("\r", KeyCode::Enter)] {
+            let mut decoder = Decoder::default();
+            let mut events = Vec::new();
+            for part in [b"\xed".as_slice(), text.as_bytes()] {
+                decoder.feed(part, false, &mut |event| { events.push(event); Ok(()) }).unwrap();
+            }
+            assert_eq!(events, [Event::Key(key.into())]);
+        }
     }
 
     #[test]

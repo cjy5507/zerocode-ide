@@ -47,7 +47,7 @@ use super::cells::{self, MarkdownStream};
 use super::clipboard_paste::paste_image_to_temp_png;
 use super::composer::{Composer, EffortTier, StashAction, Submission};
 use super::fast;
-use super::input::TerminalInbox;
+use super::input::{is_plain_press, TerminalInbox};
 use super::footer_hints::{EnterKey, FooterHints, HintMode};
 use super::keymap::{self, Action};
 use super::models;
@@ -4523,6 +4523,9 @@ impl Ui {
     /// 문법을 쓰되, 확정 결과는 기존 zo [`PermissionMode`]로 올린다.
     fn permission_picker_key(&mut self, key: KeyEvent) -> KeyOutcome {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if matches!(key.code, KeyCode::Enter | KeyCode::Char('0'..='9')) && !is_plain_press(key) {
+            return KeyOutcome::Nothing;
+        }
         let mut confirm = false;
         let mut selected_mode = None;
         if let Some(picker) = self.permissions_mut() {
@@ -5061,6 +5064,9 @@ impl Ui {
             }
             return;
         }
+        if matches!(key.code, KeyCode::Enter | KeyCode::Char('0'..='9')) && !is_plain_press(key) {
+            return;
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let mut confirm = false;
         if let Some(dialog) = self.parked.as_mut().and_then(|parked| match parked.screen {
@@ -5156,6 +5162,12 @@ impl Ui {
         let Some(question) = self.parked_question() else {
             return;
         };
+        let choice = question.is_review() || (!question.is_freeform() && !question.is_other_input());
+        if (key.code == KeyCode::Enter || (choice && matches!(key.code, KeyCode::Char('0'..='9' | ' '))))
+            && !is_plain_press(key)
+        {
+            return;
+        }
         if question.is_review() {
             self.review_key(key);
             return;
@@ -16648,6 +16660,63 @@ mod tests {
         check_cancelled_permission_digits(&[KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT)]);
     }
 
+    fn non_decision_keys(code: crossterm::event::KeyCode) -> [crossterm::event::KeyEvent; 5] {
+        use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
+
+        [
+            KeyEvent::new(code, KeyModifiers::ALT),
+            KeyEvent::new(code, KeyModifiers::CONTROL),
+            KeyEvent::new(code, KeyModifiers::SHIFT),
+            KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Release),
+        ]
+    }
+
+    #[test]
+    fn permission_dialog_and_mode_picker_require_a_plain_press() {
+        use crossterm::event::KeyCode;
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let ids = BlockIdGen::default();
+        let mut ui = test_ui();
+        let (prompt, mut decision) = permission_prompt(&ids, "toolu_guard", "bash");
+        ui.block(prompt);
+        for key in [KeyCode::Char('1'), KeyCode::Enter].into_iter().flat_map(non_decision_keys) {
+            ui.parked_key_on(key, None);
+            assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{key:?}");
+        }
+        ui.parked_key_on(KeyCode::Char('1').into(), None);
+        assert_eq!(decision.try_recv(), Ok(PermissionDecision::AllowOnce));
+
+        ui.open_permissions_picker();
+        for key in [KeyCode::Char('1'), KeyCode::Enter].into_iter().flat_map(non_decision_keys) {
+            assert!(matches!(ui.permission_picker_key(key), super::KeyOutcome::Nothing));
+            assert!(ui.permissions_mut().is_some(), "{key:?}");
+        }
+        assert!(matches!(ui.permission_picker_key(KeyCode::Enter.into()), super::KeyOutcome::Permission(_)));
+    }
+
+    #[test]
+    fn freeform_question_keeps_text_until_a_plain_enter() {
+        use crossterm::event::KeyCode;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let mut ui = test_ui();
+        let (prompt, mut answer) = freeform_question_prompt(&BlockIdGen::default(), "Name?");
+        ui.block(prompt);
+        for ch in "한글 1".chars() {
+            ui.parked_key_on(KeyCode::Char(ch).into(), None);
+        }
+        for key in non_decision_keys(KeyCode::Enter) {
+            ui.parked_key_on(key, None);
+            assert_eq!(answer.try_recv(), Err(TryRecvError::Empty), "{key:?}");
+            assert_eq!(ui.composer.text(), "한글 1");
+        }
+        ui.parked_key_on(KeyCode::Enter.into(), None);
+        assert_eq!(answer.try_recv(), Ok(vec!["한글 1".to_string()]));
+    }
+
     fn check_cancelled_permission_digits(keys: &[crossterm::event::KeyEvent]) {
         use crossterm::event::{Event, KeyCode, KeyEvent};
         use runtime::message_stream::PermissionDecision;
@@ -18674,6 +18743,11 @@ mod tests {
         assert_eq!(shown[2].trim_end(), "  Cache   Checks   Submit", "no count over the tabs: {shown:#?}");
         assert!(shown.iter().any(|row| row.trim_end() == "  │   store: redis"), "the focused option's preview: {shown:#?}");
         assert!(shown.iter().any(|row| row.contains("←/→ to switch")), "{shown:#?}");
+        for shortcut in [KeyCode::Char('1'), KeyCode::Enter].into_iter().flat_map(non_decision_keys) {
+            ui.parked_key_on(shortcut, None);
+            assert_eq!(first_move.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty), "{shortcut:?}");
+            assert_eq!(first_answer.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty), "{shortcut:?}");
+        }
         key(&mut ui, KeyCode::Char('1'));
         assert_eq!(
             first_move.try_recv().expect("the first answer moved on"),
@@ -18707,6 +18781,10 @@ mod tests {
         assert!(gathered.iter().any(|row| row.trim_end() == "› 1. Submit answers"), "{gathered:#?}");
         assert!(gathered.iter().any(|row| row.trim_end() == "  2. Cancel"), "{gathered:#?}");
         assert!(second_move.try_recv().is_err(), "nothing is sent before Enter on the Submit tab");
+        for shortcut in [KeyCode::Char('1'), KeyCode::Enter].into_iter().flat_map(non_decision_keys) {
+            ui.parked_key_on(shortcut, None);
+            assert_eq!(second_move.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty), "{shortcut:?}");
+        }
         key(&mut ui, KeyCode::Enter);
         assert_eq!(
             second_move.try_recv().expect("sent"),
