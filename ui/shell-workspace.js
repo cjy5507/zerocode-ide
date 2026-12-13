@@ -11209,6 +11209,7 @@ async function activateWorktree(
     const lastWrite = previous?.result ?? Promise.resolve({ path: activeWorktreePath, branch: el("branch").textContent });
     const pending = {
       path,
+      deferredTree: previous?.deferredTree,
       selection: previous?.selection ?? [...selectedWorktreePaths],
       anchor: previous ? previous.anchor : selectionAnchorPath,
       result: lastWrite.then(async (last) => {
@@ -11255,7 +11256,10 @@ async function activateWorktree(
     paintWorktreeActive();
     paintWorktreeSelection();
     showError(applied.error);
-    if (applied.path === previousActiveWorktreePath) return false;
+    if (applied.path === previousActiveWorktreePath) {
+      if (pending.deferredTree === applied.path) await loadWorkspaceTree();
+      return false;
+    }
   }
   syncBrowserPanes();
   // 다른 체크아웃의 리뷰 알약이 새 체크아웃 위에 서 있으면 안 된다 — 이제는

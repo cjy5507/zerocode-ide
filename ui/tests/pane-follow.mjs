@@ -310,8 +310,10 @@ export async function exerciseFollowIntoAFreshCheckout() {
 // The row's click is not awaitable. Keep its actual promise so the last
 // observation includes every follow hop, not just the first paint of C.
 async function testLatestPanePick(browser, origin, ok) {
-  for (const [hold, pick, sequence, expected, directory] of [
+  for (const [hold, pick, sequence, expected, directory, pin = ""] of [
     ["files", "workspace C", "bc", 9430, "c"],
+    ["files", "refused C", "bc", 9420, "b"],
+    ["files", "refused C", "bc", 9420, "b", "sub"],
     ["crossed reads", "workspace C", "bc", 9430, "c"],
     ["status", "workspace C", "bc", 9430, "c"],
     ["status failure", "workspace C", "bc", 9430, "c"],
@@ -333,9 +335,11 @@ async function testLatestPanePick(browser, origin, ok) {
   ]) {
     const { page, faults } = await openWindowTestPage(browser, origin);
     try {
-      await page.evaluate(async (hold) => {
+      const refused = pick === "refused C";
+      await page.evaluate(async ({ hold, refused, pin }) => {
         const A = activeWorktreePath;
         const B = `${A}/wt-b`;
+        if (pin) heldTreeRoots()[B] = pin;
         const C = `${A}/wt-c`;
         const D = `${A}/wt-d`;
         const test = window.__PICK__ = { backend: A, calls: [], keys: [], clicks: [], reads: 0 };
@@ -370,20 +374,22 @@ async function testLatestPanePick(browser, origin, ok) {
           test.calls.push(name(path));
           if (path === B && ["apply", "failure", "both fail", "newest failure"].includes(hold) && !test.release) await delay();
           if (path === B && (hold === "failure" || hold === "both fail")) throw new Error("B unavailable");
+          if (path === C && refused) await new Promise((resolve) => { test.refuse = resolve; });
           // A second write cannot be counted on to repair a late mutation.
-          if (path === C && (hold === "newest failure" || hold === "both fail" || test.calls.length > 2)) {
+          if (path === C && (refused || hold === "newest failure" || hold === "both fail" || test.calls.length > 2)) {
             throw new Error("C unavailable");
           }
           test.backend = path;
           if (path === B && hold === "success" && !test.release) await delay();
           return name(path);
         };
-        answer.list_dir = async () => {
+        answer.list_dir = async ({ path }) => {
           const root = test.backend;
+          if (path && refused) test.pinRead = true;
           if (root === B && hold === "files" && !test.release) await delay();
           if (hold === "crossed reads" && root === B) await delay();
           test.directory = root;
-          return [{ name: `${name(root)}.md`, is_dir: false }];
+          return [{ name: `${path || name(root)}.md`, is_dir: false }];
         };
         answer.pane_layouts = async ({ worktree }) => {
           if (worktree === B) test.reads++;
@@ -403,7 +409,7 @@ async function testLatestPanePick(browser, origin, ok) {
         };
         answer.term_key = ({ term, press }) => test.keys.push([term, press.key]);
         await reloadFileSurfaces();
-      }, hold);
+      }, { hold, refused, pin });
       const row = (term) => `button.wt-agent[data-term="${term}"]`;
       if (hold === "success") {
         await page.evaluate(() => { currentTab().draft = "keep this draft"; });
@@ -451,16 +457,21 @@ async function testLatestPanePick(browser, origin, ok) {
           test.statusc();
         });
       }
+      if (refused) await page.waitForFunction(() => !!window.__PICK__.refuse);
       const before = await page.evaluate(async (writing) => {
         const test = window.__PICK__;
-        if (!writing) await test.clicks[1];
+        if (test.refuse) {
+          // Finish B's listing and its click while C's write is still pending.
+          test.release();
+          await test.clicks[0];
+        } else if (!writing) await test.clicks[1];
         const target = keyboardTarget()?.term;
         const pending = {
-          target, path: activeWorktreePath, writes: test.calls.length, inert: el("activity-files").inert,
+          target, path: activeWorktreePath, writes: test.calls.length, inert: el("activity-files").inert, pinRead: test.pinRead,
           previous: tabOfTerm(9410).worktree,
           marked: document.querySelector(".wt-row.is-active[data-worktree-path]")?.dataset.worktreePath,
         };
-        test.release();
+        (test.refuse ?? test.release)();
         return pending;
       }, writing);
       await page.evaluate(async () => {
@@ -481,7 +492,7 @@ async function testLatestPanePick(browser, origin, ok) {
         return {
           calls: calls.join(""), backend, directory, keys,
           path: activeWorktreePath, branch: el("branch").textContent,
-          files: fileTree.querySelector(".tree-name")?.textContent, inert: el("activity-files").inert,
+          files: fileTree.querySelector(".tree-name")?.textContent, pin: treePinnedRoot(), inert: el("activity-files").inert,
           status: scmStatusOf, changed: scmEntries.map((entry) => entry.path),
           expectedPath: tab.worktree, target: keyboardTarget()?.term, recent: navHistory[navHistoryAt],
           shown: activeTabId === tab.id && readingTerms().has(term) && slot?.getBoundingClientRect().width > 0,
@@ -491,16 +502,17 @@ async function testLatestPanePick(browser, origin, ok) {
       const mark = sequence.endsWith("a") ? before.previous : `${before.previous}/wt-${sequence.at(-1)}`;
       const pending = writing ? before.marked === mark && before.path === before.previous && before.writes === 1 &&
         before.inert && before.target === 9410
-        : before.target === expected;
-      const name = hold === "newest failure" ? "if C fails after B commits, the files and next key both use B"
+        : before.target === expected && (!refused || (before.inert && before.marked === mark && !before.pinRead));
+      const name = refused ? `if C fails after B's listing finishes, B keeps its ${pin ? "pinned folder" : "root files"} and next key`
+        : hold === "newest failure" ? "if C fails after B commits, the files and next key both use B"
         : `a later ${pick} pick keeps the files and next key after B's delayed ${hold}`;
       ok(name,
-        pending && !seen.inert && seen.files === `${directory}.md` &&
+        pending && !seen.inert && seen.pin === pin && seen.files === `${pin || directory}.md` &&
         seen.status === seen.path && seen.changed.join() === `root-${directory}.txt` &&
         seen.shown && seen.target === expected && seen.keys.length === 1 &&
         seen.keys[0][0] === expected && seen.keys[0][1] === "ArrowDown" && seen.path === seen.expectedPath &&
         seen.backend === seen.path && seen.directory === seen.path && seen.calls === sequence &&
-        seen.branch === directory && (sequence === "b" || seen.recent === seen.path) && faults.length === 0,
+        seen.branch === directory && (refused || sequence === "b" || seen.recent === seen.path) && faults.length === 0,
         JSON.stringify({ before, ...seen, faults }));
       if (hold === "layouts" && other) {
         await page.click(row(9420));
