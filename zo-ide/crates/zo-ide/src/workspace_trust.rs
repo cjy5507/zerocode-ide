@@ -316,8 +316,10 @@ fn back_to_first_row(drawn: usize) -> String {
 /// terminal that will not give its keys this way is asked the typed question
 /// instead ([`prompt_workspace_trust_typed`]).
 fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
-    use crossterm::event::{self, Event, KeyEventKind, KeyModifiers};
+    use crossterm::event::{Event, KeyEventKind, KeyModifiers};
     use std::io::Write;
+    #[cfg(unix)]
+    use std::os::fd::AsFd as _;
 
     if crossterm::terminal::enable_raw_mode().is_err() {
         return prompt_workspace_trust_typed(cwd, inline);
@@ -346,7 +348,11 @@ fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
             break None;
         }
         drawn = rows.len();
-        let key = match event::read() {
+        #[cfg(unix)]
+        let event = crate::tui::input::read_trust_event(std::io::stdin().as_fd());
+        #[cfg(not(unix))]
+        let event = crossterm::event::read();
+        let key = match event {
             Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => key,
             Ok(_) => continue,
             Err(_) => break None,

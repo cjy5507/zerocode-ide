@@ -231,6 +231,30 @@ fn read_snapshot(
 #[cfg(unix)]
 mod unix;
 
+// The trust prompt precedes the inbox. A buffered read could strand the
+// first command in a reader that is never polled again after the answer.
+#[cfg(unix)]
+pub(crate) fn read_trust_event(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<Event> {
+    use rustix::io::{ioctl_fionread, read, retry_on_intr};
+
+    let mut decoder = unix::Decoder::default();
+    let mut byte = [0];
+    loop {
+        if retry_on_intr(|| read(fd, &mut byte[..]))? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let more = byte[0] == 0x1b && retry_on_intr(|| ioctl_fionread(fd))? != 0;
+        let mut event = None;
+        decoder.feed(&byte, more, &mut |decoded| {
+            event = Some(decoded);
+            Ok(())
+        })?;
+        if let Some(event) = event {
+            return Ok(event);
+        }
+    }
+}
+
 // Only the startup probes read here. Transfer this decoder and this channel
 // to the background reader, including any unfinished character or paste.
 #[cfg(unix)]
@@ -718,6 +742,29 @@ mod tests {
         while pending_bytes(fd).unwrap() < count {
             assert!(std::time::Instant::now() < deadline, "pty input not visible");
             std::thread::yield_now();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_prompt_leaves_the_first_command_on_the_pty() {
+        let pty = open_pty();
+        let mut master = std::fs::File::from(pty.master);
+        let fd = pty.slave.as_fd();
+        for tail in ["한\r", "abc\r", "\x1b[200~한\r\x1b[201~"] {
+            let batch = format!("\x1b[B\x1b[200~1\r\x1b[201~3{tail}");
+            master.write_all(batch.as_bytes()).unwrap();
+            wait_for_bytes(&pty.slave, batch.len());
+            assert_eq!(read_trust_event(fd).unwrap(), Event::Key(KeyCode::Down.into()));
+            assert_eq!(read_trust_event(fd).unwrap(), Event::Paste("1\r".into()));
+            assert_eq!(read_trust_event(fd).unwrap(), Event::Key(KeyCode::Char('3').into()));
+            assert_eq!(pending_bytes(&pty.slave).unwrap(), tail.len());
+            let mut remaining = Vec::new();
+            read_snapshot(&pty.slave, tail.len(), |bytes, _| {
+                remaining.extend_from_slice(bytes);
+                Ok(())
+            }).unwrap();
+            assert_eq!(remaining, tail.as_bytes());
         }
     }
 
