@@ -4198,6 +4198,7 @@ mod tests {
     struct LiveChannelTestHooks<'a> {
         ide: &'a super::events::EventsChannel,
         steered: Vec<String>,
+        refuse_next_steer: bool,
         notices: Vec<String>,
         retired: Vec<(u64, super::ResolvedBy)>,
         cancelled: bool,
@@ -4210,6 +4211,7 @@ mod tests {
             Self {
                 ide,
                 steered: Vec::new(),
+                refuse_next_steer: false,
                 notices: Vec::new(),
                 retired: Vec::new(),
                 cancelled: false,
@@ -4252,6 +4254,9 @@ mod tests {
         }
 
         fn steer(&mut self, text: String) -> bool {
+            if std::mem::take(&mut self.refuse_next_steer) {
+                return false;
+            }
             self.steered.push(text);
             true
         }
@@ -5920,6 +5925,7 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum SteerTarget {
         Open,
+        Refused,
         Exit,
         Eof,
         Stop,
@@ -5940,6 +5946,7 @@ mod tests {
         let mut hooks = LiveChannelTestHooks::new(&ide);
         match target {
             SteerTarget::Open | SteerTarget::Compact => {}
+            SteerTarget::Refused => hooks.refuse_next_steer = true,
             SteerTarget::AutonomousStop => {
                 let (prompt, mut permission) = test_permission_prompt(false);
                 let blocked = super::handle_turn_block(
@@ -5974,7 +5981,7 @@ mod tests {
             let next = super::events::next_unscoped_command(Some(&ide)).await;
             assert_eq!(next, super::Command::Steer { text: "ordinary".into() });
         } else {
-            for _ in 0..=usize::from(matches!(target, SteerTarget::Open)) {
+            for _ in 0..=usize::from(matches!(target, SteerTarget::Open | SteerTarget::Refused)) {
                 let step = step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
                 assert_eq!(step, ObservedStep::IdeCommand);
             }
@@ -5988,6 +5995,9 @@ mod tests {
         } else {
             assert_eq!(response["error"]["code"], CODE_STEER_DENIED, "{target:?} {response}");
             assert!(!hooks.steered.iter().any(|line| line == "only now"));
+            if matches!(target, SteerTarget::Refused) {
+                assert_eq!(hooks.steered, ["ordinary"]);
+            }
         }
         assert!(ide.take_incoming().is_empty());
     }
@@ -6036,6 +6046,14 @@ mod tests {
         assert_eq!(next_prompt_resolved(&mut window, id).await["by"], "ide");
         drop(hooks);
         assert_not_waiting(&client.respond_to_permission(id, "allow_once").await);
+    }
+
+    #[tokio::test]
+    async fn d13_plain_refused_steer_does_not_acknowledge_or_discard_the_next_command() {
+        for policy in [interactive_tty_policy(), pipe_prompt_policy()] {
+            let check = check_plain_steer_receipt(SteerTarget::Refused, policy);
+            tokio::time::timeout(Duration::from_secs(5), check).await.unwrap();
+        }
     }
 
     #[tokio::test]
