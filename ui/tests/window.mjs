@@ -33469,53 +33469,74 @@ ok(
 const oneSeat = await page.evaluate(async () => {
   const seen = {};
   const home = activeWorktreePath;
+  const heldZo = zoAvailable;
+  const heldAnswers = window.__ANSWER__;
+  const catalog = structuredClone(projects);
   const seats = () =>
     (window.__COUNTS__.launch_agent_tab ?? 0) +
     (window.__COUNTS__.open_term_tab ?? 0);
-  const settle = () => new Promise((done) => setTimeout(done, 200));
-  const make = (path) => ({
-    path, branch: path.split("/").pop(), is_main: false, is_folder: false,
-    prunable: false, active: false, setup: { kind: "nothing" },
-  });
-  const job = (spec, agent) => ({
-    spec, project: "/tmp/zerocode-window-test", runSetup: false, base: null,
-    branch: null, reuseBranch: false, agent, focus: true,
-  });
-  // The dialog chose an agent: its tab is the seat, and the only one.
-  window.__ANSWER__.create_worktree = () =>
-    make("/tmp/zerocode-window-test/.worktrees/one-seat-agent");
-  let before = seats();
-  startWorktreeCreation(job("one-seat-agent", "claude"));
-  await settle();
-  seen.agentSeats = seats() - before;
-  // Nobody chose: the lane is the seat wherever the lane road exists.
-  const heldZo = zoAvailable;
-  zoAvailable = true;
-  let lanes = 0;
-  window.__ANSWER__.open_lane = () => {
-    lanes += 1;
-    throw new Error("no lane server in this harness");
+  const create = async (spec, agent) => {
+    const before = seats();
+    // The pending row disappears BEFORE activation. Capture the promise that
+    // startWorktreeCreation starts synchronously but does not return.
+    const run = runWorktreeCreation;
+    let finished;
+    try {
+      runWorktreeCreation = (id) => (finished = run(id));
+      startWorktreeCreation({
+        spec, project: "/tmp/zerocode-window-test", runSetup: false, base: null,
+        branch: null, reuseBranch: false, agent, focus: true,
+      });
+    } finally {
+      runWorktreeCreation = run;
+    }
+    if (!finished) throw new Error(`creation did not start: ${spec}`);
+    await finished;
+    return seats() - before;
   };
-  window.__ANSWER__.create_worktree = () =>
-    make("/tmp/zerocode-window-test/.worktrees/one-seat-lane");
-  before = seats();
-  startWorktreeCreation(job("one-seat-lane", null));
-  await settle();
-  seen.laneAsked = lanes;
-  seen.laneSeats = seats() - before;
-  // No agent and no lane road: the fall-through still seats exactly one.
-  zoAvailable = false;
-  window.__ANSWER__.create_worktree = () =>
-    make("/tmp/zerocode-window-test/.worktrees/one-seat-plain");
-  before = seats();
-  startWorktreeCreation(job("one-seat-plain", null));
-  await settle();
-  seen.fallbackSeats = seats() - before;
-  zoAvailable = heldZo;
-  delete window.__ANSWER__.open_lane;
-  delete window.__ANSWER__.create_worktree;
-  await activateWorktree(home);
-  return seen;
+  try {
+    // Activation refreshes the catalog during restore. Only the backend's
+    // set_active_worktree changes which of the listed paths is active.
+    window.__ANSWER__ = {
+      ...heldAnswers,
+      create_worktree: ({ project, spec }) => {
+        const row = {
+          path: `${project}/.worktrees/${spec}`, branch: spec, is_main: false, is_folder: false,
+          prunable: false, active: false, setup: { kind: "nothing" },
+        };
+        catalog.find((entry) => entry.path === project).worktrees.push(row);
+        return row;
+      },
+      set_active_worktree: ({ path }) => {
+        const rows = catalog.flatMap((entry) => entry.worktrees);
+        const chosen = rows.find((row) => row.path === path);
+        if (!chosen) throw new Error(`unknown worktree: ${path}`);
+        for (const row of rows) row.active = row.path === path;
+        return chosen.branch;
+      },
+      project_catalog: () => structuredClone(catalog),
+    };
+    // The dialog chose an agent: its tab is the seat, and the only one.
+    seen.agentSeats = await create("one-seat-agent", "claude");
+    // Nobody chose: the lane is the seat wherever the lane road exists.
+    zoAvailable = true;
+    let lanes = 0;
+    window.__ANSWER__.open_lane = () => {
+      lanes += 1;
+      throw new Error("no lane server in this harness");
+    };
+    seen.laneSeats = await create("one-seat-lane", null);
+    seen.laneAsked = lanes;
+    // No agent and no lane road: the fall-through still seats exactly one.
+    zoAvailable = false;
+    seen.fallbackSeats = await create("one-seat-plain", null);
+    return seen;
+  } finally {
+    zoAvailable = heldZo;
+    window.__ANSWER__ = heldAnswers;
+    if (activeWorktreePath === home) await refreshWorktrees();
+    else await activateWorktree(home);
+  }
 });
 ok(
   "a new workspace's first terminal has one door — the agent, the lane, or the fall-through",
