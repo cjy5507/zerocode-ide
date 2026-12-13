@@ -5903,6 +5903,11 @@ function syncWatchedFiles() {
 function setActiveTab(id) {
   activeTabId = id;
   const owner = tabs.find((tab) => tab.id === id);
+  // A restore is not a pick. Nor is the fallback tab selected when this
+  // very gesture closes a document on the way to another workspace.
+  if (handNow() === "person" && latestNavigation?.hand !== handMoved) {
+    notePanePick(owner, owner?.kind === "term" ? activePaneOf(owner) : null);
+  }
   if (owner) {
     focusedPane = owner.pane;
     activeTabByWorktree.set(owner.worktree, owner.id);
@@ -6028,6 +6033,14 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   // Read once per workspace and no more. Everything below OPENS what the file
   // holds, and a second reading of the same file opens it a second time.
   restoredWorkspaces.add(worktree);
+  const navigation = latestNavigation;
+  const visitInterrupted = () => {
+    if (navigation === latestNavigation && worktree === activeWorktreePath) return false;
+    // No stored terminals have been opened yet. The next visit still owes
+    // this checkout its own set, never the one that is now in front.
+    restoredWorkspaces.delete(worktree);
+    return true;
+  };
 
   // Hide the previous workspace immediately. Its PTYs keep running in the
   // registry, but none may remain visible while the new cwd is being opened.
@@ -6040,6 +6053,7 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   // then the terminal tabs with fresh shells in them.
   const docsRestored = await restoreStageLayout(activeWorktreePath);
   markBootPhase("stage_restored");
+  if (visitInterrupted()) return;
   // …except that a stored set of nothing but PLAIN SHELLS gives way to the
   // chosen default agent, which is what opening a workspace is supposed to
   // start (Orca's initial terminal is the default agent —
@@ -6052,6 +6066,7 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   // shell is a shape, and a shape yields. With 자동 nothing is chosen to yield
   // to, and the stored shells come back exactly as before.
   const stored = await storedPaneLayouts(activeWorktreePath);
+  if (visitInterrupted()) return;
   const yieldsToDefaultAgent =
     stored.length > 0 && !storedLayoutsHoldProgram(stored) && defaultAgentChosen();
   if (!yieldsToDefaultAgent) {

@@ -7854,7 +7854,10 @@ mod tests {
 
         // Built rows and rows re-dressed by a fresh answer share one painter
         // (t-24298), and the letter is its.
-        let tree = block_after(window, "async function loadTree(container, path) {");
+        let tree = block_after(
+            window,
+            "async function loadTree(container, path, rootEntries = null) {",
+        );
         assert!(
             tree.contains("paintTreeBadge(row, relative, entry.is_dir, code);"),
             "a built row no longer goes through the tree's one badge painter:\n{tree}"
@@ -20625,15 +20628,20 @@ mod tests {
         // 5. And the window draws it, beside the pane the AGENT named — the
         //    whole reason `tileTermPane` takes a source.
         let drawing = block_after(window, "listen(\"term:split\", (event) => {");
+        let focus = block_after(window, "function teamMayFocus(host) {");
+        assert!(
+            focus.contains("host.id === activeTabId && host.worktree === activeWorktreePath &&")
+                && focus.contains("host.activePane !== latestNavigation?.term")
+                && !drawing.contains("host.activePane ="),
+            "a team split can take the keyboard from another tab or the person's pane:\n{focus}\n{drawing}"
+        );
         let announced = [
-            "  host.activePane = term;",
-            "  const onStage = host.id === activeTabId && host.worktree === activeWorktreePath;",
             "  tileTermPane(",
             "    host,",
             "    term,",
             "    agent ? { agent: agentSaidName(agent) } : {},",
             "    helper || direction === \"vertical\" ? \"right\" : \"down\",",
-            "    onStage,",
+            "    teamMayFocus(host),",
             "    parent,",
             "  );",
         ]
@@ -31349,6 +31357,7 @@ mod tests {
         // to do — so the block travels as one.
         let wiring = [
             "  const stored = await storedPaneLayouts(activeWorktreePath);",
+            "  if (visitInterrupted()) return;",
             "  const yieldsToDefaultAgent =",
             "    stored.length > 0 && !storedLayoutsHoldProgram(stored) \
              && defaultAgentChosen();",

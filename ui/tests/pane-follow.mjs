@@ -307,7 +307,216 @@ export async function exerciseFollowIntoAFreshCheckout() {
   return seen;
 }
 
+// The row's click is not awaitable. Keep its actual promise so the last
+// observation includes every follow hop, not just the first paint of C.
+async function testLatestPanePick(browser, origin, ok) {
+  for (const [hold, pick, sequence, expected, directory] of [
+    ["files", "workspace C", "bc", 9430, "c"],
+    ["crossed reads", "workspace C", "bc", 9430, "c"],
+    ["status", "workspace C", "bc", 9430, "c"],
+    ["status failure", "workspace C", "bc", 9430, "c"],
+    ["apply", "workspace C", "bc", 9430, "c"],
+    ["apply", "workspace D", "bd", 9431, "d"],
+    ["apply", "previous tab", "ba", 9410, "a"],
+    ["apply", "same workspace", "b", 9422, "b"],
+    ["failure", "same workspace", "b", 9410, "a"],
+    ["failure", "text field", "b", 9410, "a"],
+    ["both fail", "workspace C", "bc", 9410, "a"],
+    ["newest failure", "workspace C", "bc", 9420, "b"],
+    ["success", "workspace C", "bc", 9430, "c"],
+    ["failure", "workspace C", "bc", 9430, "c"],
+    ["layouts", "workspace C", "bc", 9430, "c"],
+    ["layouts", "tab", "b", 9422, "b"],
+    ["files", "same workspace", "b", 9422, "b"],
+    ["files", "tab", "b", 9422, "b"],
+    ["files", "leaf", "b", 9421, "b"],
+  ]) {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    try {
+      await page.evaluate(async (hold) => {
+        const A = activeWorktreePath;
+        const B = `${A}/wt-b`;
+        const C = `${A}/wt-c`;
+        const D = `${A}/wt-d`;
+        const test = window.__PICK__ = { backend: A, calls: [], keys: [], clicks: [], reads: 0 };
+        const name = (path) => path === A ? "a" : path.slice(-1);
+        const answer = window.__ANSWER__;
+        answer.project_catalog = () => [{ name: "pick", path: A, worktrees: [A, B, C, D].map((path) => ({
+          path, branch: name(path), active: test.backend === path, is_main: path === A,
+        })) }];
+        setEveryProjectClosed(false);
+        await refreshWorktrees();
+        el("branch").textContent = "a";
+        for (const [term, worktree] of [[9410, A], [9420, B], [9422, B], [9430, C], [9431, D]]) {
+          mountTermTab(term, { worktree, agent: "zo" }, { placement: "tab", focus: false });
+          paneAgents.set(term, "zo");
+        }
+        tileTermPane(tabOfTerm(9420), 9421, {}, "right", false);
+        paintWorktreeAgents();
+        setActiveTab(tabOfTerm(9410).id);
+        // A clean document selects a fallback tab on the way out.
+        if (hold === "success") {
+          answer.read_text_file = () => ({ text: "read me", version: 1 });
+          await openPath(`${A}/README.md`);
+        }
+        const focus = window.focusAgentPane;
+        window.focusAgentPane = (...args) => {
+          const clicked = focus(...args);
+          test.clicks.push(clicked);
+          return clicked;
+        };
+        const delay = () => new Promise((resolve) => { test.release = resolve; });
+        answer.set_active_worktree = async ({ path }) => {
+          test.calls.push(name(path));
+          if (path === B && ["apply", "failure", "both fail", "newest failure"].includes(hold) && !test.release) await delay();
+          if (path === B && (hold === "failure" || hold === "both fail")) throw new Error("B unavailable");
+          // A second write cannot be counted on to repair a late mutation.
+          if (path === C && (hold === "newest failure" || hold === "both fail" || test.calls.length > 2)) {
+            throw new Error("C unavailable");
+          }
+          test.backend = path;
+          if (path === B && hold === "success" && !test.release) await delay();
+          return name(path);
+        };
+        answer.list_dir = async () => {
+          const root = test.backend;
+          if (root === B && hold === "files" && !test.release) await delay();
+          if (hold === "crossed reads" && root === B) await delay();
+          test.directory = root;
+          return [{ name: `${name(root)}.md`, is_dir: false }];
+        };
+        answer.pane_layouts = async ({ worktree }) => {
+          if (worktree === B) test.reads++;
+          if (worktree === B && hold === "layouts" && !test.release) await delay();
+          return [];
+        };
+        answer.scm_status = async () => {
+          const root = test.backend;
+          if (hold === "crossed reads" && root !== A) {
+            await new Promise((resolve) => { test[`status${name(root)}`] = resolve; });
+          }
+          if (root === B && hold.startsWith("status") && !test.release) {
+            await delay();
+            if (hold === "status failure") throw new Error("Old status unavailable");
+          }
+          return { changed: [{ path: `root-${name(root)}.txt`, code: " M" }], ignored: [] };
+        };
+        answer.term_key = ({ term, press }) => test.keys.push([term, press.key]);
+        await reloadFileSurfaces();
+      }, hold);
+      const row = (term) => `button.wt-agent[data-term="${term}"]`;
+      if (hold === "success") {
+        await page.evaluate(() => { currentTab().draft = "keep this draft"; });
+        await page.click(row(9420));
+        await page.click("#save-cancel");
+        const kept = await page.evaluate(async () => {
+          const test = window.__PICK__;
+          await test.clicks.shift();
+          const tab = currentTab();
+          const safe = tab.draft === "keep this draft" && !test.calls.length && activeWorktreePath === test.backend;
+          tab.draft = tab.text;
+          return safe;
+        });
+        ok("canceling the unsaved document prompt keeps the draft and makes no workspace request", kept);
+      }
+      await page.click(row(9420));
+      await page.waitForFunction(() => !!window.__PICK__.release);
+      const writing = !["files", "layouts", "crossed reads"].includes(hold) && !hold.startsWith("status");
+      if (pick === "tab" || pick === "previous tab") await page.click(`.tab[data-tab="term:${expected}"]`);
+      else if (pick === "leaf") await page.click('.pane-slot[data-term="9421"]');
+      else if (pick === "same workspace" || pick === "text field") {
+        await page.click(row(9422));
+        if (pick === "text field") await page.evaluate(() => {
+          const field = document.createElement("input");
+          field.id = "next-field";
+          document.body.append(field);
+          field.focus();
+        });
+      } else {
+        await page.click(row(9430));
+        if (pick === "workspace D") await page.click(row(9431));
+      }
+      if (hold === "crossed reads") {
+        // C's files arrive first, B's files second. C must not consume that
+        // second listing when its status beats B's own status to the screen.
+        await page.waitForFunction(() => {
+          const test = window.__PICK__;
+          return test.statusb && test.statusc && test.directory === test.backend;
+        });
+        await page.evaluate(() => window.__PICK__.release());
+        await page.waitForFunction(() => window.__PICK__.directory.endsWith("wt-b"));
+        await page.evaluate(() => {
+          const test = window.__PICK__;
+          test.release = test.statusb;
+          test.statusc();
+        });
+      }
+      const before = await page.evaluate(async (writing) => {
+        const test = window.__PICK__;
+        if (!writing) await test.clicks[1];
+        const target = keyboardTarget()?.term;
+        const pending = {
+          target, path: activeWorktreePath, writes: test.calls.length, inert: el("activity-files").inert,
+          previous: tabOfTerm(9410).worktree,
+          marked: document.querySelector(".wt-row.is-active[data-worktree-path]")?.dataset.worktreePath,
+        };
+        test.release();
+        return pending;
+      }, writing);
+      await page.evaluate(async () => {
+        await Promise.all(window.__PICK__.clicks);
+        await window.__PAINTED__();
+        await invoke("list_dir", { path: "" });
+      });
+      if (pick === "text field") {
+        const kept = await page.evaluate(() => document.activeElement === el("next-field"));
+        ok("a refused workspace switch leaves a later text field in focus", kept);
+        await page.click('.pane-slot[data-term="9410"]');
+      }
+      await page.keyboard.press("ArrowDown");
+      const seen = await page.evaluate((term) => {
+        const { calls, backend, directory, keys } = window.__PICK__;
+        const tab = tabOfTerm(term);
+        const slot = paneHosts.get(tab.id)?.querySelector(`.pane-slot.is-active[data-term="${term}"]`);
+        return {
+          calls: calls.join(""), backend, directory, keys,
+          path: activeWorktreePath, branch: el("branch").textContent,
+          files: fileTree.querySelector(".tree-name")?.textContent, inert: el("activity-files").inert,
+          status: scmStatusOf, changed: scmEntries.map((entry) => entry.path),
+          expectedPath: tab.worktree, target: keyboardTarget()?.term, recent: navHistory[navHistoryAt],
+          shown: activeTabId === tab.id && readingTerms().has(term) && slot?.getBoundingClientRect().width > 0,
+        };
+      }, expected);
+      const other = pick === "workspace C";
+      const mark = sequence.endsWith("a") ? before.previous : `${before.previous}/wt-${sequence.at(-1)}`;
+      const pending = writing ? before.marked === mark && before.path === before.previous && before.writes === 1 &&
+        before.inert && before.target === 9410
+        : before.target === expected;
+      const name = hold === "newest failure" ? "if C fails after B commits, the files and next key both use B"
+        : `a later ${pick} pick keeps the files and next key after B's delayed ${hold}`;
+      ok(name,
+        pending && !seen.inert && seen.files === `${directory}.md` &&
+        seen.status === seen.path && seen.changed.join() === `root-${directory}.txt` &&
+        seen.shown && seen.target === expected && seen.keys.length === 1 &&
+        seen.keys[0][0] === expected && seen.keys[0][1] === "ArrowDown" && seen.path === seen.expectedPath &&
+        seen.backend === seen.path && seen.directory === seen.path && seen.calls === sequence &&
+        seen.branch === directory && (sequence === "b" || seen.recent === seen.path) && faults.length === 0,
+        JSON.stringify({ before, ...seen, faults }));
+      if (hold === "layouts" && other) {
+        await page.click(row(9420));
+        const retried = await page.evaluate(async () => {
+          const test = window.__PICK__;
+          await test.clicks.at(-1);
+          return test.reads === 2 && keyboardTarget()?.term === 9420 && readingTerms().has(9420);
+        });
+        ok("an interrupted first visit reads the layouts again on a deliberate return", retried);
+      }
+    } finally { await page.close(); }
+  }
+}
+
 export async function testPaneFollowsCwd(browser, origin, ok) {
+  await testLatestPanePick(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
     const seen = await page.evaluate(exercisePaneFollow);

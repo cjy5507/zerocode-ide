@@ -1618,13 +1618,16 @@ async function refreshScm({ uncapped = false } = {}) {
   } else {
     scmPanelOwed = true;
   }
+  // `uncapped` is the banner's one-shot retry (Orca's
+  // `resolveGitStatusLimit(0)` road); every ordinary refresh caps again.
+  const asked = activeWorktreePath;
+  const asking = invoke("scm_status", { uncapped });
+  const settled = asking.catch(() => {});
+  scmStatusAsking = settled;
+  const stale = () => asked !== activeWorktreePath || settled !== scmStatusAsking;
   try {
-    // `uncapped` is the banner's one-shot retry (Orca's
-    // `resolveGitStatusLimit(0)` road); every ordinary refresh caps again.
-    const asked = activeWorktreePath;
-    const asking = invoke("scm_status", { uncapped });
-    scmStatusAsking = asking.catch(() => {});
     const tree = await asking;
+    if (stale()) return;
     scmEntries = tree?.changed ?? [];
     scmStatusOf = asked;
     // The operation this checkout is halfway through, whether or not anything
@@ -1643,6 +1646,7 @@ async function refreshScm({ uncapped = false } = {}) {
     // without listing the tree again.
     paintTreeGit();
   } catch (error) {
+    if (stale()) return;
     vcsCodes = [];
     // git failing is not the same as nothing having changed, and this panel
     // must not say the reassuring one when the true one is the other. The
@@ -1670,9 +1674,11 @@ async function refreshScm({ uncapped = false } = {}) {
   // (t-22100) — said the moment they landed, not on that page's next paint.
   paintChatStacks();
   await refreshConflictCard();
+  if (stale()) return;
   // 펼쳐 둔 서브모듈은 부모가 새로고침될 때마다 함께 신선해진다 — 접힌 것은
   // 아무 일도 만들지 않는다.
   await refreshOpenSubmodules();
+  if (stale()) return;
   scmEmpty.textContent = scmCleanText();
   paintScm();
   // 사다리는 이 목록이 도착한 다음에 묻는다 — 더러움이 그 사다리의 한 칸이다.
