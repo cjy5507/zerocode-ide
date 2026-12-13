@@ -14,6 +14,7 @@
 //! 새 입력은 배경 스레드가 우리 waker 를 깨울 때에만 생긴다. 그러니 깨움을
 //! 받기 전의 폴링은 잠금을 건드리지 않고 `Pending` 을 돌려주면 된다.
 
+use std::collections::VecDeque;
 use std::io;
 #[cfg(unix)]
 use std::os::fd::{AsFd as _, OwnedFd};
@@ -194,13 +195,32 @@ where
     }
 }
 
+type DecodedEvents = Box<dyn Stream<Item = io::Result<Event>> + Send + Unpin>;
+
+impl TerminalEvents<DecodedEvents> {
+    // At Stop the decoder can already have a result while the task wake is
+    // still in flight. Probe the stream without replacing the reader's waker
+    // or the independent hangup watch with the stopping task's waker.
+    fn try_decoded(&mut self) -> Option<io::Result<Event>> {
+        let waker = Waker::from(Arc::clone(&self.wakeup));
+        match Pin::new(&mut self.inner).poll_next(&mut Context::from_waker(&waker)) {
+            Poll::Ready(Some(Ok(event))) => Some(Ok(event)),
+            Poll::Ready(item) => {
+                self.ended = true;
+                item
+            }
+            Poll::Pending => None,
+        }
+    }
+}
+
 /// The UI needs an exact boundary between events received before a stop
-/// and events arriving as it works through a backlog. A raw stream has no
-/// such boundary: it can remain ready across several successive prompts.
+/// and events arriving as it works through a backlog.
 pub(super) struct TerminalInbox {
     events: mpsc::Receiver<io::Result<Event>>,
     reader: tokio::task::JoinHandle<()>,
-    ended: Arc<Mutex<bool>>,
+    source: Arc<Mutex<TerminalEvents<DecodedEvents>>>,
+    prefix: VecDeque<io::Result<Event>>,
     #[cfg(unix)]
     terminal: Option<Arc<OwnedFd>>,
     #[cfg(all(test, unix))]
@@ -219,7 +239,7 @@ impl TerminalInbox {
         Self::from_terminal(TerminalEvents::over(source))
     }
 
-    fn from_terminal<S>(mut source: TerminalEvents<S>) -> Self
+    fn from_terminal<S>(source: TerminalEvents<S>) -> Self
     where
         S: Stream<Item = io::Result<Event>> + Unpin + Send + 'static,
     {
@@ -228,9 +248,17 @@ impl TerminalInbox {
             Watch::Unarmed(fd) => Some(Arc::clone(fd)),
             _ => None,
         };
+        let inner: DecodedEvents = Box::new(source.inner);
+        let source = Arc::new(Mutex::new(TerminalEvents {
+            inner,
+            wakeup: source.wakeup,
+            armed: source.armed,
+            #[cfg(unix)]
+            watch: source.watch,
+            ended: source.ended,
+        }));
         let (sender, events) = mpsc::channel(256);
-        let ended = Arc::new(Mutex::new(false));
-        let publication = Arc::clone(&ended);
+        let publication = Arc::clone(&source);
         let reader = tokio::spawn(async move {
             // Reserve before reading so no event waits outside the inbox
             // for space, and a closed UI cannot start another read.
@@ -239,13 +267,13 @@ impl TerminalInbox {
                 // one nonblocking poll and publication, never across a wait.
                 let mut slot = Some(slot);
                 let done = std::future::poll_fn(|cx| {
-                    let mut closed = publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let item = std::task::ready!(Pin::new(&mut source).poll_next(cx));
-                    *closed = !matches!(item, Some(Ok(_)));
+                    let mut input = publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let item = std::task::ready!(Pin::new(&mut *input).poll_next(cx));
+                    input.ended = !matches!(item, Some(Ok(_)));
                     if let (Some(event), Some(permit)) = (item, slot.take()) {
                         permit.send(event);
                     }
-                    Poll::Ready(*closed)
+                    Poll::Ready(input.ended)
                 }).await;
                 if done {
                     break;
@@ -255,7 +283,8 @@ impl TerminalInbox {
         Self {
             events,
             reader,
-            ended,
+            source,
+            prefix: VecDeque::new(),
             #[cfg(unix)]
             terminal,
             #[cfg(all(test, unix))]
@@ -271,22 +300,54 @@ impl TerminalInbox {
         Self::from_terminal(TerminalEvents::over(source).watching(terminal))
     }
 
+    #[cfg(test)]
     pub(super) fn queued(&self) -> usize {
-        let _publication = self.ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.events.len()
+        let _publication = self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.prefix.len() + self.events.len()
+    }
+
+    pub(super) fn stop_prefix(&mut self) -> usize {
+        // One Crossterm read can decode 1024 bytes. Repeated stops must not
+        // move another full channel into the prefix before it is consumed.
+        const DECODE_BATCH: usize = 1024;
+        let mut source = self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let limit = self.events.max_capacity() + DECODE_BATCH;
+        while self.prefix.len() < limit {
+            if let Ok(item) = self.events.try_recv() {
+                self.prefix.push_back(item);
+                continue;
+            }
+            if source.ended || self.hung_up() {
+                break;
+            }
+            let Some(item) = source.try_decoded() else { break };
+            self.prefix.push_back(item);
+        }
+        // A probe that stopped before Pending may have used the decoder's
+        // only wake. Let the reader drain any remaining items on its own task.
+        if self.prefix.len() == limit || source.ended {
+            source.wakeup.wake_by_ref();
+        }
+        self.prefix.len() + self.events.len()
+    }
+
+    fn hung_up(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(fd) = &self.terminal {
+            return super::tty::hung_up_on(fd.as_fd());
+        }
+        false
     }
 
     pub(super) fn disconnected(&self) -> bool {
-        // A full inbox can keep the reader waiting for space even after HUP.
-        #[cfg(unix)]
-        if self.terminal.as_ref().is_some_and(|fd| super::tty::hung_up_on(fd.as_fd())) {
-            return true;
-        }
         #[cfg(all(test, unix))]
         if let Some(before_lock) = &self.before_publication_check {
             before_lock();
         }
-        self.events.is_closed() || *self.ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        // HUP may arrive during the last publication, which can fill the
+        // channel and leave the reader waiting for space rather than input.
+        let source = self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        source.ended || self.events.is_closed() || self.hung_up()
     }
 }
 
@@ -300,6 +361,9 @@ impl Stream for TerminalInbox {
     type Item = io::Result<Event>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(item) = self.prefix.pop_front() {
+            return Poll::Ready(Some(item));
+        }
         self.events.poll_recv(cx)
     }
 }
@@ -361,6 +425,30 @@ mod tests {
                 Poll::Pending
             }
         }
+    }
+
+    #[tokio::test]
+    async fn repeated_stops_keep_a_bounded_prefix_and_preserve_fifo() {
+        use futures_util::StreamExt as _;
+
+        let batch = 256;
+        let total = 16 * batch;
+        let source = futures_util::stream::iter((0..total).map(|n| Ok(Event::Resize(n, 1))))
+            .chain(futures_util::stream::pending());
+        let mut inbox = TerminalInbox::from_stream(source);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for _ in 0..8 {
+                while inbox.events.len() != usize::from(batch) {
+                    tokio::task::yield_now().await;
+                }
+                let stopped = inbox.stop_prefix();
+                assert_eq!(stopped, inbox.queued());
+                assert!(inbox.prefix.len() <= usize::from(batch) + 1024);
+            }
+            for n in 0..total {
+                assert_eq!(inbox.next().await.unwrap().unwrap(), Event::Resize(n, 1));
+            }
+        }).await.unwrap();
     }
 
     fn poll(events: &mut TerminalEvents<Fake>) -> Poll<Option<io::Result<Event>>> {

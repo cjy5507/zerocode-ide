@@ -9932,7 +9932,7 @@ enum PeekedEvent {
 }
 
 trait BufferedInput: futures_util::Stream<Item = std::io::Result<Event>> + Unpin {
-    fn queued_len(&self) -> usize;
+    fn stop_prefix(&mut self) -> usize;
 
     fn input_lost(&self) -> bool {
         false
@@ -9940,8 +9940,8 @@ trait BufferedInput: futures_util::Stream<Item = std::io::Result<Event>> + Unpin
 }
 
 impl BufferedInput for TerminalInbox {
-    fn queued_len(&self) -> usize {
-        self.queued()
+    fn stop_prefix(&mut self) -> usize {
+        TerminalInbox::stop_prefix(self)
     }
 
     fn input_lost(&self) -> bool {
@@ -10270,7 +10270,7 @@ where
         _ if hard_closing => false,
         Command::CancelTurn { .. } => {
             // IDE 의 Stop — Esc 와 같은 길.
-            let remaining = events.inner.queued_len();
+            let remaining = if ui.parked.is_some() && !closing { events.inner.stop_prefix() } else { 0 };
             let keys = ui.cancel_turn_prompts(ide);
             if let Some(keys) = keys.filter(|_| !closing) {
                 ui.turn_prompt_guard.cancelled_prompt_keys = Some(events.cancelled_prompt_keys(keys, remaining));
@@ -14146,7 +14146,7 @@ mod tests {
     }
 
     impl super::BufferedInput for ScriptedEvents {
-        fn queued_len(&self) -> usize {
+        fn stop_prefix(&mut self) -> usize {
             self.items.len()
         }
     }
