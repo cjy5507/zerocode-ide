@@ -2965,7 +2965,13 @@ function paintTreeBadge(row, relative, isDir, code = badgeFor(relative)) {
 async function loadWorkspaceTree() {
   const worktree = activeWorktreePath;
   const [, listing] = await Promise.allSettled([refreshScm(), invoke("list_dir", { path: "" })]);
-  if (worktree !== activeWorktreePath || worktreeWrite) return;
+  if (worktree !== activeWorktreePath) return;
+  if (worktreeWrite) {
+    // A pin needs a second read against a stable root. Remember only which
+    // workspace missed its listing, not the entries from this read.
+    worktreeWrite.deferredTree = worktree;
+    return;
+  }
   await loadTree(fileTree, "", listing.value);
 }
 
