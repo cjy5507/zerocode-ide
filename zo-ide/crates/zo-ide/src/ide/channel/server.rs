@@ -105,7 +105,16 @@ async fn connection(
                         write_line(&mut write, &serde_json::to_string(&response)?).await?;
                     }
                 }
-                Ok(false) | Err(_) => return Ok(()),
+                Ok(false) => {
+                    // A peer can finish writing and still read its replies.
+                    // Do not keep the queue's senders alive while draining.
+                    drop(state);
+                    while let Some(response) = deliveries.next().await {
+                        write_line(&mut write, &serde_json::to_string(&response)?).await?;
+                    }
+                    return Ok(());
+                }
+                Err(_) => return Ok(()),
             },
             frame = next_frame(&mut subscribed) => match frame {
                 Some(frame) => write_line(&mut write, &frame).await?,

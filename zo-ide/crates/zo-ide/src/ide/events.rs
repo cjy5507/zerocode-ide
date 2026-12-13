@@ -23,7 +23,7 @@
 //! 2. 그 `prompt_id` 로 [`wait_answer`] 를 `select!` 한 갈래에 건다.
 //!    IDE 가 먼저 답하면 [`resolve_pending`] 이 패인의 파킹을 대신 풀고,
 //!    패인이 먼저 답하면 [`EventsChannel::retire_prompt`] 가 IDE 모달을 내린다.
-//!    **먼저 온 답이 이긴다** — 등록부가 한 번만 값을 받는다
+//!    IDE 답은 한 번만 접수한다. 동시에 들어온 패인 답과는 권한 거절이 우선이다
 //!    ([`channel::state::ChannelState::answer_prompt`]).
 //! 3. 턴 앞뒤로 [`EventsChannel::begin_turn`] / [`EventsChannel::end_turn`].
 //! 4. [`next_command`](또는 폴링 쪽 [`EventsChannel::take_incoming`])으로
@@ -39,7 +39,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use runtime::message_stream::RenderBlock;
+use runtime::message_stream::{PermissionDecision, RenderBlock};
 use serde::Serialize;
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -164,6 +164,8 @@ impl Drop for EventsChannel {
         if let Some(accept) = self.accept.as_ref() {
             accept.abort();
         }
+        // Connections may still hold the state after the frontend goes away.
+        self.state.end_turn();
         if let Some(path) = self.discovery_file.as_ref() {
             let _ = std::fs::remove_file(path);
         }
@@ -569,6 +571,18 @@ impl EventsChannel {
         }
     }
 
+    /// Close a pane answer before waking the runtime. An accepted IDE denial
+    /// takes precedence, and an expired id cannot grant a new permission.
+    #[must_use]
+    pub(crate) fn retire_pane_prompt(&self, prompt_id: u64) -> Option<PermissionDecision> {
+        let Ok(denial) = self.state.take_prompt(prompt_id) else {
+            return Some(PermissionDecision::Deny);
+        };
+        let by = if denial.is_some() { ResolvedBy::Ide } else { ResolvedBy::Pane };
+        self.state.publish(&channel::wire::PromptResolvedFrame::new(prompt_id, by));
+        denial
+    }
+
     /// 들어온 명령을 비우고 가져간다(폴링 쪽).
     #[must_use]
     pub fn take_incoming(&self) -> Vec<Command> {
@@ -868,7 +882,14 @@ pub async fn next_command(ide: Option<&EventsChannel>) -> Command {
     }
 }
 
-pub(crate) use next_command as next_unscoped_command;
+/// Closing and compaction can process controls but cannot accept a steer
+/// addressed to a running model turn.
+pub(crate) async fn next_unscoped_command(ide: Option<&EventsChannel>) -> Command {
+    match ide {
+        Some(channel) => channel.state.wait_command_for_turn(false).await,
+        None => std::future::pending().await,
+    }
+}
 
 /// IDE 의 턴 중지 명령(`CancelTurn` 또는 실제 `Close`) 하나만 기다린다 —
 /// 채널이 없으면 영원히 기다린다([`wait_answer`] 와 같은 이유다).

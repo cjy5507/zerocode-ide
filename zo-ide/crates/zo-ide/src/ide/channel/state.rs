@@ -389,8 +389,13 @@ impl CommandQueue {
             .collect()
     }
 
-    fn pop_live(&mut self, current_turn: Option<u64>) -> Option<Command> {
+    fn pop_live(&mut self, current_turn: Option<u64>, accept_named: bool) -> Option<Command> {
         while let Some(queued) = self.pop_front() {
+            // Dropping the receipt refuses this request without acknowledging
+            // it or disturbing the order of notices and ordinary commands.
+            if !accept_named && matches!(queued.delivery, Delivery::Named(_)) {
+                continue;
+            }
             if let Some(command) = queued.into_live(current_turn) {
                 return Some(command);
             }
@@ -885,11 +890,22 @@ impl ChannelState {
     /// 프롬프트를 등록부에서 뺀다 — 이후의 `permission.respond` 는 거절된다.
     /// 이미 없던 id 였으면 `false`.
     pub fn retire_prompt(&self, prompt_id: u64) -> bool {
-        self.prompts
+        self.take_prompt(prompt_id).is_ok()
+    }
+
+    /// Remove the slot under the same lock as `answer_prompt`. Once removed,
+    /// no IDE denial can be accepted between checking it and answering locally.
+    pub(crate) fn take_prompt(&self, prompt_id: u64) -> Result<Option<PermissionDecision>, AnswerRefusal> {
+        let slot = self.prompts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&prompt_id)
-            .is_some()
+            .ok_or(AnswerRefusal::NotWaiting)?;
+        let denial = match *slot.answer.borrow() {
+            Some(Answer::Permission(decision @ (PermissionDecision::Deny | PermissionDecision::DenyAlways))) => Some(decision),
+            _ => None,
+        };
+        Ok(denial)
     }
 
     /// 아직 답을 못 받은 프롬프트를 **전부** 등록부에서 빼고 그 번호들을
@@ -1189,13 +1205,13 @@ impl ChannelState {
             .take_live(current_turn)
     }
 
-    fn pop_command(&self) -> Option<Command> {
+    fn pop_command(&self, accept_named: bool) -> Option<Command> {
         let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let current_turn = *turn;
         self.commands
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .pop_live(current_turn)
+            .pop_live(current_turn, accept_named)
     }
 
     fn pop_stop_command(&self) -> Option<Command> {
@@ -1209,12 +1225,16 @@ impl ChannelState {
 
     /// 명령 하나가 올 때까지 기다린다.
     pub async fn wait_command(&self) -> Command {
+        self.wait_command_for_turn(true).await
+    }
+
+    pub(crate) async fn wait_command_for_turn(&self, accept_named: bool) -> Command {
         loop {
             // 기다림을 **먼저** 등록한다 — 확인과 대기 사이에 들어온 명령이
             // 알림을 놓치는 창을 없앤다.
             let mut arrived = std::pin::pin!(self.commands_arrived.notified());
             arrived.as_mut().enable();
-            if let Some(command) = self.pop_command() {
+            if let Some(command) = self.pop_command(accept_named) {
                 return command;
             }
             arrived.await;
@@ -1301,7 +1321,7 @@ mod tests {
             if batch {
                 assert_eq!(state.take_commands(), [expected]);
             } else {
-                assert_eq!(state.pop_command(), Some(expected));
+                assert_eq!(state.pop_command(true), Some(expected));
             }
             assert_eq!(live_rx.try_recv(), Ok(()));
             assert!(state.take_commands().is_empty());
