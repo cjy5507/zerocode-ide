@@ -7774,7 +7774,7 @@ const paneSaveTurns = new Map();
 // even a nonempty replacement (for example a new terminal) can lose tabs.
 const pendingPaneVisits = new Map();
 // An empty save is meaningful only after a tab was restored or saved here.
-const paneSetsWithTabs = new Set();
+const worktreesWithSavedTabs = new Set();
 
 /* The latest save of each workspace's set while its answer is on the way —
  * the answer is what names a tab born in this session, and a road about to
@@ -7813,13 +7813,13 @@ function persistPaneLayouts(worktree) {
     );
   // A ledger worker can arrive before its workspace's first read. Its own
   // tab is excluded above; an empty replacement would erase the unread set.
-  if (!held.length && !paneSetsWithTabs.has(worktree)) return;
+  if (!held.length && !worktreesWithSavedTabs.has(worktree)) return;
   const visit = pendingPaneVisits.get(worktree);
   if (visit) {
     visit.save = true;
     return;
   }
-  paneSetsWithTabs.add(worktree);
+  worktreesWithSavedTabs.add(worktree);
   const turn = (paneSaveTurns.get(worktree) ?? 0) + 1;
   paneSaveTurns.set(worktree, turn);
   const saved = invoke("save_pane_layouts", { worktree, layouts: held.map(tabLayoutRecord) })
@@ -8169,34 +8169,42 @@ function persistStageLayouts({ deferred = false, worktree = activeWorktreePath }
   }
 }
 
-/* One stored tab back through the door its kind opens — the same doors a
- * person walks, so the read, the paint and the watch list all happen the
- * way they always do. */
+// Match by the actual tab id, not just kind: several comparisons or both
+// the source and preview of a document can be open together.
+function stageTabId(tab) {
+  if (tab.kind === "changes") return changesTabId(tab.source, tab.area, tab.commit);
+  if (!tab.path) return tab.kind;
+  return `${tab.kind === "image" ? "file" : tab.kind}:${tab.path}`;
+}
+
+// Path viewers return their data. The other surfaces return a synchronous
+// opener so none of them can touch the stage during another viewer's read.
 async function reopenStageTab(tab) {
-  const opts = tab.preview ? { preview: true } : {};
+  const opts = { prepareOnly: true, preview: tab.preview };
   if (tab.kind === "file") {
-    return openFile(tab.path, { ...opts, prepareOnly: true, allowMissing: typeof tab.draft === "string" });
+    return openFile(tab.path, { ...opts, allowMissing: typeof tab.draft === "string" });
   }
   if (tab.kind === "image") return openImage(tab.path, opts);
   if (tab.kind === "mdview") return openMarkdownPreview(tab.path, opts);
   if (tab.kind === "csv") return openCsv(tab.path, opts);
   if (tab.kind === "ipynb") return openIpynb(tab.path, opts);
-  if (tab.kind === "board") return openBoard();
+  if (tab.kind === "board") return () => openBoard();
   if (tab.kind === "changes") {
+    const { openChangesArea, openCommitChanges, openCommittedChanges } = changesOpeners(opts);
     // 표면대로 다시 — 커밋된 비교 탭이 작업트리 변경으로 둔갑해 돌아오면
     // 저장된 것과 열린 것이 다른 문서다.
     if (tab.source === "committed") return openCommittedChanges();
     if (tab.source === "commit") return openCommitChanges(tab.commit, tab.subject ?? "");
     return openChangesArea(tab.area ?? null);
   }
-  if (tab.kind === "vault") return openVault();
-  if (tab.kind === "knowledge") return openKnowledgeGraph();
-  if (tab.kind === "skills") return openSkillsView();
-  if (tab.kind === "artifacts") return openArtifacts({ fresh: true });
-  if (tab.kind === "jev") return openJevView();
-  if (tab.kind === "inbox") return openInboxView();
-  if (tab.kind === "tasks") return setTaskOpen(true);
-  if (tab.kind === "workspaces") return setWorkspaceBoardOpen(true);
+  if (tab.kind === "vault") return () => openVault();
+  if (tab.kind === "knowledge") return () => openKnowledgeGraph();
+  if (tab.kind === "skills") return () => openSkillsView();
+  if (tab.kind === "artifacts") return () => openArtifacts({ fresh: true });
+  if (tab.kind === "jev") return () => openJevView();
+  if (tab.kind === "inbox") return () => openInboxView();
+  if (tab.kind === "tasks") return () => setTaskOpen(true);
+  if (tab.kind === "workspaces") return () => setWorkspaceBoardOpen(true);
 }
 
 /* The documents this worktree had when it was last looked at, back in their
@@ -8219,24 +8227,37 @@ async function restoreStageLayout(worktree) {
     if (visit) visit.preserveFocus = keepFocus();
     return false;
   }
-  // Read before touching the tree. A tab opened and closed during the read
-  // stays closed; a still-open copy owns any newer typing or save.
-  const files = new Map();
-  for (const group of record.groups) {
-    for (const tab of group.tabs ?? []) {
-      if (tab.kind !== "file" || files.has(tab.path)) continue;
-      const id = `file:${tab.path}`;
-      if (visit?.seen.has(id) || tabs.some((held) => held.id === id && held.worktree === worktree)) continue;
-      const file = await reopenStageTab(tab);
-      if (!current()) return null;
-      if (!file && typeof tab.draft === "string" && !visit?.seen.has(id)) return null;
-      files.set(tab.path, file);
+  // All the reads precede the first mutation. Only this worktree's pending
+  // visit defers its saves; typing in another checkout must still reach disk.
+  const stored = record.groups.flatMap((group) => group.tabs ?? []);
+  const prepared = new Map();
+  const reads = [];
+  const previousNotes = diffNotes;
+  let notes;
+  for (const tab of stored) {
+    const id = stageTabId(tab);
+    if (prepared.has(id) || visit?.seen.has(id) || tabs.some((one) => one.worktree === worktree && one.id === id)) continue;
+    prepared.set(id, null);
+    reads.push(reopenStageTab(tab).then((ready) => { prepared.set(id, ready); }));
+    if (!notes && (tab.kind === "changes" || (tab.kind === "file" && renderedAs(tab.path) === "markdown"))) {
+      notes = readDiffNotes(worktree);
     }
   }
+  const [review] = await Promise.all([notes, ...reads]);
+  if (!current()) return null;
+  for (const tab of stored) {
+    const id = stageTabId(tab);
+    if (typeof tab.draft === "string" && prepared.has(id) && !prepared.get(id) && !visit?.seen.has(id)) return null;
+  }
+
   const preserveFocus = keepFocus();
   if (visit) visit.preserveFocus = preserveFocus;
   restoringStage = true;
   try {
+    if (review && diffNotes === previousNotes) {
+      diffNotes = review;
+      paintNotesShelf();
+    }
     // Fresh group ids for the stored ordinals — except the first, which is
     // the markup's own pane and every tree's natural first leaf.
     const ids = record.groups.map((unused, at) => {
@@ -8245,7 +8266,11 @@ async function restoreStageLayout(worktree) {
       nextGroupId += 1;
       return id;
     });
-    stageTrees.set(worktree, fillStageLeaves(record.root, [...ids]));
+    const leaves = ids.map(stageLeaf);
+    // A split made while reading belongs to the new tabs in the first
+    // group. Keep it reachable when adding the other stored groups.
+    if (preserveFocus) leaves[0] = stageTree();
+    stageTrees.set(worktree, fillStageLeaves(record.root, leaves));
     // Where each stored terminal stood, for the pane restore that follows —
     // the group it was in and its seat among the group's stored tabs.
     const seats = new Map();
@@ -8258,36 +8283,31 @@ async function restoreStageLayout(worktree) {
     for (const [at, group] of record.groups.entries()) {
       const docs = [];
       for (const tab of group.tabs ?? []) {
-        if (tab.kind === "file") {
-          const id = `file:${tab.path}`;
-          const held = tabs.find((one) => one.id === id);
-          const file = files.get(tab.path);
-          if (file && !visit?.seen.has(id) && (!held || (held.worktree !== worktree && !isDirty(held)))) {
+        const id = stageTabId(tab);
+        const held = tabs.find((one) => one.id === id);
+        const ready = prepared.get(id);
+        const seen = visit?.seen.has(id);
+        if (ready && !seen && (!held || (held.worktree !== worktree && !isDirty(held)))) {
+          if (tab.path) {
             // A saved preview must not displace a newer preview.
-            if (tabs.some((one) => one.worktree === worktree && one.preview)) file.preview = false;
-            openTab({ ...file, pane: ids[at] }, { focus: false });
+            if (tabs.some((one) => one.worktree === worktree && one.preview)) ready.preview = false;
+            openTab({ ...ready, pane: ids[at] }, { focus: false });
+          } else if (tab.kind === "changes") {
+            ready({ pane: ids[at] }, { focus: false });
+          } else if (preserveFocus) {
+            openTab({ id, kind: tab.kind, pane: ids[at] }, { focus: false });
+          } else {
+            focusedPane = ids[at];
+            ready();
           }
-        } else if (preserveFocus && !tab.path && tab.kind !== "changes") {
-          if (!visit?.seen.has(tab.kind)) openTab({ id: tab.kind, kind: tab.kind, pane: ids[at] }, { focus: false });
-        } else {
-          focusedPane = ids[at];
-          await reopenStageTab(tab);
-          if (!current()) return null;
         }
-        // The door may have REUSED a tab that already existed — the board
-        // is one tab, and a file can be open under another worktree's
-        // group — and a reused tab keeps the group it had. The record says
-        // where it lives now.
-        const opened = tabs.find(
-          (held) =>
-            held.worktree === worktree &&
-            held.kind === tab.kind &&
-            (tab.path === undefined || held.path === tab.path),
-        );
+        const opened = tabs.find((one) => one.worktree === worktree && one.id === id);
         docs.push(opened);
         if (opened) {
-          if (!visit?.seen.has(opened.id)) opened.pane = ids[at];
-          if (tab.pinned) opened.pinned = true;
+          if (!seen) {
+            opened.pane = ids[at];
+            if (tab.pinned) opened.pinned = true;
+          }
           // The unsaved typing comes back INTO the field it left. Dirty
           // follows from the comparison — and if the disk caught up with
           // the draft while the window was closed, the same comparison
@@ -8375,13 +8395,10 @@ function seatStoredTerms(worktree) {
 
 /* A stored tree with the minted group ids in its leaves, in walking order —
  * the stage twin of `fillLeaves`. */
-function fillStageLeaves(node, ids) {
-  if (!node || node.type !== "split") {
-    const id = ids.shift();
-    return id === undefined ? stageLeaf(0) : stageLeaf(id);
-  }
-  const first = fillStageLeaves(node.first, ids);
-  const second = fillStageLeaves(node.second, ids);
+function fillStageLeaves(node, leaves) {
+  if (!node || node.type !== "split") return leaves.shift() ?? stageLeaf(0);
+  const first = fillStageLeaves(node.first, leaves);
+  const second = fillStageLeaves(node.second, leaves);
   return {
     type: "split",
     direction: node.direction,
@@ -9224,7 +9241,7 @@ async function restoreWorktreeLayouts(
   let made = [];
   try {
     made = records.map((record) => openStoredTab(record, worktree, road));
-    paneSetsWithTabs.add(worktree);
+    worktreesWithSavedTabs.add(worktree);
   } finally {
     restoringPanes = false;
   }

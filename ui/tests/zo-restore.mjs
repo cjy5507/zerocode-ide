@@ -496,7 +496,189 @@ async function testInterruptedVisit(browser, origin, ok) {
   }
 }
 
+// Stop the actual read, not a timer. A late viewer must never borrow the
+// keyboard, even if the final selection would hide the detour.
+async function testLateViewers(browser, origin, ok) {
+  for (const when of ["stage", "image", "mdview", "csv", "ipynb", "worktree", "commit", "committed", "leave", "close", "move"]) {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    try {
+      await page.evaluate((when) => {
+        const A = activeWorktreePath;
+        const B = `${A}/viewers`;
+        const answer = window.__ANSWER__;
+        const test = window.__LATE__ = { A, B, keys: [], picks: [], writes: [], diffs: [] };
+        const kind = ["stage", "leave", "move"].includes(when) ? "image" : when === "close" ? "csv" : when;
+        const ext = { image: "png", mdview: "md", csv: "csv", ipynb: "ipynb" }[kind];
+        const path = `${B}/view.${ext}`;
+        const viewer = test.viewer = ext ? { kind, path } : { kind: "changes", source: kind,
+          area: kind === "worktree" ? "staged" : null, commit: kind === "commit" ? "abc1234" : null, subject: "test" };
+        const file = test.file = { kind: "file", path: `${B}/note.txt` };
+        // A dirty file asks for a decision on departure. Test the independent
+        // save in A without that prompt blocking the switch itself.
+        if (when !== "leave") file.draft = "recovered";
+        const hold = async (step) => {
+          if (!test.release && (when === "stage" ? step === "stage" : step === kind)) {
+            await new Promise((resolve) => { test.release = resolve; });
+          }
+        };
+        editingPrefs.editor_auto_save = false;
+        keybindingOverrides = {};
+        rebuildBound();
+        answer.project_catalog = () => [{ name: "visit", path: A, worktrees: [A, B].map((path) => ({
+          path, branch: path === A ? "a" : "b", active: path === activeWorktreePath, is_main: path === A,
+        })) }];
+        answer.set_active_worktree = ({ path }) => path === A ? "a" : "b";
+        answer.pane_layouts = () => [];
+        answer.save_pane_layouts = ({ layouts }) => layouts.map((tab, i) => tab.id ?? i + 1);
+        answer.open_term_tab = () => 9759;
+        answer.term_key = ({ term, press }) => test.keys.push([term, press.key]);
+        answer.stage_layouts = async ({ worktree }) => {
+          if (worktree !== B) return null;
+          await hold("stage");
+          return { root: { type: "leaf" }, groups: [{ tabs: [file, viewer], active: 1 }], focused: 0 };
+        };
+        answer.save_stage_layouts = ({ worktree, layout }) => {
+          test.writes.push({ worktree, docs: layout?.groups.flatMap((group) => group.tabs) ?? [] });
+        };
+        answer.read_image_file = async () => {
+          await hold("image");
+          return { mime: "image/png", bytes: 68, data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAwMBAYW7muwAAAAASUVORK5CYII=" };
+        };
+        answer.read_text_file = async (args) => {
+          if (args.path === path) await hold(kind);
+          return { text: args.path !== path ? "disk" : kind === "ipynb" ? '{"cells":[]}' : "a,b\n1,2", version: 1 };
+        };
+        const entry = { path: "new.txt", origin: "old.txt", code: "R", staged: true };
+        answer.scm_status = async (args) => {
+          if (args.uncapped) await hold("worktree");
+          return { changed: [entry, { path: "other", code: "??" }], ignored: [] };
+        };
+        answer.commit_files = async () => { await hold("commit"); return { entries: [entry] }; };
+        answer.worktree_committed_diff = async () => {
+          await hold("committed");
+          return { base_ref: "main", sections: [{ ...entry, lines: [] }] };
+        };
+        answer.file_diff = answer.commit_file_diff = (args) => { test.diffs.push(args); return { lines: [] }; };
+        test.visit = activateWorktree(B, { firstTerminal: false });
+      }, when);
+      await page.waitForFunction(() => !!__LATE__.release);
+      await page.evaluate(async (when) => {
+        const test = __LATE__;
+        if (when === "leave") {
+          await activateWorktree(test.A, { firstTerminal: false });
+          await openFile(`${test.A}/typing.txt`);
+          editorTyped(currentTab(), "typed in A");
+        } else {
+          if (when === "close") {
+            await openCsv(test.viewer.path);
+            dropTab(activeTabId, { closed: true });
+          }
+          if (when === "committed") {
+            scmCompareContext = { base_ref: "new base" };
+            diffNotes = [{ file_path: "new note" }];
+          }
+          await openTermTab({ door: "terminal" });
+          if (when === "move") {
+            const term = activeTabId;
+            await openFile(test.file.path);
+            editorTyped(currentTab(), "new typing");
+            pinTab(currentTab());
+            tabDrag = { id: activeTabId, target: { group: 0, zone: "right" } };
+            endTabDrag();
+            test.moved = focusedPane;
+            setActiveTab(term);
+          }
+        }
+        test.kept = activeTabId;
+        const activate = setActiveTab;
+        setActiveTab = (id) => { test.picks.push(id); activate(id); };
+      }, when);
+      if (when === "leave") await page.waitForFunction(() => !stageLayoutTimers.has(__LATE__.A) && !savingStageLayouts);
+      await page.evaluate(async () => {
+        const test = __LATE__;
+        test.saved = test.writes.some(({ worktree, docs }) => worktree === test.A &&
+          docs.some((tab) => tab.path === `${test.A}/typing.txt` && tab.draft === "typed in A"));
+        test.release();
+        await test.visit;
+        await paneSaveSettled(test.B);
+        await flushStageLayouts();
+        await __PAINTED__();
+      });
+      if (when !== "leave") await page.keyboard.press("ArrowDown");
+      const seen = await page.evaluate((when) => {
+        const { A, B, file, viewer, keys, picks, kept, saved, writes, moved, diffs } = __LATE__;
+        const matches = (tab) => tab.kind === viewer.kind && (viewer.path ? tab.path === viewer.path :
+          tab.source === viewer.source && tab.area === viewer.area && tab.commit === viewer.commit);
+        const views = tabs.filter(matches);
+        const doc = tabs.find((tab) => tab.path === file.path && tab.worktree === B);
+        const held = kept === activeTabId && !picks.length;
+        const wrong = (tab) => tab.path === file.path || tab.path === viewer.path;
+        if (when === "leave") return { held, saved, picks, writes, clean: activeWorktreePath === A &&
+          !tabs.some(wrong) && !writes.some(({ worktree, docs }) => worktree === A && docs.some(wrong)) };
+        const view = views[0];
+        const loaded = viewer.path || (view?.sections.length === 1 && view.sections[0].path === "new.txt" &&
+          (viewer.source === "committed" ? view.baseRef === "main" && !diffs.length &&
+            scmCompareContext?.base_ref === "new base" && diffNotes[0]?.file_path === "new note" :
+            diffs.length === 1 && diffs[0].path === "new.txt" && (viewer.source !== "commit" ||
+              (diffs[0].id === viewer.commit && diffs[0].origin === "old.txt" && view.subject === viewer.subject))));
+        return { held, picks, keys, diffs, owns: keyboardTarget()?.term === 9759 && document.activeElement === keySink,
+          restored: when === "close" ? !views.length : views.length === 1 && view.worktree === B && !!loaded,
+          draft: isDirty(doc) && (when === "move" ? doc.draft === "new typing" && doc.pinned && doc.pane === moved &&
+            moved !== 0 && stageGroups().includes(moved) : doc.draft === file.draft) };
+      }, when);
+      const good = when === "leave" ? seen.saved && seen.clean : seen.restored && seen.draft && seen.owns &&
+        seen.keys.length === 1 && seen.keys[0][0] === 9759 && seen.keys[0][1] === "ArrowDown";
+      ok(when === "leave" ? "A saves typing before B's image returns and never takes B's documents" :
+        `late ${when} restore leaves the new terminal selected for the actual key and respects newer documents`,
+        good && seen.held && !faults.length, JSON.stringify({ seen, faults }));
+    } finally { await page.close(); }
+  }
+}
+
+async function testRestoredComparisons(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    const seen = await page.evaluate(async () => {
+      const answer = window.__ANSWER__;
+      const commit = "abc2345";
+      const path = "same.txt";
+      const entry = { path, code: "M", staged: true };
+      answer.stage_layouts = () => ({ root: { type: "leaf" }, focused: 0, groups: [{ active: 1, tabs: [
+        { kind: "changes", source: "worktree", area: "staged" },
+        { kind: "changes", source: "commit", commit, subject: "one commit", pinned: true },
+        { kind: "changes", source: "committed" },
+      ] }] });
+      answer.scm_status = () => ({ changed: [entry] });
+      answer.commit_files = () => ({ entries: [entry] });
+      answer.worktree_committed_diff = () => ({ sections: [{ ...entry, lines: [] }] });
+      answer.commit_file_diff = () => ({ lines: [] });
+      const diff = (text) => ({ lines: [{ kind: "add", text, old: null, new: 1 }] });
+      let release;
+      let stale = false;
+      answer.file_diff = () => {
+        if (!release) return new Promise((resolve) => { release = resolve; });
+        stale = currentTab().sections[0].lines !== null;
+        return diff("new");
+      };
+      await restoreStageLayout(activeWorktreePath);
+      const selected = currentTab();
+      const exact = selected?.commit === commit && selected.pinned && selected.subject === "one commit" &&
+        tabs.filter((tab) => tab.kind === "changes").length === 3;
+      await openChangesArea("staged");
+      const newer = currentTab();
+      release(diff("old"));
+      await __PAINTED__();
+      return { exact, stale, area: newer.area, text: newer.sections[0].lines?.[0].text, active: newer === currentTab() };
+    });
+    ok("the saved comparison is selected by source and commit; an old diff cannot update its replacement",
+      seen.exact && !seen.stale && seen.active && seen.area === "staged" && seen.text === "new" && !faults.length,
+      JSON.stringify({ seen, faults }));
+  } finally { await page.close(); }
+}
+
 export async function testZoRestore(browser, origin, ok) {
+  await testLateViewers(browser, origin, ok);
+  await testRestoredComparisons(browser, origin, ok);
   await testInterruptedVisit(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {

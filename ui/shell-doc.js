@@ -1194,7 +1194,7 @@ async function openFile(path, opts = {}) {
   }
   // Review notes are part of the first Markdown frame. Painting them a beat
   // later makes the document jump and briefly lies about the note count.
-  if (mode === "markdown") await refreshDiffNotes();
+  if (mode === "markdown" && !opts.prepareOnly) await refreshDiffNotes();
   // `draft` and `saved` are set rather than left off: re-opening a tab merges
   // onto the one that is there, and an old draft left behind would be shown
   // as edits to a file that has since been re-read.
@@ -1315,7 +1315,9 @@ async function openImage(path, opts = {}) {
     sayUnopened(path, error, opts);
     return;
   }
-  openTab({ id: `file:${path}`, kind: "image", path, image, preview: Boolean(opts.preview) });
+  const tab = { id: `file:${path}`, kind: "image", path, image, preview: Boolean(opts.preview) };
+  if (opts.prepareOnly) return tab;
+  openTab(tab);
 }
 
 /* The one door every "show me this file" goes through, so the tree, quick
@@ -5736,8 +5738,13 @@ async function loadMarkdownPreview(tab) {
  * 이미지 뷰어가 하는 그대로 먼저 읽고 나서 탭을 세운다 — 읽지 못하는 파일로
  * 빈 탭을 만들지 않기 위해서다. */
 async function openMarkdownPreview(path, opts = {}) {
-  const held = tabs.find((tab) => tab.id === `mdview:${path}`);
-  if (held) {
+  return openTextViewer("mdview", path, opts);
+}
+
+async function openTextViewer(kind, path, opts) {
+  const id = `${kind}:${path}`;
+  const held = tabs.find((tab) => tab.id === id);
+  if (held && !opts.prepareOnly) {
     setActiveTab(held.id);
     return;
   }
@@ -5745,16 +5752,16 @@ async function openMarkdownPreview(path, opts = {}) {
   try {
     opened = await invoke("read_text_file", { path });
   } catch (error) {
-    showError(`${path}: ${error}`);
+    sayUnopened(path, error, opts);
     return;
   }
-  openTab({
-    id: `mdview:${path}`,
-    kind: "mdview",
-    path,
-    text: opened.text,
+  const tab = {
+    id, kind, path,
+    ...(kind === "csv" ? { csvText: opened.text } : { text: opened.text }),
     preview: Boolean(opts.preview),
-  });
+  };
+  if (opts.prepareOnly) return tab;
+  openTab(tab);
 }
 
 /* 저장은 파생된 판의 사실도 바꾼다 — 같은 파일을 보고 있는 판이 있으면 다시
@@ -6187,25 +6194,7 @@ function moveCsvMatch(tab, host, direction) {
 /* 표의 문. 이미 선 판이 있으면 그 판으로 갈 뿐이고, 없으면 먼저 읽고 나서 탭을
  * 세운다 — 미리보기 탭과 같은 예절이다(1-g36). */
 async function openCsv(path, opts = {}) {
-  const held = tabs.find((tab) => tab.id === `csv:${path}`);
-  if (held) {
-    setActiveTab(held.id);
-    return;
-  }
-  let opened;
-  try {
-    opened = await invoke("read_text_file", { path });
-  } catch (error) {
-    sayUnopened(path, error, opts);
-    return;
-  }
-  openTab({
-    id: `csv:${path}`,
-    kind: "csv",
-    path,
-    csvText: opened.text,
-    preview: Boolean(opts.preview),
-  });
+  return openTextViewer("csv", path, opts);
 }
 
 /* 디스크의 글자가 바뀌면 표도 다시 갈린다 — 저장이 부른다. */
