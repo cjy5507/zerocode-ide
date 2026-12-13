@@ -12,6 +12,7 @@
 //! 턴 중 다른 줄은 스티어 큐로.
 
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use runtime::message_stream::{BlockIdGen, RenderBlock, SystemLevel, ToolCallStatus};
@@ -461,9 +462,9 @@ impl TurnLoopState {
 fn consume_stale_prompt_input(
     event: Option<InputEvent>,
     stale_prompt: &mut Option<CancelledPrompt>,
-) -> Option<Option<InputEvent>> {
+) -> ControlFlow<(), Option<InputEvent>> {
     let Some(stale) = stale_prompt.take() else {
-        return Some(event);
+        return ControlFlow::Continue(event);
     };
     match event {
         Some(InputEvent::Submit {
@@ -471,9 +472,9 @@ fn consume_stale_prompt_input(
             continue_reading,
         }) if stale.matches(&text) => {
             allow_continue(continue_reading);
-            None
+            ControlFlow::Break(())
         }
-        other => Some(other),
+        other => ControlFlow::Continue(other),
     }
 }
 
@@ -720,8 +721,8 @@ async fn run_frontend(
                 renderer.idle_marker();
             }
             IdleEvent::Input(event) => match consume_stale_prompt_input(event, &mut stale_prompt) {
-                None => renderer.idle_marker(),
-                Some(Some(InputEvent::Submit {
+                ControlFlow::Break(()) => renderer.idle_marker(),
+                ControlFlow::Continue(Some(InputEvent::Submit {
                     text: line,
                     continue_reading,
                 })) => {
@@ -805,7 +806,7 @@ async fn run_frontend(
                     // 턴이든 슬래시든 여기가 유휴 복귀 지점이다.
                     renderer.idle_marker();
                 }
-                Some(Some(InputEvent::Eof) | None) => {
+                ControlFlow::Continue(Some(InputEvent::Eof) | None) => {
                     input_open = false;
                     if headless_loop.as_ref().and_then(HeadlessLoopRun::id).is_none() {
                         if headless_loop.is_some() {
@@ -1585,7 +1586,9 @@ fn handle_turn_input_event<W: Write, H: TurnLoopHooks>(
     renderer: &mut Renderer<W>,
     hooks: &mut H,
 ) {
-    let Some(event) = consume_stale_prompt_input(event, &mut state.stale_prompt) else {
+    let ControlFlow::Continue(event) =
+        consume_stale_prompt_input(event, &mut state.stale_prompt)
+    else {
         return;
     };
     match event {
@@ -5761,5 +5764,59 @@ mod tests {
             assert!(hooks.cancelled);
             assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Dismissed)]);
         }
+    }
+
+    #[test]
+    fn consume_stale_prompt_input_skips_match_and_keeps_eof_and_other_input() {
+        use std::ops::ControlFlow;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let (perm, _perm_rx) = test_permission_prompt(false);
+        let template = super::CancelledPrompt::from_pending(&perm);
+
+        // 1. Matching cancelled prompt answer is skipped and releases `ContinueReading` once.
+        let mut stale = Some(template.clone());
+        let (match_gate, mut match_continue_rx) = super::ContinueReading::pair();
+        let matched = super::consume_stale_prompt_input(
+            Some(super::InputEvent::Submit {
+                text: "o".to_string(),
+                continue_reading: Some(match_gate),
+            }),
+            &mut stale,
+        );
+        assert!(matches!(matched, ControlFlow::Break(())));
+        assert!(stale.is_none());
+        assert_eq!(match_continue_rx.try_recv(), Ok(()));
+
+        // 2. `None` (EOF/disconnected) passes through untouched.
+        let mut stale = Some(template.clone());
+        assert!(matches!(
+            super::consume_stale_prompt_input(None, &mut stale),
+            ControlFlow::Continue(None)
+        ));
+        assert!(stale.is_none());
+
+        // 3. Non-matching input is preserved with `ContinueReading` still owned by the caller.
+        let mut stale = Some(template);
+        let (other_gate, mut other_continue_rx) = super::ContinueReading::pair();
+        match super::consume_stale_prompt_input(
+            Some(super::InputEvent::Submit {
+                text: "keep".to_string(),
+                continue_reading: Some(other_gate),
+            }),
+            &mut stale,
+        ) {
+            ControlFlow::Continue(Some(super::InputEvent::Submit {
+                text,
+                continue_reading,
+            })) => {
+                assert_eq!(text, "keep");
+                assert_eq!(other_continue_rx.try_recv(), Err(TryRecvError::Empty));
+                super::allow_continue(continue_reading);
+                assert_eq!(other_continue_rx.try_recv(), Ok(()));
+            }
+            _ => panic!("non-matching input must be preserved"),
+        }
+        assert!(stale.is_none());
     }
 }
