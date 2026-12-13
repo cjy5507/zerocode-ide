@@ -868,6 +868,8 @@ pub async fn next_command(ide: Option<&EventsChannel>) -> Command {
     }
 }
 
+pub(crate) use next_command as next_unscoped_command;
+
 /// IDE 의 턴 중지 명령(`CancelTurn` 또는 실제 `Close`) 하나만 기다린다 —
 /// 채널이 없으면 영원히 기다린다([`wait_answer`] 와 같은 이유다).
 pub async fn next_stop_command(ide: Option<&EventsChannel>) -> Command {

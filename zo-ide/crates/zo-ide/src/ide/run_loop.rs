@@ -2295,7 +2295,7 @@ async fn run_compaction<W: Write>(
                     let _ = turn_scaffold.publish(&block);
                     let _ = renderer.push(block);
                 }
-                command = events::next_command(turn_scaffold.ide) => match command {
+                command = events::next_unscoped_command(turn_scaffold.ide) => match command {
                     Command::Close { reason }
                         if crate::teammate::close_reason_from(&reason).is_release() => {}
                     Command::CancelTurn { .. } | Command::Close { .. } => turn_scaffold.cancel_turn(),
