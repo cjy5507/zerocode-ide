@@ -237,6 +237,28 @@ struct PromptSlot {
     answer: watch::Sender<Option<Answer>>,
 }
 
+/// A queued command paired with the turn a `CancelTurn` is bound to.
+/// Non-cancel commands and idle direct `CancelTurn { turn_id: None }`
+/// injections carry `None` so turn boundaries leave them intact.
+struct QueuedCommand {
+    command: Command,
+    cancel_turn: Option<u64>,
+}
+
+impl QueuedCommand {
+    fn new(command: Command, cancel_turn: Option<u64>) -> Self {
+        Self {
+            command,
+            cancel_turn,
+        }
+    }
+
+    fn is_stale_cancel(&self, current_turn: Option<u64>) -> bool {
+        self.cancel_turn
+            .is_some_and(|bound| current_turn != Some(bound))
+    }
+}
+
 /// The kinds whose LATEST frame the channel keeps for a late subscriber, in
 /// the order `session.subscribe` appends them after the replay history —
 /// the order the window hydrates them in (`note_zo_session_history`).
@@ -269,7 +291,7 @@ pub struct ChannelState {
     /// tell a pane running a build from one that stopped (t-12076).
     running_calls: Mutex<HashSet<String>>,
     next_prompt_id: AtomicU64,
-    commands: Mutex<VecDeque<Command>>,
+    commands: Mutex<VecDeque<QueuedCommand>>,
     commands_arrived: Notify,
     conversation_controls: std::sync::atomic::AtomicBool,
     conversation_busy: std::sync::atomic::AtomicBool,
@@ -766,11 +788,71 @@ impl ChannelState {
 
     /// 소켓에서 온 명령을 큐에 넣고 기다리는 쪽을 깨운다.
     pub fn push_command(&self, command: Command) {
-        self.commands
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(command);
+        match command {
+            Command::CancelTurn { turn_id: None } => {
+                let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+                let cancel_turn = *turn;
+                self.commands
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_back(QueuedCommand::new(
+                        Command::CancelTurn { turn_id: None },
+                        cancel_turn,
+                    ));
+            }
+            Command::CancelTurn {
+                turn_id: Some(turn_id),
+            } => {
+                self.commands
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_back(QueuedCommand::new(
+                        Command::CancelTurn {
+                            turn_id: Some(turn_id),
+                        },
+                        Some(turn_id),
+                    ));
+            }
+            other => {
+                self.commands
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_back(QueuedCommand::new(other, None));
+            }
+        }
         self.commands_arrived.notify_waiters();
+    }
+
+    /// Atomically checks the active turn and queues a turn-scoped `CancelTurn`.
+    ///
+    /// Holding `turn` across the check and queue push prevents an intervening
+    /// [`Self::end_turn`] from missing a late cancel and leaking it into the
+    /// next turn. Returns `(cancelled, running_turn)`.
+    #[must_use]
+    pub fn cancel_turn(&self, asked: Option<u64>) -> (bool, Option<u64>) {
+        let (cancelled, running) = {
+            let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+            let running = *turn;
+            let cancelled = match (asked, running) {
+                (_, None) => false,
+                (None, Some(_)) => true,
+                (Some(asked), Some(running)) => asked == running,
+            };
+            if let (true, Some(running_id)) = (cancelled, running) {
+                self.commands
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push_back(QueuedCommand::new(
+                        Command::CancelTurn { turn_id: asked },
+                        Some(running_id),
+                    ));
+            }
+            (cancelled, running)
+        };
+        if cancelled {
+            self.commands_arrived.notify_waiters();
+        }
+        (cancelled, running)
     }
 
     /// Only a frontend that handles the controls may advertise them.
@@ -832,9 +914,9 @@ impl ChannelState {
     pub fn queue_notice(&self, text: String) -> usize {
         let mut commands = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
         let before = commands.len();
-        commands.retain(|command| !matches!(command, Command::Notice { .. }));
+        commands.retain(|queued| !matches!(queued.command, Command::Notice { .. }));
         let replaced = before - commands.len();
-        commands.push_back(Command::Notice { text });
+        commands.push_back(QueuedCommand::new(Command::Notice { text }, None));
         drop(commands);
         self.commands_arrived.notify_waiters();
         replaced
@@ -845,10 +927,13 @@ impl ChannelState {
     /// [`Self::queue_notice`].
     pub fn restore_notice(&self, text: String) {
         let mut commands = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
-        if commands.iter().any(|command| matches!(command, Command::Notice { .. })) {
+        if commands
+            .iter()
+            .any(|queued| matches!(queued.command, Command::Notice { .. }))
+        {
             return;
         }
-        commands.push_back(Command::Notice { text });
+        commands.push_back(QueuedCommand::new(Command::Notice { text }, None));
         drop(commands);
         self.commands_arrived.notify_waiters();
     }
@@ -856,27 +941,51 @@ impl ChannelState {
     /// 큐를 비우고 가져간다.
     #[must_use]
     pub fn take_commands(&self) -> Vec<Command> {
+        let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let current_turn = *turn;
         self.commands
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain(..)
+            .filter(|queued| !queued.is_stale_cancel(current_turn))
+            .map(|queued| queued.command)
             .collect()
     }
 
     fn pop_command(&self) -> Option<Command> {
-        self.commands
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop_front()
-    }
-
-    fn pop_stop_command(&self) -> Option<Command> {
+        let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let current_turn = *turn;
         let mut commands = self
             .commands
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let index = commands.iter().position(Command::is_turn_stop)?;
-        commands.remove(index)
+        while let Some(queued) = commands.pop_front() {
+            if !queued.is_stale_cancel(current_turn) {
+                return Some(queued.command);
+            }
+        }
+        None
+    }
+
+    fn pop_stop_command(&self) -> Option<Command> {
+        let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let current_turn = *turn;
+        let mut commands = self
+            .commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut index = 0;
+        while index < commands.len() {
+            if commands[index].is_stale_cancel(current_turn) {
+                commands.remove(index);
+                continue;
+            }
+            if commands[index].command.is_turn_stop() {
+                return commands.remove(index).map(|queued| queued.command);
+            }
+            index += 1;
+        }
+        None
     }
 
     /// 명령 하나가 올 때까지 기다린다.
@@ -911,14 +1020,27 @@ impl ChannelState {
     #[must_use]
     pub fn begin_turn(&self) -> u64 {
         let turn_id = self.next_turn_id.fetch_add(1, Ordering::Relaxed);
-        *self.turn.lock().unwrap_or_else(PoisonError::into_inner) = Some(turn_id);
+        let mut turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        *turn = Some(turn_id);
+        self.commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|queued| !queued.is_stale_cancel(Some(turn_id)));
         turn_id
     }
 
     /// 도는 턴을 지운다. 결과가 끝내 안 온 도구 호출도 함께 지운다 — 남겨 두면
     /// 다음 턴까지 「일하는 중」으로 서서 멈춘 판이 영영 안 끊긴다(t-12076).
+    /// 이 턴에 묶인 `CancelTurn` 도 같은 잠금 안에서 거둔다.
     pub fn end_turn(&self) {
-        *self.turn.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        {
+            let mut turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+            *turn = None;
+            self.commands
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|queued| queued.cancel_turn.is_none());
+        }
         self.running_calls
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

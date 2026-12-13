@@ -544,17 +544,9 @@ fn answered(state: &ChannelState, id: u64, prompt_id: u64, answer: Answer) -> Rp
 
 fn cancel_turn(state: &ChannelState, params: &Value, id: u64) -> RpcResponse {
     let asked = params.get("turn_id").and_then(Value::as_u64);
-    let running = state.turn();
     // 도는 턴이 없는데 누른 Stop 은 실패가 아니다 — 사람이 늦게 누른 것이고,
     // 오류로 답하면 IDE 가 실패 배너를 띄운다. 무엇이 일어났는지만 말한다.
-    let cancelled = match (asked, running) {
-        (_, None) => false,
-        (None, Some(_)) => true,
-        (Some(asked), Some(running)) => asked == running,
-    };
-    if cancelled {
-        state.push_command(Command::CancelTurn { turn_id: asked });
-    }
+    let (cancelled, running) = state.cancel_turn(asked);
     RpcResponse::ok(id, json!({ "cancelled": cancelled, "turn_id": running }))
 }
 
