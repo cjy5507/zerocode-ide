@@ -232,17 +232,38 @@ fn read_snapshot(
 mod unix;
 
 #[cfg(all(test, unix))]
-pub(super) fn decode_with_gaps(reads: &[&[u8]]) -> Vec<Event> {
-    let mut decoder = unix::Decoder::default();
-    let mut events = Vec::new();
-    for bytes in reads {
-        decoder.feed(bytes, false, &mut |event| {
+#[derive(Default)]
+pub(super) struct TestTerminal(unix::Decoder);
+
+#[cfg(all(test, unix))]
+impl TestTerminal {
+    pub(super) fn read(&mut self, bytes: &[u8]) -> Vec<Event> {
+        let mut events = Vec::new();
+        self.0.feed(bytes, false, &mut |event| {
             events.push(event);
             Ok(())
         }).expect("decode terminal read");
-        if let Some(deadline) = decoder.deadline() {
-            events.extend(decoder.expire(deadline));
-        }
+        events
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.0.stop();
+    }
+
+    pub(super) fn at_deadline(&mut self, offset: i32) -> Option<Event> {
+        let at = self.0.deadline()?;
+        let delta = std::time::Duration::from_nanos(u64::from(offset.unsigned_abs()));
+        self.0.expire(if offset < 0 { at - delta } else { at + delta })
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn decode_with_gaps(reads: &[&[u8]]) -> Vec<Event> {
+    let mut decoder = TestTerminal::default();
+    let mut events = Vec::new();
+    for bytes in reads {
+        events.extend(decoder.read(bytes));
+        events.extend(decoder.at_deadline(0));
     }
     events
 }

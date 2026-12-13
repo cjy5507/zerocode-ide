@@ -16673,12 +16673,88 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn send_terminal_reads(ui: &mut super::Ui, reads: &[&[u8]]) {
+    fn dispatch_terminal(ui: &mut super::Ui, events: impl IntoIterator<Item = crossterm::event::Event>) {
         let mut exit_after = false;
-        for event in crate::tui::input::decode_with_gaps(reads) {
+        for event in events {
             let _ = ui.turn_event(&event, &NoopTurnControl, &mut exit_after, None);
             assert!(!exit_after, "{event:?}");
         }
+    }
+
+    #[cfg(unix)]
+    fn send_terminal_reads(ui: &mut super::Ui, reads: &[&[u8]]) {
+        dispatch_terminal(ui, crate::tui::input::decode_with_gaps(reads));
+    }
+
+    #[cfg(unix)]
+    fn check_stopped_reply(prefix: &[u8], tail: &[u8]) {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for offset in [-1, 0, 1] {
+            for width in 1..=tail.len() {
+                let mut tty = crate::tui::input::TestTerminal::default();
+                let ids = BlockIdGen::default();
+                let mut ui = marks_turn();
+                let (before, mut old) = permission_prompt(&ids, "toolu_before", "bash");
+                arrive(&mut ui, before);
+                dispatch_terminal(&mut ui, tty.read(prefix));
+                assert_eq!(old.try_recv(), Err(TryRecvError::Empty));
+                tty.stop();
+                ui.dismiss_parked(None);
+                assert_eq!(old.try_recv(), Ok(PermissionDecision::Deny));
+                let (after, mut decision) = permission_prompt(&ids, "toolu_after", "bash");
+                arrive(&mut ui, after);
+                dispatch_terminal(&mut ui, tty.at_deadline(offset));
+                for bytes in tail.chunks(width) {
+                    dispatch_terminal(&mut ui, tty.read(bytes));
+                    dispatch_terminal(&mut ui, tty.at_deadline(offset));
+                    assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{offset}, {width}");
+                }
+                dispatch_terminal(&mut ui, tty.read(b"2"));
+                assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fragment_stop_cursor_does_not_approve_the_next_tool() {
+        check_stopped_reply(b"\x1b[4;", b"1R");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fragment_stop_release_does_not_approve_the_next_tool() {
+        check_stopped_reply(b"\x1b[49;", b"1:3u");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fragment_idle_paste_cannot_cycle_access_after_escape_timeout() {
+        let tail = b"[200~\x1b[Z\x1b[201~";
+        for width in 1..=tail.len() {
+            let (mut ui, live) = workspace_write_ui_with_cell();
+            let initial = ui.permission_mode;
+            let mut tty = crate::tui::input::TestTerminal::default();
+            assert!(tty.read(b"\x1b").is_empty());
+            for event in tty.at_deadline(0).into_iter().chain(tail.chunks(width).flat_map(|chunk| tty.read(chunk))) {
+                let _ = ui.idle_event(&event);
+                assert_eq!(ui.permission_mode, initial, "{width}, {event:?}");
+                assert_eq!(*live.lock().unwrap(), Some(initial));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fragment_colour_full_component_leaves_denial_for_the_user() {
+        use runtime::message_stream::PermissionDecision;
+        let mut ui = marks_turn();
+        let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_colour", "bash");
+        arrive(&mut ui, prompt);
+        send_terminal_reads(&mut ui, &[b"\x1b]11;rgb:0000/0000/aaaa", b"2"]);
+        assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
     }
 
     #[cfg(unix)]
@@ -16721,7 +16797,7 @@ mod tests {
         assert_eq!(moved.try_recv(), Ok(QuestionMove {
             answer: Some(vec!["Memory".to_string()]), draft: String::new(), to: Some(1),
         }));
-        assert!(answer.try_recv().is_err());
+        assert_eq!(answer.try_recv(), Err(TryRecvError::Closed));
     }
 
     #[cfg(unix)]
