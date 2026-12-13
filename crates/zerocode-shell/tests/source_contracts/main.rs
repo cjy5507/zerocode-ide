@@ -22444,7 +22444,7 @@ mod tests {
         );
         let releasing = moving.find(&released).expect("checked above");
         let already = moving
-            .find("  if (path === activeWorktreePath) {")
+            .find("  if (path === activeWorktreePath && !worktreeWrite) {")
             .expect("the already-here road is gone");
         assert!(
             releasing < already,

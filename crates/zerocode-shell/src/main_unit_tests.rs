@@ -2638,7 +2638,10 @@ fn git_ignored_visibility_is_orcas_on_default_and_filters_the_live_tree() {
     let markup = include_str!("../../../ui/index.html");
     let window = window_source();
     assert_eq!(markup.matches("id=\"show-git-ignored-files\"").count(), 1);
-    let tree = block_after(window, "async function loadTree(container, path) {");
+    let tree = block_after(
+        window,
+        "async function loadTree(container, path, rootEntries = null) {",
+    );
     assert!(
         tree.contains("if (ignored && !showGitIgnoredFiles) continue;")
             && tree.contains("row.className = `tree-row${entry.is_dir")
