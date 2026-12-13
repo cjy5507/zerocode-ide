@@ -6027,6 +6027,10 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   const remembered = activeTabByWorktree.get(activeWorktreePath);
   const owned = tabs.filter((tab) => tab.worktree === activeWorktreePath);
   const target = livingAgentTabOf(worktree) ?? owned.find((tab) => tab.id === remembered) ?? owned[owned.length - 1];
+  // A return may overtake the first visit's read. Only the newest visit can
+  // install that set; the older snapshot may even contain a since-closed tab.
+  const pending = pendingPaneVisits.get(worktree);
+  if (pending) restoredWorkspaces.delete(worktree);
   if (target && restoredWorkspaces.has(worktree)) {
     setActiveTab(target.id);
     return;
@@ -6039,13 +6043,8 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   // holds, and a second reading of the same file opens it a second time.
   restoredWorkspaces.add(worktree);
   const navigation = latestNavigation;
-  const visitInterrupted = () => {
-    if (navigation === latestNavigation && worktree === activeWorktreePath) return false;
-    // No stored terminals have been opened yet. The next visit still owes
-    // this checkout its own set, never the one that is now in front.
-    restoredWorkspaces.delete(worktree);
-    return true;
-  };
+  const visit = { save: pending?.save ?? false };
+  pendingPaneVisits.set(worktree, visit);
 
   // Hide the previous workspace immediately. Its PTYs keep running in the
   // registry, but none may remain visible while the new cwd is being opened.
@@ -6058,7 +6057,33 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   // then the terminal tabs with fresh shells in them.
   const docsRestored = await restoreStageLayout(activeWorktreePath);
   markBootPhase("stage_restored");
-  if (visitInterrupted()) return;
+  if (pendingPaneVisits.get(worktree) !== visit) return;
+  // A pick cancels taking focus, not the saved tabs. If the person left,
+  // defer the read to their return unless a new tab already needs a save.
+  const finishInterrupted = async (records) => {
+    if (pendingPaneVisits.get(worktree) !== visit) return;
+    const left = worktree !== activeWorktreePath;
+    if (left || !records) restoredWorkspaces.delete(worktree);
+    // A failed read is not an empty set. Keep writes pending for the retry.
+    if (!records) return;
+    pendingPaneVisits.delete(worktree);
+    if (left && !visit.save) return;
+    await restoreWorktreeLayouts(worktree, records, { inactive: true, road: "stage" });
+    if (visit.save) persistPaneLayouts(worktree);
+  };
+  if (worktree !== activeWorktreePath) {
+    await finishInterrupted(visit.save ? await storedPaneLayouts(worktree) : []);
+    return;
+  }
+  const visitInterrupted = () => {
+    if (pendingPaneVisits.get(worktree) !== visit) return true;
+    if (!stored || navigation !== latestNavigation || worktree !== activeWorktreePath || visit.save) {
+      void finishInterrupted(stored).catch(showError);
+      return true;
+    }
+    pendingPaneVisits.delete(worktree);
+    return false;
+  };
   // …except that a stored set of nothing but PLAIN SHELLS gives way to the
   // chosen default agent, which is what opening a workspace is supposed to
   // start (Orca's initial terminal is the default agent —

@@ -7770,6 +7770,12 @@ function tabLayoutRecord(tab) {
 /* Which save of each workspace's set is the latest, for its answer. */
 const paneSaveTurns = new Map();
 
+// A visit reads the documents before the terminals. Until both reads finish,
+// even a nonempty replacement (for example a new terminal) can lose tabs.
+const pendingPaneVisits = new Map();
+// An empty save is meaningful only after a tab was restored or saved here.
+const paneSetsWithTabs = new Set();
+
 /* The latest save of each workspace's set while its answer is on the way —
  * the answer is what names a tab born in this session, and a road about to
  * read that workspace's stored set waits for it (`paneSaveSettled`). */
@@ -7807,7 +7813,13 @@ function persistPaneLayouts(worktree) {
     );
   // A ledger worker can arrive before its workspace's first read. Its own
   // tab is excluded above; an empty replacement would erase the unread set.
-  if (!held.length && !paneSaveTurns.has(worktree)) return;
+  if (!held.length && !paneSetsWithTabs.has(worktree)) return;
+  const visit = pendingPaneVisits.get(worktree);
+  if (visit) {
+    visit.save = true;
+    return;
+  }
+  paneSetsWithTabs.add(worktree);
   const turn = (paneSaveTurns.get(worktree) ?? 0) + 1;
   paneSaveTurns.set(worktree, turn);
   const saved = invoke("save_pane_layouts", { worktree, layouts: held.map(tabLayoutRecord) })
@@ -8179,12 +8191,17 @@ async function reopenStageTab(tab) {
 /* The documents this worktree had when it was last looked at, back in their
  * groups, under the same tree. Answers whether anything mounted. */
 async function restoreStageLayout(worktree) {
+  const navigation = latestNavigation;
+  const selected = activeTabId;
   let record;
   try {
     record = await invoke("stage_layouts", { worktree });
   } catch {
     return false;
   }
+  // Reopening a document selects it. A newer pick or a terminal opened while
+  // the stage was being read must keep the keyboard.
+  if (worktree !== activeWorktreePath || navigation !== latestNavigation || selected !== activeTabId) return false;
   if (!record || !Array.isArray(record.groups) || record.groups.length === 0) return false;
   restoringStage = true;
   try {
@@ -9027,7 +9044,7 @@ async function storedPaneLayouts(worktree) {
   try {
     records = await invoke("pane_layouts", { worktree });
   } catch {
-    return [];
+    return null;
   } finally {
     // The first read is the boot's own, the active workspace's (t-20078).
     markBootPhase("layouts_read");
@@ -9070,7 +9087,7 @@ const paneSetsBehind = new Map();
 async function restoreWorktreeLayouts(
   worktree,
   stored,
-  { behind = false, road = behind ? "restore-behind" : "visit" } = {},
+  { behind = false, inactive = false, road = behind ? "restore-behind" : "visit" } = {},
 ) {
   // Already on the strip — the boot put it there, and now somebody stepped
   // in. Reading the file again would open every tab a second time; what a
@@ -9079,6 +9096,10 @@ async function restoreWorktreeLayouts(
   if (paneSetsBehind.has(worktree)) {
     if (behind) return true;
     const owned = tabs.filter((tab) => tab.worktree === worktree && tab.kind === "term");
+    if (inactive) {
+      paneSetsBehind.delete(worktree);
+      return owned.length > 0;
+    }
     if (owned.length === 0) return false;
     // The tabs still asleep come back on this visit's road now.
     for (const tab of owned) if (tab.asleep) tab.wakeRoad = road;
@@ -9113,22 +9134,26 @@ async function restoreWorktreeLayouts(
       .filter((tab) => tab.kind === "term" && tab.worktree === worktree && tab.storedId != null)
       .map((tab) => tab.storedId),
   ).has(read.id);
-  const records = (stored ?? (await storedPaneLayouts(worktree)))
+  const layouts = stored ?? (await storedPaneLayouts(worktree));
+  if (!layouts) return false;
+  const records = layouts
     .filter(Boolean)
     .filter((record) => record.id == null || !standing(record));
-  if (records.length === 0) return false;
   // Asked again after the read: somebody may have stepped into this workspace
   // while it was in flight, and then the set is the visit's to put back.
   if (behind && restoredWorkspaces.has(worktree)) return false;
+  if (records.length === 0) return false;
   restoringPanes = true;
   let made = [];
   try {
     made = records.map((record) => openStoredTab(record, worktree, road));
-    // From here an empty save means the last stored tab really was closed.
-    if (!paneSaveTurns.has(worktree)) paneSaveTurns.set(worktree, 0);
+    paneSetsWithTabs.add(worktree);
   } finally {
     restoringPanes = false;
   }
+  // The person already picked a tab. Even an `awake` record must wait for
+  // an explicit selection, unlike the boot's restore behind the front.
+  if (inactive) return true;
   const looked = records.findIndex((record) => record?.focused);
   // Behind the front: the eye is only remembered, for the visit and for the
   // saves before it, and only the conversations the exit found running wake.

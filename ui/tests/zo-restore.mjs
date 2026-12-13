@@ -267,7 +267,141 @@ async function exerciseEditedSplit() {
   return tab.id;
 }
 
+// The pane file replaces the entire list on every save. Hold one real visit
+// between the document and terminal restores, then click the document again.
+async function testInterruptedVisit(browser, origin, ok) {
+  for (const when of ["after read", "during read", "during stage", "leave", "return early", "empty"]) {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    try {
+      const pick = await page.evaluate(async (when) => {
+        const A = activeWorktreePath;
+        const B = `${A}/wt-b`;
+        const records = when === "empty" ? [] : [1, 2].map((id) => ({
+          id, root: { type: "leaf" }, focused: id === 1, awake: true,
+          titles: { 0: `stored-${id}` },
+          agents: { 0: { agent: "zo", key: "session_id", id: `session-179000000020${id}-0` } },
+        }));
+        const test = window.__VISIT__ = { A, B, file: records, saves: [], reads: 0, shells: 0, resumes: [], records };
+        const answer = window.__ANSWER__;
+        let ready;
+        const pending = new Promise((resolve) => { ready = resolve; });
+        const hold = () => new Promise((resolve) => { test.release = resolve; ready(); });
+        answer.project_catalog = () => [{ name: "visit", path: A, worktrees: [A, B].map((path) => ({
+          path, branch: path === A ? "a" : "b", active: path === activeWorktreePath, is_main: path === A,
+        })) }];
+        answer.set_active_worktree = ({ path }) => path === A ? "a" : "b";
+        answer.read_text_file = () => ({ text: "read me", version: 1 });
+        answer.stage_layouts = async ({ worktree }) => {
+          if (worktree !== B) return null;
+          if (when === "during stage" && !test.release) await hold();
+          return { root: { type: "leaf" }, groups: [{ tabs: [{ kind: "file", path: `${B}/readme.txt` }], active: 0 }], focused: 0 };
+        };
+        answer.pane_layouts = async ({ worktree }) => {
+          if (worktree !== B) return [];
+          test.reads++;
+          const snapshot = structuredClone(test.file);
+          if (!test.release) await hold();
+          return snapshot;
+        };
+        answer.save_pane_layouts = ({ worktree, layouts }) => {
+          if (worktree !== B) return [];
+          test.file = structuredClone(layouts).map((one) => ({ ...one, id: one.id ?? 3 }));
+          test.saves.push(test.file.map((one) => one.agents?.[0]?.id ?? one.terms?.[0]));
+          return test.file.map((one) => one.id);
+        };
+        answer.open_term_tab = () => 9930 + ++test.shells;
+        answer.resume_session = ({ session }) => ({ term: 9940 + test.resumes.push(session.id), standing: false });
+        test.visit = activateWorktree(B);
+        await pending;
+        test.navigation = latestNavigation;
+        if (when === "during stage") await openTermTab({ door: "terminal" });
+        return currentTab().id;
+      }, when);
+      if (when !== "empty" && when !== "during stage") await page.locator(`.tab[data-tab="${pick}"]`).click();
+      const seen = await page.evaluate(async (when) => {
+        const test = window.__VISIT__;
+        const { A, B, records } = test;
+        const picked = test.navigation !== latestNavigation;
+        if (when === "during read") await openTermTab({ door: "terminal" });
+        if (when === "leave" || when === "return early") await activateWorktree(A);
+        if (when === "return early") {
+          await activateWorktree(B);
+          await storedWakesSettled(B);
+          const closed = tabs.find((one) => one.worktree === B && one.storedId === 2);
+          if (closed) dropTab(closed.id, { closed: true });
+          await paneSaveSettled(B);
+        }
+        const selected = activeTabId;
+        const early = test.saves.length;
+        test.release();
+        await test.visit;
+        await storedWakesSettled(B);
+        const kept = selected === activeTabId && activeWorktreePath === (when === "leave" ? A : B);
+        if (when === "return early") {
+          const ids = tabs.filter((one) => one.worktree === B && one.kind === "term").map((one) => one.storedId);
+          return { kept, ids, saved: test.file.map((one) => one.id), reads: test.reads, resumes: test.resumes };
+        }
+        if (when === "leave") {
+          const quiet = !test.shells && !test.resumes.length && !test.saves.length;
+          await activateWorktree(B);
+          await storedWakesSettled(B);
+          return { kept, quiet, reads: test.reads, resumes: test.resumes, shells: test.shells };
+        }
+        if (when === "after read" || when === "empty") await openTermTab({ door: "terminal" });
+        await paneSaveSettled(B);
+        const { file, saves } = test;
+        const complete = file.length === records.length + 1 && records.every((record) =>
+          file.some((one) => one.id === record.id && one.agents?.[0]?.id === record.agents[0].id && !one.focused)) &&
+          file.some((one) => one.terms?.[0] === 9931 && one.focused);
+        const labels = () => tabs.filter((tab) => tab.worktree === B && tab.asleep).map((tab) => {
+          const node = document.querySelector(`.tab[data-tab="${tab.id}"]`);
+          return node?.getBoundingClientRect().width && node.textContent.includes(tabLabel(tab)) ? tabLabel(tab) : "missing";
+        }).sort();
+        const asleep = labels();
+        const writes = structuredClone(saves);
+        const safe = writes.every((write) => records.every((record) => write.includes(record.agents[0].id)));
+        await activateWorktree(A);
+        await activateWorktree(B);
+        await storedWakesSettled(B);
+        const back = labels();
+        const term = keyboardTarget()?.term;
+        const ids = tabs.filter((tab) => tab.worktree === B && tab.kind === "term").map((tab) => tab.storedId).sort();
+        for (const tab of tabs.filter((tab) => tab.worktree === B && tab.asleep)) dropTab(tab.id, { closed: true });
+        await paneSaveSettled(B);
+        const closed = test.file.map((tab) => tab.id);
+        dropTab(tabOfTerm(9931).id, { closed: true });
+        await paneSaveSettled(B);
+        return { picked, kept, early, complete, writes, safe, asleep, back, term, ids, closed, last: test.file.length,
+          shells: test.shells, resumes: test.resumes };
+      }, when);
+      if (when === "return early") {
+        ok("a late first read cannot bring back a conversation closed after returning to the workspace",
+          seen.kept && seen.reads === 2 && seen.ids.join() === "1" && seen.saved.join() === "1" &&
+            seen.resumes.length === 2 && !faults.length, JSON.stringify({ seen, faults }));
+        continue;
+      }
+      if (when === "leave") {
+        ok("leaving during the first read keeps the other workspace in front and retries the visit once on return",
+          seen.kept && seen.quiet && seen.reads === 2 && new Set(seen.resumes).size === 2 && seen.resumes.length === 2 &&
+            !seen.shells && !faults.length, JSON.stringify({ seen, faults }));
+        continue;
+      }
+      const empty = when === "empty";
+      const ids = empty ? "3" : "1,2,3";
+      const labels = empty ? "" : "stored-1,stored-2";
+      ok(empty ? "an empty first read allows a new terminal to be saved and the last tab to be closed" :
+        `a terminal opened ${when} saves the whole set without waking or selecting a stored conversation`,
+        (empty || when === "during stage" || seen.picked) && seen.kept && !seen.early && seen.complete &&
+          seen.writes.length > 0 && seen.safe && seen.asleep.join() === labels &&
+          seen.back.join() === labels && seen.ids.join() === ids && seen.term === 9931 && seen.shells === 1 &&
+          !seen.resumes.length && seen.closed.join() === "3" && !seen.last && !faults.length,
+        JSON.stringify({ seen, faults }));
+    } finally { await page.close(); }
+  }
+}
+
 export async function testZoRestore(browser, origin, ok) {
+  await testInterruptedVisit(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
     const seen = await page.evaluate(exerciseZoRestore);
