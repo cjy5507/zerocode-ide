@@ -249,7 +249,7 @@ pub async fn run_with_last_message(
     // 상태기계 future 는 30KB 남짓이다 — select! 가 그걸 스택에 얹으면
     // 재귀 호출부에서 부담이 되므로 힙에 둔다.
     let outcome = match App::new(session, thinking_flags(flags)) {
-        Ok(app) => Box::pin(app.drive()).await,
+        Ok((app, inbox)) => Box::pin(app.drive(inbox)).await,
         Err(error) => Err(error),
     };
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
@@ -302,7 +302,7 @@ pub async fn run_teammate(
     enable_raw_mode()?;
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let outcome = match App::new(session, thinking_flags(flags)) {
-        Ok(app) => Box::pin(app.drive_teammate(prompt, banner, lifecycle)).await,
+        Ok((app, inbox)) => Box::pin(app.drive_teammate(inbox, prompt, banner, lifecycle)).await,
         Err(error) => Err(error),
     };
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
@@ -7215,12 +7215,12 @@ impl App {
     fn new(
         mut session: PlainSession,
         flags: RenderFlags,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> Result<(Self, TerminalInbox), Box<dyn std::error::Error>> {
         let (cols, rows) = crossterm::terminal::size()?;
         #[cfg(unix)]
         runtime::track_terminal_background_groups();
-        let (_, cursor_row) = crossterm::cursor::position().unwrap_or((0, 0));
         let color = !crate::render::no_color_env();
+        let (inbox, cursor_row) = TerminalInbox::open(color);
         let painter = Painter::new(std::io::stdout(), cols, rows, cursor_row, color);
         let status = session.status();
         let composer_seed = session.composer_history_seed();
@@ -7243,7 +7243,7 @@ impl App {
         let active_effort = session.active_effort_receiver();
         let PageSearches { file_search, file_search_rx, mention_rerank, mention_rerank_rx } = page_searches(&session_cwd);
         let status_line = super::status_line::StatusLine::configured(&session_cwd);
-        Ok(Self {
+        let app = Self {
             ui: Ui {
                 flags,
                 painter,
@@ -7361,7 +7361,8 @@ impl App {
             asked: None,
             opening: None,
             signals: TerminationSignals::install(),
-        })
+        };
+        Ok((app, inbox))
     }
 
     /// 턴 밖에서만 부른다 — 턴이 도는 동안에는 세션이 다른 task 에 있다.
@@ -7418,9 +7419,10 @@ impl App {
     #[allow(clippy::too_many_lines)] // 한 화면 이벤트 select! 루프가 한 자리에.
     async fn drive(
         mut self,
+        inbox: TerminalInbox,
     ) -> Result<(ExitReason, Option<SessionSummary>, String), Box<dyn std::error::Error>> {
         self.boot();
-        let mut events = PeekableEvents::new(TerminalInbox::new());
+        let mut events = PeekableEvents::new(inbox);
         let mut ticker = tokio::time::interval(FRAME_TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // 유휴의 터미널 살핌은 타이머가 아니라 박동을 기다린다 — 돌고 있는 것이
@@ -7607,6 +7609,7 @@ impl App {
     /// nobody is queueing at its keyboard; its queue is the parent's channel.
     async fn drive_teammate(
         mut self,
+        inbox: TerminalInbox,
         prompt: String,
         banner: String,
         lifecycle: crate::teammate::Lifecycle,
@@ -7619,7 +7622,7 @@ impl App {
         // this pane by hand has to be able to tell it from a session they
         // started themselves.
         self.ui.note(SystemLevel::Info, &banner);
-        let mut events = PeekableEvents::new(TerminalInbox::new());
+        let mut events = PeekableEvents::new(inbox);
         let transcript = self.session().handle.path.clone();
         // Without it the parent reads this pane as "0 tool uses · no new
         // output" for as long as it works (t-11354); it says less, never

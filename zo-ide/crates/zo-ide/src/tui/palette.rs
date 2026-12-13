@@ -6,10 +6,8 @@
 //! 캡처와 골든이 한 글자도 달라지지 않는다. 테스트는 실제 터미널 대신
 //! [`TerminalPalette`]를 렌더러에 주입해 적응 갈래만 별도로 고정한다.
 //!
-//! 조회 동안은 아직 crossterm 이벤트 스트림이 없어서 `/dev/tty` 입력을 이
-//! 코드가 잠깐 독점한다. 그 사이 섞인 키 입력은 응답과 함께 소비될 수 있으므로
-//! 두 조회를 한 번에 보내 한 기한만 치르고, 실패를 캐시해 redraw마다 재시도하지
-//! 않는다. 이 제한된 비용을 감수하는 대신 실제 밝은/어두운 배경에 적응한다.
+//! 조회 중 섞인 키와 붙여넣기는 일반 입력 큐에 남아야 한다. 단말 입력기가
+//! 응답만 골라 보내며, 응답이 없어도 다시 그릴 때마다 조회하지 않는다.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -19,6 +17,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::ansi::{Color, Role, Style};
 use super::ground::{self, Ground};
 
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ParsedOscPalette {
     foreground: (u8, u8, u8),
@@ -839,16 +838,7 @@ pub(crate) fn resolved_ansi16_ink(
     })
 }
 
-/// raw TTY의 이벤트 스트림이 열리기 전에 팔레트를 한 번 초기화한다.
-///
-/// `render::no_color_env`가 `App::new` 안에서 호출되는 것이 현재 허용된 startup
-/// 이음매다. cooked/plain 호출에서는 아무것도 캐시하지 않아 파이프와 기존
-/// append-only 출력이 OSC 바이트나 지연을 전혀 보지 않는다.
-/// Whether a background query went out and its reply was **not** collected.
-///
-/// The bytes are then in the terminal's input queue, where the event stream
-/// reads them as keystrokes. Only the event loop can undo that, so it has to
-/// be told.
+// Replies can still arrive after the startup reader hands off the tty.
 static PROBE_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PROBE_ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1000,28 +990,24 @@ impl OscReplyGuard {
     }
 }
 
-pub(crate) fn initialize_if_raw_tty() {
+#[cfg(unix)]
+pub(super) fn initialize_if_raw_tty(input: &mut super::input::Startup<'_>) -> std::io::Result<()> {
     use std::io::IsTerminal as _;
 
-    if !std::io::stdin().is_terminal()
+    if TERMINAL_PALETTE.get().is_some()
+        || !input.can_query_palette()
+        || !std::io::stdin().is_terminal()
         || !std::io::stdout().is_terminal()
         || !crossterm::terminal::is_raw_mode_enabled().unwrap_or(false)
     {
-        return;
+        return Ok(());
     }
-    let _ = TERMINAL_PALETTE.get_or_init(query_terminal_palette);
-}
-
-fn query_terminal_palette() -> Option<TerminalPalette> {
-    let parsed = query_default_colors()?;
-    Some(
-        TerminalPalette::new(
-            parsed.foreground,
-            parsed.background,
-            color_level_from_env(),
-        )
-        .with_ansi16(parsed.ansi16),
-    )
+    let palette = query_default_colors(input)?.map(|parsed| {
+        TerminalPalette::new(parsed.foreground, parsed.background, color_level_from_env())
+            .with_ansi16(parsed.ansi16)
+    });
+    let _ = TERMINAL_PALETTE.set(palette);
+    Ok(())
 }
 
 /// The colour depth this process's environment names.
@@ -1075,72 +1061,27 @@ const MARKS_OSC_QUERY: &[u8] = concat!(
 .as_bytes();
 
 #[cfg(unix)]
-fn query_default_colors() -> Option<ParsedOscPalette> {
+fn query_default_colors(
+    input: &mut super::input::Startup<'_>,
+) -> std::io::Result<Option<ParsedOscPalette>> {
     use std::io::Write as _;
-    use std::os::fd::{AsFd as _, AsRawFd as _};
-    use std::time::Instant;
 
-    use nix::errno::Errno;
-    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
-
-    // Query this process's own stdio rather than opening `/dev/tty` so a
-    // subprocess without its own controlling terminal never queries—and leaks
-    // OSC replies into—the parent shell or parent `zo` session.
+    // Keep both ends of the probe on our own stdio, not a parent's /dev/tty.
     {
-        let stdout = std::io::stdout();
-        let mut out = stdout.lock();
-        out.write_all(MARKS_OSC_QUERY).ok()?;
-        out.flush().ok()?;
+        let mut out = std::io::stdout().lock();
+        if out.write_all(MARKS_OSC_QUERY).and_then(|()| out.flush()).is_err() {
+            return Ok(None);
+        }
     }
-
     PROBE_SENT.store(true, std::sync::atomic::Ordering::Release);
-    let stdin = std::io::stdin();
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    let mut response = Vec::with_capacity(512);
-    let mut chunk = [0u8; 256];
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let wait_ms = u16::try_from(deadline.duration_since(now).as_millis()).unwrap_or(u16::MAX);
-        let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
-        match poll(&mut fds, PollTimeout::from(wait_ms)) {
-            Ok(0) => break,
-            Ok(_) => {
-                let readable = fds[0]
-                    .revents()
-                    .is_some_and(|revents| revents.contains(PollFlags::POLLIN));
-                if !readable {
-                    break;
-                }
-                match nix::unistd::read(stdin.as_raw_fd(), &mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        response.extend_from_slice(&chunk[..read]);
-                        let status = parse_osc_palette_response(&response);
-                        if status.complete {
-                            PROBE_ANSWERED.store(true, std::sync::atomic::Ordering::Release);
-                            return status.palette;
-                        }
-                        if response.len() > 4_096 {
-                            response.drain(..response.len() - 4_096);
-                        }
-                    }
-                    Err(Errno::EAGAIN | Errno::EINTR) => {}
-                    Err(_) => return parse_osc_palette_response(&response).palette,
-                }
-            }
-            Err(Errno::EINTR) => {}
-            Err(_) => return parse_osc_palette_response(&response).palette,
-        }
+    let response = input.palette_replies(PROBE_TIMEOUT, |bytes| {
+        parse_osc_palette_response(bytes).complete
+    })?;
+    let status = parse_osc_palette_response(&response);
+    if status.complete {
+        PROBE_ANSWERED.store(true, std::sync::atomic::Ordering::Release);
     }
-    parse_osc_palette_response(&response).palette
-}
-
-#[cfg(not(unix))]
-const fn query_default_colors() -> Option<ParsedOscPalette> {
-    None
+    Ok(status.palette)
 }
 
 #[cfg(any(unix, test))]

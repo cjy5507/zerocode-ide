@@ -198,26 +198,115 @@ where
 type DecodedEvents = Box<dyn Stream<Item = io::Result<Event>> + Send + Unpin>;
 
 const INBOX_CAPACITY: usize = 256;
-// Crossterm's Unix parser can produce one event per byte in a 1024-byte read.
+// Even a single byte can complete an event, including a split key or paste.
 const DECODE_BATCH: usize = 1024;
+
+#[cfg(unix)]
+fn pending_bytes(fd: &OwnedFd) -> io::Result<usize> {
+    usize::try_from(rustix::io::ioctl_fionread(fd)?)
+        .map_err(|_| io::Error::other("terminal input count out of range"))
+}
+
+// The quota belongs to the caller's snapshot. Never extend it with a second
+// FIONREAD: a key typed during Stop must not answer the cancelled prompt.
+#[cfg(unix)]
+fn read_snapshot(
+    fd: &OwnedFd,
+    mut remaining: usize,
+    mut decode: impl FnMut(&[u8], bool) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut bytes = [0; DECODE_BATCH];
+    while remaining != 0 {
+        let limit = remaining.min(bytes.len());
+        let n = rustix::io::read(fd, &mut bytes[..limit])?;
+        if n == 0 {
+            return Err(io::Error::other("incomplete terminal input snapshot"));
+        }
+        remaining -= n;
+        decode(&bytes[..n], remaining != 0)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+mod unix;
+
+// Only the startup probes read here. Transfer this decoder and this channel
+// to the background reader, including any unfinished character or paste.
+#[cfg(unix)]
+pub(super) struct Startup<'a> {
+    terminal: &'a OwnedFd,
+    sender: &'a mpsc::Sender<io::Result<Event>>,
+    decoder: unix::Decoder,
+}
+
+#[cfg(unix)]
+impl Startup<'_> {
+    fn collect_until(
+        &mut self,
+        timeout: std::time::Duration,
+        mut complete: impl FnMut(&unix::Decoder) -> bool,
+    ) -> io::Result<()> {
+        use nix::errno::Errno;
+        use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+        use std::time::Instant;
+
+        let deadline = Instant::now() + timeout;
+        while !complete(&self.decoder) && self.sender.capacity() != 0 {
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else { break };
+            let mut fds = [PollFd::new(self.terminal.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, PollTimeout::try_from(wait).unwrap_or(PollTimeout::MAX)) {
+                Ok(0) => break,
+                Err(Errno::EINTR) => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
+            let available = pending_bytes(self.terminal)?;
+            if available == 0 {
+                break;
+            }
+            let limit = available.min(self.sender.capacity()).min(DECODE_BATCH);
+            read_snapshot(self.terminal, limit, |bytes, more| {
+                self.decoder.feed(bytes, more || available > limit, &mut |key| {
+                    self.sender.try_send(Ok(key)).map_err(|_| io::Error::other("startup input overflow"))
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    // Do not request a terminal reply in the middle of user text or a paste.
+    pub(super) fn can_query_palette(&self) -> bool {
+        self.sender.capacity() != 0 && self.decoder.at_boundary()
+    }
+
+    pub(super) fn palette_replies(
+        &mut self,
+        timeout: std::time::Duration,
+        complete: impl Fn(&[u8]) -> bool,
+    ) -> io::Result<Vec<u8>> {
+        self.decoder.palette = Some(Vec::with_capacity(512));
+        self.collect_until(timeout, |decoder| decoder.palette.as_deref().is_some_and(&complete))?;
+        Ok(self.decoder.palette.take().unwrap_or_default())
+    }
+
+    fn cursor_row(&mut self, out: &mut impl io::Write) -> io::Result<u16> {
+        if out.write_all(b"\x1b[6n").and_then(|()| out.flush()).is_err() {
+            return Ok(0);
+        }
+        self.collect_until(std::time::Duration::from_secs(2), |decoder| decoder.cursor_row.is_some())?;
+        Ok(self.decoder.cursor_row.unwrap_or(0))
+    }
+}
 
 enum Source {
     Stream(TerminalEvents<DecodedEvents>),
     #[cfg(unix)]
-    Terminal { has_tail: bool },
+    Terminal(unix::Decoder),
 }
 
-#[cfg(unix)]
-fn key_ready() -> io::Result<bool> {
-    // use-dev-tty skips its parser at zero. The underlying poll(2) rounds
-    // sub-millisecond budgets down to zero; don't wait for a future key.
-    crossterm::event::poll(std::time::Duration::from_micros(200))
-}
-
-// With use-dev-tty, a zero-time poll skips the parser even when it contains
-// complete keys. Keep poll/read on one thread, never alongside EventStream.
-// Only the reader enters the parser; Stop observes the published FIFO under
-// the same lock. Idle waits and channel backpressure are outside that lock.
+// Reserve outside the publication lock. Stop can still snapshot the tty
+// while the ordinary reader is waiting for space or for the next byte.
 #[cfg(unix)]
 async fn read_terminal(
     terminal: Arc<OwnedFd>,
@@ -230,44 +319,76 @@ async fn read_terminal(
     let mut resize = signal(SignalKind::window_change())?;
     let mut probe = true;
     loop {
-        if !probe {
-            tokio::select! {
-                biased;
-                () = sender.closed() => return Ok(()),
-                ready = input.readable() => {
-                    let mut ready = ready?;
-                    if ready.ready().is_read_closed() {
-                        return Ok(());
-                    }
-                    ready.clear_ready();
+        let resized = tokio::select! {
+            biased;
+            () = sender.closed() => return Ok(()),
+            Some(()) = resize.recv() => true,
+            () = std::future::ready(()), if probe => false,
+            ready = input.readable() => {
+                let mut ready = ready?;
+                if ready.ready().is_read_closed() {
+                    return Ok(());
                 }
-                _ = resize.recv() => {}
+                ready.clear_ready();
+                false
             }
-        }
-        // Once the ordinary inbox fills, a read can still have a complete
-        // decoder batch behind its first key. Reserve that space up front.
-        let available = sender.capacity().max(DECODE_BATCH + 1);
-        let Ok(slots) = sender.reserve_many(available).await else { return Ok(()) };
+        };
+        let slots = sender.capacity().clamp(1, DECODE_BATCH);
+        let Ok(mut permits) = sender.reserve_many(slots).await else { return Ok(()) };
         let mut guard = publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if sender.is_closed() || super::tty::hung_up_on(input.get_ref().as_fd()) {
+        let fd = input.get_ref();
+        if sender.is_closed() || super::tty::hung_up_on(fd.as_fd()) {
             return Ok(());
         }
-        let Source::Terminal { has_tail } = &mut *guard else { return Ok(()) };
-        *has_tail = true;
-        for slot in slots {
-            if !key_ready()? {
-                *has_tail = false;
-                break;
-            }
-            slot.send(Ok(crossterm::event::read()?));
+        let Source::Terminal(decoder) = &mut *guard else { return Ok(()) };
+        let mut publish = |event| {
+            let slot = permits.next().ok_or_else(|| io::Error::other("terminal batch overflow"))?;
+            slot.send(Ok(event));
+            Ok(())
+        };
+        if resized {
+            let size = rustix::termios::tcgetwinsize(fd.as_fd())?;
+            publish(Event::Resize(size.ws_col, size.ws_row))?;
         }
-        // A full publication is not evidence that the parser is empty.
-        // poll retains the next key for read; don't take it without space.
-        if *has_tail {
-            *has_tail = key_ready()?;
-        }
-        probe = *has_tail;
+        // A resize and a readable edge can coincide. Probe after either,
+        // and after every nonempty read, until the descriptor is empty.
+        let available = pending_bytes(fd)?;
+        let limit = available.min(slots - usize::from(resized));
+        read_snapshot(fd, limit, |bytes, more| {
+            decoder.feed(bytes, more || available > limit, &mut publish)
+        })?;
+        probe = available != 0;
     }
+}
+
+#[cfg(unix)]
+fn snapshot_terminal(
+    fd: &OwnedFd,
+    decoder: &mut unix::Decoder,
+    events: &mut mpsc::Receiver<io::Result<Event>>,
+    prefix: &mut VecDeque<io::Result<Event>>,
+) -> io::Result<()> {
+    let count = pending_bytes(fd)?;
+    if count == 0 {
+        return Ok(());
+    }
+    let capacity = events.max_capacity();
+    let overflow = || io::Error::other("terminal input overflow at Stop");
+    if count > capacity || prefix.len() + events.len() > capacity {
+        return Err(overflow());
+    }
+    while let Ok(item) = events.try_recv() {
+        prefix.push_back(item);
+    }
+    read_snapshot(fd, count, |bytes, more| {
+        decoder.feed(bytes, more, &mut |event| {
+            if prefix.len() >= capacity {
+                return Err(overflow());
+            }
+            prefix.push_back(Ok(event));
+            Ok(())
+        })
+    })
 }
 
 impl TerminalEvents<DecodedEvents> {
@@ -302,32 +423,51 @@ pub(super) struct TerminalInbox {
 
 impl TerminalInbox {
     #[cfg(not(unix))]
-    pub(super) fn new() -> Self {
-        Self::from_terminal(TerminalEvents::new())
+    pub(super) fn open(_color: bool) -> (Self, u16) {
+        let (_, row) = crossterm::cursor::position().unwrap_or_default();
+        (Self::from_terminal(TerminalEvents::new()), row)
     }
 
     #[cfg(unix)]
+    pub(super) fn open(color: bool) -> (Self, u16) {
+        Self::start(|startup| {
+            let row = startup.cursor_row(&mut io::stdout())?;
+            if color {
+                super::palette::initialize_if_raw_tty(startup)?;
+            }
+            Ok(row)
+        })
+    }
+
+    #[cfg(all(test, unix))]
     pub(super) fn new() -> Self {
-        Self::unix_terminal().unwrap_or_else(|error| {
-            Self::from_terminal(TerminalEvents::over(futures_util::stream::iter([Err(error)])))
+        Self::start(|_| Ok(0)).0
+    }
+
+    #[cfg(unix)]
+    fn start(probe: impl FnOnce(&mut Startup<'_>) -> io::Result<u16>) -> (Self, u16) {
+        Self::unix_terminal(probe).unwrap_or_else(|error| {
+            let failed = TerminalEvents::over(futures_util::stream::iter([Err(error)]));
+            (Self::from_terminal(failed), 0)
         })
     }
 
     #[cfg(unix)]
-    fn unix_terminal() -> io::Result<Self> {
+    fn unix_terminal(probe: impl FnOnce(&mut Startup<'_>) -> io::Result<u16>) -> io::Result<(Self, u16)> {
         use nix::sys::termios::{tcgetattr, tcsetattr, SetArg, SpecialCharacterIndices};
 
         let terminal = Arc::new(io::stdin().as_fd().try_clone_to_owned()?);
-        // On a partial UTF-8 or paste sequence Crossterm reads again without
-        // polling first. Do not block Stop there or set O_NONBLOCK on a file
-        // description shared with stdout. disable_raw_mode restores both cc's.
+        // O_NONBLOCK would affect stdout when it shares this file description.
+        // Raw mode restoration also restores VMIN and VTIME.
         let mut mode = tcgetattr(terminal.as_fd())?;
         mode.control_chars[SpecialCharacterIndices::VMIN as usize] = 0;
         mode.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
         tcsetattr(terminal.as_fd(), SetArg::TCSANOW, &mode)?;
 
         let (sender, events) = mpsc::channel(INBOX_CAPACITY + 2 * DECODE_BATCH);
-        let source = Arc::new(Mutex::new(Source::Terminal { has_tail: false }));
+        let mut startup = Startup { terminal: &terminal, sender: &sender, decoder: unix::Decoder::default() };
+        let row = probe(&mut startup)?;
+        let source = Arc::new(Mutex::new(Source::Terminal(startup.decoder)));
         let publication = Arc::clone(&source);
         let fd = Arc::clone(&terminal);
         let runtime = tokio::runtime::Handle::current();
@@ -336,7 +476,7 @@ impl TerminalInbox {
                 let _ = sender.try_send(Err(error));
             }
         });
-        Ok(Self {
+        let inbox = Self {
             events,
             reader,
             source,
@@ -344,7 +484,8 @@ impl TerminalInbox {
             terminal: Some(terminal),
             #[cfg(test)]
             before_publication_check: None,
-        })
+        };
+        Ok((inbox, row))
     }
 
     #[cfg(test)]
@@ -386,7 +527,7 @@ impl TerminalInbox {
                     let input = match &mut *locked {
                         Source::Stream(input) => input,
                         #[cfg(unix)]
-                        Source::Terminal { .. } => return Poll::Ready(true),
+                        Source::Terminal(_) => return Poll::Ready(true),
                     };
                     let item = std::task::ready!(Pin::new(&mut *input).poll_next(cx));
                     input.ended = !matches!(item, Some(Ok(_)));
@@ -427,21 +568,27 @@ impl TerminalInbox {
     }
 
     pub(super) fn stop_prefix(&mut self) -> usize {
-        // One Crossterm read can decode 1024 bytes. Repeated stops must not
-        // move another full channel into the prefix before it is consumed.
+        // No publication can fall between counting the queue and capturing
+        // the unread bytes that follow it.
         let mut locked = self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let source = match &mut *locked {
             Source::Stream(source) => source,
             #[cfg(unix)]
-            Source::Terminal { has_tail } => {
-                if *has_tail && self.prefix.is_empty() {
-                    // Continuous input exhausted even the decoder reserve.
-                    // Closing a receiver alone still delivers its queued keys.
+            Source::Terminal(decoder) => {
+                if self.events.is_closed() {
+                    return 0;
+                }
+                let result = self.terminal.as_deref().ok_or_else(|| io::Error::other("missing tty"))
+                    .and_then(|fd| snapshot_terminal(fd, decoder, &mut self.events, &mut self.prefix));
+                if let Err(error) = result {
+                    // Closing a channel alone still delivers queued answers.
                     self.events.close();
                     while self.events.try_recv().is_ok() {}
-                    self.prefix.push_back(Err(io::Error::other("terminal input overflow at Stop")));
+                    self.prefix.clear();
+                    self.prefix.push_back(Err(error));
+                    return 0;
                 }
-                return self.events.len();
+                return self.prefix.len() + self.events.len();
             }
         };
         let limit = self.events.max_capacity() + DECODE_BATCH;
@@ -566,20 +713,58 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn wait_for_bytes(fd: &OwnedFd, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while pending_bytes(fd).unwrap() < count {
+            assert!(std::time::Instant::now() < deadline, "pty input not visible");
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_snapshot_leaves_later_input_on_the_pty() {
+        let pty = open_pty();
+        let mut master = std::fs::File::from(pty.master);
+        master.write_all(b"\x1b[D\r").unwrap();
+        wait_for_bytes(&pty.slave, 4);
+        let available = pending_bytes(&pty.slave).unwrap();
+        assert_eq!(available, 4);
+        master.write_all(b"\r").unwrap();
+        let mut stopped = Vec::new();
+        read_snapshot(&pty.slave, available, |bytes, more| {
+            stopped.extend_from_slice(bytes);
+            assert_eq!(more, stopped.len() < available);
+            Ok(())
+        }).unwrap();
+        assert_eq!(stopped, b"\x1b[D\r");
+        wait_for_bytes(&pty.slave, 1);
+        assert_eq!(pending_bytes(&pty.slave).unwrap(), 1);
+        let mut next = [0_u8; 1];
+        assert_eq!(rustix::io::read(&pty.slave, &mut next[..]).unwrap(), 1);
+        assert_eq!(next, *b"\r");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn stop_at_capacity_requires_a_known_decoder_boundary() {
         use futures_util::StreamExt as _;
 
         let enter = Event::Key(KeyEvent::from(KeyCode::Enter));
         for has_tail in [false, true] {
+            let pty = open_pty();
+            if has_tail {
+                assert_eq!(nix::unistd::write(&pty.master, b"\r").unwrap(), 1);
+                wait_for_bytes(&pty.slave, 1);
+            }
             let (sender, events) = mpsc::channel(1);
             sender.try_send(Ok(enter.clone())).unwrap();
             let mut inbox = TerminalInbox {
                 events,
                 reader: tokio::spawn(std::future::pending()),
-                source: Arc::new(Mutex::new(Source::Terminal { has_tail })),
+                source: Arc::new(Mutex::new(Source::Terminal(unix::Decoder::default()))),
                 prefix: VecDeque::new(),
-                terminal: None,
+                terminal: Some(Arc::new(pty.slave)),
                 before_publication_check: None,
             };
             for _ in 0..2 {
