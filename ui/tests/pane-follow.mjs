@@ -573,7 +573,130 @@ async function testLatestPanePick(browser, origin, ok) {
   }
 }
 
+// A chord while the old pane is still drawn must not pick that pane in
+// place of the workspace whose directory the backend is about to change.
+async function testPaneCommandDuringSwitch(browser, origin, ok) {
+  for (const [key, outcome, root, source, expected] of [
+    ["d", "accepted", "b", 9420, 9440],
+    ["d", "refused", "a", 9410, 9440],
+    ["d", "picked C", "c", 9430, 9430],
+    ["d", "another B tab", "b", 9422, 9422],
+    ["d", "source exited, refused", "a", 9410, 9411],
+    ["]", "accepted", "b", 9420, 9421],
+    ["]", "refused", "a", 9410, 9411],
+    ["]", "picked C", "c", 9430, 9430],
+    ["[", "accepted", "b", 9420, 9422],
+  ]) {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    try {
+      const mod = await page.evaluate(async ({ key, outcome }) => {
+        const A = activeWorktreePath, B = `${A}/wt-b`, C = `${A}/wt-c`;
+        const name = (path) => path === A ? "a" : path.slice(-1);
+        const test = window.__SWITCH__ = { backend: A, opens: [], keys: [], clicks: [] };
+        const answer = window.__ANSWER__;
+        answer.project_catalog = () => [{ name: "switch", path: A, worktrees: [A, B, C].map((path) => ({
+          path, branch: name(path), active: test.backend === path, is_main: path === A,
+        })) }];
+        answer.list_dir = async () => {
+          if (test.backend === B && outcome === "accepted" && !test.files) {
+            await new Promise((resolve) => { test.files = resolve; });
+          }
+          return [{ name: `${name(test.backend)}.md`, is_dir: false }];
+        };
+        answer.pane_layouts = () => [];
+        setEveryProjectClosed(false);
+        await refreshWorktrees();
+        await reloadFileSurfaces();
+        el("branch").textContent = "a";
+        for (const [term, worktree] of [[9410, A], [9420, B], [9430, C]]) {
+          mountTermTab(term, { worktree, agent: "zo" }, { placement: "tab", focus: false });
+          paneAgents.set(term, "zo");
+          if (key !== "d" || (worktree === B && outcome === "accepted") || (worktree === A && outcome === "source exited, refused")) {
+            tileTermPane(tabOfTerm(term), term + 1, {}, "right", false);
+            if (key === "[") tileTermPane(tabOfTerm(term), term + 2, {}, "right", false, term + 1);
+            else togglePaneExpanded(tabOfTerm(term), term);
+          }
+        }
+        if (outcome === "another B tab") {
+          mountTermTab(9422, { worktree: B, agent: "zo" }, { placement: "tab", focus: false });
+          paneAgents.set(9422, "zo");
+        }
+        paintWorktreeAgents();
+        setActiveTab(tabOfTerm(9410).id);
+        const focus = window.focusAgentPane;
+        window.focusAgentPane = (...args) => {
+          const click = focus(...args);
+          test.clicks.push(click);
+          return click;
+        };
+        answer.set_active_worktree = async ({ path }) => {
+          if (path === B) {
+            await new Promise((resolve) => { test.release = resolve; });
+            if (outcome.endsWith("refused")) throw new Error("B unavailable");
+          }
+          test.backend = path;
+          return name(path);
+        };
+        answer.open_term_tab = ({ plain }) => {
+          test.opens.push({ root: test.backend, plain });
+          return 9440;
+        };
+        answer.term_key = ({ term, press }) => test.keys.push([term, press.key]);
+        return usesCommandModifier ? "Meta" : "Control";
+      }, { key, outcome });
+      await page.click('button.wt-agent[data-term="9420"]');
+      await page.waitForFunction(() => !!window.__SWITCH__.release);
+      await page.evaluate(() => keySink.focus());
+      await page.keyboard.press(`${mod}+${key}`);
+      await page.keyboard.press("ArrowUp");
+      const before = await page.evaluate(() => {
+        const { keys, opens } = window.__SWITCH__;
+        return { target: keyboardTarget()?.term, opened: opens.length, keys: keys.splice(0) };
+      });
+      if (outcome === "picked C") await page.click('button.wt-agent[data-term="9430"]');
+      if (outcome === "another B tab") await page.click('button.wt-agent[data-term="9422"]');
+      if (outcome === "source exited, refused") await page.evaluate(() => dropClosedTermLeaf(9410, "exit"));
+      await page.evaluate(() => window.__SWITCH__.release());
+      // The terminal command need not wait for the file listing, and the
+      // later reply to the row click must not move the keyboard back.
+      if (outcome === "accepted") {
+        await page.waitForFunction(() => !!window.__SWITCH__.files);
+        await page.evaluate(() => window.__PAINTED__());
+        before.filesPending = await page.evaluate(() => keyboardTarget()?.term);
+        await page.evaluate(() => window.__SWITCH__.files());
+      }
+      await page.evaluate(async () => {
+        await Promise.all(window.__SWITCH__.clicks);
+        await window.__PAINTED__();
+      });
+      await page.keyboard.press("ArrowDown");
+      const seen = await page.evaluate(() => {
+        const { backend, opens, keys } = window.__SWITCH__;
+        const tab = currentTab();
+        const target = keyboardTarget()?.term;
+        const slot = paneHosts.get(tab?.id)?.querySelector(`.pane-slot.is-active[data-term="${target}"]`);
+        return {
+          backend, opens, keys, target, tab: tab?.id, worktree: tab?.worktree, root: activeWorktreePath,
+          sidebar: document.querySelector(".wt-row.is-active[data-worktree-path]")?.dataset.worktreePath,
+          branch: el("branch").textContent, files: fileTree.querySelector(".tree-name")?.textContent,
+          visible: [...readingTerms()], shown: slot?.getBoundingClientRect().width > 0,
+        };
+      });
+      const split = expected === 9440;
+      ok(`${mod}+${key} during B's write (${outcome}) keeps the shell, files and next key in ${root.toUpperCase()}`,
+        before.target === 9410 && !before.opened && before.keys.length === 1 && before.keys[0][0] === 9410 &&
+        (outcome !== "accepted" || before.filesPending === expected) && seen.backend === seen.root && seen.sidebar === seen.root &&
+        seen.branch === root && seen.files === `${root}.md` && seen.worktree === seen.root && seen.tab === `term:${source}` &&
+        seen.shown && seen.visible.includes(expected) && seen.target === expected &&
+        seen.keys.length === 1 && seen.keys[0][0] === expected && seen.keys[0][1] === "ArrowDown" &&
+        (split ? seen.opens.length === 1 && seen.opens[0].root === seen.root && seen.opens[0].plain : !seen.opens.length) && !faults.length,
+        JSON.stringify({ before, ...seen, faults }));
+    } finally { await page.close(); }
+  }
+}
+
 export async function testPaneFollowsCwd(browser, origin, ok) {
+  await testPaneCommandDuringSwitch(browser, origin, ok);
   await testLatestPanePick(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {

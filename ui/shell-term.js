@@ -9780,6 +9780,34 @@ async function openTermTab({ placement, door = "agent" } = {}) {
   return term;
 }
 
+// Starting a navigation on the old pane would cancel the arriving stage,
+// but not the directory change. activateWorktree awaits the write first and
+// publishes its stage before yielding, unless a refusal kept the old tab.
+async function afterWorktreeWrite(pending, run) {
+  const { navigation } = pending;
+  const hand = handNow();
+  const move = handMoved;
+  const previous = currentTab();
+  const previousPane = previous?.kind === "term" ? activePaneOf(previous) : null;
+  const { path } = await pending.result;
+  if (navigation !== latestNavigation) return;
+  try {
+    await pending.stage;
+  } catch {
+    return;
+  }
+  if (navigation !== latestNavigation || move !== handMoved || worktreeWrite || path !== activeWorktreePath) return;
+  const tab = currentTab();
+  if (tab?.kind !== "term" || tab.worktree !== path || tab !== activeTabIn(focusedPane)) return;
+  const source = activePaneOf(tab);
+  // Neither the fallback after an exit nor another tab in the same checkout
+  // is the pane the person picked.
+  if (!pending.stage && (tab !== previous || source !== previousPane)) return;
+  if (path === pending.path && navigation.term !== null && source !== navigation.term) return;
+  if (source === null || frontKeyboardTarget()?.term !== source || terminalCloseRequests.has(source) || modalTop()) return;
+  return asHand(hand, run);
+}
+
 /* ⌘D / ⌘⇧D. Divide the pane in front of you and start a shell in the new
  * half — Orca's `terminal.splitRight`/`terminal.splitDown`, whose measured
  * defaults on macOS are exactly these two chords
@@ -9790,6 +9818,7 @@ async function openTermTab({ placement, door = "agent" } = {}) {
  * read a running child's cwd, and the checkout is the honest answer to the
  * same question rather than a guess at a different one. */
 async function splitActivePane(direction) {
+  if (worktreeWrite) return afterWorktreeWrite(worktreeWrite, () => splitActivePane(direction));
   const tab = currentTab();
   if (tab?.kind !== "term") return;
   const source = activePaneOf(tab);
@@ -9822,6 +9851,8 @@ async function splitActivePane(direction) {
   // (`addSplitLeafToLayout` activates the new leaf unless told otherwise).
   if (navigation === latestNavigation) {
     navigation.term = term;
+    // A newly selected sibling must not be hidden by the source's expansion.
+    tab.expandedPane = null;
     tab.activePane = term;
   }
   renderPanes(tab);
@@ -10123,6 +10154,7 @@ function closeActivePane() {
  * keyboard to a shell that is not on screen. Collapsing is the honest answer
  * to "show me the next pane". */
 function focusPane(step) {
+  if (worktreeWrite) return afterWorktreeWrite(worktreeWrite, () => focusPane(step));
   const tab = currentTab();
   if (tab?.kind !== "term") return;
   const leaves = paneLeaves(tab.layout);
