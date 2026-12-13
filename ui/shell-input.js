@@ -663,7 +663,11 @@ function noteKeyHand(event) {
   if (event.isTrusted) handKeyedAt = performance.now();
   const at = event.target;
   const chord = hasPrimaryModifier(event) || isCtrlTabSwitcherChord(event);
-  if (!chord && at !== keySink && at?.closest?.(TYPING_FIELDS)) {
+  // A keyboard owner can be a button that moves focus to a terminal. Its
+  // activation ends the previous run just like a click, so the first IME
+  // commit in the terminal cannot belong to a field (t-180720).
+  const press = (event.key === "Enter" || event.key === " ") && at?.matches?.(PRESSED_BY_KEY);
+  if (!chord && !press && at !== keySink && at?.closest?.(TYPING_FIELDS)) {
     typingRun = { target: TYPED_INTO_A_FIELD, at: performance.now(), closed: false, moved: false };
     return;
   }
