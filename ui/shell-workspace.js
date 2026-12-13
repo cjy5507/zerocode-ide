@@ -11189,9 +11189,9 @@ async function activateWorktree(
         if (back) setActiveTab(back.id);
         else if (!(await openLedgerSeatedAgent())) await openTermTab();
       }
-      if (navigation !== latestNavigation) return false;
-      recordNavVisit(path);
     }
+    if (navigation !== latestNavigation) return false;
+    if (covered || boarded || stranded || navigatingHistory?.navigation === navigation) recordNavVisit(path);
     return true;
   }
   if (!worktreeWrite) {
@@ -11278,6 +11278,8 @@ async function activateWorktree(
   const { branch } = applied;
   label.textContent = branch ?? "";
   label.hidden = !branch;
+  // The workspace is visible even if the next pick interrupts its reads.
+  if (navigation === latestNavigation) recordNavVisit(applied.path);
   // Three reads that do not depend on each other, awaited as one.
   //
   // They were a chain: the stage waited for the terminal, the file panel
@@ -11302,7 +11304,6 @@ async function activateWorktree(
     refreshWorktrees(),
   ]);
   if (navigation !== latestNavigation) return false;
-  recordNavVisit(applied.path);
   return !failed;
 }
 

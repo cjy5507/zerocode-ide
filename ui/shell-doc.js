@@ -1091,9 +1091,9 @@ const CSV_BLANKS = new Set([9, 11, 12, 32, 160]);
  * history in every application does. */
 const navHistory = [];
 let navHistoryAt = -1;
-/* True while an arrow is being followed, so the activation it causes does
- * not record itself — Orca's `isNavigatingHistory`. */
-let navigatingHistory = false;
+/* Only the arrow's own visit moves the cursor without adding an entry.
+ * Another pick can reach the screen while that activation is still reading. */
+let navigatingHistory = null;
 const MAX_NAV_HISTORY = 50;
 /* True while one page closes only because the other is opening — 작업↔자동화
  * 직행 — so the close is not read as a return to the terminal. */
@@ -1108,7 +1108,13 @@ function navEntryLive(entry) {
 }
 
 function recordNavVisit(entry) {
-  if (navigatingHistory) return;
+  const walk = navigatingHistory;
+  if (walk && navHistory[walk.to] === entry && (!walk.navigation || walk.navigation === latestNavigation)) {
+    navigatingHistory = null;
+    navHistoryAt = walk.to;
+    paintHistoryButtons();
+    return;
+  }
   if (navHistory[navHistoryAt] === entry) return;
   navHistory.splice(navHistoryAt + 1);
   navHistory.push(entry);
@@ -1135,26 +1141,20 @@ async function walkNavHistory(step) {
   const to = nextLiveNavIndex(step);
   if (to === null) return;
   const entry = navHistory[to];
-  navigatingHistory = true;
+  const walk = { to };
+  navigatingHistory = walk;
   try {
-    if (entry === "tasks") {
-      setTaskOpen(true);
-      navHistoryAt = to;
-    } else if (entry === "automations") {
-      setAutoOpen(true);
-      navHistoryAt = to;
-    } else if (entry === "space") {
-      setSpaceOpen(true);
-      navHistoryAt = to;
-    } else if (await activateWorktree(entry)) {
-      navHistoryAt = to;
+    if (entry === "tasks") setTaskOpen(true);
+    else if (entry === "automations") setAutoOpen(true);
+    else if (entry === "space") setSpaceOpen(true);
+    else {
+      walk.navigation = beginNavigation();
+      await activateWorktree(entry, { navigation: walk.navigation });
     }
-    // A refused activation — unsaved documents held the move — leaves the
-    // cursor where it was, so the arrow can be pressed again.
   } finally {
-    navigatingHistory = false;
+    // A refusal leaves the cursor in place. A later arrow owns its own move.
+    if (navigatingHistory === walk) navigatingHistory = null;
   }
-  paintHistoryButtons();
 }
 
 el("nav-back").addEventListener("click", () => walkNavHistory(-1));

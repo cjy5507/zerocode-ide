@@ -314,6 +314,8 @@ async function testLatestPanePick(browser, origin, ok) {
     ["files", "workspace C", "bc", 9430, "c"],
     ["files", "refused C", "bc", 9420, "b"],
     ["files", "refused C", "bc", 9420, "b", "sub"],
+    ["back files", "workspace C", "bac", 9430, "c"],
+    ["back write", "workspace C", "bac", 9430, "c"],
     ["crossed reads", "workspace C", "bc", 9430, "c"],
     ["status", "workspace C", "bc", 9430, "c"],
     ["status failure", "workspace C", "bc", 9430, "c"],
@@ -336,7 +338,8 @@ async function testLatestPanePick(browser, origin, ok) {
     const { page, faults } = await openWindowTestPage(browser, origin);
     try {
       const refused = pick === "refused C";
-      await page.evaluate(async ({ hold, refused, pin }) => {
+      const back = hold.startsWith("back ");
+      await page.evaluate(async ({ hold, refused, pin, back }) => {
         const A = activeWorktreePath;
         const B = `${A}/wt-b`;
         if (pin) heldTreeRoots()[B] = pin;
@@ -344,6 +347,11 @@ async function testLatestPanePick(browser, origin, ok) {
         const D = `${A}/wt-d`;
         const test = window.__PICK__ = { backend: A, calls: [], keys: [], clicks: [], reads: 0 };
         const name = (path) => path === A ? "a" : path.slice(-1);
+        test.history = () => ({
+          visits: navHistory.map(name).join(""), at: navHistoryAt, current: navHistory[navHistoryAt],
+          path: activeWorktreePath, shown: currentTab()?.worktree, backend: test.backend, calls: test.calls.join(""),
+          back: !el("nav-back").disabled, forward: !el("nav-forward").disabled,
+        });
         const answer = window.__ANSWER__;
         answer.project_catalog = () => [{ name: "pick", path: A, worktrees: [A, B, C, D].map((path) => ({
           path, branch: name(path), active: test.backend === path, is_main: path === A,
@@ -369,14 +377,17 @@ async function testLatestPanePick(browser, origin, ok) {
           test.clicks.push(clicked);
           return clicked;
         };
+        const walk = window.walkNavHistory;
+        window.walkNavHistory = (step) => test.walk = walk(step);
         const delay = () => new Promise((resolve) => { test.release = resolve; });
         answer.set_active_worktree = async ({ path }) => {
           test.calls.push(name(path));
+          if (path === A && hold === "back write" && !test.release) await delay();
           if (path === B && ["apply", "failure", "both fail", "newest failure"].includes(hold) && !test.release) await delay();
           if (path === B && (hold === "failure" || hold === "both fail")) throw new Error("B unavailable");
           if (path === C && refused) await new Promise((resolve) => { test.refuse = resolve; });
           // A second write cannot be counted on to repair a late mutation.
-          if (path === C && (refused || hold === "newest failure" || hold === "both fail" || test.calls.length > 2)) {
+          if (path === C && (refused || hold === "newest failure" || hold === "both fail" || test.calls.length > (back ? 3 : 2))) {
             throw new Error("C unavailable");
           }
           test.backend = path;
@@ -386,6 +397,7 @@ async function testLatestPanePick(browser, origin, ok) {
         answer.list_dir = async ({ path }) => {
           const root = test.backend;
           if (path && refused) test.pinRead = true;
+          if (root === A && hold === "back files" && test.calls.length && !test.release) await delay();
           if (root === B && hold === "files" && !test.release) await delay();
           if (hold === "crossed reads" && root === B) await delay();
           test.directory = root;
@@ -409,7 +421,14 @@ async function testLatestPanePick(browser, origin, ok) {
         };
         answer.term_key = ({ term, press }) => test.keys.push([term, press.key]);
         await reloadFileSurfaces();
-      }, { hold, refused, pin });
+      }, { hold, refused, pin, back });
+      const checkHistory = async (label, visits, at, calls) => {
+        const state = await page.evaluate(() => window.__PICK__.history());
+        ok(label, state.visits === visits && state.at === at && state.calls === calls &&
+          state.current === state.path && state.shown === state.path && state.backend === state.path &&
+          state.back === (at > 0) && state.forward === (at + 1 < visits.length) && faults.length === 0,
+          JSON.stringify({ ...state, faults }));
+      };
       const row = (term) => `button.wt-agent[data-term="${term}"]`;
       if (hold === "success") {
         await page.evaluate(() => { currentTab().draft = "keep this draft"; });
@@ -426,8 +445,13 @@ async function testLatestPanePick(browser, origin, ok) {
         ok("canceling the unsaved document prompt keeps the draft and makes no workspace request", kept);
       }
       await page.click(row(9420));
+      if (back) {
+        await page.evaluate(() => window.__PICK__.clicks[0]);
+        await page.click("#nav-back");
+      }
       await page.waitForFunction(() => !!window.__PICK__.release);
-      const writing = !["files", "layouts", "crossed reads"].includes(hold) && !hold.startsWith("status");
+      if (back) await checkHistory(`Back moves the cursor only when A appears (${hold})`, "ab", hold === "back files" ? 0 : 1, "ba");
+      const writing = !["files", "back files", "layouts", "crossed reads"].includes(hold) && !hold.startsWith("status");
       if (pick === "tab" || pick === "previous tab") await page.click(`.tab[data-tab="term:${expected}"]`);
       else if (pick === "leaf") await page.click('.pane-slot[data-term="9421"]');
       else if (pick === "same workspace" || pick === "text field") {
@@ -468,7 +492,7 @@ async function testLatestPanePick(browser, origin, ok) {
         const target = keyboardTarget()?.term;
         const pending = {
           target, path: activeWorktreePath, writes: test.calls.length, inert: el("activity-files").inert, pinRead: test.pinRead,
-          previous: tabOfTerm(9410).worktree,
+          previous: tabOfTerm(9410).worktree, recent: navHistory[navHistoryAt],
           marked: document.querySelector(".wt-row.is-active[data-worktree-path]")?.dataset.worktreePath,
         };
         (test.refuse ?? test.release)();
@@ -476,6 +500,7 @@ async function testLatestPanePick(browser, origin, ok) {
       }, writing);
       await page.evaluate(async () => {
         await Promise.all(window.__PICK__.clicks);
+        await window.__PICK__.walk;
         await window.__PAINTED__();
         await invoke("list_dir", { path: "" });
       });
@@ -500,9 +525,10 @@ async function testLatestPanePick(browser, origin, ok) {
       }, expected);
       const other = pick === "workspace C";
       const mark = sequence.endsWith("a") ? before.previous : `${before.previous}/wt-${sequence.at(-1)}`;
-      const pending = writing ? before.marked === mark && before.path === before.previous && before.writes === 1 &&
-        before.inert && before.target === 9410
-        : before.target === expected && (!refused || (before.inert && before.marked === mark && !before.pinRead));
+      const pending = writing ? before.marked === mark && before.inert && before.writes === (back ? 2 : 1) &&
+        before.path === (back ? `${before.previous}/wt-b` : before.previous) && before.target === (back ? 9420 : 9410)
+        : before.target === expected && (!refused || (before.inert && before.marked === mark && !before.pinRead &&
+          before.recent === before.path));
       const name = refused ? `if C fails after B's listing finishes, B keeps its ${pin ? "pinned folder" : "root files"} and next key`
         : hold === "newest failure" ? "if C fails after B commits, the files and next key both use B"
         : `a later ${pick} pick keeps the files and next key after B's delayed ${hold}`;
@@ -512,8 +538,28 @@ async function testLatestPanePick(browser, origin, ok) {
         seen.shown && seen.target === expected && seen.keys.length === 1 &&
         seen.keys[0][0] === expected && seen.keys[0][1] === "ArrowDown" && seen.path === seen.expectedPath &&
         seen.backend === seen.path && seen.directory === seen.path && seen.calls === sequence &&
-        seen.branch === directory && (refused || sequence === "b" || seen.recent === seen.path) && faults.length === 0,
+        seen.branch === directory && seen.recent === seen.path && faults.length === 0,
         JSON.stringify({ before, ...seen, faults }));
+      if (back || refused) {
+        // Picking C drops B from forward history only if Back actually showed A.
+        const visits = refused ? "ab" : writing ? "abc" : "ac";
+        const reason = refused ? `C refused after B's ${pin ? "pinned" : "root"} listing` : `C picked during ${hold}`;
+        await checkHistory(`${reason}: only displayed workspaces appear in history`, visits, visits.length - 1, sequence);
+        if (await page.isEnabled("#nav-back")) {
+          await page.click("#nav-back");
+          await page.evaluate(() => window.__PICK__.walk);
+          const calls = sequence + visits.at(-2);
+          await checkHistory(`${reason}: one Back click returns to the previous workspace`, visits, visits.length - 2, calls);
+          if (refused && await page.isEnabled("#nav-forward")) {
+            await page.click("#nav-forward");
+            await page.evaluate(() => window.__PICK__.walk);
+            await checkHistory(`${reason}: one Forward click returns to B without a duplicate`, visits, 1, `${calls}b`);
+          }
+        }
+      } else if (writing) {
+        const visits = directory === "a" ? "a" : `a${directory}`;
+        await checkHistory(`${pick} after B's ${hold} skips undisplayed writes`, visits, visits.length - 1, sequence);
+      }
       if (hold === "layouts" && other) {
         await page.click(row(9420));
         const retried = await page.evaluate(async () => {
