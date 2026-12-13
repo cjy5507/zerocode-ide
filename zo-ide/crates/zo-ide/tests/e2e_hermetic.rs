@@ -15281,3 +15281,138 @@ async fn e2e_plain_pipe_flushes_open_paste_on_eof() {
         pipe_bodies[0]
     );
 }
+
+/// Closing TTY input while a second bracketed paste started on the same line
+/// as a completed paste is still open must discard the unfinished paste and
+/// deny a parked `AllowOnce` approval rather than running a later `o` line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_second_incomplete_paste_on_same_line_does_not_approve_tool() {
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch second-incomplete-paste-should-not-run.txt && printf should-not-run"
+    });
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call)],
+        "Second incomplete paste approval denied.",
+    )
+    .await
+    .expect("start scripted second-incomplete-paste approval provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Run bash with second incomplete paste\r")
+        .expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let _choices = run.wait_for_after(" — [", parked, TEST_TIMEOUT);
+
+    run.send(b"\x1b[200~A\x1b[201~\x1b[200~B\no\n")
+        .expect("send completed then unclosed bracketed paste");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY after second unclosed paste must exit 0 cleanly:\n{shown}"
+    );
+    assert!(
+        !layout
+            .cwd
+            .join("second-incomplete-paste-should-not-run.txt")
+            .exists(),
+        "TTY EOF must not let a second unclosed paste approve bash:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never auto-approve:\n{shown}"
+    );
+    let denied_note = format!(
+        "input closed: {} denied",
+        core_types::tool_names::CoreTool::Bash.wire()
+    );
+    assert!(
+        shown.contains(&denied_note),
+        "closed TTY must record denied approval:\n{shown}"
+    );
+    assert!(
+        shown.contains("Second incomplete paste approval denied."),
+        "turn must finish after denying parked approval:\n{shown}"
+    );
+    assert_eq!(
+        service.request_bodies().await.len(),
+        2,
+        "expected bash request and final response after denial"
+    );
+}
+
+/// Closing TTY input while a second bracketed paste started on the same line
+/// as a completed paste is still open must dismiss a parked `AskUserQuestion`
+/// rather than submitting partial text from the line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_second_incomplete_paste_on_same_line_does_not_answer_question() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Which branch should be tagged?", "header": "Tag", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question)],
+        "Second incomplete paste question dismissed.",
+    )
+    .await
+    .expect("start scripted second-incomplete-paste question provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask me a question with second incomplete paste\r")
+        .expect("send initial prompt");
+    let _asked = run.wait_for_after("[1]-[2] or free text", initial_idle, TEST_TIMEOUT);
+
+    run.send(b"\x1b[200~first-part\x1b[201~\x1b[200~second-unclosed\n")
+        .expect("send completed then unclosed bracketed paste");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY after second unclosed question paste must exit 0 cleanly:\n{shown}"
+    );
+    assert!(
+        shown.contains("input closed: question dismissed"),
+        "closed TTY must dismiss question instead of submitting second unclosed paste:\n{shown}"
+    );
+    assert!(
+        shown.contains("Second incomplete paste question dismissed."),
+        "turn must finish after dismissing parked question:\n{shown}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        2,
+        "expected question request and final response after dismissal"
+    );
+    let follow_up = parse_body(&bodies[1]);
+    assert!(
+        !e2e::scripted::body_text_contains(&follow_up, "first-part")
+            && !e2e::scripted::body_text_contains(&follow_up, "second-unclosed"),
+        "second unclosed paste must not be submitted as question answer: {}",
+        bodies[1]
+    );
+}
