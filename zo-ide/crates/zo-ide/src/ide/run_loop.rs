@@ -2090,7 +2090,7 @@ mod tests {
 
     use super::{
         forward_subagent_frames, start_subagent_frame_relay, unlisted_command, SlashOutcome,
-        SubagentFrameSink, KEEP_LIST_HELP,
+        SubagentFrameSink, TurnLoopHooks, KEEP_LIST_HELP,
     };
     use crate::ide::events::SubagentsFrame;
     use crate::session::subagent_progress::{RosterSnapshot, SubagentProgress, SubagentProgressWatcher};
@@ -3893,6 +3893,7 @@ mod tests {
         steered: Vec<String>,
         retired: Vec<(u64, super::ResolvedBy)>,
         cancelled: bool,
+        on_retire: Option<Box<dyn FnMut() + 'a>>,
     }
 
     impl<'a> LiveChannelTestHooks<'a> {
@@ -3902,6 +3903,7 @@ mod tests {
                 steered: Vec::new(),
                 retired: Vec::new(),
                 cancelled: false,
+                on_retire: None,
             }
         }
     }
@@ -3917,6 +3919,9 @@ mod tests {
             if let Some(id) = prompt_id {
                 self.ide.retire_prompt(id, by);
                 self.retired.push((id, by));
+                if let Some(on_retire) = self.on_retire.as_mut() {
+                    on_retire();
+                }
             }
         }
 
@@ -4014,6 +4019,52 @@ mod tests {
         Block,
         Input,
         IdeAnswer,
+        IdeCommand,
+        Interrupt,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum IdeStopKind {
+        CancelTurn,
+        Close,
+    }
+
+    async fn send_ide_stop(
+        ide: &super::events::EventsChannel,
+        client: &mut zerocode_harness::Client,
+        stop: IdeStopKind,
+    ) {
+        match stop {
+            IdeStopKind::CancelTurn => {
+                let reply = client
+                    .call(crate::ide::channel::wire::method::CANCEL_TURN, json!({}))
+                    .await
+                    .expect("send IDE cancel_turn");
+                assert_eq!(reply["cancelled"], json!(true));
+            }
+            IdeStopKind::Close => {
+                ide.set_idle_steer(true);
+                let reply = client
+                    .call(
+                        crate::ide::channel::wire::method::TEAMMATE_CLOSE,
+                        json!({ "reason": "stop" }),
+                    )
+                    .await
+                    .expect("send IDE teammate.close");
+                assert_eq!(reply["closing"], json!(true));
+            }
+        }
+    }
+
+    async fn send_ide_steer(client: &mut zerocode_harness::Client, text: &str) {
+        let reply = client
+            .call(
+                crate::ide::channel::wire::method::STEER,
+                json!({ "text": text }),
+            )
+            .await
+            .expect("send IDE steer");
+        assert_eq!(reply["receipt"], json!("consumed"));
     }
 
     async fn step_live_turn_event<W: std::io::Write>(
@@ -4024,10 +4075,34 @@ mod tests {
         renderer: &mut super::Renderer<W>,
         hooks: &mut LiveChannelTestHooks<'_>,
     ) -> ObservedStep {
+        step_live_turn_event_with_ctrl_c(
+            std::future::pending(),
+            block_rx,
+            input_rx,
+            state,
+            policy,
+            renderer,
+            hooks,
+        )
+        .await
+    }
+
+    async fn step_live_turn_event_with_ctrl_c<
+        W: std::io::Write,
+        C: std::future::Future<Output = ()>,
+    >(
+        ctrl_c: C,
+        block_rx: &mut mpsc::Receiver<runtime::message_stream::RenderBlock>,
+        input_rx: &mut mpsc::Receiver<super::InputEvent>,
+        state: &mut super::TurnLoopState,
+        policy: super::TurnPromptPolicy,
+        renderer: &mut super::Renderer<W>,
+        hooks: &mut LiveChannelTestHooks<'_>,
+    ) -> ObservedStep {
         let mut turn = std::future::pending::<()>();
         match super::next_turn_event(
             &mut turn,
-            std::future::pending(),
+            ctrl_c,
             block_rx,
             input_rx,
             Some(hooks.ide),
@@ -4035,6 +4110,11 @@ mod tests {
         )
         .await
         {
+            super::TurnEvent::Interrupt => {
+                state.dismiss_pending(|id, by| hooks.retire_prompt(id, by));
+                hooks.cancel_turn();
+                ObservedStep::Interrupt
+            }
             super::TurnEvent::Block(block) => {
                 assert!(super::handle_turn_block(
                     block, input_rx, state, policy, renderer, hooks,
@@ -4060,7 +4140,20 @@ mod tests {
                 }
                 ObservedStep::IdeAnswer
             }
-            _ => panic!("unexpected turn event in live channel step"),
+            super::TurnEvent::IdeCommand(command) => {
+                match command {
+                    super::Command::CancelTurn { .. } | super::Command::Close { .. } => {
+                        state.dismiss_pending(|id, by| hooks.retire_prompt(id, by));
+                        hooks.cancel_turn();
+                    }
+                    super::Command::Steer { text } => {
+                        let _ = hooks.steer(text);
+                    }
+                    _ => panic!("unexpected IDE command in live channel step: {command:?}"),
+                }
+                ObservedStep::IdeCommand
+            }
+            super::TurnEvent::TurnDone(_) => unreachable!("pending turn never resolves"),
         }
     }
 
@@ -4440,5 +4533,419 @@ mod tests {
             ObservedStep::Input
         );
         assert!(!auto_state.input_open && !auto_state.exit_after);
+    }
+
+    #[tokio::test]
+    async fn plain_closing_ide_stop_beats_ready_tty_permission_and_ide_answer() {
+        use std::cell::{Cell, RefCell};
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = interactive_tty_policy();
+
+        for stop in [IdeStopKind::CancelTurn, IdeStopKind::Close] {
+            for tty_case in [Some("o"), Some("y"), None] {
+                let (ide, mut ide_client, mut window) = open_live_events_channel().await;
+                let _turn_id = ide.begin_turn();
+                let mut out = Vec::new();
+                let mut renderer = super::Renderer::new(&mut out, plain_test_options());
+                let (block_tx, mut block_rx) = mpsc::channel(4);
+                let (input_tx, mut input_rx) = mpsc::channel(4);
+                let mut state = super::TurnLoopState::new();
+                let (perm_prompt, perm_rx) = test_permission_prompt(false);
+                let perm_rx = RefCell::new(perm_rx);
+                let retired_before_dismiss = Cell::new(false);
+                let mut hooks = LiveChannelTestHooks::new(&ide);
+
+                block_tx
+                    .send(prompt_to_block(perm_prompt))
+                    .await
+                    .expect("queue permission prompt");
+                assert_eq!(
+                    step_live_turn_event(
+                        &mut block_rx,
+                        &mut input_rx,
+                        &mut state,
+                        policy,
+                        &mut renderer,
+                        &mut hooks,
+                    )
+                    .await,
+                    ObservedStep::Block
+                );
+                let prompt_id = state.pending_id.expect("registered permission id");
+                assert_eq!(ide.live_prompts(), 1);
+                hooks.on_retire = Some(Box::new(|| {
+                    retired_before_dismiss.set(
+                        ide.live_prompts() == 0
+                            && matches!(perm_rx.borrow_mut().try_recv(), Err(TryRecvError::Empty)),
+                    );
+                }));
+
+                ide_client
+                    .respond_to_permission(prompt_id, "allow_always")
+                    .await
+                    .expect("pre-stage IDE allow_always");
+                let tty_event = match tty_case {
+                    Some(text) => super::InputEvent::submit(text.to_string()),
+                    None => super::InputEvent::Eof,
+                };
+                input_tx.send(tty_event).await.expect("queue TTY input");
+                send_ide_stop(&ide, &mut ide_client, stop).await;
+
+                assert_eq!(
+                    step_live_turn_event(
+                        &mut block_rx,
+                        &mut input_rx,
+                        &mut state,
+                        policy,
+                        &mut renderer,
+                        &mut hooks,
+                    )
+                    .await,
+                    ObservedStep::IdeCommand
+                );
+                assert!(retired_before_dismiss.get(), "id must retire before prompt.dismiss()");
+                assert_eq!(perm_rx.borrow_mut().try_recv(), Ok(PermissionDecision::Deny));
+                assert!(hooks.cancelled);
+                assert!(state.pending.is_none() && state.pending_id.is_none());
+                assert_eq!(ide.live_prompts(), 0);
+                assert_eq!(hooks.retired, vec![(prompt_id, super::ResolvedBy::Dismissed)]);
+                let resolved = next_prompt_resolved(&mut window, prompt_id).await;
+                assert_eq!(resolved["by"], "dismissed");
+                assert_not_waiting(
+                    &ide_client.respond_to_permission(prompt_id, "allow_always").await,
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_closing_ide_stop_beats_ready_tty_question_and_ide_answer() {
+        use std::cell::{Cell, RefCell};
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = interactive_tty_policy();
+
+        for stop in [IdeStopKind::CancelTurn, IdeStopKind::Close] {
+            for tty_case in [Some("typed-answer"), None] {
+                let (ide, mut ide_client, mut window) = open_live_events_channel().await;
+                let _turn_id = ide.begin_turn();
+                let mut out = Vec::new();
+                let mut renderer = super::Renderer::new(&mut out, plain_test_options());
+                let (block_tx, mut block_rx) = mpsc::channel(4);
+                let (input_tx, mut input_rx) = mpsc::channel(4);
+                let mut state = super::TurnLoopState::new();
+                let (question_prompt, question_rx) = test_question_prompt();
+                let question_rx = RefCell::new(question_rx);
+                let retired_before_dismiss = Cell::new(false);
+                let mut hooks = LiveChannelTestHooks::new(&ide);
+
+                block_tx
+                    .send(prompt_to_block(question_prompt))
+                    .await
+                    .expect("queue question prompt");
+                assert_eq!(
+                    step_live_turn_event(
+                        &mut block_rx,
+                        &mut input_rx,
+                        &mut state,
+                        policy,
+                        &mut renderer,
+                        &mut hooks,
+                    )
+                    .await,
+                    ObservedStep::Block
+                );
+                let prompt_id = state.pending_id.expect("registered question id");
+                assert_eq!(ide.live_prompts(), 1);
+                hooks.on_retire = Some(Box::new(|| {
+                    retired_before_dismiss.set(
+                        ide.live_prompts() == 0
+                            && matches!(
+                                question_rx.borrow_mut().try_recv(),
+                                Err(TryRecvError::Empty)
+                            ),
+                    );
+                }));
+
+                send_ide_question(&mut ide_client, prompt_id, &["yes"])
+                    .await
+                    .expect("pre-stage IDE question answer");
+                let tty_event = match tty_case {
+                    Some(text) => super::InputEvent::submit(text.to_string()),
+                    None => super::InputEvent::Eof,
+                };
+                input_tx.send(tty_event).await.expect("queue TTY input");
+                send_ide_stop(&ide, &mut ide_client, stop).await;
+
+                assert_eq!(
+                    step_live_turn_event(
+                        &mut block_rx,
+                        &mut input_rx,
+                        &mut state,
+                        policy,
+                        &mut renderer,
+                        &mut hooks,
+                    )
+                    .await,
+                    ObservedStep::IdeCommand
+                );
+                assert!(retired_before_dismiss.get(), "id must retire before prompt.dismiss()");
+                assert_eq!(question_rx.borrow_mut().try_recv(), Err(TryRecvError::Closed));
+                assert!(hooks.cancelled);
+                assert!(state.pending.is_none() && state.pending_id.is_none());
+                assert_eq!(ide.live_prompts(), 0);
+                assert_eq!(hooks.retired, vec![(prompt_id, super::ResolvedBy::Dismissed)]);
+                let resolved = next_prompt_resolved(&mut window, prompt_id).await;
+                assert_eq!(resolved["by"], "dismissed");
+                assert_not_waiting(&send_ide_question(&mut ide_client, prompt_id, &["yes"]).await);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_closing_ctrl_c_retires_prompt_before_dismiss_and_beats_ready_answers() {
+        use std::cell::{Cell, RefCell};
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = interactive_tty_policy();
+
+        // 1. Permission prompt: Ctrl-C beats IDE stop, TTY approval, and IDE allow_always.
+        {
+            let (ide, mut ide_client, mut window) = open_live_events_channel().await;
+            let _turn_id = ide.begin_turn();
+            let mut out = Vec::new();
+            let mut renderer = super::Renderer::new(&mut out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let mut state = super::TurnLoopState::new();
+            let (perm_prompt, perm_rx) = test_permission_prompt(false);
+            let perm_rx = RefCell::new(perm_rx);
+            let retired_before_dismiss = Cell::new(false);
+            let mut hooks = LiveChannelTestHooks::new(&ide);
+
+            block_tx.send(prompt_to_block(perm_prompt)).await.expect("queue permission");
+            assert_eq!(
+                step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+                ObservedStep::Block
+            );
+            let prompt_id = state.pending_id.expect("registered permission id");
+            hooks.on_retire = Some(Box::new(|| {
+                retired_before_dismiss.set(
+                    ide.live_prompts() == 0
+                        && matches!(perm_rx.borrow_mut().try_recv(), Err(TryRecvError::Empty)),
+                );
+            }));
+            ide_client.respond_to_permission(prompt_id, "allow_always").await.expect("stage IDE");
+            input_tx.send(super::InputEvent::submit("y".to_string())).await.expect("stage TTY");
+            send_ide_stop(&ide, &mut ide_client, IdeStopKind::CancelTurn).await;
+
+            assert_eq!(
+                step_live_turn_event_with_ctrl_c(
+                    std::future::ready(()),
+                    &mut block_rx,
+                    &mut input_rx,
+                    &mut state,
+                    policy,
+                    &mut renderer,
+                    &mut hooks,
+                )
+                .await,
+                ObservedStep::Interrupt
+            );
+            assert!(retired_before_dismiss.get(), "id must retire before prompt.dismiss()");
+            assert_eq!(perm_rx.borrow_mut().try_recv(), Ok(PermissionDecision::Deny));
+            assert!(hooks.cancelled);
+            assert_eq!(ide.live_prompts(), 0);
+            assert_eq!(next_prompt_resolved(&mut window, prompt_id).await["by"], "dismissed");
+            assert_not_waiting(&ide_client.respond_to_permission(prompt_id, "allow_always").await);
+        }
+
+        // 2. Question prompt: Ctrl-C retires before dismiss and discards queued answers.
+        {
+            let (ide, mut ide_client, mut window) = open_live_events_channel().await;
+            let _turn_id = ide.begin_turn();
+            let mut out = Vec::new();
+            let mut renderer = super::Renderer::new(&mut out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let mut state = super::TurnLoopState::new();
+            let (question_prompt, question_rx) = test_question_prompt();
+            let question_rx = RefCell::new(question_rx);
+            let retired_before_dismiss = Cell::new(false);
+            let mut hooks = LiveChannelTestHooks::new(&ide);
+
+            block_tx.send(prompt_to_block(question_prompt)).await.expect("queue question");
+            assert_eq!(
+                step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+                ObservedStep::Block
+            );
+            let prompt_id = state.pending_id.expect("registered question id");
+            hooks.on_retire = Some(Box::new(|| {
+                retired_before_dismiss.set(
+                    ide.live_prompts() == 0
+                        && matches!(question_rx.borrow_mut().try_recv(), Err(TryRecvError::Empty)),
+                );
+            }));
+            send_ide_question(&mut ide_client, prompt_id, &["yes"]).await.expect("stage IDE");
+            input_tx.send(super::InputEvent::submit("typed-answer".to_string())).await.expect("stage TTY");
+            send_ide_stop(&ide, &mut ide_client, IdeStopKind::Close).await;
+
+            assert_eq!(
+                step_live_turn_event_with_ctrl_c(
+                    std::future::ready(()),
+                    &mut block_rx,
+                    &mut input_rx,
+                    &mut state,
+                    policy,
+                    &mut renderer,
+                    &mut hooks,
+                )
+                .await,
+                ObservedStep::Interrupt
+            );
+            assert!(retired_before_dismiss.get(), "id must retire before prompt.dismiss()");
+            assert_eq!(question_rx.borrow_mut().try_recv(), Err(TryRecvError::Closed));
+            assert!(hooks.cancelled);
+            assert_eq!(ide.live_prompts(), 0);
+            assert_eq!(next_prompt_resolved(&mut window, prompt_id).await["by"], "dismissed");
+            assert_not_waiting(&send_ide_question(&mut ide_client, prompt_id, &["yes"]).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_closing_ide_steer_preserves_tty_eof_and_stop_order() {
+        use runtime::message_stream::{BlockId, PermissionDecision, RenderBlock};
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let policy = interactive_tty_policy();
+
+        // 1. IDE Steer is kept while TTY EOF still beats pre-staged IDE allow_always.
+        {
+            let (ide, mut ide_client, mut window) = open_live_events_channel().await;
+            let _turn_id = ide.begin_turn();
+            let mut out = Vec::new();
+            let mut renderer = super::Renderer::new(&mut out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = LiveChannelTestHooks::new(&ide);
+
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            block_tx.send(prompt_to_block(perm_prompt)).await.expect("queue permission");
+            assert_eq!(
+                step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+                ObservedStep::Block
+            );
+            let prompt_id = state.pending_id.expect("registered permission id");
+            ide_client.respond_to_permission(prompt_id, "allow_always").await.expect("stage IDE");
+            input_tx.send(super::InputEvent::Eof).await.expect("stage EOF");
+            send_ide_steer(&mut ide_client, "keep-going").await;
+
+            assert_eq!(
+                step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+                ObservedStep::IdeCommand
+            );
+            assert_eq!(hooks.steered, vec!["keep-going".to_string()]);
+            assert_eq!(perm_rx.try_recv(), Err(TryRecvError::Empty));
+            assert_eq!(ide.live_prompts(), 1);
+
+            assert_eq!(
+                step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+                ObservedStep::Input
+            );
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert!(state.exit_after && !state.input_open);
+            assert_eq!(ide.live_prompts(), 0);
+            assert_eq!(next_prompt_resolved(&mut window, prompt_id).await["by"], "dismissed");
+            assert_not_waiting(&ide_client.respond_to_permission(prompt_id, "allow_always").await);
+        }
+
+        // 2. TurnDone and RenderBlock still beat ready IDE Steer/CancelTurn ahead of TTY approval.
+        {
+            let (ide, mut ide_client, _window) = open_live_events_channel().await;
+            let _turn_id = ide.begin_turn();
+            let mut out = Vec::new();
+            let mut renderer = super::Renderer::new(&mut out, plain_test_options());
+            let (block_tx, mut block_rx) = mpsc::channel(4);
+            let (input_tx, mut input_rx) = mpsc::channel(4);
+            let mut state = super::TurnLoopState::new();
+            let mut hooks = LiveChannelTestHooks::new(&ide);
+
+            let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+            block_tx.send(prompt_to_block(perm_prompt)).await.expect("queue permission");
+            assert_eq!(
+                step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+                ObservedStep::Block
+            );
+            let prompt_id = state.pending_id.expect("registered permission id");
+            send_ide_steer(&mut ide_client, "note").await;
+            send_ide_stop(&ide, &mut ide_client, IdeStopKind::CancelTurn).await;
+            input_tx.send(super::InputEvent::submit("o".to_string())).await.expect("stage TTY o");
+            block_tx
+                .send(RenderBlock::TextDelta {
+                    id: BlockId(98),
+                    text: "render-ahead-of-stop".to_string(),
+                    done: false,
+                })
+                .await
+                .expect("queue render block");
+
+            let mut ready_turn = std::future::ready(7_u8);
+            assert!(matches!(
+                super::next_turn_event(&mut ready_turn, std::future::pending(), &mut block_rx, &mut input_rx, Some(&ide), &state).await,
+                super::TurnEvent::TurnDone(value) if *value == 7
+            ));
+            assert_eq!(
+                step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+                ObservedStep::Block
+            );
+            assert_eq!(
+                step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+                ObservedStep::IdeCommand
+            );
+            assert_eq!(hooks.steered, vec!["note".to_string()]);
+            assert_eq!(
+                step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await,
+                ObservedStep::IdeCommand
+            );
+            assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert!(hooks.cancelled);
+            assert_not_waiting(&ide_client.respond_to_permission(prompt_id, "allow_once").await);
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_closing_pipe_keeps_ide_answer_before_ide_stop_and_input() {
+        use runtime::message_stream::PermissionDecision;
+
+        let pipe_policy = pipe_prompt_policy();
+        let (ide, mut ide_client, _window) = open_live_events_channel().await;
+        let _turn_id = ide.begin_turn();
+        let mut out = Vec::new();
+        let mut renderer = super::Renderer::new(&mut out, plain_test_options());
+        let (block_tx, mut block_rx) = mpsc::channel(4);
+        let (input_tx, mut input_rx) = mpsc::channel(4);
+        let mut state = super::TurnLoopState::new();
+        let mut hooks = LiveChannelTestHooks::new(&ide);
+
+        let (perm_prompt, mut perm_rx) = test_permission_prompt(false);
+        block_tx.send(prompt_to_block(perm_prompt)).await.expect("queue pipe permission");
+        assert_eq!(
+            step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, pipe_policy, &mut renderer, &mut hooks).await,
+            ObservedStep::Block
+        );
+        let prompt_id = state.pending_id.expect("registered pipe prompt id");
+        ide_client.respond_to_permission(prompt_id, "allow_once").await.expect("stage IDE");
+        send_ide_stop(&ide, &mut ide_client, IdeStopKind::CancelTurn).await;
+        input_tx.send(super::InputEvent::submit("n".to_string())).await.expect("stage pipe n");
+
+        assert_eq!(
+            step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, pipe_policy, &mut renderer, &mut hooks).await,
+            ObservedStep::IdeAnswer
+        );
+        assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
     }
 }
