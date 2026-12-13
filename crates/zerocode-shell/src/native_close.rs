@@ -92,3 +92,39 @@ fn ask(window: &tauri::Window, locale: &str) -> bool {
 pub(crate) fn confirm(_: &tauri::AppHandle, _: &str) -> bool {
     false
 }
+
+#[cfg(test)]
+#[test]
+fn native_close_labels_match_the_web_confirmation() {
+    use crate::tests::block_after;
+    use crate::ui_source::{I18N_CATALOGS, registered_catalog, window_source};
+
+    // Korean uses the close branch's fallbacks and the shared dialog's cancel button.
+    let words = block_after(window_source(), "function leavingWords(");
+    let close = block_after(words, r#"if (census.road === "close")"#);
+    let (title, cancel, quit) = labels("ko");
+    assert!(close.contains(&format!(r#"title: t("exit.closeTitle", "{title}")"#)));
+    assert!(close.contains(&format!(r#"deny: t("exit.nowClose", "{quit}")"#)));
+    let markup = include_str!("../../../ui/index.html");
+    assert!(markup.contains(&format!(
+        r#"id="ask-cancel" data-i18n="app.cancel">{cancel}</button>"#
+    )));
+
+    for locale in ["en", "ja", "zh", "es"] {
+        let catalog = registered_catalog(I18N_CATALOGS, locale).expect("close dialog catalog");
+        let (title, cancel, quit) = labels(locale);
+        for (key, label) in [
+            ("exit.closeTitle", title),
+            ("app.cancel", cancel),
+            ("exit.nowClose", quit),
+        ] {
+            let prefix = format!(r#""{key}": "#);
+            let web = catalog
+                .lines()
+                .rev()
+                .find_map(|line| line.trim().strip_prefix(&prefix))
+                .and_then(|value| serde_json::from_str::<String>(value.trim_end_matches(',')).ok());
+            assert_eq!(web.as_deref(), Some(label), "{locale} {key}");
+        }
+    }
+}
