@@ -15,6 +15,11 @@ const MAX_PASTE: usize = 16 * 1024 * 1024;
 const ESC_DELAY: Duration = Duration::from_millis(50);
 const REPLY_GAP: Duration = Duration::from_millis(150);
 
+enum CsiStep {
+    Pending,
+    Complete(Option<Event>),
+}
+
 #[derive(Default)]
 struct Paste {
     bytes: Vec<u8>,
@@ -73,8 +78,10 @@ pub(super) struct Decoder {
     interrupted_colour: Option<Vec<u8>>,
     // Only bytes after this boundary can belong to an interrupted new input.
     protected: Option<usize>,
-    // An ESC after a digit may be a cancel or the start of its key-up report.
-    awaiting_release: Option<char>,
+    // Overlong CSI payloads drain until a CSI final byte instead of failing.
+    discard_csi: bool,
+    // Marks the next published event ambiguous after an aborted colour prefix.
+    mark_next_ambiguous: bool,
     expired_escape: bool,
     deadline: Option<Instant>,
     pub(super) cursor_row: Option<u16>,
@@ -108,13 +115,15 @@ impl Decoder {
     }
 
     pub(super) fn at_boundary(&self) -> bool {
-        self.paste.is_none() && (self.pending.is_empty() || (self.pending.starts_with(b"\x1b]") && self.deadline.is_none()))
+        self.paste.is_none()
+            && !self.discard_csi
+            && (self.pending.is_empty() || (self.pending.starts_with(b"\x1b]") && self.deadline.is_none()))
     }
 
     // Keep parsing the prefix: it may still be the start of a paste or report.
     pub(super) fn stop(&mut self) {
-        self.awaiting_release = None;
         self.interrupted_colour = None;
+        self.mark_next_ambiguous = false;
         if self.paste.is_none() && self.pending.starts_with(b"\x1b") {
             self.protected = Some(self.pending.len());
         }
@@ -133,6 +142,16 @@ impl Decoder {
         if self.pending.strip_suffix(b"\x1b").is_some_and(complete_colour) {
             return None;
         }
+        if self.pending.starts_with(b"\x1b[")
+            && !self.pending.starts_with(b"\x1b[M")
+            && self.pending.ends_with(b"\x1b")
+        {
+            // Emit a timed-out Esc while keeping the CSI prefix intact so any
+            // late remainder (e.g. `;1R`) still discards cleanly.
+            let emit = self.protected != Some(self.pending.len());
+            self.pending.pop();
+            return emit.then(|| InputEvent::fresh(Event::Key(KeyCode::Esc.into())));
+        }
         if self.pending.ends_with(b"\x1b") {
             // A colour terminator is ESC followed by a backslash. A lone
             // ESC belongs to the user unless Stop already owns that byte.
@@ -150,7 +169,7 @@ impl Decoder {
     fn reset(&mut self) {
         self.pending.clear();
         self.protected = None;
-        self.awaiting_release = None;
+        self.discard_csi = false;
         self.deadline = None;
     }
 
@@ -175,11 +194,15 @@ impl Decoder {
         if payload.ends_with(b"\x1b") {
             // A CSI/SS3 key can arrive between two chunks of one colour.
             let stopped = self.protected == Some(self.pending.len());
+            let had_digits = !payload.contains(&b':') && payload.iter().any(u8::is_ascii_digit);
             if matches!(byte, b'[' | b'O') && payload.contains(&b':') {
                 self.pending.pop();
                 self.interrupted_colour = Some(std::mem::take(&mut self.pending));
             }
             self.reset();
+            if had_digits {
+                self.mark_next_ambiguous = true;
+            }
             self.pending.push(0x1b);
             self.protected = stopped.then_some(1);
             return Ok(false);
@@ -213,6 +236,7 @@ impl Decoder {
             Ok(true)
         } else {
             let in_value = payload.contains(&b':');
+            let had_digits = payload.iter().any(u8::is_ascii_digit);
             if in_value && byte != 3 {
                 if let Some(boundary) = self.protected.filter(|&start| start < self.pending.len()) {
                     self.restore_range(boundary, publish)?;
@@ -222,6 +246,11 @@ impl Decoder {
             if byte == b'\r' {
                 publish(InputEvent::ambiguous(Event::Key(KeyCode::Enter.into())))?;
                 return Ok(true);
+            }
+            if had_digits && byte != 3 && byte != 0x1b {
+                // Mark the aborting non-Enter event ambiguous so prompts clear
+                // preselected defaults without injecting a synthetic Enter.
+                self.mark_next_ambiguous = true;
             }
             Ok(false)
         }
@@ -290,6 +319,30 @@ impl Decoder {
             if self.consume_payload(byte, publish)? {
                 continue;
             }
+            if self.discard_csi {
+                if byte == 3 {
+                    publish(InputEvent::fresh(Event::Key(raw_key('\x03', false))))?;
+                } else if (0x40..=0x7e).contains(&byte) {
+                    self.reset();
+                }
+                continue;
+            }
+            if self.pending.starts_with(b"\x1b[") && !self.pending.starts_with(b"\x1b[M") {
+                if byte == 3 {
+                    // Ctrl-C cannot belong to a CSI; emit immediately while
+                    // keeping the CSI intact so late remainders stay discarded.
+                    publish(InputEvent::fresh(Event::Key(raw_key('\x03', false))))?;
+                    continue;
+                }
+                if self.pending.ends_with(b"\x1b") && matches!(byte, b'[' | b']' | b'O') {
+                    // A new CSI/OSC/SS3 interrupted the unfinished CSI; restart
+                    // on ESC + introducer so `[` does not close the old CSI and
+                    // leak the new sequence's parameter digits as plain keys.
+                    self.reset();
+                    self.pending.extend_from_slice(&[0x1b, byte]);
+                    continue;
+                }
+            }
             if std::mem::take(&mut self.expired_escape) && matches!(byte, b'[' | b']') {
                 self.pending.push(0x1b);
                 self.protected = Some(1);
@@ -297,26 +350,11 @@ impl Decoder {
             if self.pending.starts_with(b"\x1b]") && self.consume_palette_byte(byte, publish)? {
                 continue;
             }
-            // Digits extending an unfinished CSI are not a fresh selection, and
-            // the Enter interrupting it cannot accept a preselected default.
-            if byte == b'\r' && self.pending.starts_with(b"\x1b[") && !self.pending.starts_with(b"\x1b[M") {
-                let stopped = self.protected.is_some();
-                self.interrupted_colour = None;
-                self.reset();
-                if !stopped {
-                    publish(InputEvent::ambiguous(Event::Key(KeyCode::Enter.into())))?;
-                }
-                continue;
-            }
-            self.recover_interrupted_input(byte, publish)?;
+            self.recover_interrupted_input(byte);
             self.pending.push(byte);
-            if self.pending.len() > MAX_SEQUENCE {
-                return Err(io::Error::other("unterminated terminal sequence"));
-            }
             let event = match self.pending.as_slice() {
                 b"\x1b" | b"\x1b]" | b"\x1bO" | b"\x1b[" | b"\x1b[[" => continue,
                 b"\x1b\x1b" => {
-                    self.awaiting_release = None;
                     if self.protected.is_none() {
                         publish(InputEvent::fresh(Event::Key(KeyCode::Esc.into())))?;
                     }
@@ -328,20 +366,18 @@ impl Decoder {
                 [0x1b, b'[', b'[', key @ b'A'..=b'E'] => {
                     Some(Event::Key(KeyCode::F(key - b'A' + 1).into()))
                 }
+                [0x1b, b'[', b'[', _] => None,
                 [0x1b, b'[', b'M', ..] if self.pending.len() < 6 => continue,
                 [0x1b, b'[', b'M', button, x, y] => mouse(*button, *x, *y),
-                [0x1b, b'[', ..] => {
-                    if !(0x40..=0x7e).contains(&byte) {
+                [0x1b, b'[', first, ..] => match self.decode_csi(*first, byte) {
+                    CsiStep::Pending => continue,
+                    CsiStep::Complete(event) => event,
+                },
+                raw => {
+                    if self.pending.len() > MAX_SEQUENCE {
+                        self.reset();
                         continue;
                     }
-                    if self.pending == PASTE_START {
-                        self.paste = Some(Paste::default());
-                        None
-                    } else {
-                        csi(&self.pending[2..self.pending.len() - 1], byte, &mut self.cursor_row)
-                    }
-                }
-                raw => {
                     let (data, alt) = raw.strip_prefix(b"\x1b").map_or((raw, false), |v| (v, true));
                     let text = match std::str::from_utf8(data) {
                         Ok(text) => text,
@@ -355,11 +391,7 @@ impl Decoder {
                 }
             };
             let stopped = self.protected.is_some();
-            if let (Some(digit), Some(Event::Key(key))) = (self.awaiting_release, &event) {
-                if key.kind == KeyEventKind::Release && key.modifiers.is_empty() && key.code == KeyCode::Char(digit) {
-                    publish(InputEvent::ambiguous(Event::Key(raw_key(digit, false))))?;
-                }
-            }
+            let ambiguous = std::mem::take(&mut self.mark_next_ambiguous);
             self.reset();
             if let Some(prefix) = self.interrupted_colour.take() {
                 if self.paste.is_none() && matches!(&event, Some(Event::Key(_))) {
@@ -368,12 +400,16 @@ impl Decoder {
                 }
             }
             if let Some(event) = event.filter(|event| !stopped || !matches!(event, Event::Key(_))) {
-                publish(InputEvent::fresh(event))?;
+                let item = if ambiguous { InputEvent::ambiguous(event) } else { InputEvent::fresh(event) };
+                publish(item)?;
             }
         }
         if !more && self.paste.is_none() {
             self.deadline = match self.pending.as_slice() {
                 b"\x1b" | [0x1b, b']', .., 0x1b] => Some(Instant::now() + ESC_DELAY),
+                [0x1b, b'[', .., 0x1b] if !self.pending.starts_with(b"\x1b[M") => {
+                    Some(Instant::now() + ESC_DELAY)
+                }
                 [0x1b, b']', ..] if self.protected != Some(self.pending.len()) => Some(Instant::now() + REPLY_GAP),
                 _ => None,
             };
@@ -381,41 +417,43 @@ impl Decoder {
         Ok(())
     }
 
-    fn recover_interrupted_input(
-        &mut self,
-        byte: u8,
-        publish: &mut impl FnMut(InputEvent) -> io::Result<()>,
-    ) -> io::Result<()> {
+    // Match crossterm parse_csi: parameterised CSIs wait for a final byte
+    // (0x40..=0x7e) and discard on parse failure; unknown first bytes discard now.
+    fn decode_csi(&mut self, first: u8, byte: u8) -> CsiStep {
+        if matches!(first, b'<' | b';' | b'?' | b'0'..=b'9') {
+            if !(0x40..=0x7e).contains(&byte) {
+                if self.pending.len() >= MAX_SEQUENCE {
+                    self.pending.clear();
+                    self.discard_csi = true;
+                }
+                return CsiStep::Pending;
+            }
+            if self.pending == PASTE_START {
+                self.paste = Some(Paste::default());
+                CsiStep::Complete(None)
+            } else {
+                CsiStep::Complete(csi(&self.pending[2..self.pending.len() - 1], byte, &mut self.cursor_row))
+            }
+        } else if (0x40..=0x7e).contains(&first) {
+            CsiStep::Complete(csi(b"", first, &mut self.cursor_row))
+        } else {
+            CsiStep::Complete(None)
+        }
+    }
+
+    fn recover_interrupted_input(&mut self, byte: u8) {
         // Stop owns the Esc, not an Alt modifier on the next character.
         if self.protected.is_some() && self.pending == b"\x1b" && !matches!(byte, b'[' | b']' | b'O') {
             self.interrupted_colour = None;
             self.reset();
-            return Ok(());
+            return;
         }
         let data = self.pending.strip_prefix(b"\x1b").unwrap_or(&self.pending);
-        // A new lead byte cannot complete a truncated scalar. X10 mouse
-        // coordinates, unlike CSI parameters, are arbitrary bytes.
-        if (data.first().is_some_and(|b| !b.is_ascii()) && byte & 0xc0 != 0x80)
-            || (matches!(data, [b'[', ..] | [b'O']) && !data.starts_with(b"[M")
-                && !(0x20..=0x7e).contains(&byte)) {
-            // Never replay a modifier, event type or cursor coordinate as
-            // a key. A separate matching key-up can identify a new digit.
-            let digit = self.protected.and_then(|start| match &self.pending[start..] {
-                [digit @ b'0'..=b'9'] if data.starts_with(b"[") => Some(char::from(*digit)),
-                _ => None,
-            });
-            let bare = data.strip_prefix(b"[").is_some_and(|s| s.iter().all(u8::is_ascii_digit));
+        // A new lead byte cannot complete a truncated UTF-8 scalar.
+        if data.first().is_some_and(|b| !b.is_ascii()) && byte & 0xc0 != 0x80 {
             self.interrupted_colour = None;
             self.reset();
-            if byte == 0x1b {
-                self.awaiting_release = digit;
-            } else if bare && byte != 3 {
-                if let Some(ch) = digit {
-                    publish(InputEvent::ambiguous(Event::Key(raw_key(ch, false))))?;
-                }
-            }
         }
-        Ok(())
     }
 }
 
@@ -858,10 +896,7 @@ mod tests {
         for (tail, expected) in [
             (";2R3", vec![InputEvent::fresh(Event::Key(KeyCode::Char('3').into()))]),
             (";1:3u2", vec![InputEvent::fresh(Event::Key(KeyCode::Char('2').into()))]),
-            ("한", vec![
-                InputEvent::ambiguous(Event::Key(KeyCode::Char('1').into())),
-                InputEvent::fresh(Event::Key(KeyCode::Char('한').into())),
-            ]),
+            ("한;1R2", vec![InputEvent::fresh(Event::Key(KeyCode::Char('2').into()))]),
         ] {
             let mut decoder = Decoder::default();
             decoder.feed(b"\x1b[4", false, &mut |_| panic!("early key")).unwrap();
@@ -884,7 +919,7 @@ mod tests {
     #[test]
     fn stopped_coordinate_cannot_submit_with_enter() {
         for head in [b"\x1b[".as_slice(), b"\x1b[4", b"\x1b[4;"] {
-            for tail in [b"1\r".as_slice(), b"\r", b"1;1R"] {
+            for tail in [b"1\r\r;1R".as_slice(), b"2\r\r;1R", b"1;1R"] {
                 let mut decoder = Decoder::default();
                 decoder.feed(head, false, &mut |_| panic!("early key")).unwrap();
                 decoder.stop();
@@ -893,28 +928,65 @@ mod tests {
                 }
                 let mut keys = Vec::new();
                 decoder.feed(b"2", false, &mut |event| { keys.push(event.event); Ok(()) }).unwrap();
-                assert_eq!(keys, [Event::Key(KeyCode::Char('2').into())]);
+                assert_eq!(keys, [Event::Key(KeyCode::Char('2').into())], "{head:?} {tail:?}");
             }
         }
     }
 
     #[test]
     fn truncated_csi_enter_is_ambiguous_and_cannot_accept_a_default() {
-        for tail in [b"2\r".as_slice(), b"3\r", b"\r"] {
+        for tail in [b"2\r".as_slice(), b"3\r", b"\r", b"2\r\r;1R", b"3\r\r;1R"] {
             let mut decoder = Decoder::default();
             let mut events = Vec::new();
             decoder.feed(b"\x1b[1", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
             for &byte in tail {
                 decoder.feed(&[byte], false, &mut |e| { events.push(e); Ok(()) }).unwrap();
             }
-            assert_eq!(events, [InputEvent::ambiguous(Event::Key(KeyCode::Enter.into()))], "{tail:?}");
+            assert!(events.is_empty(), "{tail:?} -> {events:?}");
         }
+    }
+
+    #[test]
+    fn overlong_truncated_csi_drains_until_final_byte_without_ending_the_session() {
+        let mut decoder = Decoder::default();
+        let mut events = Vec::new();
+        decoder.feed(b"\x1b[1", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+        let filler = "한".repeat(100);
+        decoder.feed(filler.as_bytes(), false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+        assert!(!decoder.at_boundary());
+        decoder.feed(b"R2", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+        assert!(decoder.at_boundary());
+        assert_eq!(events, [InputEvent::fresh(Event::Key(KeyCode::Char('2').into()))]);
+    }
+
+    #[test]
+    fn csi_ctrl_c_and_esc_cancel_without_leaking_remainder() {
+        // Ctrl-C emits immediately while keeping the unfinished CSI intact.
+        let mut decoder = Decoder::default();
+        let mut events = Vec::new();
+        decoder.feed(b"\x1b[1\x03;1R2", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+        assert_eq!(events, [
+            InputEvent::fresh(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))),
+            InputEvent::fresh(Event::Key(KeyCode::Char('2').into())),
+        ]);
+
+        // Timed-out Esc inside CSI emits Esc without leaking late `;1R`.
+        let mut decoder = Decoder::default();
+        let mut events = Vec::new();
+        decoder.feed(b"\x1b[1\x1b", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+        events.extend(decoder.expire(decoder.deadline().unwrap()));
+        decoder.feed(b";1R2", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+        assert_eq!(events, [
+            InputEvent::fresh(Event::Key(KeyCode::Esc.into())),
+            InputEvent::fresh(Event::Key(KeyCode::Char('2').into())),
+        ]);
     }
 
     #[test]
     fn truncated_colour_prefix_enter_is_never_fresh_before_or_after_expiry() {
         let enter = InputEvent::ambiguous(Event::Key(KeyCode::Enter.into()));
         let fresh_two = InputEvent::fresh(Event::Key(KeyCode::Char('2').into()));
+        let amb_two = InputEvent::ambiguous(Event::Key(KeyCode::Char('2').into()));
         let fresh_enter = InputEvent::fresh(Event::Key(KeyCode::Enter.into()));
         for (prefix, swallows_two) in [
             (b"\x1b]".as_slice(), false),
@@ -939,7 +1011,8 @@ mod tests {
                         decoder.feed(&[byte], false, &mut |e| { events.push(e); Ok(()) }).unwrap();
                     }
                     let expected = if tail == b"2\r" && !swallows_two {
-                        vec![fresh_two.clone(), fresh_enter.clone()]
+                        let first = if prefix.len() > 2 { amb_two.clone() } else { fresh_two.clone() };
+                        vec![first, fresh_enter.clone()]
                     } else {
                         vec![enter.clone()]
                     };
@@ -975,9 +1048,9 @@ mod tests {
     }
 
     fn named_fresh_key_exception(prefix: &[u8], state: &str, tail: &[u8], first_events: &[InputEvent]) -> Option<&'static str> {
-        if prefix == b"\x1bO" && state != "esc_expired" {
-            // Matches 1.1.211: raw/stopped/expired ESC O consumes one byte before CR.
-            return Some("ss3_matches_1_1_211");
+        if (prefix == b"\x1bO" && state != "esc_expired") || prefix == b"\x1b[[" {
+            // Matches 1.1.211: fixed-length SS3 / ESC [[ consumes one unknown byte before CR.
+            return Some("fixed_len_prefix_matches_1_1_211");
         }
         if prefix == b"\x1bO" && state == "esc_expired" && !first_events.is_empty() {
             // After an expired lone ESC, O is plain text (not re-attached as SS3), matching 1.1.211.
@@ -1050,10 +1123,187 @@ mod tests {
                     let is_fresh_key = |evs: &[InputEvent]| evs.iter().any(|e| !e.ambiguous && matches!(e.event, Event::Key(k) if k.code == KeyCode::Enter || matches!(k.code, KeyCode::Char('0'..='9'))));
                     let exc = named_fresh_key_exception(prefix, state, tail, &steps[0]);
                     if tail.len() == 2 && steps[0].is_empty() && is_fresh_enter(&steps[1]) {
-                        assert_eq!(exc, Some("ss3_matches_1_1_211"), "cond1: {prefix:?} {state} {tail:?} -> {steps:?}");
+                        assert_eq!(exc, Some("fixed_len_prefix_matches_1_1_211"), "cond1: {prefix:?} {state} {tail:?} -> {steps:?}");
                     }
                     if prefix.len() > 1 && steps.iter().any(|evs| is_fresh_key(evs)) {
                         assert!(exc.is_some(), "cond2: {prefix:?} {state} {tail:?} -> {steps:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    enum RefStep {
+        Pending,
+        Discard,
+        Done(Option<KeyCode>),
+    }
+
+    // Mirror of crossterm 0.29 parse_csi / parse_event for CSI & SS3 parity.
+    fn ref_crossterm_parse_csi(buf: &[u8]) -> RefStep {
+        if buf.len() == 2 {
+            return RefStep::Pending;
+        }
+        match buf[2] {
+            b'[' if buf.len() == 3 => RefStep::Pending,
+            b'[' => if matches!(buf[3], b'A'..=b'E') { RefStep::Done(None) } else { RefStep::Discard },
+            b'A'..=b'D' | b'H' | b'F' | b'Z' | b'I' | b'O' | b'P' | b'Q' | b'S' => RefStep::Done(None),
+            b'M' => if buf.len() < 6 { RefStep::Pending } else { RefStep::Done(None) },
+            b'<' => if matches!(*buf.last().unwrap(), b'm' | b'M') { RefStep::Done(None) } else { RefStep::Pending },
+            b';' => if (64..=126).contains(buf.last().unwrap()) { RefStep::Done(None) } else { RefStep::Pending },
+            b'?' => if matches!(*buf.last().unwrap(), b'u' | b'c') { RefStep::Done(None) } else { RefStep::Pending },
+            b'0'..=b'9' => {
+                if buf.len() == 3 || !(64..=126).contains(buf.last().unwrap()) {
+                    return RefStep::Pending;
+                }
+                if buf.starts_with(b"\x1b[200~") {
+                    return if buf.ends_with(b"\x1b[201~") { RefStep::Done(None) } else { RefStep::Pending };
+                }
+                let Ok(body) = std::str::from_utf8(&buf[2..buf.len() - 1]) else {
+                    return RefStep::Discard;
+                };
+                if matches!(*buf.last().unwrap(), b'R' | b'~' | b'u' | b'M')
+                    && body.bytes().all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+                {
+                    RefStep::Done(None)
+                } else {
+                    RefStep::Discard
+                }
+            }
+            _ => RefStep::Discard,
+        }
+    }
+
+    fn ref_crossterm_parse(buf: &[u8], more: bool) -> RefStep {
+        match buf[0] {
+            0x1b if buf.len() == 1 => if more { RefStep::Pending } else { RefStep::Done(None) },
+            0x1b => match buf[1] {
+                b'O' if buf.len() == 2 => RefStep::Pending,
+                b'O' => if matches!(buf[2], b'A'..=b'D' | b'H' | b'F' | b'P'..=b'S') { RefStep::Done(None) } else { RefStep::Discard },
+                b'[' => ref_crossterm_parse_csi(buf),
+                0x1b => RefStep::Done(None),
+                _ => match ref_crossterm_parse(&buf[1..], more) {
+                    RefStep::Pending => RefStep::Pending,
+                    RefStep::Discard => RefStep::Discard,
+                    RefStep::Done(_) => RefStep::Done(None),
+                },
+            },
+            b'\r' => RefStep::Done(Some(KeyCode::Enter)),
+            b'\t' | 0x7f | 0x00..=0x1f => RefStep::Done(None),
+            _ => match std::str::from_utf8(buf) {
+                Ok(s) => RefStep::Done(s.chars().next().filter(char::is_ascii_digit).map(KeyCode::Char)),
+                Err(err) if err.error_len().is_none() => RefStep::Pending,
+                Err(_) => RefStep::Discard,
+            },
+        }
+    }
+
+    fn ref_crossterm_approval_keys(chunks: &[&[u8]]) -> Vec<KeyCode> {
+        let mut buf = Vec::new();
+        let mut keys = Vec::new();
+        for chunk in chunks {
+            for (idx, &byte) in chunk.iter().enumerate() {
+                buf.push(byte);
+                match ref_crossterm_parse(&buf, idx + 1 < chunk.len()) {
+                    RefStep::Done(code) => {
+                        keys.extend(code);
+                        buf.clear();
+                    }
+                    RefStep::Pending => {}
+                    RefStep::Discard => buf.clear(),
+                }
+            }
+        }
+        keys
+    }
+
+    fn is_subsequence(needle: &[KeyCode], hay: &[KeyCode]) -> bool {
+        let mut i = 0;
+        for h in hay {
+            if i < needle.len() && needle[i] == *h {
+                i += 1;
+            }
+        }
+        i == needle.len()
+    }
+
+    #[test]
+    fn csi_and_ss3_never_emit_fresh_approval_keys_that_crossterm_drops() {
+        let mut splits: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for seq in [
+            b"\x1b[12;34R".as_slice(),
+            b"\x1b[49;1:3u",
+            b"\x1b[200~",
+            b"\x1b[?1u",
+            b"\x1b[;2A",
+            b"\x1b[<0;1;1M",
+            b"\x1bO",
+            b"\x1b[[",
+        ] {
+            let max = if seq == b"\x1bO" || seq == b"\x1b[[" { seq.len() } else { seq.len() - 1 };
+            for i in 1..=max {
+                let pair = (seq[..i].to_vec(), seq[i..].to_vec());
+                if !splits.contains(&pair) {
+                    splits.push(pair);
+                }
+            }
+        }
+        let inputs: &[&[u8]] = &[
+            b"1", b"2", b"3", b"\r", b"1\r", b"2\r", b"3\r",
+            "한".as_bytes(), "1한".as_bytes(), b"\t", b"\x7f", b"\x01", b"\x1b",
+        ];
+        for (prefix, rem) in &splits {
+            for state in ["raw", "stop", "esc_expired"] {
+                if state == "esc_expired" && prefix.len() < 2 {
+                    continue;
+                }
+                for &user in inputs {
+                    for use_rem in [false, true] {
+                        if use_rem && rem.is_empty() {
+                            continue;
+                        }
+                        for second_cr in [false, true] {
+                            let mut chunks: Vec<&[u8]> = if state == "esc_expired" {
+                                vec![b"\x1b", &prefix[1..]]
+                            } else {
+                                vec![prefix.as_slice()]
+                            };
+                            chunks.extend(user.chunks(1));
+                            if use_rem {
+                                chunks.extend(rem.chunks(1));
+                            }
+                            if second_cr {
+                                chunks.push(b"\r");
+                            }
+                            let ref_keys = ref_crossterm_approval_keys(&chunks);
+                            let mut dec = Decoder::default();
+                            let mut cand_keys = Vec::new();
+                            let mut push = |e: InputEvent| {
+                                if !e.ambiguous {
+                                    if let Event::Key(k) = e.event {
+                                        if k.modifiers == KeyModifiers::NONE
+                                            && k.kind == KeyEventKind::Press
+                                            && (k.code == KeyCode::Enter || matches!(k.code, KeyCode::Char('0'..='9')))
+                                        {
+                                            cand_keys.push(k.code);
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            };
+                            for (idx, chunk) in chunks.iter().enumerate() {
+                                dec.feed(chunk, false, &mut push).unwrap();
+                                if state == "esc_expired" && idx == 0 {
+                                    let _ = dec.expire(dec.deadline().unwrap());
+                                } else if state == "stop" && idx == 0 {
+                                    dec.stop();
+                                }
+                            }
+                            assert!(
+                                is_subsequence(&cand_keys, &ref_keys),
+                                "{prefix:?} {state} {user:?} rem={use_rem} cr2={second_cr}: cand={cand_keys:?} ref={ref_keys:?}",
+                            );
+                        }
                     }
                 }
             }
@@ -1145,7 +1395,7 @@ mod tests {
             decoder.feed(key.as_bytes(), false, &mut publish).unwrap();
             let expected = decode_split(key.as_bytes(), 0);
             assert_eq!(events.iter().map(|e| e.event.clone()).collect::<Vec<_>>(), expected, "{key:?}");
-            assert_eq!(events.iter().any(|e| e.ambiguous), key == "\r", "{key:?}");
+            assert_eq!(events.iter().any(|e| e.ambiguous), matches!(key, "\r" | "한"), "{key:?}");
             assert_eq!(decoder.palette, Some(Vec::new()));
             assert!(decoder.at_boundary());
         }

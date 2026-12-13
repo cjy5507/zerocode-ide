@@ -236,11 +236,10 @@ fn apply_trust_input(
             }
             TrustKey::Leave => TrustKey::Leave,
             TrustKey::Interrupt => TrustKey::Interrupt,
-            TrustKey::Answer(_) => {
+            TrustKey::Answer(_) | TrustKey::Move(_) | TrustKey::Nothing => {
                 *enter_confirmable = false;
                 TrustKey::Nothing
             }
-            TrustKey::Move(_) | TrustKey::Nothing => TrustKey::Nothing,
         };
     }
     match trust_choice_key(selected, key) {
@@ -479,6 +478,20 @@ mod tests {
         assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyCode::Down.into(), false), TrustKey::Move(2));
         assert!(enter_confirmable);
         assert_eq!(apply_trust_input(2, &mut enter_confirmable, KeyCode::Enter.into(), false), TrustKey::Answer(2));
+        // Non-Enter ambiguous keys (e.g. Tab/Backspace/Korean aborting a colour
+        // prefix that swallowed a denial digit) also clear Enter confirmation.
+        for key in [
+            KeyCode::Tab.into(),
+            KeyCode::Backspace.into(),
+            KeyCode::Char('한').into(),
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            KeyCode::Left.into(),
+        ] {
+            let mut non_cr_confirmable = true;
+            assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut non_cr_confirmable, key, true), TrustKey::Nothing, "{key:?}");
+            assert!(!non_cr_confirmable, "{key:?}");
+            assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut non_cr_confirmable, KeyCode::Enter.into(), false), TrustKey::Nothing, "{key:?}");
+        }
         // Fresh digits always work immediately without an extra press.
         let mut fresh_confirmable = true;
         assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut fresh_confirmable, KeyCode::Char('1').into(), false), TrustKey::Answer(0));

@@ -5130,9 +5130,7 @@ impl Ui {
                     }
                 }
             }
-            if matches!(key.code, KeyCode::Enter | KeyCode::Char('0'..='9')) {
-                dialog.selected = None;
-            }
+            dialog.selected = None;
             return;
         }
         let mut confirm = false;
@@ -16881,11 +16879,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn interrupted_cursor_and_enter_do_not_approve_the_next_tool() {
-        check_stopped_reply(b"\x1b", b"[1\r");
-        check_stopped_reply(b"\x1b[", b"1\r");
-        check_stopped_reply(b"\x1b[4", b"1\r");
-        check_stopped_reply(b"\x1b[4", "1한".as_bytes());
-        check_stopped_reply(b"\x1b[4;", b"1\r");
+        check_stopped_reply(b"\x1b", b"[1\r\r;1R");
+        check_stopped_reply(b"\x1b[", b"2\r\r;1R");
+        check_stopped_reply(b"\x1b[", b"1\r\r;1R");
+        check_stopped_reply(b"\x1b[4", b"1\r\r;1R");
+        check_stopped_reply(b"\x1b[4", "1한;1R".as_bytes());
+        check_stopped_reply(b"\x1b[4;", b"1\r\r;1R");
     }
 
     #[cfg(unix)]
@@ -16898,13 +16897,10 @@ mod tests {
         let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_csi_trunc", "bash");
         arrive(&mut ui, prompt);
         let mut tty = crate::tui::input::TestTerminal::default();
-        dispatch_terminal(&mut ui, tty.read(b"\x1b[1"));
-        dispatch_terminal(&mut ui, tty.read(b"2"));
-        dispatch_terminal(&mut ui, tty.read(b"\r"));
-        assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
-        // A following Enter cannot confirm the cleared default either.
-        dispatch_terminal(&mut ui, tty.read(b"\r"));
-        assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
+        for chunk in [b"\x1b[1".as_slice(), b"2", b"\r", b"\r", b";1R"] {
+            dispatch_terminal(&mut ui, tty.read(chunk));
+            assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{chunk:?}");
+        }
         dispatch_terminal(&mut ui, tty.read(b"2"));
         assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
     }
@@ -16960,13 +16956,11 @@ mod tests {
             let mut ui = marks_turn();
             let (block, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_fresh", "bash");
             arrive(&mut ui, block);
-            let mut chunks = tail.chunks(width).peekable();
-            while let Some(bytes) = chunks.next() {
+            for bytes in tail.chunks(width) {
                 dispatch_terminal(&mut ui, tty.read(bytes));
-                if chunks.peek().is_some() {
-                    assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{width}");
-                }
+                assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{width}");
             }
+            dispatch_terminal(&mut ui, tty.read(b"2"));
             assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny), "{width}");
         }
     }
@@ -17002,11 +16996,55 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn truncated_colour_aborted_by_non_enter_clears_default_before_enter() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for prefix in [b"\x1b]11;".as_slice(), b"\x1b]11;rgb:0"] {
+            for abort in [b"\t".as_slice(), b"\x7f", b"\x01", "한".as_bytes(), b"\x1b[D"] {
+                for expire in [false, true] {
+                    let mut ui = marks_turn();
+                    let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_osc_noncr", "bash");
+                    arrive(&mut ui, prompt);
+                    let mut tty = crate::tui::input::TestTerminal::default();
+                    if expire {
+                        dispatch_terminal(&mut ui, tty.read(prefix));
+                        dispatch_terminal(&mut ui, tty.at_deadline(0));
+                        dispatch_terminal(&mut ui, tty.read(b"2"));
+                        dispatch_terminal(&mut ui, tty.read(abort));
+                        dispatch_terminal(&mut ui, tty.read(b"\r"));
+                    } else {
+                        let mut combined = prefix.to_vec();
+                        combined.push(b'2');
+                        combined.extend_from_slice(abort);
+                        combined.push(b'\r');
+                        dispatch_terminal(&mut ui, tty.read(&combined));
+                    }
+                    if !expire {
+                        assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{prefix:?} {abort:?}");
+                        dispatch_terminal(&mut ui, tty.read(b"2"));
+                        assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny), "{prefix:?} {abort:?}");
+                    } else {
+                        // Either the recovered `2` already denied, or default was cleared and fresh `2` denies.
+                        let got = decision.try_recv();
+                        assert!(matches!(got, Ok(PermissionDecision::Deny) | Err(TryRecvError::Empty)), "{got:?}");
+                        if got.is_err() {
+                            dispatch_terminal(&mut ui, tty.read(b"2"));
+                            assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn fragment_interrupted_paste_opener_preserves_denial_and_explicit_cancel() {
         use runtime::message_stream::PermissionDecision;
         use tokio::sync::oneshot::error::TryRecvError;
 
-        for next in ["한", "\u{3}", "\u{1b}"] {
+        for next in ["\u{3}", "\u{1b}"] {
             let mut tty = crate::tui::input::TestTerminal::default();
             let mut ui = marks_turn();
             assert!(tty.read(b"\x1b[").is_empty());
@@ -17021,6 +17059,19 @@ mod tests {
             dispatch_terminal(&mut ui, tty.at_deadline(0));
             assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny), "{next:?}");
         }
+
+        // Non-ASCII bytes stay inside the unfinished CSI until its final byte,
+        // matching 1.1.211 so a late `;1R` remainder cannot leak approval digits.
+        let mut tty = crate::tui::input::TestTerminal::default();
+        let mut ui = marks_turn();
+        assert!(tty.read(b"\x1b[").is_empty());
+        tty.stop();
+        let (block, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_cut_han", "bash");
+        arrive(&mut ui, block);
+        dispatch_terminal(&mut ui, tty.read("2한;1R".as_bytes()));
+        assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
+        dispatch_terminal(&mut ui, tty.read(b"2"));
+        assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
     }
 
     #[cfg(unix)]

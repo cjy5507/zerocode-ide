@@ -986,15 +986,15 @@ mod tests {
         let pty = open_pty();
         let mut master = std::fs::File::from(pty.master);
         let mut decoder = unix::Decoder::default();
-        decoder.feed(b"\x1b[", false, &mut |_| panic!("early key")).unwrap();
-        decoder.stop();
+        decoder.feed(b"\x1b]11;rgb:11", false, &mut |_| panic!("early key")).unwrap();
+        assert_eq!(decoder.expire(decoder.deadline().unwrap()), None);
         decoder.feed(b"2", false, &mut |_| panic!("ambiguous digit")).unwrap();
         let publication = Mutex::new(Source::Terminal(decoder));
         let (sender, mut events) = mpsc::channel::<io::Result<InputEvent>>(1);
-        master.write_all("\r한".as_bytes()).unwrap();
+        master.write_all("한3".as_bytes()).unwrap();
         wait_for_bytes(&pty.slave, 4);
         let receive = async {
-            for key in [KeyCode::Char('2'), KeyCode::Enter, KeyCode::Char('한')] {
+            for key in [KeyCode::Char('2'), KeyCode::Char('한'), KeyCode::Char('3')] {
                 assert_eq!(events.recv().await.unwrap().unwrap().event, Event::Key(key.into()));
             }
             events.close();
@@ -1021,7 +1021,6 @@ mod tests {
             ("\x1b]11;rgb:0000/0000/abc", "13\x07", true, KeyCode::Char('1')),
             ("\x1b]11;", "3\r", false, KeyCode::Enter),
             ("\x1b]11;", "3\r", true, KeyCode::Enter),
-            ("\x1b[1", "3\r", false, KeyCode::Enter),
         ] {
             let pty = open_pty();
             let mut input = TrustInput::default();
@@ -1041,6 +1040,25 @@ mod tests {
             let answer = input.read_trust_event(pty.slave.as_fd()).unwrap();
             assert_eq!(answer, InputEvent::ambiguous(Event::Key(expected.into())), "{prefix:?} {tail:?} {expire}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_prompt_discards_interrupted_csi_and_remainder_without_widening() {
+        let pty = open_pty();
+        let mut input = TrustInput::default();
+        let mut master = std::fs::File::from(pty.master);
+        let payload = b"\x1b[13\r\r;1R\x03";
+        master.write_all(payload).unwrap();
+        wait_for_bytes(&pty.slave, payload.len());
+        let answer = input.read_trust_event(pty.slave.as_fd()).unwrap();
+        assert_eq!(
+            answer,
+            InputEvent::fresh(Event::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                crossterm::event::KeyModifiers::CONTROL,
+            ))),
+        );
     }
 
     #[cfg(unix)]
