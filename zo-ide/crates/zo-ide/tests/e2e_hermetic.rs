@@ -15454,7 +15454,7 @@ async fn e2e_plain_closing_tty_unterminated_o_double_ctrl_d_denies_without_runni
     run.send(b"Run bash without Enter\r")
         .expect("send initial prompt");
     let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
-    let choices = run.wait_for_after("(Enter = deny)", parked, TEST_TIMEOUT);
+    let choices = run.wait_for_after("[o] Allow once  [n] Deny", parked, TEST_TIMEOUT);
 
     run.send(b"o").expect("send unterminated o");
     let _echoed = run.wait_for_after("o", choices, TEST_TIMEOUT);
@@ -15578,7 +15578,7 @@ async fn e2e_plain_closing_tty_enter_confirmed_answer_before_eof_succeeds_and_pi
     run.send(b"Run bash with Enter\r")
         .expect("send initial prompt");
     let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
-    let _choices = run.wait_for_after("(Enter = deny)", parked, TEST_TIMEOUT);
+    let _choices = run.wait_for_after("[o] Allow once  [n] Deny", parked, TEST_TIMEOUT);
     run.send(b"o\r").expect("send Enter-confirmed allow once");
     run.send(&[0x04]).expect("send trailing TTY EOF");
     let code = run.exit_code(TEST_TIMEOUT);
