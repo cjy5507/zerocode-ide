@@ -16203,6 +16203,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn d10_tui_stop_counts_decoded_keys_before_the_source_wakes_the_reader() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use std::task::Poll;
+        use std::time::Duration;
+
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use futures_util::StreamExt as _;
+        use runtime::message_stream::PermissionDecision;
+
+        let check = async {
+            for count in [0, 255, 256] {
+                for key in [KeyEvent::from(KeyCode::Enter), KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)] {
+                    let (mut ui, live) = workspace_write_ui_with_cell();
+                    let mut control = ClosingTurnControl::default();
+                    let mut state = super::TurnPriorityState::default();
+                    apply_turn_chars(&mut ui, "/rename draft", &mut control, None, &mut state);
+                    let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_decoded", "bash");
+                    ui.block(prompt);
+                    let decoded = Arc::new(Mutex::new(VecDeque::from(vec![Event::Resize(100, 32); count])));
+                    let wake = Arc::new(futures_util::task::AtomicWaker::new());
+                    let source = futures_util::stream::poll_fn({
+                        let keys = Arc::clone(&decoded);
+                        let waker = Arc::clone(&wake);
+                        move |cx| {
+                            waker.register(cx.waker());
+                            keys.lock().unwrap().pop_front().map_or(Poll::Pending, |event| Poll::Ready(Some(Ok(event))))
+                        }
+                    });
+                    let mut stream = super::PeekableEvents::new(super::TerminalInbox::from_stream(source));
+                    tokio::task::yield_now().await;
+                    while stream.inner.queued() != count {
+                        tokio::task::yield_now().await;
+                    }
+                    // The decoder has a complete batch but has not signalled readiness yet.
+                    decoded.lock().unwrap().extend([Event::Resize(101, 33), Event::Key(key)]);
+                    assert!(super::apply_turn_ide_command(
+                        super::Command::CancelTurn { turn_id: None }, &mut stream, &mut ui, &mut control, None, &mut state,
+                    ));
+                    assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+                    finish_turn_for_test(&mut ui, None);
+                    decoded.lock().unwrap().push_back(Event::Key(key));
+                    wake.wake();
+                    for n in 0..=count {
+                        let event = stream.next().await.unwrap().unwrap();
+                        assert_eq!(event, if n == count { Event::Resize(101, 33) } else { Event::Resize(100, 32) });
+                        assert!(matches!(ui.idle_event(&event), super::KeyOutcome::Nothing));
+                    }
+                    let stale = stream.next().await.unwrap().unwrap();
+                    assert_eq!(stale, Event::Key(key));
+                    assert!(matches!(ui.idle_event(&stale), super::KeyOutcome::Nothing), "{count} {key:?}");
+                    assert_eq!(ui.composer.text(), "/rename draft");
+                    assert_eq!(*live.lock().unwrap(), Some(super::PermissionMode::WorkspaceWrite));
+                    let fresh = stream.next().await.unwrap().unwrap();
+                    assert_eq!(fresh, Event::Key(key));
+                    let outcome = ui.idle_event(&fresh);
+                    if key.code == KeyCode::Enter {
+                        assert!(matches!(outcome, super::KeyOutcome::Submitted(sub) if sub.text == "/rename draft"));
+                    } else {
+                        assert!(matches!(outcome, super::KeyOutcome::Permission(super::PermissionMode::DangerFullAccess)));
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), check).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn d10_tui_hangup_while_waiting_for_publication_vetoes_selected_approval() {
+        use std::os::fd::AsFd as _;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use futures_util::StreamExt as _;
+        use runtime::message_stream::PermissionDecision;
+
+        let pty = crate::tui::test_pty::open_pty(None).unwrap();
+        let mut ui = marks_turn();
+        let mut control = ClosingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+        let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_lock", "bash");
+        ui.block(prompt);
+        let (started, reading) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let key = Event::Key(KeyEvent::from(KeyCode::Char('1')));
+        let source = futures_util::stream::iter((0..=256).map(move |index| {
+            if index == 256 {
+                started.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(if index == 0 { key.clone() } else { Event::Resize(104, 32) })
+        })).chain(futures_util::stream::pending());
+        let mut events = super::PeekableEvents::new(super::TerminalInbox::on_test_pty(
+            source, pty.slave.as_fd().try_clone_to_owned().unwrap(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while events.inner.queued() != 256 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let selected = events.next().await;
+        assert!(matches!(selected, Some(Ok(Event::Key(_)))));
+        reading.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (before_lock, wait) = mpsc::channel();
+        events.inner.before_publication_check = Some(Box::new(move || before_lock.send(()).unwrap()));
+        let close = std::thread::spawn(move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(pty.master);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !crate::tui::tty::hung_up_on(pty.slave.as_fd()) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            release.send(()).unwrap();
+        });
+        let event = super::TurnPriorityEvent::<()>::TerminalEvent(selected);
+        let _ = super::apply_turn_priority_event(event, &mut events, &mut ui, &mut control, None, &mut state);
+        close.join().unwrap();
+        assert_eq!(events.inner.queued(), 256);
+        assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+        assert!(state.input_lost);
+        assert_eq!(control.cancels.get(), 1);
+    }
+
+    #[tokio::test]
     async fn d8_tui_inbox_only_consumes_confirmations_received_before_stop() {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
         use futures_util::StreamExt as _;

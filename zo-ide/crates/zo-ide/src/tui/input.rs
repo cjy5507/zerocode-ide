@@ -203,6 +203,8 @@ pub(super) struct TerminalInbox {
     ended: Arc<Mutex<bool>>,
     #[cfg(unix)]
     terminal: Option<Arc<OwnedFd>>,
+    #[cfg(all(test, unix))]
+    pub(super) before_publication_check: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl TerminalInbox {
@@ -256,6 +258,8 @@ impl TerminalInbox {
             ended,
             #[cfg(unix)]
             terminal,
+            #[cfg(all(test, unix))]
+            before_publication_check: None,
         }
     }
 
@@ -277,6 +281,10 @@ impl TerminalInbox {
         #[cfg(unix)]
         if self.terminal.as_ref().is_some_and(|fd| super::tty::hung_up_on(fd.as_fd())) {
             return true;
+        }
+        #[cfg(all(test, unix))]
+        if let Some(before_lock) = &self.before_publication_check {
+            before_lock();
         }
         self.events.is_closed() || *self.ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
