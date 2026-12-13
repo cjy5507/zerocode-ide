@@ -1492,6 +1492,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn d6_completion_only_a_successful_teammate_keeps_unread_steers() {
+        use channel::wire::method;
+        use TurnOutcome::{Cancelled, Completed, Failed};
+
+        for (teammate, outcome, stop, keep) in [
+            (false, Completed, false, false),
+            (true, Cancelled, false, false),
+            (true, Failed, false, false),
+            (true, Completed, true, false),
+            (true, Completed, false, true),
+        ] {
+            let events = open_channel().await;
+            events.set_idle_steer(teammate);
+            let mut client = zerocode_harness::Client::connect(&events.local_addr().to_string(), None)
+                .await
+                .expect("connect to the session");
+            let turn = events.begin_turn();
+            let mut expected = Vec::new();
+            for text in ["first", "mail", "last"] {
+                let mut params = json!({"text": text, "turn_id": turn});
+                if text == "mail" {
+                    params["kind"] = json!("notice");
+                    expected.push(Command::Notice { text: text.into() });
+                } else if keep {
+                    expected.push(Command::Steer { text: text.into() });
+                }
+                let reply = client.call(method::STEER, params).await.unwrap();
+                assert_eq!(reply["turn_id"], turn);
+            }
+            if stop {
+                let reply = client.call(method::CANCEL_TURN, json!({"turn_id": turn})).await.unwrap();
+                assert_eq!(reply["cancelled"], true);
+            }
+            events.end_turn(turn, outcome, None);
+            let next = events.begin_turn();
+            assert_eq!(events.take_incoming(), expected, "{teammate} {outcome:?} {stop}");
+            events.end_turn(next, Completed, None);
+            assert!(events.take_incoming().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn a_turn_that_ends_takes_its_unanswered_prompts_with_it() {
         let events = open_channel().await;
         let turn = events.begin_turn();
