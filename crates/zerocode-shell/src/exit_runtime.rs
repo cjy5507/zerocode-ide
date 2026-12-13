@@ -584,7 +584,7 @@ pub(crate) fn cancel(close_id: Option<u64>) {
 
 fn cancel_request(state: &mut Exiting, close_id: Option<u64>) {
     let valid = match close_id {
-        Some(id) => current(state, id, Display::Web),
+        Some(id) => current(state, id, Display::Pending) || current(state, id, Display::Web),
         None => state.wait.is_some() || state.notice.is_some(),
     };
     if !valid || state.confirmed || state.road.is_some() {
@@ -1965,6 +1965,28 @@ mod tests {
         assert!(state.confirmed && state.quit == Some(ExitRoad::Terminate));
         assert!(door_said(&state, ExitRoad::Terminate).contains("person"));
         assert!(answer(&mut state, Asking::Close, Some(id)).is_err());
+    }
+
+    #[test]
+    fn cancelling_before_display_blocks_native_fallback_and_leaves_a_retry_to_its_own_answer() {
+        let mut state = Exiting {
+            quit: Some(ExitRoad::Terminate),
+            ..Exiting::default()
+        };
+        let id = asked(&mut state, UNREAD);
+        assert!(answer(&mut state, Asking::Close, Some(id)).is_err());
+        cancel_request(&mut state, Some(id));
+        assert!(!claim(&mut state, id, Display::Native));
+        assert!(state.question.is_none() && state.quit.is_none() && !state.confirmed);
+
+        let retry = asked(&mut state, UNREAD);
+        assert_ne!(retry, id);
+        cancel_request(&mut state, Some(id));
+        assert!(!claim(&mut state, id, Display::Web));
+        assert!(answer(&mut state, Asking::Close, Some(id)).is_err());
+        assert!(current(&state, retry, Display::Pending));
+        assert!(claim(&mut state, retry, Display::Web));
+        answer(&mut state, Asking::Close, Some(retry)).unwrap();
     }
 
     #[test]

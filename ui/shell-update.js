@@ -287,16 +287,22 @@ async function askLeaving(census, lead, started = "none") {
     const by = handSaid();
     if (road === "close") {
       if (closePrompt?.spec !== spec) return;
-      const shown = closePrompt.shown;
+      // Escape can precede the first frame or its acknowledgment. Only
+      // approval needs to wait, and the question can be withdrawn meanwhile.
+      if (answer === null) {
+        closePrompt = null;
+        await invoke("leave_cancel", { closeId });
+        return;
+      }
+      const shown = await closePrompt.shown;
+      if (closePrompt?.spec !== spec) return;
       closePrompt = null;
-      if (!(await shown)) return;
+      if (shown !== true) return;
     }
     if (answer === true) {
       standExitWait(await invoke("leave_when_idle", { road, door, by, closeId }, { hand: flowHand(started) }));
     } else if (answer === false) {
       standExitNotice(await invoke("leave_now", { road, door, by, closeId }, { hand: flowHand(started) }));
-    } else if (road === "close") {
-      await invoke("leave_cancel", { closeId });
     }
   } catch (error) {
     if (road === "close") withdrawClose(closeId);
