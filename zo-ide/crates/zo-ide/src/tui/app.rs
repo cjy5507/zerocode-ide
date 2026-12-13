@@ -3557,7 +3557,6 @@ impl Ui {
                 KeyOutcome::Nothing
             }
             Event::Paste(text) => {
-                self.clear_cancelled_prompt_keys();
                 if self.parked.is_some() {
                     if self.parked_question().is_some()
                         && !self.composer.handle_paste_image_path(text)
@@ -5046,6 +5045,10 @@ impl Ui {
     /// 프롬프트가 파킹된 동안의 키. 권한은 번호 다이얼로그, 질문은
     /// [`Self::question_key`] 의 오버레이가 받는다.
     fn parked_key(&mut self, key: KeyEvent) {
+        self.parked_key_on(key, events::channel());
+    }
+
+    fn parked_key_on(&mut self, key: KeyEvent, ide: Option<&events::EventsChannel>) {
         if self.parked_question().is_some() {
             self.question_key(key);
             // Over, not moved on to another question of its call.
@@ -5078,15 +5081,17 @@ impl Ui {
             }
         }
         if confirm {
-            self.answer_dialog();
+            self.answer_dialog(ide);
             return;
         }
         if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c')) {
-            self.dismiss_parked();
+            self.dismiss_parked(ide);
         }
     }
 
-    fn answer_dialog(&mut self) {
+    fn answer_dialog(&mut self, ide: Option<&events::EventsChannel>) {
+        use futures_util::FutureExt as _;
+
         let chosen = match self.parked.as_ref().map(|parked| &parked.screen) {
             Some(ParkedScreen::Dialog(dialog)) => dialog.selected,
             Some(ParkedScreen::Question(_)) => Some(0),
@@ -5099,7 +5104,22 @@ impl Ui {
         let Some(parked) = self.parked.take() else {
             return;
         };
-        events::retire_prompt(parked.prompt_id, ResolvedBy::Pane);
+        // Read the registered answer only after consuming the confirming key.
+        // An IDE allow never overrides a pane denial. Keep the exact denial
+        // (including DenyAlways) and never wait for an answer from the IDE.
+        if let (PendingPrompt::Permission(_), Some(channel), Some(id)) =
+            (&parked.prompt, ide, parked.prompt_id)
+        {
+            if let Some(denial @ (PermissionDecision::Deny | PermissionDecision::DenyAlways)) =
+                channel.permission_decision(id).now_or_never().flatten()
+            {
+                retire_prompt_on(ide, parked.prompt_id, ResolvedBy::Ide);
+                let _ = events::resolve_pending(parked.prompt, &events::Answer::Permission(denial));
+                self.note(SystemLevel::Info, "answered in the IDE");
+                return;
+            }
+        }
+        retire_prompt_on(ide, parked.prompt_id, ResolvedBy::Pane);
         let label = match &parked.screen {
             ParkedScreen::Dialog(dialog) => dialog.options.get(selected).cloned().unwrap_or_default(),
             ParkedScreen::Question(_) => String::new(),
@@ -5465,7 +5485,7 @@ impl Ui {
             self.composer.clear();
             self.composer.insert_str(&kept);
         }
-        self.dismiss_parked();
+        self.dismiss_parked(events::channel());
     }
 
     /// Send a question's answers and, when they end the call, leave its rows
@@ -5505,11 +5525,11 @@ impl Ui {
         }
     }
 
-    fn dismiss_parked(&mut self) {
+    fn dismiss_parked(&mut self, ide: Option<&events::EventsChannel>) {
         let Some(parked) = self.parked.take() else {
             return;
         };
-        events::retire_prompt(parked.prompt_id, ResolvedBy::Dismissed);
+        retire_prompt_on(ide, parked.prompt_id, ResolvedBy::Dismissed);
         // 끊긴 질문도 스크롤백에 흔적을 남긴다 — codex 의
         // `RequestUserInputResultCell { interrupted: true }` 자리다.
         let rows = match (&parked.prompt, &parked.screen) {
@@ -5662,7 +5682,13 @@ impl Ui {
     ///
     /// 취소와 스티어는 화면이 아니라 배선이라 [`TurnScaffold`] 가 든다 — 여기서는
     /// 어떤 키가 그것을 부르는지만 정한다.
-    fn turn_event(&mut self, event: &Event, turn: &impl TurnControl, exit_after: &mut bool) -> bool {
+    fn turn_event(
+        &mut self,
+        event: &Event,
+        turn: &impl TurnControl,
+        exit_after: &mut bool,
+        ide: Option<&events::EventsChannel>,
+    ) -> bool {
         let closing = *exit_after || self.exit.is_some();
         match event {
             Event::Resize(cols, rows) => {
@@ -5671,7 +5697,6 @@ impl Ui {
             }
             Event::Paste(_) if closing => false,
             Event::Paste(text) => {
-                self.clear_cancelled_prompt_keys();
                 if self.parked.is_some() {
                     if self.parked_question().is_some()
                         && !self.composer.handle_paste_image_path(text)
@@ -5700,7 +5725,7 @@ impl Ui {
                         return true;
                     }
                     if self.is_turn_cancel_key(key) {
-                        self.dismiss_parked();
+                        self.dismiss_parked(ide);
                         self.turn_prompt_guard.mark_turn_cancelled();
                         turn.on_cancel_turn();
                         self.note(SystemLevel::Info, "interrupted");
@@ -5709,7 +5734,7 @@ impl Ui {
                     return false;
                 }
                 tools::KeyboardPresence::process().note_input();
-                let handled = self.turn_key(key, turn, exit_after);
+                let handled = self.turn_key(key, turn, exit_after, ide);
                 if self.exit.is_some() {
                     *exit_after = true;
                 }
@@ -5788,7 +5813,13 @@ impl Ui {
         self.shortcut_overlay_key(key, action)
     }
 
-    fn turn_key(&mut self, key: &KeyEvent, turn: &impl TurnControl, exit_after: &mut bool) -> bool {
+    fn turn_key(
+        &mut self,
+        key: &KeyEvent,
+        turn: &impl TurnControl,
+        exit_after: &mut bool,
+        ide: Option<&events::EventsChannel>,
+    ) -> bool {
         // Before anything reads this key: a palette reply that arrived
         // late is not the operator, and its leading ESC would otherwise
         // read as an interrupt.
@@ -5799,7 +5830,7 @@ impl Ui {
             return false;
         }
         if self.parked.is_some() {
-            self.parked_key(*key);
+            self.parked_key_on(*key, ide);
             return true;
         }
         if let Some(held) = self.moving_keys.as_mut() {
@@ -9175,6 +9206,9 @@ impl App {
             let waiting = ui.waiting_prompt();
             let ui_exiting = ui.exit.is_some();
             let ide = turn_scaffold.ide;
+            if turn_scaffold.cancelled() {
+                priority.steer_scope = SteerScope::Unscoped;
+            }
             tokio::select! {
                 biased;
                 event = poll_turn_priority_event(
@@ -9470,7 +9504,7 @@ impl App {
         let mut size_poll = tokio::time::interval(SIZE_POLL);
         size_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_draw = Instant::now();
-        let mut priority = TurnPriorityState::default();
+        let mut priority = TurnPriorityState::compacting();
         let joined = loop {
             let ui_exiting = ui.exit.is_some();
             let ide = scaffold.ide;
@@ -9487,8 +9521,7 @@ impl App {
                 ) => {
                     let closing = priority.is_closing(ui.exit.is_some());
                     match event {
-                        // Queue steers received during compaction so they run on the
-                        // next turn instead of being dropped after `receipt: consumed`.
+                        // Only unnumbered steers can reach the follow-up queue.
                         TurnPriorityEvent::IdeCommand(Command::Steer { text }) => {
                             if !closing {
                                 ui.pending_input.push_queued(Submission {
@@ -9686,10 +9719,6 @@ impl Ui {
         self.turn_prompt_guard.consume_cancelled_prompt_key(key)
     }
 
-    fn clear_cancelled_prompt_keys(&mut self) {
-        self.turn_prompt_guard.clear_cancelled_prompt_key();
-    }
-
     fn dismiss_incoming_prompt(
         &mut self,
         block: RenderBlock,
@@ -9790,11 +9819,30 @@ impl CancelledPromptKeys {
         Self { max_digit }
     }
 
-    fn matches(self, key: KeyEvent) -> bool {
-        if key.kind == KeyEventKind::Release {
-            return false;
+    fn record(&mut self, event: &Event, matched: &ReadyPromptKeys) {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Release => {}
+            Event::Key(key) if self.matches(*key) => {
+                matched.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(*key);
+            }
+            // A digit after ordinary text or a paste belongs to that text.
+            // Neither makes a still-queued Enter or Shift+Tab a fresh key.
+            Event::Key(KeyEvent { code: KeyCode::Char(_), .. }) | Event::Paste(_) => {
+                self.max_digit = 0;
+            }
+            _ => {}
         }
-        if keymap::match_shortcut(&key, true, false) == Some(Action::CyclePermissions) {
+    }
+
+    fn matches(self, key: KeyEvent) -> bool {
+        // Navigation belongs to the dismissed dialog too. In particular Tab
+        // would queue the restored draft, and Shift+Tab would change permissions.
+        if matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+                | KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown
+                | KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter
+        ) {
             return true;
         }
         let modifiers = KeyModifiers::CONTROL
@@ -9806,7 +9854,6 @@ impl CancelledPromptKeys {
             return false;
         }
         match key.code {
-            KeyCode::Enter => true,
             KeyCode::Char(ch) if self.max_digit > 0 => ch
                 .to_digit(10)
                 .and_then(|digit| usize::try_from(digit).ok())
@@ -9816,10 +9863,12 @@ impl CancelledPromptKeys {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+type ReadyPromptKeys = Arc<Mutex<VecDeque<KeyEvent>>>;
+
+#[derive(Default)]
 struct TurnPromptGuard {
     turn_cancelled: bool,
-    cancelled_prompt_keys: VecDeque<KeyEvent>,
+    cancelled_prompt_keys: Option<ReadyPromptKeys>,
 }
 
 impl TurnPromptGuard {
@@ -9835,27 +9884,27 @@ impl TurnPromptGuard {
         self.turn_cancelled = false;
     }
 
-    fn arm_cancelled_prompt_keys(&mut self, keys: VecDeque<KeyEvent>) {
-        self.cancelled_prompt_keys = keys;
-    }
-
     fn consume_cancelled_prompt_key(&mut self, key: KeyEvent) -> bool {
-        if self.cancelled_prompt_keys.front().copied() == Some(key) {
-            self.cancelled_prompt_keys.pop_front();
-            true
-        } else {
-            self.cancelled_prompt_keys.clear();
-            false
+        let Some(keys) = &self.cancelled_prompt_keys else {
+            return false;
+        };
+        let mut pending = keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matched = pending.front() == Some(&key);
+        if matched {
+            pending.pop_front();
         }
-    }
-
-    fn clear_cancelled_prompt_key(&mut self) {
-        self.cancelled_prompt_keys.clear();
+        // Only the input stream can append more keys, and it drops its
+        // reference at the first Pending, EOF or error.
+        if pending.is_empty() && Arc::strong_count(keys) == 1 {
+            drop(pending);
+            self.cancelled_prompt_keys = None;
+        }
+        matched
     }
 
     fn reset(&mut self) {
         self.turn_cancelled = false;
-        self.cancelled_prompt_keys.clear();
+        self.cancelled_prompt_keys = None;
     }
 }
 
@@ -9874,6 +9923,7 @@ struct PeekableEvents<S> {
     inner: S,
     peeked: VecDeque<PeekedEvent>,
     inner_ended: bool,
+    prompt_scan: Option<(CancelledPromptKeys, ReadyPromptKeys)>,
 }
 
 impl<S> PeekableEvents<S> {
@@ -9882,6 +9932,7 @@ impl<S> PeekableEvents<S> {
             inner,
             peeked: VecDeque::new(),
             inner_ended: false,
+            prompt_scan: None,
         }
     }
 }
@@ -9895,45 +9946,50 @@ where
             return false;
         }
         let Some(polled) = futures_util::future::FutureExt::now_or_never(self.inner.next()) else {
+            // The first Pending separates ready input from fresh typing.
+            self.prompt_scan = None;
             return false;
         };
         match polled {
             None => {
                 self.inner_ended = true;
+                self.prompt_scan = None;
                 self.peeked.push_back(PeekedEvent::Eof);
             }
             Some(Err(err)) => {
                 self.inner_ended = true;
+                self.prompt_scan = None;
                 self.peeked.push_back(PeekedEvent::Item(Err(err)));
             }
             Some(Ok(event)) => {
+                if let Some((keys, matched)) = &mut self.prompt_scan {
+                    if Arc::strong_count(matched) == 1 {
+                        // A new prompt has replaced the previous guard.
+                        self.prompt_scan = None;
+                    } else {
+                        keys.record(&event, matched);
+                    }
+                }
                 self.peeked.push_back(PeekedEvent::Item(Ok(event)));
             }
         }
         true
     }
 
-    fn peek_cancelled_prompt_keys(&mut self, keys: CancelledPromptKeys) -> VecDeque<KeyEvent> {
-        let mut matched = VecDeque::new();
-        let mut index = 0usize;
-        while index < MAX_READY_EVENT_PEEK {
-            if index == self.peeked.len() && !self.poll_one_ready() {
+    fn peek_cancelled_prompt_keys(&mut self, mut keys: CancelledPromptKeys) -> ReadyPromptKeys {
+        let matched = ReadyPromptKeys::default();
+        self.prompt_scan = None;
+        for item in &self.peeked {
+            let PeekedEvent::Item(Ok(event)) = item else {
+                return matched;
+            };
+            keys.record(event, &matched);
+        }
+        self.prompt_scan = Some((keys, Arc::clone(&matched)));
+        // Probe one item past a full batch to detect Pending at the boundary.
+        while self.prompt_scan.is_some() && self.peeked.len() <= MAX_READY_EVENT_PEEK {
+            if !self.poll_one_ready() {
                 break;
-            }
-            match &self.peeked[index] {
-                PeekedEvent::Item(Ok(event))
-                    if matches!(
-                        event,
-                        Event::Resize(..) | Event::FocusGained | Event::FocusLost
-                    ) || matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release) =>
-                {
-                    index += 1;
-                }
-                PeekedEvent::Item(Ok(Event::Key(key))) if keys.matches(*key) => {
-                    matched.push_back(*key);
-                    index += 1;
-                }
-                PeekedEvent::Eof | PeekedEvent::Item(_) => break,
             }
         }
         matched
@@ -9978,6 +10034,11 @@ where
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
         if let Some(peeked) = this.peeked.pop_front() {
+            // A full buffer is not evidence of fresh input. Refill one slot
+            // per event until Pending ends the run of ready input.
+            if this.prompt_scan.is_some() {
+                this.poll_one_ready();
+            }
             return match peeked {
                 PeekedEvent::Item(item) => std::task::Poll::Ready(Some(item)),
                 PeekedEvent::Eof => std::task::Poll::Ready(None),
@@ -10073,8 +10134,16 @@ fn drain_pending_after_turn<C, W>(
     None
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum SteerScope {
+    #[default]
+    RunningTurn,
+    Unscoped,
+}
+
 #[derive(Default)]
 struct TurnPriorityState {
+    steer_scope: SteerScope,
     exit_after: bool,
     input_lost: bool,
     terminated: bool,
@@ -10082,6 +10151,10 @@ struct TurnPriorityState {
 }
 
 impl TurnPriorityState {
+    fn compacting() -> Self {
+        Self { steer_scope: SteerScope::Unscoped, ..Self::default() }
+    }
+
     fn is_hard_closing(&self) -> bool {
         self.terminated || self.input_lost || self.close_requested.is_some()
     }
@@ -10119,6 +10192,9 @@ where
 {
     let closing = state.is_closing(ui_exiting);
     let hard_closing = state.is_hard_closing();
+    // Dequeuing a named steer acknowledges delivery to this turn. Refuse it
+    // before dequeue when it would be discarded or run as a follow-up.
+    let unscoped = closing || state.steer_scope == SteerScope::Unscoped;
     tokio::select! {
         biased;
         result = turn => TurnPriorityEvent::TurnDone(Box::new(result)),
@@ -10127,7 +10203,8 @@ where
         // Keyboard input (`Esc`, steer typing) and IDE commands outrank
         // high-rate token deltas so rapid streaming never starves cancellation.
         event = events.next(), if !hard_closing => TurnPriorityEvent::TerminalEvent(event),
-        command = events::next_command(ide) => TurnPriorityEvent::IdeCommand(command),
+        command = events::next_unscoped_command(ide), if unscoped => TurnPriorityEvent::IdeCommand(command),
+        command = events::next_command(ide), if !unscoped => TurnPriorityEvent::IdeCommand(command),
         Some(answer) = events::wait_answer(ide, waiting), if !closing => TurnPriorityEvent::IdeAnswer(answer),
     }
 }
@@ -10163,10 +10240,7 @@ where
             // IDE 의 Stop — Esc 와 같은 길.
             let keys = ui.cancel_turn_prompts(ide);
             if let Some(keys) = keys.filter(|_| !closing) {
-                let matched = events.peek_cancelled_prompt_keys(keys);
-                if !matched.is_empty() {
-                    ui.turn_prompt_guard.arm_cancelled_prompt_keys(matched);
-                }
+                ui.turn_prompt_guard.cancelled_prompt_keys = Some(events.peek_cancelled_prompt_keys(keys));
             }
             turn.on_cancel_turn();
             true
@@ -10256,7 +10330,7 @@ where
             }
             Some(Ok(_)) if closing => {}
             Some(Ok(terminal_event)) => {
-                should_draw = ui.turn_event(&terminal_event, turn, &mut state.exit_after);
+                should_draw = ui.turn_event(&terminal_event, turn, &mut state.exit_after, ide);
             }
             Some(Err(_)) | None => {
                 state.input_lost = true;
@@ -10286,6 +10360,9 @@ where
             }
         }
         TurnPriorityEvent::IdeAnswer(_) => {}
+    }
+    if ui.turn_prompt_guard.is_turn_cancelled() {
+        state.steer_scope = SteerScope::Unscoped;
     }
     TurnPriorityOutcome::Continue { should_draw }
 }
@@ -13807,10 +13884,10 @@ mod tests {
 
         for ch in line.chars() {
             let event = Event::Key(KeyEvent::from(KeyCode::Char(ch)));
-            let _ = ui.turn_event(&event, &NoopTurnControl, exit_after);
+            let _ = ui.turn_event(&event, &NoopTurnControl, exit_after, None);
         }
         let enter = Event::Key(KeyEvent::from(KeyCode::Enter));
-        let _ = ui.turn_event(&enter, &NoopTurnControl, exit_after);
+        let _ = ui.turn_event(&enter, &NoopTurnControl, exit_after, None);
     }
 
     fn freeform_question_prompt(
@@ -14966,8 +15043,8 @@ mod tests {
             ],
             &mut control, Some(&harness.channel), &mut state,
         );
-        assert!(!ui.turn_event(&enter, &control, &mut state.exit_after));
-        assert!(!ui.turn_event(&paste, &control, &mut state.exit_after));
+        assert!(!ui.turn_event(&enter, &control, &mut state.exit_after, None));
+        assert!(!ui.turn_event(&paste, &control, &mut state.exit_after, None));
         assert_eq!(control.cancels.get(), 1, "termination must not re-fire cancel");
         assert!(ui.deferred.is_empty(), "rename must not be deferred after SIGTERM");
         assert!(control.steers.borrow().is_empty());
@@ -15299,12 +15376,13 @@ mod tests {
     async fn d7_tui_permission_denial_wins_in_either_order_and_consumes_the_key() {
         use crossterm::event::{Event, KeyCode, KeyEvent};
         use futures_util::{FutureExt as _, StreamExt as _};
-        use runtime::message_stream::PermissionDecision::{AllowOnce, Deny};
+        use runtime::message_stream::PermissionDecision::{AllowOnce, Deny, DenyAlways};
 
         let ids = BlockIdGen::default();
         for (decision, code, expected) in [
             ("deny", KeyCode::Char('1'), Deny),
             ("deny", KeyCode::Enter, Deny),
+            ("deny_always", KeyCode::Char('1'), DenyAlways),
             ("allow_once", KeyCode::Char('2'), Deny),
             ("allow_once", KeyCode::Esc, Deny),
             ("allow_once", KeyCode::Char('1'), AllowOnce),
@@ -15330,6 +15408,8 @@ mod tests {
                 if !key_first {
                     stream.inner.items.push_back(Some(Ok(key)));
                 }
+                let followup = Event::Key(KeyEvent::from(KeyCode::Char('x')));
+                stream.inner.items.push_back(Some(Ok(followup.clone())));
                 let ide = Some(&harness.channel);
                 let event = poll_closing_priority_event(
                     &mut std::future::pending::<()>(), std::future::pending(), &mut stream,
@@ -15340,6 +15420,8 @@ mod tests {
                 let _ = apply_closing_event(event, &mut stream, &mut ui, &mut control, ide, &mut state);
                 assert_eq!(result.try_recv(), Ok(expected), "{decision} vs {code:?}, key_first={key_first}");
                 assert!(ui.parked.is_none());
+                assert_eq!(harness.channel.live_prompts(), 0);
+                assert_eq!(take_ready_closing_event(&mut stream), followup);
                 assert!(stream.next().now_or_never().is_none(), "answer leaked into next input");
                 assert_eq!(control.cancels.get(), 0);
                 harness.channel.end_turn(turn_id, events::TurnOutcome::Completed, None);
@@ -15966,7 +16048,7 @@ mod tests {
         let ids = BlockIdGen::default();
         for idle in [false, true] {
             for question in [false, true] {
-                for length in [0, 3, super::MAX_READY_EVENT_PEEK * 3] {
+                for length in [0, 3, super::MAX_READY_EVENT_PEEK * 3, super::MAX_READY_EVENT_PEEK * 4] {
                     let (mut ui, live) = workspace_write_ui_with_cell();
                     let mut state = super::TurnPriorityState::default();
                     let mut control = ClosingTurnControl::default();
@@ -15992,6 +16074,16 @@ mod tests {
                             _ => Event::FocusGained,
                         });
                     }
+                    let draft = if length == super::MAX_READY_EVENT_PEEK * 4 {
+                        ready.extend([
+                            Event::Key(KeyEvent::from(KeyCode::Char('x'))),
+                            Event::Paste("y".into()),
+                            Event::Key(KeyEvent::from(KeyCode::Char('1'))),
+                        ]);
+                        "/rename draftxy1"
+                    } else {
+                        "/rename draft"
+                    };
                     ready.push(Event::Key(confirm));
                     let mut stream = closing_stream(ready.clone());
                     let cancel = super::TurnPriorityEvent::<()>::IdeCommand(
@@ -16013,20 +16105,20 @@ mod tests {
                         if idle {
                             assert!(matches!(ui.idle_event(&event), super::KeyOutcome::Nothing));
                         } else {
-                            let _ = ui.turn_event(&event, &control, &mut state.exit_after);
+                            let _ = ui.turn_event(&event, &control, &mut state.exit_after, None);
                         }
                     }
                     assert_eq!(ui.permission_mode, super::PermissionMode::WorkspaceWrite);
                     assert_eq!(*live.lock().unwrap(), Some(super::PermissionMode::WorkspaceWrite));
                     assert!(ui.deferred.is_empty());
-                    assert_eq!(ui.composer.text(), "/rename draft");
+                    assert_eq!(ui.composer.text(), draft);
                     assert!(control.steers.borrow().is_empty());
                     assert!(ui.pending_input.pop_next_turn().is_none());
                     finish_turn_for_test(&mut ui, None);
                     stream.inner.items.push_back(Some(Ok(Event::Key(confirm))));
                     let fresh = ui.idle_event(&take_ready_closing_event(&mut stream));
                     if question {
-                        assert!(matches!(fresh, super::KeyOutcome::Submitted(sub) if sub.text == "/rename draft"));
+                        assert!(matches!(fresh, super::KeyOutcome::Submitted(sub) if sub.text == draft));
                     } else {
                         assert!(matches!(fresh, super::KeyOutcome::Permission(super::PermissionMode::DangerFullAccess)));
                     }
@@ -16372,7 +16464,7 @@ mod tests {
     async fn d7_tui_compaction_rejects_named_steers_before_queueing_followups() {
         let mut ui = marks_turn();
         ui.status = Some(super::Status::compacting());
-        let priority = super::TurnPriorityState::default();
+        let priority = super::TurnPriorityState::compacting();
         check_tui_steer_receipt(&ui, &priority, false).await;
     }
 
