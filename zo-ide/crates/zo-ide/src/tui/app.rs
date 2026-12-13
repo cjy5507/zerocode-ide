@@ -9733,7 +9733,7 @@ impl Ui {
     }
 
     fn consume_cancelled_prompt_key(&mut self, key: KeyEvent) -> bool {
-        self.turn_prompt_guard.consume_cancelled_prompt_key(key)
+        self.turn_prompt_guard.consume_cancelled_prompt_key(key, self.parked.is_some())
     }
 
     fn dismiss_incoming_prompt(
@@ -9837,18 +9837,27 @@ impl CancelledPromptKeys {
     }
 
     fn record(&mut self, event: &Event, matched: &ReadyPromptKeys) {
-        match event {
-            Event::Key(key) if key.kind == KeyEventKind::Release => {}
-            Event::Key(key) if self.matches(*key) => {
-                matched.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(*key);
-            }
-            // A digit after ordinary text or a paste belongs to that text.
-            // Neither makes a still-queued Enter or Shift+Tab a fresh key.
-            Event::Key(KeyEvent { code: KeyCode::Char(_), .. }) | Event::Paste(_) => {
+        let Event::Key(key) = event else {
+            if matches!(event, Event::Paste(_)) {
                 self.max_digit = 0;
             }
-            _ => {}
+            return;
+        };
+        if key.kind == KeyEventKind::Release {
+            return;
         }
+        let draft_only = !self.matches(*key);
+        if draft_only {
+            let KeyCode::Char(ch) = key.code else { return };
+            self.max_digit = 0;
+            // A digit can belong to the draft but never to a later prompt,
+            // whose options and handling of modifiers may differ.
+            if !ch.is_ascii_digit() {
+                return;
+            }
+        }
+        matched.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(QueuedPromptKey { key: *key, draft_only });
     }
 
     fn matches(self, key: KeyEvent) -> bool {
@@ -9880,7 +9889,12 @@ impl CancelledPromptKeys {
     }
 }
 
-type ReadyPromptKeys = Arc<Mutex<VecDeque<KeyEvent>>>;
+struct QueuedPromptKey {
+    key: KeyEvent,
+    draft_only: bool,
+}
+
+type ReadyPromptKeys = Arc<Mutex<VecDeque<QueuedPromptKey>>>;
 
 #[derive(Default)]
 struct TurnPromptGuard {
@@ -9901,21 +9915,19 @@ impl TurnPromptGuard {
         self.turn_cancelled = false;
     }
 
-    fn consume_cancelled_prompt_key(&mut self, key: KeyEvent) -> bool {
+    fn consume_cancelled_prompt_key(&mut self, key: KeyEvent, prompt_open: bool) -> bool {
         let Some(keys) = &self.cancelled_prompt_keys else {
             return false;
         };
         let mut pending = keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let matched = pending.front() == Some(&key);
-        if matched {
-            pending.pop_front();
-        }
+        let consume = pending.pop_front_if(|queued| queued.key == key)
+            .is_some_and(|queued| !queued.draft_only || prompt_open);
         // The stream only holds a reference for the original input prefix.
         if pending.is_empty() && Arc::strong_count(keys) == 1 {
             drop(pending);
             self.cancelled_prompt_keys = None;
         }
-        matched
+        consume
     }
 }
 
