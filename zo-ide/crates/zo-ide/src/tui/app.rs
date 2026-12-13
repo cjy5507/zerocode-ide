@@ -1090,7 +1090,7 @@ impl driver::AutonomyFrontend for TuiFrontend<'_> {
     }
 
     fn leaving(&self) -> bool {
-        self.app.ui.exit.is_some()
+        self.app.is_closing()
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
@@ -5701,6 +5701,7 @@ impl Ui {
                     }
                     if self.is_turn_cancel_key(key) {
                         self.dismiss_parked();
+                        self.turn_prompt_guard.mark_turn_cancelled();
                         turn.on_cancel_turn();
                         self.note(SystemLevel::Info, "interrupted");
                         return true;
@@ -5832,12 +5833,12 @@ impl Ui {
         }
         let esc = key.code == KeyCode::Esc;
         if esc || action == Some(Action::InterruptOrQuit) {
+            self.turn_prompt_guard.mark_turn_cancelled();
             if esc && self.pending_input.has_pending_steers() {
                 self.pending_input.interrupt_and_submit_steers();
                 turn.on_interrupt_to_send();
                 return true;
             }
-            self.turn_prompt_guard.mark_turn_cancelled();
             turn.on_cancel_turn();
             self.note(SystemLevel::Info, "interrupted");
             return true;
@@ -7423,8 +7424,11 @@ impl App {
             let rest = self.ui.idle_tend();
             tokio::select! {
                 biased;
-                event = events.next() => match event {
-                    Some(Ok(event)) => {
+                input = poll_idle_input_event(
+                    TerminationSignals::delivered(&mut self.signals),
+                    &mut events,
+                ) => match input {
+                    IdleInputEvent::TerminalEvent(Some(Ok(event))) => {
                         match self.ui.idle_event(&event) {
                             KeyOutcome::Submitted(line) => {
                                 if let Some(work) = self.submit(&line) {
@@ -7453,9 +7457,11 @@ impl App {
                         self.after_idle_event(&mut events).await;
                         self.ui.draw();
                     }
-                    Some(Err(_)) | None => break ExitReason::UserExit,
+                    IdleInputEvent::Terminated
+                    | IdleInputEvent::TerminalEvent(Some(Err(_)) | None) => {
+                        break ExitReason::UserExit;
+                    }
                 },
-                () = TerminationSignals::delivered(&mut self.signals) => break ExitReason::UserExit,
                 event = next_opening(&mut self.opening) => self.on_opening_event(event),
                 result = next_session_scan(&mut self.ui.session_scan) => self.ui.on_session_scan(result),
                 Some(result) = self.file_search_rx.recv() => {
@@ -7743,8 +7749,11 @@ impl App {
         loop {
             tokio::select! {
                 biased;
-                event = events.next() => match event {
-                    Some(Ok(event)) => {
+                input = poll_idle_input_event(
+                    TerminationSignals::delivered(&mut self.signals),
+                    events,
+                ) => match input {
+                    IdleInputEvent::TerminalEvent(Some(Ok(event))) => {
                         if let KeyOutcome::Submitted(_) = self.ui.idle_event(&event) {
                             self.ui.note(SystemLevel::Info, super::strings::TEAMMATE_PARENT_DRIVES);
                         }
@@ -7753,12 +7762,12 @@ impl App {
                         }
                         self.ui.draw();
                     }
-                    // The terminal is gone: the pane was closed under us.
-                    Some(Err(_)) | None => return IdleOutcome::Close(CloseReason::UserExit),
+                    // Termination signal or terminal loss ends the wait before any queued key.
+                    IdleInputEvent::Terminated
+                    | IdleInputEvent::TerminalEvent(Some(Err(_)) | None) => {
+                        return IdleOutcome::Close(CloseReason::UserExit);
+                    }
                 },
-                () = TerminationSignals::delivered(&mut self.signals) => {
-                    return IdleOutcome::Close(CloseReason::UserExit);
-                }
                 Some(result) = self.file_search_rx.recv() => {
                     self.ui.on_file_search_result(result);
                     self.ui.draw();
@@ -8906,6 +8915,19 @@ impl App {
         self.ui.helpers_available = self.session().helpers_available();
     }
 
+    fn is_closing(&self) -> bool {
+        self.ui.exit.is_some() || self.close_requested.is_some() || self.session.is_none()
+    }
+
+    fn can_drive_autonomy(&self) -> bool {
+        can_drive_autonomy_parts(
+            self.opening.is_some(),
+            &self.ui,
+            self.close_requested.as_deref(),
+            self.session.is_some(),
+        )
+    }
+
     /// Run one submitted turn and any follow-ups which become runnable at its
     /// boundary. Codex starts exactly one queued message per completed turn;
     /// the loop repeats only after that next turn also completes.
@@ -8923,7 +8945,13 @@ impl App {
                 }
                 Work::Compact(focus) => Box::pin(self.compaction(focus, events)).await,
             };
-            if self.ui.exit.is_some() || self.close_requested.is_some() || self.session.is_none() {
+            if !resolve_turn_boundary(
+                TerminationSignals::take_ready(&mut self.signals),
+                events,
+                &mut self.ui,
+                self.close_requested.as_deref(),
+                self.session.is_some(),
+            ) {
                 break;
             }
 
@@ -8944,15 +8972,16 @@ impl App {
                 }
             }
 
-            let mut pending = self.next_input_after_turn(completion.cancelled);
-            while let Some(submission) = pending {
-                if let Some(work) = self.submit(&submission) {
-                    next_turn = Some((work, None));
-                    break;
-                }
-                // A queued slash command may finish without starting a model
-                // turn. Keep draining until one starts or the queue is empty.
-                pending = self.ui.pending_input.pop_next_turn();
+            let first = self.next_input_after_turn(completion.cancelled);
+            if let Some(work) = drain_pending_after_turn(
+                self,
+                first,
+                Self::is_closing,
+                |app| app.ui.pending_input.clear(),
+                |app| app.ui.pending_input.pop_next_turn(),
+                Self::submit,
+            ) {
+                next_turn = Some((work, None));
             }
         }
     }
@@ -9014,7 +9043,9 @@ impl App {
     }
 
     async fn drive_autonomy(&mut self, events: &mut AppEvents) {
-        if self.opening.is_some() || self.ui.recovery().is_some() { return; }
+        if !self.can_drive_autonomy() {
+            return;
+        }
         let mut front = TuiFrontend { app: self, events };
         driver::drive(&mut front).await;
     }
@@ -9648,7 +9679,7 @@ impl Ui {
                 self.composer.restore_submission(aside);
             }
         }
-        keys
+        Some(keys)
     }
 
     fn consume_cancelled_prompt_key(&mut self, key: KeyEvent) -> bool {
@@ -9735,29 +9766,37 @@ impl TurnControl for TurnScaffold<'_> {
     }
 }
 
+const MAX_READY_EVENT_PEEK: usize = 32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CancelledPromptKeys {
-    Confirm { enter: bool, max_digit: usize },
+struct CancelledPromptKeys {
+    max_digit: usize,
 }
 
 impl CancelledPromptKeys {
-    fn for_screen(screen: &ParkedScreen) -> Option<Self> {
-        let (enter, max_digit) = match screen {
-            ParkedScreen::Dialog(dialog) => (dialog.selected.is_some(), dialog.options.len()),
-            ParkedScreen::Question(question) if question.is_review() => (true, 2),
+    fn for_screen(screen: &ParkedScreen) -> Self {
+        let max_digit = match screen {
+            ParkedScreen::Dialog(dialog) => dialog.options.len(),
+            ParkedScreen::Question(question) if question.is_review() => 2,
             ParkedScreen::Question(question)
                 if question.is_freeform() || question.is_other_input() =>
             {
-                (true, 0)
+                0
             }
             ParkedScreen::Question(question) => {
-                (true, question.other_index.unwrap_or(question.rows.len()))
+                question.other_index.unwrap_or(question.rows.len())
             }
         };
-        (enter || max_digit > 0).then_some(Self::Confirm { enter, max_digit })
+        Self { max_digit }
     }
 
     fn matches(self, key: KeyEvent) -> bool {
+        if key.kind == KeyEventKind::Release {
+            return false;
+        }
+        if keymap::match_shortcut(&key, true, false) == Some(Action::CyclePermissions) {
+            return true;
+        }
         let modifiers = KeyModifiers::CONTROL
             | KeyModifiers::ALT
             | KeyModifiers::SUPER
@@ -9766,26 +9805,25 @@ impl CancelledPromptKeys {
         if key.modifiers.intersects(modifiers) {
             return false;
         }
-        let Self::Confirm { enter, max_digit } = self;
         match key.code {
-            KeyCode::Enter => enter,
-            KeyCode::Char(ch) if max_digit > 0 => ch
+            KeyCode::Enter => true,
+            KeyCode::Char(ch) if self.max_digit > 0 => ch
                 .to_digit(10)
                 .and_then(|digit| usize::try_from(digit).ok())
-                .is_some_and(|pick| (1..=max_digit).contains(&pick)),
+                .is_some_and(|pick| (1..=self.max_digit).contains(&pick)),
             _ => false,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TurnPromptGuard {
     turn_cancelled: bool,
-    cancelled_prompt_key: Option<CancelledPromptKeys>,
+    cancelled_prompt_keys: VecDeque<KeyEvent>,
 }
 
 impl TurnPromptGuard {
-    const fn is_turn_cancelled(self) -> bool {
+    const fn is_turn_cancelled(&self) -> bool {
         self.turn_cancelled
     }
 
@@ -9797,42 +9835,53 @@ impl TurnPromptGuard {
         self.turn_cancelled = false;
     }
 
-    fn arm_cancelled_prompt_key(&mut self, keys: CancelledPromptKeys) {
-        self.cancelled_prompt_key = Some(keys);
+    fn arm_cancelled_prompt_keys(&mut self, keys: VecDeque<KeyEvent>) {
+        self.cancelled_prompt_keys = keys;
     }
 
     fn consume_cancelled_prompt_key(&mut self, key: KeyEvent) -> bool {
-        self.cancelled_prompt_key
-            .take()
-            .is_some_and(|keys| keys.matches(key))
+        if self.cancelled_prompt_keys.front().copied() == Some(key) {
+            self.cancelled_prompt_keys.pop_front();
+            true
+        } else {
+            self.cancelled_prompt_keys.clear();
+            false
+        }
     }
 
     fn clear_cancelled_prompt_key(&mut self) {
-        self.cancelled_prompt_key = None;
+        self.cancelled_prompt_keys.clear();
     }
 
     fn reset(&mut self) {
         self.turn_cancelled = false;
-        self.cancelled_prompt_key = None;
+        self.cancelled_prompt_keys.clear();
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnBoundaryEvents {
+    Continue,
+    InputLost,
+}
+
 enum PeekedEvent {
-    Empty,
     Eof,
     Item(std::io::Result<Event>),
 }
 
 struct PeekableEvents<S> {
     inner: S,
-    peeked: PeekedEvent,
+    peeked: VecDeque<PeekedEvent>,
+    inner_ended: bool,
 }
 
 impl<S> PeekableEvents<S> {
     const fn new(inner: S) -> Self {
         Self {
             inner,
-            peeked: PeekedEvent::Empty,
+            peeked: VecDeque::new(),
+            inner_ended: false,
         }
     }
 }
@@ -9841,15 +9890,79 @@ impl<S> PeekableEvents<S>
 where
     S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
 {
-    fn peek_ready(&mut self) -> &PeekedEvent {
-        if matches!(self.peeked, PeekedEvent::Empty) {
-            if let Some(polled) =
-                futures_util::future::FutureExt::now_or_never(self.inner.next())
-            {
-                self.peeked = polled.map_or(PeekedEvent::Eof, PeekedEvent::Item);
+    fn poll_one_ready(&mut self) -> bool {
+        if self.inner_ended {
+            return false;
+        }
+        let Some(polled) = futures_util::future::FutureExt::now_or_never(self.inner.next()) else {
+            return false;
+        };
+        match polled {
+            None => {
+                self.inner_ended = true;
+                self.peeked.push_back(PeekedEvent::Eof);
+            }
+            Some(Err(err)) => {
+                self.inner_ended = true;
+                self.peeked.push_back(PeekedEvent::Item(Err(err)));
+            }
+            Some(Ok(event)) => {
+                self.peeked.push_back(PeekedEvent::Item(Ok(event)));
             }
         }
-        &self.peeked
+        true
+    }
+
+    fn peek_cancelled_prompt_keys(&mut self, keys: CancelledPromptKeys) -> VecDeque<KeyEvent> {
+        let mut matched = VecDeque::new();
+        let mut index = 0usize;
+        while index < MAX_READY_EVENT_PEEK {
+            if index == self.peeked.len() && !self.poll_one_ready() {
+                break;
+            }
+            match &self.peeked[index] {
+                PeekedEvent::Item(Ok(event))
+                    if matches!(
+                        event,
+                        Event::Resize(..) | Event::FocusGained | Event::FocusLost
+                    ) || matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release) =>
+                {
+                    index += 1;
+                }
+                PeekedEvent::Item(Ok(Event::Key(key))) if keys.matches(*key) => {
+                    matched.push_back(*key);
+                    index += 1;
+                }
+                PeekedEvent::Eof | PeekedEvent::Item(_) => break,
+            }
+        }
+        matched
+    }
+
+    fn scrub_turn_boundary(&mut self) -> TurnBoundaryEvents {
+        let mut index = 0usize;
+        let mut scanned = 0usize;
+        while scanned < MAX_READY_EVENT_PEEK {
+            if index == self.peeked.len() && !self.poll_one_ready() {
+                break;
+            }
+            scanned += 1;
+            match &self.peeked[index] {
+                PeekedEvent::Eof | PeekedEvent::Item(Err(_)) => {
+                    return TurnBoundaryEvents::InputLost;
+                }
+                PeekedEvent::Item(Ok(Event::Key(key)))
+                    if keymap::match_shortcut(key, true, true)
+                        == Some(Action::InterruptOrQuit) =>
+                {
+                    self.peeked.remove(index);
+                }
+                PeekedEvent::Item(Ok(_)) => {
+                    index += 1;
+                }
+            }
+        }
+        TurnBoundaryEvents::Continue
     }
 }
 
@@ -9864,12 +9977,100 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        match std::mem::replace(&mut this.peeked, PeekedEvent::Empty) {
-            PeekedEvent::Empty => std::pin::Pin::new(&mut this.inner).poll_next(cx),
-            PeekedEvent::Eof => std::task::Poll::Ready(None),
-            PeekedEvent::Item(item) => std::task::Poll::Ready(Some(item)),
+        if let Some(peeked) = this.peeked.pop_front() {
+            return match peeked {
+                PeekedEvent::Item(item) => std::task::Poll::Ready(Some(item)),
+                PeekedEvent::Eof => std::task::Poll::Ready(None),
+            };
         }
+        if this.inner_ended {
+            return std::task::Poll::Ready(None);
+        }
+        std::pin::Pin::new(&mut this.inner).poll_next(cx)
     }
+}
+
+enum IdleInputEvent {
+    Terminated,
+    TerminalEvent(Option<std::io::Result<Event>>),
+}
+
+async fn poll_idle_input_event<S>(
+    termination: impl std::future::Future<Output = ()>,
+    events: &mut S,
+) -> IdleInputEvent
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    tokio::select! {
+        biased;
+        () = termination => IdleInputEvent::Terminated,
+        event = events.next() => IdleInputEvent::TerminalEvent(event),
+    }
+}
+
+fn can_drive_autonomy_parts(
+    opening: bool,
+    ui: &Ui,
+    close_requested: Option<&str>,
+    has_session: bool,
+) -> bool {
+    !opening
+        && ui.recovery().is_none()
+        && ui.exit.is_none()
+        && close_requested.is_none()
+        && has_session
+}
+
+fn resolve_turn_boundary<S>(
+    termination_ready: bool,
+    events: &mut PeekableEvents<S>,
+    ui: &mut Ui,
+    close_requested: Option<&str>,
+    has_session: bool,
+) -> bool
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    if ui.exit.is_some() || close_requested.is_some() || !has_session {
+        ui.pending_input.clear();
+        return false;
+    }
+    if termination_ready || events.scrub_turn_boundary() == TurnBoundaryEvents::InputLost {
+        ui.exit = Some(ExitReason::UserExit);
+        ui.pending_input.clear();
+        return false;
+    }
+    true
+}
+
+fn drain_pending_after_turn<C, W>(
+    ctx: &mut C,
+    first: Option<Submission>,
+    mut is_closing: impl FnMut(&C) -> bool,
+    mut clear_pending: impl FnMut(&mut C),
+    mut pop_next: impl FnMut(&mut C) -> Option<Submission>,
+    mut submit: impl FnMut(&mut C, &Submission) -> Option<W>,
+) -> Option<W> {
+    let mut pending = first;
+    while let Some(submission) = pending {
+        if is_closing(ctx) {
+            clear_pending(ctx);
+            return None;
+        }
+        let work = submit(ctx, &submission);
+        if is_closing(ctx) {
+            clear_pending(ctx);
+            return None;
+        }
+        if let Some(work) = work {
+            return Some(work);
+        }
+        // A queued slash command may finish without starting a model
+        // turn. Keep draining until one starts or the queue is empty.
+        pending = pop_next(ctx);
+    }
+    None
 }
 
 #[derive(Default)]
@@ -9962,13 +10163,9 @@ where
             // IDE 의 Stop — Esc 와 같은 길.
             let keys = ui.cancel_turn_prompts(ide);
             if let Some(keys) = keys.filter(|_| !closing) {
-                let ready_confirm = matches!(
-                    events.peek_ready(),
-                    PeekedEvent::Item(Ok(Event::Key(key)))
-                        if key.kind != KeyEventKind::Release && keys.matches(*key)
-                );
-                if ready_confirm {
-                    ui.turn_prompt_guard.arm_cancelled_prompt_key(keys);
+                let matched = events.peek_cancelled_prompt_keys(keys);
+                if !matched.is_empty() {
+                    ui.turn_prompt_guard.arm_cancelled_prompt_keys(matched);
                 }
             }
             turn.on_cancel_turn();
@@ -10051,6 +10248,7 @@ where
                     should_draw = true;
                 } else if ui.is_turn_cancel_key(&key) {
                     ui.dismiss_parked_prompt(ide);
+                    ui.turn_prompt_guard.mark_turn_cancelled();
                     turn.on_cancel_turn();
                     ui.note(SystemLevel::Info, "interrupted");
                     should_draw = true;
@@ -10357,6 +10555,10 @@ impl TerminationSignals {
             }
             _ => std::future::pending::<()>().await,
         }
+    }
+
+    fn take_ready(signals: &mut Option<Self>) -> bool {
+        futures_util::future::FutureExt::now_or_never(Self::delivered(signals)).is_some()
     }
 }
 
@@ -14601,6 +14803,106 @@ mod tests {
         ui.status = None;
     }
 
+    type TestIdleInput = super::IdleInputEvent;
+
+    async fn poll_idle_input_for_test<S>(
+        termination: impl std::future::Future<Output = ()>,
+        events: &mut S,
+    ) -> TestIdleInput
+    where
+        S: futures_util::Stream<Item = std::io::Result<crossterm::event::Event>> + Unpin,
+    {
+        super::poll_idle_input_event(termination, events).await
+    }
+
+    fn queue_turn_line(
+        ui: &mut super::Ui,
+        line: &str,
+        control: &mut ClosingTurnControl,
+        ide: Option<&events::EventsChannel>,
+        state: &mut super::TurnPriorityState,
+    ) {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+
+        apply_turn_chars(ui, line, control, ide, state);
+        assert!(
+            ui.popup().is_none(),
+            "Tab-queued line {line:?} must close popup before Tab"
+        );
+        let tab = super::TurnPriorityEvent::<()>::TerminalEvent(Some(Ok(Event::Key(
+            KeyEvent::from(KeyCode::Tab),
+        ))));
+        let _ = apply_one(tab, ui, control, ide, state);
+    }
+
+    struct PostTurnStep {
+        next_turn: Option<String>,
+        autonomy_allowed: bool,
+    }
+
+    fn submit_queued_for_test(
+        ui: &mut super::Ui,
+        submission: &super::Submission,
+    ) -> Option<String> {
+        let trimmed = submission.text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let super::slash::Line::Command(command) =
+            super::slash::classify(trimmed, |path| std::path::Path::new(path).exists())
+        {
+            let (name, arg) = match command.split_once(char::is_whitespace) {
+                Some((name, arg)) => (name, arg.trim()),
+                None => (command, ""),
+            };
+            match super::Slash::from_word(name) {
+                Some(super::Slash::Exit) => ui.exit = Some(super::ExitReason::UserExit),
+                Some(super::Slash::Permissions) => {
+                    if let Some(label) = crate::permission_mode::normalize_permission_mode(arg) {
+                        let mode = crate::permission_mode::permission_mode_from_label(label);
+                        let _ = ui.apply_live_permission_mode(mode);
+                    }
+                }
+                _ => {}
+            }
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
+    fn step_post_turn_chain_for_test(
+        termination_ready: bool,
+        events: &mut ClosingEventStream,
+        ui: &mut super::Ui,
+        cancelled: bool,
+    ) -> PostTurnStep {
+        if !super::resolve_turn_boundary(termination_ready, events, ui, None, true) {
+            return PostTurnStep {
+                next_turn: None,
+                autonomy_allowed: super::can_drive_autonomy_parts(false, ui, None, true),
+            };
+        }
+        let first = if cancelled {
+            let _ = ui.pending_input.reject_unacknowledged_steers();
+            None
+        } else {
+            let _ = ui.pending_input.reject_unacknowledged_steers();
+            ui.pending_input.pop_next_turn()
+        };
+        let next_turn = super::drain_pending_after_turn(
+            ui,
+            first,
+            |ui| ui.exit.is_some(),
+            |ui| ui.pending_input.clear(),
+            |ui| ui.pending_input.pop_next_turn(),
+            submit_queued_for_test,
+        );
+        PostTurnStep {
+            next_turn,
+            autonomy_allowed: super::can_drive_autonomy_parts(false, ui, None, true),
+        }
+    }
+
     #[tokio::test]
     async fn tui_closing_sigterm_enter_race_blocks_draft_rename_paste_steer_and_late_ide() {
         use crossterm::event::{Event, KeyCode, KeyEvent};
@@ -14739,14 +15041,18 @@ mod tests {
         assert!(late_q_reply.get("error").is_none(), "{late_q_reply}");
         let mut pending_turn = std::future::pending::<()>();
         let mut idle_stream = ScriptedEvents::pending();
-        let wait_result = tokio::time::timeout(
-            Duration::from_millis(40),
-            poll_closing_priority_event(
-                &mut pending_turn, std::future::pending::<()>(), &mut idle_stream,
-                &ui, &state, Some(&harness.channel),
-            ),
-        ).await;
-        assert!(wait_result.is_err(), "closing turn must not accept IDE answers");
+        assert!(
+            futures_util::future::FutureExt::now_or_never(poll_closing_priority_event(
+                &mut pending_turn,
+                std::future::pending::<()>(),
+                &mut idle_stream,
+                &ui,
+                &state,
+                Some(&harness.channel),
+            ))
+            .is_none(),
+            "closing turn must not accept IDE answers"
+        );
 
         for cancel_event in [
             key(KeyCode::Esc, KeyModifiers::NONE),
@@ -15483,13 +15789,13 @@ mod tests {
         let mut release_1 = KeyEvent::from(KeyCode::Char('1'));
         release_1.kind = KeyEventKind::Release;
         let cases = [
-            ("toolu_other_key", Event::Key(KeyEvent::from(KeyCode::Char('x'))), "x1", None),
-            ("toolu_paste", Event::Paste("hello".to_string()), "hello1", None),
-            ("toolu_resize", Event::Resize(104, 32), "1", Some(104)),
-            ("toolu_release", Event::Key(release_1), "1", None),
+            ("toolu_other_key", Event::Key(KeyEvent::from(KeyCode::Char('x'))), "x1", None, true),
+            ("toolu_paste", Event::Paste("hello".to_string()), "hello1", None, true),
+            ("toolu_resize", Event::Resize(104, 32), "1", Some(104), false),
+            ("toolu_release", Event::Key(release_1), "1", None, false),
         ];
 
-        for (call_id, first_event, expected_text, expected_width) in cases {
+        for (call_id, first_event, expected_text, expected_width, key_ready_before_stop) in cases {
             let mut harness = IdeTestHarness::open().await;
             let turn_id = harness.channel.begin_turn();
             let _ = harness.next_frame().await;
@@ -15502,7 +15808,11 @@ mod tests {
             assert!(harness.rpc("session.cancel_turn", json!({})).await.get("error").is_none());
 
             let key_1 = Event::Key(KeyEvent::from(KeyCode::Char('1')));
-            let mut stream = closing_stream([first_event.clone(), key_1.clone()]);
+            let mut stream = if key_ready_before_stop {
+                closing_stream([first_event.clone(), key_1.clone()])
+            } else {
+                closing_stream([first_event.clone()])
+            };
             let mut pending_turn = std::future::pending::<()>();
             let cancel = poll_closing_priority_event(
                 &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
@@ -15510,6 +15820,9 @@ mod tests {
             assert!(matches!(&cancel, super::TurnPriorityEvent::IdeCommand(super::Command::CancelTurn { .. })));
             assert_eq!(closing_stream_polls(&stream), 0);
             let _ = apply_closing_event(cancel, &mut stream, &mut ui, &mut control, Some(&harness.channel), &mut state);
+            if !key_ready_before_stop {
+                stream.inner.items.push_back(Some(Ok(key_1.clone())));
+            }
             assert_eq!(decision_rx.try_recv(), Ok(PermissionDecision::Deny));
             assert_retired_dismissed_and_rejected(
                 &mut harness, perm_id, "permission.respond",
@@ -15590,6 +15903,433 @@ mod tests {
             assert_eq!(ui.exit, Some(super::ExitReason::UserExit));
             harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
         }
+    }
+
+    #[tokio::test]
+    async fn d6_tui_ide_stop_isolates_ready_permission_cycle_keys_mid_turn_and_idle() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use runtime::message_stream::PermissionDecision;
+
+        let ids = BlockIdGen::default();
+        let back_tab = Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        let shift_tab = Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+
+        // 1. Mid-turn: resize + Shift+Tab ready at CancelTurn must not widen live permissions.
+        {
+            let mut harness = IdeTestHarness::open().await;
+            let turn_id = harness.channel.begin_turn();
+            let _ = harness.next_frame().await;
+
+            let (mut ui, live_cell) = workspace_write_ui_with_cell();
+            let mut control = ClosingTurnControl::default();
+            let mut state = super::TurnPriorityState::default();
+            let (perm_block, mut decision_rx) = permission_prompt(&ids, "toolu_d6_perm_mid", "bash");
+            let perm_id = harness.park_block(&mut ui, perm_block).await;
+            assert!(harness.rpc("session.cancel_turn", json!({})).await.get("error").is_none());
+
+            let resize = Event::Resize(104, 32);
+            let mut stream = closing_stream([resize.clone(), back_tab.clone()]);
+            let mut pending_turn = std::future::pending::<()>();
+            let cancel = poll_closing_priority_event(
+                &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+            ).await;
+            assert_eq!(closing_stream_polls(&stream), 0);
+            let _ = apply_closing_event(cancel, &mut stream, &mut ui, &mut control, Some(&harness.channel), &mut state);
+            assert_eq!(decision_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert_retired_dismissed_and_rejected(
+                &mut harness, perm_id, "permission.respond",
+                json!({ "prompt_id": perm_id, "decision": "allow_once" }),
+            ).await;
+
+            for expected in [resize, back_tab.clone()] {
+                let next = poll_closing_priority_event(
+                    &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+                ).await;
+                assert!(matches!(
+                    &next,
+                    super::TurnPriorityEvent::TerminalEvent(Some(Ok(actual))) if *actual == expected
+                ));
+                let _ = apply_closing_event(next, &mut stream, &mut ui, &mut control, Some(&harness.channel), &mut state);
+            }
+            assert_eq!(ui.width(), 104);
+            assert_eq!(ui.permission_mode, super::PermissionMode::WorkspaceWrite);
+            assert_eq!(*live_cell.lock().expect("lock live cell"), Some(super::PermissionMode::WorkspaceWrite));
+            assert!(ui.deferred.is_empty());
+
+            let _ = apply_one(
+                super::TurnPriorityEvent::<()>::TerminalEvent(Some(Ok(shift_tab.clone()))),
+                &mut ui, &mut control, Some(&harness.channel), &mut state,
+            );
+            assert_eq!(ui.permission_mode, super::PermissionMode::DangerFullAccess);
+            assert_eq!(*live_cell.lock().expect("lock live cell"), Some(super::PermissionMode::DangerFullAccess));
+            harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
+        }
+
+        // 2. Idle: ready Shift+Tab behind CancelTurn must not cycle permissions; fresh BackTab does.
+        {
+            let mut harness = IdeTestHarness::open().await;
+            let turn_id = harness.channel.begin_turn();
+            let _ = harness.next_frame().await;
+
+            let (mut ui, live_cell) = workspace_write_ui_with_cell();
+            let mut control = ClosingTurnControl::default();
+            let mut state = super::TurnPriorityState::default();
+            let (perm_block, mut decision_rx) = permission_prompt(&ids, "toolu_d6_perm_idle", "bash");
+            let perm_id = harness.park_block(&mut ui, perm_block).await;
+            assert!(harness.rpc("session.cancel_turn", json!({})).await.get("error").is_none());
+
+            let mut stream = closing_stream([shift_tab.clone()]);
+            let mut pending_turn = std::future::pending::<()>();
+            let cancel = poll_closing_priority_event(
+                &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+            ).await;
+            let _ = apply_closing_event(cancel, &mut stream, &mut ui, &mut control, Some(&harness.channel), &mut state);
+            assert_eq!(decision_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert_retired_dismissed_and_rejected(
+                &mut harness, perm_id, "permission.respond",
+                json!({ "prompt_id": perm_id, "decision": "allow_once" }),
+            ).await;
+
+            finish_turn_for_test(&mut ui, Some(&harness.channel));
+            let queued = take_ready_closing_event(&mut stream);
+            assert_eq!(queued, shift_tab);
+            assert!(matches!(ui.idle_event(&queued), super::KeyOutcome::Nothing));
+            assert_eq!(ui.permission_mode, super::PermissionMode::WorkspaceWrite);
+            assert_eq!(*live_cell.lock().expect("lock live cell"), Some(super::PermissionMode::WorkspaceWrite));
+
+            assert!(matches!(
+                ui.idle_event(&back_tab),
+                super::KeyOutcome::Permission(super::PermissionMode::DangerFullAccess)
+            ));
+            harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn d6_tui_ide_stop_isolates_ready_question_enter_after_resize_or_repeat() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let ids = BlockIdGen::default();
+        let mut harness = IdeTestHarness::open().await;
+        let turn_id = harness.channel.begin_turn();
+        let _ = harness.next_frame().await;
+
+        let mut ui = marks_turn();
+        let mut control = ClosingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+        apply_turn_chars(&mut ui, "/rename draft", &mut control, Some(&harness.channel), &mut state);
+        let (q_block, mut answer_rx) = freeform_question_prompt(&ids, "세션 이름을 바꿀까요?");
+        let q_id = harness.park_block(&mut ui, q_block).await;
+        apply_turn_chars(&mut ui, "답변", &mut control, Some(&harness.channel), &mut state);
+        assert!(harness.rpc("session.cancel_turn", json!({})).await.get("error").is_none());
+
+        let enter = Event::Key(KeyEvent::from(KeyCode::Enter));
+        let mut repeat_enter_key = KeyEvent::from(KeyCode::Enter);
+        repeat_enter_key.kind = KeyEventKind::Repeat;
+        let repeat_enter = Event::Key(repeat_enter_key);
+        let resize = Event::Resize(104, 32);
+        let char_x = Event::Key(KeyEvent::from(KeyCode::Char('x')));
+        let mut stream =
+            closing_stream([resize.clone(), enter.clone(), repeat_enter.clone(), char_x.clone()]);
+        let mut pending_turn = std::future::pending::<()>();
+        let cancel = poll_closing_priority_event(
+            &mut pending_turn,
+            std::future::pending::<()>(),
+            &mut stream,
+            &ui,
+            &state,
+            Some(&harness.channel),
+        )
+        .await;
+        let _ = apply_closing_event(cancel, &mut stream, &mut ui, &mut control, Some(&harness.channel), &mut state);
+        assert_eq!(answer_rx.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(ui.composer.text(), "/rename draft");
+        assert_retired_dismissed_and_rejected(
+            &mut harness,
+            q_id,
+            "question.respond",
+            json!({ "prompt_id": q_id, "answers": ["late"] }),
+        )
+        .await;
+
+        for expected in [resize, enter.clone(), repeat_enter, char_x] {
+            let next = poll_closing_priority_event(
+                &mut pending_turn,
+                std::future::pending::<()>(),
+                &mut stream,
+                &ui,
+                &state,
+                Some(&harness.channel),
+            )
+            .await;
+            assert!(matches!(
+                &next,
+                super::TurnPriorityEvent::TerminalEvent(Some(Ok(actual))) if *actual == expected
+            ));
+            let _ = apply_closing_event(next, &mut stream, &mut ui, &mut control, Some(&harness.channel), &mut state);
+        }
+        assert_eq!(ui.width(), 104);
+        assert!(ui.deferred.is_empty(), "queued Enter behind resize/repeat must not run /rename");
+        assert_eq!(ui.composer.text(), "/rename draftx");
+
+        finish_turn_for_test(&mut ui, Some(&harness.channel));
+        let fresh = ui.idle_event(&enter);
+        assert!(matches!(&fresh, super::KeyOutcome::Submitted(sub) if sub.text == "/rename draftx"));
+        harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
+    }
+
+    #[tokio::test]
+    async fn d6_tui_ide_stop_isolates_ready_digit_after_resize_or_release_and_bounds_peek() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
+        use runtime::message_stream::PermissionDecision;
+
+        let ids = BlockIdGen::default();
+        let mut harness = IdeTestHarness::open().await;
+        let turn_id = harness.channel.begin_turn();
+        let _ = harness.next_frame().await;
+
+        let mut release_1 = KeyEvent::from(KeyCode::Char('1'));
+        release_1.kind = KeyEventKind::Release;
+        for (call_id, lead) in [
+            ("toolu_d6_resize_1", Event::Resize(100, 30)),
+            ("toolu_d6_release_1", Event::Key(release_1)),
+        ] {
+            let mut ui = marks_turn();
+            let mut control = ClosingTurnControl::default();
+            let mut state = super::TurnPriorityState::default();
+            let (perm_block, mut decision_rx) = permission_prompt(&ids, call_id, "bash");
+            let perm_id = harness.park_block(&mut ui, perm_block).await;
+            assert!(harness.rpc("session.cancel_turn", json!({})).await.get("error").is_none());
+
+            let key_1 = Event::Key(KeyEvent::from(KeyCode::Char('1')));
+            let mut stream = closing_stream([lead, key_1.clone()]);
+            let mut pending_turn = std::future::pending::<()>();
+            let cancel = poll_closing_priority_event(
+                &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+            ).await;
+            let _ = apply_closing_event(cancel, &mut stream, &mut ui, &mut control, Some(&harness.channel), &mut state);
+            assert_eq!(decision_rx.try_recv(), Ok(PermissionDecision::Deny));
+            assert_retired_dismissed_and_rejected(
+                &mut harness, perm_id, "permission.respond",
+                json!({ "prompt_id": perm_id, "decision": "allow_once" }),
+            ).await;
+
+            for _ in 0..2 {
+                let next = poll_closing_priority_event(
+                    &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+                ).await;
+                let _ = apply_closing_event(next, &mut stream, &mut ui, &mut control, Some(&harness.channel), &mut state);
+            }
+            assert!(ui.composer.is_empty(), "{call_id}: ready `1` behind transparent event must be isolated");
+            let _ = apply_one(
+                super::TurnPriorityEvent::<()>::TerminalEvent(Some(Ok(key_1))),
+                &mut ui, &mut control, Some(&harness.channel), &mut state,
+            );
+            assert_eq!(ui.composer.text(), "1", "{call_id}: fresh `1` must be preserved");
+        }
+
+        let mut ui = marks_turn();
+        let mut control = ClosingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+        let (perm_block, mut decision_rx) = permission_prompt(&ids, "toolu_d6_bounded", "bash");
+        let perm_id = harness.park_block(&mut ui, perm_block).await;
+        assert!(harness.rpc("session.cancel_turn", json!({})).await.get("error").is_none());
+
+        let mut stream = closing_raw_stream(
+            (0..80).map(|_| Some(Ok(Event::Resize(100, 30)))).chain(std::iter::once(None)),
+        );
+        let mut pending_turn = std::future::pending::<()>();
+        let cancel = poll_closing_priority_event(
+            &mut pending_turn, std::future::pending::<()>(), &mut stream, &ui, &state, Some(&harness.channel),
+        ).await;
+        let _ = apply_closing_event(cancel, &mut stream, &mut ui, &mut control, Some(&harness.channel), &mut state);
+        assert_eq!(decision_rx.try_recv(), Ok(PermissionDecision::Deny));
+        assert!(closing_stream_polls(&stream) <= 64, "ready peek must be bounded");
+        assert_eq!(take_ready_closing_event(&mut stream), Event::Resize(100, 30));
+        assert_retired_dismissed_and_rejected(
+            &mut harness, perm_id, "permission.respond",
+            json!({ "prompt_id": perm_id, "decision": "allow_once" }),
+        ).await;
+        harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
+    }
+
+    #[test]
+    fn d6_tui_tab_queued_exit_blocks_queued_permissions_prompt_and_autonomy() {
+        let (mut ui, live_cell) = workspace_write_ui_with_cell();
+        let mut control = ClosingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+
+        queue_turn_line(&mut ui, "/exit ", &mut control, None, &mut state);
+        queue_turn_line(&mut ui, "/permissions danger-full-access", &mut control, None, &mut state);
+        queue_turn_line(&mut ui, "follow-up prompt", &mut control, None, &mut state);
+        assert!(ui.exit.is_none());
+
+        let mut stream = pending_closing_stream();
+        let step = step_post_turn_chain_for_test(false, &mut stream, &mut ui, false);
+        assert_eq!(ui.exit, Some(super::ExitReason::UserExit));
+        assert_eq!(ui.permission_mode, super::PermissionMode::WorkspaceWrite);
+        assert_eq!(
+            *live_cell.lock().expect("lock live cell"),
+            Some(super::PermissionMode::WorkspaceWrite)
+        );
+        assert!(step.next_turn.is_none(), "queued prompt after /exit must not start");
+        assert!(!step.autonomy_allowed, "autonomy must not start after queued /exit");
+        assert!(ui.pending_input.pop_next_turn().is_none());
+    }
+
+    #[tokio::test]
+    async fn d6_tui_termination_outranks_idle_keys_and_turn_boundary_isolates_eof_and_ctrl_c() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+        let shift_tab = Event::Key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let char_a = Event::Key(KeyEvent::from(KeyCode::Char('a')));
+
+        // 1. Idle: SIGTERM/SIGHUP outranks ready Shift+Tab without polling the key; normal key still delivers.
+        let mut idle_stream = closing_stream([shift_tab.clone()]);
+        let terminated = poll_idle_input_for_test(std::future::ready(()), &mut idle_stream).await;
+        assert!(matches!(terminated, TestIdleInput::Terminated));
+        assert_eq!(closing_stream_polls(&idle_stream), 0);
+        let normal_idle =
+            poll_idle_input_for_test(std::future::pending::<()>(), &mut idle_stream).await;
+        assert!(matches!(
+            normal_idle,
+            TestIdleInput::TerminalEvent(Some(Ok(actual))) if actual == shift_tab
+        ));
+
+        // 2. TurnDone + ready SIGTERM or EOF: keep TurnDone, block queued permission escalation & autonomy.
+        for sigterm in [true, false] {
+            let (mut ui, live_cell) = workspace_write_ui_with_cell();
+            let mut control = ClosingTurnControl::default();
+            let mut state = super::TurnPriorityState::default();
+            queue_turn_line(&mut ui, "/permissions danger-full-access", &mut control, None, &mut state);
+
+            let mut stream = if sigterm {
+                pending_closing_stream()
+            } else {
+                closing_raw_stream([None])
+            };
+            let mut ready_turn = std::future::ready("completed");
+            let done = if sigterm {
+                poll_closing_priority_event(
+                    &mut ready_turn, std::future::ready(()), &mut stream, &ui, &state, None,
+                ).await
+            } else {
+                poll_closing_priority_event(
+                    &mut ready_turn, std::future::pending::<()>(), &mut stream, &ui, &state, None,
+                ).await
+            };
+            assert!(matches!(done, super::TurnPriorityEvent::TurnDone(label) if *label == "completed"));
+
+            let step = step_post_turn_chain_for_test(sigterm, &mut stream, &mut ui, false);
+            assert_eq!(ui.exit, Some(super::ExitReason::UserExit));
+            assert_eq!(ui.permission_mode, super::PermissionMode::WorkspaceWrite);
+            assert_eq!(
+                *live_cell.lock().expect("lock live cell"),
+                Some(super::PermissionMode::WorkspaceWrite)
+            );
+            assert!(step.next_turn.is_none());
+            assert!(!step.autonomy_allowed);
+        }
+
+        // 3. TurnDone + ready Ctrl-C + normal `a`: next queued turn starts uncancelled and keeps `a`, while a new Ctrl-C cancels it.
+        let mut ui = marks_turn();
+        let mut control = ClosingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+        queue_turn_line(&mut ui, "next queued turn", &mut control, None, &mut state);
+
+        let mut stream = closing_stream([ctrl_c.clone(), char_a.clone()]);
+        let mut ready_turn = std::future::ready("done");
+        let done = poll_closing_priority_event(
+            &mut ready_turn, std::future::pending::<()>(), &mut stream, &ui, &state, None,
+        ).await;
+        assert!(matches!(done, super::TurnPriorityEvent::TurnDone(label) if *label == "done"));
+
+        let step = step_post_turn_chain_for_test(false, &mut stream, &mut ui, false);
+        assert_eq!(step.next_turn.as_deref(), Some("next queued turn"));
+        assert_eq!(ui.exit, None);
+
+        let mut next_turn = std::future::pending::<()>();
+        let first_on_next = poll_closing_priority_event(
+            &mut next_turn, std::future::pending::<()>(), &mut stream, &ui, &state, None,
+        ).await;
+        assert!(
+            matches!(&first_on_next, super::TurnPriorityEvent::TerminalEvent(Some(Ok(actual))) if *actual == char_a),
+            "prior turn Ctrl-C must not leak into next queued turn; normal `a` must arrive first"
+        );
+        let _ = apply_closing_event(first_on_next, &mut stream, &mut ui, &mut control, None, &mut state);
+        assert_eq!(control.cancels.get(), 0);
+        assert_eq!(ui.composer.text(), "a");
+
+        stream.inner.items.push_back(Some(Ok(ctrl_c)));
+        let fresh_cancel = poll_closing_priority_event(
+            &mut next_turn, std::future::pending::<()>(), &mut stream, &ui, &state, None,
+        ).await;
+        let _ = apply_closing_event(fresh_cancel, &mut stream, &mut ui, &mut control, None, &mut state);
+        assert_eq!(control.cancels.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn d6_tui_esc_steer_cancel_blocks_late_permission_and_question_prompts_and_ids() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let ids = BlockIdGen::default();
+        let mut harness = IdeTestHarness::open().await;
+        let turn_id = harness.channel.begin_turn();
+        let _ = harness.next_frame().await;
+
+        let mut ui = marks_turn();
+        let mut control = ClosingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+
+        apply_turn_line(&mut ui, "queued steer", &mut control, Some(&harness.channel), &mut state);
+        assert_eq!(control.steers.borrow().as_slice(), ["queued steer"]);
+
+        let esc = super::TurnPriorityEvent::<()>::TerminalEvent(Some(Ok(Event::Key(
+            KeyEvent::from(KeyCode::Esc),
+        ))));
+        let outcome = apply_one(esc, &mut ui, &mut control, Some(&harness.channel), &mut state);
+        assert!(matches!(outcome, super::TurnPriorityOutcome::Continue { should_draw: true }));
+        assert_eq!(control.interrupt_to_sends.get(), 1);
+        assert_eq!(control.cancels.get(), 0);
+        assert!(ui.pending_input.has_interrupted_steers());
+        assert_eq!(ui.exit, None);
+
+        let (late_perm, mut perm_decision) = permission_prompt(&ids, "toolu_d6_steer_perm", "bash");
+        let (late_question, mut question_answer) = freeform_question_prompt(&ids, "뒤늦은 질문?");
+        for block in [late_perm, late_question] {
+            let (_tx, mut block_rx) = tokio::sync::mpsc::channel(4);
+            let mut last_assistant = String::new();
+            let mut permission_blocked = false;
+            let mut question_blocked = false;
+            let mut batch = super::TurnBlockBatchContext {
+                session_id: "tui-test-session",
+                last_assistant: &mut last_assistant,
+                autonomous_writes: false,
+                closing: state.is_closing(ui.exit.is_some()),
+                permission_blocked: &mut permission_blocked,
+                question_blocked: &mut question_blocked,
+                last_draw: std::time::Instant::now(),
+                now: None,
+            };
+            let _ = super::process_turn_block_batch(
+                &mut ui,
+                block,
+                &mut block_rx,
+                &mut batch,
+                |item| harness.channel.publish(item),
+                || {},
+            );
+        }
+        assert_eq!(perm_decision.try_recv(), Ok(PermissionDecision::Deny));
+        assert_eq!(question_answer.try_recv(), Err(TryRecvError::Closed));
+        assert!(ui.parked.is_none(), "late prompts after Esc steer cancel must not park");
+        assert_eq!(harness.channel.live_prompts(), 0, "late prompts after Esc steer cancel must not publish IDE prompt_id");
+        assert_eq!(ui.pending_input.take_interrupted_steers(), Some(vec!["queued steer".to_string()]));
+        harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
     }
 
     #[test]
