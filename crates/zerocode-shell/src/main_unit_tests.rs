@@ -2483,6 +2483,15 @@ fn platform_tray_settings_match_orcas_defaults_and_share_one_native_owner() {
             && native.contains("app.emit_to(crate::MAIN_WINDOW_LABEL, \"settings:open\", ())"),
         "the preferences do not own one live native-tray lifecycle"
     );
+    let quit = block_after(native, "QUIT_ID => {");
+    let approved = block_after(
+        shipped_backend(),
+        "if let Some(road) = exit_runtime::approved_quit()",
+    );
+    let exiting = block_after(
+        include_str!("main.rs"),
+        "tauri::RunEvent::ExitRequested { api, code, .. } => {",
+    );
     assert!(
         shipped_backend().contains("set_show_menu_bar_icon,")
             && shipped_backend().contains("set_minimize_to_tray_on_close,")
@@ -2495,7 +2504,11 @@ fn platform_tray_settings_match_orcas_defaults_and_share_one_native_owner() {
             && shipped_backend().contains("api.prevent_close();")
             && native.contains("app.tray_by_id(TRAY_ID).is_some()")
             && native.contains("self.notify_minimized_once(app)")
-            && native.contains("native_tray().begin_exit();"),
+            && quit.contains("crate::cmd::appearance::tray_quit_asks_first(app);")
+            && !quit.contains("app.exit(")
+            && !quit.contains("native_tray().begin_exit();")
+            && approved.contains("app.exit(0);")
+            && exiting.contains("native_tray().begin_exit();"),
         "tray patches, boot restore, close interception, or activity lifecycle are not wired"
     );
 }

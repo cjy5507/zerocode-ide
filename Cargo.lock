@@ -8257,6 +8257,7 @@ dependencies = [
  "dirs",
  "dunce",
  "flate2",
+ "gtk",
  "h2",
  "hkdf",
  "http",

@@ -8,23 +8,7 @@ pub(crate) fn confirm(locale: &str) -> bool {
     let Some(main) = MainThreadMarker::new() else {
         return false;
     };
-    // The web catalogs may not have loaded. Use the same close and cancel
-    // labels, without offering a wait the person might not be able to undo.
-    let (title, cancel, quit) = match locale {
-        "en" => ("Closing now cuts work in progress", "Cancel", "Quit now"),
-        "ja" => (
-            "今閉じると進行中の作業が中断されます",
-            "キャンセル",
-            "今すぐ終了",
-        ),
-        "zh" => ("现在关闭会中断正在进行的工作", "取消", "立即退出"),
-        "es" => (
-            "Cerrar ahora corta el trabajo en curso",
-            "Cancelar",
-            "Salir ahora",
-        ),
-        _ => ("지금 닫으면 도는 일이 끊깁니다", "취소", "지금 종료"),
-    };
+    let (title, cancel, quit) = crate::native_close::labels(locale);
     #[allow(deprecated)] // activate() alone needs macOS 14.
     NSApplication::sharedApplication(main).activateIgnoringOtherApps(true);
     let alert = NSAlert::new(main);

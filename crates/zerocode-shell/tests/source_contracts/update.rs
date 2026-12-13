@@ -504,8 +504,8 @@ fn the_way_out_waits_on_the_beat_and_goes_by_the_one_restart_road() {
 /// t-6428: the main window's close — the road the window was left by nine
 /// times in nine over the 37 hours measured before this — asks the same
 /// census before it goes. The tray's hide still comes first; a close the
-/// person chose, or one the road went for them, passes; one already asked
-/// about keeps its question or its wait; otherwise work in progress holds
+/// person chose, or one the road went for them, passes; where there is no
+/// separate Quit, the window can retry a wait. Work in progress holds
 /// the close and the window asks through the one question function. The
 /// press is judged in `exit_runtime::close_pressed`, whose own tests hold
 /// its order (t-49062); the window hands it the one census, the one
@@ -534,8 +534,6 @@ fn closing_the_window_asks_the_one_census_first() {
         "take_census(&self.0).busy()",
         "\"exit:ask\"",
         "\"exit:overdue\"",
-        "exit_runtime::confirm_native(close_id,",
-        "crate::macos_close::confirm(locale)",
         "LeaveCensus::of(exit_runtime::Asking::Close, busy)",
         "leave(&handle, exit_runtime::Asking::Close)",
     ] {
@@ -544,6 +542,14 @@ fn closing_the_window_asks_the_one_census_first() {
             "the close's doors lost `{needle}`:\n{doors}"
         );
     }
+    assert!(block_after(doors, "fn window_is_only_exit(").contains("cfg!(target_os = \"linux\")"));
+    let fallback = block_after(doors, "fn fallback(");
+    let scheduled = block_after(fallback, ".run_on_main_thread(move ||");
+    let question = block_after(scheduled, "if exit_runtime::confirm_native(close_id, ||");
+    assert!(question.contains("crate::macos_close::confirm(locale)"));
+    assert!(question.contains("crate::native_close::confirm(&app, locale)"));
+    assert!(scheduled.contains("leave(&app, exit_runtime::Asking::Close)"));
+    assert!(fallback.contains("\"exit:withdraw-close\""));
     let window = window_source();
     let heard = block_after(window, "listen(\"exit:ask\"");
     assert!(
@@ -554,4 +560,25 @@ fn closing_the_window_asks_the_one_census_first() {
         heard.contains("askLeaving(census"),
         "the window's close is asked some other way:\n{heard}"
     );
+}
+
+#[test]
+fn native_close_defaults_to_cancel_and_accepts_only_the_quit_button() {
+    let native = strip_rust_comments(include_str!("../../src/native_close.rs"));
+    for needle in [
+        "window.hwnd()",
+        "MessageBoxW(",
+        "MB_OKCANCEL | MB_DEFBUTTON2",
+        "response == IDOK",
+        "window.gtk_window()",
+        "MessageDialog::new(",
+        "let stay = dialog.add_button(cancel, ResponseType::Cancel)",
+        "dialog.add_button(quit, ResponseType::Accept)",
+        "dialog.set_default_response(ResponseType::Cancel)",
+        "stay.grab_focus()",
+        "dialog.destroy()",
+        "response == ResponseType::Accept",
+    ] {
+        assert!(native.contains(needle), "native close lost `{needle}`");
+    }
 }

@@ -171,6 +171,7 @@ mod macos_quit;
 mod model_connection_checks;
 #[path = "model_connections.rs"]
 mod model_connection_store;
+mod native_close;
 mod native_screen;
 mod native_tray;
 mod notify_call;
