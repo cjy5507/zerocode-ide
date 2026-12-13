@@ -68,31 +68,37 @@ pub struct PasteAccumulator {
 impl PasteAccumulator {
     /// 개행이 벗겨진 줄 하나를 먹이고, 제출이 완성되면 돌려준다.
     pub fn push_line(&mut self, raw: &str) -> Option<String> {
-        if let Some(buffer) = self.open.as_mut() {
-            if let Some(end) = raw.find(PASTE_END) {
-                buffer.push('\n');
-                buffer.push_str(&raw[..end]);
-                buffer.push_str(&raw[end + PASTE_END.len()..]);
-                return self.open.take();
+        let (mut buffer, mut in_paste) = if let Some(mut open) = self.open.take() {
+            open.push('\n');
+            (open, true)
+        } else {
+            if !raw.contains(PASTE_START) {
+                return Some(raw.to_string());
             }
-            buffer.push('\n');
-            buffer.push_str(raw);
-            return None;
-        }
-        let Some(start) = raw.find(PASTE_START) else {
-            return Some(raw.to_string());
+            (String::new(), false)
         };
-        let mut text = String::new();
-        text.push_str(&raw[..start]);
-        let rest = &raw[start + PASTE_START.len()..];
-        if let Some(end) = rest.find(PASTE_END) {
-            text.push_str(&rest[..end]);
-            text.push_str(&rest[end + PASTE_END.len()..]);
-            return Some(text);
+
+        let mut rest = raw;
+        loop {
+            if in_paste {
+                let Some((inside, after)) = rest.split_once(PASTE_END) else {
+                    buffer.push_str(rest);
+                    self.open = Some(buffer);
+                    return None;
+                };
+                buffer.push_str(inside);
+                rest = after;
+                in_paste = false;
+            } else {
+                let Some((before, after)) = rest.split_once(PASTE_START) else {
+                    buffer.push_str(rest);
+                    return Some(buffer);
+                };
+                buffer.push_str(before);
+                rest = after;
+                in_paste = true;
+            }
         }
-        text.push_str(rest);
-        self.open = Some(text);
-        None
     }
 
     /// EOF 시 열린 봉투가 있으면 그대로 제출로 만든다.

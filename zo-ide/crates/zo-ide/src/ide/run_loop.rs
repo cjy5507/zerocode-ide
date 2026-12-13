@@ -1443,12 +1443,13 @@ fn drain_ready_input_before_prompt<W: Write, H: TurnLoopHooks>(
     renderer: &mut Renderer<W>,
     hooks: &mut H,
 ) {
-    if state.pending.is_some() || !state.input_open {
+    if policy.unattended || state.pending.is_some() || !state.input_open {
         return;
     }
-    // Drain only what is already queued when a new prompt arrives (plus one
-    // probe for closure) so an earlier `/exit`, EOF, or ordinary steer line is
-    // handled before the prompt parks without letting input starve rendering.
+    // Drain only what is already queued on an interactive terminal when a new
+    // prompt arrives (plus one probe for closure) so an earlier `/exit`, EOF,
+    // or ordinary steer line is handled before the prompt parks without
+    // letting input starve rendering or steering piped prompt answers.
     let mut remaining = input_rx.len().saturating_add(1);
     while state.input_open && state.pending.is_none() && remaining > 0 {
         remaining -= 1;
@@ -1475,7 +1476,7 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
 ) -> Option<PromptKind> {
     let is_permission = matches!(&block, RenderBlock::PermissionPrompt(_));
     let is_question = matches!(&block, RenderBlock::UserQuestionPrompt(_));
-    if is_permission || is_question {
+    if !policy.unattended && (is_permission || is_question) {
         drain_ready_input_before_prompt(input_rx, state, policy, renderer, hooks);
     }
     hooks.observe_block(&block);
