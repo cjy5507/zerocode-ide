@@ -47,7 +47,7 @@ use super::cells::{self, MarkdownStream};
 use super::clipboard_paste::paste_image_to_temp_png;
 use super::composer::{Composer, EffortTier, StashAction, Submission};
 use super::fast;
-use super::input::{is_plain_press, TerminalInbox};
+use super::input::{is_plain_press, InboxEvents, InputEvent, TerminalInbox};
 use super::footer_hints::{EnterKey, FooterHints, HintMode};
 use super::keymap::{self, Action};
 use super::models;
@@ -1075,7 +1075,7 @@ async fn recv_agent_followup(pump: &mut Option<AgentCompletionPump>) -> AgentFol
     }
 }
 
-type AppEvents = PeekableEvents<TerminalInbox>;
+type AppEvents = PeekableEvents<InboxEvents, InputEvent>;
 
 /// What the shared autonomy driver borrows from the TUI: the app (session,
 /// screen, reporter) and the event stream a turn reads.
@@ -3554,10 +3554,20 @@ impl Ui {
     // ------------------------------------------------------------------
 
     /// 유휴 상태의 한 사건.
+    #[cfg(test)]
     fn idle_event(&mut self, event: &Event) -> KeyOutcome {
+        self.idle_input_event(event, false)
+    }
+
+    fn idle_input_event(&mut self, event: &Event, ambiguous: bool) -> KeyOutcome {
         match event {
             Event::Resize(cols, rows) => {
                 self.resize(*cols, *rows);
+                KeyOutcome::Nothing
+            }
+            #[cfg(unix)]
+            Event::Paste(text) if text.is_empty() => {
+                self.note(SystemLevel::Warn, "Paste discarded: limit is 16 MiB. Paste smaller sections.");
                 KeyOutcome::Nothing
             }
             Event::Paste(text) => {
@@ -3606,7 +3616,7 @@ impl Ui {
                     return KeyOutcome::Nothing;
                 }
                 if self.parked.is_some() {
-                    self.parked_key(*key);
+                    self.parked_key_input(*key, ambiguous, events::channel());
                     return KeyOutcome::Nothing;
                 }
                 if self.transcript().is_some() {
@@ -3632,7 +3642,7 @@ impl Ui {
                     return self.session_picker_key(*key);
                 }
                 if self.permissions_mut().is_some() {
-                    return self.permission_picker_key(*key);
+                    return self.permission_picker_key_input(*key, ambiguous);
                 }
                 if self.theme_picker_key(*key) {
                     return KeyOutcome::Nothing;
@@ -4521,9 +4531,16 @@ impl Ui {
 
     /// `/permissions` 피커의 키 — Codex 번호 피커와 같은 ↑↓·숫자·Enter·Esc
     /// 문법을 쓰되, 확정 결과는 기존 zo [`PermissionMode`]로 올린다.
+    #[cfg(test)]
     fn permission_picker_key(&mut self, key: KeyEvent) -> KeyOutcome {
+        self.permission_picker_key_input(key, false)
+    }
+
+    fn permission_picker_key_input(&mut self, key: KeyEvent, ambiguous: bool) -> KeyOutcome {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        if matches!(key.code, KeyCode::Enter | KeyCode::Char('0'..='9')) && !is_plain_press(key) {
+        if matches!(key.code, KeyCode::Enter | KeyCode::Char('0'..='9'))
+            && (ambiguous || !is_plain_press(key))
+        {
             return KeyOutcome::Nothing;
         }
         let mut confirm = false;
@@ -5052,12 +5069,22 @@ impl Ui {
     /// 프롬프트가 파킹된 동안의 키. 권한은 번호 다이얼로그, 질문은
     /// [`Self::question_key`] 의 오버레이가 받는다.
     fn parked_key(&mut self, key: KeyEvent) {
-        self.parked_key_on(key, events::channel());
+        self.parked_key_input(key, false, events::channel());
     }
 
+    #[cfg(test)]
     fn parked_key_on(&mut self, key: KeyEvent, ide: Option<&events::EventsChannel>) {
+        self.parked_key_input(key, false, ide);
+    }
+
+    fn parked_key_input(
+        &mut self,
+        key: KeyEvent,
+        ambiguous: bool,
+        ide: Option<&events::EventsChannel>,
+    ) {
         if self.parked_question().is_some() {
-            self.question_key(key);
+            self.question_key_input(key, ambiguous);
             // Over, not moved on to another question of its call.
             if self.parked.is_none() && self.moving_keys.is_none() {
                 self.give_back_question_aside();
@@ -5068,6 +5095,46 @@ impl Ui {
             return;
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ambiguous {
+            if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c')) {
+                self.dismiss_parked(ide);
+                return;
+            }
+            let Some(parked) = self.parked.as_mut() else {
+                return;
+            };
+            let ParkedScreen::Dialog(ref mut dialog) = parked.screen else {
+                return;
+            };
+            // An ambiguous key from an aborted colour reply may only choose an
+            // explicit Deny row; otherwise clear the preselected default so a
+            // trailing Enter cannot approve it.
+            if let KeyCode::Char(ch) = key.code {
+                if let Some(index) = ch
+                    .to_digit(10)
+                    .and_then(|d| usize::try_from(d).ok())
+                    .filter(|&i| i >= 1 && i <= dialog.options.len())
+                {
+                    let is_deny = matches!(
+                        &parked.prompt,
+                        PendingPrompt::Permission(prompt)
+                            if prompt
+                                .choices
+                                .get(index - 1)
+                                .is_some_and(|c| c.decision == PermissionDecision::Deny)
+                    );
+                    if is_deny {
+                        dialog.selected = Some(index - 1);
+                        self.answer_dialog(ide);
+                        return;
+                    }
+                }
+            }
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char('0'..='9')) {
+                dialog.selected = None;
+            }
+            return;
+        }
         let mut confirm = false;
         if let Some(dialog) = self.parked.as_mut().and_then(|parked| match parked.screen {
             ParkedScreen::Dialog(ref mut dialog) => Some(dialog),
@@ -5153,7 +5220,12 @@ impl Ui {
     /// 사이를 옮기고 마지막 뒤에는 `Submit` 탭이 선다. 커서가 자유 답 행에
     /// 서면 입력이 열리고, 그동안 ←/→ 는 글 안에서 움직인다. Esc 는 질문
     /// 전체를 거절하고, 친 글은 입력칸에 남긴다.
+    #[cfg(test)]
     fn question_key(&mut self, key: KeyEvent) {
+        self.question_key_input(key, false);
+    }
+
+    fn question_key_input(&mut self, key: KeyEvent, ambiguous: bool) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c')) {
             self.decline_question();
@@ -5164,7 +5236,7 @@ impl Ui {
         };
         let choice = question.is_review() || (!question.is_freeform() && !question.is_other_input());
         if (key.code == KeyCode::Enter || (choice && matches!(key.code, KeyCode::Char('0'..='9' | ' '))))
-            && !is_plain_press(key)
+            && (ambiguous || !is_plain_press(key))
         {
             return;
         }
@@ -5694,9 +5766,21 @@ impl Ui {
     ///
     /// 취소와 스티어는 화면이 아니라 배선이라 [`TurnScaffold`] 가 든다 — 여기서는
     /// 어떤 키가 그것을 부르는지만 정한다.
+    #[cfg(test)]
     fn turn_event(
         &mut self,
         event: &Event,
+        turn: &impl TurnControl,
+        exit_after: &mut bool,
+        ide: Option<&events::EventsChannel>,
+    ) -> bool {
+        self.turn_input_event(event, false, turn, exit_after, ide)
+    }
+
+    fn turn_input_event(
+        &mut self,
+        event: &Event,
+        ambiguous: bool,
         turn: &impl TurnControl,
         exit_after: &mut bool,
         ide: Option<&events::EventsChannel>,
@@ -5708,6 +5792,11 @@ impl Ui {
                 true
             }
             Event::Paste(_) if closing => false,
+            #[cfg(unix)]
+            Event::Paste(text) if text.is_empty() => {
+                self.note(SystemLevel::Warn, "Paste discarded: limit is 16 MiB. Paste smaller sections.");
+                true
+            }
             Event::Paste(text) => {
                 if self.parked.is_some() {
                     if self.parked_question().is_some()
@@ -5746,7 +5835,7 @@ impl Ui {
                     return false;
                 }
                 tools::KeyboardPresence::process().note_input();
-                let handled = self.turn_key(key, turn, exit_after, ide);
+                let handled = self.turn_key_input(key, ambiguous, turn, exit_after, ide);
                 if self.exit.is_some() {
                     *exit_after = true;
                 }
@@ -5774,7 +5863,7 @@ impl Ui {
     /// Split out of [`Self::turn_event`] so the event dispatch stays readable:
     /// the other arms are two lines each and this one carries every mid-turn
     /// binding.
-    fn turn_overlay_key(&mut self, key: &KeyEvent, action: Option<Action>) -> bool {
+    fn turn_overlay_key(&mut self, key: &KeyEvent, ambiguous: bool, action: Option<Action>) -> bool {
         if self.transcript().is_some() {
             self.transcript_key(*key);
             return true;
@@ -5797,7 +5886,7 @@ impl Ui {
             return true;
         }
         if self.permissions_mut().is_some() {
-            if let KeyOutcome::Permission(mode) = self.permission_picker_key(*key) {
+            if let KeyOutcome::Permission(mode) = self.permission_picker_key_input(*key, ambiguous) {
                 self.take_permission_mode_mid_turn(mode);
             }
             return true;
@@ -5825,9 +5914,21 @@ impl Ui {
         self.shortcut_overlay_key(key, action)
     }
 
+    #[cfg(test)]
     fn turn_key(
         &mut self,
         key: &KeyEvent,
+        turn: &impl TurnControl,
+        exit_after: &mut bool,
+        ide: Option<&events::EventsChannel>,
+    ) -> bool {
+        self.turn_key_input(key, false, turn, exit_after, ide)
+    }
+
+    fn turn_key_input(
+        &mut self,
+        key: &KeyEvent,
+        ambiguous: bool,
         turn: &impl TurnControl,
         exit_after: &mut bool,
         ide: Option<&events::EventsChannel>,
@@ -5842,15 +5943,18 @@ impl Ui {
             return false;
         }
         if self.parked.is_some() {
-            self.parked_key_on(*key, ide);
+            self.parked_key_input(*key, ambiguous, ide);
             return true;
         }
         if let Some(held) = self.moving_keys.as_mut() {
-            held.push(*key);
+            let control = key.modifiers.contains(KeyModifiers::CONTROL);
+            if !ambiguous || key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c')) {
+                held.push(*key);
+            }
             return true;
         }
         let action = keymap::match_shortcut(key, true, self.composer.is_empty());
-        if self.turn_overlay_key(key, action) {
+        if self.turn_overlay_key(key, ambiguous, action) {
             return true;
         }
         if action == Some(Action::OpenTranscript) {
@@ -7434,7 +7538,7 @@ impl App {
         inbox: TerminalInbox,
     ) -> Result<(ExitReason, Option<SessionSummary>, String), Box<dyn std::error::Error>> {
         self.boot();
-        let mut events = PeekableEvents::new(inbox);
+        let mut events = PeekableEvents::new(inbox.into_events());
         let mut ticker = tokio::time::interval(FRAME_TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // 유휴의 터미널 살핌은 타이머가 아니라 박동을 기다린다 — 돌고 있는 것이
@@ -7473,11 +7577,11 @@ impl App {
                     TerminationSignals::delivered(&mut self.signals),
                     &mut events,
                 ) => match input {
-                    IdleInputEvent::TerminalEvent(Some(Ok(event))) => {
+                    IdleInputEvent::TerminalEvent(Some(Ok(input))) => {
                         if events.inner.disconnected() {
                             break ExitReason::UserExit;
                         }
-                        match self.ui.idle_event(&event) {
+                        match self.ui.idle_input_event(&input.event, input.ambiguous) {
                             KeyOutcome::Submitted(line) => {
                                 if let Some(work) = self.submit(&line) {
                                     // Heap-pinned: the chain grew past clippy's large-future line when the
@@ -7634,7 +7738,7 @@ impl App {
         // this pane by hand has to be able to tell it from a session they
         // started themselves.
         self.ui.note(SystemLevel::Info, &banner);
-        let mut events = PeekableEvents::new(inbox);
+        let mut events = PeekableEvents::new(inbox.into_events());
         let transcript = self.session().handle.path.clone();
         // Without it the parent reads this pane as "0 tool uses · no new
         // output" for as long as it works (t-11354); it says less, never
@@ -7805,11 +7909,13 @@ impl App {
                     TerminationSignals::delivered(&mut self.signals),
                     events,
                 ) => match input {
-                    IdleInputEvent::TerminalEvent(Some(Ok(event))) => {
+                    IdleInputEvent::TerminalEvent(Some(Ok(input))) => {
                         if events.inner.disconnected() {
                             return IdleOutcome::Close(CloseReason::UserExit);
                         }
-                        if let KeyOutcome::Submitted(_) = self.ui.idle_event(&event) {
+                        if let KeyOutcome::Submitted(_) =
+                            self.ui.idle_input_event(&input.event, input.ambiguous)
+                        {
                             self.ui.note(SystemLevel::Info, super::strings::TEAMMATE_PARENT_DRIVES);
                         }
                         if self.ui.exit.take().is_some() {
@@ -9952,12 +10058,36 @@ enum TurnBoundaryEvents {
     InputLost,
 }
 
-enum PeekedEvent {
-    Eof,
-    Item(std::io::Result<Event>),
+trait InputItem: Sized {
+    fn event(&self) -> &Event;
+
+    fn ambiguous(&self) -> bool {
+        false
+    }
 }
 
-trait BufferedInput: futures_util::Stream<Item = std::io::Result<Event>> + Unpin {
+impl InputItem for Event {
+    fn event(&self) -> &Event {
+        self
+    }
+}
+
+impl InputItem for InputEvent {
+    fn event(&self) -> &Event {
+        &self.event
+    }
+
+    fn ambiguous(&self) -> bool {
+        self.ambiguous
+    }
+}
+
+enum PeekedEvent<E = Event> {
+    Eof,
+    Item(std::io::Result<E>),
+}
+
+trait BufferedInput<E = Event>: futures_util::Stream<Item = std::io::Result<E>> + Unpin {
     fn stop_prefix(&mut self) -> usize;
 
     fn input_lost(&self) -> bool {
@@ -9965,9 +10095,19 @@ trait BufferedInput: futures_util::Stream<Item = std::io::Result<Event>> + Unpin
     }
 }
 
-impl BufferedInput for TerminalInbox {
+impl BufferedInput<Event> for TerminalInbox {
     fn stop_prefix(&mut self) -> usize {
         TerminalInbox::stop_prefix(self)
+    }
+
+    fn input_lost(&self) -> bool {
+        self.disconnected()
+    }
+}
+
+impl BufferedInput<InputEvent> for InboxEvents {
+    fn stop_prefix(&mut self) -> usize {
+        InboxEvents::stop_prefix(self)
     }
 
     fn input_lost(&self) -> bool {
@@ -9981,14 +10121,14 @@ struct PromptScan {
     remaining: usize,
 }
 
-struct PeekableEvents<S> {
+struct PeekableEvents<S, E = Event> {
     inner: S,
-    peeked: VecDeque<PeekedEvent>,
+    peeked: VecDeque<PeekedEvent<E>>,
     inner_ended: bool,
     prompt_scan: Option<PromptScan>,
 }
 
-impl<S> PeekableEvents<S> {
+impl<S, E> PeekableEvents<S, E> {
     const fn new(inner: S) -> Self {
         Self {
             inner,
@@ -9999,9 +10139,10 @@ impl<S> PeekableEvents<S> {
     }
 }
 
-impl<S> PeekableEvents<S>
+impl<S, E> PeekableEvents<S, E>
 where
-    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+    S: futures_util::Stream<Item = std::io::Result<E>> + Unpin,
+    E: InputItem,
 {
     fn poll_one_ready(&mut self) -> bool {
         if self.inner_ended {
@@ -10022,7 +10163,7 @@ where
                 self.peeked.push_back(PeekedEvent::Item(Err(err)));
             }
             Some(Ok(event)) => {
-                self.record_queued_event(&event);
+                self.record_queued_event(event.event());
                 self.peeked.push_back(PeekedEvent::Item(Ok(event)));
             }
         }
@@ -10046,7 +10187,7 @@ where
             let PeekedEvent::Item(Ok(event)) = item else {
                 return matched;
             };
-            keys.record(event, &matched);
+            keys.record(event.event(), &matched);
         }
         if remaining != 0 {
             self.prompt_scan = Some(PromptScan { keys, matched: Arc::clone(&matched), remaining });
@@ -10066,9 +10207,8 @@ where
                 PeekedEvent::Eof | PeekedEvent::Item(Err(_)) => {
                     return TurnBoundaryEvents::InputLost;
                 }
-                PeekedEvent::Item(Ok(Event::Key(key)))
-                    if keymap::match_shortcut(key, true, true)
-                        == Some(Action::InterruptOrQuit) =>
+                PeekedEvent::Item(Ok(item))
+                    if matches!(item.event(), Event::Key(key) if keymap::match_shortcut(key, true, true) == Some(Action::InterruptOrQuit)) =>
                 {
                     self.peeked.remove(index);
                 }
@@ -10081,11 +10221,12 @@ where
     }
 }
 
-impl<S> futures_util::Stream for PeekableEvents<S>
+impl<S, E> futures_util::Stream for PeekableEvents<S, E>
 where
-    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+    S: futures_util::Stream<Item = std::io::Result<E>> + Unpin,
+    E: InputItem + Unpin,
 {
-    type Item = std::io::Result<Event>;
+    type Item = std::io::Result<E>;
 
     fn poll_next(
         self: std::pin::Pin<&mut Self>,
@@ -10103,23 +10244,24 @@ where
         }
         let polled = std::pin::Pin::new(&mut this.inner).poll_next(cx);
         if let std::task::Poll::Ready(Some(Ok(event))) = &polled {
-            this.record_queued_event(event);
+            this.record_queued_event(event.event());
         }
         polled
     }
 }
 
-enum IdleInputEvent {
+enum IdleInputEvent<E = Event> {
     Terminated,
-    TerminalEvent(Option<std::io::Result<Event>>),
+    TerminalEvent(Option<std::io::Result<E>>),
 }
 
-async fn poll_idle_input_event<S>(
+async fn poll_idle_input_event<S, E>(
     termination: impl std::future::Future<Output = ()>,
     events: &mut S,
-) -> IdleInputEvent
+) -> IdleInputEvent<E>
 where
-    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+    S: futures_util::Stream<Item = std::io::Result<E>> + Unpin,
+    E: InputItem,
 {
     tokio::select! {
         biased;
@@ -10141,15 +10283,16 @@ fn can_drive_autonomy_parts(
         && has_session
 }
 
-fn resolve_turn_boundary<S>(
+fn resolve_turn_boundary<S, E>(
     termination_ready: bool,
-    events: &mut PeekableEvents<S>,
+    events: &mut PeekableEvents<S, E>,
     ui: &mut Ui,
     close_requested: Option<&str>,
     has_session: bool,
 ) -> bool
 where
-    S: BufferedInput,
+    S: BufferedInput<E>,
+    E: InputItem,
 {
     if ui.exit.is_some() || close_requested.is_some() || !has_session {
         ui.pending_input.clear();
@@ -10164,7 +10307,7 @@ where
 }
 
 impl Ui {
-    fn stop_on_input_loss(&mut self, input: &impl BufferedInput) -> bool {
+    fn stop_on_input_loss<E>(&mut self, input: &impl BufferedInput<E>) -> bool {
         if !input.input_lost() {
             return false;
         }
@@ -10234,10 +10377,10 @@ impl TurnPriorityState {
     }
 }
 
-enum TurnPriorityEvent<T> {
+enum TurnPriorityEvent<T, E = Event> {
     TurnDone(Box<T>),
     Terminated,
-    TerminalEvent(Option<std::io::Result<Event>>),
+    TerminalEvent(Option<std::io::Result<E>>),
     IdeCommand(Command),
     NamedSteer(events::NamedSteer),
     IdeAnswer(events::Answer),
@@ -10248,7 +10391,7 @@ enum TurnPriorityOutcome<T> {
     Continue { should_draw: bool },
 }
 
-async fn poll_turn_priority_event<T, F, S>(
+async fn poll_turn_priority_event<T, F, S, E>(
     turn: &mut F,
     termination: impl std::future::Future<Output = ()>,
     events: &mut S,
@@ -10256,10 +10399,11 @@ async fn poll_turn_priority_event<T, F, S>(
     ui_exiting: bool,
     ide: Option<&events::EventsChannel>,
     waiting: Option<(u64, PromptKind)>,
-) -> TurnPriorityEvent<T>
+) -> TurnPriorityEvent<T, E>
 where
     F: std::future::Future<Output = T> + Unpin,
-    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+    S: futures_util::Stream<Item = std::io::Result<E>> + Unpin,
+    E: InputItem,
 {
     let closing = state.is_closing(ui_exiting);
     let hard_closing = state.is_hard_closing();
@@ -10280,16 +10424,17 @@ where
     }
 }
 
-fn apply_turn_ide_command<S>(
+fn apply_turn_ide_command<S, E>(
     command: Command,
-    events: &mut PeekableEvents<S>,
+    events: &mut PeekableEvents<S, E>,
     ui: &mut Ui,
     turn: &mut impl TurnControl,
     ide: Option<&events::EventsChannel>,
     state: &mut TurnPriorityState,
 ) -> bool
 where
-    S: BufferedInput,
+    S: BufferedInput<E>,
+    E: InputItem,
 {
     let hard_closing = state.is_hard_closing();
     let closing = state.is_closing(ui.exit.is_some());
@@ -10355,16 +10500,17 @@ where
     }
 }
 
-fn apply_turn_priority_event<T, S>(
-    event: TurnPriorityEvent<T>,
-    events: &mut PeekableEvents<S>,
+fn apply_turn_priority_event<T, S, E>(
+    event: TurnPriorityEvent<T, E>,
+    events: &mut PeekableEvents<S, E>,
     ui: &mut Ui,
     turn: &mut impl TurnControl,
     ide: Option<&events::EventsChannel>,
     state: &mut TurnPriorityState,
 ) -> TurnPriorityOutcome<T>
 where
-    S: BufferedInput,
+    S: BufferedInput<E>,
+    E: InputItem,
 {
     let hard_closing = state.is_hard_closing();
     let closing = state.is_closing(ui.exit.is_some());
@@ -10391,29 +10537,38 @@ where
                 turn.on_cancel_turn();
             }
         }
-        TurnPriorityEvent::TerminalEvent(raw_event) => match raw_event {
-            Some(Ok(Event::Resize(cols, rows))) => {
-                ui.resize(cols, rows);
-                should_draw = true;
-            }
-            Some(Ok(Event::Key(key)))
-                if closing && !hard_closing && key.kind != KeyEventKind::Release =>
-            {
-                if ui.swallow_late_osc_reply(&key) {
-                    should_draw = true;
-                } else if ui.is_turn_cancel_key(&key) {
-                    ui.dismiss_parked_prompt(ide);
-                    ui.turn_prompt_guard.mark_turn_cancelled();
-                    turn.on_cancel_turn();
-                    ui.note(SystemLevel::Info, "interrupted");
-                    should_draw = true;
+        TurnPriorityEvent::TerminalEvent(raw_event) => {
+            if let Some(Ok(item)) = raw_event {
+                match item.event() {
+                    Event::Resize(cols, rows) => {
+                        ui.resize(*cols, *rows);
+                        should_draw = true;
+                    }
+                    Event::Key(key)
+                        if closing && !hard_closing && key.kind != KeyEventKind::Release =>
+                    {
+                        if ui.swallow_late_osc_reply(key) {
+                            should_draw = true;
+                        } else if ui.is_turn_cancel_key(key) {
+                            ui.dismiss_parked_prompt(ide);
+                            ui.turn_prompt_guard.mark_turn_cancelled();
+                            turn.on_cancel_turn();
+                            ui.note(SystemLevel::Info, "interrupted");
+                            should_draw = true;
+                        }
+                    }
+                    _ if closing => {}
+                    terminal_event => {
+                        should_draw = ui.turn_input_event(
+                            terminal_event,
+                            item.ambiguous(),
+                            turn,
+                            &mut state.exit_after,
+                            ide,
+                        );
+                    }
                 }
-            }
-            Some(Ok(_)) if closing => {}
-            Some(Ok(terminal_event)) => {
-                should_draw = ui.turn_event(&terminal_event, turn, &mut state.exit_after, ide);
-            }
-            Some(Err(_)) | None => {
+            } else {
                 state.input_lost = true;
                 ui.dismiss_parked_prompt(ide);
                 state.exit_after = true;
@@ -10422,7 +10577,7 @@ where
                     turn.on_cancel_turn();
                 }
             }
-        },
+        }
         TurnPriorityEvent::NamedSteer(steer) => {
             if !closing && state.steer_scope == SteerScope::RunningTurn && !ui.turn_prompt_guard.is_turn_cancelled() {
                 events::deliver_steer(ide, steer, |text| turn.on_steer(text));
@@ -16172,7 +16327,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    async fn terminal_backlog(count: usize, first: crossterm::event::Event) -> (super::AppEvents, nix::pty::OpenptyResult) {
+    async fn terminal_backlog(count: usize, first: crossterm::event::Event) -> (super::PeekableEvents<super::TerminalInbox>, nix::pty::OpenptyResult) {
         use std::os::fd::AsFd as _;
 
         use futures_util::StreamExt as _;
@@ -16673,11 +16828,11 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn dispatch_terminal(ui: &mut super::Ui, events: impl IntoIterator<Item = crossterm::event::Event>) {
+    fn dispatch_terminal(ui: &mut super::Ui, events: impl IntoIterator<Item = crate::tui::input::InputEvent>) {
         let mut exit_after = false;
-        for event in events {
-            let _ = ui.turn_event(&event, &NoopTurnControl, &mut exit_after, None);
-            assert!(!exit_after, "{event:?}");
+        for input in events {
+            let _ = ui.turn_input_event(&input.event, input.ambiguous, &NoopTurnControl, &mut exit_after, None);
+            assert!(!exit_after, "{input:?}");
         }
     }
 
@@ -16725,8 +16880,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn interrupted_cursor_and_enter_do_not_approve_the_next_tool() {
+        check_stopped_reply(b"\x1b[4", b"1\r");
+        check_stopped_reply(b"\x1b[4;", b"1\r");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn fragment_stop_release_does_not_approve_the_next_tool() {
         check_stopped_reply(b"\x1b[49;", b"1:3u");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fragment_interrupted_release_is_not_an_approval() {
+        check_stopped_reply(b"\x1b[49;", "1:3한u".as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fragment_fresh_denial_before_a_matching_release_is_not_lost() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let tail = b"2\x1b[50;1:3u";
+        for width in 1..=tail.len() {
+            let mut tty = crate::tui::input::TestTerminal::default();
+            assert!(tty.read(b"\x1b[49;").is_empty());
+            tty.stop();
+            let mut ui = marks_turn();
+            let (block, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_fresh", "bash");
+            arrive(&mut ui, block);
+            let mut chunks = tail.chunks(width).peekable();
+            while let Some(bytes) = chunks.next() {
+                dispatch_terminal(&mut ui, tty.read(bytes));
+                if chunks.peek().is_some() {
+                    assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{width}");
+                }
+            }
+            assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny), "{width}");
+        }
     }
 
     #[cfg(unix)]
@@ -16791,7 +16984,7 @@ mod tests {
             let mut tty = crate::tui::input::TestTerminal::default();
             assert!(tty.read(b"\x1b").is_empty());
             for event in tty.at_deadline(0).into_iter().chain(tail.chunks(width).flat_map(|chunk| tty.read(chunk))) {
-                let _ = ui.idle_event(&event);
+                let _ = ui.idle_input_event(&event.event, event.ambiguous);
                 assert_eq!(ui.permission_mode, initial, "{width}, {event:?}");
                 assert_eq!(*live.lock().unwrap(), Some(initial));
             }
@@ -16807,6 +17000,122 @@ mod tests {
         arrive(&mut ui, prompt);
         send_terminal_reads(&mut ui, &[b"\x1b]11;rgb:0000/0000/aaaa", b"2"]);
         assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_colour_cannot_turn_denial_into_enter_on_the_default() {
+        use runtime::message_stream::types::PermissionChoice;
+        use runtime::message_stream::PermissionDecision;
+
+        for three_rows in [false, true] {
+            let mut ui = marks_turn();
+            let (mut block, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_short_colour", "bash");
+            if three_rows {
+                let RenderBlock::PermissionPrompt(prompt) = &mut block else { unreachable!() };
+                prompt.choices[0].key = 'o';
+                prompt.choices.insert(0, PermissionChoice {
+                    key: 'y', label: "Allow".to_string(), decision: PermissionDecision::AllowAlways,
+                });
+            }
+            arrive(&mut ui, block);
+            let denial = if three_rows { b"3" } else { b"2" };
+            send_terminal_reads(&mut ui, &[b"\x1b]11;rgb:0", denial, b"\r"]);
+            assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny), "three rows: {three_rows}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambiguous_colour_digit_cannot_confirm_a_non_deny_row() {
+        use runtime::message_stream::{PermissionChoice, PermissionDecision};
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for tail in [b"2\r".as_slice(), b"22", b"22\r"] {
+            let mut ui = marks_turn();
+            let (mut block, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_rows", "bash");
+            let RenderBlock::PermissionPrompt(prompt) = &mut block else { unreachable!() };
+            prompt.choices[0].key = 'o';
+            prompt.choices.insert(0, PermissionChoice {
+                key: 'y', label: "Allow".to_string(), decision: PermissionDecision::AllowAlways,
+            });
+            arrive(&mut ui, block);
+            let mut tty = crate::tui::input::TestTerminal::default();
+            dispatch_terminal(&mut ui, tty.read(b"\x1b]11;rgb:abc"));
+            for byte in tail {
+                dispatch_terminal(&mut ui, tty.read(&[*byte]));
+                assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{tail:?}");
+            }
+            dispatch_terminal(&mut ui, tty.read(b"3"));
+            assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_fresh_press_after_a_colour_reply_can_grant_access() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for end in [b"\x07".as_slice(), b"\x1b\\"] {
+            let mut ui = marks_turn();
+            let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_complete", "bash");
+            arrive(&mut ui, prompt);
+            send_terminal_reads(&mut ui, &[b"\x1b]11;rgb:0000/0000/aaa", b"1", end, b"1"]);
+            assert_eq!(decision.try_recv(), Ok(PermissionDecision::AllowOnce));
+        }
+        for tail in [b"1\r".as_slice(), b"11", b"11\r"] {
+            let mut ui = marks_turn();
+            let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_truncated", "bash");
+            arrive(&mut ui, prompt);
+            let mut tty = crate::tui::input::TestTerminal::default();
+            dispatch_terminal(&mut ui, tty.read(b"\x1b]11;rgb:abc"));
+            dispatch_terminal(&mut ui, tty.read(tail));
+            assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{tail:?}");
+            dispatch_terminal(&mut ui, tty.read(b"\x1b"));
+            dispatch_terminal(&mut ui, tty.at_deadline(0));
+            assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_escape_in_an_unfinished_colour_reply_denies_access() {
+        use runtime::message_stream::PermissionDecision;
+        let mut ui = marks_turn();
+        let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_cancel", "bash");
+        arrive(&mut ui, prompt);
+        send_terminal_reads(&mut ui, &[b"\x1b]11;rgb:0", b"\x1b"]);
+        assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_colour_tail_cannot_choose_a_permission_row() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let mut ui = marks_turn();
+        let (prompt, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_tail", "bash");
+        arrive(&mut ui, prompt);
+        send_terminal_reads(&mut ui, &[b"\x1b]11;rgb:1111", b"\x1b[D", b"/1111/1111\x1b\\"]);
+        assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
+        send_terminal_reads(&mut ui, &[b"2"]);
+        assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+    }
+
+    #[test]
+    fn held_ambiguous_digits_do_not_replay_into_a_parked_prompt() {
+        use crossterm::event::KeyCode;
+
+        let mut ui = marks_turn();
+        ui.moving_keys = Some(Vec::new());
+        let mut exit_after = false;
+        ui.turn_key_input(&KeyCode::Char('1').into(), true, &NoopTurnControl, &mut exit_after, None);
+        ui.turn_key_input(&KeyCode::Enter.into(), true, &NoopTurnControl, &mut exit_after, None);
+        assert!(ui.moving_keys.as_ref().is_some_and(Vec::is_empty));
+        ui.turn_key_input(&KeyCode::Esc.into(), true, &NoopTurnControl, &mut exit_after, None);
+        assert_eq!(ui.moving_keys.as_deref(), Some(&[KeyCode::Esc.into()][..]));
     }
 
     #[cfg(unix)]

@@ -223,6 +223,40 @@ enum TrustKey {
     Nothing,
 }
 
+fn apply_trust_input(
+    selected: usize,
+    enter_confirmable: &mut bool,
+    key: crossterm::event::KeyEvent,
+    ambiguous: bool,
+) -> TrustKey {
+    if ambiguous {
+        return match trust_choice_key(selected, key) {
+            TrustKey::Answer(index) if TRUST_CHOICES[index].0 == PermissionMode::ReadOnly => {
+                TrustKey::Answer(index)
+            }
+            TrustKey::Leave => TrustKey::Leave,
+            TrustKey::Interrupt => TrustKey::Interrupt,
+            TrustKey::Answer(_) => {
+                *enter_confirmable = false;
+                TrustKey::Nothing
+            }
+            TrustKey::Move(_) | TrustKey::Nothing => TrustKey::Nothing,
+        };
+    }
+    match trust_choice_key(selected, key) {
+        TrustKey::Answer(_)
+            if key.code == crossterm::event::KeyCode::Enter && !*enter_confirmable =>
+        {
+            TrustKey::Nothing
+        }
+        TrustKey::Move(to) => {
+            *enter_confirmable = true;
+            TrustKey::Move(to)
+        }
+        action => action,
+    }
+}
+
 fn trust_choice_key(selected: usize, key: crossterm::event::KeyEvent) -> TrustKey {
     use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
     if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -344,6 +378,7 @@ fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
     let mut interrupted = false;
     #[cfg(unix)]
     let mut input = crate::tui::input::TrustInput::default();
+    let mut enter_confirmable = true;
     let answer = loop {
         let rows = trust_rows(&folder, selected, width, color);
         // The mark on the chosen row says where the person is; the cursor
@@ -362,15 +397,15 @@ fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
         }
         drawn = rows.len();
         #[cfg(unix)]
-        let event = input.read_event(std::io::stdin().as_fd());
+        let event = input.read_trust_event(std::io::stdin().as_fd());
         #[cfg(not(unix))]
-        let event = crossterm::event::read();
-        let key = match event {
-            Ok(Event::Key(key)) => key,
+        let event = crossterm::event::read().map(crate::tui::input::InputEvent::fresh);
+        let (key, ambiguous) = match event {
+            Ok(crate::tui::input::InputEvent { event: Event::Key(key), ambiguous }) => (key, ambiguous),
             Ok(_) => continue,
             Err(_) => break None,
         };
-        match trust_choice_key(selected, key) {
+        match apply_trust_input(selected, &mut enter_confirmable, key, ambiguous) {
             TrustKey::Move(to) => selected = to,
             TrustKey::Answer(index) => break Some(index),
             TrustKey::Leave => break None,
@@ -425,6 +460,30 @@ fn prompt_workspace_trust_typed(cwd: &Path, _inline: bool) -> Option<PermissionM
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[test]
+    fn ambiguous_colour_keys_cannot_widen_trust_or_confirm_the_default() {
+        use super::{apply_trust_input, TrustKey, TRUST_DEFAULT};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut enter_confirmable = true;
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyCode::Char('1').into(), true), TrustKey::Nothing);
+        assert!(!enter_confirmable);
+        // A trailing Enter after an ambiguous digit cannot submit WorkspaceWrite.
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyCode::Enter.into(), false), TrustKey::Nothing);
+        // An ambiguous ReadOnly ('3'), Esc or Ctrl-C still takes effect safely.
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyCode::Char('3').into(), true), TrustKey::Answer(2));
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyCode::Esc.into(), true), TrustKey::Leave);
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), true), TrustKey::Interrupt);
+        // Moving the selection re-enables Enter for the chosen row.
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyCode::Down.into(), false), TrustKey::Move(2));
+        assert!(enter_confirmable);
+        assert_eq!(apply_trust_input(2, &mut enter_confirmable, KeyCode::Enter.into(), false), TrustKey::Answer(2));
+        // Fresh digits always work immediately without an extra press.
+        let mut fresh_confirmable = true;
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut fresh_confirmable, KeyCode::Char('1').into(), false), TrustKey::Answer(0));
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut fresh_confirmable, KeyCode::Enter.into(), false), TrustKey::Answer(1));
+    }
 
     #[test]
     fn trust_choices_ignore_shortcuts_and_held_keys() {

@@ -218,7 +218,16 @@ fn read_snapshot(
     let mut bytes = [0; DECODE_BATCH];
     while remaining != 0 {
         let limit = remaining.min(bytes.len());
-        let n = rustix::io::read(fd, &mut bytes[..limit])?;
+        let mut read = || rustix::io::read(fd, &mut bytes[..limit]);
+        // A child can leave us in the background before the next UI tick.
+        // Retry the same slice once, never a hangup or a new snapshot.
+        let n = match rustix::io::retry_on_intr(&mut read) {
+            Err(rustix::io::Errno::IO) if !super::tty::hung_up_on(fd.as_fd())
+                && matches!(super::tty::reclaim_foreground(), super::tty::Foreground::Reclaimed | super::tty::Foreground::Ours) => {
+                rustix::io::retry_on_intr(read)?
+            }
+            result => result?,
+        };
         if n == 0 {
             return Err(io::Error::other("incomplete terminal input snapshot"));
         }
@@ -231,13 +240,33 @@ fn read_snapshot(
 #[cfg(unix)]
 mod unix;
 
+/// A terminal event paired with whether it came from aborting or recovering an
+/// unfinished colour reply. Ambiguous keys may never widen access or confirm a
+/// preselected default on a trust or permission prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InputEvent {
+    pub(crate) event: Event,
+    pub(crate) ambiguous: bool,
+}
+
+impl InputEvent {
+    pub(crate) const fn fresh(event: Event) -> Self {
+        Self { event, ambiguous: false }
+    }
+
+    #[cfg(unix)]
+    pub(crate) const fn ambiguous(event: Event) -> Self {
+        Self { event, ambiguous: true }
+    }
+}
+
 #[cfg(all(test, unix))]
 #[derive(Default)]
 pub(super) struct TestTerminal(unix::Decoder);
 
 #[cfg(all(test, unix))]
 impl TestTerminal {
-    pub(super) fn read(&mut self, bytes: &[u8]) -> Vec<Event> {
+    pub(super) fn read(&mut self, bytes: &[u8]) -> Vec<InputEvent> {
         let mut events = Vec::new();
         self.0.feed(bytes, false, &mut |event| {
             events.push(event);
@@ -250,7 +279,7 @@ impl TestTerminal {
         self.0.stop();
     }
 
-    pub(super) fn at_deadline(&mut self, offset: i32) -> Option<Event> {
+    pub(super) fn at_deadline(&mut self, offset: i32) -> Option<InputEvent> {
         let at = self.0.deadline()?;
         let delta = std::time::Duration::from_nanos(u64::from(offset.unsigned_abs()));
         self.0.expire(if offset < 0 { at.checked_sub(delta).unwrap() } else { at + delta })
@@ -258,7 +287,7 @@ impl TestTerminal {
 }
 
 #[cfg(all(test, unix))]
-pub(super) fn decode_with_gaps(reads: &[&[u8]]) -> Vec<Event> {
+pub(super) fn decode_with_gaps(reads: &[&[u8]]) -> Vec<InputEvent> {
     let mut decoder = TestTerminal::default();
     let mut events = Vec::new();
     for bytes in reads {
@@ -300,7 +329,7 @@ pub(crate) struct TrustInput(unix::Decoder);
 
 #[cfg(unix)]
 impl TrustInput {
-    pub(crate) fn read_event(&mut self, fd: std::os::fd::BorrowedFd<'_>) -> io::Result<Event> {
+    pub(crate) fn read_trust_event(&mut self, fd: std::os::fd::BorrowedFd<'_>) -> io::Result<InputEvent> {
         use rustix::io::{read, retry_on_intr};
 
         let decoder = &mut self.0;
@@ -333,6 +362,11 @@ impl TrustInput {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn read_event(&mut self, fd: std::os::fd::BorrowedFd<'_>) -> io::Result<Event> {
+        self.read_trust_event(fd).map(|item| item.event)
+    }
 }
 
 // Only the startup probes read here. Transfer this decoder and this channel
@@ -340,7 +374,7 @@ impl TrustInput {
 #[cfg(unix)]
 pub(super) struct Startup<'a> {
     terminal: &'a OwnedFd,
-    sender: &'a mpsc::Sender<io::Result<Event>>,
+    sender: &'a mpsc::Sender<io::Result<InputEvent>>,
     decoder: unix::Decoder,
 }
 
@@ -416,7 +450,7 @@ enum Source {
 #[cfg(unix)]
 async fn read_terminal(
     terminal: Arc<OwnedFd>,
-    sender: &mpsc::Sender<io::Result<Event>>,
+    sender: &mpsc::Sender<io::Result<InputEvent>>,
     publication: &Mutex<Source>,
 ) -> io::Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
@@ -468,7 +502,7 @@ async fn read_terminal(
         }
         if resize_pending && free != 0 {
             let size = rustix::termios::tcgetwinsize(fd.as_fd())?;
-            publish(Event::Resize(size.ws_col, size.ws_row))?;
+            publish(InputEvent::fresh(Event::Resize(size.ws_col, size.ws_row)))?;
             free -= 1;
             resize_pending = false;
         }
@@ -497,8 +531,8 @@ async fn read_terminal(
 fn snapshot_terminal(
     fd: &OwnedFd,
     decoder: &mut unix::Decoder,
-    events: &mut mpsc::Receiver<io::Result<Event>>,
-    prefix: &mut VecDeque<io::Result<Event>>,
+    events: &mut mpsc::Receiver<io::Result<InputEvent>>,
+    prefix: &mut VecDeque<io::Result<InputEvent>>,
 ) -> io::Result<()> {
     let count = pending_bytes(fd)?;
     if count == 0 && decoder.deferred.is_empty() {
@@ -547,14 +581,36 @@ impl TerminalEvents<DecodedEvents> {
 /// The UI needs an exact boundary between events received before a stop
 /// and events arriving as it works through a backlog.
 pub(super) struct TerminalInbox {
-    events: mpsc::Receiver<io::Result<Event>>,
+    events: mpsc::Receiver<io::Result<InputEvent>>,
     reader: tokio::task::JoinHandle<()>,
     source: Arc<Mutex<Source>>,
-    prefix: VecDeque<io::Result<Event>>,
+    prefix: VecDeque<io::Result<InputEvent>>,
     #[cfg(unix)]
     terminal: Option<Arc<OwnedFd>>,
     #[cfg(all(test, unix))]
     pub(super) before_publication_check: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// Event stream preserving [`InputEvent::ambiguous`] provenance for the TUI
+/// loops without changing the `Event`-only `Stream` impl used by existing tests.
+pub(super) struct InboxEvents(TerminalInbox);
+
+impl InboxEvents {
+    pub(super) fn stop_prefix(&mut self) -> usize {
+        self.0.stop_prefix()
+    }
+
+    pub(super) fn disconnected(&self) -> bool {
+        self.0.disconnected()
+    }
+}
+
+impl Stream for InboxEvents {
+    type Item = io::Result<InputEvent>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_next_input(cx)
+    }
 }
 
 impl TerminalInbox {
@@ -660,15 +716,17 @@ impl TerminalInbox {
                 let mut slot = Some(slot);
                 let done = std::future::poll_fn(|cx| {
                     let mut locked = publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    #[cfg(not(unix))]
+                    let Source::Stream(input) = &mut *locked;
+                    #[cfg(unix)]
                     let input = match &mut *locked {
                         Source::Stream(input) => input,
-                        #[cfg(unix)]
                         Source::Terminal(_) => return Poll::Ready(true),
                     };
                     let item = std::task::ready!(Pin::new(&mut *input).poll_next(cx));
                     input.ended = !matches!(item, Some(Ok(_)));
                     if let (Some(event), Some(permit)) = (item, slot.take()) {
-                        permit.send(event);
+                        permit.send(event.map(InputEvent::fresh));
                     }
                     Poll::Ready(input.ended)
                 }).await;
@@ -707,9 +765,11 @@ impl TerminalInbox {
         // No publication can fall between counting the queue and capturing
         // the unread bytes that follow it.
         let mut locked = self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(not(unix))]
+        let Source::Stream(source) = &mut *locked;
+        #[cfg(unix)]
         let source = match &mut *locked {
             Source::Stream(source) => source,
-            #[cfg(unix)]
             Source::Terminal(decoder) => {
                 if self.events.is_closed() {
                     return 0;
@@ -733,11 +793,15 @@ impl TerminalInbox {
                 self.prefix.push_back(item);
                 continue;
             }
-            if source.ended || self.hung_up() {
+            if source.ended {
+                break;
+            }
+            #[cfg(unix)]
+            if self.hung_up() {
                 break;
             }
             let Some(item) = source.try_decoded() else { break };
-            self.prefix.push_back(item);
+            self.prefix.push_back(item.map(InputEvent::fresh));
         }
         // A probe that stopped before Pending may have used the decoder's
         // only wake. Let the reader drain any remaining items on its own task.
@@ -747,12 +811,9 @@ impl TerminalInbox {
         self.prefix.len() + self.events.len()
     }
 
+    #[cfg(unix)]
     fn hung_up(&self) -> bool {
-        #[cfg(unix)]
-        if let Some(fd) = &self.terminal {
-            return super::tty::hung_up_on(fd.as_fd());
-        }
-        false
+        self.terminal.as_ref().is_some_and(|fd| super::tty::hung_up_on(fd.as_fd()))
     }
 
     pub(super) fn disconnected(&self) -> bool {
@@ -763,7 +824,21 @@ impl TerminalInbox {
         // HUP may arrive during the last publication, which can fill the
         // channel and leave the reader waiting for space rather than input.
         let source = self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        matches!(&*source, Source::Stream(input) if input.ended) || self.events.is_closed() || self.hung_up()
+        #[cfg(unix)]
+        if self.hung_up() {
+            return true;
+        }
+        matches!(&*source, Source::Stream(input) if input.ended) || self.events.is_closed()
+    }
+    pub(super) fn into_events(self) -> InboxEvents {
+        InboxEvents(self)
+    }
+
+    fn poll_next_input(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<InputEvent>>> {
+        if let Some(item) = self.prefix.pop_front() {
+            return Poll::Ready(Some(item));
+        }
+        self.events.poll_recv(cx)
     }
 }
 
@@ -782,10 +857,7 @@ impl Stream for TerminalInbox {
     type Item = io::Result<Event>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(item) = self.prefix.pop_front() {
-            return Poll::Ready(Some(item));
-        }
-        self.events.poll_recv(cx)
+        self.poll_next_input(cx).map(|opt| opt.map(|res| res.map(|input| input.event)))
     }
 }
 
@@ -880,7 +952,7 @@ mod tests {
                     }
                     let mut keys = Vec::new();
                     for bytes in [&sequence[split..], sequence.as_slice()] {
-                        decoder.feed(bytes, false, &mut |event| { keys.push(event); Ok(()) }).unwrap();
+                        decoder.feed(bytes, false, &mut |event| { keys.push(event.event); Ok(()) }).unwrap();
                     }
                     assert_eq!(keys, [Event::Key(key.into())], "{split} {already_read}");
                 }
@@ -900,12 +972,12 @@ mod tests {
         master.write_all(bytes.as_bytes()).unwrap();
         wait_for_bytes(&pty.slave, bytes.len());
         snapshot_terminal(&pty.slave, &mut decoder, &mut events, &mut prefix).unwrap();
-        assert_eq!(prefix.pop_front().unwrap().unwrap(), Event::Paste("한\r".into()));
+        assert_eq!(prefix.pop_front().unwrap().unwrap().event, Event::Paste("한\r".into()));
         assert!(prefix.is_empty());
         master.write_all(b"\r").unwrap();
         wait_for_bytes(&pty.slave, 1);
         snapshot_terminal(&pty.slave, &mut decoder, &mut events, &mut prefix).unwrap();
-        assert_eq!(prefix.pop_front().unwrap().unwrap(), Event::Key(KeyCode::Enter.into()));
+        assert_eq!(prefix.pop_front().unwrap().unwrap().event, Event::Key(KeyCode::Enter.into()));
     }
 
     #[cfg(unix)]
@@ -918,12 +990,12 @@ mod tests {
         decoder.stop();
         decoder.feed(b"2", false, &mut |_| panic!("ambiguous digit")).unwrap();
         let publication = Mutex::new(Source::Terminal(decoder));
-        let (sender, mut events) = mpsc::channel::<io::Result<Event>>(1);
+        let (sender, mut events) = mpsc::channel::<io::Result<InputEvent>>(1);
         master.write_all("\r한".as_bytes()).unwrap();
         wait_for_bytes(&pty.slave, 4);
         let receive = async {
             for key in [KeyCode::Char('2'), KeyCode::Enter, KeyCode::Char('한')] {
-                assert_eq!(events.recv().await.unwrap().unwrap(), Event::Key(key.into()));
+                assert_eq!(events.recv().await.unwrap().unwrap().event, Event::Key(key.into()));
             }
             events.close();
         };
@@ -934,6 +1006,32 @@ mod tests {
                 () = receive => {}
             }
         }).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_prompt_never_widens_access_on_interrupted_colour_digits() {
+        for (prefix, tail, expire, expected) in [
+            ("\x1b]11;rgb:0", "3\r", false, KeyCode::Enter),
+            ("\x1b]11;rgb:11", "3\r", true, KeyCode::Char('3')),
+            ("\x1b]11;rgb:abc", "31", false, KeyCode::Char('1')),
+            ("\x1b]11;rgb:abc", "32", false, KeyCode::Char('2')),
+            ("\x1b]11;rgb:abc", "3\r", false, KeyCode::Enter),
+            ("\x1b]11;rgb:abc", "3\r", true, KeyCode::Char('3')),
+            ("\x1b]11;rgb:0000/0000/abc", "13\x07", true, KeyCode::Char('1')),
+        ] {
+            let pty = open_pty();
+            let mut input = TrustInput::default();
+            input.0.feed(prefix.as_bytes(), false, &mut |_| panic!("early key")).unwrap();
+            if expire {
+                assert_eq!(input.0.expire(input.0.deadline().unwrap()), None);
+            }
+            let mut master = std::fs::File::from(pty.master);
+            master.write_all(tail.as_bytes()).unwrap();
+            master.write_all(b"\x03").unwrap();
+            let answer = input.read_trust_event(pty.slave.as_fd()).unwrap();
+            assert_eq!(answer, InputEvent::ambiguous(Event::Key(expected.into())), "{prefix:?} {tail:?} {expire}");
+        }
     }
 
     #[cfg(unix)]
@@ -1016,7 +1114,7 @@ mod tests {
                 wait_for_bytes(&pty.slave, 1);
             }
             let (sender, events) = mpsc::channel(1);
-            sender.try_send(Ok(enter.clone())).unwrap();
+            sender.try_send(Ok(InputEvent::fresh(enter.clone()))).unwrap();
             let mut inbox = TerminalInbox {
                 events,
                 reader: tokio::spawn(std::future::pending()),
@@ -1035,7 +1133,7 @@ mod tests {
                 assert!(inbox.next().await.is_none(), "an old Enter followed the error");
             } else {
                 assert_eq!(inbox.next().await.unwrap().unwrap(), enter);
-                sender.try_send(Ok(enter.clone())).unwrap();
+                sender.try_send(Ok(InputEvent::fresh(enter.clone()))).unwrap();
                 assert_eq!(inbox.next().await.unwrap().unwrap(), enter);
             }
         }
