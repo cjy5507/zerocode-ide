@@ -1933,57 +1933,7 @@ pub fn validate_tool_call_pairs(body: &Value) -> Result<Vec<String>, String> {
                 }
             }
             if !use_ids.is_empty() {
-                let Some(next) = messages.get(index + 1) else {
-                    return Err(format!(
-                        "tool_use ids were found without tool_result blocks immediately after: {use_ids:?}"
-                    ));
-                };
-                if next["role"].as_str() != Some("user") {
-                    return Err(format!(
-                        "tool_use message {index} is not followed by a user message (found {:?})",
-                        next["role"]
-                    ));
-                }
-                let next_blocks: &[Value] = next["content"].as_array().map_or(&[], Vec::as_slice);
-                let mut result_ids = Vec::new();
-                let mut seen_results = BTreeSet::new();
-                let mut saw_non_result = false;
-                for block in next_blocks {
-                    match block["type"].as_str() {
-                        Some("tool_use") => {
-                            return Err(format!("user message {} contains a tool_use block", index + 1));
-                        }
-                        Some("tool_result") => {
-                            if saw_non_result {
-                                return Err(format!(
-                                    "user message {} has a tool_result block after non-tool_result content",
-                                    index + 1
-                                ));
-                            }
-                            let id = block["tool_use_id"]
-                                .as_str()
-                                .filter(|id| !id.is_empty())
-                                .ok_or_else(|| {
-                                    format!("user message {} has a tool_result without tool_use_id", index + 1)
-                                })?;
-                            if !seen_results.insert(id) {
-                                return Err(format!(
-                                    "user message {} duplicates tool_result id {id:?}",
-                                    index + 1
-                                ));
-                            }
-                            result_ids.push(id.to_string());
-                        }
-                        _ => {
-                            saw_non_result = true;
-                        }
-                    }
-                }
-                if result_ids != use_ids {
-                    return Err(format!(
-                        "tool_result ids {result_ids:?} after message {index} do not match tool_use ids {use_ids:?}"
-                    ));
-                }
+                validate_following_tool_results(messages, index, &use_ids)?;
                 paired_ids.extend(use_ids);
                 index += 2;
                 continue;
@@ -2008,4 +1958,62 @@ pub fn validate_tool_call_pairs(body: &Value) -> Result<Vec<String>, String> {
         index += 1;
     }
     Ok(paired_ids)
+}
+
+fn validate_following_tool_results(
+    messages: &[Value],
+    assistant_index: usize,
+    use_ids: &[String],
+) -> Result<(), String> {
+    let Some(next) = messages.get(assistant_index + 1) else {
+        return Err(format!(
+            "tool_use ids were found without tool_result blocks immediately after: {use_ids:?}"
+        ));
+    };
+    if next["role"].as_str() != Some("user") {
+        return Err(format!(
+            "tool_use message {assistant_index} is not followed by a user message (found {:?})",
+            next["role"]
+        ));
+    }
+    let next_index = assistant_index + 1;
+    let next_blocks: &[Value] = next["content"].as_array().map_or(&[], Vec::as_slice);
+    let mut result_ids = Vec::new();
+    let mut seen_results = BTreeSet::new();
+    let mut saw_non_result = false;
+    for block in next_blocks {
+        match block["type"].as_str() {
+            Some("tool_use") => {
+                return Err(format!("user message {next_index} contains a tool_use block"));
+            }
+            Some("tool_result") => {
+                if saw_non_result {
+                    return Err(format!(
+                        "user message {next_index} has a tool_result block after non-tool_result content"
+                    ));
+                }
+                let id = block["tool_use_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        format!("user message {next_index} has a tool_result without tool_use_id")
+                    })?;
+                if !seen_results.insert(id) {
+                    return Err(format!(
+                        "user message {next_index} duplicates tool_result id {id:?}"
+                    ));
+                }
+                result_ids.push(id.to_string());
+            }
+            _ => {
+                saw_non_result = true;
+            }
+        }
+    }
+    if result_ids.as_slice() != use_ids {
+        return Err(format!(
+            "tool_result ids {result_ids:?} after message {assistant_index} do not match tool_use ids {use_ids:?}"
+        ));
+    }
+    Ok(())
 }

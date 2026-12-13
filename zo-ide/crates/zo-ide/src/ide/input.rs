@@ -187,15 +187,33 @@ impl<R: io::Read> LineSource for UnbufferedLineSource<'_, R> {
     }
 }
 
-fn pump_lines(source: &mut impl LineSource, tx: &mpsc::Sender<InputEvent>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenPasteOnEof {
+    /// Non-TTY pipes and files keep flushing an unterminated paste on EOF.
+    Flush,
+    /// Real TTYs discard an unterminated paste on EOF so closing the terminal
+    /// never submits unfinished paste text into an approval or question.
+    Discard,
+}
+
+fn pump_lines(
+    source: &mut impl LineSource,
+    tx: &mpsc::Sender<InputEvent>,
+    on_eof: OpenPasteOnEof,
+) {
     let mut paste = PasteAccumulator::default();
     let mut raw = String::new();
     loop {
         raw.clear();
         match source.next_line(&mut raw) {
             Ok(0) | Err(_) => {
-                if let Some(submit) = paste.flush() {
-                    let _ = tx.blocking_send(InputEvent::submit(submit));
+                match on_eof {
+                    OpenPasteOnEof::Flush => {
+                        if let Some(submit) = paste.flush() {
+                            let _ = tx.blocking_send(InputEvent::submit(submit));
+                        }
+                    }
+                    OpenPasteOnEof::Discard => {}
                 }
                 let _ = tx.blocking_send(InputEvent::Eof);
                 return;
@@ -226,10 +244,17 @@ fn pump_lines(source: &mut impl LineSource, tx: &mpsc::Sender<InputEvent>) {
     }
 }
 
+/// 실제 TTY `reader` 에서 줄을 동기식으로 읽어 `tx` 로 보내고 EOF 시 미완성 붙여넣기는 버린다.
+fn pump_tty_reader(reader: &mut impl BufRead, tx: &mpsc::Sender<InputEvent>) {
+    let mut source = BufferedLineSource(reader);
+    pump_lines(&mut source, tx, OpenPasteOnEof::Discard);
+}
+
 /// `reader` 에서 줄을 동기식으로 읽어 `tx` 로 사건을 보낸다.
+#[cfg(test)]
 fn pump_reader(reader: &mut impl BufRead, tx: &mpsc::Sender<InputEvent>) {
     let mut source = BufferedLineSource(reader);
-    pump_lines(&mut source, tx);
+    pump_lines(&mut source, tx, OpenPasteOnEof::Flush);
 }
 
 /// 선행 버퍼 없이 줄 끝(`\n`)까지만 읽어 `tx` 로 사건을 보낸다.
@@ -238,34 +263,74 @@ fn pump_unbuffered(reader: &mut impl io::Read, tx: &mpsc::Sender<InputEvent>) {
         reader,
         raw_bytes: Vec::new(),
     };
-    pump_lines(&mut source, tx);
+    pump_lines(&mut source, tx, OpenPasteOnEof::Flush);
 }
 
 fn is_seekable_file(file: &mut std::fs::File) -> bool {
     file.metadata().is_ok_and(|meta| meta.is_file()) && file.stream_position().is_ok()
 }
 
+enum StdinSource {
+    Tty,
+    Seekable(SeekableFileLineSource),
+    Unbuffered(std::fs::File),
+}
+
 #[cfg(unix)]
-fn clone_unbuffered_stdin(stdin: &io::Stdin) -> Option<std::fs::File> {
+fn clone_unbuffered_stdin(stdin: &io::Stdin) -> io::Result<std::fs::File> {
     use std::os::fd::AsFd as _;
 
-    stdin.as_fd().try_clone_to_owned().ok().map(std::fs::File::from)
+    stdin
+        .as_fd()
+        .try_clone_to_owned()
+        .map(std::fs::File::from)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("failed to clone non-TTY stdin for unbuffered reading: {error}"),
+            )
+        })
 }
 
 #[cfg(windows)]
-fn clone_unbuffered_stdin(stdin: &io::Stdin) -> Option<std::fs::File> {
+fn clone_unbuffered_stdin(stdin: &io::Stdin) -> io::Result<std::fs::File> {
     use std::os::windows::io::AsHandle as _;
 
     stdin
         .as_handle()
         .try_clone_to_owned()
-        .ok()
         .map(std::fs::File::from)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("failed to clone non-TTY stdin for unbuffered reading: {error}"),
+            )
+        })
 }
 
 #[cfg(not(any(unix, windows)))]
-fn clone_unbuffered_stdin(_stdin: &io::Stdin) -> Option<std::fs::File> {
-    None
+fn clone_unbuffered_stdin(_stdin: &io::Stdin) -> io::Result<std::fs::File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "unbuffered non-TTY stdin handle cloning is unsupported on this platform",
+    ))
+}
+
+fn prepare_stdin_source<F>(is_tty: bool, clone_non_tty: F) -> io::Result<StdinSource>
+where
+    F: FnOnce() -> io::Result<std::fs::File>,
+{
+    if is_tty {
+        return Ok(StdinSource::Tty);
+    }
+    let mut file = clone_non_tty()?;
+    if is_seekable_file(&mut file) {
+        Ok(StdinSource::Seekable(SeekableFileLineSource {
+            buffered: io::BufReader::new(file),
+        }))
+    } else {
+        Ok(StdinSource::Unbuffered(file))
+    }
 }
 
 /// 루프의 유일한 stdin 독자 스레드를 띄운다.
@@ -275,34 +340,28 @@ fn clone_unbuffered_stdin(_stdin: &io::Stdin) -> Option<std::fs::File> {
 /// `/exit` 뒤 추가 입력이나 EOF 없이 정상 종료할 수 있다.
 ///
 /// 터미널(Unix canonical TTY · Windows 콘솔)은 `stdin.lock()` 으로 줄 단위
-/// 읽기와 콘솔 유니코드를 유지한다. 파이프는 복제한 OS 핸들에서 선행 버퍼
-/// 없이 `\n` 까지만 읽어 `/exit` 뒤 다음 프로그램의 입력을 먹지 않는다.
-/// 탐색 가능한 일반 파일은 버퍼링해 읽되 조기 종료 시 남은 바이트만큼 오프셋을
-/// 되돌린다.
+/// 읽기와 콘솔 유니코드를 유지하며 EOF 시 미완성 붙여넣기를 제출하지 않는다.
+/// 파이프는 읽기 전에 OS 핸들을 복제해 선행 버퍼 없이 `\n` 까지만 읽어
+/// `/exit` 뒤 다음 프로그램의 입력을 먹지 않으며, 복제할 수 없으면 한 바이트도
+/// 읽기 전에 오류로 실패한다. 탐색 가능한 일반 파일은 버퍼링해 읽되 조기 종료 시
+/// 남은 바이트만큼 오프셋을 되돌린다.
 pub fn spawn_stdin_pump(tx: mpsc::Sender<InputEvent>) -> io::Result<()> {
     let is_tty = tools::stdin_is_terminal();
+    let source = prepare_stdin_source(is_tty, || clone_unbuffered_stdin(&io::stdin()))?;
     std::thread::Builder::new()
         .name("zo-plain-stdin".into())
-        .spawn(move || {
-            let stdin = io::stdin();
-            if is_tty {
+        .spawn(move || match source {
+            StdinSource::Tty => {
+                let stdin = io::stdin();
                 let mut locked = stdin.lock();
-                pump_reader(&mut locked, &tx);
-                return;
+                pump_tty_reader(&mut locked, &tx);
             }
-            if let Some(mut file) = clone_unbuffered_stdin(&stdin) {
-                if is_seekable_file(&mut file) {
-                    let mut source = SeekableFileLineSource {
-                        buffered: io::BufReader::new(file),
-                    };
-                    pump_lines(&mut source, &tx);
-                } else {
-                    pump_unbuffered(&mut file, &tx);
-                }
-                return;
+            StdinSource::Seekable(mut seekable) => {
+                pump_lines(&mut seekable, &tx, OpenPasteOnEof::Flush);
             }
-            let mut locked = stdin.lock();
-            pump_reader(&mut locked, &tx);
+            StdinSource::Unbuffered(mut file) => {
+                pump_unbuffered(&mut file, &tx);
+            }
         })?;
     Ok(())
 }
@@ -314,8 +373,9 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        is_seekable_file, pump_lines, pump_reader, pump_unbuffered, ContinueReading, InputEvent,
-        PasteAccumulator, SeekableFileLineSource, PASTE_END, PASTE_START,
+        is_seekable_file, prepare_stdin_source, pump_lines, pump_reader, pump_tty_reader,
+        pump_unbuffered, ContinueReading, InputEvent, OpenPasteOnEof, PasteAccumulator,
+        SeekableFileLineSource, StdinSource, PASTE_END, PASTE_START,
     };
 
     #[derive(Debug, PartialEq, Eq)]
@@ -637,7 +697,7 @@ mod tests {
             let mut source = SeekableFileLineSource {
                 buffered: BufReader::new(file),
             };
-            pump_lines(&mut source, &tx);
+            pump_lines(&mut source, &tx, OpenPasteOnEof::Flush);
         });
 
         let (text, gate) = recv_submit(&mut rx);
@@ -668,7 +728,7 @@ mod tests {
             let mut source = SeekableFileLineSource {
                 buffered: BufReader::new(file),
             };
-            pump_lines(&mut source, &tx);
+            pump_lines(&mut source, &tx, OpenPasteOnEof::Flush);
         });
 
         let (text, gate) = recv_submit(&mut rx);
@@ -759,5 +819,87 @@ mod tests {
                 RecordedEvent::Eof,
             ]
         );
+    }
+
+    #[test]
+    fn pump_tty_reader_discards_unclosed_paste_on_eof_and_read_error() {
+        let mut eof_cursor = io::Cursor::new(format!("{PASTE_START}o\n").into_bytes());
+        let (tx, rx) = mpsc::channel(8);
+        pump_tty_reader(&mut eof_cursor, &tx);
+        drop(tx);
+        assert_eq!(drain_non_exit_events(rx), vec![RecordedEvent::Eof]);
+
+        let mut error_reader = BufReader::new(FailAfterChunkReader {
+            chunk: Some(format!("{PASTE_START}partial\n").into_bytes()),
+        });
+        let (tx, rx) = mpsc::channel(8);
+        pump_tty_reader(&mut error_reader, &tx);
+        drop(tx);
+        assert_eq!(drain_non_exit_events(rx), vec![RecordedEvent::Eof]);
+
+        let mixed = format!(
+            "before\n{PASTE_START}done{PASTE_END}\n{PASTE_START}unclosed\n"
+        );
+        let mut mixed_cursor = io::Cursor::new(mixed.into_bytes());
+        let (tx, rx) = mpsc::channel(8);
+        pump_tty_reader(&mut mixed_cursor, &tx);
+        drop(tx);
+        assert_eq!(
+            drain_non_exit_events(rx),
+            vec![
+                RecordedEvent::Submit("before".to_string()),
+                RecordedEvent::Submit("done".to_string()),
+                RecordedEvent::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn prepare_stdin_source_fails_before_reading_and_preserves_pipe_bytes_when_clone_fails() {
+        let (mut reader, mut writer) = io::pipe().expect("open pipe");
+        writer.write_all(b"/exit\nnext\n").expect("write pipe");
+        writer.flush().expect("flush pipe");
+
+        let failed = prepare_stdin_source(false, || Err(io::Error::other("simulated clone failure")));
+        let Err(error) = failed else {
+            panic!("clone failure on non-TTY stdin must fail explicitly");
+        };
+        assert!(error.to_string().contains("simulated clone failure"), "{error}");
+
+        drop(writer);
+        let mut remaining = Vec::new();
+        reader
+            .read_to_end(&mut remaining)
+            .expect("read untouched pipe bytes");
+        assert_eq!(remaining, b"/exit\nnext\n");
+
+        #[cfg(unix)]
+        let clone_pipe = |pipe: &io::PipeReader| {
+            use std::os::fd::AsFd as _;
+
+            pipe.as_fd().try_clone_to_owned().map(std::fs::File::from)
+        };
+        #[cfg(windows)]
+        let clone_pipe = |pipe: &io::PipeReader| {
+            use std::os::windows::io::AsHandle as _;
+
+            pipe.as_handle().try_clone_to_owned().map(std::fs::File::from)
+        };
+        #[cfg(any(unix, windows))]
+        {
+            let (pipe_reader, _pipe_writer) = io::pipe().expect("open second pipe");
+            let unbuffered = prepare_stdin_source(false, || clone_pipe(&pipe_reader))
+                .expect("cloning pipe succeeds");
+            assert!(matches!(unbuffered, StdinSource::Unbuffered(_)));
+        }
+
+        let temp_file = tempfile::tempfile().expect("create temp file");
+        let seekable = prepare_stdin_source(false, || temp_file.try_clone())
+            .expect("cloning seekable file succeeds");
+        assert!(matches!(seekable, StdinSource::Seekable(_)));
+
+        let tty = prepare_stdin_source(true, || unreachable!("TTY must not clone stdin"))
+            .expect("TTY mode succeeds");
+        assert!(matches!(tty, StdinSource::Tty));
     }
 }

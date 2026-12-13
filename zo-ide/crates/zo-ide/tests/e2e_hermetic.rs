@@ -1353,44 +1353,64 @@ async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
     wait_for_turn_ends(&frames, 3).await;
 
     let bodies = service.request_bodies().await;
-    let expected_ids: Vec<String> = (0..calls.len())
+    assert_treadmill_request_bodies(&bodies, calls.len(), FIRST_PROMPT, FOLLOWUP);
+    assert_post_treadmill_turns(&bodies[requests_after_treadmill..], FOLLOWUP, AFTER_TREADMILL_ANSWER);
+    assert_treadmill_events_and_records(&frames, &layout.sessions, FIRST_PROMPT, FOLLOWUP);
+    watcher.abort();
+    let _ = run.finish();
+}
+
+struct TrailingUserTurn {
+    boundary: usize,
+    prev_assistant: Vec<String>,
+    user_inputs: Vec<String>,
+    reminders: Vec<String>,
+}
+
+fn message_text_blocks(message: &serde_json::Value) -> Vec<String> {
+    match &message["content"] {
+        serde_json::Value::String(text) => vec![text.clone()],
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn message_has_tool_blocks(message: &serde_json::Value) -> bool {
+    message["content"].as_array().is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|block| matches!(block["type"].as_str(), Some("tool_use" | "tool_result")))
+    })
+}
+
+fn assert_treadmill_request_bodies(
+    bodies: &[String],
+    treadmill_rounds: usize,
+    first_prompt: &str,
+    followup: &str,
+) {
+    let expected_ids: Vec<String> = (0..treadmill_rounds)
         .map(|index| format!("toolu_scheduled_{index}"))
         .collect();
     assert_eq!(
         expected_ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
-        calls.len(),
+        treadmill_rounds,
         "all five scheduled tool call ids must be unique"
     );
     assert_eq!(
         bodies.len(),
-        calls.len() + 2,
+        treadmill_rounds + 2,
         "expected five treadmill requests plus notice and user requests: {bodies:?}"
     );
-
-    let message_texts = |message: &serde_json::Value| -> Vec<String> {
-        match &message["content"] {
-            serde_json::Value::String(text) => vec![text.clone()],
-            serde_json::Value::Array(blocks) => blocks
-                .iter()
-                .filter(|block| block["type"] == "text")
-                .filter_map(|block| block["text"].as_str().map(str::to_string))
-                .collect(),
-            _ => Vec::new(),
-        }
-    };
-    let has_tool_blocks = |message: &serde_json::Value| -> bool {
-        message["content"].as_array().is_some_and(|blocks| {
-            blocks
-                .iter()
-                .any(|block| matches!(block["type"].as_str(), Some("tool_use" | "tool_result")))
-        })
-    };
-
     for (request_index, raw_body) in bodies.iter().enumerate() {
         let body = parse_body(raw_body);
         let paired = e2e::scripted::validate_tool_call_pairs(&body)
             .unwrap_or_else(|error| panic!("request {request_index} broke tool pairing ({error}): {body}"));
-        let expected_slice = &expected_ids[..request_index.min(calls.len())];
+        let expected_slice = &expected_ids[..request_index.min(treadmill_rounds)];
         assert_eq!(
             paired.as_slice(),
             expected_slice,
@@ -1439,123 +1459,141 @@ async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
         );
         assert_eq!(messages[0]["role"].as_str(), Some("user"), "request {request_index} must open with user");
         assert_eq!(
-            message_texts(&messages[0]),
-            [FIRST_PROMPT],
+            message_text_blocks(&messages[0]),
+            [first_prompt],
             "request {request_index} must preserve the opening user prompt: {body}"
         );
-        if request_index < calls.len() {
+        if request_index < treadmill_rounds {
             assert!(
                 !user_text_contains(&body, NOTICE_POINTER),
                 "treadmill request {request_index} unexpectedly carried notice: {body}"
             );
             assert!(
-                !user_text_contains(&body, FOLLOWUP),
+                !user_text_contains(&body, followup),
                 "treadmill request {request_index} unexpectedly carried follow-up: {body}"
             );
         }
     }
+}
 
-    let trailing_user_turn = |body: &serde_json::Value| -> (usize, Vec<String>, Vec<String>, Vec<String>) {
-        let messages = body["messages"].as_array().expect("messages array");
+fn trailing_user_turn(body: &serde_json::Value) -> TrailingUserTurn {
+    let messages = body["messages"].as_array().expect("messages array");
+    assert_eq!(
+        messages.last().and_then(|message| message["role"].as_str()),
+        Some("user"),
+        "request must end with a user-role message: {body}"
+    );
+    let boundary = messages
+        .iter()
+        .rposition(|message| message["role"] == "assistant")
+        .unwrap_or_else(|| panic!("request must contain a preceding assistant turn: {body}"));
+    let prev_assistant = message_text_blocks(&messages[boundary]);
+    assert!(
+        !message_has_tool_blocks(&messages[boundary]),
+        "preceding assistant boundary must be a settled text reply, not a tool call: {body}"
+    );
+    let tail = &messages[boundary + 1..];
+    assert!(!tail.is_empty(), "trailing user turn must not be empty: {body}");
+    let mut user_inputs = Vec::new();
+    let mut reminders = Vec::new();
+    for message in tail {
         assert_eq!(
-            messages.last().and_then(|message| message["role"].as_str()),
+            message["role"].as_str(),
             Some("user"),
-            "request must end with a user-role message: {body}"
+            "every message after the last assistant turn must have role user: {body}"
         );
-        let last_assistant = messages
-            .iter()
-            .rposition(|message| message["role"] == "assistant")
-            .unwrap_or_else(|| panic!("request must contain a preceding assistant turn: {body}"));
-        let assistant_texts = message_texts(&messages[last_assistant]);
-        assert!(
-            !has_tool_blocks(&messages[last_assistant]),
-            "preceding assistant boundary must be a settled text reply, not a tool call: {body}"
-        );
-        let tail = &messages[last_assistant + 1..];
-        assert!(!tail.is_empty(), "trailing user turn must not be empty: {body}");
-        let mut user_inputs = Vec::new();
-        let mut reminders = Vec::new();
-        for message in tail {
-            assert_eq!(
-                message["role"].as_str(),
-                Some("user"),
-                "every message after the last assistant turn must have role user: {body}"
-            );
-            assert!(!has_tool_blocks(message), "new turn tail must not carry tool blocks: {body}");
-            for text in message_texts(message) {
-                if text.contains("<system-reminder>") {
-                    reminders.push(text);
-                } else {
-                    user_inputs.push(text);
-                }
+        assert!(!message_has_tool_blocks(message), "new turn tail must not carry tool blocks: {body}");
+        for text in message_text_blocks(message) {
+            if text.contains("<system-reminder>") {
+                reminders.push(text);
+            } else {
+                user_inputs.push(text);
             }
         }
-        (last_assistant, assistant_texts, user_inputs, reminders)
-    };
+    }
+    TrailingUserTurn { boundary, prev_assistant, user_inputs, reminders }
+}
 
-    let post_treadmill = &bodies[requests_after_treadmill..];
+fn assert_post_treadmill_turns(
+    post_treadmill: &[String],
+    followup: &str,
+    after_treadmill_answer: &str,
+) {
     assert_eq!(post_treadmill.len(), 2, "expected notice and user provider requests: {post_treadmill:?}");
     let notice_body = parse_body(&post_treadmill[0]);
-    let (notice_boundary, notice_prev_assistant, notice_inputs, notice_reminders) =
-        trailing_user_turn(&notice_body);
+    let notice_turn = trailing_user_turn(&notice_body);
     assert!(
-        notice_prev_assistant.iter().any(|text| text.contains("self-verification loop")),
-        "notice turn must follow the verification-treadmill closer: {notice_prev_assistant:?}"
+        notice_turn.prev_assistant.iter().any(|text| text.contains("self-verification loop")),
+        "notice turn must follow the verification-treadmill closer: {:?}",
+        notice_turn.prev_assistant
     );
     assert_eq!(
-        notice_inputs,
+        notice_turn.user_inputs,
         [NOTICE_POINTER],
         "notice turn's latest user input must be only the notice pointer: {notice_body}"
     );
     assert!(
-        notice_reminders.iter().any(|text| {
+        notice_turn.reminders.iter().any(|text| {
             text.contains("[zo:task-continuity]") && text.contains("<system-reminder>")
         }),
-        "notice turn's trailing user role must carry its task-continuity reminder wrapper: {notice_reminders:?}"
+        "notice turn's trailing user role must carry its task-continuity reminder wrapper: {:?}",
+        notice_turn.reminders
     );
     assert!(
-        notice_reminders.iter().any(|text| {
+        notice_turn.reminders.iter().any(|text| {
             text.contains("[zo:turn-budget-continuation]") && text.contains("<system-reminder>")
         }),
-        "notice turn's trailing user role must carry the post-treadmill continuation wrapper: {notice_reminders:?}"
+        "notice turn's trailing user role must carry the post-treadmill continuation wrapper: {:?}",
+        notice_turn.reminders
     );
-    assert!(!user_text_contains(&notice_body, FOLLOWUP), "notice request carried follow-up: {notice_body}");
+    assert!(!user_text_contains(&notice_body, followup), "notice request carried follow-up: {notice_body}");
 
     let followup_body = parse_body(&post_treadmill[1]);
-    let (followup_boundary, followup_prev_assistant, followup_inputs, followup_reminders) =
-        trailing_user_turn(&followup_body);
+    let followup_turn = trailing_user_turn(&followup_body);
     assert!(
-        followup_boundary > notice_boundary,
-        "follow-up turn must open after the notice turn's assistant reply ({followup_boundary} <= {notice_boundary})"
+        followup_turn.boundary > notice_turn.boundary,
+        "follow-up turn must open after the notice turn's assistant reply ({} <= {})",
+        followup_turn.boundary,
+        notice_turn.boundary
     );
     assert_eq!(
-        followup_prev_assistant,
-        [AFTER_TREADMILL_ANSWER],
+        followup_turn.prev_assistant,
+        [after_treadmill_answer],
         "follow-up turn must directly follow the notice turn's assistant answer: {followup_body}"
     );
     assert!(
-        followup_body["messages"].as_array().expect("messages array")[notice_boundary + 1..followup_boundary]
+        followup_body["messages"].as_array().expect("messages array")
+            [notice_turn.boundary + 1..followup_turn.boundary]
             .iter()
             .any(|message| {
                 message["role"] == "user"
-                    && message_texts(message).iter().any(|text| text.as_str() == NOTICE_POINTER)
+                    && message_text_blocks(message).iter().any(|text| text.as_str() == NOTICE_POINTER)
             }),
         "notice input must stay in the turn before the notice assistant reply: {followup_body}"
     );
     assert_eq!(
-        followup_inputs,
-        [FOLLOWUP],
+        followup_turn.user_inputs,
+        [followup],
         "follow-up turn's latest user input must be only the fresh person input: {followup_body}"
     );
     assert!(
-        followup_reminders.iter().all(|text| !text.contains(NOTICE_POINTER)),
-        "follow-up trailing reminders must not repeat the notice pointer: {followup_reminders:?}"
+        followup_turn.reminders.iter().all(|text| !text.contains(NOTICE_POINTER)),
+        "follow-up trailing reminders must not repeat the notice pointer: {:?}",
+        followup_turn.reminders
     );
     assert!(
-        followup_reminders.iter().all(|text| !text.contains("[zo:task-continuity]")),
-        "follow-up person turn should not carry a mail-pointer continuity wrapper: {followup_reminders:?}"
+        followup_turn.reminders.iter().all(|text| !text.contains("[zo:task-continuity]")),
+        "follow-up person turn should not carry a mail-pointer continuity wrapper: {:?}",
+        followup_turn.reminders
     );
+}
 
+fn assert_treadmill_events_and_records(
+    frames: &Frames,
+    sessions_root: &std::path::Path,
+    first_prompt: &str,
+    followup: &str,
+) {
     let turn_events: Vec<(String, u64, Option<String>)> = frames
         .lock()
         .unwrap()
@@ -1587,19 +1625,17 @@ async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
         turn_events[0].1 < turn_events[2].1 && turn_events[2].1 < turn_events[4].1,
         "turn ids must advance across distinct turns: {turn_events:?}"
     );
-    assert_eq!(turn_starts(&frames), vec![None, Some("notice".to_string()), None], "turn origins");
-    let records = user_records(&layout.sessions);
+    assert_eq!(turn_starts(frames), vec![None, Some("notice".to_string()), None], "turn origins");
+    let records = user_records(sessions_root);
     assert_eq!(
         records,
         vec![
-            (FIRST_PROMPT.to_string(), None),
+            (first_prompt.to_string(), None),
             (NOTICE_POINTER.to_string(), Some("notice".to_string())),
-            (FOLLOWUP.to_string(), None),
+            (followup.to_string(), None),
         ],
         "stored user records must preserve all three turns and their origins"
     );
-    watcher.abort();
-    let _ = run.finish();
 }
 
 /// The plain front-end takes a notice between turns too (t-75726): the turn
@@ -15003,5 +15039,245 @@ async fn e2e_plain_pipe_keeps_unattended_approval_and_question_dismissal() {
     assert!(
         screen.contains("Pipe policy kept."),
         "non-TTY pipe must finish the turn cleanly:\n{screen}"
+    );
+}
+
+/// Closing TTY input while a bracketed paste is still open on a parked
+/// `AllowOnce` approval must discard the unfinished paste and deny the call
+/// rather than flushing `o` as an approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_incomplete_paste_does_not_approve_tool() {
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch incomplete-paste-should-not-run.txt && printf should-not-run"
+    });
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call)],
+        "Incomplete paste approval denied.",
+    )
+    .await
+    .expect("start scripted incomplete-paste approval provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Run bash with incomplete paste\r")
+        .expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let _choices = run.wait_for_after(" — [", parked, TEST_TIMEOUT);
+
+    run.send(b"\x1b[200~o\n")
+        .expect("send unclosed bracketed paste");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY after unclosed paste must exit 0 cleanly:\n{shown}"
+    );
+    assert!(
+        !layout.cwd.join("incomplete-paste-should-not-run.txt").exists(),
+        "TTY EOF must not flush unclosed paste into tool approval:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never auto-approve:\n{shown}"
+    );
+    let denied_note = format!(
+        "input closed: {} denied",
+        core_types::tool_names::CoreTool::Bash.wire()
+    );
+    assert!(
+        shown.contains(&denied_note),
+        "closed TTY must record denied approval:\n{shown}"
+    );
+    assert!(
+        shown.contains("Incomplete paste approval denied."),
+        "turn must finish after denying parked approval:\n{shown}"
+    );
+    assert_eq!(
+        service.request_bodies().await.len(),
+        2,
+        "expected bash request and final response after denial"
+    );
+}
+
+/// Closing TTY input while a bracketed paste is still open on a parked
+/// `AskUserQuestion` must discard the unfinished paste and dismiss the
+/// question rather than submitting partial text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_incomplete_paste_does_not_answer_question() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Which branch should be tagged?", "header": "Tag", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question)],
+        "Incomplete paste question dismissed.",
+    )
+    .await
+    .expect("start scripted incomplete-paste question provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask me a question\r")
+        .expect("send initial prompt");
+    let _asked = run.wait_for_after("[1]-[2] or free text", initial_idle, TEST_TIMEOUT);
+
+    run.send(b"\x1b[200~partial-paste-answer\n")
+        .expect("send unclosed bracketed paste");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY after unclosed question paste must exit 0 cleanly:\n{shown}"
+    );
+    assert!(
+        shown.contains("input closed: question dismissed"),
+        "closed TTY must dismiss question instead of submitting unclosed paste:\n{shown}"
+    );
+    assert!(
+        shown.contains("Incomplete paste question dismissed."),
+        "turn must finish after dismissing parked question:\n{shown}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        2,
+        "expected question request and final response after dismissal"
+    );
+    let follow_up = parse_body(&bodies[1]);
+    assert!(
+        !e2e::scripted::body_text_contains(&follow_up, "partial-paste-answer"),
+        "unclosed paste must not be submitted as question answer: {}",
+        bodies[1]
+    );
+}
+
+/// Completed bracketed pastes on a TTY before EOF still submit their answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_completed_tty_paste_before_eof_submits_answers() {
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch completed-paste-approved.txt && printf completed-ran"
+    });
+    let question = serde_json::json!({ "questions": [
+        { "question": "Confirm paste answer?", "header": "Confirm", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call), ("AskUserQuestion", question)],
+        "Completed paste turn finished.",
+    )
+    .await
+    .expect("start scripted completed-paste provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Approve then answer with paste\r")
+        .expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let choices = run.wait_for_after(" — [", parked, TEST_TIMEOUT);
+    run.send(b"\x1b[200~o\x1b[201~\n")
+        .expect("send completed paste approval");
+    let _asked = run.wait_for_after("[1]-[2] or free text", choices, TEST_TIMEOUT);
+    run.send(b"\x1b[200~completed-paste-answer\x1b[201~\n")
+        .expect("send completed paste question answer");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "completed TTY paste before EOF must exit 0:\n{shown}"
+    );
+    assert!(
+        layout.cwd.join("completed-paste-approved.txt").exists(),
+        "completed paste `o` must approve and run bash:\n{shown}"
+    );
+    assert!(
+        shown.contains("Completed paste turn finished."),
+        "turn must complete after completed paste answers:\n{shown}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        3,
+        "expected bash request, question request, and final response"
+    );
+    let answer_request = parse_body(&bodies[2]);
+    assert!(
+        e2e::scripted::body_text_contains(&answer_request, "completed-paste-answer"),
+        "completed paste answer must reach the model: {}",
+        bodies[2]
+    );
+}
+
+/// Non-TTY pipes keep flushing an unterminated bracketed paste on EOF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_pipe_flushes_open_paste_on_eof() {
+    let pipe_layout = Layout::new();
+    pipe_layout.model_led();
+    let pipe_service = ScriptedAnthropicService::text("Piped paste finished.")
+        .await
+        .expect("start scripted piped-paste provider");
+    let pipe_output = run_pipe(
+        &pipe_layout.cwd,
+        &pipe_layout.home,
+        &pipe_layout.sessions,
+        &pipe_layout.state,
+        pipe_service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+        b"\x1b[200~piped open paste\n",
+    )
+    .expect("run plain pipe with open paste");
+    let pipe_screen = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pipe_output.stdout),
+        String::from_utf8_lossy(&pipe_output.stderr)
+    );
+    assert!(
+        pipe_output.status.success(),
+        "non-TTY pipe with open paste at EOF must succeed:\n{pipe_screen}"
+    );
+    assert!(
+        pipe_screen.contains("Piped paste finished."),
+        "non-TTY pipe must flush open paste on EOF:\n{pipe_screen}"
+    );
+    let pipe_bodies = pipe_service.request_bodies().await;
+    assert_eq!(pipe_bodies.len(), 1, "expected one piped turn request");
+    let pipe_request = parse_body(&pipe_bodies[0]);
+    assert!(
+        user_text_contains(&pipe_request, "piped open paste"),
+        "non-TTY pipe must keep flushing unclosed paste on EOF: {}",
+        pipe_bodies[0]
     );
 }

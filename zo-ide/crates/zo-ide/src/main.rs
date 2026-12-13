@@ -285,19 +285,7 @@ fn run(
         return Ok(success("prompt_input"));
     }
     if launch.action == Action::Status {
-        let status = session.status();
-        println!(
-            "{} · {} · effort {} · session {} · {}{}",
-            status.model,
-            status.permission_mode,
-            status.effort.unwrap_or("-"),
-            status.session_id,
-            zo_ide::status_format::format_context_usage(
-                status.context_tokens as u64,
-                api::context_window_for_model(&status.model),
-            ),
-            if session.resumed() { " · resumed" } else { "" }
-        );
+        print_status(&session);
         return Ok(success("status"));
     }
 
@@ -338,6 +326,22 @@ fn run(
         launch.headless_loop,
     )?;
     Ok((reason_label(reason), exit_code))
+}
+
+fn print_status(session: &PlainSession) {
+    let status = session.status();
+    println!(
+        "{} · {} · effort {} · session {} · {}{}",
+        status.model,
+        status.permission_mode,
+        status.effort.unwrap_or("-"),
+        status.session_id,
+        zo_ide::status_format::format_context_usage(
+            status.context_tokens as u64,
+            api::context_window_for_model(&status.model),
+        ),
+        if session.resumed() { " · resumed" } else { "" }
+    );
 }
 
 /// All file/input/target errors precede trust prompts, sessions, and model calls.
