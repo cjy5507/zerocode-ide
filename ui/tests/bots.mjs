@@ -161,7 +161,7 @@ async function checkStageBDelta(page, baseUrl) {
     const ready = await send.isEnabled() && (await send.textContent()).trim() === "전송";
     expect(ready, "Stage B delta: failed streaming Send must be enabled and say 전송");
     expect(await stream.isHidden(), "Stage B delta: a failed stream must disappear");
-    expect(await page.locator('.bots-item[aria-selected="true"] [data-mood="idle"]').count() === 1, "Stage B delta: the failed bot must return to idle in the sidebar");
+    expect(await page.locator('.bots-item[aria-current="true"] [data-mood="idle"]').count() === 1, "Stage B delta: the failed bot must return to idle in the sidebar");
     await composer.fill("@");
     const mention = page.locator("#mention-popup").getByRole("option", { name: /^기획봇/ });
     await mention.waitFor();
@@ -197,7 +197,7 @@ async function checkStageBDelta(page, baseUrl) {
       pendingSend.reject(new Error("earlier send failed"));
     });
     await info.filter({ hasText: GENERIC_FAILURE }).waitFor();
-    await page.locator('.bots-item[aria-selected="true"] [data-mood="working"]').waitFor();
+    await page.locator('.bots-item[aria-current="true"] [data-mood="working"]').waitFor();
     assert(await send.getAttribute("data-mode") === "queue" && (await send.textContent()).trim() === "대기 줄에 올리기", "an earlier failure must not reset a newer turn's working mood: the one button must still offer the queue, not Send");
   });
 
@@ -230,6 +230,7 @@ async function checkStageBDelta(page, baseUrl) {
   }, "&queue-warning");
 
   await stageB2Case(page, baseUrl, "document save requires a trusted event", async () => {
+    await page.click("#btn-toggle-inspector");
     const save = page.locator("#btn-save-docs");
     await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
     await save.dispatchEvent("click");
@@ -248,9 +249,9 @@ async function checkStageB2MentionsAndRelay(page, baseUrl) {
   const options = popup.getByRole("option");
   const card = page.locator("#relay-card");
   const note = page.locator("#relay-discarded-note");
-  const research = page.getByRole("option", { name: /^기획봇/ });
-  const designer = page.getByRole("option", { name: /^디자이너/ });
-  const room = (name) => page.getByRole("option", { name: `#${name}`, exact: true });
+  const research = page.locator("#bots-list").getByRole("button", { name: /^기획봇/ });
+  const designer = page.locator("#bots-list").getByRole("button", { name: /^디자이너/ });
+  const room = (name) => page.locator("#channels-list").getByRole("button", { name: `#${name}`, exact: true });
   const sendCount = () => page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message || 0);
   const sendText = async (text) => {
     await composer.fill(text);
@@ -565,7 +566,7 @@ async function checkBotMarkdown(page, baseUrl) {
 async function checkAuditChat(page, baseUrl) {
   const composer = page.locator("#composer-input");
   const send = page.locator("#btn-send");
-  const usage = "대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.";
+  const usage = "대기 메시지는 순서대로 전송되며 봇 계정의 사용량이나 구독 한도에 포함됩니다.";
 
   await stageB2Case(page, baseUrl, "noisy peer-relay and debug chrome stay removed", async () => {
     for (const removed of ["#relay-status-pill", "#btn-peer-relay", "#chk-force-reanchor", "#take-control-help", "#active-room-name"]) {
@@ -573,15 +574,19 @@ async function checkAuditChat(page, baseUrl) {
     }
   }, "&audit");
 
-  await stageB2Case(page, baseUrl, "the header says an account once (audit item 4)", async () => {
+  await stageB2Case(page, baseUrl, "room details say an account once (audit item 4)", async () => {
     const badge = page.locator("#active-bot-account");
     await page.waitForFunction(() => document.getElementById("active-bot-account").textContent.includes("dev@example.com"));
-    const words = (await badge.textContent()).trim();
-    expect(words === "dev@example.com", `audit item 4: the header must say the address once and nothing else, got ${JSON.stringify(words)}`);
-    expect(await badge.getAttribute("title") === "dev@example.com (a…27-0)", `audit item 4: the full words stay on hover, got ${await badge.getAttribute("title")}`);
-    const header = (await page.locator(".bots-stage-header").innerText()).replace(/\s+/g, " ");
-    expect((header.match(/dev@example\.com/g) ?? []).length === 1 && !header.includes("Organization"), `audit item 4: the stage's header must not repeat the address: ${header}`);
-
+    const stage = page.locator(".bots-stage");
+    expect(await badge.isHidden() && !/dev@example|\/Users\/dev/.test(await stage.innerText()), "private account and workspace must start folded");
+    await page.press("#room-details > summary", "Enter");
+    const words = await badge.innerText();
+    expect(await badge.isVisible() && words.includes("dev@example.com (a…27-0)") && (words.match(/dev@example\.com/g) ?? []).length === 1 && !words.includes("Organization"), `account and short ID must be readable once without hover: ${words}`);
+    expect((await page.locator("#active-bot-details").innerText()).includes("/Users/dev/acme"), "the workspace path must be readable in details");
+    await page.press("#room-details > summary", "Space");
+    expect(await badge.isHidden(), "Space folds the account again");
+    await page.click("#btn-toggle-inspector");
+    await page.click("#inspector-tab-shared");
     // The shared settings keep the account in full.
     const shared = await page.locator("#shared-settings-list").textContent();
     expect(shared.includes("dev@example.com (a…27-0)") && (shared.match(/dev@example\.com/g) ?? []).length === 1 && !shared.includes("Organization"), `audit item 4: the shared settings must keep the account in full, once: ${shared}`);
@@ -592,7 +597,7 @@ async function checkAuditChat(page, baseUrl) {
       mock.bootstrap.accounts[1].label = "dev@example.com · Acme";
       mock.accountsListener({});
     });
-    await page.waitForFunction(() => document.getElementById("active-bot-account").textContent.trim() === "dev@example.com · Acme");
+    await page.waitForFunction(() => document.getElementById("active-bot-account").textContent.includes("dev@example.com · Acme"));
   }, "&audit");
 
   await stageB2Case(page, baseUrl, "a bot is its display name in the chips and the list (audit item 7)", async () => {
@@ -630,6 +635,8 @@ async function checkAuditChat(page, baseUrl) {
     await composer.fill("@디자");
     await popup.getByRole("option").nth(1).click();
     expect(await composer.inputValue() === "@twin ", "audit item 7: choosing the second of two shared names must insert its own ID");
+    await chips.first().click();
+    expect(await page.locator("#discussion-cost").innerText() === "@디자이너 (twin)에게 먼저 전송", "a second chip must not replace the first matched recipient in a relay");
   }, "&audit");
 
   await stageB2Case(page, baseUrl, "the composer has one button, and the queue's cost is said once (audit item 8)", async () => {
@@ -704,9 +711,111 @@ const CHROME_WORDS = {
   zh: { roleMemory: "角色 · 记忆", save: "保存", role: "角色", memory: "记忆", edit: "编辑 · 删除机器人", every: "重复间隔", unit: "分钟一次", limits: "最短 15 分钟 · 1/20 个", saved: "已保存", help: "暂停自动运行（例行任务、接力）和等待队列，由你直接与机器人对话" },
 };
 
+async function checkConversationLayout(page, baseUrl) {
+  const focused = (selector) => page.evaluate((selector) => document.activeElement.matches(selector), selector);
+  await stageB2Case(page, baseUrl, "room disclosures and sidebar keyboard navigation", async () => {
+    const toggle = page.locator("#btn-toggle-inspector");
+    expect(await toggle.getAttribute("aria-expanded") === "false" && await page.locator("#bots-inspector").isHidden(), "role and memory start folded");
+    await toggle.press("Enter");
+    expect(await focused("#inspector-tab-memory") && await page.locator("#btn-edit-bot").isVisible(), "opening the inspector reaches the active tab and edit action");
+    await page.keyboard.press("Escape");
+    expect(await focused("#btn-toggle-inspector") && await page.locator("#bots-inspector").isHidden(), "Escape returns to the inspector toggle");
+    expect(await page.locator("#routine-form").isHidden() && await page.locator("#routines-list button").first().isVisible(), "saved routines remain available outside the folded form");
+    await page.press("#routine-create > summary", "Space");
+    await page.keyboard.press("Tab");
+    expect(await focused("#routine-prompt") && await page.locator("#routine-subscription-note").isVisible(), "the new routine includes subscription help and a reachable first field");
+    await page.press("#routine-create > summary", "Enter");
+    const rail = page.locator("#bots-rail");
+    const railToggle = page.locator("#btn-toggle-rail");
+    await page.keyboard.press("Escape");
+    expect(await rail.isVisible() && await focused("#routine-create > summary"), "Escape leaves the desktop list pinned and focused");
+    await page.setViewportSize({ width: 320, height: 580 });
+    try {
+      expect(await railToggle.getAttribute("aria-controls") === "bots-rail" && await railToggle.getAttribute("aria-expanded") === "false", "the list toggle starts collapsed");
+      await railToggle.press("Enter");
+      await page.locator('#bots-rail [aria-current="true"]:focus').waitFor();
+      expect(await railToggle.getAttribute("aria-expanded") === "true", "opening the list focuses a selection and announces the expanded state");
+      const bots = page.getByRole("list", { name: "내 봇" });
+      const rooms = page.getByRole("list", { name: "공유 대화방" });
+      await bots.getByRole("button", { name: /^디자이너/ }).press("Enter");
+      expect(await focused('#bots-list [aria-current="true"]') && await bots.getByRole("listitem").count() === 3, "the chosen bot keeps focus in a native list");
+      await page.keyboard.press("Tab");
+      await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "bot_mood", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working" }));
+      await page.locator('#bots-list [aria-current] [data-mood="working"]').waitFor();
+      expect(await focused('[data-bot-edit="bot-reviewer"]'), "the edit button keeps focus during a mood update");
+      await rooms.getByRole("button", { name: "#ch-design", exact: true }).press("Space");
+      expect(await focused('#channels-list [aria-current="true"]'), "room selection keeps focus");
+      await page.keyboard.press("Tab");
+      expect(await focused('[data-channel-edit="ch-design"]'), "room editing is a separate tab stop");
+      await page.keyboard.press("Tab");
+      expect(await focused('[data-channel-delete="ch-design"]'), "room deletion is a separate tab stop");
+      await page.dispatchEvent(":focus", "keydown", { key: "Escape", isComposing: true });
+      expect(await focused('[data-channel-delete="ch-design"]') && await railToggle.getAttribute("aria-expanded") === "true", "Escape during composition leaves the list open");
+      await page.keyboard.press("Escape");
+      expect(await focused("#btn-toggle-rail") && await railToggle.getAttribute("aria-expanded") === "false", "Escape closes the list and restores toggle focus");
+      const summary = page.locator("#room-details > summary");
+      await summary.press("Enter");
+      expect(await page.locator("#room-details[open]").count() === 1, "Enter opens room details after the list closes");
+      await summary.click();
+      expect(await page.locator("#room-details[open]").count() === 0, "a click reaches room details without the list in the way");
+      await page.fill("#composer-input", "draft");
+      await railToggle.press("Enter");
+      await toggle.press("Enter");
+      expect(await focused("#inspector-tab-memory") && await railToggle.getAttribute("aria-expanded") === "false", "opening the inspector closes the overlay list");
+      await railToggle.press("Enter");
+      expect(await page.locator("#bots-inspector").isHidden(), "opening the overlay list closes the inspector");
+      await railToggle.press("Escape");
+      expect(await railToggle.getAttribute("aria-expanded") === "false" && await focused("#btn-toggle-rail"), "Escape also works on the toggle itself");
+      expect(await page.inputValue("#composer-input") === "draft" && await page.locator('[data-channel-id="ch-design"][aria-current="true"]').count() === 1, "overlay changes preserve the draft and selected room");
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
+  });
+
+  await stageB2Case(page, baseUrl, "conversation reflows with a pending approval and live work", async () => {
+    const card = page.locator('[data-seq="7"] .bots-delegation');
+    await card.waitFor();
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working", live_text: "" }));
+    const stop = page.locator("#btn-stop-turn");
+    await stop.waitFor();
+    expect((await card.boundingBox()).width > 560 && (await page.locator(".bots-result").first().boundingBox()).width <= 560, "only the work list needs a wider card");
+    try {
+      for (const [width, height, theme] of [[320, 580, "light"], [740, 320, "dark"], [320, 320, "dark"]]) {
+        await page.setViewportSize({ width, height });
+        await page.evaluate((theme) => {
+          window.__TEST_STATE__.settings.theme = theme;
+          window.__TEST_STATE__.settingsListener({ payload: { keys: ["theme"] } });
+        }, theme);
+        await page.locator(`html[data-theme="${theme}"]`).waitFor();
+        await card.scrollIntoViewIfNeeded();
+        if (height === 580) {
+          const end = await stop.evaluate((btn) => btn.getBoundingClientRect().bottom);
+          expect(end <= height, `320x580: Stop must be in view below the pending approval (bottom ${end}px)`);
+        }
+        const overflow = await page.evaluate(() => [...document.querySelectorAll(".bots-stage, .bots-delegation, .bots-delegation-row, .bots-delegation-share, .bots-delegation-badge")]
+          .filter((node) => node.scrollWidth > node.clientWidth + 1).map((node) => node.className));
+        expect(!overflow.length && (await page.locator(".bots-transcript-wrap").boundingBox()).height >= 90, `${width}x${height} chat and status lines must fit: ${overflow}`);
+        await page.screenshot({ path: join(SCREENSHOT_DIR, `bots-work-${width}-${height}.png`), animations: "disabled" });
+        const approve = page.locator("#approvals-strip button").first();
+        await approve.focus();
+        await approve.click({ trial: true });
+        await page.focus("#composer-input");
+        await page.keyboard.press("Tab");
+        expect(await focused("#btn-stop-turn"), `${width}x${height}: Tab from the draft reaches Stop`);
+        await stop.click({ trial: true });
+        await page.click("#room-details > summary");
+        expect(await page.locator("#room-cost-details").isVisible() && await page.locator(".bots-stage").evaluate((el) => el.scrollWidth === el.clientWidth), `${width}x${height}: full details wrap`);
+        await page.press("#room-details > summary", "Space");
+      }
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
+  }, "&delegation");
+}
+
 async function checkAuditChrome(page, baseUrl) {
   const pick = async (option, shown) => {
-    await page.getByRole("option", { name: option }).first().click();
+    await page.locator("#bots-list").getByRole("button", { name: option }).first().click();
     await page.waitForFunction((shown) => document.getElementById("active-bot-name")?.textContent === shown, shown);
   };
   const setLocale = async (locale) => {
@@ -731,7 +840,8 @@ async function checkAuditChrome(page, baseUrl) {
     await pick(/^슬롯 봇/, "슬롯 봇");
     expect(await wire.isVisible() && await wire.textContent() === "단일 로그인 슬롯", `audit item 5: a single-login bot keeps its badge, got ${JSON.stringify(await wire.textContent())}`);
     await pick(/^로컬 봇/, "로컬 봇");
-    expect(await wire.isVisible() && await wire.textContent() === "전용 격리" && await page.locator("#active-bot-account").textContent() === "127.0.0.1:11434", "audit item 5: an isolated bot keeps its 전용 격리 badge beside its host");
+    await page.click("#room-details > summary");
+    expect(await wire.isVisible() && await wire.textContent() === "전용 격리" && (await page.locator("#active-bot-account").innerText()).endsWith("127.0.0.1:11434"), "audit item 5: an isolated bot keeps its 전용 격리 badge beside its host");
     // The new-bot form still names the wire where the person chooses one.
     await page.click("#btn-new-bot");
     const options = await page.locator("#form-provider option").allTextContents();
@@ -753,6 +863,7 @@ async function checkAuditChrome(page, baseUrl) {
     expect(await page.locator("#budget-pill, .bots-budget-pill").count() === 0 && !/프로세스|\d+\/\d+ 활성/.test(await page.locator("body").innerText()), "audit item 6: the process-count pill must be gone");
 
     // 6: plain names in the inspector.
+    await page.click("#btn-toggle-inspector");
     const inspector = page.locator("#bots-inspector");
     expect(await page.locator('label[for="doc-role-md"]').textContent() === KO.role && await page.locator('label[for="doc-memory-md"]').textContent() === KO.memory, "audit item 6: the two documents are named 역할 and 기억");
     expect(await page.locator("#btn-edit-bot").textContent() === KO.edit, `audit item 6: the binding button says what it changes, got ${JSON.stringify(await page.locator("#btn-edit-bot").textContent())}`);
@@ -800,12 +911,14 @@ async function checkAuditChrome(page, baseUrl) {
     expect(await pill.textContent() === "", "audit item 13: a hidden notice must not keep its words");
 
     // The login is still said where it matters.
+    await page.click("#btn-toggle-inspector");
     await page.click("#inspector-tab-shared");
     const shared = await page.locator("#shared-oauth-list").textContent();
     expect(shared.includes("Google") && shared.includes("dev@example.com"), `audit item 13: the shared settings keep the login: ${shared}`);
   }, "&audit");
 
   await stageB2Case(page, baseUrl, "the routine's interval has a name, a unit and one line of limits (audit item 14)", async () => {
+    await page.click("#routine-create > summary");
     const row = page.locator(".bots-routine-row");
     const limits = page.locator("#routine-limits");
     expect(await page.locator("#routine-minutes").evaluate((input) => input.labels[0]?.textContent.trim()) === KO.every, "audit item 14: the interval's number must have a label of its own");
@@ -842,6 +955,8 @@ async function checkAuditChrome(page, baseUrl) {
   }, "&empty");
 
   await stageB2Case(page, baseUrl, "the chrome's words are in each of the five languages (audit items 6, 12, 14)", async () => {
+    await page.click("#routine-create > summary");
+    await page.click("#btn-toggle-inspector");
     for (const locale of ["en", "es", "ja", "zh", "ko"]) {
       await setLocale(locale);
       const words = CHROME_WORDS[locale];
@@ -887,8 +1002,8 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
   const enqueue = page.getByRole("button", { name: "대기 줄에 올리기", exact: true });
   const tray = page.locator("#queue-tray");
   const notice = page.locator("#routine-subscription-note");
-  const research = page.getByRole("option", { name: /^기획봇/ });
-  const designer = page.getByRole("option", { name: /^디자이너/ });
+  const research = page.locator("#bots-list").getByRole("button", { name: /^기획봇/ });
+  const designer = page.locator("#bots-list").getByRole("button", { name: /^디자이너/ });
   const queueCommands = () => page.evaluate(() => window.__TEST_STATE__.queueCalls);
   const waitForCount = (n) => tray.getByText(`대기 줄 ${n}/5`, { exact: true }).waitFor();
   const pauseQueue = (status) => page.evaluate((status) => {
@@ -901,7 +1016,7 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
 
   await stageB2Case(page, baseUrl, "manual queue controls and busy enqueue", async () => {
     assert(await tray.isVisible(), "bootstrap must show the selected bot's stopped queue");
-    const usage = "대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.";
+    const usage = "대기 메시지는 순서대로 전송되며 봇 계정의 사용량이나 구독 한도에 포함됩니다.";
     const notice = page.getByText(usage, { exact: true });
     expect(await notice.isVisible() && await page.locator(".bots-queue-usage:visible").count() === 1, "Stage B delta: the queue tray must disclose account usage, once");
     await waitForCount(2);
@@ -977,11 +1092,12 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
   });
 
   await stageB2Case(page, baseUrl, "the routine subscription notice and locale changes", async () => {
+    await page.click("#routine-create > summary");
     const routineWords = "구독 계정으로 실행되는 루틴은 정해진 시각마다 구독 한도를 사용합니다";
     assert(await notice.isVisible() && await notice.textContent() === routineWords, "a bot bound to the active subscription must disclose routine usage");
     await designer.click();
     assert(await notice.isHidden(), "a bot following an API key must not show the subscription notice");
-    await page.getByRole("option", { name: /^Studio Bot/ }).click();
+    await page.locator("#bots-list").getByRole("button", { name: /^Studio Bot/ }).click();
     assert(await notice.isHidden(), "a bot pinned to an inactive OAuth account cannot run on that subscription");
 
     await designer.click();
@@ -1050,6 +1166,19 @@ async function checkRoomNamesAndUnread(page, baseUrl) {
   const rooms = () => page.locator(".bots-channel-btn");
   const named = (label) => page.locator(".bots-channel-btn").filter({ has: page.locator(".bots-channel-name", { hasText: new RegExp(`^#${label}$`) }) });
 
+  await stageB2Case(page, baseUrl, "a topic identical to the room name appears once", async () => {
+    await openCreate();
+    await nameInput.fill("기획 회의방");
+    await topicInput.fill("기획 회의방");
+    await save.click();
+    await page.getByRole("heading", { name: "#기획 회의방", exact: true }).waitFor();
+    await page.press("#btn-room-settings", "Enter");
+    expect(await topicInput.inputValue() === "기획 회의방", "settings retain the original topic");
+    await page.keyboard.press("Escape");
+    await modal.waitFor({ state: "hidden" });
+    expect(await page.locator("#btn-room-settings").evaluate((el) => document.activeElement === el && el.getAttribute("aria-expanded") === "false"), "closing settings returns to its only room-bar opener");
+  });
+
   await stageB2Case(page, baseUrl, "a room is made of the words the person types, under an id of its own", async () => {
     const before = await rooms().count();
     await openCreate();
@@ -1061,7 +1190,7 @@ async function checkRoomNamesAndUnread(page, baseUrl) {
     const room = named("기획 회의방");
     await room.waitFor();
     const id = await room.getAttribute("data-channel-id");
-    expect(/^ch-[0-9a-f]{8}$/.test(id) && await room.getAttribute("aria-selected") === "true" && await rooms().count() === before + 1,
+    expect(/^ch-[0-9a-f]{8}$/.test(id) && await room.getAttribute("aria-current") === "true" && await rooms().count() === before + 1,
       `1.1.202 rooms: the Korean name is listed and opened, kept under an ASCII id: ${id}`);
     const calls = await page.evaluate(() => window.__TEST_STATE__.createRoomCalls);
     expect(calls.length === 1 && calls[0].name === "기획 회의방" && calls[0].topic === "출시 순서" && calls[0].hand === "person",
@@ -1077,7 +1206,7 @@ async function checkRoomNamesAndUnread(page, baseUrl) {
     expect((await dupBanner.textContent()).includes("이미 있는 방입니다"), "duplicate name shows inline notice");
     await page.locator("#btn-open-existing-room").click();
     await modal.waitFor({ state: "hidden" });
-    await page.waitForFunction((id) => document.querySelector(`.bots-channel-btn[data-channel-id="${id}"]`)?.getAttribute("aria-selected") === "true", id);
+    await page.waitForFunction((id) => document.querySelector(`.bots-channel-btn[data-channel-id="${id}"]`)?.getAttribute("aria-current") === "true", id);
     expect(await rooms().count() === before + 1 && (await page.locator("#room-topic").textContent()) === "출시 순서", "1.1.202 rooms: opening existing room preserves original topic");
 
     // A name that is a valid id is the room's id as well; capitals and spaces are only words.
@@ -1147,7 +1276,7 @@ async function checkRoomNamesAndUnread(page, baseUrl) {
       "1.1.202 unread: the same message counts once, the person's own never counts, and the room being looked at never shows a badge");
     const label = await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').getAttribute("aria-label");
     expect(label === "#ch-design, 읽지 않은 메시지 2개", `1.1.202 unread: the badge is said in words too: ${label}`);
-    expect(await page.getByRole("option", { name: "#ch-main", exact: true }).count() === 1, "1.1.202 unread: the open room keeps its plain name");
+    expect(await page.locator("#channels-list").getByRole("button", { name: "#ch-main", exact: true }).count() === 1, "1.1.202 unread: the open room keeps its plain name");
 
     // Opening the room clears it at once, before its messages have come.
     const cleared = await page.evaluate(() => {
@@ -1160,7 +1289,7 @@ async function checkRoomNamesAndUnread(page, baseUrl) {
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     expect(await page.locator(".bots-unread").count() === 0, "1.1.202 unread: a message in the open room is not unread");
     // And a room the person leaves starts counting again from nothing.
-    await page.getByRole("option", { name: "#ch-main", exact: true }).click();
+    await page.locator("#channels-list").getByRole("button", { name: "#ch-main", exact: true }).click();
     await speak("ch-design", 5006);
     await badge("ch-design").waitFor();
     expect(await badge("ch-design").textContent() === "1", "1.1.202 unread: the count starts again from the messages that came after the person left");
@@ -1177,6 +1306,307 @@ async function checkRoomNamesAndUnread(page, baseUrl) {
 
 /* 1.1.202: the person's Stop ends a running turn and keeps nothing of the bot's; a question a bot asks is a card of its
  * own, with its choices and a line for the person's own words, and is never an allow or a refusal. */
+async function checkRoomActivity(page, baseUrl) {
+  const frames = () => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const snapshot = async (snap, hold = false) => {
+    const count = await page.evaluate(({ snap, hold }) => {
+      const state = window.__TEST_STATE__;
+      state.activeTurnsSnapshot = snap;
+      state.holdSnapshot = hold;
+      const before = state.counts.bots_active_turns_snapshot || 0;
+      window.dispatchEvent(new Event("focus"));
+      return before;
+    }, { snap, hold });
+    await page.waitForFunction((before) => window.__TEST_STATE__.counts.bots_active_turns_snapshot > before, count);
+    await frames();
+  };
+
+  await stageB2Case(page, baseUrl, "pending requests identify their room and keep answers across updates", async () => {
+    const question = { id: "main", channel_id: "ch-main", bot_id: "bot-research", kind: "question", status: "pending",
+      questions: [{ id: "when", header: "", question: "언제 시작할까요?", options: [] }] };
+    const pending = { streams: [], pending_approvals: [question], background_active: true };
+    await snapshot(pending);
+    expect(await page.evaluate(() => document.getElementById("room-bg-indicator").hidden), "a pending card alone is not running work");
+    await snapshot({ ...pending, discussion_progress: { phase: "opening", completed: 0, total: 2 },
+      streams: [{ bot_id: question.bot_id, mood: "waiting", activity: "waiting_approval" }] });
+    expect(await page.evaluate(() => document.getElementById("room-bg-indicator").hidden), "discussion progress does not turn a waiting room into running work");
+    await page.evaluate((question) => {
+      const input = document.querySelector('[data-approval-id="main"] input');
+      input.focus();
+      input.value = "내일";
+      input.dispatchEvent(new Event("input"));
+      window.__TEST_STATE__.answer = input;
+      for (const approval of [
+        { ...question, id: "other", channel_id: "ch-design" },
+        { ...question, id: "allow", channel_id: "ch-design", kind: "approval", tool: "Read", summary: "안내문" },
+        { ...question, id: "unknown", channel_id: "ch-extra", bot_id: "bot-extra", kind: "approval" },
+      ]) window.__TEST_STATE__.deltaListener({ kind: "approval_requested", channel_id: approval.channel_id, approval });
+    }, question);
+    await frames();
+    await snapshot(pending);
+    const cards = await page.evaluate(() => {
+      const answer = window.__TEST_STATE__.answer;
+      return { typed: answer.value, focused: document.activeElement === answer,
+        ...Object.fromEntries([...document.querySelectorAll("#approvals-strip .bots-approval-card")].map((el) =>
+          [el.dataset.approvalId, el.getClientRects().length ? el.innerText : ""])) };
+    });
+    expect(cards.focused && cards.typed === "내일", "a snapshot must not move focus or lose a typed answer");
+    for (const [id, room, bot] of [["main", "ch-main", "기획봇"], ["other", "디자인 리뷰", "기획봇"], ["allow", "디자인 리뷰", "기획봇"], ["unknown", "ch-extra", "bot-extra"]]) {
+      expect(cards[id]?.includes(room) && cards[id].includes(bot), `request ${id} must visibly name ${room} and ${bot}: ${cards[id]}`);
+    }
+    await snapshot(pending, true);
+    await page.evaluate(() => document.querySelector('[data-approval-id="main"] .bots-btn-primary').click());
+    await page.waitForFunction(() => !document.querySelector('[data-approval-id="main"]'));
+    await page.evaluate(() => {
+      const s = window.__TEST_STATE__;
+      s.deltaListener({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working", live_text: "합류" });
+    });
+    await frames();
+    await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+    await frames();
+    expect(await page.evaluate(() => window.__TEST_STATE__.resolveCalls[0].approval_id === "main"
+      && !document.querySelector('[data-approval-id="main"]') && document.querySelector('[data-approval-id="other"]') !== null
+      && document.getElementById("live-stream-text")?.textContent === "합류"), "a stale snapshot must not undo an answer or a newly joined stream");
+  }, "&bubbles");
+
+  await stageB2Case(page, baseUrl, "delegation Stop covers both live members and late snapshots", async () => {
+    const streams = ["bot-reviewer", "bot-writer"].map((bot_id) => ({ channel_id: "ch-main", bot_id, mood: "working", live_text: bot_id }));
+    const running = { streams, background_active: true };
+    await snapshot(running);
+    expect(await page.evaluate(() => document.querySelectorAll(".bots-live-slot").length === 2
+      && document.getElementById("btn-stop-turn").innerText === "분담 전체 중지"), "two active members under a plan are a split, not a discussion");
+    await snapshot(running, true);
+    await page.evaluate(() => {
+      Object.assign(window.__TEST_STATE__, { pendingPeer: {}, deferCancelDelta: true });
+      document.getElementById("btn-stop-turn").click();
+    });
+    await frames();
+    await page.evaluate((streams) => {
+      const s = window.__TEST_STATE__;
+      s.releaseSnapshot();
+      for (const stream of streams) s.deltaListener({ ...stream, kind: "turn_streaming", live_text: "늦은 응답" });
+    }, streams);
+    await frames();
+    const stopped = () => page.evaluate(() => document.getElementById("live-stream-banner").hidden && document.getElementById("room-bg-indicator").hidden);
+    expect(await stopped(), "no peer stream or indicator returns after a room Stop");
+    const approval = { id: "retry", bot_id: "bot-reviewer", channel_id: "ch-main", status: "pending", kind: "approval", tool: "Read" };
+    await snapshot({ streams: [], pending_approvals: [approval], background_active: false });
+    expect(await stopped() && await page.evaluate(() => !!document.querySelector('[data-approval-id="retry"]')), "new pending cards survive a stop without reviving the old reply");
+    await page.evaluate((approval) => {
+      const tell = window.__TEST_STATE__.deltaListener;
+      tell({ kind: "approval_resolved", channel_id: "ch-main", approval: { ...approval, status: "cancelled" } });
+      // Routines have no human_message. The runtime first sends thinking without any words.
+      tell({ kind: "turn_streaming", channel_id: "ch-main", bot_id: approval.bot_id, mood: "working", activity: "thinking" });
+    }, approval);
+    await frames();
+    expect(await page.evaluate(() => !document.querySelector('[data-approval-id="retry"]') && !document.getElementById("live-stream-banner").hidden
+      && !document.getElementById("btn-stop-turn").hidden && document.getElementById("btn-stop-turn").innerText === "중지"
+      && !document.getElementById("btn-stop-turn").disabled), "a routine after the split has its own Stop and no cancelled request");
+    await snapshot({ ...running, discussion_progress: { phase: "opening", completed: 1, total: 2 } });
+    expect(await page.evaluate(() => !document.getElementById("room-discussion-progress").hidden
+      && !document.getElementById("room-bg-indicator").hidden && document.getElementById("btn-stop-turn").innerText === "토론 중지"), "new discussion progress after a split has its own Stop");
+    await page.evaluate(() => document.getElementById("btn-stop-turn").click());
+    await frames();
+    await snapshot({ streams: [{ ...streams[1], live_text: "다시 시작" }], background_active: true });
+    expect(await page.evaluate(() => document.getElementById("live-stream-text")?.textContent === "다시 시작"
+      && document.getElementById("btn-stop-turn").innerText === "중지"), "a snapshot requested after Stop can join a new turn without a human message");
+    await snapshot({ streams: [], pending_approvals: [], background_active: false });
+    expect(await stopped() && await page.evaluate(() => document.getElementById("btn-stop-turn").hidden), "an authoritative idle snapshot clears the last Stop");
+  }, "&delegation");
+
+  for (const [when, empty] of [["before", false], ["before", true], ["during", false], ["during", true]]) {
+    const overlap = `${empty ? "empty" : "live"} snapshot requested ${when} Stop`;
+    await stageB2Case(page, baseUrl, `Antigravity ignores an overlapping ${overlap}`, async () => {
+      const stream = { channel_id: "ch-main", bot_id: "bot-research", mood: "working" };
+      const peer = { ...stream, bot_id: "bot-reviewer", live_text: "동료 응답" };
+      const approval = { id: "peer", bot_id: "bot-writer", channel_id: "ch-main", status: "pending", kind: "approval", tool: "Read" };
+      const stale = { streams: empty ? [] : [{ ...stream, live_text: "이전 상태" }, peer], pending_approvals: [approval] };
+      const stop = page.locator("#btn-stop-turn");
+      const banner = page.locator("#live-stream-banner");
+      await snapshot({ streams: [{ ...stream, live_text: "중지 전" }] });
+      if (when === "before") await snapshot(stale, true);
+      await page.evaluate(() => {
+        Object.assign(window.__TEST_STATE__, { pendingPeer: {}, antigravityStillRunning: true, holdCancel: true });
+      });
+      await stop.click();
+      await page.waitForFunction(() => !!window.__TEST_STATE__.releaseCancel);
+      if (when === "before") {
+        await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+        await frames();
+      } else {
+        await snapshot(stale);
+      }
+      expect(await stop.isVisible() && await stop.isDisabled() && (await banner.textContent()).includes("중지 전"),
+        `${overlap} must not replace the pending turn`);
+      expect(await page.locator('[data-approval-id="peer"]').isVisible() && (empty || (await banner.textContent()).includes(peer.live_text)),
+        `${overlap} must still update other bots and approvals`);
+      if (!empty) await snapshot({ streams: [stream, { ...peer, live_text: "동료 응답 계속" }] }, true);
+      await page.evaluate(() => window.__TEST_STATE__.releaseCancel());
+      await frames();
+      if (!empty) {
+        await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+        await frames();
+        expect((await banner.textContent()).includes("동료 응답 계속"), `Stop must not discard a later peer update after the ${overlap}`);
+      }
+      await page.evaluate((stream) => {
+        const tell = window.__TEST_STATE__.deltaListener;
+        tell({ ...stream, kind: "turn_streaming", activity: "thinking" });
+        tell({ ...stream, kind: "turn_streaming", live_text: "늦은 응답" });
+      }, stream);
+      await frames();
+      expect(await stop.isVisible() && await stop.isDisabled() && await stop.getAttribute("aria-busy") === "true",
+        `${overlap} must keep Stop pending until the real finish`);
+      expect(empty ? await streamIsGone(banner) : await banner.locator(".bots-live-slot").count() === 1 && (await banner.textContent()).includes(peer.live_text),
+        `${overlap} must not bring back the cancelled reply`);
+      await page.evaluate((stream) => window.__TEST_STATE__.deltaListener({ ...stream, kind: "bot_mood", mood: "idle" }), stream);
+      await frames();
+      await snapshot({ streams: [{ ...stream, live_text: "새 작업" }] });
+      expect(await stop.isVisible() && await stop.isEnabled() && (await banner.textContent()).includes("새 작업"),
+        `a fresh routine must resume after finish despite the ${overlap}`);
+    }, "&delegation&past&antigravity-chair");
+  }
+
+  await stageB2Case(page, baseUrl, "+1 round resumes a peer but not a stopping Antigravity bot", async () => {
+    const stream = { channel_id: "ch-main", bot_id: "bot-research", mood: "working" };
+    const peer = { ...stream, bot_id: "bot-reviewer" };
+    await page.locator('.bots-item[data-bot-id="bot-reviewer"]').click();
+    await snapshot({ streams: [{ ...stream, stopping: true }] });
+    await page.evaluate((peer) => {
+      window.__TEST_STATE__.holdRound = true;
+      window.__TEST_STATE__.deltaListener({ ...peer, kind: "turn_cancelled", mood: "idle" });
+    }, peer);
+    await frames();
+    await page.locator("#btn-more-round").click();
+    await page.waitForFunction(() => !!window.__TEST_STATE__.releaseRound);
+    await page.evaluate(({ stream, peer }) => {
+      const tell = window.__TEST_STATE__.deltaListener;
+      tell({ ...peer, kind: "turn_streaming", live_text: "동료 응답" });
+      tell({ ...stream, kind: "turn_streaming", live_text: "늦은 응답" });
+    }, { stream, peer });
+    await frames();
+    const banner = page.locator("#live-stream-banner");
+    expect(await banner.locator(".bots-live-slot").count() === 1 && (await banner.textContent()).includes("동료 응답"),
+      "+1 round must show only the resumed peer, not the cancelled reply of the unselected bot");
+    await page.evaluate(() => window.__TEST_STATE__.releaseRound());
+  }, "&discussion&antigravity-chair");
+
+  await stageB2Case(page, baseUrl, "Antigravity stays busy without a reply across focus and room changes until finish", async () => {
+    const stream = { channel_id: "ch-main", bot_id: "bot-research", mood: "working" };
+    const stopping = { channel_id: "ch-main", streams: [{ ...stream, stopping: true }], background_active: true };
+    const stop = page.locator("#btn-stop-turn");
+    const mood = page.locator('[data-bot-id="bot-research"] [data-mood]');
+    const banner = page.locator("#live-stream-banner");
+    const expectStopping = async (when) => {
+      expect(await mood.getAttribute("data-mood") === "working" && await stop.isVisible() && await stop.isDisabled()
+        && await stop.getAttribute("aria-busy") === "true", `Antigravity must stay working with Stop pending ${when}`);
+      expect(await streamIsGone(banner), `no cancelled text or activity may return ${when}`);
+    };
+    await snapshot({ streams: [{ ...stream, live_text: "이전 응답" }] });
+    await page.evaluate(() => { Object.assign(window.__TEST_STATE__, { pendingPeer: {}, antigravityStillRunning: true }); });
+    await stop.click();
+    await snapshot(stopping);
+    await page.evaluate((stream) => {
+      const tell = window.__TEST_STATE__.deltaListener;
+      tell({ ...stream, kind: "turn_streaming", activity: "thinking" });
+      tell({ ...stream, kind: "turn_streaming", live_text: "늦은 응답" });
+    }, stream);
+    await frames();
+    await expectStopping("after focus");
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    expect(await stop.isHidden(), "a different room must not own the pending Stop");
+    await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').click();
+    await frames();
+    await expectStopping("after switching back");
+    await page.evaluate((stream) => window.__TEST_STATE__.deltaListener({ ...stream, kind: "bot_mood", mood: "idle" }), stream);
+    await frames();
+    expect(await stop.isHidden() && await mood.getAttribute("data-mood") === "idle", "the real finish clears the pending Stop");
+    await snapshot({ streams: [{ ...stream, live_text: "새 응답" }] });
+    expect(await stop.isVisible() && await stop.isEnabled() && (await banner.textContent()).includes("새 응답"), "a new routine can start after finish");
+    for (const kind of ["human_message", "queued_turn_started"]) {
+      await snapshot(stopping);
+      await page.evaluate(({ stream, kind }) => {
+        const tell = window.__TEST_STATE__.deltaListener;
+        const peer = { channel_id: stream.channel_id, bot_id: "bot-reviewer" };
+        tell({ ...peer, kind: "turn_cancelled", mood: "idle" });
+        tell({ ...peer, kind, mood: kind === "queued_turn_started" ? "working" : null });
+        tell({ ...peer, kind: "turn_streaming", mood: "working", live_text: "동료 응답" });
+        tell({ ...stream, kind: "turn_streaming", activity: "thinking" });
+      }, { stream, kind });
+      await frames();
+      await page.evaluate((stream) => window.__TEST_STATE__.deltaListener({ ...stream, kind: "turn_streaming", live_text: "늦은 응답" }), stream);
+      await frames();
+      expect(await stop.isVisible() && await stop.isDisabled() && await banner.locator(".bots-live-slot").count() === 1
+        && (await banner.textContent()).includes("동료 응답"), `${kind} must restart only its recipient, not the stopping bot in the same room`);
+      await snapshot({ streams: [{ ...stream, live_text: "다음 작업" }] });
+      expect(await stop.isVisible() && await stop.isEnabled() && (await banner.textContent()).includes("다음 작업"),
+        `a fresh live snapshot after ${kind} must enable Stop even without an idle event`);
+    }
+    await snapshot(stopping);
+    await expectStopping("when joining a cancellation");
+    await snapshot({ streams: [] });
+    expect(await stop.isHidden() && await mood.getAttribute("data-mood") === "idle", "an empty snapshot also clears the pending Stop");
+    await snapshot(stopping, true);
+    await page.evaluate((stream) => window.__TEST_STATE__.deltaListener({ ...stream, channel_id: "ch-design", kind: "turn_streaming", live_text: "새 작업" }), stream);
+    await frames();
+    await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+    await frames();
+    expect(await stop.isHidden() && await mood.getAttribute("data-mood") === "working", "a late stopping snapshot cannot reclaim the bot from another room");
+  }, "&delegation&past&antigravity-chair");
+
+  await stageB2Case(page, baseUrl, "Codex status is separate from a live answer without redrawing other controls", async () => {
+    const marker = '::browser-complete{title="Checked browser availability"}';
+    const stream = async (text, bot = "bot-reviewer") => {
+      await page.evaluate(({ text, bot }) => window.__TEST_STATE__.deltaListener({
+        kind: "turn_streaming", channel_id: "ch-main", bot_id: bot, mood: "working", live_text: text,
+      }), { text, bot });
+      await frames();
+    };
+    await stream("일반 답변");
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.words = document.getElementById("live-stream-text");
+      state.approval = document.querySelector(".bots-approval-card");
+      state.mutations = 0;
+      const observer = new MutationObserver((records) => { state.mutations += records.length; });
+      for (const id of ["bots-rail", "active-bot-banner", "approvals-strip", "discussion-cost", "shared-settings-list"]) {
+        observer.observe(document.getElementById(id), { childList: true, attributes: true, subtree: true, characterData: true });
+      }
+    });
+    for (const literal of [marker.slice(0, -1), `예시: ${marker}`, `${marker} 설명`, `> ${marker}`, `\`${marker}\``, `\`\`\`\n${marker}\n\`\`\``, `~~~\n${marker}`]) {
+      await stream(literal);
+      expect(await page.evaluate(() => document.getElementById("live-stream-text").textContent.includes("::browser-complete")
+        && !document.querySelector(".bots-live-slot details")), `keep literal text: ${literal}`);
+    }
+    await stream(`시작\n${marker}`);
+    await page.evaluate(() => {
+      const details = document.querySelector(".bots-live-slot details");
+      if (details) details.open = true;
+    });
+    await stream(`시작\n${marker}\n계속`);
+    const result = await page.evaluate(() => {
+      const details = document.querySelector(".bots-live-slot details");
+      const s = window.__TEST_STATE__;
+      return { stable: s.words === document.getElementById("live-stream-text"), text: s.words.textContent, mutations: s.mutations,
+        approval: s.approval?.isConnected && s.approval.getClientRects().length && s.approval.querySelectorAll("button").length === 3,
+        title: details?.querySelector("summary")?.textContent, open: details?.open, raw: details?.textContent };
+    });
+    expect(result.stable && result.text.includes("시작") && result.text.includes("계속") && !result.text.includes("::browser-complete")
+      && result.open && result.title.includes("Checked browser availability") && result.raw.includes(marker), `live status and answer: ${JSON.stringify(result)}`);
+    expect(result.mutations === 0, `text-only updates changed unrelated controls ${result.mutations} times`);
+    expect(result.approval, "the pending approval stays expanded with all its actions while another bot streams");
+    await stream(marker, "bot-research");
+    expect(await page.evaluate(() => document.querySelector('[data-stream-bot-id="bot-research"] .bots-msg-text').textContent.includes("::browser-complete")), "other providers keep the text");
+    await page.evaluate((text) => {
+      for (const [seq, kind, sender_id] of [[21, "human", "person"], [22, "bot", "bot-reviewer"]]) {
+        window.__TEST_STATE__.deltaListener({ kind: kind === "human" ? "human_message" : "turn_completed", bot_id: sender_id, channel_id: "ch-main",
+          message: { seq, kind, sender_id, channel_id: "ch-main", text, created_at_ms: Date.now() } });
+      }
+    }, marker);
+    await frames();
+    expect(await page.evaluate(() => [21, 22].every((seq) => document.querySelector(`[data-seq="${seq}"] .bots-msg-text`)?.textContent.includes("::browser-complete"))), "human and completed content stays intact");
+  }, "&delegation");
+}
+
 async function checkStopAndQuestions(page, baseUrl) {
   const composer = page.locator("#composer-input");
   const send = page.locator("#btn-send");
@@ -1210,7 +1640,7 @@ async function checkStopAndQuestions(page, baseUrl) {
     expect(!/실패|다시 시도/.test(await info.textContent()), "1.1.202 stop: a stop is not told as a failure");
     const kept = await transcript.evaluate((node) => node.textContent);
     expect(!kept.includes("응답을 쓰는 중") && !kept.includes("live wire reply"), "1.1.202 stop: nothing the bot had said so far stays");
-    expect(await page.locator('.bots-item[aria-selected="true"] [data-mood="idle"]').count() === 1, "1.1.202 stop: the bot rests");
+    expect(await page.locator('.bots-item[aria-current="true"] [data-mood="idle"]').count() === 1, "1.1.202 stop: the bot rests");
     // A second press has nothing to stop: the button is gone with the turn.
     expect(await stop.isHidden(), "1.1.202 stop: no button is left to press twice");
   });
@@ -1320,7 +1750,7 @@ async function checkStopAndQuestions(page, baseUrl) {
       const want = catalogs[locale];
       expect(words.send === want["bots.questionSend"] && words.skip === want["bots.questionSkip"] && words.own === want["bots.questionOwn"] && words.hint === want["bots.questionNeedAll"],
         `1.1.202 question (${locale}): the card's words come from the ${locale} catalog: ${JSON.stringify(words)}`);
-      expect(words.title === want["bots.questionTitle"].replace("{{bot}}", botName), `1.1.202 question (${locale}): the title names the bot in ${locale}: ${words.title}`);
+      expect(words.title === `#ch-main · ${want["bots.questionTitle"].replace("{{bot}}", botName)}`, `1.1.202 question (${locale}): the title names the room and bot in ${locale}: ${words.title}`);
       expect(words.stop === want["bots.stopTurnNamed"].replace("{{bot}}", botName), `1.1.202 stop (${locale}): the button is named in ${locale}: ${words.stop}`);
     }
   });
@@ -2336,20 +2766,23 @@ async function checkDiscussion(page, baseUrl) {
   await stageB2Case(page, baseUrl, "discussion: header, cost, tag and card", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     expect((await page.locator("#room-topic").textContent()) === "신제품 출시 순서 정하기", "discussion: the room's topic is one line in its header");
+    expect(await page.getByRole("heading", { name: /#ch-main.*신제품 출시 순서 정하기/ }).isVisible() && await page.locator('#room-bar [aria-controls="room-modal"]').count() === 1, "the room heading is not another settings control");
+    expect(await page.locator("#room-cost-details").isHidden() && await cost.innerText() === "진행자 기획봇에게 전송", "the composer names the chair without exposing accounts or turn caps");
     const labels = await chips.evaluateAll((nodes) => nodes.map((node) => ({ text: node.textContent, chair: node.classList.contains("is-chair"), pressed: node.getAttribute("aria-pressed") })));
     expect(labels.length === 3 && labels[0].chair && labels[0].text.includes("기획봇") && labels[0].text.includes("진행자 · 맺는 이") && labels[0].pressed === "true" && !labels[1].chair && !labels[2].text.includes("진행자"), `discussion: three chips, the first the chair: ${JSON.stringify(labels)}`);
 
+    await page.press("#room-details > summary", "Enter");
     const expectedChairHint = "진행자(기획봇)가 받아 인사면 바로 답하고, 주제면 토론(최대 6턴)·업무면 분담(최대 5턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그";
-    const line = (await cost.textContent()).trim();
+    const line = (await page.locator("#room-cost-details").innerText()).trim();
     expect(line === expectedChairHint, `discussion: the cost is said before the send: ${line}`);
     const discussBtn = page.locator("#btn-discuss");
     expect(await discussBtn.isVisible() && await discussBtn.isEnabled(), "discussion: #btn-discuss is visible and enabled in a multi-bot room");
     await enter(composer, "@문서봇 한마디만 해 주세요");
-    expect((await cost.textContent()).trim() === "@문서봇 단독 1턴 (분담·토론 없음)", "discussion: a tag says it runs alone, without a split or the room's discussion");
+    expect((await cost.textContent()).trim() === "@문서봇만 응답 · 1턴", "discussion: a tag says it runs alone, without a split or the room's discussion");
     expect(await discussBtn.isDisabled(), "discussion: @mention disables #btn-discuss");
     await composer.press("Escape");
     await enter(composer, "");
-    expect((await cost.textContent()).trim() === expectedChairHint, "discussion: the cost line comes back when no one is tagged");
+    expect((await page.locator("#room-cost-details").innerText()).trim() === expectedChairHint, "discussion: the cost line comes back when no one is tagged");
     expect(await discussBtn.isEnabled(), "discussion: clearing @mention re-enables #btn-discuss");
 
     // The extra round sits under the conclusion and says its cost first; a newer line takes it away.
@@ -2357,9 +2790,9 @@ async function checkDiscussion(page, baseUrl) {
 
     // Fix #4: Even when a non-chair bot (디자이너) is selected in the sidebar, pre-send hint explicitly shows the receiving chair (기획봇) and ALL participating accounts,
     // and both normal #btn-send (discuss: false) and #btn-discuss (discuss: true) route untagged sends to the chair.
-    await page.getByRole("option", { name: /^디자이너/ }).click();
+    await page.locator("#bots-list").getByRole("button", { name: /^디자이너/ }).click();
     await frames();
-    const hintWithNonChairSelected = (await cost.textContent()).trim();
+    const hintWithNonChairSelected = (await page.locator("#room-cost-details").innerText()).trim();
     expect(
       hintWithNonChairSelected === expectedChairHint && hintWithNonChairSelected.includes("기획봇") && hintWithNonChairSelected.includes("예제 구독 계정") && hintWithNonChairSelected.includes("예제 API 계정"),
       `discussion: selecting non-chair bot must still show chair + all participating accounts in pre-send hint: ${hintWithNonChairSelected}`,
@@ -2424,7 +2857,7 @@ async function checkDiscussion(page, baseUrl) {
   await stageB2Case(page, baseUrl, "discussion: chips and settings", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     // The keyboard reaches the chips, and the chip it stands on shows the 2px ring every control here shows.
-    await page.locator("#room-topic").focus();
+    await page.locator("#btn-take-control").focus();
     await page.keyboard.press("Tab");
     await page.keyboard.press("Tab");
     const ring = await page.evaluate(() => {
@@ -2459,7 +2892,8 @@ async function checkDiscussion(page, baseUrl) {
     expect(saved.hand === "person" && saved.topic === "  출시   일정  " && saved.member_bot_ids.join() === "bot-writer,bot-research", `discussion: the settings are the person's press: ${JSON.stringify(saved)}`);
     await page.locator("#room-modal").waitFor({ state: "hidden" });
     expect((await page.locator("#room-topic").textContent()) === "출시 일정", "discussion: the saved topic is the one the backend kept");
-    expect((await cost.textContent()).trim() === "진행자(문서봇)가 받아 인사면 바로 답하고, 주제면 토론(최대 4턴)·업무면 분담(최대 4턴)합니다 · 사용 계정: 예제 API 계정, 예제 구독 계정 · 한 봇만 부르려면 @태그", `discussion: the cost follows the members: ${await cost.textContent()}`);
+    await page.click("#room-details > summary");
+    expect((await page.locator("#room-cost-details").innerText()).trim() === "진행자(문서봇)가 받아 인사면 바로 답하고, 주제면 토론(최대 4턴)·업무면 분담(최대 4턴)합니다 · 사용 계정: 예제 API 계정, 예제 구독 계정 · 한 봇만 부르려면 @태그", `discussion: the cost follows the members: ${await page.locator("#room-cost-details").innerText()}`);
 
     // A refusal is told in words, and a room of one bot discusses nothing.
     await page.locator("#btn-room-settings").click();
@@ -2476,7 +2910,7 @@ async function checkDiscussion(page, baseUrl) {
     expect(await cost.isHidden() && await more.isHidden() && await page.locator("#btn-discuss").isHidden() && await page.locator("#room-members .bots-room-chip").count() === 1, "discussion: a room of one bot never discusses");
     await page.locator('.bots-channel-btn[data-channel-id="ch-3f9a7c10"]').click();
     await frames();
-    expect(await cost.isHidden() && await page.locator("#btn-discuss").isHidden() && await chips.count() === 0 && (await page.locator("#room-topic").textContent()).trim() === "방 주제를 적어 보세요", "discussion: a room from before topics shows none and discusses nothing");
+    expect(await cost.isHidden() && await page.locator("#btn-discuss").isHidden() && await chips.count() === 0 && await page.getByRole("heading", { name: "#기획 회의방", exact: true }).isVisible(), "discussion: a room from before topics shows none and discusses nothing");
 
     // No hand, no change: the backend refuses what the person did not press.
     const refused = await page.evaluate(async () => {
@@ -2492,10 +2926,12 @@ async function checkDiscussion(page, baseUrl) {
   /* A tag in a room that discusses is one bot's to answer: what the line says is what runs, however many are tagged. */
   await stageB2Case(page, baseUrl, "discussion: a tag runs one bot alone and the cost line says so", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
-    await enter(composer, "@문서봇 @디자이너 한마디씩 해 주세요");
+    await enter(composer, "@unknown dev@example.com @문서봇에게 @디자이너 한마디씩 해 주세요");
     await composer.press("Escape");
     const said = (await cost.textContent()).trim();
-    expect(said === "@문서봇 단독 1턴 (분담·토론 없음)" && !said.includes("디자이너") && !said.includes("최대"), `discussion: two tags run the first alone, and the line says it: ${said}`);
+    expect(said === "첫 멘션 @문서봇만 응답 · 1턴" && !said.includes("디자이너") && !said.includes("최대"), `discussion: two tags run the first alone, and the line says it: ${said}`);
+    await page.press("#room-details > summary", "Enter");
+    expect((await page.locator("#room-cost-details").innerText()).includes("@문서봇 · 예제 API 계정"), "the matched recipient's account is available before sending");
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     const sent = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs);
@@ -2508,6 +2944,7 @@ async function checkDiscussion(page, baseUrl) {
   await stageB2Case(page, baseUrl, "discussion: a deleted member does not block saving the room's settings", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     await page.locator(".bots-item", { hasText: "문서봇" }).click();
+    await page.click("#btn-toggle-inspector");
     await page.locator("#btn-edit-bot").click();
     await page.locator("#bot-modal").waitFor();
     await page.locator("#btn-modal-delete-bot").click();
@@ -2607,15 +3044,16 @@ async function checkDiscussion(page, baseUrl) {
   }, scene);
 
   await stageB2Case(page, baseUrl, "discussion: five languages", async () => {
+    await page.click("#room-details > summary");
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     for (const locale of ["en", "es", "ja", "zh", "ko"]) {
       await setLocale(locale);
       const words = locale === "ko" ? null : await catalogWords(locale);
       if (locale === "ko") {
-        expect((await cost.textContent()).trim() === "진행자(기획봇)가 받아 인사면 바로 답하고, 주제면 토론(최대 6턴)·업무면 분담(최대 5턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그", "discussion: the cost line in Korean");
+        expect((await page.locator("#room-cost-details").innerText()).trim() === "진행자(기획봇)가 받아 인사면 바로 답하고, 주제면 토론(최대 6턴)·업무면 분담(최대 5턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그", "discussion: the cost line in Korean");
         continue;
       }
-      const shown = (await cost.textContent()).trim();
+      const shown = (await page.locator("#room-cost-details").innerText()).trim();
       expect(shown === formatCatalog(words, "bots.costDiscussionHint", { chair: "기획봇", turns: 6, delegateTurns: 5, accounts: "예제 구독 계정, 예제 API 계정" }), `discussion: the cost line in ${locale}: ${shown}`);
       expect((await page.locator("#btn-discuss").textContent()).trim() === words["bots.startDiscussion"], `discussion: #btn-discuss in ${locale}`);
       expect((await more.textContent()).trim() === formatCatalog(words, "bots.moreRound", { turns: 4 }), `discussion: +1 round in ${locale}`);
@@ -2629,17 +3067,18 @@ async function checkDiscussion(page, baseUrl) {
   }, scene);
 
   await stageB2Case(page, baseUrl, "discussion: omitted turn caps leave out numbers", async () => {
+    await page.click("#room-details > summary");
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     expect(
-      (await cost.textContent()).trim() === "진행자(기획봇)가 받아 인사면 바로 답하고, 주제면 토론·업무면 분담합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그",
-      `discussion: omitted turn caps omit turn numbers in cost line: ${await cost.textContent()}`,
+      (await page.locator("#room-cost-details").innerText()).trim() === "진행자(기획봇)가 받아 인사면 바로 답하고, 주제면 토론·업무면 분담합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정 · 한 봇만 부르려면 @태그",
+      `discussion: omitted turn caps omit turn numbers in cost line: ${await page.locator("#room-cost-details").innerText()}`,
     );
     expect((await more.textContent()).trim() === "+1바퀴 더", `discussion: omitted turn cap omits turn number in +1 round: ${await more.textContent()}`);
     await setLocale("en");
     const words = await catalogWords("en");
     expect(
-      (await cost.textContent()).trim() === formatCatalog(words, "bots.costDiscussionHintNoCaps", { chair: "기획봇", accounts: "예제 구독 계정, 예제 API 계정" }),
-      `discussion: omitted turn caps in en: ${await cost.textContent()}`,
+      (await page.locator("#room-cost-details").innerText()).trim() === formatCatalog(words, "bots.costDiscussionHintNoCaps", { chair: "기획봇", accounts: "예제 구독 계정, 예제 API 계정" }),
+      `discussion: omitted turn caps in en: ${await page.locator("#room-cost-details").innerText()}`,
     );
     expect((await more.textContent()).trim() === words["bots.moreRoundNoCap"], `discussion: omitted turn cap in en: ${await more.textContent()}`);
   }, `${scene}&no-turn-caps`);
@@ -2761,7 +3200,54 @@ async function checkDelegation(page, baseUrl) {
   }, seq);
   const person = (seq, text) => ({ seq, channel_id: "ch-main", sender_id: "person", kind: "human", text, reply_to_seq: null, created_at_ms: Date.now() + seq });
   const bot = (seq, sender_id, kind, text, reply_to_seq) => ({ seq, channel_id: "ch-main", sender_id, kind, text, reply_to_seq, created_at_ms: Date.now() + seq });
-  const PLAN = "이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 안내 글을 쓴다\nbot-reviewer: 시안을 고친다\nstudio: 시안을 비교한다\nbot-qa: SKIP 나중에 부탁할게요";
+  const planMessage = () => ({
+    ...bot(7, "bot-research", "delegation_plan", "이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 안내 글을 쓴다\nbot-reviewer: 시안을 고친다\nstudio: 시안을 비교한다\nbot-qa: SKIP 나중에 부탁할게요", 6),
+    delegation_plan: {
+      lead: "이렇게 나눴어요.", tail: "",
+      shares: [
+        { id: "bot-writer", skipped: false, text: "안내 글을 쓴다" },
+        { id: "bot-reviewer", skipped: false, text: "시안을 고친다" },
+        { id: "studio", skipped: false, text: "시안을 비교한다" },
+        { id: "bot-qa", skipped: true, text: "나중에 부탁할게요" },
+      ],
+    },
+  });
+
+  await stageB2Case(page, baseUrl, "delegation: the card follows the confirmed shares, not an example in the chair's words", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    const lead = "Example:\n```\nDELEGATE:\nbot-a: example only\n\n```";
+    const tail = "~~~\nbot-a: another example\n~~~";
+    const text = `${lead}\n\n\`DELEGATE:\`\n1. @BOT-B：real\twork\n2) \`bot-gone\`: SKIP — (busy)\n${tail}`;
+    const delegation_plan = { lead, tail, shares: [
+      { id: "bot-b", skipped: false, text: "real work" },
+      { id: "bot-gone", skipped: true, text: "busy" },
+    ] };
+    const send = (message) => tell({ kind: "peer_reply", bot_id: message.sender_id, channel_id: "ch-main", mood: "responded", message });
+    await send({ ...bot(6, "bot-research", "delegation_plan", text, 1), delegation_plan });
+    await send(bot(7, "bot-b", "turn_failed", "run", 6));
+    expect((await card(6))?.rows[0]?.state === "failed", "delegation: the first attempt failed");
+    await send(bot(8, "bot-b", "peer_relay", "Done", 6));
+    await send(bot(9, "bot-gone", "bot", "Not assigned", 6));
+    const shown = await card(6);
+    expect(shown?.rows.map((row) => `${row.who}:${row.share}:${row.state}`).join("|") === "bot-b:real work:done|bot-gone:busy:skipped" && shown.now === "1", `delegation: historical members keep their ids, shares and latest replies: ${JSON.stringify(shown)}`);
+    const surrounding = await page.locator('#transcript-items .bots-msg[data-seq="6"] .bots-delegation-words').allTextContents();
+    expect(surrounding.length === 2 && surrounding[0].includes("example only") && surrounding[1].includes("another example"), `delegation: both examples stay outside the list: ${surrounding}`);
+    await send(bot(10, "bot-b", "turn_failed", "run", 6));
+    const failed = await card(6);
+    expect(failed?.rows.map((row) => row.state).join() === "failed,skipped" && failed.now === "0", `delegation: a failed retry replaces the earlier success: ${JSON.stringify(failed)}`);
+
+    const raw = "DELEGATE:\nbot-writer: plain words";
+    for (const message of [
+      bot(11, "bot-research", "bot", raw, 1),
+      bot(12, "bot-research", "delegation_plan", raw, 1),
+      { ...bot(13, "bot-research", "delegation_plan", raw, 1), delegation_plan: { lead: "", tail: "", shares: [null] } },
+      { ...bot(14, "bot-research", "delegation_plan", raw, 1), delegation_plan: { ...delegation_plan, shares: [...delegation_plan.shares, { id: "BOT-B", skipped: false, text: "twice" }] } },
+    ]) {
+      await send(message);
+      const bubble = page.locator(`#transcript-items .bots-msg[data-seq="${message.seq}"] .bots-bubble`);
+      expect(await card(message.seq) === null && (await bubble.textContent()).includes("bot-writer: plain words"), `delegation: no valid projection, keep the original message ${message.seq}`);
+    }
+  }, past);
 
   await stageB2Case(page, baseUrl, "delegation: the plan as a card, each member's standing, the result as four cells", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
@@ -2778,7 +3264,7 @@ async function checkDelegation(page, baseUrl) {
       `delegation: each member's one line and where it stands: ${JSON.stringify(live?.rows)}`,
     );
     expect(live.rows.map((row) => row.state).join() === "done,working,waiting_person,skipped", `delegation: the four standings: ${live.rows.map((row) => row.state)}`);
-    expect(live.caption === "3 가운데 1 끝남 → 결과 카드" && live.phase === "live", `delegation: the bar says how far it has come: ${live.caption} ${live.phase}`);
+    expect(live.caption === "1/3 응답 · 진행 중" && live.phase === "live", `delegation: the bar says how far it has come: ${live.caption} ${live.phase}`);
     expect(live.role === "progressbar" && live.now === "1" && live.max === "3" && live.valueText === live.caption && live.fill === "33%", `delegation: the bar is a labelled progress bar: ${JSON.stringify(live)}`);
     expect(live.title === "업무 분담" && live.list === "분담 명단" && live.lead === "베타 공개 준비를 이렇게 나눴어요." && !live.raw, `delegation: the chair's own words stay and the plan's lines do not: ${JSON.stringify(live)}`);
     // A standing is a shape and a word, never a colour alone.
@@ -2786,7 +3272,7 @@ async function checkDelegation(page, baseUrl) {
 
     // The first split is closed: every share done or left out, and the result card follows it.
     const closed = await card(2);
-    expect(words(closed?.rows ?? []) === "문서봇:끝|디자이너:끝|Studio Bot:빠짐" && closed.caption === "2 가운데 2 끝남 · 결과 카드 나옴" && closed.phase === "closed" && closed.fill === "100%", `delegation: a split the chair closed: ${JSON.stringify(closed)}`);
+    expect(words(closed?.rows ?? []) === "문서봇:끝|디자이너:끝|Studio Bot:빠짐" && closed.caption === "2/2 응답 · 종료" && closed.phase === "closed" && closed.fill === "100%", `delegation: a split the chair closed: ${JSON.stringify(closed)}`);
 
     const done = await result(5);
     expect(done !== null && !done.raw, `delegation: the chair's last turn is drawn as a card, not as its labelled lines: ${JSON.stringify(done)}`);
@@ -2804,7 +3290,7 @@ async function checkDelegation(page, baseUrl) {
     expect(left.openInk === left.waitInk, `delegation: a cell that holds something open takes the waiting ink: ${left.openInk} / ${left.waitInk}`);
     expect(JSON.stringify(left.standing) === JSON.stringify(["✕ 디자이너 · 실패", "● Studio Bot · 사람을 기다림"]), `delegation: the third cell lists each member that waits on the person or failed, from how the room stands: ${JSON.stringify(left.standing)}`);
     const closed = await card(7);
-    expect(closed?.phase === "closed" && closed.rows.map((row) => row.state).join() === "done,failed,waiting_person,skipped" && closed.caption === "3 가운데 1 끝남 · 결과 카드 나옴", `delegation: after the result, a share that never answered reads as failed and a waiting one still waits: ${JSON.stringify(closed)}`);
+    expect(closed?.phase === "closed" && closed.rows.map((row) => row.state).join() === "done,failed,waiting_person,skipped" && closed.caption === "1/3 응답 · 종료", `delegation: after the result, a share that never answered reads as failed and a waiting one still waits: ${JSON.stringify(closed)}`);
     await tell({ kind: "peer_reply", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(10, "bot-research", "delegation_result", "그냥 한 줄로 끝냈어요.", 7) });
     const bare = await result(10);
     expect(bare?.bodies[0] === "그냥 한 줄로 끝냈어요." && bare.bodies[1] === "—" && bare.bodies[3] === "—" && bare.bodies[2] === null && bare.standing.length === 2, `delegation: a result with none of the labels is kept whole in its first cell, and the card still lists who waits or failed: ${JSON.stringify(bare)}`);
@@ -2817,19 +3303,81 @@ async function checkDelegation(page, baseUrl) {
     expect(await card(11) === null && (await page.locator('#transcript-items .bots-msg[data-seq="11"] .bots-bubble').textContent()).includes("나누기 전에 먼저 이야기해 봐요."), "delegation: a plan with no lines to read is shown as the chair's words");
   }, scene);
 
+  const nextCases = [
+    ["flat bullets", "NEXT:\n- 일\n- 이\n- 삼", ["일", "이", "삼"]],
+    ["separated bullets", "NEXT:\n- A\n\n- B", ["A", "B"]],
+    ["separators and substeps", "NEXT:\n  - 일\n\n    - 하위\n  \n\n  - 일", ["일\n\n    - 하위", "일"]],
+    ["repeated plain lines", "NEXT:\n확인\n저장\n확인", ["확인", "저장", "확인"]],
+    ["indented bullets", "NEXT:\n  - 일\n  - 이\n  - 삼", ["일", "이", "삼"]],
+    ["indented bullets with children", "NEXT:\n\n  - 일\n    - 하위\n      설명\n\n    이어서\n  - 이\n  - 이",
+      ["일\n    - 하위\n      설명\n\n    이어서", "이", "이"]],
+    ["indented numbers", "NEXT:\n    1. 일\n       1) 하위\n          설명\n    2. 이\n    3. 삼",
+      ["일\n       1) 하위\n          설명", "이", "삼"]],
+    ["nested bullets", "NEXT:\n- 일\n  - 하위\n    - 세부\n- 이", ["일\n  - 하위\n    - 세부", "이"]],
+    ["inline first marker", "NEXT:  - 일\n  - 하위\n- 이", ["일\n  - 하위", "이"]],
+  ];
+  for (const [kind, label, query, replyTo] of [
+    ["delegation_result", "RESULT", scene, 7],
+    ["discussion_conclusion", "CONCLUSION", "&discussion", 1],
+  ]) {
+    for (const [name, next, expected] of nextCases) {
+      await stageB2Case(page, baseUrl, `IDE handoff: ${kind} ${name}`, async () => {
+        await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+        const message = bot(9, "bot-research", kind, `${label}: 결정\n${next}`, replyTo);
+        await tell({ kind: "peer_reply", bot_id: message.sender_id, channel_id: "ch-main", mood: "responded", message });
+        await page.locator('#transcript-items .bots-msg[data-seq="9"] .bots-btn-ide-handoff').click();
+        await page.waitForFunction(() => window.__TEST_STATE__.handoffCalls?.length === 1);
+        const first = await page.evaluate(() => window.__TEST_STATE__.handoffCalls[0]);
+        assert(first.source_seq === 9 && JSON.stringify(first.next_items) === JSON.stringify(expected),
+          `expected ${JSON.stringify(expected)}, got ${JSON.stringify(first.next_items)} from message ${first.source_seq}`);
+      }, query);
+    }
+  }
+
+  await stageB2Case(page, baseUrl, "IDE handoff keeps the whole card, not just the memory proposal", async () => {
+    await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
+    const steps = ["시안 확인\n   첫 화면에서", "시안 확인\n   설정에서", "초안 저장", "검수 요청", "초안 저장", "승인 요청", "공개하기"];
+    const next = steps.map((step, i) => `${i + 1}. ${step}`).join("\n");
+    const send = async (message) => {
+      await tell({ kind: "peer_reply", bot_id: message.sender_id, channel_id: "ch-main", mood: "responded", message });
+      const row = page.locator(`#transcript-items .bots-msg[data-seq="${message.seq}"]`);
+      await row.locator(".bots-btn-ide-handoff").click();
+      await row.locator('.bots-btn-ide-handoff[data-handed-off="true"]').waitFor();
+      return page.evaluate(() => window.__TEST_STATE__.handoffCalls.at(-1));
+    };
+    const resultDraft = await send(bot(9, "bot-research", "delegation_result",
+      `RESULT: 초안 준비\nWHO: 문서봇이 작성\nREMAINING: 접근성 검사\n키보드로 확인\nNEXT:\n${next}`, 7));
+    expect(JSON.stringify(resultDraft.next_items) === JSON.stringify(steps), `IDE result steps lost order or context: ${JSON.stringify(resultDraft.next_items)}`);
+    for (const detail of ["초안 준비", "문서봇이 작성", "접근성 검사\n키보드로 확인", "디자이너 · 실패", "Studio Bot · 사람을 기다림", "시안 두 가지를 비교한다"]) {
+      expect(resultDraft.conclusion.includes(detail), `IDE result is missing ${detail}: ${resultDraft.conclusion}`);
+    }
+    const claimed = await send(bot(10, "bot-research", "delegation_result", "RESULT: 완료\nREMAINING: 없음\nNEXT: 없음", 7));
+    expect(claimed.next_items.length === 0 && claimed.conclusion.includes("디자이너 · 실패") && claimed.conclusion.includes("Studio Bot · 사람을 기다림"),
+      `IDE handoff must retain open owners even when the chair says none: ${JSON.stringify(claimed)}`);
+
+    const discussion = await send(bot(11, "bot-research", "discussion_conclusion", `CONCLUSION: 출시 결정\nDISSENT: 일정 재검토\nNEXT:\n${next}`, 6));
+    expect(discussion.conclusion.includes("출시 결정") && discussion.conclusion.includes("일정 재검토"), `IDE discussion lost context: ${discussion.conclusion}`);
+    expect(JSON.stringify(discussion.next_items) === JSON.stringify(steps), `IDE discussion steps lost order or context: ${JSON.stringify(discussion.next_items)}`);
+    await page.locator('#transcript-items .bots-msg[data-seq="11"] .bots-btn-memory-save').click();
+    await page.waitForFunction(() => window.__TEST_STATE__.appendMemoryCalls?.length === 1);
+    const memory = await page.evaluate(() => window.__TEST_STATE__.appendMemoryCalls[0].items);
+    expect(memory.length === 6 && new Set(memory).size === 6, `only memory should still take six distinct lines: ${JSON.stringify(memory)}`);
+  }, scene);
+
   await stageB2Case(page, baseUrl, "delegation: the card follows the chain by its deltas and ends with the result", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     await page.evaluate(() => { window.__TEST_STATE__.sendStreamOnly = true; });
     await composer.fill("베타 공개 준비도 나눠서 진행해 주세요.");
     await frames();
-    expect((await cost.textContent()).trim() === "진행자(기획봇)가 받아 인사면 바로 답하고, 주제면 토론(최대 8턴)·업무면 분담(최대 7턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정, 예제 구독 프로필 · 한 봇만 부르려면 @태그", `delegation: the cost is said before the send: ${await cost.textContent()}`);
+    await page.click("#room-details > summary");
+    expect((await page.locator("#room-cost-details").innerText()).trim() === "진행자(기획봇)가 받아 인사면 바로 답하고, 주제면 토론(최대 8턴)·업무면 분담(최대 7턴)합니다 · 사용 계정: 예제 구독 계정, 예제 API 계정, 예제 구독 프로필 · 한 봇만 부르려면 @태그", `delegation: the cost is said before the send: ${await page.locator("#room-cost-details").innerText()}`);
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-research", "delegation: an untagged send goes to the chair, who splits");
     await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "베타 공개 준비도 나눠서 진행해 주세요.") });
-    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: planMessage() });
     const states = async () => (await card(7))?.rows.map((row) => row.state).join();
-    expect(await states() === "waiting,waiting,waiting,skipped" && (await card(7)).caption === "3 가운데 0 끝남 → 결과 카드", `delegation: the plan arrives with every share waiting: ${await states()}`);
+    expect(await states() === "waiting,waiting,waiting,skipped" && (await card(7)).caption === "0/3 응답 · 진행 중", `delegation: the plan arrives with every share waiting: ${await states()}`);
     // The keyboard stands on Stop through all that follows: a redraw of the card takes nothing from it.
     await stop.focus();
     const told = () => page.locator("#live-stream-status").textContent();
@@ -2837,14 +3385,14 @@ async function checkDelegation(page, baseUrl) {
     expect(await states() === "working,waiting,waiting,skipped", `delegation: the member at work reads working: ${await states()}`);
     expect(await told() === "문서봇 쓰는 중…", `delegation: each member's turn is told when it starts, as any turn is: ${await told()}`);
     await tell({ kind: "peer_reply", bot_id: "bot-writer", channel_id: "ch-main", mood: "responded", message: bot(8, "bot-writer", "bot", "안내 글을 썼어요.", 7) });
-    expect(await states() === "done,waiting,waiting,skipped" && (await card(7)).caption === "3 가운데 1 끝남 → 결과 카드" && (await card(7)).fill === "33%", `delegation: a reply flips its member to done and moves the bar: ${JSON.stringify(await card(7))}`);
+    expect(await states() === "done,waiting,waiting,skipped" && (await card(7)).caption === "1/3 응답 · 진행 중" && (await card(7)).fill === "33%", `delegation: a reply flips its member to done and moves the bar: ${JSON.stringify(await card(7))}`);
     expect(await told() === "문서봇의 응답이 도착했습니다", `delegation: and its reply is told when it arrives: ${await told()}`);
     await tell({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working", live_text: "" });
     await tell({ kind: "peer_reply", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "responded", message: bot(9, "bot-reviewer", "bot", "시안을 고쳤어요.", 7) });
     await tell({ kind: "turn_streaming", bot_id: "studio", channel_id: "ch-main", mood: "working", live_text: "" });
     // The third member's turn raises a card, and the turn waits at it: the member waits on the person.
     await tell({ kind: "turn_streaming", bot_id: "studio", channel_id: "ch-main", mood: "waiting", approval: { id: "appr-live", bot_id: "studio", channel_id: "ch-main", tool: "browser", summary: "예제 화면을 열어도 되는지 확인이 필요합니다.", created_at_ms: Date.now(), status: "pending", kind: "approval", questions: [] } });
-    expect(await states() === "done,done,waiting_person,skipped" && (await card(7)).caption === "3 가운데 2 끝남 → 결과 카드", `delegation: a member that waits at a card of the person's reads as waiting for them: ${JSON.stringify(await card(7))}`);
+    expect(await states() === "done,done,waiting_person,skipped" && (await card(7)).caption === "2/3 응답 · 진행 중", `delegation: a member that waits at a card of the person's reads as waiting for them: ${JSON.stringify(await card(7))}`);
     expect(await page.evaluate(() => document.activeElement?.id) === "btn-stop-turn", "delegation: the keyboard stays on Stop while the card is redrawn");
     // A member whose turn ended at that card is kept as waiting, its words as they were.
     await tell({ kind: "peer_reply", bot_id: "studio", channel_id: "ch-main", mood: "responded", message: bot(10, "studio", "delegation_waiting", "브라우저를 열어야 해서 승인을 기다려요.", 7) });
@@ -2854,7 +3402,7 @@ async function checkDelegation(page, baseUrl) {
     await tell({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working", live_text: "" });
     await tell({ kind: "peer_reply", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(11, "bot-research", "delegation_result", "RESULT: 둘은 끝났고 하나는 승인을 기다려요.\nWHO: 문서봇과 디자이너가 끝냈어요.\nREMAINING: Studio Bot은 사람의 승인을 기다려요.\nNEXT: 승인하면 이어서 해요", 7) });
     const closed = await card(7);
-    expect(closed?.phase === "closed" && closed.caption === "3 가운데 2 끝남 · 결과 카드 나옴" && closed.rows.map((row) => row.state).join() === "done,done,waiting_person,skipped", `delegation: the chair's result closes the card: ${JSON.stringify(closed)}`);
+    expect(closed?.phase === "closed" && closed.caption === "2/3 응답 · 종료" && closed.rows.map((row) => row.state).join() === "done,done,waiting_person,skipped", `delegation: the chair's result closes the card: ${JSON.stringify(closed)}`);
     expect(await told() === "기획봇의 응답이 도착했습니다", `delegation: the chair's result is told when it arrives: ${await told()}`);
     const last = await result(11);
     expect(last?.open.join() === "false,false,true,false" && last.bodies[2].includes("Studio Bot") && JSON.stringify(last.standing) === JSON.stringify(["● Studio Bot · 사람을 기다림"]), `delegation: the third cell names who waits: ${JSON.stringify(last)}`);
@@ -2870,13 +3418,13 @@ async function checkDelegation(page, baseUrl) {
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "베타 공개 준비도 나눠서 진행해 주세요.") });
-    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: planMessage() });
     await tell({ kind: "turn_streaming", bot_id: "bot-writer", channel_id: "ch-main", mood: "working", live_text: "" });
     await tell({ kind: "peer_reply", bot_id: "bot-writer", channel_id: "ch-main", mood: "responded", message: bot(8, "bot-writer", "bot", "안내 글을 썼어요.", 7) });
     await tell({ kind: "bot_mood", bot_id: "bot-writer", channel_id: "ch-main", mood: "idle" });
     // Nobody is at work in the gap before the next member begins, and Stop is still there, for all of it.
     expect(await stop.isVisible(), "delegation: Stop is offered in the gap between two turns of a split");
-    expect(await stop.getAttribute("aria-label") === "분담 전체 중지" && (await stop.getAttribute("title")).startsWith("분담 전체를 지금 멈춥니다"), `delegation: Stop says it ends the whole split: ${await stop.getAttribute("aria-label")}`);
+    expect(await stop.innerText() === "분담 전체 중지" && await stop.getAttribute("aria-label") === "분담 전체 중지" && (await stop.getAttribute("title")).startsWith("분담 전체를 지금 멈춥니다"), `delegation: Stop says it ends the whole split: ${await stop.getAttribute("aria-label")}`);
     await stop.click();
     await page.waitForFunction(() => window.__TEST_STATE__.cancelCalls?.length === 1);
     const press = await page.evaluate(() => window.__TEST_STATE__.cancelCalls[0]);
@@ -2884,7 +3432,7 @@ async function checkDelegation(page, baseUrl) {
     await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
     await frames();
     const stopped = await card(7);
-    expect(stopped?.phase === "stopped" && stopped.rows.map((row) => row.state).join() === "done,stopped,stopped,skipped" && stopped.caption === "3 가운데 1 끝남 · 멈춤", `delegation: the shares that did not run read as stopped: ${JSON.stringify(stopped)}`);
+    expect(stopped?.phase === "stopped" && stopped.rows.map((row) => row.state).join() === "done,stopped,stopped,skipped" && stopped.caption === "1/3 응답 · 멈춤", `delegation: the shares that did not run read as stopped: ${JSON.stringify(stopped)}`);
     expect(words(stopped.rows) === "문서봇:끝|디자이너:멈춤|Studio Bot:멈춤|검수봇:빠짐", `delegation: and say so: ${words(stopped.rows)}`);
     expect(await stop.isHidden() && await page.locator('#transcript-items .bots-result').count() === 1, "delegation: Stop is gone and no result card of this split was drawn");
     expect(await page.evaluate(() => window.__TEST_STATE__.counts.bots_cancel_turn) === 1, "delegation: one press was enough");
@@ -2900,7 +3448,7 @@ async function checkDelegation(page, baseUrl) {
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "Antigravity 진행자 분담을 시작해 주세요.") });
-    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: planMessage() });
     await tell({ kind: "turn_streaming", bot_id: "bot-writer", channel_id: "ch-main", mood: "working", live_text: "" });
     await tell({ kind: "peer_reply", bot_id: "bot-writer", channel_id: "ch-main", mood: "responded", message: bot(8, "bot-writer", "bot", "안내 글을 썼어요.", 7) });
     await tell({ kind: "bot_mood", bot_id: "bot-writer", channel_id: "ch-main", mood: "idle" });
@@ -2926,15 +3474,16 @@ async function checkDelegation(page, baseUrl) {
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     await tell({ kind: "peer_reply", channel_id: "ch-main", bot_id: "person", message: person(6, "Antigravity 호출 실행 중 중지 시험입니다.") });
-    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: bot(7, "bot-research", "delegation_plan", PLAN, 6) });
+    await tell({ kind: "turn_completed", bot_id: "bot-research", channel_id: "ch-main", mood: "responded", message: planMessage() });
     // Chair (Antigravity) is actively running its own closing/share turn when Stop is clicked.
     await tell({ kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-main", mood: "working", live_text: "" });
     expect(await stop.isVisible(), "delegation: Stop is offered during a running Antigravity delegation turn");
     await stop.click();
     await page.waitForFunction(() => window.__TEST_STATE__.cancelCalls?.length === 1);
     await page.locator("#last-compile-info").filter({ hasText: "남은 분담 턴을 취소했습니다" }).waitFor();
+    expect(await stop.isVisible() && await stop.isDisabled(), "a running Antigravity call keeps Stop pending immediately after a room Stop");
     const info = (await page.locator("#last-compile-info").textContent()).trim();
-    const chairMoodWhileRunning = await page.locator('.bots-item[aria-selected="true"] [data-mood]').getAttribute("data-mood");
+    const chairMoodWhileRunning = await page.locator('.bots-item[aria-current="true"] [data-mood]').getAttribute("data-mood");
     expect(
       info.includes("남은 분담 턴을 취소했습니다") && !info.includes("중지했습니다") && chairMoodWhileRunning === "working",
       `delegation: running Antigravity bot stays working and notice is honest: info="${info}", mood=${chairMoodWhileRunning}`,
@@ -2944,7 +3493,7 @@ async function checkDelegation(page, baseUrl) {
       window.__TEST_STATE__.pendingSend?.resolve({ binding_mode: "direct", dynamic_memory_sent: false });
     });
     await page.waitForFunction(() => !document.getElementById("btn-send").disabled);
-    const chairMoodAfterFinish = await page.locator('.bots-item[aria-selected="true"] [data-mood]').getAttribute("data-mood");
+    const chairMoodAfterFinish = await page.locator('.bots-item[aria-current="true"] [data-mood]').getAttribute("data-mood");
     expect(chairMoodAfterFinish === "idle", `delegation: Antigravity bot returns to idle only after backend finish_turn: ${chairMoodAfterFinish}`);
   }, `${past}&antigravity-chair`);
 
@@ -2953,7 +3502,7 @@ async function checkDelegation(page, baseUrl) {
     await composer.fill("@문서봇 한마디만 해 주세요");
     await frames();
     await composer.press("Escape");
-    expect((await cost.textContent()).trim() === "@문서봇 단독 1턴 (분담·토론 없음)", `delegation: a tag says it runs alone, with no split: ${await cost.textContent()}`);
+    expect((await cost.textContent()).trim() === "@문서봇만 응답 · 1턴", `delegation: a tag says it runs alone, with no split: ${await cost.textContent()}`);
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.bot_id) === "bot-writer", "delegation: a tagged send goes to the tagged bot");
@@ -2979,6 +3528,7 @@ async function checkDelegation(page, baseUrl) {
   await stageB2Case(page, baseUrl, "delegation: five languages", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="8"]').waitFor();
     await tell({ kind: "turn_streaming", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "working", live_text: "" });
+    await page.click("#room-details > summary");
     await page.locator("#btn-room-settings").click();
     await page.locator("#room-modal").waitFor();
     for (const locale of ["en", "es", "ja", "zh", "ko"]) {
@@ -2987,7 +3537,7 @@ async function checkDelegation(page, baseUrl) {
       const closedCard = await card(2);
       const done = await result(5);
       if (locale === "ko") {
-        expect(live?.title === "업무 분담" && live.caption === "3 가운데 1 끝남 → 결과 카드" && done?.titles.join("|") === "결과|누가 무엇을 했나|남은 것|다음에 할 일", "delegation: the card in Korean");
+        expect(live?.title === "업무 분담" && live.caption === "1/3 응답 · 진행 중" && done?.titles.join("|") === "결과|누가 무엇을 했나|남은 것|다음에 할 일", "delegation: the card in Korean");
         continue;
       }
       const catalog = await catalogWords(locale);
@@ -2996,7 +3546,7 @@ async function checkDelegation(page, baseUrl) {
       expect(live.rows.map((row) => row.word).join("|") === [catalog["bots.delegationDone"], catalog["bots.delegationWorking"], catalog["bots.delegationWaitingPerson"], catalog["bots.delegationSkipped"]].join("|"), `delegation: the four standings in ${locale}: ${live.rows.map((row) => row.word)}`);
       expect(done?.titles.join("|") === [catalog["bots.resultCellResult"], catalog["bots.resultCellWho"], catalog["bots.resultCellRemaining"], catalog["bots.conclusionNext"]].join("|"), `delegation: the result card's cells in ${locale}: ${done?.titles}`);
       expect((await page.locator("#room-modal-share-note").textContent()).trim() === catalog["bots.roomShareNote"].trim(), `delegation: what the chair is told, said in ${locale}`);
-      expect((await page.locator("#discussion-cost").textContent()).trim() === formatCatalog(catalog, "bots.costDiscussionHint", { chair: "기획봇", turns: 8, delegateTurns: 7, accounts: "예제 구독 계정, 예제 API 계정, 예제 구독 프로필" }), `delegation: the cost line in ${locale}: ${await page.locator("#discussion-cost").textContent()}`);
+      expect((await page.locator("#room-cost-details").textContent()).trim() === formatCatalog(catalog, "bots.costDiscussionHint", { chair: "기획봇", turns: 8, delegateTurns: 7, accounts: "예제 구독 계정, 예제 API 계정, 예제 구독 프로필" }), `delegation: the cost line in ${locale}: ${await page.locator("#room-cost-details").textContent()}`);
       expect((await stop.getAttribute("aria-label")) === catalog["bots.stopDelegation"], `delegation: Stop in ${locale}: ${await stop.getAttribute("aria-label")}`);
       await composer.fill("@문서봇 ");
       await frames();
@@ -3008,7 +3558,7 @@ async function checkDelegation(page, baseUrl) {
 
 async function checkStageC2Endpoint(page, baseUrl) {
   const modal = page.locator("#bot-modal");
-  const local = page.getByRole("option", { name: /^로컬 봇/ });
+  const local = page.locator("#bots-list").getByRole("button", { name: /^로컬 봇/ });
   const card = page.locator("#shared-endpoint-card");
   const keyCalls = () => page.evaluate(() => window.__TEST_STATE__.keyCalls);
   const handOf = (cmd) => page.evaluate((cmd) => window.__TEST_STATE__.personHeadersSeen.filter((seen) => seen.cmd === cmd).map((seen) => seen.hand), cmd);
@@ -3054,16 +3604,20 @@ async function checkStageC2Endpoint(page, baseUrl) {
     const [keyCall, ...others] = await keyCalls();
     assert(!others.length && keyCall.cmd === "bots_set_endpoint_api_key" && keyCall.bot_id === draft.id && keyCall.api_key === "sk-local-fixture-key" && keyCall.hand === "person", `the typed key is kept once, for the new bot, by the person: ${JSON.stringify(await keyCalls())}`);
     assert(await page.inputValue("#form-endpoint-key") === "", "the key typed is not left in the form");
-    assert(await page.locator("#active-bot-wire").textContent() === "전용 격리" && await page.locator("#active-bot-account").textContent() === "127.0.0.1:11434", "the stage says where the endpoint bot talks to, not an account");
-    assert(await page.locator('.bots-item[aria-selected="true"] .bots-item-sub').textContent() === "127.0.0.1:11434 · qwen2.5-coder:14b", "the rail names the host and the model");
+    await page.click("#room-details > summary");
+    assert(await page.locator("#active-bot-wire").textContent() === "전용 격리" && (await page.locator("#active-bot-account").innerText()).endsWith("127.0.0.1:11434"), "the stage says where the endpoint bot talks to, not an account");
+    assert(await page.locator('.bots-item[aria-current="true"] .bots-item-sub').textContent() === "127.0.0.1:11434 · qwen2.5-coder:14b", "the rail names the host and the model");
+    await page.click("#routine-create > summary");
     assert(await page.locator("#routine-subscription-note").isHidden(), "an endpoint bot's routines use no subscription, so the notice stays away");
   });
 
   await c2Case("the shared settings and the edit form of a saved endpoint bot", async () => {
-    await page.getByRole("option", { name: /^기획봇/ }).click();
+    await page.locator("#bots-list").getByRole("button", { name: /^기획봇/ }).click();
+    await page.click("#routine-create > summary");
     assert(await page.locator("#routine-subscription-note").isVisible(), "an account bot on a subscription still says so");
     await local.click();
     assert(await page.locator("#routine-subscription-note").isHidden(), "the endpoint bot's routines say nothing of a subscription");
+    await page.click("#btn-toggle-inspector");
     await page.click("#inspector-tab-shared");
     const row = page.locator("#shared-settings-list li").filter({ hasText: "API 연결" });
     assert(await row.count() === 1, "the shared providers list the endpoint provider");
@@ -3078,7 +3632,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
     await darkKorean("the endpoint inspector screenshot");
     await pause(page, 100);
     await page.screenshot({ path: join(SCREENSHOT_DIR, "bots-stage-c2-inspector-zo-endpoint.png"), animations: "disabled" });
-    await page.getByRole("option", { name: /^기획봇/ }).click();
+    await page.locator("#bots-list").getByRole("button", { name: /^기획봇/ }).click();
     assert(await card.isHidden(), "an account bot has no endpoint card");
     await local.click();
 
@@ -3115,6 +3669,7 @@ async function checkStageC2Endpoint(page, baseUrl) {
 
   await c2Case("only the person's own press keeps or removes a key", async () => {
     await local.click();
+    await page.click("#btn-toggle-inspector");
     await page.click("#inspector-tab-shared");
     const clear = card.getByRole("button", { name: "지우기", exact: true });
     await page.evaluate(() => { window.__ALLOW_SYNTHETIC_TESTS__ = false; });
@@ -3219,7 +3774,8 @@ async function checkStageC2Endpoint(page, baseUrl) {
     await page.click("#btn-bot-discard-close");
     await modal.waitFor({ state: "hidden" });
 
-    await page.getByRole("option", { name: /^기획봇/ }).click();
+    await page.locator("#bots-list").getByRole("button", { name: /^기획봇/ }).click();
+    await page.click("#btn-toggle-inspector");
     await page.click("#btn-edit-bot");
     await page.fill("#form-bot-summary", "Changed by a script.");
     await page.locator("#bot-form").dispatchEvent("submit");
@@ -3352,6 +3908,7 @@ async function checkIdeTools(page, baseUrl) {
   });
 
   await toolsCase("the inspector lists the same tools and the saved connections without an address or a key", async () => {
+    await page.click("#btn-toggle-inspector");
     await page.click("#inspector-tab-shared");
     const tools = page.locator("#shared-external-list li");
     assert(await tools.count() === 3 && (await page.locator("#shared-external-title").textContent()) === "IDE의 다른 도구", "the shared tab lists the same three tools");
@@ -3757,7 +4314,7 @@ async function checkMobileQueue(page, baseUrl) {
       const tray = page.locator("#queue-tray");
       await tray.waitFor();
       await tray.scrollIntoViewIfNeeded();
-      const usage = page.getByText("대기 줄의 말은 봇이 끝나면 차례로 보내지고, 그 봇의 계정 사용량(구독이면 구독 한도)을 씁니다.", { exact: true });
+      const usage = page.getByText("대기 메시지는 순서대로 전송되며 봇 계정의 사용량이나 구독 한도에 포함됩니다.", { exact: true });
       await tray.getByText("대기 줄 2/5", { exact: true }).waitFor();
       await tray.getByText("재시작으로 멈춤 — 자동 실행 안 함", { exact: true }).first().waitFor();
       assert(await usage.isVisible(), "the usage notice is drawn with the tray");
@@ -3808,6 +4365,7 @@ async function shootCreateBot(page, baseUrl, name, view) {
     });
     const idea = "주말마다 같이 선형대수를 공부해 주는 친구";
     if (view === "inspector") {
+      await page.click("#btn-toggle-inspector");
       await page.click("#inspector-tab-shared");
     } else {
       await page.click("#btn-new-bot");
@@ -3948,7 +4506,7 @@ async function checkCrudModals(page, baseUrl) {
     await page.locator("#btn-room-confirm-delete").click();
     await page.locator("#room-modal").waitFor({ state: "hidden" });
     await page.waitForFunction((id) => !document.querySelector(`.bots-channel-btn[data-channel-id="${id}"]`), createdId);
-    expect(await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').getAttribute("aria-selected") === "true", "deleting active room returns to ch-main");
+    expect(await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').getAttribute("aria-current") === "true", "deleting active room returns to ch-main");
 
     // External channel_deleted delta switches away from deleted room & clears unread.
     await page.locator("#btn-new-room").click();
@@ -3960,7 +4518,7 @@ async function checkCrudModals(page, baseUrl) {
       window.__TEST_STATE__.deltaListener({ kind: "channel_deleted", bot_id: null, channel_id: id });
     }, tempId);
     await page.waitForFunction((id) => !document.querySelector(`.bots-channel-btn[data-channel-id="${id}"]`), tempId);
-    expect(await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').getAttribute("aria-selected") === "true", "external channel_deleted switches active room to ch-main");
+    expect(await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').getAttribute("aria-current") === "true", "external channel_deleted switches active room to ch-main");
   }, scene);
 
   await stageB2Case(page, baseUrl, "crud modals: bot 3-section modal, sticky header/footer, edit ROLE.md, dirty guard, focus trap/return, and dark/light shots", async () => {
@@ -4003,6 +4561,7 @@ async function checkCrudModals(page, baseUrl) {
     await page.locator("#form-role-md").fill("# Research Bot\nUpdated soul in modal.");
     await page.locator("#btn-submit-bot").click();
     await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    await page.click("#btn-toggle-inspector");
     expect((await page.locator("#doc-role-md").inputValue()).includes("Updated soul in modal."), "editing ROLE.md in modal updates inspector");
 
     // Edit ROLE.md in inspector, save via bots_save_docs, reopen modal, and verify two-way sync.
@@ -4110,6 +4669,7 @@ async function checkCrudModals(page, baseUrl) {
     await page.evaluate(() => { window.__TEST_STATE__.readDocsError = null; });
     await page.locator('.bots-rail-row', { has: page.locator('.bots-row-edit[data-bot-edit="bot-research"]') }).locator('.bots-item').click();
     await page.waitForFunction(() => document.getElementById("doc-role-md").value.includes("Research Bot"));
+    await page.click("#btn-toggle-inspector");
     await page.locator("#doc-role-md").fill("# Unsaved inspector role");
     await page.locator("#doc-memory-md").fill("## Unsaved inspector memory");
     await page.locator("#btn-edit-bot").click();
@@ -4235,6 +4795,7 @@ async function checkBotsEfficiencySlice2(page, baseUrl) {
       `direct delete button must carry accessible room label, got ${await designDelete.getAttribute("aria-label")}`);
 
     // Routine metadata shows bot name and #roomName
+    await page.click("#routine-create > summary");
     await page.fill("#routine-prompt", "Daily summary check");
     await page.press("#routine-prompt", "Enter");
     const meta = page.locator("#routines-list .bots-routine-meta").first();
@@ -4690,8 +5251,10 @@ async function checkBotsV2Slice3(page, baseUrl) {
     // Switch to #ch-design to verify #room-workspace-chip
     await page.locator('#channels-list button[data-channel-id="ch-design"]').click();
     await page.waitForFunction(() => !document.getElementById("room-workspace-chip").hidden);
+    expect(await page.locator("#room-workspace-chip").isHidden(), "workspace paths stay folded by default");
+    await page.click("#room-details > summary");
     expect(
-      (await page.locator("#room-workspace-chip").textContent()) === "feat/bots-v2 · 변경 3개",
+      (await page.locator("#room-workspace-chip").innerText()) === "feat/bots-v2 · 변경 3개 · zerocode · ui/bots/bots.js",
       "workspace chip must display branch and dirty count",
     );
     await page.locator('#channels-list button[data-channel-id="ch-main"]').click();
@@ -4735,24 +5298,13 @@ async function checkBotsV2Slice3(page, baseUrl) {
     const retryCall = await page.evaluate(() => window.__TEST_STATE__.retryCalls[0]);
     expect(retryCall.hand === "person" && retryCall.trigger_seq === 1, "bots_retry_turn must require person hand and pass trigger_seq");
 
-    // Metrics badge + warm pill + regenerate button on completed bot reply
-    await page.locator(".bots-msg-metrics").first().waitFor();
-    const metricsSnap = await page.evaluate(() => {
-      const m = document.querySelector(".bots-msg-metrics");
-      return {
-        text: m?.textContent ?? "",
-        title: m?.getAttribute("title") ?? "",
-        warm: m?.querySelector(".bots-msg-warm")?.textContent ?? "",
-      };
-    });
-    expect(
-      metricsSnap.text.includes("1.5s · gpt-6.2-sol") &&
-        metricsSnap.warm === "빠른 연결" &&
-        metricsSnap.title.includes("800") &&
-        metricsSnap.title.includes("120") &&
-        metricsSnap.title.includes("400"),
-      `metrics display mismatch: ${JSON.stringify(metricsSnap)}`,
-    );
+    const metrics = page.locator(".bots-msg-metrics").first();
+    await metrics.waitFor();
+    const diagnostics = metrics.locator("../..");
+    expect((await metrics.innerText()).includes("1.5s · gpt-6.2-sol") && !(await diagnostics.innerText()).includes("빠른 연결"), "duration and model stay visible without a warm badge");
+    await diagnostics.locator("summary").press("Enter");
+    const diagnosticText = await diagnostics.innerText();
+    expect(["빠른 연결", "800", "120", "400"].every((word) => diagnosticText.includes(word)), `keyboard-accessible turn metrics: ${diagnosticText}`);
 
     await page.locator(".bots-msg-retry-btn").first().click({ force: true });
     await page.waitForFunction(() => (window.__TEST_STATE__.retryCalls?.length || 0) === 2);
@@ -4856,6 +5408,7 @@ async function checkBotsV2Slice3(page, baseUrl) {
         (await page.locator(".bots-btn-memory-save").first().isDisabled()),
       "saved memory button must show 기억에 저장됨 and be disabled",
     );
+    await page.click("#btn-toggle-inspector");
     const memVal = await page.inputValue("#doc-memory-md");
     expect(memVal.includes("## Active Decisions") && memVal.includes("품질 기준"), "inspector MEMORY.md must sync after append");
   }, "&discussion");
@@ -4944,6 +5497,7 @@ async function checkBotsV2Slice3(page, baseUrl) {
     });
     await frames();
     expect(await page.locator("#live-stream-banner .bots-msg-live").count() === 2, "Fix #9: both bots stream concurrently");
+    expect(await page.locator("#btn-stop-turn").innerText() === "중지", "two live bots without discussion progress do not make a discussion");
 
     await page.locator("#btn-stop-turn").click();
     await page.waitForFunction(() => (window.__TEST_STATE__.cancelCalls?.length || 0) === 1);
@@ -5205,8 +5759,8 @@ async function checkBots208Fixes(page, baseUrl) {
   }, "&turn-channels");
 
   // (e) Bug #1: Stop UX clickable immediately on send startup & stays stopping until terminal delta
-  await stageB2Case(page, baseUrl, "bots-208 #1: Stop is clickable during startup and waits for terminal delta to set idle", async () => {
-    const stop = page.locator("#btn-stop-turn");
+  const stop = page.locator("#btn-stop-turn");
+  const startHeldSend = async () => {
     await page.evaluate(() => {
       window.__TEST_STATE__.holdSendForBot = "bot-research";
       window.__TEST_STATE__.deferCancelDelta = true;
@@ -5214,26 +5768,89 @@ async function checkBots208Fixes(page, baseUrl) {
     await page.fill("#composer-input", "시작 직후 중지 테스트");
     await page.click("#btn-send");
     await stop.waitFor();
-    expect(await stop.isEnabled(), "bots-208 #1: #btn-stop-turn must be clickable immediately on send startup before turn_streaming arrives");
-
-    await page.evaluate(() => {
-      window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id: "ch-main", bot_id: "bot-research", mood: "working", live_text: "" });
-    });
+  };
+  const stopWorkingTurn = async (channel_id) => {
+    await page.evaluate((channel_id) => {
+      window.__TEST_STATE__.deltaListener({ kind: "turn_streaming", channel_id, bot_id: "bot-research", mood: "working", live_text: "" });
+    }, channel_id);
     await frames();
     await stop.click();
-    await page.waitForFunction(() => (window.__TEST_STATE__.cancelCalls?.length || 0) === 1);
+    await page.waitForFunction((id) => window.__TEST_STATE__.cancelCalls?.some((call) => call.channel_id === id && call.bot_id === "bot-research"), channel_id);
     await frames();
+  };
+  const checkStop = async (idleSource) => {
+    await startHeldSend();
+    expect(await stop.isEnabled(), "bots-208 #1: #btn-stop-turn must be clickable immediately on send startup before turn_streaming arrives");
+    await stopWorkingTurn("ch-main");
+    if (idleSource === "other-room-idle") {
+      await page.evaluate(() => {
+        window.__TEST_STATE__.deltaListener({ kind: "bot_mood", channel_id: "ch-design", bot_id: "bot-research", mood: "idle" });
+      });
+      await frames();
+    }
     expect(await stop.isVisible() && await stop.isDisabled(), "bots-208 #1: #btn-stop-turn must remain disabled while backend is unwinding cancel");
-    const moodDuringCancel = await page.locator('.bots-item[aria-selected="true"] [data-mood]').getAttribute("data-mood");
+    const moodDuringCancel = await page.locator('.bots-item[aria-current="true"] [data-mood]').getAttribute("data-mood");
     expect(moodDuringCancel === "working", `bots-208 #1: bot mood must not prematurely flip to idle before terminal delta, got ${moodDuringCancel}`);
 
-    await page.evaluate(() => {
-      window.__TEST_STATE__.deltaListener({ kind: "turn_cancelled", channel_id: "ch-main", bot_id: "bot-research", mood: "idle" });
-      window.__TEST_STATE__.pendingSend?.reject("turn_cancelled");
-    });
+    await stop.evaluate((button, idleSource) => {
+      const state = window.__TEST_STATE__;
+      // A later frame can hide the mismatch before waitFor returns.
+      const observer = new MutationObserver(() => {
+        if (!button.hidden) return;
+        observer.disconnect();
+        state.moodWhenStopHid = document.querySelector('.bots-item[aria-current="true"] [data-mood]')?.dataset.mood;
+      });
+      observer.observe(button, { attributeFilter: ["hidden"] });
+      if (idleSource === "turn_cancelled") {
+        state.deltaListener({ kind: "turn_cancelled", channel_id: "ch-main", bot_id: "bot-research", mood: "idle" });
+      }
+      state.pendingSend.reject("turn_cancelled");
+    }, idleSource);
     await stop.waitFor({ state: "hidden" });
-    const moodAfterCancel = await page.locator('.bots-item[aria-selected="true"] [data-mood]').getAttribute("data-mood");
-    expect(moodAfterCancel === "idle", `bots-208 #1: bot mood must become idle after turn_cancelled delta, got ${moodAfterCancel}`);
+    const moodAfterCancel = await page.locator('.bots-item[aria-current="true"] [data-mood]').getAttribute("data-mood");
+    expect(moodAfterCancel === "idle", `bots-208 #1: bot mood must become idle after ${idleSource} delta, got ${moodAfterCancel}`);
+    const moodWhenStopHid = await page.evaluate(() => window.__TEST_STATE__.moodWhenStopHid);
+    expect(moodWhenStopHid === "idle", `bots-208 #1: Stop hid with mood ${moodWhenStopHid} instead of idle (${idleSource})`);
+  };
+  await stageB2Case(page, baseUrl, "bots-208 #1: Stop is clickable during startup and waits for terminal delta to set idle", () => checkStop("turn_cancelled"));
+  await stageB2Case(page, baseUrl, "bots-208 #1: Stop waits for the idle fallback when rejection comes first", () => checkStop("fallback"));
+  await stageB2Case(page, baseUrl, "bots-208 #1: another room's idle does not prevent the send's idle fallback", () => checkStop("other-room-idle"));
+  await stageB2Case(page, baseUrl, "bots-208 #1: late cancellation in main leaves the same bot stopping in design", async () => {
+    const mood = page.locator('[data-bot-id="bot-research"] [data-mood]');
+    const cancelled = async (channel_id) => {
+      await page.evaluate((channel_id) => {
+        window.__TEST_STATE__.deltaListener({ kind: "turn_cancelled", channel_id, bot_id: "bot-research", mood: "idle" });
+      }, channel_id);
+      await frames();
+    };
+    const expectStopping = async (when) => {
+      expect(await stop.isVisible() && await stop.isDisabled(), `bots-208 #1: design must show disabled Stop ${when}`);
+      expect(await mood.getAttribute("data-mood") === "working", `bots-208 #1: design must stay working ${when}`);
+    };
+    await startHeldSend();
+    await stopWorkingTurn("ch-main");
+    await cancelled("ch-main");
+    expect(await stop.isHidden(), "bots-208 #1: main's cancellation must hide Stop before its send rejects");
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"][aria-current="true"]').waitFor();
+    await stopWorkingTurn("ch-design");
+    await expectStopping("before main's send rejects");
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject("turn_cancelled"));
+    await frames();
+    await expectStopping("after main's send rejects");
+    await cancelled("ch-main");
+    await expectStopping("after main's duplicate cancellation");
+    await cancelled("ch-design");
+    expect(await stop.isHidden() && await mood.getAttribute("data-mood") === "idle", "bots-208 #1: design's own cancellation must hide Stop and set idle");
+  });
+  await stageB2Case(page, baseUrl, "bots-208 #1: Stop works again after a cancellation before streaming", async () => {
+    await startHeldSend();
+    await stop.click();
+    await page.waitForFunction(() => (window.__TEST_STATE__.cancelCalls?.length || 0) === 1);
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.reject("turn_cancelled"));
+    await stop.waitFor({ state: "hidden" });
+    await startHeldSend();
+    expect(await stop.isEnabled(), "bots-208 #1: cancelling before streaming without a delta must not disable Stop on the next send");
   });
 }
 
@@ -5260,18 +5877,19 @@ async function checkBotsV3Phase1(page, baseUrl) {
     await page.evaluate(() => sessionStorage.removeItem("bots_v3_saved_memory"));
     await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
 
-    // 1. Pillar #6C: Offline Usage & Cost Rollup Pill (priced vs unpriced vs 0 turns)
+    // 1. Pillar #6C: priced, unpriced and empty usage, without relying on hover.
+    expect(await page.locator("#room-usage-rollup").isHidden(), "usage starts folded");
+    await page.press("#room-details > summary", "Enter");
     const rollupPill = page.locator("#room-usage-rollup");
     await rollupPill.waitFor({ state: "visible" });
     const mainRollupText = (await rollupPill.textContent()).trim();
-    const mainRollupTitle = await rollupPill.getAttribute("title");
     assert(
-      mainRollupText === "1,500 토큰 · 약 $0.04 (+미집계 1건)",
+      mainRollupText.startsWith("1,500 토큰 · 약 $0.04 (+미집계 1건)"),
       `#6C priced rollup mismatch: got ${JSON.stringify(mainRollupText)}`,
     );
     assert(
-      mainRollupTitle && mainRollupTitle.includes("기획봇") && mainRollupTitle.includes("디자이너"),
-      `#6C tooltip per-bot breakdown missing: ${JSON.stringify(mainRollupTitle)}`,
+      mainRollupText.includes("기획봇") && mainRollupText.includes("디자이너") && mainRollupText.includes("캐시"),
+      `#6C visible per-bot breakdown missing: ${JSON.stringify(mainRollupText)}`,
     );
 
     // Switch to ch-design (all turns unpriced -> NEVER "$0.00"!)
@@ -5279,7 +5897,7 @@ async function checkBotsV3Phase1(page, baseUrl) {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
     const designRollupText = (await rollupPill.textContent()).trim();
     assert(
-      designRollupText === "500 토큰 · 비용 미집계" && !designRollupText.includes("$0.00"),
+      designRollupText.startsWith("500 토큰 · 비용 미집계") && !designRollupText.includes("$0.00"),
       `#6C unpriced rollup mismatch (must never say $0.00): got ${JSON.stringify(designRollupText)}`,
     );
 
@@ -5391,6 +6009,7 @@ async function checkBotsV3Phase1(page, baseUrl) {
     );
 
     // 6. Pillar #5: ACP Bot Creation from External Providers + Bot Modal + [data-provider="acp"] live dots
+    await page.click("#btn-toggle-inspector");
     await page.click("#inspector-tab-shared");
     const openCodeRow = page.locator('#shared-external-list li', { hasText: "OpenCode" });
     await openCodeRow.waitFor({ state: "visible" });
@@ -5413,7 +6032,8 @@ async function checkBotsV3Phase1(page, baseUrl) {
       `ACP bot creation payload mismatch: ${JSON.stringify(createdAcp)}`,
     );
     assert((await page.locator("#active-bot-wire").textContent()).trim() === "ACP", "ACP stage banner must display ACP badge");
-    assert((await page.locator("#active-bot-account").textContent()).trim() === "Gemini", "ACP stage banner must display selected ACP agent label");
+    await page.click("#room-details > summary");
+    assert((await page.locator("#active-bot-account").innerText()).endsWith("Gemini"), "ACP stage banner must display selected ACP agent label");
 
     // Emit live turn_streaming for the newly created ACP bot and check [data-provider="acp"] styling + 3 dots
     await page.evaluate((botId) => {
@@ -5438,6 +6058,53 @@ async function checkBotsV3Phase1(page, baseUrl) {
 
 async function checkBotsV3Phase2(page, baseUrl) {
   const frames = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+  await stageB2Case(page, baseUrl, "IDE handoff: a new send clears only the previous request in this room", async () => {
+    const notice = page.locator("#last-compile-info");
+    await page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-ide-handoff').click();
+    await notice.filter({ hasText: "IDE" }).waitFor();
+    await page.locator("#composer-input").fill("다음 질문");
+    assert((await notice.textContent()).includes("IDE"), "typing must not clear the IDE request");
+    await notice.evaluate((node) => {
+      node.append("다른 알림");
+      window.__TEST_STATE__.sendStreamOnly = true;
+    });
+    await page.locator("#btn-send").click();
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
+    const duringSend = await notice.textContent();
+    await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    assert(duringSend === "다른 알림", `only the unrelated notice should remain during the send: ${duringSend}`);
+  }, "&v3-phase1");
+
+  await stageB2Case(page, baseUrl, "IDE handoff reports refusal and keeps notices in their own room", async () => {
+    const send = page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-ide-handoff');
+    const notice = page.locator("#last-compile-info");
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.handoffGate = new Promise((_, reject) => { state.rejectHandoff = () => reject("handoff_emit_failed: window unavailable"); });
+    });
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.handoffCalls?.length === 1);
+    await page.evaluate(() => window.__TEST_STATE__.rejectHandoff());
+    await frames();
+    expect((await notice.textContent()) === GENERIC_FAILURE && await send.isEnabled() && !(await send.getAttribute("data-handed-off")),
+      "a failed IDE request must show a safe generic error and allow retry, not report a send");
+    await send.click();
+    await page.locator('.bots-btn-ide-handoff[data-handed-off="true"]').waitFor();
+    expect((await notice.textContent()).includes("IDE"), "a retry in the original room must show its request");
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.handoffGate = new Promise((resolve) => { state.releaseHandoff = resolve; });
+    });
+    await send.click();
+    await page.waitForFunction(() => window.__TEST_STATE__.handoffCalls?.length === 3);
+    await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
+    expect(!(await notice.textContent()).includes("IDE"), "a completed handoff notice must not follow a room switch");
+    await page.evaluate(() => window.__TEST_STATE__.releaseHandoff());
+    await frames();
+    expect(!(await notice.textContent()).includes("IDE") && !(await send.getAttribute("data-handed-off")),
+      "a late handoff must not mark a different room's card with the same sequence or replace its notice");
+  }, "&v3-phase1");
 
   await stageB2Case(page, baseUrl, "v3 phase 2: #1 backup failover, #2 paste/drop/thumbs, #4 IDE handoff & vault picker, #6A/B snapshot rehydrate", async () => {
     await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
@@ -5558,8 +6225,9 @@ async function checkBotsV3Phase2(page, baseUrl) {
       return btn?.dataset.handedOff === "true" && btn.disabled === false;
     });
     assert((await handoffBtn.textContent()).trim() === "IDE 초안 다시 보내기", "IDE handoff button must switch to IDE 초안 다시 보내기");
-    assert(((await page.locator("#last-compile-info").textContent()) || "").includes("IDE 작업 만들기 입력란으로 보냈습니다"), "IDE handoff notice must say it was sent to IDE composer");
     const handoffCall = await page.evaluate(() => window.__TEST_STATE__.handoffCalls.at(-1));
+    assert((await page.locator("#last-compile-info").textContent()) === `초안 요청을 보냈습니다. IDE에서 확인하세요: ${handoffCall.title}`,
+      "Bots can only confirm sending the request, not whether the IDE accepted the draft");
     assert(
       handoffCall?.hand === "person" && handoffCall?.channel_id === "ch-main" && handoffCall?.source_seq === 5,
       `bots_handoff_to_ide args mismatch: ${JSON.stringify(handoffCall)}`,
@@ -5618,6 +6286,7 @@ async function checkBotsV3Phase2(page, baseUrl) {
     await page.waitForFunction(() => document.getElementById("btn-toggle-yolo")?.getAttribute("aria-pressed") === "true");
     expect(await page.locator(".bots-item .bots-yolo-badge").count() >= 1, "sidebar bot item must render YOLO badge when enabled");
     expect(await page.locator("#transcript-items .bots-yolo-badge").count() >= 1, "chat bubble header must immediately render YOLO badge after toggle");
+    await page.click("#btn-toggle-inspector");
     await page.click("#btn-edit-bot");
     await page.locator("#bot-modal:not([hidden])").waitFor({ state: "visible" });
     expect(await page.locator("#form-yolo").isChecked(), "modal #form-yolo must reflect enabled YOLO state");
@@ -5725,7 +6394,7 @@ async function checkBots210Fixes(page, baseUrl) {
     await page.click("#btn-room-modal-delete");
     await page.click("#btn-room-confirm-delete");
     await page.locator("#room-modal").waitFor({ state: "hidden" });
-    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-main"][aria-selected="true"]') !== null);
+    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-main"][aria-current="true"]') !== null);
     expect(await composer.inputValue() === "A방 초안", "deleting ch-design must preserve ch-main's draft");
     expect(await page.locator("#composer-attachments .bots-attachment-chip").count() === 1, "deleting ch-design must preserve ch-main's file attachment");
 
@@ -5753,7 +6422,7 @@ async function checkBots210Fixes(page, baseUrl) {
 
     // Switch to ch-empty-usage BEFORE async operations resolve
     await chEmpty.click();
-    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-empty-usage"][aria-selected="true"]') !== null);
+    await page.waitForFunction(() => document.querySelector('.bots-channel-btn[data-channel-id="ch-empty-usage"][aria-current="true"]') !== null);
     await page.evaluate(() => {
       window.__TEST_STATE__.releasePickFiles?.();
       window.__TEST_STATE__.releaseDropFiles?.();
@@ -6274,7 +6943,7 @@ async function checkBots210Fixes(page, baseUrl) {
 
   const switchRoom = async (channelId) => {
     await page.locator(`.bots-channel-btn[data-channel-id="${channelId}"]`).click();
-    await page.locator(`.bots-channel-btn[data-channel-id="${channelId}"][aria-selected="true"]`).waitFor();
+    await page.locator(`.bots-channel-btn[data-channel-id="${channelId}"][aria-current="true"]`).waitFor();
   };
 
   const attachFileAndVault = async (vaultSlug, pickedFile) => {
@@ -6679,7 +7348,7 @@ async function checkBots210Fixes(page, baseUrl) {
     await forkEditBox.locator(".bots-msg-edit-fork-send").click();
     await page.locator("#room-fork-badge").waitFor({ state: "visible" });
     await page.waitForFunction(() => Boolean(window.__TEST_STATE__.pendingSend));
-    const forkedId = await page.locator('.bots-channel-btn[aria-selected="true"]').getAttribute("data-channel-id");
+    const forkedId = await page.locator('.bots-channel-btn[aria-current="true"]').getAttribute("data-channel-id");
     expect(Boolean(forkedId && forkedId !== "ch-main"), `fork must open destination room, got ${forkedId}`);
 
     await switchRoom("ch-main");
@@ -6767,7 +7436,7 @@ async function checkBots210Fixes(page, baseUrl) {
     const strip = page.locator("#failed-turn-strip");
     const openRoom = async (roomId) => {
       const before = await page.evaluate(() => ({
-        active: document.querySelector('.bots-channel-btn[aria-selected="true"]')?.dataset.channelId,
+        active: document.querySelector('.bots-channel-btn[aria-current="true"]')?.dataset.channelId,
         pages: window.__TEST_STATE__.counts.bots_channel_page || 0,
       }));
       if (before.active === roomId) return;
@@ -6865,7 +7534,7 @@ async function checkBots210Fixes(page, baseUrl) {
     await page.locator('#bots-rail .bots-item', { hasText: "디자이너" }).click();
     const req3 = await finishDelayedEdit("일반 방 봇 변경 중 되감기");
     expect(req3?.channel_id === "ch-design" && req3?.bot_id === "bot-research", `changing bot during rewind wait must keep click-time bot-research, got ${JSON.stringify(req3)}`);
-    expect((await page.locator('#bots-rail .bots-item[aria-selected="true"]').textContent()).includes("디자이너"), "delayed edit send must not overwrite the bot the user switched to while waiting");
+    expect((await page.locator('#bots-rail .bots-item[aria-current="true"]').textContent()).includes("디자이너"), "delayed edit send must not overwrite the bot the user switched to while waiting");
 
     // 4. @mention wins over destination discussion chair and switched room/bot during delayed fork
     await openRoom("ch-main");
@@ -6900,6 +7569,7 @@ async function checkBots210Fixes(page, baseUrl) {
     await page.locator('#bots-rail .bots-item', { hasText: "Studio Bot" }).click();
     const sendsBeforeMissing = await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message || 0);
     await startDelayedEdit(designSeq3, "rewind", "사라진 봇 확인 수정문");
+    await page.click("#btn-toggle-inspector");
     await page.click("#btn-edit-bot");
     await page.click("#btn-modal-delete-bot");
     await page.click("#btn-modal-confirm-delete-bot");
@@ -7239,6 +7909,10 @@ async function main() {
         { id: "ch-design", display_name: "디자인 리뷰" },
       ];
     }
+    if (stageB2 && query.has("antigravity-chair")) {
+      const chair = state.bootstrap.registry.bots.find((bot) => bot.id === "bot-research");
+      if (chair) chair.binding.provider = "antigravity";
+    }
     if (stageB2 && query.has("discussion")) {
       // The discussion scene (1.1.202 slice 2): a room of three bots with a topic, a question each of them answered in
       // turn, the chair's conclusion card, and a room of one bot beside it.
@@ -7291,25 +7965,42 @@ async function main() {
         ({ seq, channel_id: "ch-main", sender_id, kind, text, reply_to_seq, created_at_ms });
       state.bootstrap.recent_page.messages = [
         say(1, "person", "human", "출시 전에 해야 할 일을 나눠서 끝내 주세요.", at),
-        say(2, "bot-research", "delegation_plan",
-          "출시 준비를 이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 안내 문서 초안을 쓴다\nbot-reviewer: 품질 기준 3가지를 정한다\nstudio: SKIP 이번에는 시안이 필요 없다", at + 20_000, 1),
+        {
+          ...say(2, "bot-research", "delegation_plan",
+            "출시 준비를 이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 안내 문서 초안을 쓴다\nbot-reviewer: 품질 기준 3가지를 정한다\nstudio: SKIP 이번에는 시안이 필요 없다", at + 20_000, 1),
+          delegation_plan: {
+            lead: "출시 준비를 이렇게 나눴어요.", tail: "",
+            shares: [
+              { id: "bot-writer", skipped: false, text: "안내 문서 초안을 쓴다" },
+              { id: "bot-reviewer", skipped: false, text: "품질 기준 3가지를 정한다" },
+              { id: "studio", skipped: true, text: "이번에는 시안이 필요 없다" },
+            ],
+          },
+        },
         say(3, "bot-writer", "bot", "안내 문서 초안을 썼어요. 설치와 첫 실행, 두 부분으로 나눴습니다.", at + 50_000, 2),
         say(4, "bot-reviewer", "bot", "품질 기준 3가지를 정했어요: 첫 실행 성공, 오류 문구, 반응 속도.", at + 80_000, 2),
         say(5, "bot-research", "delegation_result",
           "RESULT: 안내 문서 초안과 품질 기준 3가지가 준비됐어요.\nWHO: 문서봇은 안내 문서 초안을 썼고, 디자이너는 품질 기준을 정했어요.\nREMAINING: 없음\nNEXT:\n- 베타 공개 일정 정하기\n- 검수봇에게 품질 기준 검사 맡기기", at + 110_000, 2),
         say(6, "person", "human", "이어서 베타 공개 준비도 나눠서 진행해 주세요.", at + 300_000),
-        say(7, "bot-research", "delegation_plan",
-          "베타 공개 준비를 이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 공개 안내 글을 쓴다\nbot-reviewer: 첫 화면 시안을 고친다\nstudio: 시안 두 가지를 비교한다\nbot-qa: SKIP 기준이 정해진 뒤에 부탁할게요", at + 320_000, 6),
+        {
+          ...say(7, "bot-research", "delegation_plan",
+            "베타 공개 준비를 이렇게 나눴어요.\n\nDELEGATE:\nbot-writer: 공개 안내 글을 쓴다\nbot-reviewer: 첫 화면 시안을 고친다\nstudio: 시안 두 가지를 비교한다\nbot-qa: SKIP 기준이 정해진 뒤에 부탁할게요", at + 320_000, 6),
+          delegation_plan: {
+            lead: "베타 공개 준비를 이렇게 나눴어요.", tail: "",
+            shares: [
+              { id: "bot-writer", skipped: false, text: "공개 안내 글을 쓴다" },
+              { id: "bot-reviewer", skipped: false, text: "첫 화면 시안을 고친다" },
+              { id: "studio", skipped: false, text: "시안 두 가지를 비교한다" },
+              { id: "bot-qa", skipped: true, text: "기준이 정해진 뒤에 부탁할게요" },
+            ],
+          },
+        },
         say(8, "bot-writer", "bot", "공개 안내 글을 올렸어요. 날짜만 정해지면 바로 쓸 수 있어요.", at + 350_000, 7),
       ];
       state.bootstrap.approvals = [{ id: "appr-delegation", bot_id: "studio", channel_id: "ch-main", tool: "browser", summary: "예제 로그인 화면을 열어도 되는지 확인이 필요합니다.", created_at_ms: at + 400_000, status: "pending" }];
       if (query.has("past")) {
         state.bootstrap.recent_page.messages = state.bootstrap.recent_page.messages.slice(0, 5);
         state.bootstrap.approvals = [];
-      }
-      if (query.has("antigravity-chair")) {
-        const chair = state.bootstrap.registry.bots.find((bot) => bot.id === "bot-research");
-        if (chair) chair.binding.provider = "antigravity";
       }
       state.bootstrap.queued_messages = [];
       state.bootstrap.pending_relays = [];
@@ -8191,6 +8882,7 @@ async function main() {
           // carried it ends as an error the window reads as a stop (`turn_cancelled`).
           case "bots_cancel_turn": {
             (state.cancelCalls ??= []).push({ ...args, hand });
+            if (state.holdCancel) await new Promise((resolve) => { state.releaseCancel = resolve; });
             const held = state.pendingSend ?? state.pendingPeer;
             if (!held) return false;
             const at = Date.now();
@@ -8509,8 +9201,12 @@ async function main() {
             const q = String(args.query || "").toLowerCase();
             return allNotes.filter((n) => !q || n.slug.toLowerCase().includes(q) || n.title.toLowerCase().includes(q) || n.snippet.toLowerCase().includes(q)).slice(0, args.limit ?? 8);
           }
-          case "bots_active_turns_snapshot":
-            return state.activeTurnsSnapshot ? structuredClone(state.activeTurnsSnapshot) : null;
+          case "bots_active_turns_snapshot": {
+            const snap = state.activeTurnsSnapshot ? structuredClone(state.activeTurnsSnapshot) : null;
+            if (!state.holdSnapshot) return snap;
+            state.holdSnapshot = false;
+            return new Promise((resolve) => { state.releaseSnapshot = () => resolve(snap); });
+          }
           case "open_ide_accounts_settings":
           case "focus_ide_window":
             return null;
@@ -8672,7 +9368,7 @@ async function main() {
   expect(await wears("dark", "ko"), "the theme must return to dark for the remaining checks");
 
   // The inspector owns no grid width when hidden and remains a toggleable overlay at narrower widths.
-  await page.click("#btn-toggle-inspector");
+  assert(await page.locator("#bots-inspector").isHidden(), "desktop starts with the inspector folded");
   assert(await page.locator("#btn-toggle-inspector").getAttribute("aria-expanded") === "false", "closed desktop inspector must report collapsed");
   const rightGap = await page.locator(".bots-stage").evaluate((stage) => window.innerWidth - stage.getBoundingClientRect().right);
   assert(rightGap === 0, `closing the inspector left a ${rightGap}px gap at the stage's right edge`);
@@ -8698,7 +9394,8 @@ async function main() {
   assert(await page.locator("#inspector-memory").isVisible() && await page.locator("#inspector-shared").isHidden(), "arrow keys must return to role and memory");
 
   // Opening the modal reads fresh context, then follows the IDE until the person chooses an account.
-  await page.getByRole("option", { name: /Reviewer Bot/ }).click();
+  await page.locator("#bots-list").getByRole("button", { name: /^Reviewer Bot/ }).click();
+  await page.click("#room-details > summary");
   const initialContextReads = await page.evaluate(() => {
     const mock = window.__TEST_STATE__;
     mock.context = structuredClone(mock.bootstrap);
@@ -8833,7 +9530,7 @@ async function main() {
   await page.press("#inspector-tab-shared", "ArrowLeft");
 
   // A missing pinned account must remain selected when the person edits and saves the bot.
-  await page.getByRole("option", { name: /Research Bot/ }).click();
+  await page.locator("#bots-list").getByRole("button", { name: /^Research Bot/ }).click();
   await page.click("#btn-edit-bot");
   const missing = page.locator('#form-account option[value="profile-c1"]');
   await page.waitForFunction(() => document.querySelector('#form-account option[value="profile-c1"]')?.textContent.includes("목록에 없는 계정"));
@@ -9045,10 +9742,10 @@ async function main() {
     `cross-channel delta leaked into active room: ${JSON.stringify({ countBeforeOtherDelta, leakCheck })}`,
   );
 
-  const research = page.getByRole("option", { name: /Research Bot/ });
-  const reviewer = page.getByRole("option", { name: /Reviewer Bot/ });
-  const mainRoom = page.getByRole("option", { name: "#ch-main" });
-  const designRoom = page.getByRole("option", { name: "#ch-design" });
+  const research = page.locator("#bots-list").getByRole("button", { name: /^Research Bot/ });
+  const reviewer = page.locator("#bots-list").getByRole("button", { name: /^Reviewer Bot/ });
+  const mainRoom = page.locator("#channels-list").getByRole("button", { name: "#ch-main" });
+  const designRoom = page.locator("#channels-list").getByRole("button", { name: "#ch-design" });
   const send = page.locator("#btn-send");
   const composer = page.locator("#composer-input");
   const liveBanner = page.locator("#live-stream-banner");
@@ -9182,7 +9879,7 @@ async function main() {
   await reviewer.click();
   await research.click();
   expect(await composer.inputValue() === "", "A4 #2: a failed draft must only be restored once");
-  await page.getByRole("option", { name: /Architect Bot/ }).click();
+  await page.locator("#bots-list").getByRole("button", { name: /^Architect Bot/ }).click();
 
   // Test routine fatigue badge, pause/enable toggle, resume, and delete (person-only)
   const fatigueVisible = await page.evaluate(() => Boolean(document.querySelector(".bots-routine-badge")));
@@ -9194,6 +9891,7 @@ async function main() {
   await page.click(".bots-routine-card .bots-routine-actions .bots-btn-danger");
   await page.waitForFunction(() => document.querySelectorAll("#routines-list > li").length === 0);
   // Stood up from the form, a routine runs with nobody watching: the person's hand saves it (review item 5).
+  await page.click("#routine-create > summary");
   await page.fill("#routine-prompt", "Check the nightly build");
   await page.press("#routine-prompt", "Enter");
   await page.waitForFunction(() => document.querySelectorAll("#routines-list > li").length === 1);
@@ -9567,6 +10265,43 @@ async function main() {
       await resendNotice.isVisible(),
       "a stale handoff must explain that the draft changed and the result can be resent from Bots",
     );
+    const measureHandoffControls = (notes) => {
+      const notices = notes.map((note) => note.getBoundingClientRect());
+      const blocked = [".wt-more", "#wt-more", "#wt-create", "#wt-new-close", "#wt-spec"].filter((selector) => {
+        const control = document.querySelector(`#wt-new-scrim ${selector}`);
+        const r = control.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return !control.contains(hit) || notices.some((n) =>
+          n.left < r.right && n.right > r.left && n.top < r.bottom && n.bottom > r.top);
+      });
+      return { notices: notices.length, blocked };
+    };
+    const originalViewport = idePage.viewportSize();
+    try {
+      for (const [width, height] of [[1440, 900], [640, 480], [390, 844]]) {
+        await idePage.setViewportSize({ width, height });
+        const handoffControls = await idePage.locator(".toast:visible").evaluateAll(measureHandoffControls);
+        expect(
+          handoffControls.notices >= 2 && handoffControls.blocked.length === 0,
+          `${width}x${height}: both handoff notices must leave the worktree controls reachable: ${JSON.stringify(handoffControls)}`,
+        );
+      }
+    } finally {
+      await idePage.setViewportSize(originalViewport);
+    }
+
+    // A resend can have the same room title. Declining a competing request must keep the entire accepted spec.
+    const resentSpec = "## Goal\n초안 준비\n\n남은 것: 접근성 검사\n- 디자이너 · 실패\n- Studio Bot · 사람을 기다림\n\n## Acceptance Criteria\n- [ ] 시안 확인\n   첫 화면에서\n- [ ] 공개하기";
+    await idePage.evaluate(({ title, spec }) => {
+      const event = "bots:handoff-task";
+      for (const body of [spec, "## Goal\n다른 작업"]) {
+        for (const listener of window.__LISTENERS__[event]) listener({ event, payload: { title, spec: body } });
+      }
+    }, { title: firstResult, spec: resentSpec });
+    await idePage.click("#ask-yes");
+    await idePage.click("#ask-no");
+    await idePage.locator("#ask-scrim").waitFor({ state: "hidden", timeout: slow(1500) });
+    expect((await idePage.inputValue("#wt-spec")) === `${firstResult}\n${resentSpec}`, "a declined queued request must leave the full resent draft intact");
 
     // Stale confirmation when #wt-spec changes while askConfirm is open must be ignored
     await idePage.evaluate(() => {
@@ -9975,13 +10710,14 @@ async function main() {
   await page.keyboard.press("Escape");
   await page.click("#btn-bot-discard-close");
 
+  await page.click("#routine-create > summary");
   await page.fill("#routine-prompt", "Check the nightly build");
   await page.press("#routine-prompt", "Enter");
   await page.waitForFunction(() => document.querySelectorAll("#routines-list > li").length === 1);
   await page.click("#btn-edit-bot");
   await page.click("#btn-modal-delete-bot");
   await page.click("#btn-modal-confirm-delete-bot");
-  await page.getByRole("option", { name: /성능 리뷰어/ }).waitFor({ state: "hidden" });
+  await page.locator("#bots-list").getByRole("button", { name: /성능 리뷰어/ }).waitFor({ state: "hidden" });
   assert(await page.evaluate(() => window.__TEST_STATE__.bootstrap.routines.some(({ spec }) => spec.bot_id === "bot-1")), "the deleted bot's routine must still reference bot-1 in this fixture");
   await page.click("#btn-new-bot");
   await page.fill("#form-bot-name", "테스트 리뷰어");
@@ -9993,10 +10729,12 @@ async function main() {
   await checkStageB2MentionsAndRelay(page, baseUrl);
   await checkBotMarkdown(page, baseUrl);
   await checkAuditChat(page, baseUrl);
+  await checkConversationLayout(page, baseUrl);
   await checkAuditChrome(page, baseUrl);
   await checkStageB2QueueAndRoutines(page, baseUrl);
   await checkStageBDelta(page, baseUrl);
   await checkRoomNamesAndUnread(page, baseUrl);
+  await checkRoomActivity(page, baseUrl);
   await checkStopAndQuestions(page, baseUrl);
   await checkLinksAndFieldRefusals(page, baseUrl);
   await checkBubbles(page, baseUrl);
