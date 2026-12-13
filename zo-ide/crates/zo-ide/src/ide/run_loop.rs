@@ -5067,7 +5067,7 @@ mod tests {
 
         let policy = interactive_tty_policy();
 
-        // 1. TTY EOF beats queued IDE Steer and pre-staged IDE allow_always; Steer stays queued.
+        // EOF closes the turn to further model work, including an unread steer.
         {
             let (ide, mut ide_client, mut window) = open_live_events_channel().await;
             let _turn_id = ide.begin_turn();
@@ -5093,7 +5093,7 @@ mod tests {
             assert_not_waiting(&ide_client.respond_to_permission(prompt_id, "allow_always").await);
 
             assert_eq!(step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await, ObservedStep::IdeCommand);
-            assert_eq!(hooks.steered, vec!["keep-going".to_string()]);
+            assert!(hooks.steered.is_empty());
         }
 
         // 2. TurnDone and RenderBlock lead; Stop beats prior Steer and ready TTY `o`, isolating `o`.
@@ -5375,7 +5375,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plain_closing_pipe_keeps_ide_answer_before_ide_stop_and_input() {
+    async fn plain_closing_pipe_preserves_only_an_already_delivered_ide_answer() {
         use runtime::message_stream::PermissionDecision;
 
         let pipe_policy = pipe_prompt_policy();
@@ -5396,13 +5396,17 @@ mod tests {
         );
         let prompt_id = state.pending_id.expect("registered pipe prompt id");
         ide_client.respond_to_permission(prompt_id, "allow_once").await.expect("stage IDE");
-        send_ide_stop(&ide, &mut ide_client, IdeStopKind::CancelTurn).await;
-        input_tx.send(super::InputEvent::submit("n".to_string())).await.expect("stage pipe n");
-
         assert_eq!(
             step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, pipe_policy, &mut renderer, &mut hooks).await,
             ObservedStep::IdeAnswer
         );
+        send_ide_stop(&ide, &mut ide_client, IdeStopKind::CancelTurn).await;
+        input_tx.send(super::InputEvent::submit("n".to_string())).await.expect("stage pipe n");
+        assert_eq!(
+            step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, pipe_policy, &mut renderer, &mut hooks).await,
+            ObservedStep::IdeCommand
+        );
+        assert!(hooks.cancelled);
         assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
     }
 
