@@ -349,11 +349,11 @@ impl TurnLoopState {
 
     fn dismiss_pending(&mut self, retire: impl FnOnce(Option<u64>, ResolvedBy)) {
         self.pending_interactive_tty = false;
-        if let Some(prompt) = self.pending.take() {
-            prompt.dismiss();
-        }
         if let Some(prompt_id) = self.pending_id.take() {
             retire(Some(prompt_id), ResolvedBy::Dismissed);
+        }
+        if let Some(prompt) = self.pending.take() {
+            prompt.dismiss();
         }
     }
 }
@@ -1260,11 +1260,14 @@ trait TurnLoopHooks {
     fn publish_block(&mut self, block: &RenderBlock) -> Option<u64>;
     fn retire_prompt(&mut self, prompt_id: Option<u64>, by: ResolvedBy);
     fn steer(&mut self, text: String) -> bool;
+    fn steer_notice(&mut self, text: String) {
+        let _ = self.steer(text);
+    }
     fn cancel_turn(&mut self);
 }
 
 struct LiveTurnHooks<'a, 'channel> {
-    turn_scaffold: &'a TurnScaffold<'channel>,
+    turn_scaffold: &'a mut TurnScaffold<'channel>,
     reporter: Option<&'a HookReporter>,
     registry: &'a tools::AgentRegistry,
     session_id: &'a str,
@@ -1294,6 +1297,10 @@ impl TurnLoopHooks for LiveTurnHooks<'_, '_> {
 
     fn steer(&mut self, text: String) -> bool {
         self.turn_scaffold.steer(text)
+    }
+
+    fn steer_notice(&mut self, text: String) {
+        self.turn_scaffold.steer_notice(text);
     }
 
     fn cancel_turn(&mut self) {
@@ -1330,9 +1337,9 @@ where
             result = turn => TurnEvent::TurnDone(Box::new(result)),
             () = ctrl_c => TurnEvent::Interrupt,
             Some(block) = block_rx.recv() => TurnEvent::Block(block),
+            command = events::next_command(ide) => TurnEvent::IdeCommand(command),
             event = input_rx.recv() => TurnEvent::Input(event),
             Some(answer) = events::wait_answer(ide, waiting) => TurnEvent::IdeAnswer(answer),
-            command = events::next_command(ide) => TurnEvent::IdeCommand(command),
         }
     } else {
         tokio::select! {
@@ -1548,6 +1555,76 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
     None
 }
 
+fn handle_turn_cancel<H: TurnLoopHooks>(state: &mut TurnLoopState, hooks: &mut H) {
+    state.dismiss_pending(|id, by| hooks.retire_prompt(id, by));
+    hooks.cancel_turn();
+}
+
+fn handle_turn_ide_answer<W: Write, H: TurnLoopHooks>(
+    answer: &events::Answer,
+    state: &mut TurnLoopState,
+    policy: TurnPromptPolicy,
+    renderer: &mut Renderer<W>,
+    hooks: &mut H,
+) {
+    // IDE 모달이 먼저 답했다 — 패인의 프롬프트를 그 답으로 닫는다.
+    state.pending_interactive_tty = false;
+    if let Some(prompt) = state.pending.take() {
+        let prompt_id = state.pending_id.take();
+        if !policy.unattended && !state.input_open {
+            dismiss_closed_tty_prompt(prompt, prompt_id, renderer, |id, by| {
+                hooks.retire_prompt(id, by);
+            });
+        } else {
+            let resolved = events::resolve_pending(prompt, answer);
+            hooks.retire_prompt(
+                prompt_id,
+                if resolved {
+                    ResolvedBy::Ide
+                } else {
+                    ResolvedBy::Dismissed
+                },
+            );
+        }
+    }
+}
+
+fn handle_turn_ide_command<W: Write, H: TurnLoopHooks>(
+    command: Command,
+    state: &mut TurnLoopState,
+    renderer: &mut Renderer<W>,
+    hooks: &mut H,
+) {
+    match command {
+        // A `Close` is a stop here: the plain front-end is never a
+        // teammate pane (a teammate is interactive by construction),
+        // so the server refuses the method before it could arrive.
+        Command::CancelTurn { .. } | Command::Close { .. } => {
+            handle_turn_cancel(state, hooks);
+        }
+        // The window's notice goes into the running turn as a steer
+        // does, and is reclaimed back onto the channel if the turn ends
+        // before draining it (t-75726).
+        Command::Steer { text } => {
+            let _ = hooks.steer(text);
+        }
+        Command::Notice { text } => {
+            hooks.steer_notice(text);
+        }
+        // This front-end draws no run list to open (t-167212).
+        Command::OpenRun { .. } => {}
+        Command::ConversationAction { ticket, .. } => {
+            crate::ide::events::refuse_conversation_action(ticket);
+        }
+        Command::AccountSwitch { label } => {
+            note(
+                renderer,
+                &crate::status_format::account_switch_notice(&label),
+            );
+        }
+    }
+}
+
 /// 턴 하나: 권한 펌프·질문 채널을 렌더 채널에 물리고, 블록을 그리면서 stdin 도
 /// 계속 듣는다(파킹된 프롬프트의 답 / 스티어 / Ctrl-C 취소).
 #[allow(clippy::too_many_lines)] // 한 턴의 select! 상태기계 — 갈래마다 한 arm
@@ -1619,12 +1696,19 @@ async fn run_one_turn<W: Write>(
         {
             TurnEvent::TurnDone(result) => break *result,
             TurnEvent::Interrupt => {
-                state.dismiss_pending(events::retire_prompt);
-                turn_scaffold.cancel_turn();
+                let mut hooks = LiveTurnHooks {
+                    turn_scaffold: &mut turn_scaffold,
+                    reporter,
+                    registry: &registry,
+                    session_id: &session_id,
+                    tool_names: &mut tool_names,
+                    last_assistant: &mut last_assistant,
+                };
+                handle_turn_cancel(&mut state, &mut hooks);
             }
             TurnEvent::Block(block) => {
                 let mut hooks = LiveTurnHooks {
-                    turn_scaffold: &turn_scaffold,
+                    turn_scaffold: &mut turn_scaffold,
                     reporter,
                     registry: &registry,
                     session_id: &session_id,
@@ -1645,58 +1729,30 @@ async fn run_one_turn<W: Write>(
                 }
             }
             TurnEvent::IdeAnswer(answer) => {
-                // IDE 모달이 먼저 답했다 — 패인의 프롬프트를 그 답으로 닫는다.
-                state.pending_interactive_tty = false;
-                if let Some(prompt) = state.pending.take() {
-                    let prompt_id = state.pending_id.take();
-                    if !policy.unattended && !state.input_open {
-                        dismiss_closed_tty_prompt(
-                            prompt,
-                            prompt_id,
-                            renderer,
-                            events::retire_prompt,
-                        );
-                    } else {
-                        let resolved = events::resolve_pending(prompt, &answer);
-                        events::retire_prompt(
-                            prompt_id,
-                            if resolved { ResolvedBy::Ide } else { ResolvedBy::Dismissed },
-                        );
-                    }
-                }
+                let mut hooks = LiveTurnHooks {
+                    turn_scaffold: &mut turn_scaffold,
+                    reporter,
+                    registry: &registry,
+                    session_id: &session_id,
+                    tool_names: &mut tool_names,
+                    last_assistant: &mut last_assistant,
+                };
+                handle_turn_ide_answer(&answer, &mut state, policy, renderer, &mut hooks);
             }
-            TurnEvent::IdeCommand(command) => match command {
-                // A `Close` is a stop here: the plain front-end is never a
-                // teammate pane (a teammate is interactive by construction),
-                // so the server refuses the method before it could arrive.
-                Command::CancelTurn { .. } | Command::Close { .. } => {
-                    state.dismiss_pending(events::retire_prompt);
-                    turn_scaffold.cancel_turn();
-                }
-                // The window's notice goes into the running turn as a steer
-                // does, and is reclaimed back onto the channel if the turn ends
-                // before draining it (t-75726).
-                Command::Steer { text } => {
-                    let _ = turn_scaffold.steer(text);
-                }
-                Command::Notice { text } => {
-                    turn_scaffold.steer_notice(text);
-                }
-                // This front-end draws no run list to open (t-167212).
-                Command::OpenRun { .. } => {}
-                Command::ConversationAction { ticket, .. } => {
-                    crate::ide::events::refuse_conversation_action(ticket);
-                }
-                Command::AccountSwitch { label } => {
-                    note(
-                        renderer,
-                        &crate::status_format::account_switch_notice(&label),
-                    );
-                }
-            },
+            TurnEvent::IdeCommand(command) => {
+                let mut hooks = LiveTurnHooks {
+                    turn_scaffold: &mut turn_scaffold,
+                    reporter,
+                    registry: &registry,
+                    session_id: &session_id,
+                    tool_names: &mut tool_names,
+                    last_assistant: &mut last_assistant,
+                };
+                handle_turn_ide_command(command, &mut state, renderer, &mut hooks);
+            }
             TurnEvent::Input(event) => {
                 let mut hooks = LiveTurnHooks {
-                    turn_scaffold: &turn_scaffold,
+                    turn_scaffold: &mut turn_scaffold,
                     reporter,
                     registry: &registry,
                     session_id: &session_id,
@@ -2090,7 +2146,7 @@ mod tests {
 
     use super::{
         forward_subagent_frames, start_subagent_frame_relay, unlisted_command, SlashOutcome,
-        SubagentFrameSink, TurnLoopHooks, KEEP_LIST_HELP,
+        SubagentFrameSink, KEEP_LIST_HELP,
     };
     use crate::ide::events::SubagentsFrame;
     use crate::session::subagent_progress::{RosterSnapshot, SubagentProgress, SubagentProgressWatcher};
@@ -4111,8 +4167,7 @@ mod tests {
         .await
         {
             super::TurnEvent::Interrupt => {
-                state.dismiss_pending(|id, by| hooks.retire_prompt(id, by));
-                hooks.cancel_turn();
+                super::handle_turn_cancel(state, hooks);
                 ObservedStep::Interrupt
             }
             super::TurnEvent::Block(block) => {
@@ -4127,30 +4182,11 @@ mod tests {
                 ObservedStep::Input
             }
             super::TurnEvent::IdeAnswer(answer) => {
-                if let Some(prompt) = state.pending.take() {
-                    let resolved = super::events::resolve_pending(prompt, &answer);
-                    hooks.retire_prompt(
-                        state.pending_id.take(),
-                        if resolved {
-                            super::ResolvedBy::Ide
-                        } else {
-                            super::ResolvedBy::Dismissed
-                        },
-                    );
-                }
+                super::handle_turn_ide_answer(&answer, state, policy, renderer, hooks);
                 ObservedStep::IdeAnswer
             }
             super::TurnEvent::IdeCommand(command) => {
-                match command {
-                    super::Command::CancelTurn { .. } | super::Command::Close { .. } => {
-                        state.dismiss_pending(|id, by| hooks.retire_prompt(id, by));
-                        hooks.cancel_turn();
-                    }
-                    super::Command::Steer { text } => {
-                        let _ = hooks.steer(text);
-                    }
-                    _ => panic!("unexpected IDE command in live channel step: {command:?}"),
-                }
+                super::handle_turn_ide_command(command, state, renderer, hooks);
                 ObservedStep::IdeCommand
             }
             super::TurnEvent::TurnDone(_) => unreachable!("pending turn never resolves"),
