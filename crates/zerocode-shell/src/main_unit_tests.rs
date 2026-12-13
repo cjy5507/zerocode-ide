@@ -27243,6 +27243,7 @@ pub(crate) mod computer_desktop_wait {
     fn a_stop_during_a_wait_ends_it_at_once_and_says_who_stopped_it() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::sync_channel;
         use std::time::{Duration, Instant};
         use zerocode_core::computer_use::{
             COMPUTER_WAIT_FOR_POLL_MS, STOP_REASON_REQUEST, STOP_REASON_WINDOW,
@@ -27271,14 +27272,26 @@ pub(crate) mod computer_desktop_wait {
                     crate::computer_use::guard::stop_with(STOP_REASON_REQUEST, || true);
                 }
                 let chord = Arc::new(AtomicBool::new(false));
+                let (entered, started) = sync_channel(0);
+                let (confirmed, release) = sync_channel(0);
                 let asked = Instant::now();
                 let waiting = {
                     let (argv, chord) = (argv.clone(), Arc::clone(&chord));
                     std::thread::spawn(move || {
-                        let _helper = crate::computer_use::test_helper::stand(unsatisfying_helper(
-                            chord,
-                            Duration::ZERO,
-                        ));
+                        // Only the confirmed-agent case holds the first mock status:
+                        // the wait has begun, but cannot yet see the provisional stop.
+                        let mut first = (stop == "agent").then_some(entered);
+                        let mut helper = unsatisfying_helper(chord, Duration::ZERO);
+                        let _helper =
+                            crate::computer_use::test_helper::stand(move |method, params| {
+                                if method == "status"
+                                    && let Some(entered) = first.take()
+                                {
+                                    entered.send(()).unwrap();
+                                    release.recv().unwrap();
+                                }
+                                helper(method, params)
+                            });
                         let answer = answer_computer_command(&argv);
                         (answer, Instant::now())
                     })
@@ -27287,7 +27300,14 @@ pub(crate) mod computer_desktop_wait {
                 let woke_late = asked.elapsed().saturating_sub(STOP_COMES);
                 match stop {
                     "agent" => {
-                        answer_computer_command(&words(&["stop", "--json"]));
+                        started.recv().unwrap();
+                        // Test helpers are local to the thread asking for status.
+                        let _helper = crate::computer_use::test_helper::stand(|_, _| {
+                            Ok(serde_json::json!({ "stopped": false }))
+                        });
+                        let said = envelope(&answer_computer_command(&words(&["stop", "--json"])));
+                        assert_eq!(said["result"]["reason"], STOP_REASON_REQUEST, "{said}");
+                        assert_eq!(said["result"]["maybePersonsStop"], false, "{said}");
                     }
                     "chord" => chord.store(true, Ordering::SeqCst),
                     _ => {
@@ -27295,6 +27315,9 @@ pub(crate) mod computer_desktop_wait {
                     }
                 }
                 let stood = Instant::now();
+                if stop == "agent" {
+                    confirmed.send(()).unwrap();
+                }
                 let (answer, answered) = waiting.join().expect("the wait answers");
                 crate::computer_use::guard::lift();
                 let said = envelope(&answer);
@@ -27817,17 +27840,8 @@ pub(crate) mod computer_desktop_wait {
         );
     }
 
-    /// A wait asked while a stop stands is a look and answers — and says the
-    /// stop stands, who stopped it and who lifts it, so a caller does not
-    /// wait again for it (t-66760 b2): a plain wait, and a wait-for whose
-    /// words show.
-    #[test]
-    fn a_wait_asked_under_a_stop_says_the_stop_stands_and_who_lifts_it() {
-        use zerocode_core::computer_use::{STOP_REASON_REQUEST, STOP_REASON_WINDOW};
-        let _hand = ONE_HAND
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _helper = crate::computer_use::test_helper::stand(|method, _| {
+    fn satisfied_wait_for() -> (crate::computer_use::test_helper::Standing, Vec<String>) {
+        let helper = crate::computer_use::test_helper::stand(|method, _| {
             Ok(if method == "findElements" {
                 serde_json::json!({
                     "snapshotId": "fixture-snapshot-3",
@@ -27851,6 +27865,92 @@ pub(crate) mod computer_desktop_wait {
             "600",
             "--json",
         ]);
+        (helper, wait_for)
+    }
+
+    #[test]
+    fn a_wait_names_who_can_resume_before_and_after_the_helper_answers() {
+        use crate::computer_use::guard;
+        use std::sync::mpsc::sync_channel;
+        use zerocode_core::computer_use::{COMPUTER_CLI, STOP_REASON_HOTKEY, STOP_REASON_REQUEST};
+
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_helper, wait_for) = satisfied_wait_for();
+        let check = |by: &str, advice: &str| {
+            let before = guard::snapshot();
+            let said = envelope(&answer_computer_command(&wait_for));
+            let stopped = &said["result"]["stopped"];
+            assert_eq!(stopped["stoppedBy"], by, "{said}");
+            let message = stopped["message"].as_str().unwrap();
+            assert!(message.contains(advice), "{said}");
+            let resume = envelope(&answer_computer_command(&words(&["resume", "--json"])));
+            if by == "agent" {
+                assert_eq!(resume["result"]["resumed"], true, "{resume}");
+                assert_eq!(guard::snapshot(), (None, before.1 + 1));
+            } else {
+                assert_eq!(resume["error"]["code"], "stopped", "{resume}");
+                assert_eq!(resume["error"]["message"], message, "{resume}");
+                assert_eq!(guard::snapshot(), before);
+            }
+        };
+
+        guard::lift();
+        for (heard, hotkey) in [(true, false), (false, false), (true, true)] {
+            let (pending, hearing) = sync_channel(0);
+            let (answer, reply) = sync_channel(0);
+            let stopping = std::thread::spawn(move || {
+                guard::stop_hearing(
+                    STOP_REASON_REQUEST,
+                    || {
+                        pending.send(()).unwrap();
+                        reply.recv().unwrap()
+                    },
+                    || true,
+                )
+            });
+            hearing.recv().unwrap();
+            let (_, revision) = guard::snapshot();
+            let early = guard::observe_stop().unwrap();
+            check("person", "the person may have stopped it");
+            if hotkey {
+                assert!(guard::adopt(STOP_REASON_HOTKEY));
+                check("person", "the person stopped it");
+            }
+            answer.send(heard).unwrap();
+            let stop = stopping.join().unwrap();
+
+            // Formatting an earlier observation must not consult the later stop,
+            // even when confirmation cleared the mark without a new revision.
+            let (by, refusal) = early.refusal();
+            assert_eq!(by, "person");
+            assert!(refusal.message.contains("the person may have stopped it"));
+            assert_eq!(stop["revision"], revision + u64::from(hotkey));
+            assert_eq!(stop["maybePersonsStop"], !heard);
+            if hotkey {
+                assert_eq!(stop["reason"], STOP_REASON_HOTKEY);
+                check("person", "the person stopped it");
+            } else if heard {
+                check("agent", &format!("`{COMPUTER_CLI} resume` lifts it"));
+            } else {
+                check("person", "the person may have stopped it");
+            }
+            guard::lift();
+        }
+    }
+
+    /// A wait asked while a stop stands is a look and answers — and says the
+    /// stop stands, who stopped it and who lifts it, so a caller does not
+    /// wait again for it (t-66760 b2): a plain wait, and a wait-for whose
+    /// words show.
+    #[test]
+    fn a_wait_asked_under_a_stop_says_the_stop_stands_and_who_lifts_it() {
+        use zerocode_core::computer_use::{STOP_REASON_REQUEST, STOP_REASON_WINDOW};
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_helper, wait_for) = satisfied_wait_for();
         for (reason, by) in [
             (STOP_REASON_WINDOW, "person"),
             (STOP_REASON_REQUEST, "agent"),
