@@ -10224,6 +10224,7 @@ enum TurnPriorityEvent<T> {
     Terminated,
     TerminalEvent(Option<std::io::Result<Event>>),
     IdeCommand(Command),
+    NamedSteer(events::NamedSteer),
     IdeAnswer(events::Answer),
 }
 
@@ -10247,9 +10248,7 @@ where
 {
     let closing = state.is_closing(ui_exiting);
     let hard_closing = state.is_hard_closing();
-    // Dequeuing a named steer acknowledges delivery to this turn. Refuse it
-    // before dequeue when it would be discarded or run as a follow-up.
-    let unscoped = closing || state.steer_scope == SteerScope::Unscoped;
+    let accept_named = !closing && state.steer_scope == SteerScope::RunningTurn;
     tokio::select! {
         biased;
         result = turn => TurnPriorityEvent::TurnDone(Box::new(result)),
@@ -10258,8 +10257,10 @@ where
         // Keyboard input (`Esc`, steer typing) and IDE commands outrank
         // high-rate token deltas so rapid streaming never starves cancellation.
         event = events.next(), if !hard_closing => TurnPriorityEvent::TerminalEvent(event),
-        command = events::next_unscoped_command(ide), if unscoped => TurnPriorityEvent::IdeCommand(command),
-        command = events::next_command(ide), if !unscoped => TurnPriorityEvent::IdeCommand(command),
+        selected = events::next_turn_command(ide, accept_named) => match selected {
+            events::SelectedCommand::Ordinary(command) => TurnPriorityEvent::IdeCommand(command),
+            events::SelectedCommand::Named(steer) => TurnPriorityEvent::NamedSteer(steer),
+        },
         Some(answer) = events::wait_answer(ide, waiting), if !closing => TurnPriorityEvent::IdeAnswer(answer),
     }
 }
@@ -10353,9 +10354,12 @@ where
     let hard_closing = state.is_hard_closing();
     let closing = state.is_closing(ui.exit.is_some());
     let mut should_draw = false;
-    // A key or IDE answer may already have won selection before the hangup.
+    // Input may have won selection just before the terminal disconnected.
     let event = match event {
-        TurnPriorityEvent::TerminalEvent(Some(Ok(_))) | TurnPriorityEvent::IdeAnswer(_)
+        TurnPriorityEvent::TerminalEvent(Some(Ok(_)))
+        | TurnPriorityEvent::IdeAnswer(_)
+        | TurnPriorityEvent::IdeCommand(Command::Steer { .. })
+        | TurnPriorityEvent::NamedSteer(_)
             if !hard_closing && events.inner.input_lost() => TurnPriorityEvent::TerminalEvent(None),
         other => other,
     };
@@ -10404,6 +10408,11 @@ where
                 }
             }
         },
+        TurnPriorityEvent::NamedSteer(steer) => {
+            if !closing && state.steer_scope == SteerScope::RunningTurn && !ui.turn_prompt_guard.is_turn_cancelled() {
+                events::deliver_steer(ide, steer, |text| turn.on_steer(text));
+            }
+        }
         TurnPriorityEvent::IdeCommand(command) => {
             should_draw = apply_turn_ide_command(command, events, ui, turn, ide, state);
         }
@@ -17179,9 +17188,15 @@ mod tests {
             .expect("ordinary steer is ready")
         };
         if accepts_named {
-            assert!(matches!(next(), super::TurnPriorityEvent::IdeCommand(
-                super::Command::Steer { text }
-            ) if text == "only this turn"));
+            let super::TurnPriorityEvent::NamedSteer(steer) = next() else {
+                panic!("expected a turn-bound steer");
+            };
+            let mut delivered = None;
+            events::deliver_steer(ide, steer, |text| {
+                delivered = Some(text);
+                true
+            });
+            assert_eq!(delivered.as_deref(), Some("only this turn"));
         }
         assert!(matches!(next(), super::TurnPriorityEvent::IdeCommand(
             super::Command::Steer { text }

@@ -51,6 +51,7 @@ use tools::AgentRegistry;
 use crate::sinks::SerializableRenderBlock;
 
 pub use channel::auth::TOKEN_ENV;
+pub(crate) use channel::state::{NamedSteer, SelectedCommand};
 pub use channel::state::{
     AccountCard, ActivityCard, Answer, Command, HistoryEntry, PromptKind, StatusCard,
 };
@@ -879,6 +880,26 @@ pub async fn next_command(ide: Option<&EventsChannel>) -> Command {
     match ide {
         Some(channel) => channel.next_command().await,
         None => std::future::pending().await,
+    }
+}
+
+pub(crate) async fn next_turn_command(
+    ide: Option<&EventsChannel>,
+    accept_named: bool,
+) -> SelectedCommand {
+    match ide {
+        Some(channel) => channel.state.wait_selection(accept_named).await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(crate) fn deliver_steer(
+    ide: Option<&EventsChannel>,
+    steer: NamedSteer,
+    accept: impl FnOnce(String) -> bool,
+) {
+    if let Some(channel) = ide {
+        steer.deliver(&channel.state, accept);
     }
 }
 

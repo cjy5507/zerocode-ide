@@ -274,6 +274,40 @@ enum Delivery {
     Named(oneshot::Sender<()>),
 }
 
+pub(crate) enum SelectedCommand {
+    Ordinary(Command),
+    Named(NamedSteer),
+}
+
+/// Dropping a selection before the turn accepts it refuses the RPC.
+pub(crate) struct NamedSteer {
+    text: String,
+    turn_id: u64,
+    receipt: oneshot::Sender<()>,
+}
+
+impl NamedSteer {
+    pub(crate) fn deliver(self, state: &ChannelState, accept: impl FnOnce(String) -> bool) {
+        let turn = state.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        if *turn == Some(self.turn_id) && !self.receipt.is_closed() && accept(self.text) {
+            let _ = self.receipt.send(());
+        }
+    }
+}
+
+impl SelectedCommand {
+    // For direct channel consumers the dequeue itself is the handoff.
+    fn receive(self) -> Option<Command> {
+        match self {
+            Self::Ordinary(command) => Some(command),
+            Self::Named(steer) => {
+                steer.receipt.send(()).ok()?;
+                Some(Command::Steer { text: steer.text })
+            }
+        }
+    }
+}
+
 impl QueuedCommand {
     fn new(command: Command, bound_turn: Option<u64>) -> Self {
         Self {
@@ -288,15 +322,22 @@ impl QueuedCommand {
             .is_some_and(|bound| current_turn != Some(bound))
     }
 
-    fn into_live(self, current_turn: Option<u64>) -> Option<Command> {
+    fn into_live(self, current_turn: Option<u64>) -> Option<SelectedCommand> {
         if self.is_stale(current_turn) {
             return None;
         }
         if let Delivery::Named(receipt) = self.delivery {
-            // A disconnected caller can already have retried elsewhere.
-            receipt.send(()).ok()?;
+            let Command::Steer { text } = self.command else { return None };
+            if receipt.is_closed() {
+                return None;
+            }
+            return Some(SelectedCommand::Named(NamedSteer {
+                text,
+                turn_id: self.bound_turn?,
+                receipt,
+            }));
         }
-        Some(self.command)
+        Some(SelectedCommand::Ordinary(self.command))
     }
 }
 
@@ -385,11 +426,11 @@ impl CommandQueue {
         self.stop_count = 0;
         std::mem::take(&mut self.items)
             .into_iter()
-            .filter_map(|queued| queued.into_live(current_turn))
+            .filter_map(|queued| queued.into_live(current_turn)?.receive())
             .collect()
     }
 
-    fn pop_live(&mut self, current_turn: Option<u64>, accept_named: bool) -> Option<Command> {
+    fn pop_live(&mut self, current_turn: Option<u64>, accept_named: bool) -> Option<SelectedCommand> {
         while let Some(queued) = self.pop_front() {
             // Dropping the receipt refuses this request without acknowledging
             // it or disturbing the order of notices and ordinary commands.
@@ -1205,7 +1246,7 @@ impl ChannelState {
             .take_live(current_turn)
     }
 
-    fn pop_command(&self, accept_named: bool) -> Option<Command> {
+    fn pop_command(&self, accept_named: bool) -> Option<SelectedCommand> {
         let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let current_turn = *turn;
         self.commands
@@ -1229,6 +1270,14 @@ impl ChannelState {
     }
 
     pub(crate) async fn wait_command_for_turn(&self, accept_named: bool) -> Command {
+        loop {
+            if let Some(command) = self.wait_selection(accept_named).await.receive() {
+                return command;
+            }
+        }
+    }
+
+    pub(crate) async fn wait_selection(&self, accept_named: bool) -> SelectedCommand {
         loop {
             // 기다림을 **먼저** 등록한다 — 확인과 대기 사이에 들어온 명령이
             // 알림을 놓치는 창을 없앤다.
@@ -1306,6 +1355,35 @@ impl ChannelState {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn d13_channel_selected_steer_stays_bound_to_its_turn_and_caller() {
+        use super::{ChannelState, SelectedCommand};
+        use tokio::sync::oneshot::{self, error::TryRecvError};
+
+        let state = ChannelState::new("test".into());
+        let first = state.begin_turn();
+        let (tx, mut rx) = oneshot::channel();
+        state.queue_steer(Some(first), "old".into(), Some(tx)).unwrap();
+        let SelectedCommand::Named(old) = state.wait_selection(true).await else {
+            panic!("expected a named steer");
+        };
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        state.end_turn();
+        let second = state.begin_turn();
+        assert_ne!(first, second);
+        old.deliver(&state, |_| panic!("steer escaped its turn"));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
+
+        let (tx, rx) = oneshot::channel();
+        state.queue_steer(Some(second), "abandoned".into(), Some(tx)).unwrap();
+        let SelectedCommand::Named(abandoned) = state.wait_selection(true).await else {
+            panic!("expected a named steer");
+        };
+        drop(rx);
+        abandoned.deliver(&state, |_| panic!("caller already left"));
+        assert!(state.take_commands().is_empty());
+    }
+
     #[test]
     fn d6_channel_disconnected_named_steer_skips_only_its_own_command() {
         use super::{ChannelState, Command};
@@ -1321,7 +1399,7 @@ mod tests {
             if batch {
                 assert_eq!(state.take_commands(), [expected]);
             } else {
-                assert_eq!(state.pop_command(true), Some(expected));
+                assert_eq!(state.pop_command(true).and_then(super::SelectedCommand::receive), Some(expected));
             }
             assert_eq!(live_rx.try_recv(), Ok(()));
             assert!(state.take_commands().is_empty());

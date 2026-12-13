@@ -1475,7 +1475,7 @@ enum TurnEvent<R> {
     Interrupt,
     Block(RenderBlock),
     IdeAnswer { answer: events::Answer, at_eof: bool },
-    IdeCommand(Command),
+    IdeCommand(events::SelectedCommand),
     Input(Option<InputEvent>),
 }
 
@@ -1493,13 +1493,7 @@ where
 {
     let input_open = state.input_open;
     let waiting = state.waiting();
-    let command = async {
-        if state.exit_after || state.is_cancelled() {
-            events::next_unscoped_command(ide).await
-        } else {
-            events::next_command(ide).await
-        }
-    };
+    let command = events::next_turn_command(ide, !state.exit_after && !state.is_cancelled());
     tokio::pin!(ctrl_c);
     let event = if input_open && state.pending.is_some() {
         tokio::select! {
@@ -1507,7 +1501,7 @@ where
             result = turn => TurnEvent::TurnDone(Box::new(result)),
             () = &mut ctrl_c => TurnEvent::Interrupt,
             Some(block) = block_rx.recv() => TurnEvent::Block(block),
-            command = events::next_stop_command(ide) => TurnEvent::IdeCommand(command),
+            command = events::next_stop_command(ide) => TurnEvent::IdeCommand(events::SelectedCommand::Ordinary(command)),
             event = input_rx.recv() => {
                 if !state.pending_interactive_tty && matches!(event, Some(InputEvent::Eof) | None) {
                     // EOF is not a veto, but a later command must not overtake it.
@@ -1525,7 +1519,7 @@ where
             biased;
             result = turn => TurnEvent::TurnDone(Box::new(result)),
             () = &mut ctrl_c => TurnEvent::Interrupt,
-            stop = events::next_stop_command(ide), if !input_open => TurnEvent::IdeCommand(stop),
+            stop = events::next_stop_command(ide), if !input_open => TurnEvent::IdeCommand(events::SelectedCommand::Ordinary(stop)),
             Some(block) = block_rx.recv() => TurnEvent::Block(block),
             Some(answer) = events::wait_answer(ide, waiting) => TurnEvent::IdeAnswer { answer, at_eof: false },
             next = command => TurnEvent::IdeCommand(next),
@@ -1828,12 +1822,22 @@ fn handle_turn_ide_answer<W: Write, H: TurnLoopHooks>(
 }
 
 fn handle_turn_ide_command<W: Write, H: TurnLoopHooks>(
-    command: Command,
+    selected: events::SelectedCommand,
+    ide: Option<&events::EventsChannel>,
     state: &mut TurnLoopState,
     queued: usize,
     renderer: &mut Renderer<W>,
     hooks: &mut H,
 ) {
+    let command = match selected {
+        events::SelectedCommand::Ordinary(command) => command,
+        events::SelectedCommand::Named(steer) => {
+            if !state.exit_after && !state.is_cancelled() {
+                events::deliver_steer(ide, steer, |text| hooks.steer(text));
+            }
+            return;
+        }
+    };
     match command {
         Command::Close { reason }
             if crate::teammate::close_reason_from(&reason).is_release() => {}
@@ -1985,6 +1989,7 @@ async fn run_one_turn<W: Write>(
                 handle_turn_ide_answer(&answer, &mut state, policy, renderer, &mut hooks);
             }
             TurnEvent::IdeCommand(command) => {
+                let ide = turn_scaffold.ide;
                 let mut hooks = LiveTurnHooks {
                     turn_scaffold: &mut turn_scaffold,
                     reporter,
@@ -1993,7 +1998,7 @@ async fn run_one_turn<W: Write>(
                     tool_names: &mut tool_names,
                     last_assistant: &mut last_assistant,
                 };
-                handle_turn_ide_command(command, &mut state, input_rx.len(), renderer, &mut hooks);
+                handle_turn_ide_command(command, ide, &mut state, input_rx.len(), renderer, &mut hooks);
             }
             TurnEvent::Input(event) => {
                 let mut hooks = LiveTurnHooks {
@@ -4479,7 +4484,7 @@ mod tests {
                 ObservedStep::IdeAnswer
             }
             super::TurnEvent::IdeCommand(command) => {
-                super::handle_turn_ide_command(command, state, input_rx.len(), renderer, hooks);
+                super::handle_turn_ide_command(command, Some(hooks.ide), state, input_rx.len(), renderer, hooks);
                 ObservedStep::IdeCommand
             }
             super::TurnEvent::TurnDone(_) => unreachable!("pending turn never resolves"),
