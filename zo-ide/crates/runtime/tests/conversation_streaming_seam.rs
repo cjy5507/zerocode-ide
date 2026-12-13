@@ -2494,8 +2494,21 @@ impl AsyncApiClient for ContinueOnceThenAbortApi {
                 ]);
             }
             if call == 3 {
+                let text = "interrupted during continuation recovery".to_string();
+                render_tx
+                    .send(RenderBlock::TextDelta {
+                        id: text_block_id,
+                        text: text.clone(),
+                        done: false,
+                    })
+                    .await
+                    .map_err(|_| RuntimeError::new("channel closed"))?;
                 self.abort.abort();
-                return Err(RuntimeError::new("aborted during continuation recovery"));
+                return Ok(vec![
+                    AssistantEvent::TextDelta(text),
+                    AssistantEvent::StopReason("end_turn".to_string()),
+                    AssistantEvent::MessageStop,
+                ]);
             }
             let text = "fresh turn answer".to_string();
             render_tx
