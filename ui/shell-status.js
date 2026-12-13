@@ -5898,7 +5898,8 @@ function syncWatchedFiles() {
 }
 
 function setActiveTab(id) {
-  const changed = activeTabId !== id && activeTabByWorktree.get(activeWorktreePath) !== id;
+  const previous = activeTabByWorktree.get(activeWorktreePath);
+  const changed = activeTabId !== id && previous !== id;
   activeTabId = id;
   const owner = tabs.find((tab) => tab.id === id);
   // A restore is not a pick. Nor is the fallback tab selected when this
@@ -5934,8 +5935,17 @@ function setActiveTab(id) {
     if (owner.pane !== undefined) pushRecentTab(owner.pane, owner.id);
     // Opening, closing and moving a tab already flush the whole layout.
     // Share the draft deadline so those operations still write only once.
-    if (changed && owner.worktree === activeWorktreePath && storedInStage(owner)) {
-      persistStageLayouts({ deferred: true });
+    if (changed && owner.worktree === activeWorktreePath) {
+      const visit = pendingPaneVisits.get(owner.worktree);
+      if (visit) visit.panePick = null;
+      if (storedInStage(owner)) persistStageLayouts({ deferred: true });
+      // Closing the previous tab clears its selection before choosing a fallback.
+      // Only a new pick of a terminal already awaiting a save can ask again.
+      else if (previous && !backendEventNow && !restoringStage && !restoringPanes && !stageRestoreRoad &&
+          owner.storedId == null && visit?.save?.has(owner)) {
+        if (visit.retry) visit.retry();
+        else visit.panePick = owner;
+      }
     }
     // A terminal the person brought forward is a place ⌘J can go back to.
     if (owner.kind === "term") rememberRecentPlace({ kind: "pane", id: owner.id, label: tabLabel(owner) });
@@ -6056,7 +6066,7 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
     // while the documents are still waiting for a successful read.
     panesReady: pending?.panesReady ?? false,
     stageReady: Boolean(retry && pending.stageReady),
-    save: pending?.save ?? false,
+    save: pending?.save ?? null,
     stageSave: pendingStageLayouts.has(worktree) || (pending?.stageSave && (retry || owned.length > 0)),
     seen: retry ? pending.seen : new Set(),
     edited: retry ? pending.edited : new Set(),
@@ -6099,7 +6109,7 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
     if (!current()) return;
     visit.panesReady = true;
     if (visit.save) {
-      visit.save = false;
+      visit.save = null;
       persistPaneLayouts(worktree);
     }
   }
@@ -6118,6 +6128,10 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
       visit.retrying = true;
       void restoreActiveWorktreeTab({ firstTerminal }).catch(showError);
     };
+    // The save survives a retry, the pick does not. A successful read already
+    // merged the selected terminal, even if the document read failed.
+    const pick = visit.panePick;
+    if (!stored && pick && currentTab() === pick && pick.storedId == null && visit.save?.has(pick)) visit.retry();
     return;
   }
   pendingPaneVisits.delete(worktree);

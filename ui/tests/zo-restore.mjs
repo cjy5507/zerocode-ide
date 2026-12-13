@@ -274,7 +274,10 @@ async function testInterruptedVisit(browser, origin, ok) {
   const splitCases = ["during stage", "during file", "during panes", "newer edit", "stage leave", "stage retry", "stage return early",
     "unreadable draft", "empty draft", "early draft", "transient stage", "repeated stage",
     "persistent stage", "persistent stage and panes"];
-  for (const when of ["after read", "during read", ...splitCases, "pane-down", "pane-once", "pane-later", "leave", "return early", "empty"]) {
+  const panePicks = ["pane-direct", "pane-during", "pane-after", "pane-success", "pane-refused", "pane-none",
+    "pane-newer", "pane-close", "pane-leave", "pane-named", "pane-auto", "pane-remote", "pane-ledger", "pane-background"];
+  for (const when of ["after read", "during read", ...splitCases, "pane-down", "pane-once", "pane-later",
+    ...panePicks, "leave", "return early", "empty"]) {
     const { page, faults } = await openWindowTestPage(browser, origin);
     try {
       const split = splitCases.includes(when);
@@ -362,6 +365,7 @@ async function testInterruptedVisit(browser, origin, ok) {
           test.reads++;
           if (when === "persistent stage and panes") throw new Error("panes unavailable");
           const snapshot = structuredClone(test.file);
+          if (test.pause) await test.pause();
           if (test.panes && test.reads === 1) await new Promise((resolve) => test.paneRead(resolve));
           if (!test.release) await hold();
           if (paneFailure && !test.readable) throw new Error("panes unavailable");
@@ -372,7 +376,8 @@ async function testInterruptedVisit(browser, origin, ok) {
         answer.save_pane_layouts = ({ worktree, layouts }) => {
           if (worktree !== B) return [];
           if (paneFailure && !test.readable) test.early = true;
-          test.file = structuredClone(layouts).map((one) => ({ ...one, id: one.id ?? 3 }));
+          test.file = structuredClone(layouts).map((one) => ({ ...one, id: one.id ?? test.newId ?? 3 }));
+          test.savedIds?.push(test.file.map((one) => one.id).sort());
           test.saves.push(test.file.map((one) => one.agents?.[0]?.id ?? one.terms?.[0]));
           return test.file.map((one) => one.id);
         };
@@ -405,6 +410,10 @@ async function testInterruptedVisit(browser, origin, ok) {
       }
       if (when.startsWith("persistent")) {
         await testUnavailableStage(browser, origin, page, faults, when, ok);
+        continue;
+      }
+      if (panePicks.includes(when)) {
+        await testPendingPanePick(browser, origin, page, faults, when, ok);
         continue;
       }
       if (when.startsWith("pane-")) {
@@ -716,6 +725,97 @@ async function reopenVisit(browser, origin, seen) {
   } finally { await fresh.page.close(); }
 }
 
+// Typing starts the read. Select the same unsaved terminal on either side of
+// its rejection, without another edit to trigger the missing save for us.
+async function testPendingPanePick(browser, origin, page, faults, when, ok) {
+  const id = await page.evaluate(async (when) => {
+    const test = __VISIT__;
+    test.release();
+    await test.visit;
+    test.newId = 83;
+    test.savedIds = [];
+    __ANSWER__.open_term_tab = () => 9500 + ++test.shells;
+    await openTermTab({ door: "terminal" });
+    await test.attempt;
+    await openFile(test.other);
+    await test.attempt;
+    const started = new Promise((ready) => {
+      test.pause = () => new Promise((resolve, reject) => {
+        delete test.pause;
+        test.finish = () => when === "pane-success" ? resolve() : reject(new Error("panes unavailable"));
+        ready();
+      });
+    });
+    test.before = test.reads;
+    editorTyped(currentTab(), "typed now");
+    test.readable = when !== "pane-refused";
+    let tab = tabOfTerm(9501);
+    if (when === "pane-direct") setActiveTab(tab.id);
+    await started;
+    test.blocked = test.attempt;
+    if (when === "pane-named") tab.storedId = 83;
+    if (when === "pane-background") answeringBackendEvent("refresh", () => setActiveTab(tab.id));
+    if (when === "pane-auto") await openTermTab({ door: "terminal" });
+    if (when === "pane-remote" || when === "pane-ledger") {
+      const extra = when === "pane-remote" ? { remoteHost: "example.test" } : { ledgerManaged: true };
+      tab = mountTermTab(9502, extra, { focus: false, placement: "tab" });
+    }
+    if (when === "pane-after") {
+      test.finish();
+      await test.blocked;
+      test.early ||= test.saves.length > 0;
+    }
+    return tab.id;
+  }, when);
+  if (!["pane-direct", "pane-none", "pane-auto", "pane-background"].includes(when)) {
+    await page.locator(`.tab[data-tab="${id}"]`).click();
+  }
+  await page.evaluate(async (when) => {
+    const test = __VISIT__;
+    if (when === "pane-newer") setActiveTab(tabs.find((tab) => tab.path === test.other).id);
+    if (when === "pane-close") dropTab(tabOfTerm(9501).id, { closed: true });
+    if (when === "pane-leave") {
+      for (const doc of tabs.filter(isDirty)) dropTab(doc.id, { closed: true });
+      await activateWorktree(test.A);
+    }
+    test.chosen = activeTabId;
+    if (when !== "pane-after") {
+      test.early ||= test.reads !== test.before + 1 || test.saves.length > 0;
+      test.finish();
+      await test.blocked;
+    }
+    await test.attempt;
+    await paneSaveSettled(test.B);
+  }, when);
+  await page.waitForFunction(() => !stageLayoutTimers.has(__VISIT__.B) && !savingStageLayouts);
+  const selected = ["pane-direct", "pane-during", "pane-after", "pane-success", "pane-refused"].includes(when);
+  if (selected) await page.keyboard.press("ArrowDown");
+  const seen = await page.evaluate(() => {
+    const { B, stage, file, path, other, draft, stageReads, reads, before, early, keys, saves, resumes, shells, records,
+      savedIds, chosen } = __VISIT__;
+    return { B, stage, file, path, other, draft, stageReads, reads, before, early, keys, saves, resumes, shells, savedIds,
+      kept: activeTabId === chosen, active: activeWorktreePath, closed: !tabOfTerm(9501),
+      owns: keyboardTarget()?.term === 9501 && document.activeElement === keySink,
+      complete: saves.length > 0 && saves.every((save) => save.length === 3 && save.includes(9501) &&
+        records.every((record) => save.includes(record.agents[0].id))) };
+  });
+  const saved = selected && when !== "pane-refused";
+  const retried = selected && when !== "pane-success";
+  ok(`${when}: only a current pick retries a refused pane read once, without taking the keyboard`,
+    !seen.early && seen.before === 3 && seen.reads === seen.before + (retried ? 2 : 1) &&
+      seen.stageReads === 1 && seen.shells === (when === "pane-auto" ? 2 : 1) && !seen.resumes.length && !faults.length &&
+      seen.kept && (seen.active === seen.B) === (when !== "pane-leave") && seen.closed === (when === "pane-close") &&
+      (!selected || seen.owns && isDeepStrictEqual(seen.keys, [[9501, "ArrowDown"]])) &&
+      (saved ? seen.complete && seen.savedIds.every((ids) => isDeepStrictEqual(ids, [41, 42, 83])) &&
+        seen.file.find((tab) => tab.focused)?.id === 83 : !seen.saves.length), JSON.stringify({ seen, faults }));
+  if (!saved) return;
+  const back = await reopenVisit(browser, origin, seen);
+  ok(`${when}: the next window selects the new terminal with both drafts and both stored conversations in order`,
+    back.draft && back.note && back.shells === 1 && back.selected === 83 && back.resumes.length === 2 &&
+      new Set(back.resumes).size === 2 && isDeepStrictEqual(back.groups, [[41, seen.path, 42, 83, seen.other]]) &&
+      !back.faults.length, JSON.stringify(back));
+}
+
 async function testUnavailablePanes(browser, origin, page, faults, when, ok) {
   await page.evaluate(async (when) => {
     const test = __VISIT__;
@@ -731,7 +831,10 @@ async function testUnavailablePanes(browser, origin, page, faults, when, ok) {
     test.before = test.reads;
     test.readable = when !== "pane-down";
     editorTyped(currentTab(), "typed now");
+    test.afterEdit = test.reads;
+    const edit = test.attempt;
     setActiveTab(tabOfTerm(9931).id);
+    await edit;
     await test.attempt;
     await paneSaveSettled(test.B);
   }, when);
@@ -740,6 +843,7 @@ async function testUnavailablePanes(browser, origin, page, faults, when, ok) {
   const seen = await page.evaluate(() => {
     const { B, stage, file, path, other, draft, stageReads, reads, first, before, early, keys, saves, stageWrites, resumes, shells, records } = __VISIT__;
     return { B, stage, file, path, other, draft, stageReads, reads, first, before, early, keys, saves, stageWrites, resumes, shells,
+      afterEdit: __VISIT__.afterEdit,
       safe: stageWrites.length > 0 && stageWrites.every((layout) => {
         const group = layout?.groups[0];
         return group?.tabs[0]?.path === path && group.tabs[0].draft === draft &&
@@ -753,7 +857,8 @@ async function testUnavailablePanes(browser, origin, page, faults, when, ok) {
   const once = when === "pane-once";
   ok(`${when}: document saves preserve both terminal positions and only a complete terminal read allows a replacement`,
     seen.safe && !seen.early && seen.stageReads === 1 && seen.first === 1 && seen.before === (once ? 2 : 3) &&
-      seen.reads === (once ? 2 : 4) && (down ? !seen.saves.length : seen.complete) && seen.shells === 1 &&
+      (down ? seen.afterEdit === 4 && seen.reads === 5 : seen.reads === (once ? 2 : 4)) &&
+      (down ? !seen.saves.length : seen.complete) && seen.shells === 1 &&
       !seen.resumes.length && seen.owns && isDeepStrictEqual(seen.keys, [[9931, "ArrowDown"]]) && !faults.length,
     JSON.stringify({ seen, faults }));
   const back = await reopenVisit(browser, origin, seen);

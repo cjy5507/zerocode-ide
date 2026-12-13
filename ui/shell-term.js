@@ -7821,7 +7821,9 @@ function persistPaneLayouts(worktree) {
   if (!held.length && !worktreesWithSavedTabs.has(worktree)) return;
   const visit = pendingPaneVisits.get(worktree);
   if (visit) {
-    if (!visit.panesReady) visit.save = true;
+    // Remember eligibility, not a snapshot to write. A new tab's automatic
+    // focus precedes its first save, and excluded tabs never join this set.
+    if (!visit.panesReady) visit.save = new WeakSet(held);
     visit.retry?.();
     if (!visit.panesReady) return;
   }
