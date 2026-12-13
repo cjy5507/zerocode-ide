@@ -6022,17 +6022,19 @@ function settleVisitStage(worktree) {
 }
 
 async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
+  const worktree = activeWorktreePath;
+  const pending = pendingPaneVisits.get(worktree);
   // Tabs from THIS worktree may have left while another one was on stage —
   // their groups could not fold then, because folding reads the visible
-  // tree. Now that this tree is the visible one, fold what emptied.
-  for (const group of stageGroups()) collapseStageGroup(group);
-  const worktree = activeWorktreePath;
+  // tree. On a retry an empty group can still be waiting for its terminals.
+  if (!pending?.retrying) {
+    for (const group of stageGroups()) collapseStageGroup(group);
+  }
   const remembered = activeTabByWorktree.get(activeWorktreePath);
   const owned = tabs.filter((tab) => tab.worktree === activeWorktreePath);
   const target = livingAgentTabOf(worktree) ?? owned.find((tab) => tab.id === remembered) ?? owned[owned.length - 1];
   // A return may overtake the first visit's read. Only the newest visit can
   // install that set; the older snapshot may even contain a since-closed tab.
-  const pending = pendingPaneVisits.get(worktree);
   if (pending) restoredWorkspaces.delete(worktree);
   if (target && restoredWorkspaces.has(worktree)) {
     setActiveTab(target.id);
@@ -6050,6 +6052,10 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   // carry those edits and closes into another read of the same snapshot.
   const retry = pending?.retrying;
   const visit = {
+    // Terminals survive a switch. Once merged, even a close is authoritative
+    // while the documents are still waiting for a successful read.
+    panesReady: pending?.panesReady ?? false,
+    stageReady: Boolean(retry && pending.stageReady),
     save: pending?.save ?? false,
     stageSave: pendingStageLayouts.has(worktree) || (pending?.stageSave && (retry || owned.length > 0)),
     seen: retry ? pending.seen : new Set(),
@@ -6071,44 +6077,54 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   // What this worktree looked like when it was last looked at, before the
   // plain first terminal: the documents in their groups under their tree,
   // then the terminal tabs with fresh shells in them.
-  const docsRestored = await restoreStageLayout(activeWorktreePath);
-  markBootPhase("stage_restored");
-  if (pendingPaneVisits.get(worktree) !== visit) return;
-  // Neither file can replace the whole set on a failed or abandoned read.
-  // A failed read can try again on the next change here. The new visit
-  // replaces this one before its first await, so both writers share one read.
-  if (docsRestored === null || worktree !== activeWorktreePath) {
-    restoredWorkspaces.delete(worktree);
-    if (worktree === activeWorktreePath) {
-      visit.retry = () => {
-        if (worktree !== activeWorktreePath) return;
-        visit.retrying = true;
-        void restoreActiveWorktreeTab({ firstTerminal }).catch(showError);
-      };
-    }
-    return;
-  }
-  const selected = activeTabId;
-  const finishInterrupted = async (records) => {
-    await restoreWorktreeLayouts(worktree, records, { inactive: true, road: "stage" });
-    if (pendingPaneVisits.get(worktree) !== visit) return;
-    pendingPaneVisits.delete(worktree);
-    if (visit.save) persistPaneLayouts(worktree);
-    if (visit.stageSave) persistStageLayouts({ worktree });
-  };
-  const visitInterrupted = () => {
-    if (pendingPaneVisits.get(worktree) !== visit) return true;
-    if (!stored || worktree !== activeWorktreePath) {
-      restoredWorkspaces.delete(worktree);
-      return true;
-    }
-    if (visit.preserveFocus || navigation !== latestNavigation || selected !== activeTabId || visit.save || visit.stageSave) {
-      void finishInterrupted(stored).catch(showError);
-      return true;
-    }
-    pendingPaneVisits.delete(worktree);
+  const current = () => {
+    if (pendingPaneVisits.get(worktree) !== visit) return false;
+    if (worktree === activeWorktreePath) return true;
+    if (!visit.panesReady) restoredWorkspaces.delete(worktree);
     return false;
   };
+  const docsRestored = visit.stageReady || await restoreStageLayout(worktree);
+  if (!visit.stageReady) markBootPhase("stage_restored");
+  if (!current()) return;
+  const selected = activeTabId;
+  // A recovered stage has seats for the existing tabs, not a second set
+  // to open. A refused pane read, unlike an empty set, permits no save.
+  const stored = visit.panesReady ? [] : await storedPaneLayouts(worktree);
+  if (!current()) return;
+  if (!stored) restoredWorkspaces.delete(worktree);
+  const inactive = docsRestored === null || visit.stageReady || visit.panesReady || visit.preserveFocus ||
+    navigation !== latestNavigation || selected !== activeTabId || visit.save || visit.stageSave;
+  if (inactive && stored && (!visit.panesReady || docsRestored !== null)) {
+    await restoreWorktreeLayouts(worktree, stored, { inactive: true, road: "stage" });
+    if (!current()) return;
+    visit.panesReady = true;
+    if (visit.save) {
+      visit.save = false;
+      persistPaneLayouts(worktree);
+    }
+  }
+  if (docsRestored === null || !stored) {
+    if (docsRestored !== null && !visit.stageReady) {
+      visit.stageReady = true;
+      if (visit.stageSave) {
+        visit.stageSave = false;
+        persistStageLayouts({ worktree });
+      }
+    }
+    // Only the unread file stays blocked. Arm the retry after draining the
+    // other file's pending save, so the save itself cannot start a read.
+    visit.retry = () => {
+      if (!current()) return;
+      visit.retrying = true;
+      void restoreActiveWorktreeTab({ firstTerminal }).catch(showError);
+    };
+    return;
+  }
+  pendingPaneVisits.delete(worktree);
+  if (inactive) {
+    if (visit.stageSave) persistStageLayouts({ worktree });
+    return;
+  }
   // …except that a stored set of nothing but PLAIN SHELLS gives way to the
   // chosen default agent, which is what opening a workspace is supposed to
   // start (Orca's initial terminal is the default agent —
@@ -6120,8 +6136,6 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   // CONVERSATION is a thing somebody said and it always wins; a stored plain
   // shell is a shape, and a shape yields. With 자동 nothing is chosen to yield
   // to, and the stored shells come back exactly as before.
-  const stored = await storedPaneLayouts(activeWorktreePath);
-  if (visitInterrupted()) return;
   const yieldsToDefaultAgent =
     stored.length > 0 && !storedLayoutsHoldProgram(stored) && defaultAgentChosen();
   if (!yieldsToDefaultAgent) {

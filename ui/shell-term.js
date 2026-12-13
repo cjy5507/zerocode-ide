@@ -7775,8 +7775,8 @@ function tabLayoutRecord(tab) {
 /* Which save of each workspace's set is the latest, for its answer. */
 const paneSaveTurns = new Map();
 
-// A visit reads the documents before the terminals. Until both reads finish,
-// even a nonempty replacement (for example a new terminal) can lose tabs.
+// Each file replaces a whole set. Once a visit has merged one set, that
+// file can be saved while the other still needs a successful read.
 const pendingPaneVisits = new Map();
 // An empty save is meaningful only after a tab was restored or saved here.
 const worktreesWithSavedTabs = new Set();
@@ -7821,9 +7821,9 @@ function persistPaneLayouts(worktree) {
   if (!held.length && !worktreesWithSavedTabs.has(worktree)) return;
   const visit = pendingPaneVisits.get(worktree);
   if (visit) {
-    visit.save = true;
+    if (!visit.panesReady) visit.save = true;
     visit.retry?.();
-    return;
+    if (!visit.panesReady) return;
   }
   worktreesWithSavedTabs.add(worktree);
   const turn = (paneSaveTurns.get(worktree) ?? 0) + 1;
@@ -7845,7 +7845,13 @@ function persistPaneLayouts(worktree) {
           named = true;
         }
       });
-      if (named) persistStageLayouts({ worktree });
+      if (named) {
+        // An assigned ID changes the stage snapshot, but is not another
+        // user change that should retry a failed stage read.
+        const pending = pendingPaneVisits.get(worktree);
+        if (pending) pending.stageSave = true;
+        else persistStageLayouts({ worktree });
+      }
     })
     .catch(() => {})
     .finally(() => {
@@ -8094,7 +8100,7 @@ async function flushStageLayouts() {
   try {
     for (;;) {
       const next = [...pendingStageLayouts].find(([worktree]) =>
-        !stageLayoutTimers.has(worktree) && !pendingPaneVisits.has(worktree));
+        !stageLayoutTimers.has(worktree) && pendingPaneVisits.get(worktree)?.stageReady !== false);
       if (!next) break;
       const [worktree, layout] = next;
       pendingStageLayouts.delete(worktree);
@@ -8112,9 +8118,9 @@ async function flushStageLayouts() {
 function persistStageLayouts({ deferred = false, worktree = activeWorktreePath } = {}) {
   if (restoringStage || restoringPanes || !worktree) return;
   const visit = pendingPaneVisits.get(worktree);
-  if (visit) {
-    // This replaces the whole stage, even for a single keystroke or an ID
-    // assigned by a pane save. Rebuild it from the merged tabs at the end.
+  if (visit && !visit.stageReady) {
+    // Even a single keystroke replaces the whole stage. Rebuild it from
+    // the merged tabs at the end.
     visit.stageSave = true;
     for (const tab of tabs) {
       if (tab.worktree === worktree && storedInStage(tab)) visit.seen.add(tab.id);
@@ -8122,17 +8128,27 @@ function persistStageLayouts({ deferred = false, worktree = activeWorktreePath }
     visit.retry?.();
     return;
   }
+  visit?.retry?.();
   const inFront = worktree === activeWorktreePath;
   const tree = inFront ? stageTree() : stageTrees.get(worktree);
   if (!tree) return;
   const held = stageGroups(tree);
   const active = tabs.find((tab) => tab.id === activeTabByWorktree.get(worktree));
   const drafts = unrestoredDrafts.get(worktree);
+  const seats = visit?.stageReady ? storedTermSeats.get(worktree) : null;
   const groupsRecord = held.map((group) => {
     const owned = inFront ? paneTabs(group) : tabs.filter((tab) => tab.pane === group && tab.worktree === worktree);
-    const strip = owned.filter((tab) => storedInStage(tab) || (tab.kind === "term" && tab.storedId != null));
+    const strip = owned.filter((tab) => storedInStage(tab) ||
+      (tab.kind === "term" && tab.storedId != null && !seats?.has(tab.storedId)));
     for (const draft of drafts?.values() ?? []) {
       if (draft.pane === group) strip.splice(draftSeat(strip, draft), 0, draft);
+    }
+    // The stage knows where the unread terminals stood, but not what they
+    // ran. Count those places in the saved strip without creating live tabs.
+    if (seats) {
+      for (const [id, seat] of [...seats].sort((a, b) => a[1].at - b[1].at)) {
+        if (seat.pane === group) strip.splice(seat.at, 0, { kind: "term", storedId: id });
+      }
     }
     const docs = strip.filter(storedInStage);
     // The recency order, as indices into the tabs being written — only the
