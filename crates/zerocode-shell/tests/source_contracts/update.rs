@@ -563,6 +563,26 @@ fn closing_the_window_asks_the_one_census_first() {
 }
 
 #[test]
+fn windows_close_asks_about_the_localized_quit_action() {
+    let native = strip_rust_comments(include_str!("../../src/native_close.rs"));
+    let ask = block_after(&native, "#[cfg(windows)]\nfn ask(");
+    assert!(ask.contains("let (title, _, quit) = labels(locale);"));
+    let question = block_after(ask, "let question = match locale {");
+    for arm in [
+        r#""es" => format!("¿{quit}?"),"#,
+        r#""ja" => format!("{quit}しますか？"),"#,
+        r#""zh" => format!("{quit}吗？"),"#,
+        r#""en" => format!("{quit}?"),"#,
+        r#"_ => format!("{quit}하시겠습니까?"),"#,
+    ] {
+        assert!(question.contains(arm), "Windows close lost `{arm}`");
+    }
+    assert!(ask.contains(r#"let message = HSTRING::from(format!("{title}\n\n{question}"));"#));
+    let call = block_after(ask, "MessageBoxW(");
+    assert_eq!(call.split(',').nth(1).map(str::trim), Some("&message"));
+}
+
+#[test]
 fn native_close_defaults_to_cancel_and_accepts_only_the_quit_button() {
     let native = strip_rust_comments(include_str!("../../src/native_close.rs"));
     for needle in [
