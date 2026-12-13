@@ -311,6 +311,7 @@ struct TurnPromptPolicy {
 struct TurnLoopState {
     pending: Option<PendingPrompt>,
     pending_id: Option<u64>,
+    pending_interactive_tty: bool,
     exit_after: bool,
     input_open: bool,
 }
@@ -320,6 +321,7 @@ impl TurnLoopState {
         Self {
             pending: None,
             pending_id: None,
+            pending_interactive_tty: false,
             exit_after: false,
             input_open: true,
         }
@@ -333,6 +335,26 @@ impl TurnLoopState {
             };
             (id, kind)
         })
+    }
+
+    fn prioritize_tty_input(&self) -> bool {
+        self.input_open && self.pending.is_some() && self.pending_interactive_tty
+    }
+
+    fn clear_pending_if_settled(&mut self) {
+        if self.pending.is_none() {
+            self.pending_interactive_tty = false;
+        }
+    }
+
+    fn dismiss_pending(&mut self, retire: impl FnOnce(Option<u64>, ResolvedBy)) {
+        self.pending_interactive_tty = false;
+        if let Some(prompt) = self.pending.take() {
+            prompt.dismiss();
+        }
+        if let Some(prompt_id) = self.pending_id.take() {
+            retire(Some(prompt_id), ResolvedBy::Dismissed);
+        }
     }
 }
 
@@ -1302,14 +1324,26 @@ where
 {
     let input_open = state.input_open;
     let waiting = state.waiting();
-    tokio::select! {
-        biased;
-        result = turn => TurnEvent::TurnDone(Box::new(result)),
-        () = ctrl_c => TurnEvent::Interrupt,
-        Some(block) = block_rx.recv() => TurnEvent::Block(block),
-        Some(answer) = events::wait_answer(ide, waiting) => TurnEvent::IdeAnswer(answer),
-        command = events::next_command(ide) => TurnEvent::IdeCommand(command),
-        event = input_rx.recv(), if input_open => TurnEvent::Input(event),
+    if state.prioritize_tty_input() {
+        tokio::select! {
+            biased;
+            result = turn => TurnEvent::TurnDone(Box::new(result)),
+            () = ctrl_c => TurnEvent::Interrupt,
+            Some(block) = block_rx.recv() => TurnEvent::Block(block),
+            event = input_rx.recv() => TurnEvent::Input(event),
+            Some(answer) = events::wait_answer(ide, waiting) => TurnEvent::IdeAnswer(answer),
+            command = events::next_command(ide) => TurnEvent::IdeCommand(command),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            result = turn => TurnEvent::TurnDone(Box::new(result)),
+            () = ctrl_c => TurnEvent::Interrupt,
+            Some(block) = block_rx.recv() => TurnEvent::Block(block),
+            Some(answer) = events::wait_answer(ide, waiting) => TurnEvent::IdeAnswer(answer),
+            command = events::next_command(ide) => TurnEvent::IdeCommand(command),
+            event = input_rx.recv(), if input_open => TurnEvent::Input(event),
+        }
     }
 }
 
@@ -1413,6 +1447,7 @@ fn handle_turn_input_event<W: Write, H: TurnLoopHooks>(
                 state.exit_after = true;
                 state.input_open = false;
             }
+            state.clear_pending_if_settled();
         }
         Some(InputEvent::Eof) | None => {
             // stdin 이 끝났다고 답을 버리지 않는다 — 턴은 끝까지, 그 뒤 종료.
@@ -1432,6 +1467,7 @@ fn handle_turn_input_event<W: Write, H: TurnLoopHooks>(
                     |id, by| hooks.retire_prompt(id, by),
                 );
             }
+            state.clear_pending_if_settled();
         }
     }
 }
@@ -1508,6 +1544,7 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
         renderer,
         |id, by| hooks.retire_prompt(id, by),
     );
+    state.pending_interactive_tty = state.pending.is_some() && !policy.unattended;
     None
 }
 
@@ -1582,9 +1619,7 @@ async fn run_one_turn<W: Write>(
         {
             TurnEvent::TurnDone(result) => break *result,
             TurnEvent::Interrupt => {
-                if let Some(prompt) = state.pending.take() {
-                    prompt.dismiss();
-                }
+                state.dismiss_pending(events::retire_prompt);
                 turn_scaffold.cancel_turn();
             }
             TurnEvent::Block(block) => {
@@ -1611,12 +1646,23 @@ async fn run_one_turn<W: Write>(
             }
             TurnEvent::IdeAnswer(answer) => {
                 // IDE 모달이 먼저 답했다 — 패인의 프롬프트를 그 답으로 닫는다.
+                state.pending_interactive_tty = false;
                 if let Some(prompt) = state.pending.take() {
-                    let resolved = events::resolve_pending(prompt, &answer);
-                    events::retire_prompt(
-                        state.pending_id.take(),
-                        if resolved { ResolvedBy::Ide } else { ResolvedBy::Dismissed },
-                    );
+                    let prompt_id = state.pending_id.take();
+                    if !policy.unattended && !state.input_open {
+                        dismiss_closed_tty_prompt(
+                            prompt,
+                            prompt_id,
+                            renderer,
+                            events::retire_prompt,
+                        );
+                    } else {
+                        let resolved = events::resolve_pending(prompt, &answer);
+                        events::retire_prompt(
+                            prompt_id,
+                            if resolved { ResolvedBy::Ide } else { ResolvedBy::Dismissed },
+                        );
+                    }
                 }
             }
             TurnEvent::IdeCommand(command) => match command {
@@ -1624,9 +1670,7 @@ async fn run_one_turn<W: Write>(
                 // teammate pane (a teammate is interactive by construction),
                 // so the server refuses the method before it could arrive.
                 Command::CancelTurn { .. } | Command::Close { .. } => {
-                    if let Some(prompt) = state.pending.take() {
-                        prompt.dismiss();
-                    }
+                    state.dismiss_pending(events::retire_prompt);
                     turn_scaffold.cancel_turn();
                 }
                 // The window's notice goes into the running turn as a steer
@@ -1682,9 +1726,7 @@ async fn run_one_turn<W: Write>(
             prompt.dismiss();
         }
     });
-    if let Some(prompt) = state.pending.take() {
-        prompt.dismiss();
-    }
+    state.dismiss_pending(events::retire_prompt);
     renderer.finish_turn();
     if let Ok(summary) = &outcome {
         renderer.set_last_assistant_message(crate::automation::final_assistant_text(summary));

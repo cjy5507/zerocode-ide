@@ -197,8 +197,9 @@ impl<R: io::Read> LineSource for UnbufferedLineSource<'_, R> {
 enum OpenPasteOnEof {
     /// Non-TTY pipes and files keep flushing an unterminated paste on EOF.
     Flush,
-    /// Real TTYs discard an unterminated paste on EOF so closing the terminal
-    /// never submits unfinished paste text into an approval or question.
+    /// Real TTYs discard an unterminated paste or trailing fragment on EOF so
+    /// closing the terminal never submits unfinished input into an approval or
+    /// question.
     Discard,
 }
 
@@ -225,6 +226,10 @@ fn pump_lines(
                 return;
             }
             Ok(_) => {
+                if on_eof == OpenPasteOnEof::Discard && !raw.ends_with('\n') {
+                    let _ = tx.blocking_send(InputEvent::Eof);
+                    return;
+                }
                 let line = raw.strip_suffix('\n').unwrap_or(&raw).trim_end_matches('\r');
                 if let Some(submit) = paste.push_line(line) {
                     if is_exit_candidate(&submit) {
