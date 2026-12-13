@@ -16887,6 +16887,8 @@ mod tests {
         check_stopped_reply(b"\x1b[4;", b"1\r\r;1R");
     }
 
+    // Matches 1.1.211: digits and Enter inside an unfinished CSI are discarded
+    // through `;1R` without approving, and a fresh `2` after `;1R` denies.
     #[cfg(unix)]
     #[test]
     fn truncated_csi_cannot_turn_denial_into_enter_on_the_default() {
@@ -16942,6 +16944,8 @@ mod tests {
         check_stopped_reply(b"\x1b[49;", "1:3한u".as_bytes());
     }
 
+    // Matches 1.1.211: a digit inside an unfinished CSI is discarded through
+    // the sequence end; the Kitty release leaks no digits and a fresh `2` denies.
     #[cfg(unix)]
     #[test]
     fn fragment_fresh_denial_before_a_matching_release_is_not_lost() {
@@ -17020,11 +17024,7 @@ mod tests {
                         combined.push(b'\r');
                         dispatch_terminal(&mut ui, tty.read(&combined));
                     }
-                    if !expire {
-                        assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{prefix:?} {abort:?}");
-                        dispatch_terminal(&mut ui, tty.read(b"2"));
-                        assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny), "{prefix:?} {abort:?}");
-                    } else {
+                    if expire {
                         // Either the recovered `2` already denied, or default was cleared and fresh `2` denies.
                         let got = decision.try_recv();
                         assert!(matches!(got, Ok(PermissionDecision::Deny) | Err(TryRecvError::Empty)), "{got:?}");
@@ -17032,6 +17032,10 @@ mod tests {
                             dispatch_terminal(&mut ui, tty.read(b"2"));
                             assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
                         }
+                    } else {
+                        assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{prefix:?} {abort:?}");
+                        dispatch_terminal(&mut ui, tty.read(b"2"));
+                        assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny), "{prefix:?} {abort:?}");
                     }
                 }
             }
@@ -17072,6 +17076,54 @@ mod tests {
         assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
         dispatch_terminal(&mut ui, tty.read(b"2"));
         assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpaired_escape_header_before_escape_key_never_approves_prompt() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let keys: &[&[u8]] = &[
+            b"\x1b[1;2A",
+            b"\x1b[1~",
+            b"\x1b[15~",
+            b"\x1b[2~",
+            b"\x1b[200~a\r\x1b[201~",
+        ];
+        for entry in ["esc_expired_bracket", "esc_immediate_bracket", "csi_ctrl_c", "csi_alt_bracket", "csi_alt_o"] {
+            for &seq in keys {
+                let mut tty = crate::tui::input::TestTerminal::default();
+                match entry {
+                    "esc_expired_bracket" => {
+                        assert!(tty.read(b"\x1b").is_empty());
+                        let _ = tty.at_deadline(0);
+                        assert!(tty.read(b"[").is_empty());
+                    }
+                    "esc_immediate_bracket" => {
+                        assert!(tty.read(b"\x1b").is_empty());
+                        assert!(tty.read(b"[").is_empty());
+                    }
+                    "csi_ctrl_c" => {
+                        let _ = tty.read(b"\x1b[\x03");
+                    }
+                    "csi_alt_bracket" => {
+                        assert!(tty.read(b"\x1b[1\x1b[").is_empty());
+                    }
+                    "csi_alt_o" => {
+                        assert!(tty.read(b"\x1b[1\x1bO").is_empty());
+                    }
+                    _ => unreachable!(),
+                }
+                let mut ui = marks_turn();
+                let (block, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_hdr", "bash");
+                arrive(&mut ui, block);
+                dispatch_terminal(&mut ui, tty.read(seq));
+                assert_eq!(decision.try_recv(), Err(TryRecvError::Empty), "{entry} {seq:?}");
+                dispatch_terminal(&mut ui, tty.read(b"2"));
+                assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny), "{entry} {seq:?}");
+            }
+        }
     }
 
     #[cfg(unix)]

@@ -20,6 +20,18 @@ enum CsiStep {
     Complete(Option<Event>),
 }
 
+fn is_non_mouse_csi(pending: &[u8]) -> bool {
+    pending.starts_with(b"\x1b[") && !pending.starts_with(b"\x1b[M")
+}
+
+fn csi_complete(first: u8, prev: Option<u8>, byte: u8) -> bool {
+    match first {
+        b'<' => matches!(byte, b'm' | b'M'),
+        b'?' => matches!(byte, b'u' | b'c') || (byte == b'y' && prev == Some(b'$')),
+        _ => (0x40..=0x7e).contains(&byte),
+    }
+}
+
 #[derive(Default)]
 struct Paste {
     bytes: Vec<u8>,
@@ -79,7 +91,7 @@ pub(super) struct Decoder {
     // Only bytes after this boundary can belong to an interrupted new input.
     protected: Option<usize>,
     // Overlong CSI payloads drain until a CSI final byte instead of failing.
-    discard_csi: bool,
+    discard_csi: Option<u8>,
     // Marks the next published event ambiguous after an aborted colour prefix.
     mark_next_ambiguous: bool,
     expired_escape: bool,
@@ -116,7 +128,7 @@ impl Decoder {
 
     pub(super) fn at_boundary(&self) -> bool {
         self.paste.is_none()
-            && !self.discard_csi
+            && self.discard_csi.is_none()
             && (self.pending.is_empty() || (self.pending.starts_with(b"\x1b]") && self.deadline.is_none()))
     }
 
@@ -142,10 +154,7 @@ impl Decoder {
         if self.pending.strip_suffix(b"\x1b").is_some_and(complete_colour) {
             return None;
         }
-        if self.pending.starts_with(b"\x1b[")
-            && !self.pending.starts_with(b"\x1b[M")
-            && self.pending.ends_with(b"\x1b")
-        {
+        if is_non_mouse_csi(&self.pending) && self.pending.ends_with(b"\x1b") {
             // Emit a timed-out Esc while keeping the CSI prefix intact so any
             // late remainder (e.g. `;1R`) still discards cleanly.
             let emit = self.protected != Some(self.pending.len());
@@ -169,7 +178,7 @@ impl Decoder {
     fn reset(&mut self) {
         self.pending.clear();
         self.protected = None;
-        self.discard_csi = false;
+        self.discard_csi = None;
         self.deadline = None;
     }
 
@@ -230,7 +239,9 @@ impl Decoder {
         };
         if continues {
             if self.pending.len() >= MAX_SEQUENCE {
-                return Err(io::Error::other("unterminated terminal colour reply"));
+                self.reset();
+                self.mark_next_ambiguous = true;
+                return Ok(true);
             }
             self.pending.push(byte);
             Ok(true)
@@ -319,29 +330,8 @@ impl Decoder {
             if self.consume_payload(byte, publish)? {
                 continue;
             }
-            if self.discard_csi {
-                if byte == 3 {
-                    publish(InputEvent::fresh(Event::Key(raw_key('\x03', false))))?;
-                } else if (0x40..=0x7e).contains(&byte) {
-                    self.reset();
-                }
+            if self.handle_csi_control(byte, publish)? {
                 continue;
-            }
-            if self.pending.starts_with(b"\x1b[") && !self.pending.starts_with(b"\x1b[M") {
-                if byte == 3 {
-                    // Ctrl-C cannot belong to a CSI; emit immediately while
-                    // keeping the CSI intact so late remainders stay discarded.
-                    publish(InputEvent::fresh(Event::Key(raw_key('\x03', false))))?;
-                    continue;
-                }
-                if self.pending.ends_with(b"\x1b") && matches!(byte, b'[' | b']' | b'O') {
-                    // A new CSI/OSC/SS3 interrupted the unfinished CSI; restart
-                    // on ESC + introducer so `[` does not close the old CSI and
-                    // leak the new sequence's parameter digits as plain keys.
-                    self.reset();
-                    self.pending.extend_from_slice(&[0x1b, byte]);
-                    continue;
-                }
             }
             if std::mem::take(&mut self.expired_escape) && matches!(byte, b'[' | b']') {
                 self.pending.push(0x1b);
@@ -391,7 +381,6 @@ impl Decoder {
                 }
             };
             let stopped = self.protected.is_some();
-            let ambiguous = std::mem::take(&mut self.mark_next_ambiguous);
             self.reset();
             if let Some(prefix) = self.interrupted_colour.take() {
                 if self.paste.is_none() && matches!(&event, Some(Event::Key(_))) {
@@ -400,6 +389,7 @@ impl Decoder {
                 }
             }
             if let Some(event) = event.filter(|event| !stopped || !matches!(event, Event::Key(_))) {
+                let ambiguous = matches!(event, Event::Key(_)) && std::mem::take(&mut self.mark_next_ambiguous);
                 let item = if ambiguous { InputEvent::ambiguous(event) } else { InputEvent::fresh(event) };
                 publish(item)?;
             }
@@ -407,9 +397,7 @@ impl Decoder {
         if !more && self.paste.is_none() {
             self.deadline = match self.pending.as_slice() {
                 b"\x1b" | [0x1b, b']', .., 0x1b] => Some(Instant::now() + ESC_DELAY),
-                [0x1b, b'[', .., 0x1b] if !self.pending.starts_with(b"\x1b[M") => {
-                    Some(Instant::now() + ESC_DELAY)
-                }
+                [0x1b, b'[', .., 0x1b] if is_non_mouse_csi(&self.pending) => Some(Instant::now() + ESC_DELAY),
                 [0x1b, b']', ..] if self.protected != Some(self.pending.len()) => Some(Instant::now() + REPLY_GAP),
                 _ => None,
             };
@@ -417,16 +405,81 @@ impl Decoder {
         Ok(())
     }
 
-    // Match crossterm parse_csi: parameterised CSIs wait for a final byte
-    // (0x40..=0x7e) and discard on parse failure; unknown first bytes discard now.
+    fn handle_csi_control(
+        &mut self,
+        byte: u8,
+        publish: &mut impl FnMut(InputEvent) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        if byte == 3
+            && (self.discard_csi.is_some()
+                || is_non_mouse_csi(&self.pending)
+                || self.pending == b"\x1bO")
+        {
+            // Ctrl-C cannot belong to a CSI; emit immediately while keeping the
+            // CSI intact so late remainders stay discarded.
+            publish(InputEvent::fresh(Event::Key(raw_key('\x03', false))))?;
+            return Ok(true);
+        }
+        if let Some(first) = self.discard_csi {
+            if byte == 0x1b && !matches!(first, b'<' | b'?') {
+                self.pending.clear();
+                self.pending.push(0x1b);
+            } else if self.pending == b"\x1b" && matches!(byte, b'[' | b']' | b'O') {
+                self.reset();
+                self.pending.extend_from_slice(&[0x1b, byte]);
+            } else {
+                let prev = self.pending.last().copied();
+                self.pending.clear();
+                if csi_complete(first, prev, byte) {
+                    self.reset();
+                    if first == b'?' && byte == b'y' {
+                        self.mark_next_ambiguous = true;
+                    }
+                } else if first == b'?' && byte == b'$' {
+                    self.pending.push(b'$');
+                }
+            }
+            return Ok(true);
+        }
+        if byte == 0x1b && matches!(self.pending.as_slice(), b"\x1b[" | b"\x1b[[" | b"\x1bO") {
+            // Discard only the unpaired header and start fresh on the new ESC
+            // so a following multi-byte key (e.g. Shift+Up, Home, Paste) stays intact.
+            self.reset();
+            self.pending.push(0x1b);
+            return Ok(true);
+        }
+        if is_non_mouse_csi(&self.pending)
+            && self.pending.ends_with(b"\x1b")
+            && matches!(byte, b'[' | b']' | b'O')
+            && !matches!(self.pending.get(2), Some(b'<' | b'?'))
+        {
+            // A new CSI/OSC/SS3 interrupted an unfinished CSI; restart on ESC +
+            // introducer so `[` does not close the old CSI and leak digits.
+            self.reset();
+            self.pending.extend_from_slice(&[0x1b, byte]);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    // Match crossterm parse_csi: parameterised CSIs wait for a final byte and
+    // discard on parse failure; unknown first bytes after ESC [ discard now.
     fn decode_csi(&mut self, first: u8, byte: u8) -> CsiStep {
         if matches!(first, b'<' | b';' | b'?' | b'0'..=b'9') {
-            if !(0x40..=0x7e).contains(&byte) {
+            let prev = self.pending.get(self.pending.len().saturating_sub(2)).copied();
+            if !csi_complete(first, prev, byte) {
                 if self.pending.len() >= MAX_SEQUENCE {
                     self.pending.clear();
-                    self.discard_csi = true;
+                    self.discard_csi = Some(first);
                 }
                 return CsiStep::Pending;
+            }
+            if first == b'?' && byte == b'y' {
+                // DECRQM terminates on `y` instead of hanging like crossterm,
+                // while marking the next key ambiguous so a swallowed denial
+                // before `y\r` cannot confirm a default.
+                self.mark_next_ambiguous = true;
+                return CsiStep::Complete(None);
             }
             if self.pending == PASTE_START {
                 self.paste = Some(Paste::default());
@@ -548,6 +601,14 @@ fn csi(body: &[u8], last: u8, cursor_row: &mut Option<u16>) -> Option<Event> {
         Some("3") => KeyEventKind::Release,
         _ => return None,
     };
+    if mode.next().is_some()
+        || fields.next().is_some_and(|text| {
+            last != b'u' || text.is_empty() || text.split(':').any(|cp| cp.parse::<u32>().is_err())
+        })
+        || fields.next().is_some()
+    {
+        return None;
+    }
     let code = match last {
         b'~' => tilde(first.parse().ok()?)?,
         b'u' => encoded_key(first, &mut modifiers, &mut state)?,
@@ -933,6 +994,8 @@ mod tests {
         }
     }
 
+    // Matches 1.1.211: digits and Enter inside an unfinished CSI are discarded
+    // with no events while the sequence remains open.
     #[test]
     fn truncated_csi_enter_is_ambiguous_and_cannot_accept_a_default() {
         for tail in [b"2\r".as_slice(), b"3\r", b"\r", b"2\r\r;1R", b"3\r\r;1R"] {
@@ -980,6 +1043,93 @@ mod tests {
             InputEvent::fresh(Event::Key(KeyCode::Esc.into())),
             InputEvent::fresh(Event::Key(KeyCode::Char('2').into())),
         ]);
+    }
+
+    #[test]
+    fn unpaired_control_header_preserves_following_escape_keys_and_paste() {
+        let keys: &[(&str, &[u8], Event)] = &[
+            ("shift-up", b"\x1b[1;2A", Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT))),
+            ("home", b"\x1b[1~", Event::Key(KeyCode::Home.into())),
+            ("f5", b"\x1b[15~", Event::Key(KeyCode::F(5).into())),
+            ("insert", b"\x1b[2~", Event::Key(KeyCode::Insert.into())),
+            ("up", b"\x1b[A", Event::Key(KeyCode::Up.into())),
+            ("paste", b"\x1b[200~a\r\x1b[201~", Event::Paste("a\r".into())),
+        ];
+        for entry in ["esc_expired_bracket", "esc_immediate_bracket", "csi_ctrl_c", "csi_alt_bracket", "csi_alt_o", "overlong_csi"] {
+            for (kname, seq, expected) in keys {
+                let mut dec = Decoder::default();
+                let mut sink = |_: InputEvent| Ok(());
+                match entry {
+                    "esc_expired_bracket" => {
+                        dec.feed(b"\x1b", false, &mut sink).unwrap();
+                        let _ = dec.expire(dec.deadline().unwrap());
+                        dec.feed(b"[", false, &mut sink).unwrap();
+                    }
+                    "esc_immediate_bracket" => {
+                        dec.feed(b"\x1b", false, &mut sink).unwrap();
+                        dec.feed(b"[", false, &mut sink).unwrap();
+                    }
+                    "csi_ctrl_c" => {
+                        dec.feed(b"\x1b[\x03", false, &mut sink).unwrap();
+                    }
+                    "csi_alt_bracket" => {
+                        dec.feed(b"\x1b[1\x1b[", false, &mut sink).unwrap();
+                    }
+                    "csi_alt_o" => {
+                        dec.feed(b"\x1b[1\x1bO", false, &mut sink).unwrap();
+                    }
+                    "overlong_csi" => {
+                        dec.feed(b"\x1b[1", false, &mut sink).unwrap();
+                        dec.feed("한".repeat(100).as_bytes(), false, &mut sink).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                let mut events = Vec::new();
+                dec.feed(seq, false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+                assert_eq!(
+                    events,
+                    [InputEvent::fresh(expected.clone())],
+                    "{entry} + {kname}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn private_csi_decrqm_and_ambiguous_key_preservation() {
+        // DECRQM terminates on `y` instead of hanging, marking only the next key ambiguous.
+        let mut dec = Decoder::default();
+        let mut events = Vec::new();
+        dec.feed(b"\x1b[?2026;2$y\r2", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+        assert_eq!(events, [
+            InputEvent::ambiguous(Event::Key(KeyCode::Enter.into())),
+            InputEvent::fresh(Event::Key(KeyCode::Char('2').into())),
+        ]);
+
+        // Unfinished `?` / `<` CSIs ignore unrelated letters and discard DA/mouse remainders.
+        for seq in [b"\x1b[?6n2;22c".as_slice(), b"\x1b[<0;1n\r"] {
+            let mut dec = Decoder::default();
+            let mut events = Vec::new();
+            dec.feed(seq, false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+            assert!(events.is_empty(), "{seq:?} -> {events:?}");
+        }
+
+        // Ambiguous flag from an aborted colour prefix survives a non-key Paste event.
+        let mut dec = Decoder::default();
+        let mut events = Vec::new();
+        dec.feed(b"\x1b]11;2\x1b[200~hi\x1b[201~\r", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+        assert_eq!(events, [
+            InputEvent::fresh(Event::Paste("hi".into())),
+            InputEvent::ambiguous(Event::Key(KeyCode::Enter.into())),
+        ]);
+
+        // Overlong truncated colour reply discards without terminating the session.
+        let mut dec = Decoder::default();
+        let mut events = Vec::new();
+        let long = format!("\x1b]11;rgb:{}000", "0000/".repeat(49));
+        dec.feed(long.as_bytes(), false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+        dec.feed(b"\r", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+        assert_eq!(events, [InputEvent::ambiguous(Event::Key(KeyCode::Enter.into()))]);
     }
 
     #[test]
@@ -1162,7 +1312,7 @@ mod tests {
                 let Ok(body) = std::str::from_utf8(&buf[2..buf.len() - 1]) else {
                     return RefStep::Discard;
                 };
-                if matches!(*buf.last().unwrap(), b'R' | b'~' | b'u' | b'M')
+                if matches!(*buf.last().unwrap(), b'R' | b'~' | b'u' | b'M' | b'A'..=b'D' | b'H' | b'F')
                     && body.bytes().all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
                 {
                     RefStep::Done(None)
@@ -1250,7 +1400,10 @@ mod tests {
         }
         let inputs: &[&[u8]] = &[
             b"1", b"2", b"3", b"\r", b"1\r", b"2\r", b"3\r",
-            "한".as_bytes(), "1한".as_bytes(), b"\t", b"\x7f", b"\x01", b"\x1b",
+            "한".as_bytes(), "1한".as_bytes(), b"\t", b"\x7f", b"\x01", b"\x03", b";", b"\x1b",
+            b"n", b"2n", b"2n\r", b"y\r", b"a\r",
+            b"\x1b[1;2A", b"\x1b[1~", b"\x1b[15~", b"\x1b[2~", b"\x1b[200~a\r\x1b[201~",
+            b"\x1b[\x1b[1;2A", b"\x03\x1b[1;2A",
         ];
         for (prefix, rem) in &splits {
             for state in ["raw", "stop", "esc_expired"] {
@@ -1264,13 +1417,12 @@ mod tests {
                         }
                         for second_cr in [false, true] {
                             let mut chunks: Vec<&[u8]> = if state == "esc_expired" {
-                                vec![b"\x1b", &prefix[1..]]
+                                vec![b"\x1b", &prefix[1..], user]
                             } else {
-                                vec![prefix.as_slice()]
+                                vec![prefix.as_slice(), user]
                             };
-                            chunks.extend(user.chunks(1));
                             if use_rem {
-                                chunks.extend(rem.chunks(1));
+                                chunks.push(rem.as_slice());
                             }
                             if second_cr {
                                 chunks.push(b"\r");
