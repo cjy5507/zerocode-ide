@@ -40184,11 +40184,16 @@ mod tests {
             "the `artifacts` doc kind is not in DOC_VIEWS"
         );
         let reopening = block_after(&code, "async function reopenStageTab(tab) {");
+        let restoring = block_after(&code, "async function restoreStageLayout(worktree) {");
+        let placing = block_after(restoring, r#"if (tab.path || tab.kind === "artifacts") {"#);
+        let showing = block_after(&code, "function paintArtifactsStage(tab) {");
         assert!(
-            reopening.contains(
-                "if (tab.kind === \"artifacts\") return () => openArtifacts({ fresh: true });"
-            ),
-            "a restored artifacts tab must defer opening with a fresh catalog"
+            reopening.contains(r#"if (tab.kind === "artifacts") return ARTIFACTS_TAB;"#)
+                && placing.contains(r#"if (tab.kind === "artifacts") artifactAskedAt = 0;"#)
+                && placing.contains("openTab({ ...ready, pane: ids[at] }, { focus: false });")
+                && showing.contains("if (restoringStage) return;")
+                && showing.contains("if (artifactAskedAt === 0) void refreshArtifacts();"),
+            "a restored artifacts tab must wait for its first real showing to read a fresh catalog"
         );
     }
 

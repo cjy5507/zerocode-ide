@@ -8108,6 +8108,8 @@ function releaseArtifactsView(tab) {
 /* 무대가 이 탭을 드러낼 때 지나는 문. 카탈로그는 처음 열 때와 사이드바가 다시
  * 청할 때, 그리고 `artifacts:changed`가 울릴 때만 다시 묻는다. */
 function paintArtifactsStage(tab) {
+  // 배치 도중에는 아직 선택을 복원하지 않아 마지막에 넣은 탭이 잠시 보인다.
+  if (restoringStage) return;
   if (artifactAskedAt === 0) void refreshArtifacts();
   return paintArtifactsView(tab);
 }

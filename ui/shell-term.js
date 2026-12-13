@@ -8182,8 +8182,8 @@ function stageTabId(tab) {
   return `${tab.kind === "image" ? "file" : tab.kind}:${tab.path}`;
 }
 
-// Path viewers return their data. The other surfaces return a synchronous
-// opener so none of them can touch the stage during another viewer's read.
+// Path viewers and the gallery return tab data. Other surfaces return a
+// synchronous opener so none can touch the stage during another viewer's read.
 async function reopenStageTab(tab) {
   const opts = { prepareOnly: true, preview: tab.preview };
   if (tab.kind === "file") {
@@ -8205,7 +8205,7 @@ async function reopenStageTab(tab) {
   if (tab.kind === "vault") return () => openVault();
   if (tab.kind === "knowledge") return () => openKnowledgeGraph();
   if (tab.kind === "skills") return () => openSkillsView();
-  if (tab.kind === "artifacts") return () => openArtifacts({ fresh: true });
+  if (tab.kind === "artifacts") return ARTIFACTS_TAB;
   if (tab.kind === "jev") return () => openJevView();
   if (tab.kind === "inbox") return () => openInboxView();
   if (tab.kind === "tasks") return () => setTaskOpen(true);
@@ -8293,15 +8293,14 @@ async function restoreStageLayout(worktree) {
         const ready = prepared.get(id);
         const seen = visit?.seen.has(id);
         if (ready && !seen && (!held || (held.worktree !== worktree && !isDirty(held)))) {
-          if (tab.path) {
+          if (tab.path || tab.kind === "artifacts") {
             // A saved preview must not displace a newer preview.
-            if (tabs.some((one) => one.worktree === worktree && one.preview)) ready.preview = false;
+            if (tab.path && tabs.some((one) => one.worktree === worktree && one.preview)) ready.preview = false;
+            if (tab.kind === "artifacts") artifactAskedAt = 0;
             openTab({ ...ready, pane: ids[at] }, { focus: false });
           } else if (tab.kind === "changes") {
             ready({ pane: ids[at] }, { focus: false });
           } else if (preserveFocus) {
-            // Keep the fresh read for the first showing without taking focus.
-            if (tab.kind === "artifacts") artifactAskedAt = 0;
             openTab({ id, kind: tab.kind, pane: ids[at] }, { focus: false });
           } else {
             focusedPane = ids[at];
@@ -8359,6 +8358,10 @@ async function restoreStageLayout(worktree) {
   } finally {
     restoringStage = false;
   }
+  // The last stage paint also ran under the save guard. A split may show
+  // the gallery even when another group holds the keyboard.
+  const gallery = artifactsTab();
+  if (gallery && activeTabIn(gallery.pane) === gallery) paintArtifactsStage(gallery);
   // A document came back — a record of terminals' seats alone is not one: the
   // terminals themselves are the pane restore's to bring.
   return record.groups.some((group) => (group.tabs ?? []).length > 0);
