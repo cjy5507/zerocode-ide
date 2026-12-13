@@ -501,7 +501,7 @@ fn settle_or_park_prompt_with_retire<W: Write>(
     policy: TurnPromptPolicy,
     input_open: bool,
     renderer: &mut Renderer<W>,
-    retire: impl FnOnce(Option<u64>, ResolvedBy),
+    retire: impl FnOnce(Option<u64>, ResolvedBy) -> Option<PermissionDecision>,
 ) -> (Option<PendingPrompt>, Option<u64>) {
     if policy.unattended && (!input_open || prompt.only_a_person_may_answer()) {
         // Nobody will type an answer: decide now, note it,
@@ -509,12 +509,17 @@ fn settle_or_park_prompt_with_retire<W: Write>(
         // may answer is decided — refused — while the pipe is
         // still open too: a line a program writes into it is
         // no person's answer (t-105031).
-        retire(prompt_id, ResolvedBy::Pane);
+        if let Some(denial) = retire(prompt_id, ResolvedBy::Pane) {
+            let _ = events::resolve_pending(prompt, &events::Answer::Permission(denial));
+            return (None, None);
+        }
         (decide_unattended(prompt, policy.permission_mode, renderer), None)
     } else if input_open {
         (Some(prompt), prompt_id)
     } else {
-        dismiss_closed_tty_prompt(prompt, prompt_id, renderer, retire);
+        dismiss_closed_tty_prompt(prompt, prompt_id, renderer, |id, by| {
+            let _ = retire(id, by);
+        });
         (None, None)
     }
 }
@@ -538,7 +543,10 @@ fn settle_or_park_prompt<W: Write>(
         },
         input_open,
         renderer,
-        events::retire_prompt,
+        |id, by| {
+            events::retire_prompt(id, by);
+            None
+        },
     )
 }
 
@@ -1401,6 +1409,14 @@ trait TurnLoopHooks {
         self.retire_prompt(prompt_id, ResolvedBy::Pane);
         None
     }
+    fn retire_for_policy(&mut self, id: Option<u64>, by: ResolvedBy) -> Option<PermissionDecision> {
+        if by == ResolvedBy::Pane {
+            self.retire_pane_answer(id)
+        } else {
+            self.retire_prompt(id, by);
+            None
+        }
+    }
     fn steer(&mut self, text: String) -> bool;
     fn steer_notice(&mut self, text: String) {
         let _ = self.steer(text);
@@ -1665,14 +1681,10 @@ fn handle_turn_input_event<W: Write, H: TurnLoopHooks>(
             // A prompt already parked can no longer be answered by a
             // person; policy answers it so the turn does not hang.
             if let Some(prompt) = state.pending.take() {
-                let id = state.pending_id.take();
-                if !policy.unattended {
-                    dismiss_closed_tty_prompt(prompt, id, renderer, |id, by| hooks.retire_prompt(id, by));
-                } else if let Some(denial) = hooks.retire_pane_answer(id) {
-                    let _ = events::resolve_pending(prompt, &events::Answer::Permission(denial));
-                } else {
-                    state.pending = decide_unattended(prompt, policy.permission_mode, renderer);
-                }
+                (state.pending, state.pending_id) = settle_or_park_prompt_with_retire(
+                    prompt, state.pending_id.take(), policy, state.input_open, renderer,
+                    |id, by| hooks.retire_for_policy(id, by),
+                );
             }
             state.clear_pending_if_settled();
         }
@@ -1725,7 +1737,11 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
     hooks.observe_block(&block);
     let published = hooks.publish_block(&block);
     let prompt = renderer.push(block)?;
-    if state.cancel_state != TurnCancelState::Active && (is_permission || is_question) {
+    if state.cancel_state == TurnCancelState::Exiting && (is_permission || is_question) {
+        dismiss_closed_tty_prompt(prompt, published, renderer, |id, by| hooks.retire_prompt(id, by));
+        return None;
+    }
+    if state.is_cancelled() && (is_permission || is_question) {
         hooks.retire_prompt(published, ResolvedBy::Dismissed);
         prompt.dismiss();
         return None;
@@ -1733,7 +1749,7 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
     if policy.autonomous && (is_permission || is_question) {
         hooks.retire_prompt(published, ResolvedBy::Dismissed);
         prompt.dismiss();
-        hooks.cancel_turn();
+        handle_turn_cancel(state, 0, hooks);
         note(
             renderer,
             if is_permission {
@@ -1765,7 +1781,7 @@ fn handle_turn_block<W: Write, H: TurnLoopHooks>(
         policy,
         state.input_open,
         renderer,
-        |id, by| hooks.retire_prompt(id, by),
+        |id, by| hooks.retire_for_policy(id, by),
     );
     state.pending_interactive_tty = state.pending.is_some() && !policy.unattended;
     if state.pending.is_some() {
@@ -3897,8 +3913,7 @@ mod tests {
         assert_eq!(perm_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
         assert_eq!(hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
 
-        // When `/exit` arrives on a pipe before the prompt, two events close
-        // input first and settle the subsequent prompt via unattended policy.
+        // An explicit exit preceding a prompt is not unattended EOF.
         let (late_block_tx, mut late_block_rx) = mpsc::channel(4);
         let (early_input_tx, mut early_input_rx) = mpsc::channel(4);
         let (early_gate, mut early_continue_rx) = super::ContinueReading::pair();
@@ -3920,8 +3935,8 @@ mod tests {
         late_block_tx.send(prompt_to_block(late_perm)).await.expect("queue late permission");
         step_ready_block(&mut late_block_rx, &mut early_input_rx, &mut early_state, policy, &mut early_renderer, &mut early_hooks).await;
         assert!(early_state.pending.is_none());
-        assert_eq!(late_perm_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
-        assert_eq!(early_hooks.retired, vec![(1, super::ResolvedBy::Pane)]);
+        assert_eq!(late_perm_rx.try_recv(), Ok(PermissionDecision::Deny));
+        assert_eq!(early_hooks.retired, vec![(1, super::ResolvedBy::Dismissed)]);
     }
 
     #[tokio::test]
