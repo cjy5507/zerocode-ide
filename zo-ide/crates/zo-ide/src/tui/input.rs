@@ -1,4 +1,4 @@
-//! 터미널 입력 — crossterm `EventStream` 을 **자기 깨움에만** 묻는다.
+//! 터미널 입력 — Unix 판은 전용 리더가 읽고, `EventStream` 은 자기 깨움에만 묻는다.
 //!
 //! `EventStream::poll_next` 는 부를 때마다 crossterm 의 전역 입력 잠금을
 //! `try_lock_for(0)` 으로 잡아 본다. 그런데 키를 기다리는 동안 그 잠금은
@@ -197,6 +197,61 @@ where
 
 type DecodedEvents = Box<dyn Stream<Item = io::Result<Event>> + Send + Unpin>;
 
+const INBOX_CAPACITY: usize = 256;
+// Crossterm's Unix parser can produce one event per byte in a 1024-byte read.
+const DECODE_BATCH: usize = 1024;
+
+// With use-dev-tty, a zero-time poll skips the parser even when it contains
+// complete keys. Keep poll/read on one thread, never alongside EventStream.
+// Only the reader enters the parser; Stop observes the published FIFO under
+// the same lock. Idle waits and channel backpressure are outside that lock.
+#[cfg(unix)]
+async fn read_terminal(
+    terminal: Arc<OwnedFd>,
+    sender: &mpsc::Sender<io::Result<Event>>,
+    publication: &Mutex<Option<TerminalEvents<DecodedEvents>>>,
+) -> io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let input = AsyncFd::with_interest(terminal, Interest::READABLE)?;
+    let mut resize = signal(SignalKind::window_change())?;
+    let mut probe = true;
+    loop {
+        if !probe {
+            tokio::select! {
+                biased;
+                () = sender.closed() => return Ok(()),
+                ready = input.readable() => {
+                    let mut ready = ready?;
+                    if ready.ready().is_read_closed() {
+                        return Ok(());
+                    }
+                    ready.clear_ready();
+                }
+                _ = resize.recv() => {}
+            }
+        }
+        // A read may straddle two parser buffers. Use every free slot before
+        // waiting for the consumer; only a full inbox needs backpressure.
+        let available = sender.capacity().max(1);
+        let Ok(slots) = sender.reserve_many(available).await else { return Ok(()) };
+        let _guard = publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sender.is_closed() || super::tty::hung_up_on(input.get_ref().as_fd()) {
+            return Ok(());
+        }
+        probe = true;
+        for slot in slots {
+            // The positive budget lets use-dev-tty consult its parser; this
+            // is not a grace period applied to keys after Stop.
+            if !crossterm::event::poll(std::time::Duration::from_micros(200))? {
+                probe = false;
+                break;
+            }
+            slot.send(Ok(crossterm::event::read()?));
+        }
+    }
+}
+
 impl TerminalEvents<DecodedEvents> {
     // At Stop the decoder can already have a result while the task wake is
     // still in flight. Probe the stream without replacing the reader's waker
@@ -219,7 +274,7 @@ impl TerminalEvents<DecodedEvents> {
 pub(super) struct TerminalInbox {
     events: mpsc::Receiver<io::Result<Event>>,
     reader: tokio::task::JoinHandle<()>,
-    source: Arc<Mutex<TerminalEvents<DecodedEvents>>>,
+    source: Arc<Mutex<Option<TerminalEvents<DecodedEvents>>>>,
     prefix: VecDeque<io::Result<Event>>,
     #[cfg(unix)]
     terminal: Option<Arc<OwnedFd>>,
@@ -228,8 +283,50 @@ pub(super) struct TerminalInbox {
 }
 
 impl TerminalInbox {
+    #[cfg(not(unix))]
     pub(super) fn new() -> Self {
         Self::from_terminal(TerminalEvents::new())
+    }
+
+    #[cfg(unix)]
+    pub(super) fn new() -> Self {
+        Self::unix_terminal().unwrap_or_else(|error| {
+            Self::from_terminal(TerminalEvents::over(futures_util::stream::iter([Err(error)])))
+        })
+    }
+
+    #[cfg(unix)]
+    fn unix_terminal() -> io::Result<Self> {
+        use nix::sys::termios::{tcgetattr, tcsetattr, SetArg, SpecialCharacterIndices};
+
+        let terminal = Arc::new(io::stdin().as_fd().try_clone_to_owned()?);
+        // On a partial UTF-8 or paste sequence Crossterm reads again without
+        // polling first. Do not block Stop there or set O_NONBLOCK on a file
+        // description shared with stdout. disable_raw_mode restores both cc's.
+        let mut mode = tcgetattr(terminal.as_fd())?;
+        mode.control_chars[SpecialCharacterIndices::VMIN as usize] = 0;
+        mode.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+        tcsetattr(terminal.as_fd(), SetArg::TCSANOW, &mode)?;
+
+        let (sender, events) = mpsc::channel(INBOX_CAPACITY + DECODE_BATCH);
+        let source = Arc::new(Mutex::new(None));
+        let publication = Arc::clone(&source);
+        let fd = Arc::clone(&terminal);
+        let runtime = tokio::runtime::Handle::current();
+        let reader = tokio::task::spawn_blocking(move || {
+            if let Err(error) = runtime.block_on(read_terminal(fd, &sender, &publication)) {
+                let _ = sender.try_send(Err(error));
+            }
+        });
+        Ok(Self {
+            events,
+            reader,
+            source,
+            prefix: VecDeque::new(),
+            terminal: Some(terminal),
+            #[cfg(test)]
+            before_publication_check: None,
+        })
     }
 
     #[cfg(test)]
@@ -249,15 +346,15 @@ impl TerminalInbox {
             _ => None,
         };
         let inner: DecodedEvents = Box::new(source.inner);
-        let source = Arc::new(Mutex::new(TerminalEvents {
+        let source = Arc::new(Mutex::new(Some(TerminalEvents {
             inner,
             wakeup: source.wakeup,
             armed: source.armed,
             #[cfg(unix)]
             watch: source.watch,
             ended: source.ended,
-        }));
-        let (sender, events) = mpsc::channel(256);
+        })));
+        let (sender, events) = mpsc::channel(INBOX_CAPACITY);
         let publication = Arc::clone(&source);
         let reader = tokio::spawn(async move {
             // Reserve before reading so no event waits outside the inbox
@@ -267,7 +364,8 @@ impl TerminalInbox {
                 // one nonblocking poll and publication, never across a wait.
                 let mut slot = Some(slot);
                 let done = std::future::poll_fn(|cx| {
-                    let mut input = publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut locked = publication.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(input) = locked.as_mut() else { return Poll::Ready(true) };
                     let item = std::task::ready!(Pin::new(&mut *input).poll_next(cx));
                     input.ended = !matches!(item, Some(Ok(_)));
                     if let (Some(event), Some(permit)) = (item, slot.take()) {
@@ -309,8 +407,8 @@ impl TerminalInbox {
     pub(super) fn stop_prefix(&mut self) -> usize {
         // One Crossterm read can decode 1024 bytes. Repeated stops must not
         // move another full channel into the prefix before it is consumed.
-        const DECODE_BATCH: usize = 1024;
-        let mut source = self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut locked = self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(source) = locked.as_mut() else { return self.events.len() };
         let limit = self.events.max_capacity() + DECODE_BATCH;
         while self.prefix.len() < limit {
             if let Ok(item) = self.events.try_recv() {
@@ -347,13 +445,18 @@ impl TerminalInbox {
         // HUP may arrive during the last publication, which can fill the
         // channel and leave the reader waiting for space rather than input.
         let source = self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        source.ended || self.events.is_closed() || self.hung_up()
+        source.as_ref().is_some_and(|input| input.ended) || self.events.is_closed() || self.hung_up()
     }
 }
 
 impl Drop for TerminalInbox {
     fn drop(&mut self) {
+        self.events.close();
         self.reader.abort();
+        // A blocking reader already in poll cannot be aborted. Finish that
+        // publication before the caller restores the terminal's raw mode.
+        #[cfg(unix)]
+        drop(self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     }
 }
 

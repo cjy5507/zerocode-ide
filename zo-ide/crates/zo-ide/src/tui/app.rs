@@ -3596,7 +3596,7 @@ impl Ui {
                 if self.swallow_late_osc_reply(key) {
                     return KeyOutcome::Nothing;
                 }
-                if self.parked.is_none() && self.consume_cancelled_prompt_key(*key) {
+                if self.consume_cancelled_prompt_key(*key) {
                     return KeyOutcome::Nothing;
                 }
                 if self.session_opening.is_some() && (key.code == KeyCode::Esc || keymap::match_shortcut(key, false, false) == Some(Action::InterruptOrQuit)) {
@@ -5645,7 +5645,8 @@ impl Ui {
         if question && self.question_aside.is_none() && (!self.composer.is_empty() || self.composer.has_images()) {
             self.question_aside = Some(self.composer.take_draft());
         }
-        self.turn_prompt_guard.reset();
+        // A new prompt can open before the cancelled prompt's last key arrives.
+        self.turn_prompt_guard.clear_turn_cancelled();
         self.parked = Some(Parked {
             prompt,
             screen,
@@ -5825,7 +5826,7 @@ impl Ui {
         if self.swallow_late_osc_reply(key) {
             return true;
         }
-        if self.parked.is_none() && self.consume_cancelled_prompt_key(*key) {
+        if self.consume_cancelled_prompt_key(*key) {
             return false;
         }
         if self.parked.is_some() {
@@ -8472,8 +8473,11 @@ impl App {
     }
 
     /// 턴 중에 눌린 것들을 턴 직후에 푼다 — 세션이 돌아온 지금이 그 자리다.
-    fn drain_deferred(&mut self) {
+    fn drain_deferred(&mut self, events: &AppEvents) {
         for work in std::mem::take(&mut self.ui.deferred) {
+            if self.ui.stop_on_input_loss(&events.inner) || self.is_closing() {
+                break;
+            }
             match work {
                 Deferred::Choice(Choice::Model(setup)) => self.apply_setup(&setup),
                 Deferred::Choice(Choice::Effort(effort)) => { self.apply_effort(effort); }
@@ -9020,7 +9024,7 @@ impl App {
             if let Some(work) = drain_pending_after_turn(
                 self,
                 first,
-                Self::is_closing,
+                |app| app.ui.stop_on_input_loss(&events.inner) || app.is_closing(),
                 |app| app.ui.pending_input.clear(),
                 |app| app.ui.pending_input.pop_next_turn(),
                 Self::submit,
@@ -9475,7 +9479,7 @@ impl App {
             // — and before what the turn put off: drawn after it, the redraw
             // wiped what that wrote, `/context`'s breakdown (t-167273).
             self.redraw_in_chosen_theme();
-            self.drain_deferred();
+            self.drain_deferred(events);
         }
         let (summary, error) = TurnAborted::into_parts(outcome);
         let completion = TurnOutcome {
@@ -9625,7 +9629,7 @@ impl App {
         if !lost_session {
             // As a turn ends: the redraw first (t-167273).
             self.redraw_in_chosen_theme();
-            self.drain_deferred();
+            self.drain_deferred(events);
         }
         self.ui.draw_with_queue(|| block_rx.len());
         TurnOutcome {
@@ -9913,11 +9917,6 @@ impl TurnPromptGuard {
         }
         matched
     }
-
-    fn reset(&mut self) {
-        self.turn_cancelled = false;
-        self.cancelled_prompt_keys = None;
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10137,10 +10136,22 @@ where
     true
 }
 
+impl Ui {
+    fn stop_on_input_loss(&mut self, input: &impl BufferedInput) -> bool {
+        if !input.input_lost() {
+            return false;
+        }
+        self.exit.get_or_insert(ExitReason::UserExit);
+        self.pending_input.clear();
+        self.deferred.clear();
+        true
+    }
+}
+
 fn drain_pending_after_turn<C, W>(
     ctx: &mut C,
     first: Option<Submission>,
-    mut is_closing: impl FnMut(&C) -> bool,
+    mut is_closing: impl FnMut(&mut C) -> bool,
     mut clear_pending: impl FnMut(&mut C),
     mut pop_next: impl FnMut(&mut C) -> Option<Submission>,
     mut submit: impl FnMut(&mut C, &Submission) -> Option<W>,
@@ -16202,6 +16213,22 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn d11_tui_lost_terminal_discards_deferred_and_queued_commands() {
+        let (events, pty) = terminal_backlog(256, crossterm::event::Event::Resize(104, 32)).await;
+        let mut ui = marks_turn();
+        ui.deferred.push(super::Deferred::Permission(super::PermissionMode::DangerFullAccess));
+        ui.pending_input.push_queued(super::Submission { text: "next".to_owned(), image_paths: Vec::new() });
+        assert!(!ui.stop_on_input_loss(&events.inner));
+        assert_eq!(ui.deferred.len(), 1);
+        disconnect_terminal(pty).await;
+        assert!(ui.stop_on_input_loss(&events.inner));
+        assert_eq!(ui.exit, Some(super::ExitReason::UserExit));
+        assert!(ui.deferred.is_empty());
+        assert!(ui.pending_input.pop_next_turn().is_none());
+    }
+
     #[tokio::test]
     async fn d10_tui_stop_counts_decoded_keys_before_the_source_wakes_the_reader() {
         use std::collections::VecDeque;
@@ -16368,6 +16395,21 @@ mod tests {
                     assert!(!stopped);
                     stopped = true;
                     assert_eq!(nix::unistd::write(&pty.master, b"\r").unwrap(), 1);
+                } else if line == "send-utf8-prefix" {
+                    assert_eq!(nix::unistd::write(&pty.master, b"x\xed").unwrap(), 2);
+                } else if line == "send-utf8-rest" {
+                    assert_eq!(nix::unistd::write(&pty.master, b"\x95\x9c").unwrap(), 2);
+                } else if line == "send-batch" {
+                    let mut batch = vec![b'x'; 1024];
+                    batch.push(b'\r');
+                    let mut pending = batch.as_slice();
+                    while !pending.is_empty() {
+                        let sent = nix::unistd::write(&pty.master, pending).unwrap();
+                        assert_ne!(sent, 0);
+                        pending = &pending[sent..];
+                    }
+                } else if line == "batch-stopped" {
+                    assert_eq!(nix::unistd::write(&pty.master, b"\r").unwrap(), 1);
                 }
             }
             assert!(child.wait().await.unwrap().success());
@@ -16411,6 +16453,39 @@ mod tests {
         assert_eq!(ui.composer.text(), "/rename draft");
         assert_eq!(stream.next().await.unwrap().unwrap(), enter);
         assert!(matches!(ui.idle_event(&enter), super::KeyOutcome::Submitted(sub) if sub.text == "/rename draft"));
+        check_split_and_batched_keys(&mut stream.inner).await;
+    }
+
+    #[cfg(unix)]
+    async fn check_split_and_batched_keys(inbox: &mut super::TerminalInbox) {
+        use std::io::Write as _;
+
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use futures_util::StreamExt as _;
+
+        let request = |marker: &str| {
+            writeln!(std::io::stdout(), "{marker}").unwrap();
+            std::io::stdout().flush().unwrap();
+        };
+        let key = |code| Event::Key(KeyEvent::from(code));
+        request("send-utf8-prefix");
+        assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Char('x')));
+        // A partial code point must neither keep Stop waiting nor own the next key.
+        assert_eq!(inbox.stop_prefix(), 0);
+        request("send-utf8-rest");
+        assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Char('한')));
+        request("send-batch");
+        while inbox.queued() < 1024 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(inbox.stop_prefix(), 1025);
+        request("batch-stopped");
+        for _ in 0..1024 {
+            assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Char('x')));
+        }
+        for _ in 0..2 {
+            assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Enter));
+        }
     }
 
     #[tokio::test]
