@@ -16944,8 +16944,8 @@ mod tests {
         check_stopped_reply(b"\x1b[49;", "1:3한u".as_bytes());
     }
 
-    // Matches 1.1.211: a digit inside an unfinished CSI is discarded through
-    // the sequence end; the Kitty release leaks no digits and a fresh `2` denies.
+    // Unlike 1.1.211 (which ended the CSI at `[` and leaked `1`), this decoder
+    // restarts on `\x1b[` and discards the Kitty release so no digit leaks.
     #[cfg(unix)]
     #[test]
     fn fragment_fresh_denial_before_a_matching_release_is_not_lost() {
@@ -17091,13 +17091,31 @@ mod tests {
             b"\x1b[2~",
             b"\x1b[200~a\r\x1b[201~",
         ];
-        for entry in ["esc_expired_bracket", "esc_immediate_bracket", "csi_ctrl_c", "csi_alt_bracket", "csi_alt_o"] {
+        for entry in [
+            "esc_expired_bracket",
+            "stopped_esc_expired_bracket",
+            "esc_immediate_bracket",
+            "csi_ctrl_c",
+            "csi_alt_bracket",
+            "csi_alt_o",
+        ] {
             for &seq in keys {
                 let mut tty = crate::tui::input::TestTerminal::default();
                 match entry {
                     "esc_expired_bracket" => {
                         assert!(tty.read(b"\x1b").is_empty());
                         let _ = tty.at_deadline(0);
+                        assert_eq!(
+                            tty.read(b"["),
+                            [crate::tui::input::InputEvent::fresh(
+                                crossterm::event::Event::Key(crossterm::event::KeyCode::Char('[').into())
+                            )],
+                        );
+                    }
+                    "stopped_esc_expired_bracket" => {
+                        assert!(tty.read(b"\x1b").is_empty());
+                        tty.stop();
+                        assert_eq!(tty.at_deadline(0), None);
                         assert!(tty.read(b"[").is_empty());
                     }
                     "esc_immediate_bracket" => {
@@ -17128,17 +17146,101 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn x10_mouse_header_and_esc_bracket_m_never_approve_three_row_prompt() {
+        use runtime::message_stream::types::PermissionChoice;
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let keys: &[&[u8]] = &[
+            b"\x1b[1;2A",
+            b"\x1b[1~",
+            b"\x1b[21~",
+            b"\x1b[200~1\r\x1b[201~",
+        ];
+        for entry in [
+            "esc_expired_bracket",
+            "stopped_esc_expired_bracket",
+            "esc_immediate_bracket",
+            "csi_ctrl_c",
+            "csi_alt_bracket",
+        ] {
+            for mouse_tail in [b"M".as_slice(), b"Ma", b"Mab"] {
+                for &seq in keys {
+                    let mut tty = crate::tui::input::TestTerminal::default();
+                    match entry {
+                        "esc_expired_bracket" => {
+                            let _ = tty.read(b"\x1b");
+                            let _ = tty.at_deadline(0);
+                            let _ = tty.read(b"[");
+                        }
+                        "stopped_esc_expired_bracket" => {
+                            let _ = tty.read(b"\x1b");
+                            tty.stop();
+                            let _ = tty.at_deadline(0);
+                            let _ = tty.read(b"[");
+                        }
+                        "esc_immediate_bracket" => {
+                            let _ = tty.read(b"\x1b");
+                            let _ = tty.read(b"[");
+                        }
+                        "csi_ctrl_c" => {
+                            let _ = tty.read(b"\x1b[\x03");
+                        }
+                        "csi_alt_bracket" => {
+                            let _ = tty.read(b"\x1b[1\x1b[");
+                        }
+                        _ => unreachable!(),
+                    }
+                    let _ = tty.read(mouse_tail);
+                    let mut ui = marks_turn();
+                    let (mut block, mut decision) = permission_prompt(&BlockIdGen::default(), "toolu_m3", "bash");
+                    let RenderBlock::PermissionPrompt(prompt) = &mut block else { unreachable!() };
+                    prompt.choices[0].key = 'o';
+                    prompt.choices.insert(0, PermissionChoice {
+                        key: 'y',
+                        label: "Allow".to_string(),
+                        decision: PermissionDecision::AllowAlways,
+                    });
+                    arrive(&mut ui, block);
+                    dispatch_terminal(&mut ui, tty.read(seq));
+                    assert_eq!(
+                        decision.try_recv(),
+                        Err(TryRecvError::Empty),
+                        "{entry} + {mouse_tail:?} + {seq:?}",
+                    );
+                    dispatch_terminal(&mut ui, tty.read(b"3"));
+                    assert_eq!(
+                        decision.try_recv(),
+                        Ok(PermissionDecision::Deny),
+                        "{entry} + {mouse_tail:?} + {seq:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    // Matches 1.1.211: within 50ms or after a stopped ESC timeout, `[200~...` stays a paste
+    // and never cycles permission mode; after an emitted user Esc timeout the decoder is at
+    // ground state so `[200~` is plain text and `\x1b[Z` is Shift+Tab (same as 1.1.211).
+    #[cfg(unix)]
+    #[test]
     fn fragment_idle_paste_cannot_cycle_access_after_escape_timeout() {
         let tail = b"[200~\x1b[Z\x1b[201~";
-        for width in 1..=tail.len() {
-            let (mut ui, live) = workspace_write_ui_with_cell();
-            let initial = ui.permission_mode;
-            let mut tty = crate::tui::input::TestTerminal::default();
-            assert!(tty.read(b"\x1b").is_empty());
-            for event in tty.at_deadline(0).into_iter().chain(tail.chunks(width).flat_map(|chunk| tty.read(chunk))) {
-                let _ = ui.idle_input_event(&event.event, event.ambiguous);
-                assert_eq!(ui.permission_mode, initial, "{width}, {event:?}");
-                assert_eq!(*live.lock().unwrap(), Some(initial));
+        for stopped in [false, true] {
+            for width in 1..=tail.len() {
+                let (mut ui, live) = workspace_write_ui_with_cell();
+                let initial = ui.permission_mode;
+                let mut tty = crate::tui::input::TestTerminal::default();
+                assert!(tty.read(b"\x1b").is_empty());
+                if stopped {
+                    tty.stop();
+                    assert_eq!(tty.at_deadline(0), None);
+                }
+                for event in tail.chunks(width).flat_map(|chunk| tty.read(chunk)) {
+                    let _ = ui.idle_input_event(&event.event, event.ambiguous);
+                    assert_eq!(ui.permission_mode, initial, "{stopped}, {width}, {event:?}");
+                    assert_eq!(*live.lock().unwrap(), Some(initial));
+                }
             }
         }
     }
