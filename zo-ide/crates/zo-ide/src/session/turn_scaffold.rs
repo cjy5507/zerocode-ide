@@ -723,6 +723,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn d6_completion_a_consumed_stop_prevents_replaying_a_teammate_steer() {
+        use crate::ide::channel::wire::method;
+        use crate::ide::events::Command;
+        use serde_json::json;
+
+        let (channel, mut lines, _write) = open_subscribed_channel().await;
+        channel.set_idle_steer(true);
+        let mut client = zerocode_harness::Client::connect(&channel.local_addr().to_string(), None)
+            .await
+            .expect("connect to the teammate");
+        let mut scaffold = test_scaffold(Some(SteeringQueue::default()));
+        scaffold.ide = Some(&channel);
+        scaffold.turn_id = Some(channel.begin_turn());
+        client.call(method::STEER, json!({"text": "edit"})).await.unwrap();
+        client.call(method::CANCEL_TURN, json!({})).await.unwrap();
+        assert!(matches!(channel.next_stop_command().await, Command::CancelTurn { .. }));
+        scaffold.cancel_turn();
+        scaffold.finish(&Ok(()));
+
+        let end = next_turn_end_frame(&mut lines, &mut Vec::new()).await;
+        assert_eq!(end["outcome"], "completed");
+        assert!(channel.take_incoming().is_empty());
+    }
+
+    #[tokio::test]
     async fn ide_finish_and_drain_emit_expected_outcomes_and_remaining_blocks() {
         use super::TurnSummary;
         use runtime::message_stream::RenderBlock;
