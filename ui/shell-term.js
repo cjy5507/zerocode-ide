@@ -6082,6 +6082,8 @@ function wireStageGrip(node, box, first, second, grip) {
  * map either way; it holds the view templates the clones come from. */
 function collapseStageGroup(group) {
   if (paneTabs(group).length > 0) return false;
+  const drafts = unrestoredDrafts.get(activeWorktreePath);
+  if (drafts && [...drafts.values()].some((draft) => draft.pane === group)) return false;
   // Group 0 never LEAVES, even empty: its element IS the markup's #pane-0,
   // the chassis every document-view template lives in — detaching it kills
   // every later getElementById. But an empty chassis beside a split is not
@@ -6097,6 +6099,9 @@ function collapseStageGroup(group) {
     if (sibling === null || sibling === undefined) return false;
     for (const one of tabs) {
       if (one.pane === sibling) one.pane = 0;
+    }
+    for (const draft of drafts?.values() ?? []) {
+      if (draft.pane === sibling) draft.pane = 0;
     }
     // The looked-at order moves with them — where the eye lands on close
     // is that order's whole job.
@@ -7817,6 +7822,7 @@ function persistPaneLayouts(worktree) {
   const visit = pendingPaneVisits.get(worktree);
   if (visit) {
     visit.save = true;
+    visit.retry?.();
     return;
   }
   worktreesWithSavedTabs.add(worktree);
@@ -8069,6 +8075,15 @@ function stageNodeRecord(node) {
 }
 
 const STAGE_DRAFT_SAVE_MS = 300;
+// A refused file has no editor, version or watch. Only the stage writer and
+// a successful read of that same file in this workspace can use its record.
+const unrestoredDrafts = new Map();
+
+function draftSeat(strip, draft) {
+  // Follow the surviving predecessors, not a stale index after a close.
+  return strip.findLastIndex((tab) => draft.after.has(tab.kind === "term" ? tab.storedId : tab.id)) + 1;
+}
+
 const pendingStageLayouts = new Map();
 const stageLayoutTimers = new Map();
 let savingStageLayouts = false;
@@ -8104,6 +8119,7 @@ function persistStageLayouts({ deferred = false, worktree = activeWorktreePath }
     for (const tab of tabs) {
       if (tab.worktree === worktree && storedInStage(tab)) visit.seen.add(tab.id);
     }
+    visit.retry?.();
     return;
   }
   const inFront = worktree === activeWorktreePath;
@@ -8111,9 +8127,14 @@ function persistStageLayouts({ deferred = false, worktree = activeWorktreePath }
   if (!tree) return;
   const held = stageGroups(tree);
   const active = tabs.find((tab) => tab.id === activeTabByWorktree.get(worktree));
+  const drafts = unrestoredDrafts.get(worktree);
   const groupsRecord = held.map((group) => {
     const owned = inFront ? paneTabs(group) : tabs.filter((tab) => tab.pane === group && tab.worktree === worktree);
-    const docs = owned.filter(storedInStage);
+    const strip = owned.filter((tab) => storedInStage(tab) || (tab.kind === "term" && tab.storedId != null));
+    for (const draft of drafts?.values() ?? []) {
+      if (draft.pane === group) strip.splice(draftSeat(strip, draft), 0, draft);
+    }
+    const docs = strip.filter(storedInStage);
     // The recency order, as indices into the tabs being written — only the
     // documents; a terminal in the order has no seat in this record.
     const recent = (groupRecents.get(group) ?? [])
@@ -8125,11 +8146,9 @@ function persistStageLayouts({ deferred = false, worktree = activeWorktreePath }
     // this a group of terminals alone folded on the way back and every
     // terminal came back beside the documents of one group.
     const terms = [];
-    owned
-      .filter((tab) => storedInStage(tab) || (tab.kind === "term" && tab.storedId != null))
-      .forEach((tab, at) => {
-        if (tab.kind === "term") terms.push({ id: tab.storedId, at });
-      });
+    strip.forEach((tab, at) => {
+      if (tab.kind === "term") terms.push({ id: tab.storedId, at });
+    });
     return {
       tabs: docs.map((tab) => ({
         kind: tab.kind,
@@ -8250,10 +8269,6 @@ async function restoreStageLayout(worktree) {
   }
   const [review] = await Promise.all([notes, ...reads]);
   if (!current()) return null;
-  for (const tab of stored) {
-    const id = stageTabId(tab);
-    if (typeof tab.draft === "string" && prepared.has(id) && !prepared.get(id) && !visit?.seen.has(id)) return null;
-  }
 
   const preserveFocus = keepFocus();
   if (visit) visit.preserveFocus = preserveFocus;
@@ -8284,6 +8299,7 @@ async function restoreStageLayout(worktree) {
     }
     if (seats.size > 0) storedTermSeats.set(worktree, seats);
     else storedTermSeats.delete(worktree);
+    const drafts = new Map();
     let focusTab = null;
     for (const [at, group] of record.groups.entries()) {
       const docs = [];
@@ -8309,6 +8325,16 @@ async function restoreStageLayout(worktree) {
         }
         const opened = tabs.find((one) => one.worktree === worktree && one.id === id);
         docs.push(opened);
+        if (!opened && !seen && tab.kind === "file" && typeof tab.draft === "string" && !drafts.has(id)) {
+          // Seats count documents AND terminals. A refused file takes no
+          // place on the live strip but keeps its place in every snapshot.
+          const after = new Set(group.tabs.slice(0, docs.length - 1).map(stageTabId));
+          for (const seat of [...(group.terms ?? [])].sort((a, b) => a.at - b.at)) {
+            if (seat.at <= after.size) after.add(seat.id);
+            else break;
+          }
+          drafts.set(id, { ...tab, id, pane: ids[at], after });
+        }
         if (opened) {
           if (!seen) {
             opened.pane = ids[at];
@@ -8318,10 +8344,10 @@ async function restoreStageLayout(worktree) {
           // follows from the comparison — and if the disk caught up with
           // the draft while the window was closed, the same comparison
           // makes it clean again, which is the honest answer.
-          if (typeof tab.draft === "string" && opened.kind === "file" && !isDirty(opened) && !opened.saved) {
+          if (typeof tab.draft === "string" && opened.kind === "file" && !isDirty(opened) &&
+              !opened.saved && !opened.saveInFlight && !visit?.edited.has(id)) {
             opened.draft = tab.draft;
-            if (opened.gone || isDirty(opened)) opened.raw = true;
-            opened.saved = false;
+            protectRecoveredDraft(opened);
           }
         }
       }
@@ -8330,7 +8356,7 @@ async function restoreStageLayout(worktree) {
       // id. Restored per group so the first close after a restart already
       // knows where the eye had been.
       const recent = (group.recent ?? [])
-        .map((index) => docs[index]?.id)
+        .map((index) => docs[index]?.id ?? (group.tabs?.[index] && drafts.get(stageTabId(group.tabs[index]))?.id))
         .filter((id) => id !== undefined);
       if (recent.length > 0) {
         if (preserveFocus) {
@@ -8344,9 +8370,11 @@ async function restoreStageLayout(worktree) {
       // FOCUS comes back to — the single active-tab register is the
       // window's, so the other groups fall back to their last tab.
       if (at === record.focused) {
-        focusTab = docs[group.active] ?? docs[docs.length - 1] ?? null;
+        focusTab = docs[group.active] ?? docs.findLast(Boolean) ?? null;
       }
     }
+    if (drafts.size) unrestoredDrafts.set(worktree, drafts);
+    else unrestoredDrafts.delete(worktree);
     if (!preserveFocus) {
       focusedPane = ids[record.focused] ?? ids[0];
       if (focusTab) setActiveTab(focusTab.id);
@@ -8364,7 +8392,7 @@ async function restoreStageLayout(worktree) {
   if (gallery && activeTabIn(gallery.pane) === gallery) paintArtifactsStage(gallery);
   // A document came back — a record of terminals' seats alone is not one: the
   // terminals themselves are the pane restore's to bring.
-  return record.groups.some((group) => (group.tabs ?? []).length > 0);
+  return tabs.some((tab) => tab.worktree === worktree && storedInStage(tab));
 }
 
 /* Where the stage record says this workspace's terminals stood, by the name
@@ -8385,6 +8413,13 @@ function seatStoredTerms(worktree) {
   );
   if (seated.length === 0) return;
   storedTermSeats.delete(worktree);
+  // The person can reopen a refused file while the pane read is in flight.
+  // Only a draft still absent now shortens the strip before a terminal.
+  for (const draft of unrestoredDrafts.get(worktree)?.values() ?? []) {
+    for (const [id, seat] of seats) {
+      if (seat.pane === draft.pane && !draft.after.has(id)) seat.at -= 1;
+    }
+  }
   const seatOf = (tab) => seats.get(tab.storedId);
   for (const tab of seated) tab.pane = seatOf(tab).pane;
   for (const pane of new Set(seated.map((tab) => tab.pane))) {

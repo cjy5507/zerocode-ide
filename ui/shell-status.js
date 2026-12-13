@@ -5803,7 +5803,7 @@ function previewReplaceable(kind) {
  * which must be findable afterwards and must not seize the screen of somebody
  * mid-sentence — and it is an argument rather than a second builder because
  * everything else about being born is identical. */
-function openTab(tab, { focus = true } = {}) {
+function openTab(tab, { focus = true, before = null } = {}) {
   const owned = { worktree: activeWorktreePath, ...tab };
   const held = tabs.find((existing) => existing.id === owned.id);
   // A tab opened without a leaf named lands in the one being looked at, which
@@ -5843,7 +5843,8 @@ function openTab(tab, { focus = true } = {}) {
     // nothing (the strip and the stage read the group). Every tree has
     // group 0 — it is the chassis that never folds — so that is home.
     const pane = owned.worktree === activeWorktreePath ? focusedPane : 0;
-    tabs.push({ pane, ...owned });
+    if (before) tabs.splice(tabs.indexOf(before), 0, { pane, ...owned });
+    else tabs.push({ pane, ...owned });
   }
   if (focus) {
     setActiveTab(owned.id);
@@ -6045,18 +6046,23 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   // holds, and a second reading of the same file opens it a second time.
   restoredWorkspaces.add(worktree);
   const navigation = latestNavigation;
+  // Leaving a workspace drops its documents. Only a retry in place should
+  // carry those edits and closes into another read of the same snapshot.
+  const retry = pending?.retrying;
   const visit = {
     save: pending?.save ?? false,
-    stageSave: pendingStageLayouts.has(worktree) || (pending?.stageSave && owned.length > 0),
-    seen: new Set(),
+    stageSave: pendingStageLayouts.has(worktree) || (pending?.stageSave && (retry || owned.length > 0)),
+    seen: retry ? pending.seen : new Set(),
+    edited: retry ? pending.edited : new Set(),
     preserveFocus: Boolean(pending && remembered && owned.some((tab) => tab.id === remembered)),
   };
   pendingPaneVisits.set(worktree, visit);
 
   // Hide the previous workspace immediately. Its PTYs keep running in the
   // registry, but none may remain visible while the new cwd is being opened.
-  if (visit.preserveFocus) setActiveTab(remembered);
-  else {
+  if (visit.preserveFocus) {
+    if (!retry) setActiveTab(remembered);
+  } else {
     activeTabId = null;
     focusedPane = stageGroups()[0];
     updateStage();
@@ -6069,9 +6075,17 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   markBootPhase("stage_restored");
   if (pendingPaneVisits.get(worktree) !== visit) return;
   // Neither file can replace the whole set on a failed or abandoned read.
-  // Keep both writes with the visit until a return can merge the live tabs.
+  // A failed read can try again on the next change here. The new visit
+  // replaces this one before its first await, so both writers share one read.
   if (docsRestored === null || worktree !== activeWorktreePath) {
     restoredWorkspaces.delete(worktree);
+    if (worktree === activeWorktreePath) {
+      visit.retry = () => {
+        if (worktree !== activeWorktreePath) return;
+        visit.retrying = true;
+        void restoreActiveWorktreeTab({ firstTerminal }).catch(showError);
+      };
+    }
     return;
   }
   const selected = activeTabId;

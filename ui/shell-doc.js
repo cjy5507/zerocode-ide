@@ -1171,6 +1171,10 @@ async function openFile(path, opts = {}) {
     if (!opts.prepareOnly) setActiveTab(held.id);
     return;
   }
+  const worktree = activeWorktreePath;
+  const recovery = unrestoredDrafts.get(worktree)?.get(`file:${path}`);
+  const navigation = latestNavigation;
+  const selected = activeTabId;
   const mode = renderedAs(path);
   const cm6Ready = mode === "text" || opts.raw ? ensureVendorCm6() : null;
   let opened;
@@ -1217,8 +1221,26 @@ async function openFile(path, opts = {}) {
   // A restore checks its visit and merges the draft after the last read,
   // before the editor can be mounted or take the keyboard.
   if (opts.prepareOnly) return file;
+  const drafts = unrestoredDrafts.get(worktree);
+  const waiting = drafts?.get(file.id);
+  // Another read may already have consumed the draft, even if that tab
+  // has since been saved or closed. Its earlier answer has no claim now.
+  if (activeWorktreePath !== worktree || (recovery && recovery !== waiting)) return;
   markFirstRun("opened_file");
-  openTab(file);
+  if (waiting) {
+    file.pane = waiting.pane;
+    file.pinned = waiting.pinned;
+    file.preview = false;
+    file.draft = waiting.draft;
+    protectRecoveredDraft(file);
+    const strip = paneTabs(file.pane);
+    drafts.delete(file.id);
+    if (!drafts.size) unrestoredDrafts.delete(worktree);
+    openTab(file, {
+      before: strip[draftSeat(strip, waiting)],
+      focus: navigation === latestNavigation && selected === activeTabId,
+    });
+  } else openTab(file);
   // A caller that named a line meant that line — a terminal printed
   // `src/foo.rs:42` and somebody clicked it. Asked for AFTER the tab exists,
   // because the editor is built from the tab and there is nothing to move
@@ -2285,11 +2307,21 @@ function cancelAutoSave(tab) {
   tab.autoSaveTimer = null;
 }
 
+// A recovered draft was written against an older version of the file.
+// Only a fresh edit or an explicit save may replace the text just read.
+function protectRecoveredDraft(tab) {
+  if (!tab.gone && !isDirty(tab)) return;
+  tab.raw = true;
+  tab.preview = false;
+  tab.recoveredDraft = true;
+}
+
 function canAutoSave(tab) {
   return editingPrefs?.editor_auto_save === true &&
     tabs.includes(tab) &&
     (tab.kind === "file" || (tab.kind === "diff" && tab.version != null)) &&
     isDirty(tab) &&
+    !tab.recoveredDraft &&
     !tab.stale &&
     !tab.gone;
 }
@@ -2325,6 +2357,8 @@ function rescheduleAutoSaves() {
  * and only this one is the person. */
 function editorTyped(tab, typed) {
   const was = isDirty(tab);
+  pendingPaneVisits.get(tab.worktree)?.edited.add(tab.id);
+  tab.recoveredDraft = false;
   tab.draft = typed;
   tab.saved = false;
   // Typing is the strongest possible claim on a tab: a glance the person
