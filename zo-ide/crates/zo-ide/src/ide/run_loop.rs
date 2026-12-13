@@ -4186,6 +4186,7 @@ mod tests {
         notices: Vec<String>,
         retired: Vec<(u64, super::ResolvedBy)>,
         cancelled: bool,
+        on_publish: Option<Box<dyn FnMut(u64) + 'a>>,
         on_retire: Option<Box<dyn FnMut() + 'a>>,
     }
 
@@ -4197,6 +4198,7 @@ mod tests {
                 notices: Vec::new(),
                 retired: Vec::new(),
                 cancelled: false,
+                on_publish: None,
                 on_retire: None,
             }
         }
@@ -4206,7 +4208,11 @@ mod tests {
         fn observe_block(&mut self, _block: &runtime::message_stream::RenderBlock) {}
 
         fn publish_block(&mut self, block: &runtime::message_stream::RenderBlock) -> Option<u64> {
-            self.ide.publish(block)
+            let id = self.ide.publish(block)?;
+            if let Some(on_publish) = self.on_publish.as_mut() {
+                on_publish(id);
+            }
+            Some(id)
         }
 
         fn retire_prompt(&mut self, prompt_id: Option<u64>, by: super::ResolvedBy) {
@@ -5900,6 +5906,7 @@ mod tests {
         Exit,
         Eof,
         Stop,
+        AutonomousStop,
         Compact,
     }
 
@@ -5916,11 +5923,21 @@ mod tests {
         let mut hooks = LiveChannelTestHooks::new(&ide);
         match target {
             SteerTarget::Open | SteerTarget::Compact => {}
+            SteerTarget::AutonomousStop => {
+                let (prompt, mut permission) = test_permission_prompt(false);
+                let blocked = super::handle_turn_block(
+                    prompt_to_block(prompt), &mut input_rx, &mut state, policy, &mut renderer, &mut hooks,
+                );
+                assert!(matches!(blocked, Some(super::PromptKind::Permission)));
+                assert!(hooks.cancelled);
+                assert_eq!(permission.try_recv(), Ok(runtime::message_stream::PermissionDecision::Deny));
+                assert_eq!(ide.live_prompts(), 0);
+            }
             SteerTarget::Exit => input.send(super::InputEvent::submit("/exit".into())).await.unwrap(),
             SteerTarget::Eof => input.send(super::InputEvent::Eof).await.unwrap(),
             SteerTarget::Stop => send_ide_stop(&ide, &mut client, IdeStopKind::CancelTurn).await,
         }
-        if !matches!(target, SteerTarget::Open | SteerTarget::Compact) {
+        if matches!(target, SteerTarget::Stop | SteerTarget::Exit | SteerTarget::Eof) {
             step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
             assert!(state.exit_after || state.is_cancelled());
         }
@@ -5956,6 +5973,52 @@ mod tests {
             assert!(!hooks.steered.iter().any(|line| line == "only now"));
         }
         assert!(ide.take_incoming().is_empty());
+    }
+
+    #[tokio::test]
+    async fn d8_plain_automatic_stop_refuses_a_named_steer_before_completion() {
+        for mut policy in [pipe_prompt_policy(), interactive_tty_policy()] {
+            policy.autonomous = true;
+            let check = check_plain_steer_receipt(SteerTarget::AutonomousStop, policy);
+            tokio::time::timeout(Duration::from_secs(5), check).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn d8_plain_denial_during_publish_beats_unattended_policy_after_eof() {
+        use runtime::message_stream::PermissionDecision;
+
+        let (ide, mut client, mut window) = open_live_events_channel().await;
+        let _turn = ide.begin_turn();
+        let mut renderer = super::Renderer::new(Vec::new(), plain_test_options());
+        let (blocks, mut block_rx) = mpsc::channel(2);
+        let (input, mut input_rx) = mpsc::channel(2);
+        let policy = pipe_prompt_policy();
+        let mut state = super::TurnLoopState::new();
+        let mut hooks = LiveChannelTestHooks::new(&ide);
+        input.send(super::InputEvent::Eof).await.unwrap();
+        step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+        assert!(state.exit_after && !state.input_open);
+        // Hold the renderer until the RPC has acknowledged this exact prompt.
+        hooks.on_publish = Some(Box::new(|id| {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), client.respond_to_permission(id, "deny"))
+                        .await.unwrap().unwrap();
+                });
+            });
+        }));
+        let (prompt, mut answer) = test_permission_prompt(false);
+        blocks.send(prompt_to_block(prompt)).await.unwrap();
+        step_live_turn_event(&mut block_rx, &mut input_rx, &mut state, policy, &mut renderer, &mut hooks).await;
+        assert_eq!(answer.try_recv(), Ok(PermissionDecision::Deny));
+        assert_eq!(ide.live_prompts(), 0);
+        assert_eq!(hooks.retired.len(), 1);
+        let (id, by) = hooks.retired[0];
+        assert_eq!(by, super::ResolvedBy::Ide);
+        assert_eq!(next_prompt_resolved(&mut window, id).await["by"], "ide");
+        drop(hooks);
+        assert_not_waiting(&client.respond_to_permission(id, "allow_once").await);
     }
 
     #[tokio::test]

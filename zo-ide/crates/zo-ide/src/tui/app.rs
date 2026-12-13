@@ -16035,6 +16035,51 @@ mod tests {
     }
 
     #[test]
+    fn d8_tui_first_fresh_confirmation_survives_a_full_stop_buffer() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use runtime::message_stream::PermissionDecision;
+
+        let ids = BlockIdGen::default();
+        for count in [0, super::MAX_READY_EVENT_PEEK, super::MAX_READY_EVENT_PEEK + 1, 129] {
+            for submit in [false, true] {
+                let (mut ui, live) = workspace_write_ui_with_cell();
+                let mut state = super::TurnPriorityState::default();
+                let mut control = ClosingTurnControl::default();
+                apply_turn_chars(&mut ui, "/rename draft", &mut control, None, &mut state);
+                let (prompt, mut decision) = permission_prompt(&ids, "toolu_fresh", "bash");
+                ui.block(prompt);
+                let mut stream = closing_stream((0..count).map(|_| Event::Resize(104, 32)));
+                let stop = super::TurnPriorityEvent::<()>::IdeCommand(
+                    super::Command::CancelTurn { turn_id: None },
+                );
+                let _ = apply_closing_event(stop, &mut stream, &mut ui, &mut control, None, &mut state);
+                assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+                let key = if submit {
+                    KeyEvent::from(KeyCode::Enter)
+                } else {
+                    KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)
+                };
+                // This key arrived after the stop but before any backlog was processed.
+                stream.inner.items.push_back(Some(Ok(Event::Key(key))));
+                finish_turn_for_test(&mut ui, None);
+                for _ in 0..count {
+                    let event = take_ready_closing_event(&mut stream);
+                    assert_eq!(event, Event::Resize(104, 32));
+                    assert!(matches!(ui.idle_event(&event), super::KeyOutcome::Nothing));
+                }
+                assert_eq!(*live.lock().unwrap(), Some(super::PermissionMode::WorkspaceWrite));
+                assert_eq!(ui.composer.text(), "/rename draft");
+                let action = ui.idle_event(&take_ready_closing_event(&mut stream));
+                if submit {
+                    assert!(matches!(action, super::KeyOutcome::Submitted(sub) if sub.text == "/rename draft"), "{count}");
+                } else {
+                    assert!(matches!(action, super::KeyOutcome::Permission(super::PermissionMode::DangerFullAccess)), "{count}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn d7_tui_stop_isolates_navigation_and_confirm_across_peek_limits() {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
         use runtime::message_stream::PermissionDecision;
