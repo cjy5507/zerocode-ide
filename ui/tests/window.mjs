@@ -56592,9 +56592,10 @@ const closeAsked = await page.evaluate(async () => {
   };
   try {
     for (const note of document.querySelectorAll(".toast")) note.remove();
+    let shownReply = true;
     window.__ANSWER__.leave_shown = (args) => {
       calls.push(["shown", { road: "close", ...args }]);
-      return true;
+      return shownReply;
     };
     window.__ANSWER__.leave_when_idle = (args) => {
       calls.push(["arm", args]);
@@ -56657,6 +56658,57 @@ const closeAsked = await page.evaluate(async () => {
     document.getElementById("ask-cancel").click();
     await tick();
     seen.stayed = !shown() && called("cancel") && !called("now");
+    // Ask and press Escape in one task, before a frame can run. Neither a
+    // duplicate delivery nor the delayed frame may send a second answer.
+    calls.length = 0;
+    census.closeId += 1;
+    fire("exit:ask", census);
+    seen.earlyEscape = shown();
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await Promise.resolve();
+    seen.earlyEscape = seen.earlyEscape && !shown() && called("cancel") && calls.length === 1;
+    fire("exit:ask", census);
+    await new Promise(requestAnimationFrame);
+    seen.earlyEscape = seen.earlyEscape && !shown() && calls.length === 1;
+    // Neither positive choice can bypass the display acknowledgment.
+    calls.length = 0;
+    for (const button of ["ask-yes", "ask-no"]) {
+      census.closeId += 1;
+      fire("exit:ask", census);
+      document.getElementById(button).click();
+      await new Promise(requestAnimationFrame);
+    }
+    seen.noEarlyApproval = !shown() && !calls.length;
+    // A reply still in flight must not delay cancellation or dismiss a retry.
+    let reply;
+    shownReply = new Promise((done) => { reply = done; });
+    census.closeId += 1;
+    fire("exit:ask", census);
+    seen.pendingCancel = await waitShown();
+    document.getElementById("ask-cancel").click();
+    await tick();
+    seen.pendingCancel = seen.pendingCancel && !shown() && called("cancel") && calls.length === 2;
+    shownReply = true;
+    census.closeId += 1;
+    fire("exit:ask", census);
+    reply(false);
+    seen.retry = await waitShown() && shown() && calls.length === 3;
+    document.getElementById("ask-cancel").click();
+    await tick();
+    seen.retry = seen.retry && !shown() && called("cancel") && calls.length === 4;
+    // A withdrawal while approval waits for the reply wins over a late true.
+    calls.length = 0;
+    shownReply = new Promise((done) => { reply = done; });
+    census.closeId += 1;
+    fire("exit:ask", census);
+    seen.withdrawn = await waitShown();
+    document.getElementById("ask-no").click();
+    await tick();
+    fire("exit:withdraw-close", census.closeId);
+    reply(true);
+    await tick();
+    seen.withdrawn = seen.withdrawn && !shown() && calls.length === 1;
+    shownReply = true;
     // A different visible question cannot acknowledge a queued close. The
     // native fallback withdraws only that close, even on a late delivery.
     calls.length = 0;
@@ -56741,6 +56793,11 @@ ok(
     closeAsked.cancelledWait &&
     closeAsked.now &&
     closeAsked.stayed &&
+    closeAsked.earlyEscape &&
+    closeAsked.noEarlyApproval &&
+    closeAsked.pendingCancel &&
+    closeAsked.retry &&
+    closeAsked.withdrawn &&
     closeAsked.catalogued,
   JSON.stringify(closeAsked),
 );
