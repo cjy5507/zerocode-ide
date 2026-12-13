@@ -906,7 +906,7 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     window.__ANSWER__.set_codex_autoswitch_mode = (args, options) => {
       const hand = options?.headers?.["zerocode-hand"] ?? null;
       window.__CODEX_HAND_LOG__.push(["set_codex_autoswitch_mode", args?.mode, hand]);
-      if (hand === "agent") throw new Error("person-only: set_codex_autoswitch_mode");
+      if (hand !== "person") throw new Error("person-only: set_codex_autoswitch_mode");
       window.__CODEX_AUTOSWITCH_MODE__ = args.mode;
       return { revision: 1, codex_autoswitch_mode: args.mode };
     };
@@ -915,7 +915,10 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       window.__CODEX_HAND_LOG__.push(["apply_codex_account_switch", args?.token, hand]);
       if (hand !== "person") throw new Error("person-only: apply_codex_account_switch");
       window.__CODEX_SWITCH_APPLIES__ = [...(window.__CODEX_SWITCH_APPLIES__ ?? []), args];
-      if (window.__CODEX_SWITCH_REFUSES__) throw new Error(window.__CODEX_SWITCH_REFUSES__);
+      if (window.__CODEX_PLAN_AFTER_REFUSAL__) {
+        window.__CODEX_SWITCH_PLAN__ = window.__CODEX_PLAN_AFTER_REFUSAL__;
+        throw new Error("전환 제안이 이미 변경되었습니다. 최신 사용량을 확인해 주세요.");
+      }
       window.__CODEX_ACCOUNTS__ = { ...window.__CODEX_ACCOUNTS__, active: "codex-beta-2222" };
       const applied = window.__CODEX_SWITCH_APPLIED_PLAN__ ?? {
         mode: window.__CODEX_AUTOSWITCH_MODE__ ?? "ask",
@@ -978,6 +981,69 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     JSON.stringify(codexInitial),
   );
 
+  // A usage read returns fresh objects without the CLI's verdicts, even if
+  // the same accounts now appear in a different order.
+  const readCodexUsage = async (token) => {
+    await page.evaluate((token) => {
+      window.__CODEX_SWITCH_PLAN__ = { ...window.__CODEX_SWITCH_PLAN__, token };
+      return refreshCodexUsage(false);
+    }, token);
+    await page.waitForFunction((token) => codexSwitchPlan?.token === token, token);
+  };
+  const expiration = () => page.evaluate(() => {
+    const row = document.querySelector('#codex-account-list [data-settings-row="codex-beta-2222"]');
+    return {
+      alarm: row.classList.contains("is-alarmed") && Boolean(row.querySelector(".account-alarm")),
+      expired: row.querySelector(".agent-row-cmd").textContent === t("settings.codexAccounts.expired", "로그인이 만료되었습니다 — 다시 로그인하세요"),
+      hidden: document.getElementById("codex-switch-note").hidden,
+    };
+  });
+  await page.evaluate(() => {
+    window.__ANSWER__.codex_account_list = () => structuredClone(window.__CODEX_ACCOUNTS__);
+    window.__ANSWER__.verify_codex_accounts = () => new Promise((resolve) => {
+      window.__FINISH_CODEX_VERIFY__ = resolve;
+    });
+    window.__PENDING_CODEX_VERIFY__ = verifyCodexAccounts();
+  });
+  await readCodexUsage("usage-during-verification");
+  await page.evaluate(async () => {
+    window.__FINISH_CODEX_VERIFY__([["codex-alpha-1111", true], ["codex-beta-2222", false]]);
+    await window.__PENDING_CODEX_VERIFY__;
+    delete window.__ANSWER__.verify_codex_accounts;
+    delete window.__FINISH_CODEX_VERIFY__;
+    delete window.__PENDING_CODEX_VERIFY__;
+  });
+  const pending = await expiration();
+  ok(
+    "a Codex verification in flight survives a usage refresh and rules out an expired target",
+    pending.alarm && pending.expired && pending.hidden,
+    JSON.stringify(pending),
+  );
+
+  // Establish an expired login independently, even if the pending result was lost.
+  await page.evaluate(async () => {
+    window.__CODEX_VERDICTS__ = [["codex-alpha-1111", true], ["codex-beta-2222", false]];
+    await verifyCodexAccounts();
+    window.__CODEX_ACCOUNTS__.accounts.reverse();
+    window.__CODEX_VERDICTS__ = [];
+  });
+  const beforeUsage = await expiration();
+  await readCodexUsage("usage-after-verification");
+  const afterUsage = await expiration();
+  ok(
+    "a Codex usage refresh keeps the expired login warning by id and never offers that account",
+    beforeUsage.alarm && beforeUsage.expired && beforeUsage.hidden &&
+      afterUsage.alarm && afterUsage.expired && afterUsage.hidden,
+    JSON.stringify({ beforeUsage, afterUsage }),
+  );
+  await page.evaluate(async () => {
+    window.__CODEX_VERDICTS__ = [["codex-beta-2222", true]];
+    await verifyCodexAccounts();
+    window.__CODEX_VERDICTS__ = [];
+    delete window.__ANSWER__.codex_account_list;
+    window.__CODEX_ACCOUNTS__.accounts.reverse();
+  });
+
   // Synthetic / non-person actions must NOT bypass person_only gate.
   await page.evaluate(() => {
     document.getElementById("codex-switch-now").click();
@@ -987,7 +1053,8 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
   });
-  await page.waitForTimeout(80);
+  await page.waitForFunction(() => window.__CODEX_HAND_LOG__.length >= 2 &&
+    !applyingCodexSwitch && settingsMutationsInFlight === 0);
   const nonPerson = await page.evaluate(() => ({
     handLog: [...(window.__CODEX_HAND_LOG__ ?? [])],
     applies: (window.__CODEX_SWITCH_APPLIES__ ?? []).length,
@@ -1008,23 +1075,33 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     JSON.stringify(nonPerson),
   );
 
-  // Mode change via selectOption uses set_codex_autoswitch_mode and respects off / auto.
-  await page.evaluate(() => { window.__CODEX_HAND_LOG__ = []; });
-  await page.selectOption("#codex-autoswitch", "off");
-  await page.waitForTimeout(60);
+  // Keep the native options in the page so the keyboard works without an OS
+  // popup on macOS. selectOption would dispatch an untrusted change.
+  await page.evaluate(() => {
+    window.__CODEX_HAND_LOG__ = [];
+    const select = document.getElementById("codex-autoswitch");
+    select.size = select.options.length;
+  });
+  const chooseCodexMode = async (key, mode) => {
+    await page.press("#codex-autoswitch", key);
+    await page.waitForFunction((mode) =>
+      window.__CODEX_HAND_LOG__.some(([cmd, value]) => cmd === "set_codex_autoswitch_mode" && value === mode) &&
+      settingsMutationsInFlight === 0, mode);
+  };
+  await chooseCodexMode("Home", "off");
   const codexOff = await page.evaluate(() => ({
     handLog: [...(window.__CODEX_HAND_LOG__ ?? [])],
     noteShown: !document.getElementById("codex-switch-note").hidden,
     value: document.getElementById("codex-autoswitch").value,
   }));
-  await page.selectOption("#codex-autoswitch", "auto");
-  await page.waitForTimeout(60);
+  await chooseCodexMode("End", "auto");
   const codexAuto = await page.evaluate(async ({ plan }) => {
     window.__CODEX_SWITCH_PLAN__ = plan;
     await refreshCodexAccounts();
     return {
       noteShown: !document.getElementById("codex-switch-note").hidden,
       applies: (window.__CODEX_SWITCH_APPLIES__ ?? []).length,
+      hand: window.__CODEX_HAND_LOG__.at(-1)?.[2],
       value: document.getElementById("codex-autoswitch").value,
     };
   }, { plan: codexPlan("auto", codexSwitchDecision, "tok-codex-auto-1") });
@@ -1032,14 +1109,16 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     "mode select commits via set_codex_autoswitch_mode, and off/auto modes show no ask proposal and apply nothing from UI",
     codexOff.handLog[0]?.[0] === "set_codex_autoswitch_mode" &&
       codexOff.handLog[0]?.[1] === "off" &&
+      codexOff.handLog[0]?.[2] === "person" && codexAuto.hand === "person" &&
       !codexOff.noteShown && codexOff.value === "off" &&
       !codexAuto.noteShown && codexAuto.applies === 0 && codexAuto.value === "auto",
     JSON.stringify({ codexOff, codexAuto }),
   );
 
   // Back to ask mode: dismissal hides the current token, keeps hidden on re-read, and reappears on a new token.
-  await page.selectOption("#codex-autoswitch", "ask");
+  await chooseCodexMode("ArrowUp", "ask");
   await page.evaluate(({ plan }) => {
+    document.getElementById("codex-autoswitch").removeAttribute("size");
     window.__CODEX_SWITCH_PLAN__ = plan;
     return refreshCodexAccounts();
   }, { plan: codexPlan("ask", codexSwitchDecision, "tok-codex-dismiss-1") });
@@ -1076,8 +1155,9 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     return window.__CODEX_USAGE_FORCED__ ?? 0;
   });
   await page.click("#codex-switch-now");
-  await page.waitForFunction(() => window.__CODEX_ACCOUNTS__?.active === "codex-beta-2222");
-  await page.waitForTimeout(60);
+  await page.waitForFunction((before) => codexAccountReport.active === "codex-beta-2222" &&
+    document.getElementById("codex-switch-note").hidden &&
+    window.__CODEX_USAGE_FORCED__ > before && window.__AGENTS_REFRESHES__ > 0, forcedBefore);
   const accepted = await page.evaluate((before) => ({
     handLog: [...(window.__CODEX_HAND_LOG__ ?? [])],
     active: codexAccountReport.active,
@@ -1100,25 +1180,44 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
     JSON.stringify(accepted),
   );
 
-  // Apply failure keeps controls operational and refreshes plan.
+  // After cooldown the same account and usage can yield the very same proposal.
   await page.evaluate(({ accounts, plan }) => {
+    window.__CODEX_ACCOUNTS__ = accounts;
+    window.__CODEX_SWITCH_PLAN__ = plan;
+    return refreshCodexAccounts();
+  }, { accounts: codexAccounts, plan: codexPlan("ask", codexSwitchDecision, "tok-codex-accept-2") });
+  await page.click("#codex-switch-now");
+  await page.waitForFunction(() => !applyingCodexSwitch &&
+    codexAccountReport.active === window.__CODEX_ACCOUNTS__.active);
+  const again = await page.evaluate(() => ({
+    active: codexAccountReport.active,
+    count: window.__CODEX_SWITCH_APPLIES__.filter(({ token }) => token === "tok-codex-accept-2").length,
+  }));
+  ok(
+    "the same Codex proposal after cooldown can be accepted again exactly once",
+    again.active === "codex-beta-2222" && again.count === 2,
+    JSON.stringify(again),
+  );
+
+  // Apply failure keeps controls operational and refreshes plan.
+  await page.evaluate(({ accounts, plan, freshPlan }) => {
     window.__CODEX_ACCOUNTS__ = JSON.parse(JSON.stringify(accounts));
     window.__CODEX_SWITCH_PLAN__ = plan;
-    window.__CODEX_SWITCH_REFUSES__ = "전환 제안이 이미 변경되었습니다. 최신 사용량을 확인해 주세요.";
+    window.__CODEX_PLAN_AFTER_REFUSAL__ = freshPlan;
     return refreshCodexAccounts();
   }, {
     accounts: codexAccounts,
     plan: codexPlan("ask", codexSwitchDecision, "tok-codex-fail-1"),
+    freshPlan: codexPlan("ask", codexSwitchDecision, "tok-codex-recovered-2"),
   });
-  await page.waitForFunction(() => !document.getElementById("codex-switch-note").hidden);
-  await page.evaluate(({ freshPlan }) => {
-    window.__CODEX_SWITCH_PLAN__ = freshPlan;
-  }, { freshPlan: codexPlan("ask", codexSwitchDecision, "tok-codex-recovered-2") });
+  await page.waitForFunction(() => offeredCodexSwitchToken === "tok-codex-fail-1");
   await page.click("#codex-switch-now");
-  await page.waitForTimeout(80);
+  await page.waitForFunction(() => offeredCodexSwitchToken === "tok-codex-recovered-2");
   const afterApplyFailure = await page.evaluate(() => {
-    window.__CODEX_SWITCH_REFUSES__ = null;
+    delete window.__CODEX_PLAN_AFTER_REFUSAL__;
     return {
+      tried: window.__CODEX_SWITCH_APPLIES__.at(-1)?.token,
+      offered: offeredCodexSwitchToken,
       active: codexAccountReport.active,
       selectEnabled: !document.getElementById("codex-autoswitch").disabled,
       nowEnabled: !document.getElementById("codex-switch-now").disabled,
@@ -1128,7 +1227,9 @@ export async function testAccountSwitch(browser, origin, standBackend, ok) {
   });
   ok(
     "apply_codex_account_switch failure leaves account unchanged, refreshes plan, and keeps all user controls operational",
-    afterApplyFailure.active === "codex-alpha-1111" &&
+    afterApplyFailure.tried === "tok-codex-fail-1" &&
+      afterApplyFailure.offered === "tok-codex-recovered-2" &&
+      afterApplyFailure.active === "codex-alpha-1111" &&
       afterApplyFailure.selectEnabled &&
       afterApplyFailure.nowEnabled &&
       afterApplyFailure.dismissEnabled &&

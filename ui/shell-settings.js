@@ -6661,13 +6661,13 @@ el("account-add").addEventListener("click", async () => {
  * and reads `~/.codex` live to say whose it is (:215812) — so it is drawn as a
  * row a person can pick, not as the absence of one. */
 let codexAccountReport = { accounts: [], can_add: false };
+let codexLoginRevision = 0;
 let addingCodexAccount = false;
 let codexAutoSwitchMode = "ask";
 let codexSwitchPlan = null;
 let codexSwitchPlanError = false;
 let codexPlanSeq = 0;
 let applyingCodexSwitch = false;
-let appliedCodexSwitchToken = null;
 let offeredCodexSwitchToken = null;
 let dismissedCodexSwitchToken = null;
 
@@ -6765,15 +6765,27 @@ async function refreshCodexSwitchPlan() {
 }
 
 async function refreshCodexAccounts({ verify = true } = {}) {
+  // Usage polls refresh the selection, but only the CLI knows which logins
+  // expired. Keep its verdicts and let a pending check finish across polls.
+  const revision = verify ? ++codexLoginRevision : codexLoginRevision;
   try {
-    codexAccountReport = (await invoke("codex_account_list")) ?? { accounts: [], can_add: false };
+    const report = (await invoke("codex_account_list")) ?? { accounts: [], can_add: false };
+    if (revision !== codexLoginRevision) return;
+    if (!verify) {
+      const expired = new Set((codexAccountReport.accounts ?? []).filter(row => row.login_expired).map(row => row.id));
+      for (const row of report.accounts ?? []) {
+        if (row.signed_in && expired.has(row.id)) row.login_expired = true;
+      }
+    }
+    codexAccountReport = report;
   } catch (error) {
+    if (revision !== codexLoginRevision) return;
     showError(error);
     codexAccountReport = { accounts: [], can_add: false };
   }
   paintCodexAccounts();
   await refreshCodexSwitchPlan();
-  if (verify && codexAccountReport.accounts?.length) void verifyCodexAccounts();
+  if (verify && revision === codexLoginRevision && codexAccountReport.accounts?.length) void verifyCodexAccounts();
 }
 
 /* The truth about the TOKENS, asked of the CLI after the rows are on screen.
@@ -6781,18 +6793,17 @@ async function refreshCodexAccounts({ verify = true } = {}) {
  * same reason: the store only knows whether `auth.json` has something in it,
  * and a token that has died leaves that file exactly as it was — so a dead
  * account read as a healthy row with a workspace label on it. Rows repaint
- * only when the verdict changes something, and a report replaced while the ask
- * was in flight is left alone: the answer belongs to the rows it was asked
- * about. */
+ * only when the verdict changes something. A new check or login change
+ * supersedes the old answer, even if the same account id is still present. */
 async function verifyCodexAccounts() {
-  const asked = codexAccountReport;
+  const revision = codexLoginRevision;
   let verdicts;
   try {
     verdicts = (await invoke("verify_codex_accounts")) ?? [];
   } catch {
     return;
   }
-  if (codexAccountReport !== asked || verdicts.length === 0) return;
+  if (revision !== codexLoginRevision || verdicts.length === 0) return;
   const dead = new Map(verdicts);
   let moved = false;
   for (const row of codexAccountReport.accounts ?? []) {
@@ -6880,6 +6891,7 @@ function codexSystemRow() {
  * verbs below all wait for the CLI's browser round trip before they answer, so
  * by the time this runs the new login is on disk. */
 function codexLoginMoved() {
+  codexLoginRevision += 1;
   paintCodexAccounts();
   void refreshCodexUsage(true);
   void refreshAgents();
@@ -6889,7 +6901,8 @@ function codexLoginMoved() {
 }
 
 async function applyCodexAccountSwitch(token, hand = handNow()) {
-  if (!token || applyingCodexSwitch || token === appliedCodexSwitchToken) return;
+  // A later plan can have the same token after cooldown. Only block overlapping presses.
+  if (!token || applyingCodexSwitch) return;
   if (token !== codexSwitchPlan?.token) {
     showError(t("settings.accounts.switchStale", "제안이 바뀌어 그 제안으로는 바꾸지 않았습니다 — 지금 제안을 확인하세요"));
     await refreshCodexSwitchPlan();
@@ -6907,8 +6920,6 @@ async function applyCodexAccountSwitch(token, hand = handNow()) {
     await refreshCodexAccounts();
     return;
   }
-  applyingCodexSwitch = false;
-  appliedCodexSwitchToken = token;
   dismissedCodexSwitchToken = null;
   if (nextPlan && typeof nextPlan === "object") {
     codexPlanSeq += 1;
@@ -6920,6 +6931,7 @@ async function applyCodexAccountSwitch(token, hand = handNow()) {
   } catch (error) {
     showError(String(error));
   }
+  applyingCodexSwitch = false;
   codexLoginMoved();
   const targetId = nextPlan?.active ?? codexAccountReport.active;
   if (targetId) {
