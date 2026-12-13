@@ -16565,6 +16565,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn d12_tui_next_permission_ignores_digit_after_cancelled_text() {
+        use crossterm::event::{KeyCode, KeyEvent};
+
+        check_cancelled_permission_digits(&[KeyEvent::from(KeyCode::Char('x')), KeyEvent::from(KeyCode::Char('1'))]);
+    }
+
+    #[tokio::test]
+    async fn d12_tui_next_permission_ignores_cancelled_modified_digit() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        check_cancelled_permission_digits(&[KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT)]);
+    }
+
+    fn check_cancelled_permission_digits(keys: &[crossterm::event::KeyEvent]) {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use runtime::message_stream::PermissionDecision;
+
+        for peeked in 0..=keys.len() {
+            let ids = BlockIdGen::default();
+            let mut ui = marks_turn();
+            let (old_prompt, mut previous) = permission_prompt(&ids, "toolu_previous", "bash");
+            ui.block(old_prompt);
+            let mut stream = closing_stream(keys.iter().copied().map(Event::Key));
+            for _ in 0..peeked {
+                assert!(stream.poll_one_ready());
+            }
+            assert!(super::apply_turn_ide_command(
+                super::Command::CancelTurn { turn_id: None }, &mut stream, &mut ui,
+                &mut ClosingTurnControl::default(), None, &mut super::TurnPriorityState::default(),
+            ));
+            assert_eq!(previous.try_recv(), Ok(PermissionDecision::Deny));
+            finish_turn_for_test(&mut ui, None);
+            let (prompt, mut next) = permission_prompt(&ids, "toolu_next", "bash");
+            ui.block(prompt);
+            let fresh = KeyEvent::from(KeyCode::Char('1'));
+            stream.inner.items.push_back(Some(Ok(Event::Key(fresh))));
+            let mut exit_after = false;
+            let control = ClosingTurnControl::default();
+            for key in keys {
+                let event = take_ready_closing_event(&mut stream);
+                assert_eq!(event, Event::Key(*key));
+                ui.turn_key(key, &control, &mut exit_after, None);
+                assert!(matches!(next.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
+                    "old key {key:?} answered a new prompt after {peeked} peeks");
+            }
+            assert_eq!(take_ready_closing_event(&mut stream), Event::Key(fresh));
+            ui.turn_key(&fresh, &control, &mut exit_after, None);
+            assert_eq!(next.try_recv(), Ok(PermissionDecision::AllowOnce));
+            assert!(!exit_after);
+        }
+    }
+
+    #[tokio::test]
     async fn d8_tui_inbox_only_consumes_confirmations_received_before_stop() {
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
         use futures_util::StreamExt as _;
