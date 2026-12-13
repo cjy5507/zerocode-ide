@@ -13491,6 +13491,590 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct RecordingTurnControl {
+        cancels: std::cell::Cell<usize>,
+    }
+
+    impl super::TurnControl for RecordingTurnControl {
+        fn on_interrupt_to_send(&self) {}
+
+        fn on_cancel_turn(&self) {
+            self.cancels.set(self.cancels.get() + 1);
+        }
+
+        fn on_steer(&self, _text: String) -> bool {
+            false
+        }
+
+        fn on_steer_notice(&mut self, _text: String) {}
+    }
+
+    struct ScriptedEvents {
+        items: std::collections::VecDeque<Option<std::io::Result<crossterm::event::Event>>>,
+        polls: usize,
+    }
+
+    impl ScriptedEvents {
+        fn pending() -> Self {
+            Self {
+                items: std::collections::VecDeque::new(),
+                polls: 0,
+            }
+        }
+
+        fn with_result(item: Option<std::io::Result<crossterm::event::Event>>) -> Self {
+            Self {
+                items: std::collections::VecDeque::from([item]),
+                polls: 0,
+            }
+        }
+    }
+
+    impl futures_util::Stream for ScriptedEvents {
+        type Item = std::io::Result<crossterm::event::Event>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            let this = self.get_mut();
+            this.polls += 1;
+            this.items
+                .pop_front()
+                .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum TerminalLossKind {
+        Signal,
+        Eof,
+        Error,
+    }
+
+    struct IdeTestHarness {
+        channel: events::EventsChannel,
+        subscriber_lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>>,
+        _subscriber_write: tokio::net::tcp::OwnedWriteHalf,
+        rpc_lines: tokio::io::Lines<tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>>,
+        rpc_write: tokio::net::tcp::OwnedWriteHalf,
+        next_rpc_id: u64,
+    }
+
+    impl IdeTestHarness {
+        async fn open() -> Self {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            use tokio::net::TcpStream;
+
+            let config = events::EventsConfig {
+                bind: "127.0.0.1:0".to_string(),
+                token: None,
+                session_id: "tui-test-session".to_string(),
+                addr_file: None,
+                discovery_file: None,
+            };
+            let mut channel = events::EventsChannel::bind(&config)
+                .await
+                .expect("bind test events channel");
+            channel.serve(&config).expect("serve test events channel");
+
+            let subscriber_stream = TcpStream::connect(channel.local_addr())
+                .await
+                .expect("connect subscriber");
+            let (subscriber_read, mut subscriber_write) = subscriber_stream.into_split();
+            subscriber_write
+                .write_all(
+                    br#"{"jsonrpc":"2.0","id":1,"method":"session.subscribe","params":{"id":"tui-test-session"}}
+"#,
+                )
+                .await
+                .expect("write subscribe request");
+            let mut subscriber_lines = BufReader::new(subscriber_read).lines();
+            let subscriber_reply =
+                tokio::time::timeout(Duration::from_secs(2), subscriber_lines.next_line())
+                    .await
+                    .expect("subscribe reply timeout")
+                    .expect("read subscribe reply")
+                    .expect("subscribe reply line");
+            let subscriber_json: Value =
+                serde_json::from_str(&subscriber_reply).expect("parse subscribe reply");
+            assert_eq!(subscriber_json.get("id"), Some(&json!(1)));
+            assert!(subscriber_json.get("error").is_none(), "{subscriber_json}");
+
+            let rpc_stream = TcpStream::connect(channel.local_addr())
+                .await
+                .expect("connect rpc client");
+            let (rpc_read, rpc_write) = rpc_stream.into_split();
+            let rpc_lines = BufReader::new(rpc_read).lines();
+
+            Self {
+                channel,
+                subscriber_lines,
+                _subscriber_write: subscriber_write,
+                rpc_lines,
+                rpc_write,
+                next_rpc_id: 2,
+            }
+        }
+
+        async fn next_frame(&mut self) -> Value {
+            let line =
+                tokio::time::timeout(Duration::from_secs(2), self.subscriber_lines.next_line())
+                    .await
+                    .expect("frame timeout")
+                    .expect("read frame")
+                    .expect("frame line");
+            serde_json::from_str(&line).expect("parse frame JSON")
+        }
+
+        async fn rpc(&mut self, method: &str, params: Value) -> Value {
+            use tokio::io::AsyncWriteExt;
+
+            let id = self.next_rpc_id;
+            self.next_rpc_id += 1;
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            });
+            let mut line = serde_json::to_string(&request).expect("encode rpc request");
+            line.push('\n');
+            self.rpc_write
+                .write_all(line.as_bytes())
+                .await
+                .expect("write rpc request");
+            let reply = tokio::time::timeout(Duration::from_secs(2), self.rpc_lines.next_line())
+                .await
+                .expect("rpc reply timeout")
+                .expect("read rpc reply")
+                .expect("rpc reply line");
+            let parsed: Value = serde_json::from_str(&reply).expect("parse rpc reply");
+            assert_eq!(parsed.get("id"), Some(&json!(id)));
+            parsed
+        }
+
+        async fn park_block(&mut self, ui: &mut super::Ui, block: RenderBlock) -> u64 {
+            let prompt_id = self.channel.publish(&block).expect("published prompt id");
+            let frame = self.next_frame().await;
+            assert_eq!(frame.get("prompt_id"), Some(&json!(prompt_id)));
+            ui.block(block);
+            ui.tag_parked(Some(prompt_id));
+            assert_eq!(self.channel.live_prompts(), 1);
+            prompt_id
+        }
+    }
+
+    async fn run_terminal_loss_step(
+        kind: TerminalLossKind,
+        ui: &mut super::Ui,
+        control: &mut RecordingTurnControl,
+        channel: &events::EventsChannel,
+        state: &mut super::TurnPriorityState,
+    ) -> (super::TurnPriorityOutcome<&'static str>, ScriptedEvents) {
+        let mut pending_turn = std::future::pending::<&'static str>();
+        let waiting = ui.waiting_prompt();
+        let (event, stream) = match kind {
+            TerminalLossKind::Signal => {
+                let mut stream = ScriptedEvents::pending();
+                let event = super::poll_turn_priority_event(
+                    &mut pending_turn,
+                    std::future::ready(()),
+                    &mut stream,
+                    state.input_lost,
+                    Some(channel),
+                    waiting,
+                )
+                .await;
+                (event, stream)
+            }
+            TerminalLossKind::Eof => {
+                let mut stream = ScriptedEvents::with_result(None);
+                let event = super::poll_turn_priority_event(
+                    &mut pending_turn,
+                    std::future::pending::<()>(),
+                    &mut stream,
+                    state.input_lost,
+                    Some(channel),
+                    waiting,
+                )
+                .await;
+                (event, stream)
+            }
+            TerminalLossKind::Error => {
+                let mut stream = ScriptedEvents::with_result(Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "pty gone",
+                ))));
+                let event = super::poll_turn_priority_event(
+                    &mut pending_turn,
+                    std::future::pending::<()>(),
+                    &mut stream,
+                    state.input_lost,
+                    Some(channel),
+                    waiting,
+                )
+                .await;
+                (event, stream)
+            }
+        };
+        let outcome = super::apply_turn_priority_event(event, ui, control, Some(channel), state);
+        (outcome, stream)
+    }
+
+    async fn assert_no_repoll_after_input_loss(
+        harness: &mut IdeTestHarness,
+        stream: &mut ScriptedEvents,
+        state: &super::TurnPriorityState,
+        waiting: Option<(u64, super::PromptKind)>,
+    ) {
+        assert_eq!(stream.polls, 1);
+        let steer_reply = harness
+            .rpc(
+                "session.steer",
+                json!({ "id": "tui-test-session", "text": "ping" }),
+            )
+            .await;
+        assert!(steer_reply.get("error").is_none(), "{steer_reply}");
+        let mut pending_turn = std::future::pending::<()>();
+        let next_event = super::poll_turn_priority_event(
+            &mut pending_turn,
+            std::future::pending::<()>(),
+            stream,
+            state.input_lost,
+            Some(&harness.channel),
+            waiting,
+        )
+        .await;
+        assert!(matches!(
+            next_event,
+            super::TurnPriorityEvent::IdeCommand(super::Command::Steer { .. })
+        ));
+        assert_eq!(stream.polls, 1, "lost terminal stream must not be polled again");
+    }
+
+    #[tokio::test]
+    async fn tui_turn_termination_and_terminal_loss_dismiss_parked_permission_and_block_late_ide_answer()
+    {
+        use runtime::message_stream::PermissionDecision;
+
+        let ids = BlockIdGen::default();
+        let mut harness = IdeTestHarness::open().await;
+
+        for kind in [
+            TerminalLossKind::Signal,
+            TerminalLossKind::Eof,
+            TerminalLossKind::Error,
+        ] {
+            let mut ui = marks_turn();
+            ui.permission_mode = super::PermissionMode::DangerFullAccess;
+            let mut control = RecordingTurnControl::default();
+            let mut state = super::TurnPriorityState::default();
+
+            let turn_id = harness.channel.begin_turn();
+            let start_frame = harness.next_frame().await;
+            assert_eq!(start_frame.get("phase"), Some(&json!("start")));
+
+            let (perm_block, mut decision_rx) = permission_prompt(&ids, "toolu_term_perm", "bash");
+            let prompt_id = harness.park_block(&mut ui, perm_block).await;
+            assert_eq!(
+                ui.waiting_prompt(),
+                Some((prompt_id, super::PromptKind::Permission))
+            );
+
+            let (step, mut stream) =
+                run_terminal_loss_step(kind, &mut ui, &mut control, &harness.channel, &mut state)
+                    .await;
+            assert!(matches!(
+                step,
+                super::TurnPriorityOutcome::Continue { should_draw: false }
+            ));
+            assert!(ui.parked.is_none(), "parked permission must clear immediately");
+            assert!(ui.waiting_prompt().is_none());
+            assert_eq!(
+                decision_rx.try_recv(),
+                Ok(PermissionDecision::Deny),
+                "permission responder must deny immediately without escalation"
+            );
+            assert_eq!(harness.channel.live_prompts(), 0);
+            assert_eq!(control.cancels.get(), 1);
+            assert!(state.exit_after);
+            assert_eq!(ui.exit, Some(super::ExitReason::UserExit));
+
+            let retired_frame = harness.next_frame().await;
+            assert_eq!(retired_frame.get("type"), Some(&json!("prompt_resolved")));
+            assert_eq!(retired_frame.get("prompt_id"), Some(&json!(prompt_id)));
+            assert_eq!(retired_frame.get("by"), Some(&json!("dismissed")));
+
+            let late_reply = harness
+                .rpc(
+                    "permission.respond",
+                    json!({ "prompt_id": prompt_id, "decision": "allow_always" }),
+                )
+                .await;
+            assert!(late_reply.get("error").is_some(), "{late_reply}");
+            assert!(late_reply.get("result").is_none(), "{late_reply}");
+            assert_eq!(harness.channel.live_prompts(), 0);
+
+            let expect_input_lost = !matches!(kind, TerminalLossKind::Signal);
+            assert_eq!(state.input_lost, expect_input_lost);
+            if expect_input_lost {
+                assert_no_repoll_after_input_loss(
+                    &mut harness,
+                    &mut stream,
+                    &state,
+                    ui.waiting_prompt(),
+                )
+                .await;
+            }
+
+            ui.dismiss_parked_prompt(Some(&harness.channel));
+            harness
+                .channel
+                .end_turn(turn_id, events::TurnOutcome::Cancelled, None);
+            let end_frame = harness.next_frame().await;
+            assert_eq!(end_frame.get("type"), Some(&json!("turn")));
+            assert_eq!(end_frame.get("phase"), Some(&json!("end")));
+        }
+    }
+
+    #[tokio::test]
+    async fn tui_turn_termination_and_terminal_loss_dismiss_parked_question_and_block_late_ide_answer()
+    {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let ids = BlockIdGen::default();
+        let mut harness = IdeTestHarness::open().await;
+
+        for kind in [
+            TerminalLossKind::Signal,
+            TerminalLossKind::Eof,
+            TerminalLossKind::Error,
+        ] {
+            let mut ui = marks_turn();
+            let mut control = RecordingTurnControl::default();
+            let mut state = super::TurnPriorityState::default();
+
+            let turn_id = harness.channel.begin_turn();
+            let start_frame = harness.next_frame().await;
+            assert_eq!(start_frame.get("phase"), Some(&json!("start")));
+
+            let (question_block, mut answer_rx) =
+                freeform_question_prompt(&ids, "터미널 종료 중 계속할까요?");
+            let prompt_id = harness.park_block(&mut ui, question_block).await;
+            assert_eq!(
+                ui.waiting_prompt(),
+                Some((prompt_id, super::PromptKind::Question))
+            );
+
+            let (step, mut stream) =
+                run_terminal_loss_step(kind, &mut ui, &mut control, &harness.channel, &mut state)
+                    .await;
+            assert!(matches!(
+                step,
+                super::TurnPriorityOutcome::Continue { should_draw: false }
+            ));
+            assert!(ui.parked.is_none(), "parked question must clear immediately");
+            assert!(ui.waiting_prompt().is_none());
+            assert_eq!(
+                answer_rx.try_recv(),
+                Err(TryRecvError::Closed),
+                "question responder must close immediately on terminal loss"
+            );
+            assert_eq!(harness.channel.live_prompts(), 0);
+            assert_eq!(control.cancels.get(), 1);
+            assert!(state.exit_after);
+            assert_eq!(ui.exit, Some(super::ExitReason::UserExit));
+
+            let retired_frame = harness.next_frame().await;
+            assert_eq!(retired_frame.get("type"), Some(&json!("prompt_resolved")));
+            assert_eq!(retired_frame.get("prompt_id"), Some(&json!(prompt_id)));
+            assert_eq!(retired_frame.get("by"), Some(&json!("dismissed")));
+
+            let late_reply = harness
+                .rpc(
+                    "question.respond",
+                    json!({ "prompt_id": prompt_id, "answers": ["늦은 응답"] }),
+                )
+                .await;
+            assert!(late_reply.get("error").is_some(), "{late_reply}");
+            assert!(late_reply.get("result").is_none(), "{late_reply}");
+            assert_eq!(harness.channel.live_prompts(), 0);
+
+            let expect_input_lost = !matches!(kind, TerminalLossKind::Signal);
+            assert_eq!(state.input_lost, expect_input_lost);
+            if expect_input_lost {
+                assert_no_repoll_after_input_loss(
+                    &mut harness,
+                    &mut stream,
+                    &state,
+                    ui.waiting_prompt(),
+                )
+                .await;
+            }
+
+            ui.dismiss_parked_prompt(Some(&harness.channel));
+            harness
+                .channel
+                .end_turn(turn_id, events::TurnOutcome::Cancelled, None);
+            let end_frame = harness.next_frame().await;
+            assert_eq!(end_frame.get("type"), Some(&json!("turn")));
+            assert_eq!(end_frame.get("phase"), Some(&json!("end")));
+        }
+    }
+
+    async fn step_ide_answer(
+        ui: &mut super::Ui,
+        control: &mut RecordingTurnControl,
+        channel: &events::EventsChannel,
+        state: &mut super::TurnPriorityState,
+    ) -> super::TurnPriorityOutcome<&'static str> {
+        let mut pending_turn = std::future::pending::<&'static str>();
+        let mut open_stream = ScriptedEvents::pending();
+        let event = super::poll_turn_priority_event(
+            &mut pending_turn,
+            std::future::pending::<()>(),
+            &mut open_stream,
+            state.input_lost,
+            Some(channel),
+            ui.waiting_prompt(),
+        )
+        .await;
+        super::apply_turn_priority_event(event, ui, control, Some(channel), state)
+    }
+
+    #[tokio::test]
+    async fn tui_turn_normal_ide_answers_resolve_permission_and_question() {
+        use runtime::message_stream::PermissionDecision;
+
+        let ids = BlockIdGen::default();
+        let mut harness = IdeTestHarness::open().await;
+        let turn_id = harness.channel.begin_turn();
+        let start_frame = harness.next_frame().await;
+        assert_eq!(start_frame.get("phase"), Some(&json!("start")));
+
+        let mut ui = marks_turn();
+        let mut control = RecordingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+
+        let (perm_block, mut decision_rx) = permission_prompt(&ids, "toolu_ide_perm", "bash");
+        let perm_id = harness.park_block(&mut ui, perm_block).await;
+        let perm_reply = harness
+            .rpc(
+                "permission.respond",
+                json!({ "prompt_id": perm_id, "decision": "allow_once" }),
+            )
+            .await;
+        assert!(perm_reply.get("error").is_none(), "{perm_reply}");
+        let perm_outcome =
+            step_ide_answer(&mut ui, &mut control, &harness.channel, &mut state).await;
+        assert!(matches!(
+            perm_outcome,
+            super::TurnPriorityOutcome::Continue { should_draw: true }
+        ));
+        assert_eq!(decision_rx.try_recv(), Ok(PermissionDecision::AllowOnce));
+        assert!(ui.parked.is_none());
+        assert_eq!(harness.channel.live_prompts(), 0);
+        assert_eq!(control.cancels.get(), 0);
+        assert!(!state.exit_after);
+        assert_eq!(ui.exit, None);
+        let perm_retired = harness.next_frame().await;
+        assert_eq!(perm_retired.get("type"), Some(&json!("prompt_resolved")));
+        assert_eq!(perm_retired.get("prompt_id"), Some(&json!(perm_id)));
+        assert_eq!(perm_retired.get("by"), Some(&json!("ide")));
+        let duplicate_reply = harness
+            .rpc(
+                "permission.respond",
+                json!({ "prompt_id": perm_id, "decision": "allow_always" }),
+            )
+            .await;
+        assert!(duplicate_reply.get("error").is_some(), "{duplicate_reply}");
+
+        let (question_block, mut answer_rx) = freeform_question_prompt(&ids, "어느 옵션을 쓸까요?");
+        let question_id = harness.park_block(&mut ui, question_block).await;
+        let question_reply = harness
+            .rpc(
+                "question.respond",
+                json!({ "prompt_id": question_id, "answers": ["옵션 A"] }),
+            )
+            .await;
+        assert!(question_reply.get("error").is_none(), "{question_reply}");
+        let question_outcome =
+            step_ide_answer(&mut ui, &mut control, &harness.channel, &mut state).await;
+        assert!(matches!(
+            question_outcome,
+            super::TurnPriorityOutcome::Continue { should_draw: true }
+        ));
+        assert_eq!(answer_rx.try_recv(), Ok(vec!["옵션 A".to_string()]));
+        assert!(ui.parked.is_none());
+        assert_eq!(harness.channel.live_prompts(), 0);
+        assert_eq!(control.cancels.get(), 0);
+        assert!(!state.exit_after);
+        assert_eq!(ui.exit, None);
+        let question_retired = harness.next_frame().await;
+        assert_eq!(question_retired.get("type"), Some(&json!("prompt_resolved")));
+        assert_eq!(question_retired.get("prompt_id"), Some(&json!(question_id)));
+        assert_eq!(question_retired.get("by"), Some(&json!("ide")));
+
+        harness
+            .channel
+            .end_turn(turn_id, events::TurnOutcome::Completed, None);
+    }
+
+    #[tokio::test]
+    async fn tui_turn_completion_outranks_termination_and_terminal_loss() {
+        use runtime::message_stream::PermissionDecision;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        let ids = BlockIdGen::default();
+        let mut harness = IdeTestHarness::open().await;
+        let turn_id = harness.channel.begin_turn();
+        let start_frame = harness.next_frame().await;
+        assert_eq!(start_frame.get("phase"), Some(&json!("start")));
+
+        let mut ui = marks_turn();
+        let mut control = RecordingTurnControl::default();
+        let mut state = super::TurnPriorityState::default();
+        let (perm_block, mut decision_rx) = permission_prompt(&ids, "toolu_done_first", "bash");
+        let _ = harness.park_block(&mut ui, perm_block).await;
+
+        let mut ready_turn = std::future::ready("completed");
+        let mut eof_stream = ScriptedEvents::with_result(None);
+        let done_event = super::poll_turn_priority_event(
+            &mut ready_turn,
+            std::future::ready(()),
+            &mut eof_stream,
+            state.input_lost,
+            Some(&harness.channel),
+            ui.waiting_prompt(),
+        )
+        .await;
+        let done_outcome = super::apply_turn_priority_event(
+            done_event,
+            &mut ui,
+            &mut control,
+            Some(&harness.channel),
+            &mut state,
+        );
+        assert!(matches!(
+            done_outcome,
+            super::TurnPriorityOutcome::TurnDone(label) if *label == "completed"
+        ));
+        assert_eq!(control.cancels.get(), 0);
+        assert!(!state.exit_after);
+        assert!(!state.input_lost);
+        assert_eq!(ui.exit, None);
+        assert!(ui.parked.is_some());
+        assert_eq!(decision_rx.try_recv(), Err(TryRecvError::Empty));
+
+        ui.dismiss_parked_prompt(Some(&harness.channel));
+        assert_eq!(decision_rx.try_recv(), Ok(PermissionDecision::Deny));
+        harness
+            .channel
+            .end_turn(turn_id, events::TurnOutcome::Completed, None);
+    }
+
     #[test]
     fn tui_turn_final_answer_preserves_split_blocks_across_reconnect_copy_and_last_message() {
         use base64::Engine as _;
