@@ -7099,6 +7099,8 @@ function updateStage() {
     // shells arrive — one round trip, not a frame — and until then the leaf
     // is empty rather than showing a screen with nothing behind it.
     if (active.asleep) {
+      // Before the first visit restores the groups, their fallback is not a pick.
+      if (active.id !== activeTabId && paneSetsBehind.has(active.worktree)) continue;
       void wakeStoredTab(active);
       continue;
     }

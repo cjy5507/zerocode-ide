@@ -9235,7 +9235,9 @@ async function restoreWorktreeLayouts(
   // A split can put a sleeping tab on screen in another group. Repaint its
   // real position, but leave waking it to a pick, not that group's repaint.
   const seatInactive = (held) => {
-    for (const tab of held) if (tab.asleep) tab.waitForPick = true;
+    for (const tab of held) {
+      if (tab.asleep && !waking.has(tab.id)) tab.waitForPick = true;
+    }
     seatStoredTerms(worktree);
     if (worktree === activeWorktreePath) {
       renderTabs();
@@ -9385,6 +9387,8 @@ function wakeStoredConversations(worktree, sleeping, staged) {
       return;
     }
     try {
+      // A first visit can block a split's repaint, not this scheduled wake.
+      delete tab.waitForPick;
       await wakeStoredTab(tab);
     } catch (error) {
       // A wake that throws must not take the wakes behind it. Each stored
