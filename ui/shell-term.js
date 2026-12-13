@@ -7101,6 +7101,7 @@ function activePaneOf(tab) {
 }
 
 function setActivePane(tab, term) {
+  if (handNow() === "person") notePanePick(tab, term);
   if (tab.activePane === term) return;
   tab.activePane = term;
   paintActivePane(tab);
@@ -9768,6 +9769,7 @@ async function splitActivePane(direction) {
   if (tab?.kind !== "term") return;
   const source = activePaneOf(tab);
   if (source === null) return;
+  const navigation = beginNavigation(source);
   let term;
   try {
     // Always a plain shell. Orca's split — header button, context menu and
@@ -9793,11 +9795,14 @@ async function splitActivePane(direction) {
   equalizePanes(tab.layout);
   // The new pane takes the keyboard, the way Orca's does
   // (`addSplitLeafToLayout` activates the new leaf unless told otherwise).
-  tab.activePane = term;
+  if (navigation === latestNavigation) {
+    navigation.term = term;
+    tab.activePane = term;
+  }
   renderPanes(tab);
   updateStage();
   paintRunningCount();
-  keySink.focus();
+  if (navigation === latestNavigation) keySink.focus();
 }
 
 /* ⌘W inside a terminal closes the pane, not the tab.
@@ -10107,6 +10112,7 @@ function focusPane(step) {
     // second save of the same thing.
     tab.expandedPane = null;
     tab.activePane = wanted;
+    beginNavigation(wanted);
     renderPanes(tab);
   }
   keySink.focus();

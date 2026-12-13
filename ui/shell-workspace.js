@@ -1825,8 +1825,9 @@ function paintWorktreeSelection() {
  * has to move together or the twin is a half-twin; the class is the style
  * source and `aria-current` is the accessibility notation of the same fact. */
 function paintWorktreeActive() {
+  const selected = worktreeWrite?.path ?? activeWorktreePath;
   for (const row of worktreeList.querySelectorAll(".wt-row[data-worktree-path]")) {
-    const here = row.dataset.worktreePath === activeWorktreePath;
+    const here = row.dataset.worktreePath === selected;
     row.classList.toggle("is-active", here);
     const node = row.closest(".wt-node");
     node?.classList.toggle("is-active", here);
@@ -2656,8 +2657,7 @@ async function switchProject(path) {
   // file-tree contract already does this at boot; painting first here left
   // ignored paths undecorated until some later refresh and made the persisted
   // visibility choice appear to work only after it was toggled.
-  await Promise.allSettled([refreshScm(), readDir("")]);
-  await loadTree(fileTree, "");
+  await loadWorkspaceTree();
   paintProjectName(root.split("/").filter(Boolean).pop() ?? root);
   // A window with no terminal is a window you cannot work in. The restore is
   // the worktree switch's own: live tabs of this project's active workspace
@@ -6826,7 +6826,7 @@ async function refreshWorktrees() {
   let nextProjects;
   try {
     nextProjects = await invoke("project_catalog");
-    if (generation !== worktreeRefreshGeneration) return [];
+    if (generation !== worktreeRefreshGeneration || worktreeWrite) return [];
     projects = nextProjects;
     worktreeLandings = new Map();
     for (const project of projects) {
@@ -11093,6 +11093,29 @@ sidebarMenu.addEventListener("keydown", (event) => {
   items[(current + step + items.length) % items.length]?.focus();
 });
 
+// One choice can visit several worktrees when its terminal moves. A second
+// choice, even in the same worktree, supersedes every await of the first.
+let latestNavigation = null;
+
+function beginNavigation(term = null) {
+  latestNavigation = { term, hand: handMoved };
+  return latestNavigation;
+}
+
+// Only the backend writes must finish in order. A failed write leaves the
+// preceding directory in effect, even if the window never displayed it.
+let worktreeWrite = null;
+
+function notePanePick(tab, term) {
+  // The previous workspace's tabs may still be on screen while the new
+  // directory is being set. Picking one then is a workspace choice too.
+  if (worktreeWrite && tab?.worktree && tab.worktree !== worktreeWrite.path && term !== null) {
+    void focusAgentPane(tab.worktree, tab.id, term);
+  } else {
+    beginNavigation(term);
+  }
+}
+
 /* Move the window to a workspace. Both row objects and existing commands can
  * name the target; normalizing here keeps one activation path. Documents are
  * released before the root moves, while terminals and agents keep running in
@@ -11101,10 +11124,11 @@ sidebarMenu.addEventListener("keydown", (event) => {
  * empty for a person's own. */
 async function activateWorktree(
   target,
-  { firstTerminal = true, preserveSelection = false, answering = "" } = {},
+  { firstTerminal = true, preserveSelection = false, answering = "", navigation = null } = {},
 ) {
   const path = typeof target === "string" ? target : target?.path;
   if (!path) return false;
+  navigation ??= beginNavigation();
   // What the sheet was opened for is on stage now (t-84803).
   closeRailSheet("sidebar");
   // Going to an automation-born workspace switches the filter that hides them
@@ -11122,7 +11146,7 @@ async function activateWorktree(
   if (hideAutomationWorkspaces && automationBornPaths.has(path)) {
     setHideAutomationWorkspaces(false);
   }
-  if (path === activeWorktreePath) {
+  if (path === activeWorktreePath && !worktreeWrite) {
     if (!preserveSelection) {
       replaceWorktreeSelection(path);
       paintWorktreeSelection();
@@ -11165,38 +11189,73 @@ async function activateWorktree(
         if (back) setActiveTab(back.id);
         else if (!(await openLedgerSeatedAgent())) await openTermTab();
       }
+      if (navigation !== latestNavigation) return false;
       recordNavVisit(path);
     }
     return true;
   }
-  if (!(await letGoOfDocuments())) return false;
+  if (!worktreeWrite) {
+    if (!(await letGoOfDocuments())) return false;
+  }
+  if (navigation !== latestNavigation) return false;
 
   // Navigation has one primary workspace. Move that mark immediately instead
   // of leaving the old active card beside the newly selected one while the
   // backend switches roots. Modifier selection is the explicit exception: it
   // is a multi-workspace operation and keeps its independent selection set.
   const previousActiveWorktreePath = activeWorktreePath;
-  const previousSelection = preserveSelection ? null : [...selectedWorktreePaths];
-  const previousSelectionAnchor = selectionAnchorPath;
-  activeWorktreePath = path;
+  const previous = worktreeWrite;
+  if (previous?.path !== path) {
+    const lastWrite = previous?.result ?? Promise.resolve({ path: activeWorktreePath, branch: el("branch").textContent });
+    const pending = {
+      path,
+      selection: previous?.selection ?? [...selectedWorktreePaths],
+      anchor: previous ? previous.anchor : selectionAnchorPath,
+      result: lastWrite.then(async (last) => {
+        if (pending !== worktreeWrite || last.path === path) return last;
+        try {
+          return { path, branch: await invoke("set_active_worktree", { path }) };
+        } catch (error) {
+          return { ...last, error };
+        }
+      }),
+    };
+    worktreeWrite = pending;
+  }
+  const pending = worktreeWrite;
+  pending.navigation = navigation;
+  ++worktreeRefreshGeneration;
   if (!preserveSelection) replaceWorktreeSelection(path);
   paintWorktreeActive();
   paintWorktreeSelection();
 
-  let branch;
-  try {
-    branch = await invoke("set_active_worktree", { path });
-  } catch (error) {
-    activeWorktreePath = previousActiveWorktreePath;
-    if (previousSelection !== null) {
-      selectedWorktreePaths.clear();
-      for (const selected of previousSelection) selectedWorktreePaths.add(selected);
-      selectionAnchorPath = previousSelectionAnchor;
+  // The old file rows use paths relative to a directory that can change
+  // before its reply reaches the window.
+  el("activity-files").inert = true;
+  const applied = await pending.result;
+  if (pending !== worktreeWrite || pending.navigation !== navigation) return false;
+  worktreeWrite = null;
+  ++worktreeRefreshGeneration;
+  el("activity-files").inert = false;
+  const failed = applied.path !== path;
+  if (!failed) {
+    activeWorktreePath = path;
+  } else {
+    if (applied.path !== previousActiveWorktreePath) {
+      activeWorktreePath = applied.path;
+      replaceWorktreeSelection(applied.path);
+    } else {
+      activeWorktreePath = previousActiveWorktreePath;
+      if (!preserveSelection) {
+        selectedWorktreePaths.clear();
+        for (const selected of pending.selection) selectedWorktreePaths.add(selected);
+        selectionAnchorPath = pending.anchor;
+      }
     }
     paintWorktreeActive();
     paintWorktreeSelection();
-    showError(error);
-    return false;
+    showError(applied.error);
+    if (applied.path === previousActiveWorktreePath) return false;
   }
   syncBrowserPanes();
   // 다른 체크아웃의 리뷰 알약이 새 체크아웃 위에 서 있으면 안 된다 — 이제는
@@ -11212,6 +11271,7 @@ async function activateWorktree(
   setAutoOpen(false);
   setSettingsOpen(false);
   const label = el("branch");
+  const { branch } = applied;
   label.textContent = branch ?? "";
   label.hidden = !branch;
   // Three reads that do not depend on each other, awaited as one.
@@ -11231,16 +11291,15 @@ async function activateWorktree(
   // answer above, so it carries the name of the event it answers: a run of
   // typing reads it as the backend's move, not nobody's (t-97449). Only that
   // synchronous step is named; what the restore moves after its own reads is
-  // the restore's. A row the person pressed while the backend answered has
-  // moved `activeWorktreePath` on: that step is the person's, so it carries no
-  // name (v1.1.128 review t-97659 P3-1).
+  // the restore's.
   await Promise.allSettled([
-    answeringBackendEvent(activeWorktreePath === path ? answering : "", () => restoreActiveWorktreeTab({ firstTerminal })),
+    navigation === latestNavigation && answeringBackendEvent(answering, () => restoreActiveWorktreeTab({ firstTerminal })),
     reloadFileSurfaces(),
     refreshWorktrees(),
   ]);
-  recordNavVisit(path);
-  return true;
+  if (navigation !== latestNavigation) return false;
+  recordNavVisit(applied.path);
+  return !failed;
 }
 
 /* 고른 프로젝트가 바뀌면, 고른 프로젝트의 것만 보이는 화면들이 그 프로젝트로 다시 묻는다(빌드 카드 계획 §8): 작업 상황판의
@@ -11272,14 +11331,8 @@ async function reloadFileSurfaces() {
   fileHits.hidden = true;
   fileTextHits.hidden = true;
   fileTree.hidden = false;
-  // The badges come out of the same answer the panel does, so the tree waits
-  // on one git run rather than on two — and it waits BESIDE it rather than
-  // after it. `list_dir` is a directory walk and `scm_status` is a git
-  // subprocess; neither has anything the other needs, and the tree paints
-  // once both have landed. `allSettled` because a checkout whose git cannot
-  // be read still has files in it.
-  await Promise.allSettled([refreshScm(), readDir("")]);
-  await loadTree(fileTree, "");
+  fileTree.replaceChildren();
+  await loadWorkspaceTree();
 }
 
 /* ---- the create dialog ----------------------------------------------------
