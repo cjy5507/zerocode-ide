@@ -16420,6 +16420,12 @@ mod tests {
                     assert_eq!(nix::unistd::write(&pty.master, b"x\xed").unwrap(), 2);
                 } else if line == "send-utf8-rest" {
                     assert_eq!(nix::unistd::write(&pty.master, b"\x95\x9c").unwrap(), 2);
+                } else if line == "send-paste-prefix" {
+                    let bytes = b"\x1b[D\r\x1b[200~a\r\xed";
+                    assert_eq!(nix::unistd::write(&pty.master, bytes).unwrap(), bytes.len());
+                } else if line == "paste-stopped" {
+                    let bytes = b"\x95\x9c\x1b[201~\r";
+                    assert_eq!(nix::unistd::write(&pty.master, bytes).unwrap(), bytes.len());
                 } else if line == "send-batch" {
                     write_pty_batch(&pty.master, 1024, true);
                 } else if line == "leave-one-slot" {
@@ -16508,6 +16514,16 @@ mod tests {
         assert_eq!(inbox.stop_prefix(), 0);
         request("send-utf8-rest");
         assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Char('한')));
+        request("send-paste-prefix");
+        assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Left));
+        // Stop must see the decoded Enter without waiting for the paste terminator.
+        assert_eq!(inbox.stop_prefix(), 1);
+        assert_eq!(inbox.stop_prefix(), 1);
+        request("paste-stopped");
+        assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Enter));
+        assert_eq!(inbox.next().await.unwrap().unwrap(), Event::Paste("a\r한".into()));
+        assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Enter));
+        assert_eq!(inbox.stop_prefix(), 0);
         request("send-batch");
         while inbox.queued() < 1024 {
             tokio::task::yield_now().await;
