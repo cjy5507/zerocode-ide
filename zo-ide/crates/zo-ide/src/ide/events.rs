@@ -495,6 +495,17 @@ impl EventsChannel {
         shells: usize,
         helpers: usize,
     ) {
+        self.finish_turn(turn_id, outcome, error, (shells, helpers), false);
+    }
+
+    pub(crate) fn finish_turn(
+        &self,
+        turn_id: u64,
+        outcome: TurnOutcome,
+        error: Option<&str>,
+        (shells, helpers): (usize, usize),
+        stopped: bool,
+    ) {
         for prompt_id in self.state.drain_prompts() {
             self.state
                 .publish(&channel::wire::PromptResolvedFrame::new(
@@ -502,7 +513,7 @@ impl EventsChannel {
                     ResolvedBy::Dismissed,
                 ));
         }
-        self.state.end_turn();
+        self.state.finish_turn(!stopped && outcome == TurnOutcome::Completed);
         self.state.told_shells(shells);
         self.state.publish_snapshot(
             FRAME_TURN,
@@ -1489,6 +1500,107 @@ mod tests {
         events.retire_prompt(prompt_id, ResolvedBy::Pane);
         assert_eq!(waiting.await.expect("join"), None);
         assert_eq!(events.live_prompts(), 0);
+    }
+
+    #[tokio::test]
+    async fn d6_completion_successful_teammate_delivers_unnamed_steers_once() {
+        check_unread_steers(true, TurnOutcome::Completed, false, true).await;
+    }
+
+    #[tokio::test]
+    async fn d6_completion_only_a_successful_teammate_keeps_unread_steers() {
+        use TurnOutcome::{Cancelled, Completed, Failed};
+
+        for (teammate, outcome, stop) in [
+            (false, Completed, false),
+            (true, Cancelled, false),
+            (true, Failed, false),
+            (true, Completed, true),
+        ] {
+            check_unread_steers(teammate, outcome, stop, false).await;
+        }
+    }
+
+    async fn check_unread_steers(teammate: bool, outcome: TurnOutcome, stop: bool, keep: bool) {
+        use channel::wire::method;
+        let events = open_channel().await;
+        events.set_idle_steer(teammate);
+        let mut client = zerocode_harness::Client::connect(&events.local_addr().to_string(), None)
+            .await
+            .expect("connect to the session");
+        let turn = events.begin_turn();
+        let mut expected = Vec::new();
+        for text in ["first", "mail", "last"] {
+            let mut params = json!({"text": text});
+            if text == "mail" {
+                params["kind"] = json!("notice");
+                params["turn_id"] = json!(turn);
+                expected.push(Command::Notice { text: text.into() });
+            } else if keep {
+                expected.push(Command::Steer { text: text.into() });
+            }
+            let reply = client.call(method::STEER, params).await.unwrap();
+            assert_eq!(reply["turn_id"], turn);
+        }
+        if stop {
+            let reply = client.call(method::CANCEL_TURN, json!({"turn_id": turn})).await.unwrap();
+            assert_eq!(reply["cancelled"], true);
+        }
+        events.end_turn(turn, outcome, None);
+        let next = events.begin_turn();
+        assert_eq!(events.take_incoming(), expected, "{teammate} {outcome:?} {stop}");
+        events.end_turn(next, TurnOutcome::Completed, None);
+        assert!(events.take_incoming().is_empty());
+    }
+
+    #[tokio::test]
+    async fn d6_completion_a_named_steer_expires_on_its_own_connection() {
+        use channel::wire::{method, CODE_STEER_DENIED};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for (teammate, control) in [
+            (false, method::INFO), (true, method::INFO),
+            (true, method::CANCEL_TURN), (false, method::PERMISSION_RESPOND),
+        ] {
+            let events = open_channel().await;
+            events.set_idle_steer(teammate);
+            let turn = events.begin_turn();
+            let stream = tokio::net::TcpStream::connect(events.local_addr()).await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let steer = json!({"jsonrpc":"2.0", "id":1, "method":method::STEER,
+                "params":{"text":"only now", "turn_id":turn}});
+            // A second request proves the steer has reached the queue without
+            // relying on a delay or waiting for the turn to finish first.
+            let mut barrier = json!({"jsonrpc":"2.0", "id":2, "method":control, "params":{}});
+            let prompt = (control == method::PERMISSION_RESPOND)
+                .then(|| events.publish(&permission_block(0)).unwrap());
+            if let Some(prompt_id) = prompt {
+                barrier["params"] = json!({"prompt_id":prompt_id, "decision":"deny"});
+            }
+            write.write_all(format!("{steer}\n{barrier}\n").as_bytes()).await.unwrap();
+            let read_reply = |line: &str| serde_json::from_str::<serde_json::Value>(line).unwrap();
+            let deadline = std::time::Duration::from_secs(5);
+            let first = tokio::time::timeout(deadline, lines.next_line()).await.unwrap().unwrap().unwrap();
+            let reply = read_reply(&first);
+            assert_eq!(reply["id"], 2, "{reply}");
+            assert!(reply.get("error").is_none(), "{reply}");
+            if control == method::CANCEL_TURN {
+                assert_eq!(reply["result"]["cancelled"], true);
+            }
+            if let Some(prompt_id) = prompt {
+                let decision = tokio::time::timeout(deadline, events.answer(prompt_id)).await.unwrap();
+                assert_eq!(decision, Some(Answer::Permission(runtime::message_stream::PermissionDecision::Deny)));
+            }
+            events.end_turn(turn, TurnOutcome::Completed, None);
+            let next = events.begin_turn();
+            assert!(events.take_incoming().is_empty());
+            let last = tokio::time::timeout(deadline, lines.next_line()).await.unwrap().unwrap().unwrap();
+            let expired = read_reply(&last);
+            assert_eq!(expired["id"], 1);
+            assert_eq!(expired["error"]["code"], CODE_STEER_DENIED, "{expired}");
+            events.end_turn(next, TurnOutcome::Completed, None);
+        }
     }
 
     #[tokio::test]

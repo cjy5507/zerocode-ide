@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use runtime::message_stream::{PermissionDecision, RenderBlock, ToolCallStatus};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch, Notify};
+use tokio::sync::{broadcast, oneshot, watch, Notify};
 
 /// 구독자가 뒤처졌을 때 버퍼가 붙드는 줄 수. 한 턴의 델타는 이보다 훨씬
 /// 많지만, 뒤처진 구독자에게 중요한 것은 최신 상태이지 놓친 델타가 아니다 —
@@ -37,6 +37,23 @@ pub enum AnswerRefusal {
     NotWaiting,
     /// 프롬프트는 있는데 답의 종류가 다르다.
     WrongKind,
+}
+
+/// Why `session.steer` was refused by [`ChannelState::steer`] or
+/// [`ChannelState::queue_notice_for_turn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerRefusal {
+    /// No turn is running on a root session, where idle steers are refused.
+    NoRunningTurn,
+    /// A `turn_id` was named while no turn is running.
+    TurnNamedWhileIdle,
+    /// The named `turn_id` does not match the currently running turn.
+    WrongTurn {
+        /// Turn id named by the caller.
+        asked: u64,
+        /// Turn id currently running.
+        running: u64,
+    },
 }
 
 /// 등록된 프롬프트의 종류 — `permission.respond` 가 질문 프롬프트를,
@@ -237,25 +254,170 @@ struct PromptSlot {
     answer: watch::Sender<Option<Answer>>,
 }
 
-/// A queued command paired with the turn a `CancelTurn` is bound to.
-/// Non-cancel commands and idle direct `CancelTurn { turn_id: None }`
-/// injections carry `None` so turn boundaries leave them intact.
+/// A queued command paired with the running turn it belongs to, if any.
+///
+/// Running-turn `CancelTurn` and `Steer` commands carry `Some(turn_id)` so
+/// [`ChannelState::end_turn`], [`ChannelState::begin_turn`], and dequeue paths
+/// drop them once that turn is no longer active. Idle teammate steers, window
+/// `Notice` commands, `Close` commands, other turn-independent commands, and
+/// idle direct `push_command` injections carry `None` so turn boundaries leave
+/// them intact.
 struct QueuedCommand {
     command: Command,
-    cancel_turn: Option<u64>,
+    bound_turn: Option<u64>,
+    delivery: Delivery,
+}
+
+enum Delivery {
+    Ordinary,
+    TeammateHandoff,
+    Named(oneshot::Sender<()>),
 }
 
 impl QueuedCommand {
-    fn new(command: Command, cancel_turn: Option<u64>) -> Self {
+    fn new(command: Command, bound_turn: Option<u64>) -> Self {
         Self {
             command,
-            cancel_turn,
+            bound_turn,
+            delivery: Delivery::Ordinary,
         }
     }
 
-    fn is_stale_cancel(&self, current_turn: Option<u64>) -> bool {
-        self.cancel_turn
+    fn is_stale(&self, current_turn: Option<u64>) -> bool {
+        self.bound_turn
             .is_some_and(|bound| current_turn != Some(bound))
+    }
+
+    fn into_live(self, current_turn: Option<u64>) -> Option<Command> {
+        if self.is_stale(current_turn) {
+            return None;
+        }
+        if let Delivery::Named(receipt) = self.delivery {
+            // A disconnected caller can already have retried elsewhere.
+            receipt.send(()).ok()?;
+        }
+        Some(self.command)
+    }
+}
+
+/// Command FIFO paired with the exact count of queued turn-stop commands.
+///
+/// Maintaining `stop_count` across every mutation lets `pop_live_stop` return
+/// `None` in O(1) without scanning normal commands when no stop is queued.
+struct CommandQueue {
+    items: VecDeque<QueuedCommand>,
+    stop_count: usize,
+}
+
+impl CommandQueue {
+    fn new() -> Self {
+        Self {
+            items: VecDeque::new(),
+            stop_count: 0,
+        }
+    }
+
+    fn push_back(&mut self, queued: QueuedCommand) {
+        if queued.command.is_turn_stop() {
+            self.stop_count += 1;
+        }
+        self.items.push_back(queued);
+    }
+
+    fn pop_front(&mut self) -> Option<QueuedCommand> {
+        let queued = self.items.pop_front()?;
+        if queued.command.is_turn_stop() {
+            debug_assert!(self.stop_count > 0);
+            self.stop_count -= 1;
+        }
+        Some(queued)
+    }
+
+    fn remove(&mut self, index: usize) -> Option<QueuedCommand> {
+        let queued = self.items.remove(index)?;
+        if queued.command.is_turn_stop() {
+            debug_assert!(self.stop_count > 0);
+            self.stop_count -= 1;
+        }
+        Some(queued)
+    }
+
+    fn retain<F: FnMut(&mut QueuedCommand) -> bool>(&mut self, mut keep: F) {
+        let stop_count = &mut self.stop_count;
+        self.items.retain_mut(|queued| {
+            let kept = keep(queued);
+            if !kept && queued.command.is_turn_stop() {
+                debug_assert!(*stop_count > 0);
+                *stop_count -= 1;
+            }
+            kept
+        });
+        debug_assert_eq!(
+            self.stop_count,
+            self.items
+                .iter()
+                .filter(|queued| queued.command.is_turn_stop())
+                .count()
+        );
+    }
+
+    fn replace_notice(&mut self, text: String) -> usize {
+        let before = self.items.len();
+        self.retain(|queued| !matches!(queued.command, Command::Notice { .. }));
+        let replaced = before - self.items.len();
+        self.push_back(QueuedCommand::new(Command::Notice { text }, None));
+        replaced
+    }
+
+    fn restore_notice(&mut self, text: String) -> bool {
+        if self
+            .items
+            .iter()
+            .any(|queued| matches!(queued.command, Command::Notice { .. }))
+        {
+            return false;
+        }
+        self.push_back(QueuedCommand::new(Command::Notice { text }, None));
+        true
+    }
+
+    fn take_live(&mut self, current_turn: Option<u64>) -> Vec<Command> {
+        self.stop_count = 0;
+        std::mem::take(&mut self.items)
+            .into_iter()
+            .filter_map(|queued| queued.into_live(current_turn))
+            .collect()
+    }
+
+    fn pop_live(&mut self, current_turn: Option<u64>) -> Option<Command> {
+        while let Some(queued) = self.pop_front() {
+            if let Some(command) = queued.into_live(current_turn) {
+                return Some(command);
+            }
+        }
+        None
+    }
+
+    fn pop_live_stop(&mut self, current_turn: Option<u64>) -> Option<Command> {
+        if self.stop_count == 0 {
+            return None;
+        }
+        let mut index = 0;
+        while index < self.items.len() {
+            if self.items[index].is_stale(current_turn) {
+                let _ = self.remove(index);
+                if self.stop_count == 0 {
+                    return None;
+                }
+                continue;
+            }
+            if self.items[index].command.is_turn_stop() {
+                return self.remove(index).map(|queued| queued.command);
+            }
+            index += 1;
+        }
+        debug_assert_eq!(self.stop_count, 0);
+        None
     }
 }
 
@@ -291,7 +453,7 @@ pub struct ChannelState {
     /// tell a pane running a build from one that stopped (t-12076).
     running_calls: Mutex<HashSet<String>>,
     next_prompt_id: AtomicU64,
-    commands: Mutex<VecDeque<QueuedCommand>>,
+    commands: Mutex<CommandQueue>,
     commands_arrived: Notify,
     conversation_controls: std::sync::atomic::AtomicBool,
     conversation_busy: std::sync::atomic::AtomicBool,
@@ -336,7 +498,7 @@ impl ChannelState {
             prompts: Mutex::new(HashMap::new()),
             running_calls: Mutex::new(HashSet::new()),
             next_prompt_id: AtomicU64::new(1),
-            commands: Mutex::new(VecDeque::new()),
+            commands: Mutex::new(CommandQueue::new()),
             commands_arrived: Notify::new(),
             conversation_controls: std::sync::atomic::AtomicBool::new(false),
             conversation_busy: std::sync::atomic::AtomicBool::new(false),
@@ -789,16 +951,13 @@ impl ChannelState {
     /// 소켓에서 온 명령을 큐에 넣고 기다리는 쪽을 깨운다.
     pub fn push_command(&self, command: Command) {
         match command {
-            Command::CancelTurn { turn_id: None } => {
+            Command::CancelTurn { turn_id: None } | Command::Steer { .. } => {
                 let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-                let cancel_turn = *turn;
+                let bound_turn = *turn;
                 self.commands
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push_back(QueuedCommand::new(
-                        Command::CancelTurn { turn_id: None },
-                        cancel_turn,
-                    ));
+                    .push_back(QueuedCommand::new(command, bound_turn));
             }
             Command::CancelTurn {
                 turn_id: Some(turn_id),
@@ -853,6 +1012,90 @@ impl ChannelState {
             self.commands_arrived.notify_waiters();
         }
         (cancelled, running)
+    }
+
+    /// Atomically checks the active turn and queues a [`Command::Steer`].
+    ///
+    /// Only unnamed teammate instructions can outlive a successful turn.
+    /// While idle a teammate accepts them for its next turn; a root refuses.
+    pub fn steer(&self, asked: Option<u64>, text: String) -> Result<Option<u64>, SteerRefusal> {
+        self.queue_steer(asked, text, None)
+    }
+
+    pub(super) fn queue_steer(
+        &self,
+        asked: Option<u64>,
+        text: String,
+        receipt: Option<oneshot::Sender<()>>,
+    ) -> Result<Option<u64>, SteerRefusal> {
+        let accepted = {
+            let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+            let running = *turn;
+            match (asked, running) {
+                (_, None) if !self.accepts_idle_steer() => return Err(SteerRefusal::NoRunningTurn),
+                (Some(_), None) => return Err(SteerRefusal::TurnNamedWhileIdle),
+                (None, None) => {
+                    self.commands
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push_back(QueuedCommand::new(Command::Steer { text }, None));
+                    None
+                }
+                (Some(asked_id), Some(running_id)) if asked_id != running_id => {
+                    return Err(SteerRefusal::WrongTurn {
+                        asked: asked_id,
+                        running: running_id,
+                    });
+                }
+                (_, Some(running_id)) => {
+                    let mut queued = QueuedCommand::new(Command::Steer { text }, Some(running_id));
+                    queued.delivery = match receipt {
+                        Some(sender) => Delivery::Named(sender),
+                        None if asked.is_none() && self.accepts_idle_steer() => Delivery::TeammateHandoff,
+                        None => Delivery::Ordinary,
+                    };
+                    self.commands
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push_back(queued);
+                    Some(running_id)
+                }
+            }
+        };
+        self.commands_arrived.notify_waiters();
+        Ok(accepted)
+    }
+
+    /// Atomically checks an optional `turn_id` against the active turn and
+    /// queues a window notice (`bound_turn: None`, so it survives turn end to
+    /// open the next turn if not consumed during the running turn).
+    pub fn queue_notice_for_turn(
+        &self,
+        asked: Option<u64>,
+        text: String,
+    ) -> Result<(Option<u64>, usize), SteerRefusal> {
+        let (running, replaced) = {
+            let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+            let running = *turn;
+            match (asked, running) {
+                (Some(_), None) => return Err(SteerRefusal::TurnNamedWhileIdle),
+                (Some(asked_id), Some(running_id)) if asked_id != running_id => {
+                    return Err(SteerRefusal::WrongTurn {
+                        asked: asked_id,
+                        running: running_id,
+                    });
+                }
+                _ => {}
+            }
+            let replaced = self
+                .commands
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace_notice(text);
+            (running, replaced)
+        };
+        self.commands_arrived.notify_waiters();
+        Ok((running, replaced))
     }
 
     /// Only a frontend that handles the controls may advertise them.
@@ -912,12 +1155,11 @@ impl ChannelState {
     /// it replaced (t-75726): notices that arrive before a turn takes one are
     /// one turn, carrying the latest words.
     pub fn queue_notice(&self, text: String) -> usize {
-        let mut commands = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
-        let before = commands.len();
-        commands.retain(|queued| !matches!(queued.command, Command::Notice { .. }));
-        let replaced = before - commands.len();
-        commands.push_back(QueuedCommand::new(Command::Notice { text }, None));
-        drop(commands);
+        let replaced = self
+            .commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace_notice(text);
         self.commands_arrived.notify_waiters();
         replaced
     }
@@ -926,16 +1168,14 @@ impl ChannelState {
     /// a later one is already waiting: the later words win, as in
     /// [`Self::queue_notice`].
     pub fn restore_notice(&self, text: String) {
-        let mut commands = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
-        if commands
-            .iter()
-            .any(|queued| matches!(queued.command, Command::Notice { .. }))
-        {
-            return;
+        let inserted = self
+            .commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .restore_notice(text);
+        if inserted {
+            self.commands_arrived.notify_waiters();
         }
-        commands.push_back(QueuedCommand::new(Command::Notice { text }, None));
-        drop(commands);
-        self.commands_arrived.notify_waiters();
     }
 
     /// 큐를 비우고 가져간다.
@@ -946,46 +1186,25 @@ impl ChannelState {
         self.commands
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .drain(..)
-            .filter(|queued| !queued.is_stale_cancel(current_turn))
-            .map(|queued| queued.command)
-            .collect()
+            .take_live(current_turn)
     }
 
     fn pop_command(&self) -> Option<Command> {
         let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let current_turn = *turn;
-        let mut commands = self
-            .commands
+        self.commands
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        while let Some(queued) = commands.pop_front() {
-            if !queued.is_stale_cancel(current_turn) {
-                return Some(queued.command);
-            }
-        }
-        None
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_live(current_turn)
     }
 
     fn pop_stop_command(&self) -> Option<Command> {
         let turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         let current_turn = *turn;
-        let mut commands = self
-            .commands
+        self.commands
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut index = 0;
-        while index < commands.len() {
-            if commands[index].is_stale_cancel(current_turn) {
-                commands.remove(index);
-                continue;
-            }
-            if commands[index].command.is_turn_stop() {
-                return commands.remove(index).map(|queued| queued.command);
-            }
-            index += 1;
-        }
-        None
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_live_stop(current_turn)
     }
 
     /// 명령 하나가 올 때까지 기다린다.
@@ -1025,21 +1244,32 @@ impl ChannelState {
         self.commands
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|queued| !queued.is_stale_cancel(Some(turn_id)));
+            .retain(|queued| !queued.is_stale(Some(turn_id)));
         turn_id
     }
 
     /// 도는 턴을 지운다. 결과가 끝내 안 온 도구 호출도 함께 지운다 — 남겨 두면
     /// 다음 턴까지 「일하는 중」으로 서서 멈춘 판이 영영 안 끊긴다(t-12076).
-    /// 이 턴에 묶인 `CancelTurn` 도 같은 잠금 안에서 거둔다.
+    /// 이 턴에 묶인 `CancelTurn` 과 `Steer` 도 같은 잠금 안에서 거둔다.
     pub fn end_turn(&self) {
+        self.finish_turn(false);
+    }
+
+    pub(crate) fn finish_turn(&self, completed: bool) {
         {
             let mut turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-            *turn = None;
-            self.commands
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|queued| queued.cancel_turn.is_none());
+            let mut commands = self.commands.lock().unwrap_or_else(PoisonError::into_inner);
+            let handoff = completed && self.accepts_idle_steer()
+                && (commands.stop_count == 0 || !commands.items.iter().any(|queued| {
+                    queued.command.is_turn_stop() && !queued.is_stale(*turn)
+                }));
+            let ended = turn.take();
+            commands.retain(|queued| {
+                if handoff && queued.bound_turn == ended && matches!(queued.delivery, Delivery::TeammateHandoff) {
+                    queued.bound_turn = None;
+                }
+                !queued.is_stale(None)
+            });
         }
         self.running_calls
             .lock()
@@ -1056,6 +1286,28 @@ impl ChannelState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn d6_channel_disconnected_named_steer_skips_only_its_own_command() {
+        use super::{ChannelState, Command};
+        for batch in [false, true] {
+            let state = ChannelState::new("test".into());
+            let turn = state.begin_turn();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.queue_steer(Some(turn), "abandoned".into(), Some(tx)).unwrap();
+            drop(rx);
+            let (live_tx, mut live_rx) = tokio::sync::oneshot::channel();
+            state.queue_steer(Some(turn), "live".into(), Some(live_tx)).unwrap();
+            let expected = Command::Steer { text: "live".into() };
+            if batch {
+                assert_eq!(state.take_commands(), [expected]);
+            } else {
+                assert_eq!(state.pop_command(), Some(expected));
+            }
+            assert_eq!(live_rx.try_recv(), Ok(()));
+            assert!(state.take_commands().is_empty());
+        }
+    }
+
     #[test]
     fn conversation_controls_are_bounded_and_a_receipt_is_not_a_second_execution() {
         use zerocode_core::conversation_control::Action;
@@ -1077,7 +1329,32 @@ mod tests {
         assert!(state.queue_conversation_action(action, "control-test".into()).is_err());
     }
     use super::*;
+    use std::future::Future;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Poll, Wake, Waker};
     use runtime::message_stream::{BlockId, ToolCallId, ToolPreview, ToolResultBody};
+
+    struct WakeCounter(AtomicUsize);
+
+    impl WakeCounter {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(AtomicUsize::new(0)))
+        }
+
+        fn count(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     fn call(id: &str, status: ToolCallStatus) -> RenderBlock {
         RenderBlock::ToolCall {
@@ -1313,25 +1590,150 @@ mod tests {
         );
 
         state.push_command(Command::Steer { text: "only".to_string() });
-        let waiter = tokio::spawn({
-            let state = Arc::clone(&state);
-            async move { state.wait_stop_command().await }
-        });
-        tokio::task::yield_now().await;
-        state.push_command(Command::Steer { text: "still-not-stop".to_string() });
-        tokio::task::yield_now().await;
-        assert!(!waiter.is_finished());
-        state.push_command(Command::Close { reason: "parent_lost".to_string() });
-        assert_eq!(
-            waiter.await.expect("join stop waiter"),
-            Command::Close { reason: "parent_lost".to_string() }
-        );
+        let wakes = WakeCounter::new();
+        let task_waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&task_waker);
+        {
+            let mut wait = std::pin::pin!(state.wait_stop_command());
+            assert_eq!(wait.as_mut().poll(&mut cx), Poll::Pending);
+            assert_eq!(wakes.count(), 0);
+            state.push_command(Command::Steer { text: "still-not-stop".to_string() });
+            assert_eq!(wait.as_mut().poll(&mut cx), Poll::Pending);
+            let before_stop = wakes.count();
+            state.push_command(Command::Close { reason: "parent_lost".to_string() });
+            assert!(
+                wakes.count() > before_stop,
+                "pushing a real stop must wake the registered wait_stop_command waiter"
+            );
+            assert_eq!(
+                wait.as_mut().poll(&mut cx),
+                Poll::Ready(Command::Close { reason: "parent_lost".to_string() })
+            );
+        }
         assert_eq!(
             state.take_commands(),
             vec![
                 Command::Steer { text: "only".to_string() },
                 Command::Steer { text: "still-not-stop".to_string() },
             ]
+        );
+    }
+
+    #[test]
+    fn d6_channel_queue_stop_tracking_across_push_pop_replace_and_take() {
+        let state = ChannelState::new("s".to_string());
+        for i in 0..32 {
+            state.push_command(Command::OpenRun {
+                id: format!("run-{i}"),
+            });
+        }
+        state.push_command(Command::Close {
+            reason: "delivered".to_string(),
+        });
+        assert_eq!(state.queue_notice("notice-1".to_string()), 0);
+        assert_eq!(state.queue_notice("notice-2".to_string()), 1);
+        state.restore_notice("older-notice".to_string());
+
+        let wakes = WakeCounter::new();
+        let task_waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&task_waker);
+        {
+            let mut wait_stop = std::pin::pin!(state.wait_stop_command());
+            assert_eq!(wait_stop.as_mut().poll(&mut cx), Poll::Pending);
+            assert_eq!(wakes.count(), 0);
+            for i in 0..32 {
+                let mut wait_cmd = std::pin::pin!(state.wait_command());
+                assert_eq!(
+                    wait_cmd.as_mut().poll(&mut cx),
+                    Poll::Ready(Command::OpenRun {
+                        id: format!("run-{i}"),
+                    })
+                );
+            }
+            assert_eq!(wait_stop.as_mut().poll(&mut cx), Poll::Pending);
+            let before_stop = wakes.count();
+            state.push_command(Command::Close {
+                reason: "closed_by_parent".to_string(),
+            });
+            assert!(wakes.count() > before_stop);
+            assert_eq!(
+                wait_stop.as_mut().poll(&mut cx),
+                Poll::Ready(Command::Close {
+                    reason: "closed_by_parent".to_string(),
+                })
+            );
+        }
+        assert_eq!(
+            state.take_commands(),
+            vec![
+                Command::Close {
+                    reason: "delivered".to_string(),
+                },
+                Command::Notice {
+                    text: "notice-2".to_string(),
+                },
+            ]
+        );
+
+        state.push_command(Command::Close {
+            reason: "parent_lost".to_string(),
+        });
+        assert_eq!(
+            state.take_commands(),
+            vec![Command::Close {
+                reason: "parent_lost".to_string(),
+            }]
+        );
+        let mut wait_stop = std::pin::pin!(state.wait_stop_command());
+        assert_eq!(wait_stop.as_mut().poll(&mut cx), Poll::Pending);
+    }
+
+    #[test]
+    fn d6_channel_queue_retain_on_turn_boundaries_drops_running_steer_and_stops() {
+        let state = ChannelState::new("s".to_string());
+        let wakes = WakeCounter::new();
+        let task_waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&task_waker);
+
+        let first_turn = state.begin_turn();
+        state.push_command(Command::Steer {
+            text: "turn-steer".to_string(),
+        });
+        state.push_command(Command::CancelTurn { turn_id: None });
+        state.restore_notice("surviving-notice".to_string());
+        state.push_command(Command::Close {
+            reason: "lane_done".to_string(),
+        });
+        state.end_turn();
+
+        {
+            let mut wait_stop = std::pin::pin!(state.wait_stop_command());
+            assert_eq!(wait_stop.as_mut().poll(&mut cx), Poll::Pending);
+        }
+        assert_eq!(
+            state.take_commands(),
+            vec![
+                Command::Notice {
+                    text: "surviving-notice".to_string(),
+                },
+                Command::Close {
+                    reason: "lane_done".to_string(),
+                },
+            ]
+        );
+
+        state.push_command(Command::CancelTurn {
+            turn_id: Some(first_turn),
+        });
+        let _next_turn = state.begin_turn();
+        let mut wait_stop = std::pin::pin!(state.wait_stop_command());
+        assert_eq!(wait_stop.as_mut().poll(&mut cx), Poll::Pending);
+        let before = wakes.count();
+        state.push_command(Command::CancelTurn { turn_id: None });
+        assert!(wakes.count() > before);
+        assert_eq!(
+            wait_stop.as_mut().poll(&mut cx),
+            Poll::Ready(Command::CancelTurn { turn_id: None })
         );
     }
 

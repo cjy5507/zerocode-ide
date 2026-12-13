@@ -585,17 +585,20 @@ async fn steering_only_lands_while_a_turn_is_running() {
     }
 
     let turn = channel.begin_turn();
-    connect(&channel, None)
-        .await
-        .steer(SESSION, "대신 이걸 봐", Some(turn))
-        .await
-        .expect("steer");
+    let mut client = connect(&channel, None).await;
+    let (reply, command) = tokio::time::timeout(PATIENCE, async {
+        tokio::join!(client.steer(SESSION, "대신 이걸 봐", Some(turn)), channel.next_command())
+    })
+    .await
+    .expect("a live steer is acknowledged as soon as the pane takes it");
+    assert_eq!(reply.expect("steer"), json!({"turn_id":turn, "receipt":"consumed"}));
     assert_eq!(
-        channel.take_incoming(),
-        vec![Command::Steer {
+        command,
+        Command::Steer {
             text: "대신 이걸 봐".to_string()
-        }]
+        }
     );
+    assert!(channel.take_incoming().is_empty());
 }
 
 #[tokio::test]

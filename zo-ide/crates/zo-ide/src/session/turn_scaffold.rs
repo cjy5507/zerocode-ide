@@ -277,7 +277,7 @@ impl TurnScaffold<'_> {
             return;
         };
         let (result, error) = outcome.turn_outcome();
-        channel.end_turn_leaving(turn_id, result, error, self.shells, self.helpers);
+        channel.finish_turn(turn_id, result, error, (self.shells, self.helpers), self.cancelled());
     }
 
     /// The turn leaves `shells` and `helpers` of its own running. Told before
@@ -720,6 +720,31 @@ mod tests {
                 return frame;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn d6_completion_a_consumed_stop_prevents_replaying_a_teammate_steer() {
+        use crate::ide::channel::wire::method;
+        use crate::ide::events::Command;
+        use serde_json::json;
+
+        let (channel, mut lines, _write) = open_subscribed_channel().await;
+        channel.set_idle_steer(true);
+        let mut client = zerocode_harness::Client::connect(&channel.local_addr().to_string(), None)
+            .await
+            .expect("connect to the teammate");
+        let mut scaffold = test_scaffold(Some(SteeringQueue::default()));
+        scaffold.ide = Some(&channel);
+        scaffold.turn_id = Some(channel.begin_turn());
+        client.call(method::STEER, json!({"text": "edit"})).await.unwrap();
+        client.call(method::CANCEL_TURN, json!({})).await.unwrap();
+        assert!(matches!(channel.next_stop_command().await, Command::CancelTurn { .. }));
+        scaffold.cancel_turn();
+        scaffold.finish(&Ok(()));
+
+        let end = next_turn_end_frame(&mut lines, &mut Vec::new()).await;
+        assert_eq!(end["outcome"], "completed");
+        assert!(channel.take_incoming().is_empty());
     }
 
     #[tokio::test]
