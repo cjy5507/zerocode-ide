@@ -107,7 +107,12 @@ export async function testRestartSamePanes(browser, origin, ok) {
         focusedPane = stageGroups()[0];
         await restoreActiveWorktreeTab();
         await storedWakesSettled(B);
-        await reopenStageTab({ kind: "board" });
+        window.__RESTART__.stage[B] = {
+          root: { type: "leaf" },
+          groups: [{ tabs: [{ kind: "board" }], active: 0 }],
+          focused: 0,
+        };
+        await restoreStageLayout(B);
         const board = tabs.find((tab) => tab.worktree === B && tab.kind === "board");
         const byId = (id) => tabs.find((tab) => tab.worktree === B && tab.storedId === id);
         // The stage divided: the board and the zo conversation on the left,

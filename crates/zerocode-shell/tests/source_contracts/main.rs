@@ -40183,9 +40183,12 @@ mod tests {
             window.contains("artifacts: { build: buildArtifactsView, paint: paintArtifactsStage }"),
             "the `artifacts` doc kind is not in DOC_VIEWS"
         );
+        let reopening = block_after(&code, "async function reopenStageTab(tab) {");
         assert!(
-            window.contains("if (tab.kind === \"artifacts\") return openArtifacts("),
-            "a restored artifacts tab does not reopen"
+            reopening.contains(
+                "if (tab.kind === \"artifacts\") return () => openArtifacts({ fresh: true });"
+            ),
+            "a restored artifacts tab must defer opening with a fresh catalog"
         );
     }
 

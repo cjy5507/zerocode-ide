@@ -8300,6 +8300,8 @@ async function restoreStageLayout(worktree) {
           } else if (tab.kind === "changes") {
             ready({ pane: ids[at] }, { focus: false });
           } else if (preserveFocus) {
+            // Keep the fresh read for the first showing without taking focus.
+            if (tab.kind === "artifacts") artifactAskedAt = 0;
             openTab({ id, kind: tab.kind, pane: ids[at] }, { focus: false });
           } else {
             focusedPane = ids[at];

@@ -8149,6 +8149,9 @@ function artifactScopeQuery() {
 }
 
 async function refreshArtifacts() {
+  // 요청할 때 표시를 지운다. 다시 그려도 같은 요청을 더하지 않고,
+  // 이전 응답이 아직 보이지 않는 복원 탭의 새 요청을 지우지도 않는다.
+  artifactAskedAt = Date.now();
   if (artifactAsking) {
     artifactAskAgain = true;
     return;
@@ -8225,7 +8228,6 @@ async function refreshArtifacts() {
     artifactError = String(error);
   } finally {
     artifactAsking = false;
-    artifactAskedAt = Date.now();
   }
   artifactBodyMatches = null;
   if (artifactSelectedId && !artifactRows.has(artifactSelectedId)
