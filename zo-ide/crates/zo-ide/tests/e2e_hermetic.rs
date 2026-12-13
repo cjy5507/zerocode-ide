@@ -12739,7 +12739,7 @@ async fn e2e_an_unattended_run_refuses_a_kill_only_a_person_may_allow() {
         ("bash", serde_json::json!({ "command": format!("kill $(cat {})", pid_file.display()) })),
     ], "kill-unanswered").await.unwrap();
     let output = run_pipe_with_env(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"], b"Stop the stray sleep.\n/exit\n",
+        &["--plain", "--permission-mode", "danger-full-access"], b"Stop the stray sleep.\n",
         &[("ZEROCODE_WINDOW_PID", window.as_str())]).unwrap();
     let lived = bait.try_wait().expect("the bait can be asked").is_none();
     let _ = bait.kill();
@@ -12764,8 +12764,9 @@ async fn e2e_an_unattended_run_still_approves_an_ordinary_escalation_once() {
         ("bash", serde_json::json!({ "command": "touch approved-once.txt && printf approved-once-ran" })),
     ], "ordinary-approved").await.unwrap();
     let output = run_pipe(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "workspace-write"], b"Touch the marker.\n/exit\n").unwrap();
+        &["--plain", "--permission-mode", "workspace-write"], b"Touch the marker.\n").unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(layout.cwd.join("approved-once.txt").is_file());
     let requests = service.request_bodies().await;
     assert!(
         requests.iter().any(|body| body.contains("approved-once-ran")),
@@ -12799,7 +12800,7 @@ async fn e2e_an_unattended_approval_is_for_one_call_and_writes_no_lasting_allow(
         .await
         .unwrap();
     let output = run_pipe(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "workspace-write"], b"Touch the marker twice.\n/exit\n").unwrap();
+        &["--plain", "--permission-mode", "workspace-write"], b"Touch the marker twice.\n").unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let after = fs::read(&settings).expect("the local settings are still there");
     assert_eq!(
@@ -12850,7 +12851,7 @@ async fn e2e_a_broad_allow_saved_by_an_older_zo_is_narrowed_before_the_first_ses
         .await
         .unwrap();
     let output = run_pipe(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "workspace-write"], b"Run it.\n/exit\n").unwrap();
+        &["--plain", "--permission-mode", "workspace-write"], b"Run it.\n").unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let screen = format!(
         "{}{}",
@@ -14986,6 +14987,15 @@ async fn e2e_plain_closed_tty_dismisses_parked_question_and_denies_late_approval
 /// and approve `AllowOnce`-capable calls once under `workspace-write`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_plain_pipe_keeps_unattended_approval_and_question_dismissal() {
+    check_plain_pipe_question_and_permission(b"Ask then run bash\n", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_pipe_explicit_exit_dismisses_late_question_and_denies_execution() {
+    check_plain_pipe_question_and_permission(b"Ask then run bash\n/exit\n", true).await;
+}
+
+async fn check_plain_pipe_question_and_permission(input: &[u8], explicit_exit: bool) {
     let layout = Layout::new();
     layout.model_led();
     let question = serde_json::json!({ "questions": [
@@ -15011,7 +15021,7 @@ async fn e2e_plain_pipe_keeps_unattended_approval_and_question_dismissal() {
         &layout.state,
         service.base_url(),
         &["--plain", "--permission-mode", "workspace-write"],
-        b"Ask then run bash\n/exit\n",
+        input,
     )
     .expect("run plain pipe");
     let screen = format!(
@@ -15020,6 +15030,15 @@ async fn e2e_plain_pipe_keeps_unattended_approval_and_question_dismissal() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.status.success(), "pipe run must succeed:\n{screen}");
+    if explicit_exit {
+        assert!(screen.contains("input closed: question dismissed"), "{screen}");
+        let bash = core_types::tool_names::CoreTool::Bash.wire();
+        assert!(screen.contains(&format!("input closed: {bash} denied")), "{screen}");
+        assert!(!screen.contains("approved once"), "{screen}");
+        assert!(!layout.cwd.join("pipe-approved.txt").exists(), "{screen}");
+        assert!(screen.contains("Pipe policy kept."), "{screen}");
+        return;
+    }
     assert!(
         layout.cwd.join("pipe-approved.txt").exists(),
         "non-TTY pipe under workspace-write must still approve once and run bash:\n{screen}"
