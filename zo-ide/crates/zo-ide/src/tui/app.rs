@@ -47,7 +47,7 @@ use super::cells::{self, MarkdownStream};
 use super::clipboard_paste::paste_image_to_temp_png;
 use super::composer::{Composer, EffortTier, StashAction, Submission};
 use super::fast;
-use super::input::TerminalEvents;
+use super::input::TerminalInbox;
 use super::footer_hints::{EnterKey, FooterHints, HintMode};
 use super::keymap::{self, Action};
 use super::models;
@@ -1075,7 +1075,7 @@ async fn recv_agent_followup(pump: &mut Option<AgentCompletionPump>) -> AgentFol
     }
 }
 
-type AppEvents = PeekableEvents<TerminalEvents>;
+type AppEvents = PeekableEvents<TerminalInbox>;
 
 /// What the shared autonomy driver borrows from the TUI: the app (session,
 /// screen, reporter) and the event stream a turn reads.
@@ -7415,7 +7415,7 @@ impl App {
         mut self,
     ) -> Result<(ExitReason, Option<SessionSummary>, String), Box<dyn std::error::Error>> {
         self.boot();
-        let mut events = PeekableEvents::new(TerminalEvents::new());
+        let mut events = PeekableEvents::new(TerminalInbox::new());
         let mut ticker = tokio::time::interval(FRAME_TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // 유휴의 터미널 살핌은 타이머가 아니라 박동을 기다린다 — 돌고 있는 것이
@@ -7611,7 +7611,7 @@ impl App {
         // this pane by hand has to be able to tell it from a session they
         // started themselves.
         self.ui.note(SystemLevel::Info, &banner);
-        let mut events = PeekableEvents::new(TerminalEvents::new());
+        let mut events = PeekableEvents::new(TerminalInbox::new());
         let transcript = self.session().handle.path.clone();
         // Without it the parent reads this pane as "0 tool uses · no new
         // output" for as long as it works (t-11354); it says less, never
@@ -9888,8 +9888,7 @@ impl TurnPromptGuard {
         if matched {
             pending.pop_front();
         }
-        // Only the input stream can append more keys, and it drops its
-        // reference at the first Pending, EOF or error.
+        // The stream only holds a reference for the original input prefix.
         if pending.is_empty() && Arc::strong_count(keys) == 1 {
             drop(pending);
             self.cancelled_prompt_keys = None;
@@ -9914,11 +9913,27 @@ enum PeekedEvent {
     Item(std::io::Result<Event>),
 }
 
+trait BufferedInput: futures_util::Stream<Item = std::io::Result<Event>> + Unpin {
+    fn queued_len(&self) -> usize;
+}
+
+impl BufferedInput for TerminalInbox {
+    fn queued_len(&self) -> usize {
+        self.queued()
+    }
+}
+
+struct PromptScan {
+    keys: CancelledPromptKeys,
+    matched: ReadyPromptKeys,
+    remaining: usize,
+}
+
 struct PeekableEvents<S> {
     inner: S,
     peeked: VecDeque<PeekedEvent>,
     inner_ended: bool,
-    prompt_scan: Option<(CancelledPromptKeys, ReadyPromptKeys)>,
+    prompt_scan: Option<PromptScan>,
 }
 
 impl<S> PeekableEvents<S> {
@@ -9941,8 +9956,6 @@ where
             return false;
         }
         let Some(polled) = futures_util::future::FutureExt::now_or_never(self.inner.next()) else {
-            // The first Pending separates ready input from fresh typing.
-            self.prompt_scan = None;
             return false;
         };
         match polled {
@@ -9957,21 +9970,24 @@ where
                 self.peeked.push_back(PeekedEvent::Item(Err(err)));
             }
             Some(Ok(event)) => {
-                if let Some((keys, matched)) = &mut self.prompt_scan {
-                    if Arc::strong_count(matched) == 1 {
-                        // A new prompt has replaced the previous guard.
-                        self.prompt_scan = None;
-                    } else {
-                        keys.record(&event, matched);
-                    }
-                }
+                self.record_queued_event(&event);
                 self.peeked.push_back(PeekedEvent::Item(Ok(event)));
             }
         }
         true
     }
 
-    fn peek_cancelled_prompt_keys(&mut self, mut keys: CancelledPromptKeys) -> ReadyPromptKeys {
+    fn record_queued_event(&mut self, event: &Event) {
+        if let Some(scan) = &mut self.prompt_scan {
+            scan.keys.record(event, &scan.matched);
+            scan.remaining -= 1;
+            if scan.remaining == 0 || Arc::strong_count(&scan.matched) == 1 {
+                self.prompt_scan = None;
+            }
+        }
+    }
+
+    fn cancelled_prompt_keys(&mut self, mut keys: CancelledPromptKeys, remaining: usize) -> ReadyPromptKeys {
         let matched = ReadyPromptKeys::default();
         self.prompt_scan = None;
         for item in &self.peeked {
@@ -9980,12 +9996,8 @@ where
             };
             keys.record(event, &matched);
         }
-        self.prompt_scan = Some((keys, Arc::clone(&matched)));
-        // Probe one item past a full batch to detect Pending at the boundary.
-        while self.prompt_scan.is_some() && self.peeked.len() <= MAX_READY_EVENT_PEEK {
-            if !self.poll_one_ready() {
-                break;
-            }
+        if remaining != 0 {
+            self.prompt_scan = Some(PromptScan { keys, matched: Arc::clone(&matched), remaining });
         }
         matched
     }
@@ -10029,11 +10041,6 @@ where
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
         if let Some(peeked) = this.peeked.pop_front() {
-            // A full buffer is not evidence of fresh input. Refill one slot
-            // per event until Pending ends the run of ready input.
-            if this.prompt_scan.is_some() {
-                this.poll_one_ready();
-            }
             return match peeked {
                 PeekedEvent::Item(item) => std::task::Poll::Ready(Some(item)),
                 PeekedEvent::Eof => std::task::Poll::Ready(None),
@@ -10042,7 +10049,11 @@ where
         if this.inner_ended {
             return std::task::Poll::Ready(None);
         }
-        std::pin::Pin::new(&mut this.inner).poll_next(cx)
+        let polled = std::pin::Pin::new(&mut this.inner).poll_next(cx);
+        if let std::task::Poll::Ready(Some(Ok(event))) = &polled {
+            this.record_queued_event(event);
+        }
+        polled
     }
 }
 
@@ -10213,7 +10224,7 @@ fn apply_turn_ide_command<S>(
     state: &mut TurnPriorityState,
 ) -> bool
 where
-    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+    S: BufferedInput,
 {
     let hard_closing = state.is_hard_closing();
     let closing = state.is_closing(ui.exit.is_some());
@@ -10233,9 +10244,10 @@ where
         _ if hard_closing => false,
         Command::CancelTurn { .. } => {
             // IDE 의 Stop — Esc 와 같은 길.
+            let remaining = events.inner.queued_len();
             let keys = ui.cancel_turn_prompts(ide);
             if let Some(keys) = keys.filter(|_| !closing) {
-                ui.turn_prompt_guard.cancelled_prompt_keys = Some(events.peek_cancelled_prompt_keys(keys));
+                ui.turn_prompt_guard.cancelled_prompt_keys = Some(events.cancelled_prompt_keys(keys, remaining));
             }
             turn.on_cancel_turn();
             true
@@ -10287,7 +10299,7 @@ fn apply_turn_priority_event<T, S>(
     state: &mut TurnPriorityState,
 ) -> TurnPriorityOutcome<T>
 where
-    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+    S: BufferedInput,
 {
     let hard_closing = state.is_hard_closing();
     let closing = state.is_closing(ui.exit.is_some());
@@ -14101,6 +14113,12 @@ mod tests {
         }
     }
 
+    impl super::BufferedInput for ScriptedEvents {
+        fn queued_len(&self) -> usize {
+            self.items.len()
+        }
+    }
+
     impl futures_util::Stream for ScriptedEvents {
         type Item = std::io::Result<crossterm::event::Event>;
 
@@ -16032,6 +16050,60 @@ mod tests {
             assert_eq!(ui.exit, Some(super::ExitReason::UserExit));
             harness.channel.end_turn(turn_id, events::TurnOutcome::Cancelled, None);
         }
+    }
+
+    #[tokio::test]
+    async fn d8_tui_inbox_only_consumes_confirmations_received_before_stop() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use futures_util::StreamExt as _;
+        use runtime::message_stream::PermissionDecision;
+
+        let ids = BlockIdGen::default();
+        let check = async {
+            for queued in [0, 1, super::MAX_READY_EVENT_PEEK + 1, 256] {
+                for key in [KeyEvent::from(KeyCode::Enter), KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)] {
+                    let (mut ui, live) = workspace_write_ui_with_cell();
+                    let mut state = super::TurnPriorityState::default();
+                    let mut control = ClosingTurnControl::default();
+                    apply_turn_chars(&mut ui, "/rename draft", &mut control, None, &mut state);
+                    let (prompt, mut decision) = permission_prompt(&ids, "toolu_boundary", "bash");
+                    ui.block(prompt);
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    let source = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+                    let mut stream = super::PeekableEvents::new(super::TerminalInbox::from_stream(source));
+                    for i in 0..queued {
+                        let event = if i + 1 == queued { Event::Key(key) } else { Event::Resize(104, 32) };
+                        tx.send(Ok(event)).unwrap();
+                    }
+                    while stream.inner.queued() != queued {
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(super::apply_turn_ide_command(
+                        super::Command::CancelTurn { turn_id: None }, &mut stream, &mut ui, &mut control, None, &mut state,
+                    ));
+                    assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny));
+                    tx.send(Ok(Event::Key(key))).unwrap();
+                    drop(tx);
+                    finish_turn_for_test(&mut ui, None);
+                    for _ in 0..queued {
+                        let event = stream.next().await.unwrap().unwrap();
+                        assert!(matches!(ui.idle_event(&event), super::KeyOutcome::Nothing));
+                    }
+                    assert_eq!(ui.composer.text(), "/rename draft");
+                    assert_eq!(*live.lock().unwrap(), Some(super::PermissionMode::WorkspaceWrite));
+                    let fresh = stream.next().await.unwrap().unwrap();
+                    assert_eq!(fresh, Event::Key(key));
+                    let action = ui.idle_event(&fresh);
+                    if key.code == KeyCode::Enter {
+                        assert!(matches!(action, super::KeyOutcome::Submitted(sub) if sub.text == "/rename draft"));
+                    } else {
+                        assert!(matches!(action, super::KeyOutcome::Permission(super::PermissionMode::DangerFullAccess)));
+                    }
+                    assert!(stream.next().await.is_none());
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), check).await.unwrap();
     }
 
     #[test]

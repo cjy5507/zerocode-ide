@@ -24,7 +24,8 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use crossterm::event::{Event, EventStream};
 use futures_util::task::AtomicWaker;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt as _};
+use tokio::sync::mpsc;
 #[cfg(unix)]
 use tokio::io::{unix::AsyncFd, Interest};
 
@@ -190,6 +191,57 @@ where
         let polled = Pin::new(&mut this.inner).poll_next(&mut Context::from_waker(&waker));
         this.armed = polled.is_pending();
         polled
+    }
+}
+
+/// The UI needs an exact boundary between events received before a stop
+/// and events arriving as it works through a backlog. A raw stream has no
+/// such boundary: it can remain ready across several successive prompts.
+pub(super) struct TerminalInbox {
+    events: mpsc::Receiver<io::Result<Event>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl TerminalInbox {
+    pub(super) fn new() -> Self {
+        Self::from_stream(TerminalEvents::new())
+    }
+
+    pub(super) fn from_stream(
+        mut source: impl Stream<Item = io::Result<Event>> + Unpin + Send + 'static,
+    ) -> Self {
+        let (sender, events) = mpsc::channel(256);
+        let reader = tokio::spawn(async move {
+            // Reserve before reading so no event waits outside the inbox
+            // for space, and a closed UI cannot start another read.
+            while let Ok(slot) = sender.reserve().await {
+                let Some(event) = source.next().await else { break };
+                let failed = event.is_err();
+                slot.send(event);
+                if failed {
+                    break;
+                }
+            }
+        });
+        Self { events, reader }
+    }
+
+    pub(super) fn queued(&self) -> usize {
+        self.events.len()
+    }
+}
+
+impl Drop for TerminalInbox {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+impl Stream for TerminalInbox {
+    type Item = io::Result<Event>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.events.poll_recv(cx)
     }
 }
 
