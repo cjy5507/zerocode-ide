@@ -11298,8 +11298,11 @@ async function activateWorktree(
   // typing reads it as the backend's move, not nobody's (t-97449). Only that
   // synchronous step is named; what the restore moves after its own reads is
   // the restore's.
+  // A pane command waiting on this write needs the terminal, not the two lists.
+  pending.stage = navigation === latestNavigation &&
+    answeringBackendEvent(answering, () => restoreActiveWorktreeTab({ firstTerminal }));
   await Promise.allSettled([
-    navigation === latestNavigation && answeringBackendEvent(answering, () => restoreActiveWorktreeTab({ firstTerminal })),
+    pending.stage,
     reloadFileSurfaces(),
     refreshWorktrees(),
   ]);
