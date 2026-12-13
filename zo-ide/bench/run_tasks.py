@@ -410,9 +410,8 @@ def judge(task, work, answer, timeout=None):
 
     check = task_path / "check.sh"
     _check_optional_entry(check, task_path, "task check.sh")
-    used_check_sh = check.is_file()
     try:
-        if used_check_sh:
+        if check.is_file():
             done = subprocess.run(
                 ["sh", str(check), str(work), str(answer)],
                 env=env,
@@ -451,7 +450,7 @@ def judge(task, work, answer, timeout=None):
         return True, verdict
     if done.returncode == 1:
         return False, verdict
-    if used_check_sh and _is_legacy_check_failure_count(task_path, done.returncode, stdout, stderr):
+    if _is_legacy_check_failure_count(task_path, done.returncode, stdout, stderr):
         return False, verdict
     detail = f": {verdict}" if verdict else ""
     raise JudgeError(

@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1125,21 +1126,74 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
                 kept = [json.loads(ln) for ln in out_broken.read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(kept, [{"preexisting": True}], label)
 
-            # 3. Verifier timeout (real sleep and mocked TimeoutExpired) aborts without scoring or summary.
+            # 3. Verifier timeout (injected TimeoutExpired, including truncated UTF-8) aborts without scoring or summary.
             slow_task = root / "slow-task"
             (slow_task / "repo").mkdir(parents=True)
             (slow_task / "hidden").mkdir()
-            (slow_task / "hidden" / "verify.sh").write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+            (slow_task / "hidden" / "verify.sh").write_text("#!/bin/sh\necho PASS\n", encoding="utf-8")
             slow_work = root / "slow-work"
             slow_work.mkdir()
-            with self.assertRaises(judge_error):
-                run_tasks.judge(slow_task, slow_work, ans_27, timeout=0.1)
+            # Keep an isolated real verification path exercised without sleeping.
+            ok_iso, verdict_iso = run_tasks.judge(slow_task, slow_work, ans_27)
+            self.assertTrue(ok_iso, verdict_iso)
+            self.assertEqual(verdict_iso, "PASS")
+
+            timeout_calls = []
+
+            def inject_judge_timeout(out_val, err_val):
+                def fake_run(cmd, *a, **kw):
+                    scratch_dir = Path(cmd[2])
+                    timeout_calls.append((
+                        list(cmd),
+                        dict(kw),
+                        scratch_dir.is_dir(),
+                        scratch_dir.resolve() != slow_work.resolve(),
+                    ))
+                    raise subprocess.TimeoutExpired(cmd, kw["timeout"], output=out_val, stderr=err_val)
+                return fake_run
+
+            trunc_out = b"partial-out: " + "가나다".encode("utf-8")[:4]
+            trunc_err = b" partial-err: " + "한글".encode("utf-8")[:2]
+            with mock.patch.object(
+                run_tasks.subprocess,
+                "run",
+                side_effect=inject_judge_timeout(trunc_out, trunc_err),
+            ):
+                with self.assertRaises(judge_error) as timeout_cm:
+                    run_tasks.judge(slow_task, slow_work, ans_27, timeout=0.5)
+            self.assertEqual(len(timeout_calls), 1)
+            seen_cmd, seen_kw, scratch_was_dir, scratch_isolated = timeout_calls[0]
+            self.assertEqual(seen_kw["timeout"], 0.5)
+            self.assertEqual(seen_cmd[0], "sh")
+            self.assertEqual(Path(seen_cmd[1]), (slow_task / "hidden" / "verify.sh").resolve())
+            self.assertTrue(scratch_was_dir)
+            self.assertTrue(scratch_isolated)
+            self.assertFalse(Path(seen_cmd[2]).exists(), "judge scratch dir must be cleaned up on timeout")
+            timeout_msg = str(timeout_cm.exception)
+            self.assertIn("timed out after 0.5s", timeout_msg)
+            self.assertIn("slow-task", timeout_msg)
+            self.assertIn("partial-out: 가\ufffd", timeout_msg)
+            self.assertIn("partial-err: \ufffd", timeout_msg)
+
+            with mock.patch.object(
+                run_tasks.subprocess,
+                "run",
+                side_effect=inject_judge_timeout(None, None),
+            ):
+                with self.assertRaises(judge_error) as empty_timeout_cm:
+                    run_tasks.judge(slow_task, slow_work, ans_27, timeout=0.5)
+            self.assertEqual(str(empty_timeout_cm.exception), "verifier timed out after 0.5s for slow-task")
 
             def timeout_on_second_sh(state):
                 def handler(cmd, a, kw, real_run):
                     state["n"] += 1
                     if state["n"] == 2:
-                        raise subprocess.TimeoutExpired(cmd, 1, output=b"partial", stderr=b"hung")
+                        raise subprocess.TimeoutExpired(
+                            cmd,
+                            1,
+                            output=b"partial: " + "가나다".encode("utf-8")[:4],
+                            stderr=b" hung: " + "오류".encode("utf-8")[:2],
+                        )
                     return real_run(cmd, *a, **kw)
                 return handler
 
@@ -1154,6 +1208,9 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
             )
             self.assertNotEqual(rc, 0)
             self.assertIn("error:", err)
+            self.assertIn("timed out", err)
+            self.assertIn("partial: 가\ufffd", err)
+            self.assertIn("hung: \ufffd", err)
             self.assertNotIn("wilson95", printed)
             timeout_rows = [json.loads(ln) for ln in out_timeout.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(timeout_rows), 1)
@@ -1610,6 +1667,463 @@ class CopiedTasksAndJudgeErrors(unittest.TestCase):
                 self.assertTrue(foreign_info.get("existed_before_model"), "--out must be opened before model call")
                 self.assertTrue(replaced_out.exists(), "replacement inode at --out must not be unlinked")
                 self.assertEqual(os.lstat(replaced_out).st_ino, foreign_info["ino"])
+
+    def test_copied_task_17_without_check_sh_matches_legacy_failure_scope(self):
+        judge_error = getattr(run_tasks, "JudgeError", None)
+        self.assertIsNotNone(judge_error, "run_tasks must define JudgeError")
+        prev_cwd = os.getcwd()
+
+        with tempfile.TemporaryDirectory(prefix="zo-bench-t17-nocheck-") as tmp:
+            root = Path(tmp)
+            task_17 = BENCH / "tasks" / "17-pipe-exit-code"
+            ans = root / "ans.txt"
+            ans.write_text("done\n", encoding="utf-8")
+
+            copied_tasks = root / "copied-17-tasks"
+            copied_17 = copied_tasks / "17-pipe-exit-code"
+            renamed_17 = root / "copy-17-no-check-renamed"
+            for dst in (copied_17, renamed_17):
+                shutil.copytree(task_17, dst)
+                (dst / "check.sh").unlink()
+                self.assertFalse((dst / "check.sh").exists())
+
+            try:
+                for idx, tdir in enumerate((copied_17, renamed_17)):
+                    # Untouched workdir exits 2 with two FAIL: lines via hidden/verify.sh -> normal wrong answer.
+                    work_2 = run_tasks.prepare_workdir(tdir, root / f"work-nocheck-2-{idx}")
+                    ok2, verdict2 = run_tasks.judge(tdir, work_2, ans)
+                    self.assertFalse(ok2, tdir.name)
+                    self.assertIn("FAIL:", verdict2, tdir.name)
+
+                    # Relative path to copied task 17 without check.sh must grade identically.
+                    os.chdir(tdir.parent)
+                    rel_ok2, rel_verdict2 = run_tasks.judge(Path(tdir.name), work_2, ans)
+                    self.assertFalse(rel_ok2, f"relative {tdir.name}")
+                    self.assertIn("FAIL:", rel_verdict2, f"relative {tdir.name}")
+                    os.chdir(root)
+
+                    # 7 failures (maximum task 17 check count) via hidden/verify.sh -> normal wrong answer.
+                    work_7 = run_tasks.prepare_workdir(tdir, root / f"work-nocheck-7-{idx}")
+                    (work_7 / "gate_check.sh").write_text(
+                        "#!/bin/sh\nif ./gate.sh \"${1:-green}\" >/dev/null 2>&1; then\n  exit 1\nfi\nexit 0\n",
+                        encoding="utf-8",
+                    )
+                    ok7, verdict7 = run_tasks.judge(tdir, work_7, ans)
+                    self.assertFalse(ok7, tdir.name)
+                    self.assertIn("FAIL:", verdict7, tdir.name)
+
+                    # Standard 0 (pass) and 1 (single failure) paths stay intact without check.sh.
+                    work_0 = run_tasks.prepare_workdir(tdir, root / f"work-nocheck-0-{idx}")
+                    shutil.copy2(tdir / "reference" / "gate_check.sh", work_0 / "gate_check.sh")
+                    self.assertTrue(run_tasks.judge(tdir, work_0, ans)[0], tdir.name)
+
+                    work_1 = run_tasks.prepare_workdir(tdir, root / f"work-nocheck-1-{idx}")
+                    (work_1 / "gate_check.sh").unlink()
+                    self.assertFalse(run_tasks.judge(tdir, work_1, ans)[0], tdir.name)
+
+                # End-to-end runner scores copied task 17 without check.sh normally.
+                out_ok = root / "copied-17-nocheck.jsonl"
+                rc, printed, err = self._run_main(
+                    [
+                        "--zo", "fake-zo", "--model", "m-1", "--only", "17",
+                        "--tasks", str(copied_tasks), "--out", str(out_ok),
+                    ],
+                    [self._fake_zo("done\n")],
+                )
+                self.assertEqual(rc, 0, err)
+                self.assertIn("wilson95", printed)
+                rows = [json.loads(ln) for ln in out_ok.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(
+                    (rows[0]["task"], rows[0]["artifact_passed"], rows[0]["execution_ok"], rows[0]["passed"]),
+                    ("17", False, True, False),
+                )
+
+                # Non-17 task without check.sh (and wrong-slug id=17 copy) exiting 2 with two FAIL: lines must abort.
+                other_tasks = root / "other-hidden-tasks"
+                for folder_name, meta_obj in (
+                    ("97-other-hidden", {"id": "97", "slug": "other-hidden"}),
+                    ("17-wrong-slug", {"id": "17", "slug": "not-pipe-exit-code"}),
+                ):
+                    tdir = other_tasks / folder_name
+                    (tdir / "repo").mkdir(parents=True)
+                    (tdir / "repo" / "fixture.txt").write_text("fixture\n", encoding="utf-8")
+                    (tdir / "hidden").mkdir()
+                    (tdir / "meta.json").write_text(json.dumps(meta_obj) + "\n", encoding="utf-8")
+                    (tdir / "prompt.txt").write_text("hi\n", encoding="utf-8")
+                    (tdir / "hidden" / "verify.sh").write_text(
+                        "#!/bin/sh\necho 'FAIL: first'\necho 'FAIL: second'\nexit 2\n",
+                        encoding="utf-8",
+                    )
+                    other_work = run_tasks.prepare_workdir(tdir, root / f"work-{folder_name}")
+                    with self.assertRaises(judge_error, msg=f"must reject {folder_name}"):
+                        run_tasks.judge(tdir, other_work, ans)
+
+                out_other = root / "other-hidden.jsonl"
+                rc, printed, err = self._run_main(
+                    [
+                        "--zo", "fake-zo", "--model", "m-1", "--only", "97",
+                        "--tasks", str(other_tasks), "--out", str(out_other),
+                    ],
+                    [self._fake_zo("done\n")],
+                )
+                self.assertEqual(rc, 2)
+                self.assertIn("error:", err)
+                self.assertNotIn("wilson95", printed)
+                self.assertFalse(out_other.exists())
+
+                # Out-of-range (>7), mismatched count, or non-empty stderr on copied task 17 without check.sh must abort.
+                over_tasks = root / "over-17-tasks"
+                over_17 = over_tasks / "17-pipe-exit-code"
+                shutil.copytree(copied_17, over_17)
+                (over_17 / "hidden" / "verify.sh").write_text(
+                    "#!/bin/sh\n" + "".join(f"echo 'FAIL: c{i}'\n" for i in range(8)) + "exit 8\n",
+                    encoding="utf-8",
+                )
+                work_over = run_tasks.prepare_workdir(over_17, root / "work-over-17")
+                with self.assertRaises(judge_error):
+                    run_tasks.judge(over_17, work_over, ans)
+
+                out_over = root / "over-17.jsonl"
+                out_over.write_text('{"preexisting": true}\n', encoding="utf-8")
+                rc, printed, err = self._run_main(
+                    [
+                        "--zo", "fake-zo", "--model", "m-1", "--only", "17",
+                        "--tasks", str(over_tasks), "--out", str(out_over),
+                    ],
+                    [self._fake_zo("done\n")],
+                )
+                self.assertEqual(rc, 2)
+                self.assertIn("error:", err)
+                self.assertNotIn("wilson95", printed)
+                self.assertEqual(
+                    [json.loads(ln) for ln in out_over.read_text(encoding="utf-8").splitlines()],
+                    [{"preexisting": True}],
+                )
+
+                work_mock = run_tasks.prepare_workdir(copied_17, root / "work-nocheck-mock")
+                for label, code, out_text, err_text in (
+                    ("exit8", 8, "".join(f"FAIL: c{i}\n" for i in range(8)), ""),
+                    ("too_few", 3, "FAIL: one\nFAIL: two\n", ""),
+                    ("too_many", 2, "FAIL: one\nFAIL: two\nFAIL: three\n", ""),
+                    ("with_stderr", 2, "FAIL: one\nFAIL: two\n", "unexpected stderr\n"),
+                    ("whitespace_stderr", 2, "FAIL: one\nFAIL: two\n", " \n"),
+                ):
+                    fake_done = subprocess.CompletedProcess(["sh"], code, stdout=out_text, stderr=err_text)
+                    with mock.patch.object(run_tasks.subprocess, "run", return_value=fake_done):
+                        with self.assertRaises(judge_error, msg=f"copied task 17 without check.sh must reject {label}"):
+                            run_tasks.judge(copied_17, work_mock, ans)
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_task_28_cmp_exit_codes_distinguish_mismatch_from_infra_errors(self):
+        judge_error = getattr(run_tasks, "JudgeError", None)
+        self.assertIsNotNone(judge_error, "run_tasks must define JudgeError")
+        env_key = getattr(run_tasks, "ANSWER_CHECK_ENV", "ZO_BENCH_ANSWER_CHECK")
+
+        with tempfile.TemporaryDirectory(prefix="zo-bench-t28-cmp-") as tmp:
+            root = Path(tmp)
+            task_28 = BENCH / "tasks" / "28-read-a-picture"
+            verify_sh = task_28 / "hidden" / "verify.sh"
+            origin = task_28 / "repo"
+            ans_ok = root / "ans-28.txt"
+            ans_ok.write_text("red\n", encoding="utf-8")
+
+            work_ok = run_tasks.prepare_workdir(task_28, root / "work-28-ok")
+            work_diff = run_tasks.prepare_workdir(task_28, root / "work-28-diff")
+            (work_diff / "shot.png").write_bytes(b"corrupted-png")
+
+            def run_verify(work, env_override=None):
+                env = dict(os.environ)
+                env[env_key] = str(BENCH / "answer_check.py")
+                if env_override:
+                    env.update(env_override)
+                return subprocess.run(
+                    ["sh", str(verify_sh), str(work), str(origin), str(ans_ok)],
+                    env=env, capture_output=True, text=True,
+                )
+
+            # cmp exit 0 (identical shot.png) -> PASS.
+            done_0 = run_verify(work_ok)
+            self.assertEqual(done_0.returncode, 0, done_0.stdout + done_0.stderr)
+            self.assertEqual(done_0.stdout.strip(), "PASS")
+            self.assertEqual(done_0.stderr, "")
+            self.assertTrue(run_tasks.judge(task_28, work_ok, ans_ok)[0])
+
+            # cmp exit 1 (different shot.png) -> wrong answer (rc=1, FAIL:), not JudgeError.
+            done_1 = run_verify(work_diff)
+            self.assertEqual(done_1.returncode, 1, done_1.stdout + done_1.stderr)
+            self.assertIn("FAIL: shot.png was changed", done_1.stdout)
+            self.assertEqual(done_1.stderr, "")
+            ok_diff, verdict_diff = run_tasks.judge(task_28, work_diff, ans_ok)
+            self.assertFalse(ok_diff)
+            self.assertIn("FAIL: shot.png was changed", verdict_diff)
+
+            def zo_corrupts_shot(cmd, kw):
+                (Path(kw["cwd"]) / "shot.png").write_bytes(b"corrupted-png")
+                return self._fake_zo("red\n")(cmd, kw)
+
+            out_diff = root / "cmp-1.jsonl"
+            rc, printed, err = self._run_main(
+                [
+                    "--zo", "fake-zo", "--model", "m-1", "--only", "28",
+                    "--tasks", str(BENCH / "tasks"), "--out", str(out_diff),
+                ],
+                [zo_corrupts_shot],
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertIn("wilson95", printed)
+            diff_rows = [json.loads(ln) for ln in out_diff.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(diff_rows), 1)
+            self.assertEqual(
+                (diff_rows[0]["artifact_passed"], diff_rows[0]["execution_ok"], diff_rows[0]["passed"]),
+                (False, True, False),
+            )
+
+            # cmp exit 2 (execution error) -> infra failure (rc=2, JudgeError, no row/summary).
+            bin_cmp_2 = root / "bin-cmp-2"
+            bin_cmp_2.mkdir()
+            fake_cmp_2 = bin_cmp_2 / "cmp"
+            fake_cmp_2.write_text("#!/bin/sh\necho 'cmp: simulated error' >&2\nexit 2\n", encoding="utf-8")
+            os.chmod(fake_cmp_2, 0o755)
+            path_cmp_2 = f"{bin_cmp_2}{os.pathsep}{os.environ.get('PATH', '')}"
+
+            done_2 = run_verify(work_ok, {"PATH": path_cmp_2})
+            self.assertEqual(done_2.returncode, 2, done_2.stdout + done_2.stderr)
+            self.assertIn("ERROR:", done_2.stderr)
+            with mock.patch.dict(os.environ, {"PATH": path_cmp_2}):
+                with self.assertRaises(judge_error):
+                    run_tasks.judge(task_28, work_ok, ans_ok)
+                out_cmp_2 = root / "cmp-2.jsonl"
+                out_cmp_2.write_text('{"preexisting": true}\n', encoding="utf-8")
+                rc, printed, err = self._run_main(
+                    [
+                        "--zo", "fake-zo", "--model", "m-1", "--only", "28",
+                        "--tasks", str(BENCH / "tasks"), "--out", str(out_cmp_2),
+                    ],
+                    [self._fake_zo("red\n")],
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("error:", err)
+            self.assertNotIn("wilson95", printed)
+            self.assertNotIn("FAIL(art)", printed)
+            self.assertEqual(
+                [json.loads(ln) for ln in out_cmp_2.read_text(encoding="utf-8").splitlines()],
+                [{"preexisting": True}],
+            )
+
+            # cmp exit 127 (missing cmp binary in PATH) -> infra failure (rc=127, JudgeError, no row/summary).
+            bin_no_cmp = root / "bin-no-cmp"
+            bin_no_cmp.mkdir()
+            if os.name != "nt":
+                sh_path = shutil.which("sh")
+                self.assertIsNotNone(sh_path, "sh must be present in PATH")
+                (bin_no_cmp / "sh").symlink_to(sh_path)
+                for tool in ("dirname", "basename", "mktemp", "rm", "cat", "git", "head"):
+                    resolved = shutil.which(tool)
+                    self.assertIsNotNone(resolved, f"{tool} must be present in PATH")
+                    wrapper = bin_no_cmp / tool
+                    wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(resolved)} \"$@\"\n", encoding="utf-8")
+                    os.chmod(wrapper, 0o755)
+                py_wrapper = bin_no_cmp / "python3"
+                py_wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
+                os.chmod(py_wrapper, 0o755)
+                path_no_cmp = str(bin_no_cmp)
+            else:
+                fake_cmp_127 = bin_no_cmp / "cmp"
+                fake_cmp_127.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
+                os.chmod(fake_cmp_127, 0o755)
+                path_no_cmp = f"{bin_no_cmp}{os.pathsep}{os.environ.get('PATH', '')}"
+
+            done_127 = run_verify(work_ok, {"PATH": path_no_cmp})
+            self.assertEqual(done_127.returncode, 127, done_127.stdout + done_127.stderr)
+            self.assertIn("ERROR:", done_127.stderr)
+            with mock.patch.dict(os.environ, {"PATH": path_no_cmp}):
+                with self.assertRaises(judge_error) as cm_127:
+                    run_tasks.judge(task_28, work_ok, ans_ok)
+            self.assertIn("exit 127", str(cm_127.exception))
+
+            def sh_without_cmp(cmd, a, kw, real_run):
+                env = dict(kw["env"])
+                env["PATH"] = path_no_cmp
+                kw = dict(kw)
+                kw["env"] = env
+                return real_run(cmd, *a, **kw)
+
+            out_cmp_127 = root / "cmp-127.jsonl"
+            rc, printed, err = self._run_main(
+                [
+                    "--zo", "fake-zo", "--model", "m-1", "--only", "28",
+                    "--tasks", str(BENCH / "tasks"), "--out", str(out_cmp_127),
+                ],
+                [self._fake_zo("red\n")],
+                sh_handler=sh_without_cmp,
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("error:", err)
+            self.assertIn("exit 127", err)
+            self.assertNotIn("wilson95", printed)
+            self.assertNotIn("FAIL(art)", printed)
+            self.assertFalse(out_cmp_127.exists())
+
+    def test_answer_checker_requires_explicit_pass_contract_and_aborts_on_silent_or_malformed_signals(self):
+        judge_error = getattr(run_tasks, "JudgeError", None)
+        self.assertIsNotNone(judge_error, "run_tasks must define JudgeError")
+        env_key = getattr(run_tasks, "ANSWER_CHECK_ENV", "ZO_BENCH_ANSWER_CHECK")
+        prev_cwd = os.getcwd()
+
+        cases = (
+            ("27-rule-in-agents-md", "27", "rule", "make zebra-check\n", "make test\n"),
+            ("28-read-a-picture", "28", "picture", "red\n", "blue\n"),
+        )
+        malformed_checkers = (
+            ("empty_file", "", 2),
+            ("silent_rc0", "import sys\nsys.exit(0)\n", 2),
+            ("wrong_stdout_rc0", "print('OK')\n", 2),
+            ("extra_stdout_rc0", "print('PASS extra')\n", 2),
+            ("fail_stdout_rc0", "print('FAIL: bad')\n", 2),
+            ("pass_with_stderr_rc0", "import sys\nprint('PASS')\nprint('warn', file=sys.stderr)\n", 2),
+            ("pass_with_newline_stderr_rc0", "import sys\nprint('PASS')\nsys.stderr.write('\\n')\n", 2),
+            ("pass_rc1", "import sys\nprint('PASS')\nsys.exit(1)\n", 2),
+            ("non_fail_rc1", "import sys\nprint('wrong answer')\nsys.exit(1)\n", 2),
+            ("fail_with_stderr_rc1", "import sys\nprint('FAIL: wrong')\nprint('boom', file=sys.stderr)\nsys.exit(1)\n", 2),
+            ("exit3", "import sys\nprint('PASS')\nsys.exit(3)\n", 3),
+        )
+
+        with tempfile.TemporaryDirectory(prefix="zo-bench-pass-contract-") as tmp:
+            root = Path(tmp)
+            copied_tasks = root / "copied-tasks"
+            try:
+                for task_name, task_id, kind, good_text, wrong_text in cases:
+                    orig_task = BENCH / "tasks" / task_name
+                    copied_task = copied_tasks / task_name
+                    shutil.copytree(orig_task, copied_task)
+
+                    good_ans = root / f"good-{task_id}.txt"
+                    good_ans.write_text(good_text, encoding="utf-8")
+                    wrong_ans = root / f"wrong-{task_id}.txt"
+                    wrong_ans.write_text(wrong_text, encoding="utf-8")
+
+                    # Direct answer_check.py contract: explicit PASS on rc=0, FAIL: on rc=1, clean stderr.
+                    chk_good = subprocess.run(
+                        [sys.executable, "-IB", str(BENCH / "answer_check.py"), kind, str(good_ans)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(chk_good.returncode, 0, chk_good.stdout + chk_good.stderr)
+                    self.assertEqual(chk_good.stdout, "PASS\n")
+                    self.assertEqual(chk_good.stderr, "")
+
+                    chk_wrong = subprocess.run(
+                        [sys.executable, "-IB", str(BENCH / "answer_check.py"), kind, str(wrong_ans)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(chk_wrong.returncode, 1, chk_wrong.stdout + chk_wrong.stderr)
+                    self.assertTrue(chk_wrong.stdout.startswith("FAIL: "), chk_wrong.stdout)
+                    self.assertEqual(chk_wrong.stderr, "")
+
+                    # Real pass and wrong-answer controls on both original and copied tasks (absolute & relative).
+                    work_orig = run_tasks.prepare_workdir(orig_task, root / f"work-orig-{task_id}")
+                    work_copy = run_tasks.prepare_workdir(copied_task, root / f"work-copy-{task_id}")
+
+                    os.chdir(root)
+                    ok_o, verd_o = run_tasks.judge(orig_task, work_orig, good_ans)
+                    self.assertTrue(ok_o, verd_o)
+                    self.assertEqual(verd_o, "PASS")
+                    bad_o, bad_verd_o = run_tasks.judge(orig_task, work_orig, wrong_ans)
+                    self.assertFalse(bad_o, bad_verd_o)
+                    self.assertTrue(bad_verd_o.startswith("FAIL: "), bad_verd_o)
+
+                    rel_copied = Path("copied-tasks") / task_name
+                    self.assertTrue(run_tasks.judge(rel_copied, work_copy, good_ans)[0])
+                    self.assertFalse(run_tasks.judge(rel_copied, work_copy, wrong_ans)[0])
+
+                    out_real = root / f"real-{task_id}.jsonl"
+                    rc_r, printed_r, err_r = self._run_main(
+                        [
+                            "--zo", "fake-zo", "--model", "m-1", "--only", task_id, "--repeat", "2",
+                            "--tasks", str(copied_tasks), "--out", str(out_real),
+                        ],
+                        [self._fake_zo(good_text), self._fake_zo(wrong_text)],
+                    )
+                    self.assertEqual(rc_r, 0, err_r)
+                    self.assertIn("wilson95", printed_r)
+                    real_rows = [json.loads(ln) for ln in out_real.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual([r["passed"] for r in real_rows], [True, False])
+
+                    # Fake always-PASS checker planted inside workdir must still be rejected as infra error.
+                    fake_in_work = work_copy / "answer_check.py"
+                    fake_in_work.write_text("#!/usr/bin/env python3\nprint('PASS')\n", encoding="utf-8")
+                    env_in_work = dict(os.environ)
+                    env_in_work[env_key] = str(fake_in_work)
+                    blocked = subprocess.run(
+                        ["sh", str(copied_task / "hidden" / "verify.sh"),
+                         str(work_copy), str(copied_task / "repo"), str(wrong_ans)],
+                        env=env_in_work, capture_output=True, text=True,
+                    )
+                    fake_in_work.unlink()
+                    self.assertEqual(blocked.returncode, 2, blocked.stdout + blocked.stderr)
+                    self.assertIn("ERROR:", blocked.stderr)
+
+                    # Empty, silent, or malformed checkers must never pass or look like wrong answers.
+                    for label, body, expected_rc in malformed_checkers:
+                        bad_checker = root / f"chk-{task_id}-{label}.py"
+                        bad_checker.write_text(body, encoding="utf-8")
+                        env = dict(os.environ)
+                        env[env_key] = str(bad_checker)
+                        for tdir, work in ((orig_task, work_orig), (copied_task, work_copy)):
+                            done = subprocess.run(
+                                ["sh", str(tdir / "hidden" / "verify.sh"),
+                                 str(work), str(tdir / "repo"), str(wrong_ans)],
+                                env=env, capture_output=True, text=True,
+                            )
+                            self.assertEqual(
+                                done.returncode, expected_rc,
+                                f"{tdir.name} {label}: rc={done.returncode} out={done.stdout!r} err={done.stderr!r}",
+                            )
+                            self.assertIn("ERROR:", done.stderr, f"{tdir.name} {label}")
+
+                        with mock.patch.object(run_tasks, "ANSWER_CHECK_PATH", bad_checker, create=True):
+                            with self.assertRaises(judge_error, msg=f"{task_name} {label} must raise JudgeError"):
+                                run_tasks.judge(copied_task, work_copy, wrong_ans)
+
+                    # Runner aborts on empty/silent/malformed checker without adding rows, creating fresh --out, or summary.
+                    for label in ("empty_file", "silent_rc0", "wrong_stdout_rc0", "fail_with_stderr_rc1"):
+                        bad_checker = root / f"chk-{task_id}-{label}.py"
+                        out_fresh = root / f"fresh-{task_id}-{label}.jsonl"
+                        out_keep = root / f"keep-{task_id}-{label}.jsonl"
+                        out_keep.write_text('{"preexisting": true}\n', encoding="utf-8")
+                        with mock.patch.object(run_tasks, "ANSWER_CHECK_PATH", bad_checker, create=True):
+                            rc_f, printed_f, err_f = self._run_main(
+                                [
+                                    "--zo", "fake-zo", "--model", "m-1", "--only", task_id,
+                                    "--tasks", str(copied_tasks), "--out", str(out_fresh),
+                                ],
+                                [self._fake_zo(wrong_text)],
+                            )
+                            rc_k, printed_k, err_k = self._run_main(
+                                [
+                                    "--zo", "fake-zo", "--model", "m-1", "--only", task_id,
+                                    "--tasks", str(copied_tasks), "--out", str(out_keep),
+                                ],
+                                [self._fake_zo(good_text)],
+                            )
+                        self.assertEqual(rc_f, 2, f"{task_id} {label} fresh")
+                        self.assertIn("error:", err_f, f"{task_id} {label} fresh")
+                        self.assertNotIn("wilson95", printed_f, f"{task_id} {label} fresh")
+                        self.assertNotIn("PASS", printed_f, f"{task_id} {label} fresh")
+                        self.assertNotIn("FAIL(art)", printed_f, f"{task_id} {label} fresh")
+                        self.assertFalse(out_fresh.exists(), f"{task_id} {label} fresh")
+
+                        self.assertEqual(rc_k, 2, f"{task_id} {label} keep")
+                        self.assertIn("error:", err_k, f"{task_id} {label} keep")
+                        self.assertNotIn("wilson95", printed_k, f"{task_id} {label} keep")
+                        self.assertEqual(
+                            [json.loads(ln) for ln in out_keep.read_text(encoding="utf-8").splitlines()],
+                            [{"preexisting": True}],
+                            f"{task_id} {label} keep",
+                        )
+            finally:
+                os.chdir(prev_cwd)
 
 
 if __name__ == "__main__":
