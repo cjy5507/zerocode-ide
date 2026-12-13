@@ -18,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 
 use super::auth::TokenPolicy;
-use super::state::{Answer, AnswerRefusal, ChannelState, Command};
+use super::state::{Answer, AnswerRefusal, ChannelState, Command, SteerRefusal};
 use super::wire::{
     method, RpcRequest, RpcResponse, CODE_INVALID_PARAMS, CODE_INVALID_REQUEST,
     CODE_METHOD_NOT_FOUND, CODE_NO_SUCH_SESSION, CODE_STEER_DENIED, CODE_UNAUTHORIZED,
@@ -573,54 +573,40 @@ fn steer(state: &ChannelState, params: &Value, id: u64) -> RpcResponse {
             );
         }
     }
-    let Some(running) = state.turn() else {
-        // A teammate between turns opens its NEXT turn with the words
-        // (`steer.scope: idle-next-turn`, t-2513 §2.2). The answer carries no
-        // `turn_id` — none is running — and says `queued`, which is what the
-        // parent's receipt reads. A root session keeps refusing: its idle
-        // composer is the person's, not a parent's.
-        if state.accepts_idle_steer() {
-            if params.get("turn_id").and_then(Value::as_u64).is_some() {
-                return RpcResponse::err(
-                    id,
-                    CODE_STEER_DENIED,
-                    "no turn is running; a steer for the next turn names none",
-                );
-            }
-            state.push_command(Command::Steer {
-                text: text.to_string(),
-            });
-            return RpcResponse::ok(
-                id,
-                json!({ "turn_id": Value::Null, "receipt": runtime::subagent_panes::SteerReceipt::Queued.as_str() }),
-            );
-        }
-        return RpcResponse::err(
+    let asked = params.get("turn_id").and_then(Value::as_u64);
+    // `receipt` is appended for the parent's reader (t-2513 §2.3); the
+    // `turn_id` older callers read is unchanged.
+    match state.steer(asked, text.to_string()) {
+        Ok(None) => RpcResponse::ok(
+            id,
+            json!({
+                "turn_id": Value::Null,
+                "receipt": runtime::subagent_panes::SteerReceipt::Queued.as_str()
+            }),
+        ),
+        Ok(Some(running)) => RpcResponse::ok(
+            id,
+            json!({
+                "turn_id": running,
+                "receipt": runtime::subagent_panes::SteerReceipt::Consumed.as_str()
+            }),
+        ),
+        Err(SteerRefusal::NoRunningTurn) => RpcResponse::err(
             id,
             CODE_STEER_DENIED,
             "no turn is running in this pane to steer",
-        );
-    };
-    // 끝난 턴을 겨눈 스티어는 다음 턴에 접어 넣지 않는다 — `zo serve` 의
-    // `SteerParams` 가 turn_id 를 검증하는 것과 같은 이유다.
-    if let Some(asked) = params.get("turn_id").and_then(Value::as_u64) {
-        if asked != running {
-            return RpcResponse::err(
-                id,
-                CODE_STEER_DENIED,
-                format!("turn {asked} is not the one running ({running})"),
-            );
-        }
+        ),
+        Err(SteerRefusal::TurnNamedWhileIdle) => RpcResponse::err(
+            id,
+            CODE_STEER_DENIED,
+            "no turn is running; a steer for the next turn names none",
+        ),
+        Err(SteerRefusal::WrongTurn { asked, running }) => RpcResponse::err(
+            id,
+            CODE_STEER_DENIED,
+            format!("turn {asked} is not the one running ({running})"),
+        ),
     }
-    state.push_command(Command::Steer {
-        text: text.to_string(),
-    });
-    // `receipt` is appended for the parent's reader (t-2513 §2.3); the
-    // `turn_id` older callers read is unchanged.
-    RpcResponse::ok(
-        id,
-        json!({ "turn_id": running, "receipt": runtime::subagent_panes::SteerReceipt::Consumed.as_str() }),
-    )
 }
 
 /// The window's mail notice (`kind: "notice"`, t-75726). Unlike a steer it is
@@ -637,34 +623,30 @@ fn notice(state: &ChannelState, params: &Value, text: &str, id: u64) -> RpcRespo
             "a notice is not a slash command; those are the person's to type",
         );
     }
-    let running = state.turn();
-    match (params.get("turn_id").and_then(Value::as_u64), running) {
-        (Some(_), None) => {
-            return RpcResponse::err(
+    let asked = params.get("turn_id").and_then(Value::as_u64);
+    match state.queue_notice_for_turn(asked, text.to_string()) {
+        Ok((running, merged)) => {
+            let receipt = if running.is_some() {
+                runtime::subagent_panes::SteerReceipt::Consumed
+            } else {
+                runtime::subagent_panes::SteerReceipt::Queued
+            };
+            RpcResponse::ok(
                 id,
-                CODE_STEER_DENIED,
-                "no turn is running; a notice for the next turn names none",
-            );
+                json!({ "turn_id": running, "receipt": receipt.as_str(), "merged": merged }),
+            )
         }
-        (Some(asked), Some(running)) if asked != running => {
-            return RpcResponse::err(
-                id,
-                CODE_STEER_DENIED,
-                format!("turn {asked} is not the one running ({running})"),
-            );
-        }
-        _ => {}
+        Err(SteerRefusal::TurnNamedWhileIdle | SteerRefusal::NoRunningTurn) => RpcResponse::err(
+            id,
+            CODE_STEER_DENIED,
+            "no turn is running; a notice for the next turn names none",
+        ),
+        Err(SteerRefusal::WrongTurn { asked, running }) => RpcResponse::err(
+            id,
+            CODE_STEER_DENIED,
+            format!("turn {asked} is not the one running ({running})"),
+        ),
     }
-    let merged = state.queue_notice(text.to_string());
-    let receipt = if running.is_some() {
-        runtime::subagent_panes::SteerReceipt::Consumed
-    } else {
-        runtime::subagent_panes::SteerReceipt::Queued
-    };
-    RpcResponse::ok(
-        id,
-        json!({ "turn_id": running, "receipt": receipt.as_str(), "merged": merged }),
-    )
 }
 
 #[cfg(test)]
