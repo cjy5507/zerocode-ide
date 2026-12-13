@@ -267,8 +267,17 @@ pub(crate) enum CodexQueueError {
     SidecarSpawn,
     #[error("the Codex app-server process identity could not be established")]
     SidecarIdentity,
-    #[error("the Codex app-server did not become ready inside its bound")]
-    SidecarNotReady,
+    #[error("the Codex app-server exited during startup after {elapsed_ms} ms ({status})")]
+    SidecarExited {
+        status: ExitStatus,
+        elapsed_ms: u128,
+    },
+    #[error("the Codex app-server readiness check timed out after {elapsed_ms} ms")]
+    SidecarTimedOut { elapsed_ms: u128 },
+    #[error("the Codex app-server process could not be checked ({0})")]
+    SidecarWait(std::io::ErrorKind),
+    #[error("the Codex app-server socket could not be checked ({0})")]
+    SidecarSocket(std::io::ErrorKind),
 }
 
 #[cfg(unix)]
@@ -330,6 +339,10 @@ impl CodexSidecar {
                 false
             }
         };
+        // A reaped child with no remaining group needs no process-table scan.
+        if !leader_is_live && !process_group_exists(self.process_group) {
+            return;
+        }
         let group_is_owned = leader_is_live
             || process_group_has_route(self.process_group, &self.socket).unwrap_or_else(|error| {
                 eprintln!(
@@ -480,7 +493,7 @@ impl std::fmt::Debug for CodexNotifier {
 fn socket_answers(socket: &Path) -> bool {
     #[cfg(unix)]
     {
-        std::os::unix::net::UnixStream::connect(socket).is_ok()
+        socket_ready(socket).unwrap_or(false)
     }
     #[cfg(not(unix))]
     {
@@ -652,7 +665,7 @@ fn past_the_shims_in(
     zerocode_core::agent::resolve_on_path(Some(&without), name).unwrap_or_else(unchanged)
 }
 
-/// Start a worker sidecar and prepend its explicit endpoint to fresh or resume
+/// Start a worker sidecar and prepend its explicit endpoint to fresh
 /// Codex argv. On every refusal `args` is left byte-for-byte unchanged.
 pub(crate) fn prepare(
     program: &Path,
@@ -685,8 +698,12 @@ fn prepare_with(
         if resumes_a_thread(args) {
             return Err(CodexQueueError::ResumedThread);
         }
-        let vendor = past_the_shims(program, env);
-        match capability(&vendor, env, budget) {
+        // Worker setup appends PATH overrides. A bare name resolved against the
+        // first PATH can start a different CLI than the one that passed --help.
+        let queue_env = minimal_codex_env(env);
+        let vendor = past_the_shims(program, &queue_env);
+        let vendor = PathBuf::from(command_under(&vendor, Some(&queue_env)).get_program());
+        match capability(&vendor, &queue_env, budget) {
             CodexQueueCapability::Supported => {}
             CodexQueueCapability::Unsupported => return Err(CodexQueueError::UnsupportedCli),
             CodexQueueCapability::Missing => return Err(CodexQueueError::CliMissing),
@@ -694,18 +711,18 @@ fn prepare_with(
                 return Err(CodexQueueError::CapabilityIndeterminate { stall, attempts });
             }
         }
-        let (runtime_dir, socket, endpoint) = create_runtime_dir()?;
-        let sidecar = start_sidecar(&vendor, cwd, env, runtime_dir, socket, &endpoint, budget)?;
+        let (sidecar, endpoint) = start_sidecar(&vendor, cwd, env, budget)?;
         let route_socket = sidecar.socket.clone();
         prepend_remote(args, &endpoint);
         Ok(PendingCodexRoute {
             sidecar: Some(sidecar),
             notifier: Arc::new(CodexNotifier {
-                program: program.to_path_buf(),
+                // A later PATH lookup could select a different CLI than the running server.
+                program: vendor,
                 cwd: cwd.to_path_buf(),
                 endpoint,
                 socket: route_socket,
-                queue_env: minimal_codex_env(env),
+                queue_env,
                 thread_id: Mutex::new(None),
             }),
         })
@@ -1110,66 +1127,133 @@ fn start_sidecar(
     program: &Path,
     cwd: &Path,
     env: &[(String, String)],
-    runtime_dir: PathBuf,
-    socket: PathBuf,
-    endpoint: &str,
     budget: LaunchBudget,
-) -> Result<CodexSidecar, CodexQueueError> {
+) -> Result<(CodexSidecar, String), CodexQueueError> {
     use crate::proc::{Io, SealedCommand};
 
+    let begin = Instant::now();
+    let deadline = begin + budget.sidecar_ready;
     let creator_started = crate::resource_usage::process_start_identity(std::process::id())
         .map_err(|_| CodexQueueError::SidecarIdentity)?;
-    let mut command = command_under(program, Some(env));
-    command
-        .args(["app-server", "--listen", endpoint])
-        .current_dir(cwd);
-    // Through the sealed door (t-136780): the sidecar lives as long as the
-    // queue, and a pipe end it took from a spawn beside it would hold that
-    // pipe open as long. `command_under` cleared the environment.
-    let mut child = match SealedCommand::from(command)
-        .stdin(Io::Null)
-        .stdout(Io::Null)
-        .stderr(Io::Null)
-        .lead_own_tree()
-        .env_cleared()
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => {
+    let mut retried = false;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(CodexQueueError::SidecarTimedOut {
+                elapsed_ms: begin.elapsed().as_millis(),
+            });
+        }
+        let (runtime_dir, socket, endpoint) = create_runtime_dir()?;
+        let mut command = command_under(program, Some(env));
+        command
+            .args(["app-server", "--listen", &endpoint])
+            .current_dir(cwd);
+        // This process can live for hours. Never inherit a pipe from another
+        // spawn, nor put credentials from the CLI's diagnostics into an event.
+        let Ok(child) = SealedCommand::from(command)
+            .stdin(Io::Null)
+            .stdout(Io::Null)
+            .stderr(Io::Null)
+            .lead_own_tree()
+            .env_cleared()
+            .spawn()
+        else {
             cleanup_runtime_dir(&runtime_dir, &socket);
             return Err(CodexQueueError::SidecarSpawn);
+        };
+        let mut sidecar = CodexSidecar {
+            process_group: child.id(),
+            child,
+            started: String::new(),
+            creator_started: creator_started.clone(),
+            runtime_dir,
+            socket,
+        };
+        match sidecar.wait_until_ready(begin, deadline) {
+            Ok(()) => return Ok((sidecar, endpoint)),
+            // EX_TEMPFAIL explicitly requests a retry. Keep at least half the
+            // budget for the new child and its identity check. Never retry a
+            // configuration error or race a wrapper's surviving server.
+            Err(CodexQueueError::SidecarExited { status, .. })
+                if !retried
+                    && status.code() == Some(75)
+                    && !process_group_exists(sidecar.process_group)
+                    && begin.elapsed() < budget.sidecar_ready / 2 =>
+            {
+                retried = true;
+            }
+            Err(error) => return Err(error),
         }
-    };
-    let started = match crate::resource_usage::process_start_identity(child.id()) {
-        Ok(started) => started,
-        Err(_) => {
-            let _ = signal_process_group(child.id(), libc::SIGKILL);
-            let _ = child.kill();
-            let _ = child.wait();
-            cleanup_runtime_dir(&runtime_dir, &socket);
-            return Err(CodexQueueError::SidecarIdentity);
-        }
-    };
-    let mut sidecar = CodexSidecar {
-        process_group: child.id(),
-        child,
-        started,
-        creator_started,
-        runtime_dir,
-        socket,
-    };
-    if write_owner(&sidecar).is_err() {
-        return Err(CodexQueueError::RuntimeDirectory);
     }
-    let deadline = Instant::now() + budget.sidecar_ready;
-    loop {
-        if std::os::unix::net::UnixStream::connect(&sidecar.socket).is_ok() {
-            return Ok(sidecar);
+}
+
+#[cfg(unix)]
+impl CodexSidecar {
+    fn check_running(&mut self, begin: Instant) -> Result<(), CodexQueueError> {
+        match self.child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => Err(CodexQueueError::SidecarExited {
+                status,
+                elapsed_ms: begin.elapsed().as_millis(),
+            }),
+            Err(error) => Err(CodexQueueError::SidecarWait(error.kind())),
         }
-        if sidecar.child.try_wait().ok().flatten().is_some() || Instant::now() >= deadline {
-            return Err(CodexQueueError::SidecarNotReady);
+    }
+
+    fn wait_until_ready(
+        &mut self,
+        begin: Instant,
+        deadline: Instant,
+    ) -> Result<(), CodexQueueError> {
+        // A fast exit can win the race with the identity sampler.
+        let identity = crate::resource_usage::process_start_identity(self.child.id());
+        self.check_running(begin)?;
+        self.started = identity.map_err(|_| CodexQueueError::SidecarIdentity)?;
+        write_owner(self).map_err(|_| CodexQueueError::RuntimeDirectory)?;
+        loop {
+            self.check_running(begin)?;
+            if Instant::now() >= deadline {
+                // The unreaped leader still pins this group. No TUI has used
+                // it. Don't add a fresh TERM grace period to a spent budget.
+                let _ = signal_process_group(self.process_group, libc::SIGKILL);
+                let _ = self.child.kill();
+                return Err(CodexQueueError::SidecarTimedOut {
+                    elapsed_ms: begin.elapsed().as_millis(),
+                });
+            }
+            if socket_ready(&self.socket)
+                .map_err(|error| CodexQueueError::SidecarSocket(error.kind()))?
+            {
+                return self.check_running(begin);
+            }
+            std::thread::sleep(
+                PROCESS_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
-        std::thread::sleep(PROCESS_POLL_INTERVAL);
+    }
+}
+
+/// A full accept queue can block even a local connect past the launch deadline.
+#[cfg(unix)]
+fn socket_ready(socket: &Path) -> std::io::Result<bool> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::io::ErrorKind;
+
+    let stream = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    stream.set_nonblocking(true)?;
+    match stream.connect(&SockAddr::unix(socket)?) {
+        Ok(()) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::WouldBlock
+                    | ErrorKind::Interrupted
+            ) || error.raw_os_error() == Some(libc::EINPROGRESS) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1949,6 +2033,198 @@ mod tests {
             "the fixture is already reachable without the launch environment"
         );
         root
+    }
+
+    #[cfg(unix)]
+    fn sidecar_fixture(body: &str) -> (tempfile::TempDir, Vec<(String, String)>) {
+        let script = format!(
+            r#"case "$*" in *--help) test -z "$WORKER_ONLY"; exit $? ;; esac
+if test "$1" = queue; then printf '%s\0' "$@" > queue.args; exit $?; fi
+test "$#:$1:$2:$WORKER_ONLY" = '3:app-server:--listen:yes' || exit 90
+test "$CODEX_HOME" -ef . || exit 91
+printf '%s\n' "${{3#unix://}}" >> attempts
+{body}"#
+        );
+        let root = fixture_cli_running("zcx-ready-", "fake-codex", &script);
+        let path = root.path().to_string_lossy().into_owned();
+        let env = vec![
+            ("PATH".into(), path.clone()),
+            ("CODEX_HOME".into(), path.clone()),
+            ("HOME".into(), path),
+            ("WORKER_ONLY".into(), "yes".into()),
+        ];
+        (root, env)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_uses_the_probed_path_and_reports_a_fast_exit_without_stderr() {
+        let stale = fixture_cli_running("zcx-old-", "fake-codex", "exit 99");
+        let (root, mut env) = sidecar_fixture("echo private-detail >&2; exit 42");
+        env.insert(
+            0,
+            ("PATH".into(), stale.path().to_string_lossy().into_owned()),
+        );
+        let mut args = vec!["--model".into(), "test-model".into()];
+        let error = prepare_with(
+            Path::new("fake-codex"),
+            &mut args,
+            root.path(),
+            &env,
+            LOADED_MACHINE,
+        )
+        .expect_err("the fake server exited");
+        let reason = error.to_string();
+        assert!(reason.contains("42") && reason.contains("ms"), "{reason}");
+        assert!(!reason.contains("private-detail"));
+        assert_eq!(args, ["--model", "test-model"]);
+        let attempts = std::fs::read_to_string(root.path().join("attempts")).unwrap();
+        assert_eq!(attempts.lines().count(), 1);
+        assert!(!Path::new(attempts.trim()).parent().unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_live_silent_sidecar_times_out_once_and_leaves_no_route() {
+        let (root, env) = sidecar_fixture("trap '' TERM; echo $$ > pid; exec /bin/sleep 60");
+        let mut args = vec!["--model".into(), "test-model".into()];
+        let budget = LaunchBudget {
+            sidecar_ready: Duration::from_secs(1),
+            ..LOADED_MACHINE
+        };
+        let error = prepare_with(
+            Path::new("fake-codex"),
+            &mut args,
+            root.path(),
+            &env,
+            budget,
+        )
+        .expect_err("a silent server");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert_eq!(args, ["--model", "test-model"]);
+        let attempts = std::fs::read_to_string(root.path().join("attempts")).unwrap();
+        assert_eq!(attempts.lines().count(), 1);
+        assert!(!Path::new(attempts.trim()).parent().unwrap().exists());
+        let pid = std::fs::read_to_string(root.path().join("pid")).unwrap();
+        assert!(!process_group_exists(pid.trim().parse().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_temporary_exits_stop_after_one_retry_and_keep_the_pty_arguments() {
+        let (root, env) = sidecar_fixture("exit 75");
+        let mut args = vec!["--model".into(), "test-model".into()];
+        let error = prepare_with(
+            Path::new("fake-codex"),
+            &mut args,
+            root.path(),
+            &env,
+            LOADED_MACHINE,
+        )
+        .expect_err("both starts failed");
+        assert!(
+            matches!(error, CodexQueueError::SidecarExited { status, .. } if status.code() == Some(75))
+        );
+        assert!(error.degrades());
+        assert_eq!(args, ["--model", "test-model"]);
+        let attempts = std::fs::read_to_string(root.path().join("attempts")).unwrap();
+        assert_eq!(attempts.lines().count(), 2);
+        for path in attempts.lines() {
+            assert!(!Path::new(path).parent().unwrap().exists());
+        }
+    }
+
+    #[cfg(unix)]
+    fn prepare_listening_fixture(
+        root: &Path,
+        env: &[(String, String)],
+        args: &mut Vec<String>,
+    ) -> (PendingCodexRoute, std::os::unix::net::UnixListener) {
+        use std::os::unix::net::UnixListener;
+
+        std::thread::scope(|scope| {
+            let start = scope
+                .spawn(|| prepare_with(Path::new("fake-codex"), args, root, env, LOADED_MACHINE));
+            // Stand in for the server without requiring an installed CLI or an interpreter.
+            let mut listener = None;
+            while !start.is_finished() {
+                if listener.is_none()
+                    && let Ok(path) = std::fs::read_to_string(root.join("ready"))
+                    && !path.trim().is_empty()
+                {
+                    listener = Some(UnixListener::bind(path.trim()).unwrap());
+                }
+                std::thread::sleep(PROCESS_POLL_INTERVAL);
+            }
+            let pending = start.join().unwrap().expect("the fake server listened");
+            (pending, listener.unwrap())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_uses_the_sidecar_executable_when_the_bare_name_is_shadowed() {
+        let (root, mut env) = sidecar_fixture(
+            r#"printf '%s\n' "${3#unix://}" > ready
+exec /bin/sleep 60"#,
+        );
+        let first = fixture_cli_running("zcx-first-", "standby", "exit 99");
+        let path = format!("{}:{}", first.path().display(), root.path().display());
+        env.push(("PATH".into(), path));
+        let mut args = Vec::new();
+        let (pending, _listener) = prepare_listening_fixture(root.path(), &env, &mut args);
+
+        let shadow = first.path().join("fake-codex");
+        std::fs::rename(first.path().join("standby"), &shadow).unwrap();
+        let notifier = &pending.notifier;
+        assert_eq!(
+            command_under(Path::new("fake-codex"), Some(&notifier.queue_env)).get_program(),
+            shadow.as_os_str()
+        );
+        *notifier.thread_id.lock().unwrap() = Some("test-thread".into());
+        let notice = test_notice();
+        let _stood = crate::standing_clock::stand_still();
+        assert_eq!(notifier.notify(&notice), NotificationOutcome::Confirmed);
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("queue.args")).unwrap(),
+            queue_args(&args[1], "test-thread", notice.text()).join("\0") + "\0"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_sidecar_exit_gets_one_fresh_socket_and_one_remote_prefix() {
+        let (root, env) = sidecar_fixture(
+            r#"if ! test -f first; then : > first; exit 75; fi
+printf '%s\n' "${3#unix://}" > ready
+exec /bin/sleep 60"#,
+        );
+        let mut args = vec!["--model".into(), "test-model".into()];
+        let (pending, _listener) = prepare_listening_fixture(root.path(), &env, &mut args);
+        let attempts = std::fs::read_to_string(root.path().join("attempts")).unwrap();
+        let paths = attempts.lines().map(Path::new).collect::<Vec<_>>();
+        assert_eq!(paths.len(), 2);
+        assert_ne!(paths[0], paths[1]);
+        assert!(!paths[0].parent().unwrap().exists());
+        assert_eq!(
+            args,
+            [
+                "--remote",
+                &format!("unix://{}", paths[1].display()),
+                "--model",
+                "test-model"
+            ]
+        );
+        assert_eq!(
+            prepare(Path::new("fake-codex"), &mut args, root.path(), &env).unwrap_err(),
+            CodexQueueError::ExistingRemote
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("attempts")).unwrap(),
+            attempts
+        );
+        drop(pending);
+        assert!(!paths[1].parent().unwrap().exists());
     }
 
     /// The defect this module was carrying: the capability probe was the one
@@ -2798,9 +3074,8 @@ mod tests {
             args, before,
             "a resume line was rewritten onto the remote route Codex refuses"
         );
-        assert!(
-            pending.is_err(),
-            "a sidecar was started for a resumed thread"
-        );
+        let error = pending.expect_err("a sidecar was started for a resumed thread");
+        assert_eq!(error, CodexQueueError::ResumedThread);
+        assert!(!error.degrades());
     }
 }

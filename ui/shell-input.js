@@ -2960,22 +2960,19 @@ function paintTreeBadge(row, relative, isDir, code = badgeFor(relative)) {
   labelTreeRow(row, relative);
 }
 
-/* One folder's entries, from the backend or from the answer already fetched.
- *
- * A workspace switch reads the root directory and runs git at the same time,
- * because neither needs the other — but the tree cannot PAINT until the
- * badges are in, so its listing arrives before it is wanted and waits here.
- * One entry deep and dropped as soon as it is taken, so this is a handoff and
- * never a cache: a tree painted from a listing that outlived a file being
- * created is a tree that is quietly wrong. */
-let listedAhead = null;
-
-async function readDir(path) {
-  try {
-    listedAhead = { path, entries: await invoke("list_dir", { path }) };
-  } catch {
-    listedAhead = null;
+// Both reads can run together, but only this paint can use the listing:
+// the root of every checkout has the same relative path.
+async function loadWorkspaceTree() {
+  const worktree = activeWorktreePath;
+  const [, listing] = await Promise.allSettled([refreshScm(), invoke("list_dir", { path: "" })]);
+  if (worktree !== activeWorktreePath) return;
+  if (worktreeWrite) {
+    // A pin needs a second read against a stable root. Remember only which
+    // workspace missed its listing, not the entries from this read.
+    worktreeWrite.deferredTree = worktree;
+    return;
   }
+  await loadTree(fileTree, "", listing.value);
 }
 
 /* ---- the tree's right hand (P0-15 후반) ----
@@ -3294,16 +3291,16 @@ function treeMenuAt(x, y, seat) {
   openSidebarMenu(x, y, items, row);
 }
 
-async function loadTree(container, path) {
+async function loadTree(container, path, rootEntries = null) {
+  const worktree = activeWorktreePath;
   // The whole tree is the folder the person pinned, if they pinned one
   // (t-24298): every road that reloads the tree from its top keeps the pin.
   if (container === fileTree && path === "") path = treePinnedRoot();
   let entries = [];
-  const ahead = listedAhead;
-  listedAhead = null;
   try {
-    entries = ahead?.path === path ? ahead.entries : await invoke("list_dir", { path });
+    entries = path === "" && rootEntries !== null ? rootEntries : await invoke("list_dir", { path });
   } catch {
+    if (worktree !== activeWorktreePath) return;
     // A pinned folder that is gone gives the tree back its workspace rather
     // than a view of nothing.
     if (container === fileTree && path !== "") {
@@ -3312,6 +3309,7 @@ async function loadTree(container, path) {
     }
     return;
   }
+  if (worktree !== activeWorktreePath) return;
   container.replaceChildren();
   for (const entry of entries) {
     // `.git` is the repository's own machinery, not project content — the one

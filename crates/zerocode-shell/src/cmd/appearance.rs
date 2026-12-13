@@ -1295,9 +1295,11 @@ pub(crate) struct LeaveCensus {
     busy: crate::orchestration::restart_census::Busy,
     /// The most 「끝나면」 waits on this road, in whole minutes.
     wait_min: i64,
-    /// How long this road's question stands unanswered, in seconds; `None`
-    /// stands until someone answers.
-    answer_sec: Option<i64>,
+    /// A reply only applies to the close that raised this question.
+    close_id: Option<u64>,
+    /// A restart that timed out replaces only its own wait line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<u64>,
 }
 
 impl LeaveCensus {
@@ -1312,7 +1314,8 @@ impl LeaveCensus {
             },
             busy,
             wait_min: patience.gap_wait_ms / exit_runtime::MINUTE_MS,
-            answer_sec: patience.answer_ms.map(|ms| ms / 1_000),
+            close_id: None,
+            request_id: None,
         }
     }
 }
@@ -1345,30 +1348,104 @@ pub(crate) fn close_asks_first(app: &AppHandle) -> bool {
     exit_runtime::close_pressed(MainWindowClose(app.clone()))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn quit_asks_first(app: &AppHandle) -> bool {
+    exit_runtime::quit_pressed(
+        MainWindowClose(app.clone()),
+        exit_runtime::ExitRoad::Terminate,
+    )
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn tray_quit_asks_first(app: &AppHandle) {
+    exit_runtime::quit_pressed(MainWindowClose(app.clone()), exit_runtime::ExitRoad::Tray);
+}
+
 /// The main window's doors for a press of its close: the one census, the
 /// question it asks through, and the close itself — the road 「지금」 takes.
 /// Each is opened on the close's census thread, never in the close event.
 struct MainWindowClose(AppHandle);
 
 impl exit_runtime::Closing for MainWindowClose {
+    fn window_is_only_exit(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
     fn census(&self) -> crate::orchestration::restart_census::Busy {
         take_census(&self.0).busy()
     }
 
-    fn ask(&self, busy: crate::orchestration::restart_census::Busy) {
-        let _ = self.0.emit_to(
-            crate::MAIN_WINDOW_LABEL,
-            "exit:ask",
-            LeaveCensus::of(exit_runtime::Asking::Close, busy),
-        );
+    fn withdraw_notice(&self, request_id: u64) {
+        let _ = self
+            .0
+            .emit_to(crate::MAIN_WINDOW_LABEL, "exit:withdraw-notice", request_id);
+    }
+
+    fn ask(
+        &self,
+        busy: crate::orchestration::restart_census::Busy,
+        close_id: u64,
+        overdue: bool,
+    ) -> bool {
+        let mut census = LeaveCensus::of(exit_runtime::Asking::Close, busy);
+        census.close_id = Some(close_id);
+        let event = if overdue { "exit:overdue" } else { "exit:ask" };
+        bring_main_window_forward(&self.0)
+            && self
+                .0
+                .emit_to(crate::MAIN_WINDOW_LABEL, event, census)
+                .is_ok()
+    }
+
+    fn fallback(&self, close_id: u64) -> bool {
+        let app = self.0.clone();
+        let scheduled = self
+            .0
+            .run_on_main_thread(move || {
+                if exit_runtime::confirm_native(close_id, || {
+                    let Some(state) = app.try_state::<AppState>() else {
+                        return false;
+                    };
+                    let settings = remembered_settings(state.settings());
+                    let locale = match settings.document.locale.as_str() {
+                        "system" => &settings.system_locale,
+                        language => language,
+                    };
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::macos_close::confirm(locale)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        crate::native_close::confirm(&app, locale)
+                    }
+                }) {
+                    leave(&app, exit_runtime::Asking::Close);
+                }
+            })
+            .is_ok();
+        let _ = self
+            .0
+            .emit_to(crate::MAIN_WINDOW_LABEL, "exit:withdraw-close", close_id);
+        scheduled
     }
 
     fn close(&self) {
         let handle = self.0.clone();
-        let _ = self
+        if self
             .0
-            .run_on_main_thread(move || leave(&handle, exit_runtime::Asking::Close));
+            .run_on_main_thread(move || leave(&handle, exit_runtime::Asking::Close))
+            .is_err()
+        {
+            exit_runtime::close_failed();
+        }
     }
+}
+
+#[tauri::command]
+pub(crate) fn leave_shown(webview: tauri::Webview, close_id: u64) -> bool {
+    let _crumb = crate::crumbs::Command::enter("leave_shown");
+    crate::from_the_main_webview(&webview).is_ok() && exit_runtime::close_shown(close_id)
 }
 
 /// 「끝나면」: wait on this road for the first gap (t-6428), answering the
@@ -1380,13 +1457,16 @@ pub(crate) fn leave_when_idle(
     road: String,
     door: Option<String>,
     by: Option<String>,
+    close_id: Option<u64>,
 ) -> Result<exit_runtime::WaitLine, String> {
     let _crumb = crate::crumbs::Command::enter("leave_when_idle");
     let asking = asking_of(&road, door.as_deref())?;
-    exit_runtime::arm(asking, crate::now_epoch_ms(), by.as_deref());
+    let (request_id, busy) =
+        exit_runtime::arm(asking, crate::now_epoch_ms(), by.as_deref(), close_id)?;
     Ok(exit_runtime::WaitLine::of(
+        request_id,
         asking,
-        take_census(&app).busy(),
+        busy.unwrap_or_else(|| take_census(&app).busy()),
         0,
     ))
 }
@@ -1403,26 +1483,33 @@ pub(crate) fn leave_now(
     door: Option<String>,
     by: Option<String>,
     unasked: Option<bool>,
+    close_id: Option<u64>,
 ) -> Result<Option<exit_runtime::NoticeLine>, String> {
     let _crumb = crate::crumbs::Command::enter("leave_now");
     let asking = asking_of(&road, door.as_deref())?;
-    let choice = if unasked == Some(true) {
+    let choice = if unasked == Some(true) && asking != exit_runtime::Asking::Close {
         exit_runtime::Choice::Unasked
     } else {
         exit_runtime::Choice::Now
     };
-    let line = exit_runtime::leave_now(asking, choice, by.as_deref(), crate::now_epoch_ms());
+    let line = exit_runtime::leave_now(
+        asking,
+        choice,
+        by.as_deref(),
+        crate::now_epoch_ms(),
+        close_id,
+    )?;
     if line.is_none() {
         leave(&app, asking);
     }
     Ok(line)
 }
 
-/// 「취소」: nothing waits, no question stands and no notice runs.
+/// 「취소」 applies only to the question, wait or notice that sent it.
 #[tauri::command]
-pub(crate) fn leave_cancel() {
+pub(crate) fn leave_cancel(close_id: Option<u64>, wait_id: Option<u64>, notice_id: Option<u64>) {
     let _crumb = crate::crumbs::Command::enter("leave_cancel");
-    exit_runtime::cancel();
+    exit_runtime::cancel(close_id, wait_id, notice_id);
 }
 
 /// The person's hands moved `ago_ms` ago, as the window saw them, while a
@@ -1475,11 +1562,8 @@ pub(crate) fn boot_after_restart(webview: tauri::Webview, app: AppHandle) -> Opt
     })
 }
 
-/// The way out on the beat's second (t-6428). Nothing is read unless a wait
-/// is armed or a question stands; a wait reads the census and goes at the
-/// first gap, says its line when the line moves, and asks again or goes
-/// when the table's time runs out; a question nobody answers goes when its
-/// own time does. A wait's census that does not answer within
+/// Only an armed wait reads the census. When the wait expires, ask again
+/// with that same reading. A wait's census that does not answer within
 /// [`exit_runtime::LEDGER_PATIENCE`] is unknown, and unknown counts as busy:
 /// the wait stands, said once in the window's log (t-49062). A restart
 /// decided shows its notice first and says its line each whole second; the
@@ -1497,16 +1581,23 @@ pub(crate) fn beat_leaving(app: &AppHandle) {
         exit_runtime::ExitBeat::Notice(line) => {
             let _ = app.emit_to(crate::MAIN_WINDOW_LABEL, "exit:notice", line);
         }
-        exit_runtime::ExitBeat::AskAgain(asking) => {
-            let _ = app.emit_to(
-                crate::MAIN_WINDOW_LABEL,
-                "exit:overdue",
-                leave_census(app, asking),
-            );
+        exit_runtime::ExitBeat::AskAgain(exit_runtime::Asking::Close, busy, id) => {
+            exit_runtime::ask_overdue(MainWindowClose(app.clone()), busy, id);
+        }
+        exit_runtime::ExitBeat::AskAgain(asking, busy, id) => {
+            let mut census = LeaveCensus::of(asking, busy);
+            census.request_id = Some(id);
+            let _ = app.emit_to(crate::MAIN_WINDOW_LABEL, "exit:overdue", census);
         }
         exit_runtime::ExitBeat::Leave(asking) => {
             let handle = app.clone();
-            let _ = app.run_on_main_thread(move || leave(&handle, asking));
+            if app
+                .run_on_main_thread(move || leave(&handle, asking))
+                .is_err()
+                && asking == exit_runtime::Asking::Close
+            {
+                exit_runtime::close_failed();
+            }
         }
         exit_runtime::ExitBeat::Unread(asking) => crate::note_window_event(
             app.state::<AppState>().local_data_root(),
@@ -1528,8 +1619,15 @@ fn leave(app: &AppHandle, asking: exit_runtime::Asking) {
             relaunch_window(app.clone(), door.map(|door| door.word().to_string()));
         }
         exit_runtime::Asking::Close => {
-            if let Some(window) = app.get_webview_window(crate::MAIN_WINDOW_LABEL) {
-                let _ = window.close();
+            if let Some(road) = exit_runtime::approved_quit() {
+                // ExitRequested logs this origin and runs the shared goodbye.
+                exit_runtime::begin(road);
+                app.exit(0);
+            } else if app
+                .get_webview_window(crate::MAIN_WINDOW_LABEL)
+                .is_none_or(|window| window.close().is_err())
+            {
+                exit_runtime::close_failed();
             }
         }
     }

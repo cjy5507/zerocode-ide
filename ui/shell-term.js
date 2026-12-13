@@ -6082,6 +6082,8 @@ function wireStageGrip(node, box, first, second, grip) {
  * map either way; it holds the view templates the clones come from. */
 function collapseStageGroup(group) {
   if (paneTabs(group).length > 0) return false;
+  const drafts = unrestoredDrafts.get(activeWorktreePath);
+  if (drafts && [...drafts.values()].some((draft) => draft.pane === group)) return false;
   // Group 0 never LEAVES, even empty: its element IS the markup's #pane-0,
   // the chassis every document-view template lives in — detaching it kills
   // every later getElementById. But an empty chassis beside a split is not
@@ -6097,6 +6099,9 @@ function collapseStageGroup(group) {
     if (sibling === null || sibling === undefined) return false;
     for (const one of tabs) {
       if (one.pane === sibling) one.pane = 0;
+    }
+    for (const draft of drafts?.values() ?? []) {
+      if (draft.pane === sibling) draft.pane = 0;
     }
     // The looked-at order moves with them — where the eye lands on close
     // is that order's whole job.
@@ -7101,6 +7106,7 @@ function activePaneOf(tab) {
 }
 
 function setActivePane(tab, term) {
+  if (handNow() === "person") notePanePick(tab, term);
   if (tab.activePane === term) return;
   tab.activePane = term;
   paintActivePane(tab);
@@ -7578,6 +7584,18 @@ function togglePaneExpanded(tab, term) {
 }
 
 function renderPanes(tab) {
+  // A deliberate split, close or move supersedes the saved shape. Never
+  // put its old panes back over the edit; keep still-missing conversations
+  // by name instead, as for a conversation replaced in a fallback shell.
+  const partial = tab.partialWake;
+  if (partial && partial.layout !== tab.layout) {
+    delete tab.partialWake;
+    for (const [at, term] of partial.terms.entries()) {
+      const wake = partial.record.agents?.[at];
+      if (term === undefined && wake) addOwed(tab, wake);
+    }
+    void tellOwed(tab.worktree);
+  }
   const host = paneHost(tab);
   // An expanded pane whose shell has gone leaves the layout expanded around
   // nothing, so every other pane stays hidden. Orca clears the mark in the
@@ -7651,13 +7669,31 @@ function tabLayoutRecord(tab) {
   // sitting on the strip waiting to be opened. The name the file gave it rides
   // along inside the record, which is how the backend keeps its stored screens
   // through a save that could not carry them.
-  if (tab.asleep) return { ...tab.asleep, focused: tab.id === activeTabId };
-  const leaves = paneLeaves(tab.layout);
+  if (tab.asleep) return { ...tab.asleep, focused: tab.id === activeTabByWorktree.get(tab.worktree) };
+  // The screen store addresses a pane by (tab id, original ordinal), not by
+  // its position among the spawns that happened to succeed this time.
+  const partial = tab.partialWake;
+  // A divider is still draggable while its neighbouring panes are missing.
+  if (partial) {
+    for (const [live, saved] of partial.dividers) saved.ratio = live.ratio;
+    if (partial.fallback !== tab.activePane || expandedPaneOf(tab) !== null) partial.fallback = null;
+  }
+  const leaves = partial?.terms ?? paneLeaves(tab.layout);
   const titles = {};
   const names = {};
   const agents = {};
   const running = {};
+  const terms = {};
   for (const [at, term] of leaves.entries()) {
+    if (term === undefined) {
+      const { record } = partial;
+      if (record.titles?.[at]) titles[at] = record.titles[at];
+      if (record.names?.[at]) names[at] = record.names[at];
+      if (record.agents?.[at]) agents[at] = record.agents[at];
+      if (record.running?.[at]) running[at] = record.running[at];
+      continue;
+    }
+    terms[at] = term;
     // A person's title and the launch's word travel apart — `paneTitleOf`'s
     // two halves — so a restart cannot promote the second into the first. A
     // pane with neither is remembered by the words that started it.
@@ -7690,27 +7726,26 @@ function tabLayoutRecord(tab) {
     const launched = held?.agent ?? paneAgents.get(term);
     if (launched) running[at] = launched;
   }
-  // The shells themselves, by position — Orca's `ptyIdsByLeafId`. What the
-  // backend's exit capture follows to each leaf's grid; dead numbers to any
-  // later session, and cleared by that capture on the way out.
-  const terms = Object.fromEntries(leaves.map((term, at) => [at, term]));
+  // A temporary fallback must not become the person's choice. A later
+  // selection, including one made while a retry waits, takes precedence.
+  const fallback = partial?.fallback != null;
+  const active = fallback ? (partial.record.active ?? 0) : Math.max(0, leaves.indexOf(activePaneOf(tab)));
+  const expanded = fallback ? partial.record.expanded : leaves.indexOf(expandedPaneOf(tab));
   return {
     // The name the file gave this tab, kept from the record it woke out of —
     // a tab that was restored keeps its stored screens addressed by it.
     ...(tab.storedId != null && { id: tab.storedId }),
-    root: paneNodeRecord(tab.layout),
+    root: partial?.record.root ?? paneNodeRecord(tab.layout),
     ...(Object.keys(titles).length > 0 && { titles }),
     ...(Object.keys(names).length > 0 && { names }),
     ...(Object.keys(agents).length > 0 && { agents }),
     ...(Object.keys(running).length > 0 && { running }),
-    active: Math.max(0, leaves.indexOf(activePaneOf(tab))),
+    active,
     // The grown pane travels too — Orca's `serializeTerminalLayout` carries an
     // `expandedLeafId` beside the tree and the active leaf
     // (store-BgJxB0hr.js@743641), so a window that closed with one pane filling
     // a tab opens on the same one pane.
-    ...(leaves.includes(expandedPaneOf(tab)) && {
-      expanded: leaves.indexOf(expandedPaneOf(tab)),
-    }),
+    ...(expanded != null && expanded >= 0 && { expanded }),
     ...(tab.pinned && { pinned: true }),
     // Conversations this tab stood for that a newer one took the place of
     // (t-12063): kept in the file until some pane holds them again.
@@ -7739,6 +7774,12 @@ function tabLayoutRecord(tab) {
  * (index-ftls8Hg_.js:95637). */
 /* Which save of each workspace's set is the latest, for its answer. */
 const paneSaveTurns = new Map();
+
+// Each file replaces a whole set. Once a visit has merged one set, that
+// file can be saved while the other still needs a successful read.
+const pendingPaneVisits = new Map();
+// An empty save is meaningful only after a tab was restored or saved here.
+const worktreesWithSavedTabs = new Set();
 
 /* The latest save of each workspace's set while its answer is on the way —
  * the answer is what names a tab born in this session, and a road about to
@@ -7769,12 +7810,24 @@ function persistPaneLayouts(worktree) {
         // judged by this same rule when it was written. Asking the live
         // sessions about it would drop every restored agent tab the person
         // has not opened yet — the exact tabs this file exists to keep.
-        (tab.asleep ||
+        (tab.asleep || tab.partialWake ||
           !tab.agent ||
           paneLeaves(tab.layout).some(
             (term) => paneSessions.get(term)?.resumable || paneAgents.has(term),
           )),
     );
+  // A ledger worker can arrive before its workspace's first read. Its own
+  // tab is excluded above; an empty replacement would erase the unread set.
+  if (!held.length && !worktreesWithSavedTabs.has(worktree)) return;
+  const visit = pendingPaneVisits.get(worktree);
+  if (visit) {
+    // Remember eligibility, not a snapshot to write. A new tab's automatic
+    // focus precedes its first save, and excluded tabs never join this set.
+    if (!visit.panesReady) visit.save = new WeakSet(held);
+    visit.retry?.();
+    if (!visit.panesReady) return;
+  }
+  worktreesWithSavedTabs.add(worktree);
   const turn = (paneSaveTurns.get(worktree) ?? 0) + 1;
   paneSaveTurns.set(worktree, turn);
   const saved = invoke("save_pane_layouts", { worktree, layouts: held.map(tabLayoutRecord) })
@@ -7789,10 +7842,18 @@ function persistPaneLayouts(worktree) {
       held.forEach((tab, at) => {
         if (names[at] != null && tab.storedId !== names[at]) {
           tab.storedId = names[at];
+          if (tab.asleep) tab.asleep.id = names[at];
+          if (tab.partialWake) tab.partialWake.record.id = names[at];
           named = true;
         }
       });
-      if (named) persistStageLayouts({ worktree });
+      if (named) {
+        // An assigned ID changes the stage snapshot, but is not another
+        // user change that should retry a failed stage read.
+        const pending = pendingPaneVisits.get(worktree);
+        if (pending) pending.stageSave = true;
+        else persistStageLayouts({ worktree });
+      }
     })
     .catch(() => {})
     .finally(() => {
@@ -8022,6 +8083,15 @@ function stageNodeRecord(node) {
 }
 
 const STAGE_DRAFT_SAVE_MS = 300;
+// A refused file has no editor, version or watch. Only the stage writer and
+// a successful read of that same file in this workspace can use its record.
+const unrestoredDrafts = new Map();
+
+function draftSeat(strip, draft) {
+  // Follow the surviving predecessors, not a stale index after a close.
+  return strip.findLastIndex((tab) => draft.after.has(tab.kind === "term" ? tab.storedId : tab.id)) + 1;
+}
+
 const pendingStageLayouts = new Map();
 const stageLayoutTimers = new Map();
 let savingStageLayouts = false;
@@ -8031,7 +8101,8 @@ async function flushStageLayouts() {
   savingStageLayouts = true;
   try {
     for (;;) {
-      const next = [...pendingStageLayouts].find(([worktree]) => !stageLayoutTimers.has(worktree));
+      const next = [...pendingStageLayouts].find(([worktree]) =>
+        !stageLayoutTimers.has(worktree) && pendingPaneVisits.get(worktree)?.stageReady !== false);
       if (!next) break;
       const [worktree, layout] = next;
       pendingStageLayouts.delete(worktree);
@@ -8048,14 +8119,40 @@ async function flushStageLayouts() {
 
 function persistStageLayouts({ deferred = false, worktree = activeWorktreePath } = {}) {
   if (restoringStage || restoringPanes || !worktree) return;
+  const visit = pendingPaneVisits.get(worktree);
+  if (visit && !visit.stageReady) {
+    // Even a single keystroke replaces the whole stage. Rebuild it from
+    // the merged tabs at the end.
+    visit.stageSave = true;
+    for (const tab of tabs) {
+      if (tab.worktree === worktree && storedInStage(tab)) visit.seen.add(tab.id);
+    }
+    visit.retry?.();
+    return;
+  }
+  visit?.retry?.();
   const inFront = worktree === activeWorktreePath;
   const tree = inFront ? stageTree() : stageTrees.get(worktree);
   if (!tree) return;
   const held = stageGroups(tree);
   const active = tabs.find((tab) => tab.id === activeTabByWorktree.get(worktree));
+  const drafts = unrestoredDrafts.get(worktree);
+  const seats = visit?.stageReady ? storedTermSeats.get(worktree) : null;
   const groupsRecord = held.map((group) => {
     const owned = inFront ? paneTabs(group) : tabs.filter((tab) => tab.pane === group && tab.worktree === worktree);
-    const docs = owned.filter(storedInStage);
+    const strip = owned.filter((tab) => storedInStage(tab) ||
+      (tab.kind === "term" && tab.storedId != null && !seats?.has(tab.storedId)));
+    for (const draft of drafts?.values() ?? []) {
+      if (draft.pane === group) strip.splice(draftSeat(strip, draft), 0, draft);
+    }
+    // The stage knows where the unread terminals stood, but not what they
+    // ran. Count those places in the saved strip without creating live tabs.
+    if (seats) {
+      for (const [id, seat] of [...seats].sort((a, b) => a[1].at - b[1].at)) {
+        if (seat.pane === group) strip.splice(seat.at, 0, { kind: "term", storedId: id });
+      }
+    }
+    const docs = strip.filter(storedInStage);
     // The recency order, as indices into the tabs being written — only the
     // documents; a terminal in the order has no seat in this record.
     const recent = (groupRecents.get(group) ?? [])
@@ -8067,15 +8164,18 @@ function persistStageLayouts({ deferred = false, worktree = activeWorktreePath }
     // this a group of terminals alone folded on the way back and every
     // terminal came back beside the documents of one group.
     const terms = [];
-    owned
-      .filter((tab) => storedInStage(tab) || (tab.kind === "term" && tab.storedId != null))
-      .forEach((tab, at) => {
-        if (tab.kind === "term") terms.push({ id: tab.storedId, at });
-      });
+    strip.forEach((tab, at) => {
+      if (tab.kind === "term") terms.push({ id: tab.storedId, at });
+    });
     return {
       tabs: docs.map((tab) => ({
         kind: tab.kind,
         ...(tab.path && { path: tab.path }),
+        ...(tab.kind === "changes" && {
+          source: tab.source,
+          ...(tab.source === "worktree" && tab.area && { area: tab.area }),
+          ...(tab.source === "commit" && { commit: tab.commit, subject: tab.subject }),
+        }),
         ...(tab.preview && { preview: true }),
         ...(tab.pinned && { pinned: true }),
         // The unsaved typing rides the record the way Orca's
@@ -8111,11 +8211,18 @@ function persistStageLayouts({ deferred = false, worktree = activeWorktreePath }
   }
 }
 
-/* One stored tab back through the door its kind opens — the same doors a
- * person walks, so the read, the paint and the watch list all happen the
- * way they always do. */
+// Match by the actual tab id, not just kind: several comparisons or both
+// the source and preview of a document can be open together.
+function stageTabId(tab) {
+  if (tab.kind === "changes") return changesTabId(tab.source, tab.area, tab.commit);
+  if (!tab.path) return tab.kind;
+  return `${tab.kind === "image" ? "file" : tab.kind}:${tab.path}`;
+}
+
+// Path viewers and the gallery return tab data. Other surfaces return a
+// synchronous opener so none can touch the stage during another viewer's read.
 async function reopenStageTab(tab) {
-  const opts = tab.preview ? { preview: true } : {};
+  const opts = { prepareOnly: true, preview: tab.preview };
   if (tab.kind === "file") {
     return openFile(tab.path, { ...opts, allowMissing: typeof tab.draft === "string" });
   }
@@ -8123,36 +8230,72 @@ async function reopenStageTab(tab) {
   if (tab.kind === "mdview") return openMarkdownPreview(tab.path, opts);
   if (tab.kind === "csv") return openCsv(tab.path, opts);
   if (tab.kind === "ipynb") return openIpynb(tab.path, opts);
-  if (tab.kind === "board") return openBoard();
+  if (tab.kind === "board") return () => openBoard();
   if (tab.kind === "changes") {
+    const { openChangesArea, openCommitChanges, openCommittedChanges } = changesOpeners(opts);
     // 표면대로 다시 — 커밋된 비교 탭이 작업트리 변경으로 둔갑해 돌아오면
     // 저장된 것과 열린 것이 다른 문서다.
     if (tab.source === "committed") return openCommittedChanges();
     if (tab.source === "commit") return openCommitChanges(tab.commit, tab.subject ?? "");
     return openChangesArea(tab.area ?? null);
   }
-  if (tab.kind === "vault") return openVault();
-  if (tab.kind === "knowledge") return openKnowledgeGraph();
-  if (tab.kind === "skills") return openSkillsView();
-  if (tab.kind === "artifacts") return openArtifacts({ fresh: true });
-  if (tab.kind === "jev") return openJevView();
-  if (tab.kind === "inbox") return openInboxView();
-  if (tab.kind === "tasks") return setTaskOpen(true);
-  if (tab.kind === "workspaces") return setWorkspaceBoardOpen(true);
+  if (tab.kind === "vault") return () => openVault();
+  if (tab.kind === "knowledge") return () => openKnowledgeGraph();
+  if (tab.kind === "skills") return () => openSkillsView();
+  if (tab.kind === "artifacts") return ARTIFACTS_TAB;
+  if (tab.kind === "jev") return () => openJevView();
+  if (tab.kind === "inbox") return () => openInboxView();
+  if (tab.kind === "tasks") return () => setTaskOpen(true);
+  if (tab.kind === "workspaces") return () => setWorkspaceBoardOpen(true);
 }
 
 /* The documents this worktree had when it was last looked at, back in their
- * groups, under the same tree. Answers whether anything mounted. */
+ * groups, under the same tree. A failed or superseded read (null) is not
+ * an empty stage (false): the visit must not replace its recovery record. */
 async function restoreStageLayout(worktree) {
+  const visit = pendingPaneVisits.get(worktree);
+  const current = () => worktree === activeWorktreePath && pendingPaneVisits.get(worktree) === visit;
+  const navigation = latestNavigation;
+  const selected = activeTabId;
+  const keepFocus = () => visit?.preserveFocus || navigation !== latestNavigation || selected !== activeTabId;
   let record;
   try {
     record = await invoke("stage_layouts", { worktree });
   } catch {
+    return null;
+  }
+  if (!current()) return null;
+  if (!record || !Array.isArray(record.groups) || record.groups.length === 0) {
+    if (visit) visit.preserveFocus = keepFocus();
     return false;
   }
-  if (!record || !Array.isArray(record.groups) || record.groups.length === 0) return false;
+  // All the reads precede the first mutation. Only this worktree's pending
+  // visit defers its saves; typing in another checkout must still reach disk.
+  const stored = record.groups.flatMap((group) => group.tabs ?? []);
+  const prepared = new Map();
+  const reads = [];
+  const previousNotes = diffNotes;
+  let notes;
+  for (const tab of stored) {
+    const id = stageTabId(tab);
+    if (prepared.has(id) || visit?.seen.has(id) || tabs.some((one) => one.worktree === worktree && one.id === id)) continue;
+    prepared.set(id, null);
+    reads.push(reopenStageTab(tab).then((ready) => { prepared.set(id, ready); }));
+    if (!notes && (tab.kind === "changes" || (tab.kind === "file" && renderedAs(tab.path) === "markdown"))) {
+      notes = readDiffNotes(worktree);
+    }
+  }
+  const [review] = await Promise.all([notes, ...reads]);
+  if (!current()) return null;
+
+  const preserveFocus = keepFocus();
+  if (visit) visit.preserveFocus = preserveFocus;
   restoringStage = true;
   try {
+    if (review && diffNotes === previousNotes) {
+      diffNotes = review;
+      paintNotesShelf();
+    }
     // Fresh group ids for the stored ordinals — except the first, which is
     // the markup's own pane and every tree's natural first leaf.
     const ids = record.groups.map((unused, at) => {
@@ -8161,7 +8304,11 @@ async function restoreStageLayout(worktree) {
       nextGroupId += 1;
       return id;
     });
-    stageTrees.set(worktree, fillStageLeaves(record.root, [...ids]));
+    const leaves = ids.map(stageLeaf);
+    // A split made while reading belongs to the new tabs in the first
+    // group. Keep it reachable when adding the other stored groups.
+    if (preserveFocus) leaves[0] = stageTree();
+    stageTrees.set(worktree, fillStageLeaves(record.root, leaves));
     // Where each stored terminal stood, for the pane restore that follows —
     // the group it was in and its seat among the group's stored tabs.
     const seats = new Map();
@@ -8169,32 +8316,56 @@ async function restoreStageLayout(worktree) {
       for (const seat of group.terms ?? []) seats.set(seat.id, { pane: ids[at], at: seat.at });
     }
     if (seats.size > 0) storedTermSeats.set(worktree, seats);
+    else storedTermSeats.delete(worktree);
+    const drafts = new Map();
     let focusTab = null;
     for (const [at, group] of record.groups.entries()) {
+      const docs = [];
       for (const tab of group.tabs ?? []) {
-        focusedPane = ids[at];
-        await reopenStageTab(tab);
-        // The door may have REUSED a tab that already existed — the board
-        // is one tab, and a file can be open under another worktree's
-        // group — and a reused tab keeps the group it had. The record says
-        // where it lives now.
-        const opened = tabs.find(
-          (held) =>
-            held.worktree === worktree &&
-            held.kind === tab.kind &&
-            (tab.path === undefined || held.path === tab.path),
-        );
+        const id = stageTabId(tab);
+        const held = tabs.find((one) => one.id === id);
+        const ready = prepared.get(id);
+        const seen = visit?.seen.has(id);
+        if (ready && !seen && (!held || (held.worktree !== worktree && !isDirty(held)))) {
+          if (tab.path || tab.kind === "artifacts") {
+            // A saved preview must not displace a newer preview.
+            if (tab.path && tabs.some((one) => one.worktree === worktree && one.preview)) ready.preview = false;
+            if (tab.kind === "artifacts") artifactAskedAt = 0;
+            openTab({ ...ready, pane: ids[at] }, { focus: false });
+          } else if (tab.kind === "changes") {
+            ready({ pane: ids[at] }, { focus: false });
+          } else if (preserveFocus) {
+            openTab({ id, kind: tab.kind, pane: ids[at] }, { focus: false });
+          } else {
+            focusedPane = ids[at];
+            ready();
+          }
+        }
+        const opened = tabs.find((one) => one.worktree === worktree && one.id === id);
+        docs.push(opened);
+        if (!opened && !seen && tab.kind === "file" && typeof tab.draft === "string" && !drafts.has(id)) {
+          // Seats count documents AND terminals. A refused file takes no
+          // place on the live strip but keeps its place in every snapshot.
+          const after = new Set(group.tabs.slice(0, docs.length - 1).map(stageTabId));
+          for (const seat of [...(group.terms ?? [])].sort((a, b) => a.at - b.at)) {
+            if (seat.at <= after.size) after.add(seat.id);
+            else break;
+          }
+          drafts.set(id, { ...tab, id, pane: ids[at], after });
+        }
         if (opened) {
-          opened.pane = ids[at];
-          if (tab.pinned) opened.pinned = true;
+          if (!seen) {
+            opened.pane = ids[at];
+            if (tab.pinned) opened.pinned = true;
+          }
           // The unsaved typing comes back INTO the field it left. Dirty
           // follows from the comparison — and if the disk caught up with
           // the draft while the window was closed, the same comparison
           // makes it clean again, which is the honest answer.
-          if (typeof tab.draft === "string" && opened.kind === "file") {
+          if (typeof tab.draft === "string" && opened.kind === "file" && !isDirty(opened) &&
+              !opened.saved && !opened.saveInFlight && !visit?.edited.has(id)) {
             opened.draft = tab.draft;
-            if (opened.gone || isDirty(opened)) opened.raw = true;
-            opened.saved = false;
+            protectRecoveredDraft(opened);
           }
         }
       }
@@ -8202,26 +8373,44 @@ async function restoreStageLayout(worktree) {
       // indices name documents, and the door above just gave each one an
       // id. Restored per group so the first close after a restart already
       // knows where the eye had been.
-      const docs = paneTabs(ids[at]);
       const recent = (group.recent ?? [])
-        .map((index) => docs[index]?.id)
+        .map((index) => docs[index]?.id ?? (group.tabs?.[index] && drafts.get(stageTabId(group.tabs[index]))?.id))
         .filter((id) => id !== undefined);
-      if (recent.length > 0) groupRecents.set(ids[at], recent);
+      if (recent.length > 0) {
+        if (preserveFocus) {
+          for (const id of groupRecents.get(ids[at]) ?? []) {
+            if (!recent.includes(id)) recent.push(id);
+          }
+        }
+        groupRecents.set(ids[at], recent);
+      }
       // Which of the group's tabs had the eye, remembered for the group the
       // FOCUS comes back to — the single active-tab register is the
       // window's, so the other groups fall back to their last tab.
       if (at === record.focused) {
-        focusTab = docs[group.active] ?? docs[docs.length - 1] ?? null;
+        focusTab = docs[group.active] ?? docs.findLast(Boolean) ?? null;
       }
     }
-    focusedPane = ids[record.focused] ?? ids[0];
-    if (focusTab) setActiveTab(focusTab.id);
+    if (drafts.size) unrestoredDrafts.set(worktree, drafts);
+    else unrestoredDrafts.delete(worktree);
+    if (!preserveFocus) {
+      focusedPane = ids[record.focused] ?? ids[0];
+      if (focusTab) setActiveTab(focusTab.id);
+    }
+    if (preserveFocus || !focusTab) {
+      renderTabs();
+      updateStage();
+    }
   } finally {
     restoringStage = false;
   }
+  // The last stage paint also ran under the save guard. A split may show
+  // the gallery even when another group holds the keyboard.
+  const gallery = artifactsTab();
+  if (gallery && activeTabIn(gallery.pane) === gallery) paintArtifactsStage(gallery);
   // A document came back — a record of terminals' seats alone is not one: the
   // terminals themselves are the pane restore's to bring.
-  return record.groups.some((group) => (group.tabs ?? []).length > 0);
+  return tabs.some((tab) => tab.worktree === worktree && storedInStage(tab));
 }
 
 /* Where the stage record says this workspace's terminals stood, by the name
@@ -8242,6 +8431,13 @@ function seatStoredTerms(worktree) {
   );
   if (seated.length === 0) return;
   storedTermSeats.delete(worktree);
+  // The person can reopen a refused file while the pane read is in flight.
+  // Only a draft still absent now shortens the strip before a terminal.
+  for (const draft of unrestoredDrafts.get(worktree)?.values() ?? []) {
+    for (const [id, seat] of seats) {
+      if (seat.pane === draft.pane && !draft.after.has(id)) seat.at -= 1;
+    }
+  }
   const seatOf = (tab) => seats.get(tab.storedId);
   for (const tab of seated) tab.pane = seatOf(tab).pane;
   for (const pane of new Set(seated.map((tab) => tab.pane))) {
@@ -8262,13 +8458,10 @@ function seatStoredTerms(worktree) {
 
 /* A stored tree with the minted group ids in its leaves, in walking order —
  * the stage twin of `fillLeaves`. */
-function fillStageLeaves(node, ids) {
-  if (!node || node.type !== "split") {
-    const id = ids.shift();
-    return id === undefined ? stageLeaf(0) : stageLeaf(id);
-  }
-  const first = fillStageLeaves(node.first, ids);
-  const second = fillStageLeaves(node.second, ids);
+function fillStageLeaves(node, leaves) {
+  if (!node || node.type !== "split") return leaves.shift() ?? stageLeaf(0);
+  const first = fillStageLeaves(node.first, leaves);
+  const second = fillStageLeaves(node.second, leaves);
   return {
     type: "split",
     direction: node.direction,
@@ -8332,25 +8525,26 @@ function recordLeafCount(node) {
   return recordLeafCount(node.first) + recordLeafCount(node.second);
 }
 
-/* A stored tree with fresh shells in its leaves, in walking order. `terms` can
- * run short — a spawn failed — and the tree collapses around the missing leaf
- * exactly as `prunePanes` collapses around a closed one. */
-function fillLeaves(node, terms) {
+/* A missing spawn leaves an undefined ordinal. Only the visible tree
+ * collapses; keep the surviving dividers paired with the saved ones. */
+function fillLeaves(node, terms, dividers) {
   if (!node || node.type !== "split") {
     const term = terms.shift();
     return term === undefined ? null : paneLeaf(term);
   }
-  const first = fillLeaves(node.first, terms);
-  const second = fillLeaves(node.second, terms);
+  const first = fillLeaves(node.first, terms, dividers);
+  const second = fillLeaves(node.second, terms, dividers);
   if (!first) return second;
   if (!second) return first;
-  return {
+  const live = {
     type: "split",
     direction: node.direction === "horizontal" ? "horizontal" : "vertical",
     first,
     second,
     ...(typeof node.ratio === "number" && { ratio: node.ratio }),
   };
+  dividers?.set(live, node);
+  return live;
 }
 
 /* Calculate the expected pixel bounds of leaf `ordinal` in a split tree. */
@@ -8452,7 +8646,8 @@ async function wakeConversation(agent, session, grid, restore = null, worktree =
   // The model the wake's launch named (t-46882): what the pane runs before its
   // agent says, where its transcript still names the release it ran before.
   if (!woke.standing && typeof woke.model === "string" && woke.model.length > 0) paneModels.set(woke.term, woke.model);
-  if (!woke.standing) settleOwed(agent, session.id);
+  // Stored wakes can still exit or lose their tab before the split mounts.
+  if (!woke.standing && (road === "reopen" || road === "inspect")) settleOwed(agent, session.id);
   return woke;
 }
 
@@ -8514,16 +8709,19 @@ function keepOwed(term, replaced) {
   const tab = tabOfTerm(term);
   if (!tab || !replaced?.session?.id) return;
   const { agent, session } = replaced;
-  const kept = (tab.owed ?? []).filter((one) => !(one.agent === agent && one.id === session.id));
-  kept.push({
+  addOwed(tab, {
     agent,
     key: session.key,
     id: session.id,
     ...(session.transcript_path && { transcript_path: session.transcript_path }),
   });
-  tab.owed = kept;
   persistPaneLayouts(tab.worktree);
   void tellOwed(tab.worktree);
+}
+
+function addOwed(tab, wake) {
+  const kept = (tab.owed ?? []).filter((one) => !(one.agent === wake.agent && one.id === wake.id));
+  tab.owed = [...kept, wake];
 }
 
 /* One line for the owed conversations of `worktree` this window has not
@@ -8692,10 +8890,10 @@ async function spawnStoredLeaf(wake, launched, grid = null, restore = null, work
     // conversation it stood in for rides along, so the next window asks for
     // it again instead of writing the file as though it never existed.
     if (refused) paneSessions.set(term, refused);
-    return { term, woke: false, agent: null };
+    return { term, woke: false, agent: null, retired: duplicate || finished };
   } catch (error) {
     showError(error);
-    return null;
+    return duplicate || finished ? { retired: true } : null;
   }
 }
 
@@ -8709,14 +8907,20 @@ async function spawnStoredLeaf(wake, launched, grid = null, restore = null, work
  * corpse — the stored screen goes back onto a REAL shell below, so the scroll
  * back a person recognises is sitting in a terminal they can type into.
  *
- * Answers whether the tab woke. It does not, only when every spawn failed.
+ * A partial wake keeps the original ordinals for a later pick of the tab.
+ * The visible tree contains live terminals only, never placeholder IDs.
  * `road` is the road its conversations come back by (t-57717). */
 async function mountStoredLayout(record, worktree, tab, road) {
   const wanted = recordLeafCount(record.root);
-  const terms = [];
-  let wokeAgent = null;
-  let ranAgent = null;
+  const prior = tab.partialWake;
+  const terms = prior ? [...prior.terms] : Array(wanted).fill(undefined);
+  const opened = [];
+  const hand = handNow();
+  const current = () => tabs.includes(tab) && tab.worktree === worktree && !tab.ledgerManaged &&
+    (prior ? tab.partialWake === prior && tab.layout === prior.layout : tab.asleep === record);
   for (let at = 0; at < wanted; at += 1) {
+    if (terms[at] !== undefined) continue;
+    if (!current()) break;
     const wake = record.agents?.[at];
     const grid = storedLeafGrid(record.root, at, tab);
     // What this leaf's screen held when the window closed rides INTO its
@@ -8730,66 +8934,68 @@ async function mountStoredLayout(record, worktree, tab, road) {
     // window can find, and asks for none rather than guessing at a position.
     const restore = record.id != null ? { worktree, id: record.id, ordinal: at } : null;
     const spawned = await spawnStoredLeaf(wake, record.running?.[at], grid, restore, worktree, road);
-    if (!spawned) break;
-    terms.push(spawned.term);
-    if (spawned.woke && !wokeAgent) wokeAgent = wake.agent;
-    else if (!spawned.woke && spawned.agent && !ranAgent) ranAgent = spawned.agent;
+    // A failed shell does not undo a definitive answer from the backend.
+    if (spawned?.retired) {
+      delete record.agents[at];
+      if (record.running) delete record.running[at];
+    }
+    if (spawned?.term != null) opened.push({ ...spawned, at });
   }
-  if (terms.length === 0) return false;
-  let layout = fillLeaves(record.root, [...terms]);
-  // A resume can die between its spawn and this assignment — a dead
-  // conversation's `--resume` exits about a second in — and the exit prune
-  // finds no tab holding the term yet, so it parks the id in `exitedUnheld`
-  // and the pruning happens HERE, before the layout ever stands. Without
-  // this the pane mounted already dead and no later event would ever clear
-  // it: the standing empty pane of three husk hunts (블랙박스 2026-08-18,
-  // terms 3·4 "ended code Some(1)" two seconds after birth). A leaf that
-  // died may shift a stored title onto its neighbour below — the dead pane's
-  // name has nowhere truer to go.
-  const alive = terms.filter((term) => !exitedUnheld.delete(term));
-  if (alive.length === 0) return false;
-  if (alive.length < terms.length) {
-    layout = prunePanes(layout, new Set(alive));
-    if (!layout) return false;
+  // An early exit has no tab for the exit handler to prune yet. A term
+  // already seated elsewhere by a worker event belongs to that tab.
+  const fresh = opened.filter(({ term }) => !exitedUnheld.delete(term) && !tabOfTerm(term) && !detachedAgents.has(term));
+  if (!current()) {
+    for (const { term } of fresh) await closeTermAndView(term, "restore", hand);
+    return false;
   }
+  if (!fresh.length) {
+    persistPaneLayouts(worktree);
+    return false;
+  }
+  for (const { at, term } of fresh) terms[at] = term;
+  // Ask again after the await: titles, sessions, focus and owed records on
+  // the surviving panes may have changed while a missing one was starting.
+  const latest = prior ? tabLayoutRecord(tab) : record;
+  const dividers = terms.includes(undefined) ? new Map() : null;
+  const layout = fillLeaves(latest.root, [...terms], dividers);
   const leaves = paneLeaves(layout);
-  // Ordinals back into shell ids. The backend already bounded every ordinal
-  // against the tree, so a miss here is a spawn that failed above.
-  const titles = leafWords(record.titles, leaves);
-  const names = leafWords(record.names, leaves);
+  const titles = leafWords(latest.titles, terms);
+  const names = leafWords(latest.names, terms);
   tab.term = leaves[0];
   tab.layout = layout;
-  tab.activePane = leaves[record.active ?? 0] ?? leaves[0];
+  const active = terms[latest.active ?? 0];
+  tab.activePane = active ?? leaves[0];
+  tab.expandedPane = terms[latest.expanded] ?? null;
+  if (dividers) {
+    tab.partialWake = { record: latest, terms, layout, dividers, fallback: active == null ? tab.activePane : null };
+  } else {
+    delete tab.partialWake;
+  }
   // The conversations this tab owes (t-12063) stay with it once it wakes.
-  if (Array.isArray(record.owed) && record.owed.length > 0) tab.owed = record.owed;
+  if (!prior && Array.isArray(record.owed) && record.owed.length > 0) tab.owed = record.owed;
   if (Object.keys(titles).length > 0) tab.paneTitles = titles;
   if (Object.keys(names).length > 0) tab.paneNames = names;
-  if (record.expanded != null && leaves[record.expanded] !== undefined) {
-    tab.expandedPane = leaves[record.expanded];
-  }
   // A woken tab is an agent tab again, in the reopened-conversation spelling
   // the resume path already uses — and a tab whose conversation REFUSED to
   // wake is a plain shell, named as one. Wearing the agent's name over a bare
   // shell is the impostor the stored set is filtered to prevent, and it must
   // not come back here on the one road that can find out for certain.
-  if (wokeAgent) {
-    tab.resumed = true;
-    tab.agent = agentName(wokeAgent);
-  } else if (ranAgent) {
-    // A program started fresh is not a conversation continued, so it must not
-    // borrow the resumed wording. It is a REAL agent though — the one this
-    // pane was running — so wearing its name is not the impostor the stored
-    // set is filtered to prevent. That impostor is a bare shell in a name it
-    // never earned, and this is the agent itself.
-    tab.agent = agentName(ranAgent);
-  } else {
-    delete tab.agent;
+  if (!prior || !tab.agent) {
+    const program = fresh.find((one) => one.woke) ?? fresh.find((one) => one.agent);
+    if (program) tab.agent = agentName(program.agent);
+    else delete tab.agent;
+    if (program?.woke) tab.resumed = true;
+    else delete tab.resumed;
   }
   // Asleep no longer — cleared before the paint, because everything below
   // reads the tab and a tab that still claimed to be asleep would be sent
   // straight back here by the stage.
   delete tab.asleep;
   delete tab.slept;
+  for (const { term, woke } of fresh) {
+    const held = paneSessions.get(term);
+    if (woke && held?.session) settleOwed(held.agent, held.session.id);
+  }
   renderPanes(tab);
   renderTabs();
   updateStage();
@@ -8797,10 +9003,10 @@ async function mountStoredLayout(record, worktree, tab, road) {
   // A restored coordinator's provider session and fresh team now both exist.
   // Native code decides which (if any) leaf is the team's actual leader and
   // which run that session is bound to; paths and run ids never cross here.
-  for (const leader of leaves) {
+  for (const { term: leader } of fresh) {
     void invoke("restore_orchestration_workers", { leader }).catch(() => {});
   }
-  if (tab.id === activeTabId && termFloat.hidden) keySink.focus();
+  if (!prior && tab.id === activeTabId && termFloat.hidden) keySink.focus();
   return true;
 }
 
@@ -8831,7 +9037,9 @@ async function wakeStoredTab(tab) {
   // before deciding which one is on screen, and each tab landing repaints the
   // stage. Waking from those repaints would spawn every tab in the set —
   // which is the eager open this slice exists to stop.
-  if (!tab.asleep || tab.wakeRefused || restoringPanes) return;
+  if ((!tab.asleep && !tab.partialWake) || tab.wakeRefused || restoringPanes || !tabs.includes(tab)) return;
+  if (tab.waitForPick && tab.id !== activeTabId) return;
+  delete tab.waitForPick;
   const held = waking.get(tab.id);
   if (held) {
     await held;
@@ -8842,7 +9050,7 @@ async function wakeStoredTab(tab) {
   const road = tab.wakeRoad ?? "stage";
   delete tab.wakeRoad;
   const going = (async () => {
-    const woke = await mountStoredLayout(tab.asleep, tab.worktree, tab, road);
+    const woke = await mountStoredLayout(tab.asleep ?? tab.partialWake.record, tab.worktree, tab, road);
     // Every spawn refused — no shell could be started at all. The tab keeps
     // its record and stays asleep, but it stops trying: the stage repaints
     // for reasons that have nothing to do with this tab, and a spawn that
@@ -8850,7 +9058,7 @@ async function wakeStoredTab(tab) {
     // repaint. Picking the tab again lifts the mark (`setActiveTab`), so the
     // person's own gesture is what tries again.
     if (!woke) {
-      tab.wakeRefused = true;
+      if (tab.asleep) tab.wakeRefused = true;
       return;
     }
     // The file learns this tab's shells now: the exit capture finds a leaf's
@@ -8979,7 +9187,7 @@ async function storedPaneLayouts(worktree) {
   try {
     records = await invoke("pane_layouts", { worktree });
   } catch {
-    return [];
+    return null;
   } finally {
     // The first read is the boot's own, the active workspace's (t-20078).
     markBootPhase("layouts_read");
@@ -9022,8 +9230,21 @@ const paneSetsBehind = new Map();
 async function restoreWorktreeLayouts(
   worktree,
   stored,
-  { behind = false, road = behind ? "restore-behind" : "visit" } = {},
+  { behind = false, inactive = false, road = behind ? "restore-behind" : "visit" } = {},
 ) {
+  // A split can put a sleeping tab on screen in another group. Repaint its
+  // real position, but leave waking it to a pick, not that group's repaint.
+  const seatInactive = (held) => {
+    for (const tab of held) {
+      if (tab.asleep && !waking.has(tab.id)) tab.waitForPick = true;
+    }
+    seatStoredTerms(worktree);
+    if (worktree === activeWorktreePath) {
+      renderTabs();
+      updateStage();
+    }
+    return held.length > 0;
+  };
   // Already on the strip — the boot put it there, and now somebody stepped
   // in. Reading the file again would open every tab a second time; what a
   // visit adds is the stage's seats, the eye, and the conversations that
@@ -9031,6 +9252,10 @@ async function restoreWorktreeLayouts(
   if (paneSetsBehind.has(worktree)) {
     if (behind) return true;
     const owned = tabs.filter((tab) => tab.worktree === worktree && tab.kind === "term");
+    if (inactive) {
+      paneSetsBehind.delete(worktree);
+      return seatInactive(owned);
+    }
     if (owned.length === 0) return false;
     // The tabs still asleep come back on this visit's road now.
     for (const tab of owned) if (tab.asleep) tab.wakeRoad = road;
@@ -9065,20 +9290,29 @@ async function restoreWorktreeLayouts(
       .filter((tab) => tab.kind === "term" && tab.worktree === worktree && tab.storedId != null)
       .map((tab) => tab.storedId),
   ).has(read.id);
-  const records = (stored ?? (await storedPaneLayouts(worktree)))
+  const layouts = stored ?? (await storedPaneLayouts(worktree));
+  if (!layouts) return false;
+  const records = layouts
     .filter(Boolean)
     .filter((record) => record.id == null || !standing(record));
-  if (records.length === 0) return false;
   // Asked again after the read: somebody may have stepped into this workspace
   // while it was in flight, and then the set is the visit's to put back.
   if (behind && restoredWorkspaces.has(worktree)) return false;
+  if (records.length === 0) {
+    if (inactive) return seatInactive([]);
+    return false;
+  }
   restoringPanes = true;
   let made = [];
   try {
     made = records.map((record) => openStoredTab(record, worktree, road));
+    worktreesWithSavedTabs.add(worktree);
   } finally {
     restoringPanes = false;
   }
+  // The person already picked a tab. Even an `awake` record must wait for
+  // an explicit selection, unlike the boot's restore behind the front.
+  if (inactive) return seatInactive(made);
   const looked = records.findIndex((record) => record?.focused);
   // Behind the front: the eye is only remembered, for the visit and for the
   // saves before it, and only the conversations the exit found running wake.
@@ -9153,6 +9387,8 @@ function wakeStoredConversations(worktree, sleeping, staged) {
       return;
     }
     try {
+      // A first visit can block a split's repaint, not this scheduled wake.
+      delete tab.waitForPick;
       await wakeStoredTab(tab);
     } catch (error) {
       // A wake that throws must not take the wakes behind it. Each stored
@@ -9273,7 +9509,7 @@ function leafRestedAt(term) {
 
 /* Whether this tab may be put to sleep now. */
 function tabMaySleep(tab, now, after) {
-  if (tab.kind !== "term" || tab.asleep || tab.pinned || !tab.worktree) return false;
+  if (tab.kind !== "term" || tab.asleep || tab.partialWake || tab.pinned || !tab.worktree) return false;
   if (tab.worktree === activeWorktreePath || waking.has(tab.id) || tab.storedId == null) return false;
   if ((sleepRefusedUntil.get(tab.id) ?? 0) > now) return false;
   const leaves = paneLeaves(tab.layout);
@@ -9705,6 +9941,34 @@ async function openTermTab({ placement, door = "agent" } = {}) {
   return term;
 }
 
+// Starting a navigation on the old pane would cancel the arriving stage,
+// but not the directory change. activateWorktree awaits the write first and
+// publishes its stage before yielding, unless a refusal kept the old tab.
+async function afterWorktreeWrite(pending, run) {
+  const { navigation } = pending;
+  const hand = handNow();
+  const move = handMoved;
+  const previous = currentTab();
+  const previousPane = previous?.kind === "term" ? activePaneOf(previous) : null;
+  const { path } = await pending.result;
+  if (navigation !== latestNavigation) return;
+  try {
+    await pending.stage;
+  } catch {
+    return;
+  }
+  if (navigation !== latestNavigation || move !== handMoved || worktreeWrite || path !== activeWorktreePath) return;
+  const tab = currentTab();
+  if (tab?.kind !== "term" || tab.worktree !== path || tab !== activeTabIn(focusedPane)) return;
+  const source = activePaneOf(tab);
+  // Neither the fallback after an exit nor another tab in the same checkout
+  // is the pane the person picked.
+  if (!pending.stage && (tab !== previous || source !== previousPane)) return;
+  if (path === pending.path && navigation.term !== null && source !== navigation.term) return;
+  if (source === null || frontKeyboardTarget()?.term !== source || terminalCloseRequests.has(source) || modalTop()) return;
+  return asHand(hand, run);
+}
+
 /* ⌘D / ⌘⇧D. Divide the pane in front of you and start a shell in the new
  * half — Orca's `terminal.splitRight`/`terminal.splitDown`, whose measured
  * defaults on macOS are exactly these two chords
@@ -9715,10 +9979,12 @@ async function openTermTab({ placement, door = "agent" } = {}) {
  * read a running child's cwd, and the checkout is the honest answer to the
  * same question rather than a guess at a different one. */
 async function splitActivePane(direction) {
+  if (worktreeWrite) return afterWorktreeWrite(worktreeWrite, () => splitActivePane(direction));
   const tab = currentTab();
   if (tab?.kind !== "term") return;
   const source = activePaneOf(tab);
   if (source === null) return;
+  const navigation = beginNavigation(source);
   let term;
   try {
     // Always a plain shell. Orca's split — header button, context menu and
@@ -9744,11 +10010,16 @@ async function splitActivePane(direction) {
   equalizePanes(tab.layout);
   // The new pane takes the keyboard, the way Orca's does
   // (`addSplitLeafToLayout` activates the new leaf unless told otherwise).
-  tab.activePane = term;
+  if (navigation === latestNavigation) {
+    navigation.term = term;
+    // A newly selected sibling must not be hidden by the source's expansion.
+    tab.expandedPane = null;
+    tab.activePane = term;
+  }
   renderPanes(tab);
   updateStage();
   paintRunningCount();
-  keySink.focus();
+  if (navigation === latestNavigation) keySink.focus();
 }
 
 /* ⌘W inside a terminal closes the pane, not the tab.
@@ -10044,6 +10315,7 @@ function closeActivePane() {
  * keyboard to a shell that is not on screen. Collapsing is the honest answer
  * to "show me the next pane". */
 function focusPane(step) {
+  if (worktreeWrite) return afterWorktreeWrite(worktreeWrite, () => focusPane(step));
   const tab = currentTab();
   if (tab?.kind !== "term") return;
   const leaves = paneLeaves(tab.layout);
@@ -10058,6 +10330,7 @@ function focusPane(step) {
     // second save of the same thing.
     tab.expandedPane = null;
     tab.activePane = wanted;
+    beginNavigation(wanted);
     renderPanes(tab);
   }
   keySink.focus();

@@ -921,7 +921,98 @@ suite("sidebar-roles", testSidebarRoles);
 suite("sidebar-crew-reclaim", testSidebarCrewReclaim);
 suite("sidebar-hierarchy", testSidebarHierarchy);
 // A tab holding a coordinator's or a worker's seat asks before it closes, and a restart stands its notice first (t-67936).
-suite("close-guard", testCloseGuard);
+suite("close-guard", async (context) => {
+  await testCloseGuard(context);
+  const { browser, origin, faults, ok } = context;
+  const { page } = await openWindowTestPage(browser, origin, { faults });
+  try {
+    const seen = await page.evaluate(async () => {
+      const fire = (name, payload) => {
+        for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
+      };
+      const frame = () => new Promise(requestAnimationFrame);
+      const line = (requestId, running) => ({ requestId, road: "close", running, unknown: 0, waitedMin: 0, waitMin: 10 });
+      const ask = (closeId, event = "exit:ask") => fire(event, {
+        closeId, road: "close", busy: { busy: true, turning: 1, workers: 1, running: 1 }, waitMin: 10,
+      });
+      const wait = () => document.querySelector('.toast[data-notice="exit-wait"]:not(.is-closing)');
+      const notice = () => document.querySelector('.toast[data-notice="exit-notice"]:not(.is-closing)');
+      const shown = () => !document.getElementById("ask-scrim").hidden;
+      const cancels = [];
+      const seen = {};
+      const acknowledged = new Set();
+      let resume;
+      window.__ANSWER__.leave_shown = ({ closeId }) => { acknowledged.add(closeId); return true; };
+      window.__ANSWER__.leave_cancel = (args) => { cancels.push(args); };
+      window.__ANSWER__.leave_when_idle = ({ closeId }) => closeId === 51
+        ? new Promise((done) => { resume = () => done(line(52, 17)); })
+        : line(closeId + 1, 24);
+      const arm = async (id) => {
+        ask(id);
+        for (let i = 0; i < 120 && !acknowledged.has(id); i += 1) await frame();
+        if (!acknowledged.has(id)) throw new Error(`close ${id} was not displayed`);
+        document.getElementById("ask-yes").click();
+        await frame();
+      };
+      await arm(51);
+      fire("exit:waiting", line(52, 18));
+      const oldButton = wait()?.querySelector(".toast-action");
+      fire("exit:withdraw-notice", 52);
+      fire("exit:waiting", line(52, 19));
+      seen.withdrawn = oldButton?.closest(".toast")?.inert && !wait();
+      await arm(53);
+      const current = wait()?.textContent;
+      resume();
+      await frame();
+      seen.reply = current?.includes("24") && wait()?.textContent === current;
+      fire("exit:waiting", line(52, 38));
+      fire("exit:withdraw-notice", 52);
+      fire("exit:waiting", { ...line(52, 39), requestId: undefined });
+      fire("exit:withdraw-notice", null);
+      fire("exit:notice", { requestId: 52, road: "restart", seconds: 4 });
+      oldButton.click();
+      seen.stale = wait()?.textContent === current && !notice() && !cancels.length;
+      fire("exit:waiting", line(54, 27));
+      seen.progress = wait()?.textContent.includes("27");
+      const expired = wait()?.querySelector(".toast-action");
+      ask(54, "exit:overdue");
+      fire("exit:waiting", line(54, 39));
+      expired?.click();
+      seen.expired = shown() && !wait() && !cancels.length;
+      document.getElementById("ask-cancel").click();
+      await frame();
+      seen.escape = !shown() && cancels.length === 1 && cancels[0]?.closeId === 54;
+      const restart = { ...line(56, 4), road: "restart", waitMin: 30 };
+      fire("exit:waiting", restart);
+      const prior = wait()?.querySelector(".toast-action");
+      fire("exit:notice", { requestId: 56, road: "restart", seconds: 10 });
+      fire("exit:waiting", restart);
+      prior?.click();
+      const oldNotice = notice()?.querySelector(".toast-action");
+      seen.countdown = !!oldNotice && !wait() && cancels.length === 1;
+      await arm(57);
+      oldNotice?.click();
+      fire("exit:overdue", { ...restart, busy: { busy: true } });
+      seen.oldNotice = !!wait() && !shown() && !notice() && cancels.length === 1;
+      let finishCancel;
+      window.__ANSWER__.leave_cancel = (args) => new Promise((done) => {
+        finishCancel = () => { cancels.push(args); done(); };
+      });
+      wait()?.querySelector(".toast-action").click();
+      fire("exit:waiting", line(58, 31));
+      seen.cancel = !wait() && cancels.length === 1;
+      await arm(59);
+      finishCancel();
+      await frame();
+      seen.lateCancel = wait()?.textContent.includes("24") && cancels.length === 2 && cancels[1]?.waitId === 58;
+      return seen;
+    });
+    ok("a delayed wait reply, beat or cancel cannot replace a newer wait, question or restart notice",
+      Object.values(seen).every(Boolean), JSON.stringify(seen));
+  } finally {
+    await page.close();
+  }
+});
 suite("restart-notice", testRestartNotice);
 // One task, one sidebar row: the checkouts a worker cut beside its own fold under it (t-45336).
 suite("sidebar-task-fold", testSidebarTaskFold);
@@ -33469,53 +33560,74 @@ ok(
 const oneSeat = await page.evaluate(async () => {
   const seen = {};
   const home = activeWorktreePath;
+  const heldZo = zoAvailable;
+  const heldAnswers = window.__ANSWER__;
+  const catalog = structuredClone(projects);
   const seats = () =>
     (window.__COUNTS__.launch_agent_tab ?? 0) +
     (window.__COUNTS__.open_term_tab ?? 0);
-  const settle = () => new Promise((done) => setTimeout(done, 200));
-  const make = (path) => ({
-    path, branch: path.split("/").pop(), is_main: false, is_folder: false,
-    prunable: false, active: false, setup: { kind: "nothing" },
-  });
-  const job = (spec, agent) => ({
-    spec, project: "/tmp/zerocode-window-test", runSetup: false, base: null,
-    branch: null, reuseBranch: false, agent, focus: true,
-  });
-  // The dialog chose an agent: its tab is the seat, and the only one.
-  window.__ANSWER__.create_worktree = () =>
-    make("/tmp/zerocode-window-test/.worktrees/one-seat-agent");
-  let before = seats();
-  startWorktreeCreation(job("one-seat-agent", "claude"));
-  await settle();
-  seen.agentSeats = seats() - before;
-  // Nobody chose: the lane is the seat wherever the lane road exists.
-  const heldZo = zoAvailable;
-  zoAvailable = true;
-  let lanes = 0;
-  window.__ANSWER__.open_lane = () => {
-    lanes += 1;
-    throw new Error("no lane server in this harness");
+  const create = async (spec, agent) => {
+    const before = seats();
+    // The pending row disappears BEFORE activation. Capture the promise that
+    // startWorktreeCreation starts synchronously but does not return.
+    const run = runWorktreeCreation;
+    let finished;
+    try {
+      runWorktreeCreation = (id) => (finished = run(id));
+      startWorktreeCreation({
+        spec, project: "/tmp/zerocode-window-test", runSetup: false, base: null,
+        branch: null, reuseBranch: false, agent, focus: true,
+      });
+    } finally {
+      runWorktreeCreation = run;
+    }
+    if (!finished) throw new Error(`creation did not start: ${spec}`);
+    await finished;
+    return seats() - before;
   };
-  window.__ANSWER__.create_worktree = () =>
-    make("/tmp/zerocode-window-test/.worktrees/one-seat-lane");
-  before = seats();
-  startWorktreeCreation(job("one-seat-lane", null));
-  await settle();
-  seen.laneAsked = lanes;
-  seen.laneSeats = seats() - before;
-  // No agent and no lane road: the fall-through still seats exactly one.
-  zoAvailable = false;
-  window.__ANSWER__.create_worktree = () =>
-    make("/tmp/zerocode-window-test/.worktrees/one-seat-plain");
-  before = seats();
-  startWorktreeCreation(job("one-seat-plain", null));
-  await settle();
-  seen.fallbackSeats = seats() - before;
-  zoAvailable = heldZo;
-  delete window.__ANSWER__.open_lane;
-  delete window.__ANSWER__.create_worktree;
-  await activateWorktree(home);
-  return seen;
+  try {
+    // Activation refreshes the catalog during restore. Only the backend's
+    // set_active_worktree changes which of the listed paths is active.
+    window.__ANSWER__ = {
+      ...heldAnswers,
+      create_worktree: ({ project, spec }) => {
+        const row = {
+          path: `${project}/.worktrees/${spec}`, branch: spec, is_main: false, is_folder: false,
+          prunable: false, active: false, setup: { kind: "nothing" },
+        };
+        catalog.find((entry) => entry.path === project).worktrees.push(row);
+        return row;
+      },
+      set_active_worktree: ({ path }) => {
+        const rows = catalog.flatMap((entry) => entry.worktrees);
+        const chosen = rows.find((row) => row.path === path);
+        if (!chosen) throw new Error(`unknown worktree: ${path}`);
+        for (const row of rows) row.active = row.path === path;
+        return chosen.branch;
+      },
+      project_catalog: () => structuredClone(catalog),
+    };
+    // The dialog chose an agent: its tab is the seat, and the only one.
+    seen.agentSeats = await create("one-seat-agent", "claude");
+    // Nobody chose: the lane is the seat wherever the lane road exists.
+    zoAvailable = true;
+    let lanes = 0;
+    window.__ANSWER__.open_lane = () => {
+      lanes += 1;
+      throw new Error("no lane server in this harness");
+    };
+    seen.laneSeats = await create("one-seat-lane", null);
+    seen.laneAsked = lanes;
+    // No agent and no lane road: the fall-through still seats exactly one.
+    zoAvailable = false;
+    seen.fallbackSeats = await create("one-seat-plain", null);
+    return seen;
+  } finally {
+    zoAvailable = heldZo;
+    window.__ANSWER__ = heldAnswers;
+    if (activeWorktreePath === home) await refreshWorktrees();
+    else await activateWorktree(home);
+  }
 });
 ok(
   "a new workspace's first terminal has one door — the agent, the lane, or the fall-through",
@@ -56404,7 +56516,7 @@ const restartAsked = await page.evaluate(async () => {
     calls.push(["census", args]);
     return { road: args.road, door: args.door ?? null, busy: state, waitMin: 30, answerSec: null };
   };
-  const line = (over = {}) => ({ road: "restart", running: 3, unknown: 0, waitedMin: 0, waitMin: 30, ...over });
+  const line = (over = {}) => ({ road: "restart", requestId: 1, running: 3, unknown: 0, waitedMin: 0, waitMin: 30, ...over });
   const waitWords = (said) => t("exit.waitingRestart", "끝나면 다시 시작합니다 · {{state}}", {
     state: [
       t("exit.running", "도는 명령 {{n}}개", { n: said.running }),
@@ -56428,7 +56540,7 @@ const restartAsked = await page.evaluate(async () => {
     window.__ANSWER__.relaunch_window = (args) => { calls.push(["relaunch", args]); return null; };
     window.__ANSWER__.leave_when_idle = (args) => { calls.push(["arm", args]); return line({ road: args.road }); };
     window.__ANSWER__.leave_now = (args) => { calls.push(["now", args]); return null; };
-    window.__ANSWER__.leave_cancel = () => { calls.push(["cancel", {}]); return null; };
+    window.__ANSWER__.leave_cancel = (args) => { calls.push(["cancel", args]); return null; };
     // ① Nothing a restart would cut: the door goes unasked, naming itself — by
     // the way out's notice, never the restart road itself (t-67936).
     window.__ANSWER__.busy_census = census(idle);
@@ -56470,7 +56582,8 @@ const restartAsked = await page.evaluate(async () => {
     // 「취소」: the line goes, and the backend hears it.
     standing()[0]?.querySelector(".toast-action")?.click();
     await tick();
-    seen.cancelled = calls.some(([kind]) => kind === "cancel");
+    seen.cancelled = calls.some(([kind, args]) => kind === "cancel" && args?.waitId === line().requestId);
+    fire("exit:waiting", line());
     seen.cancelledLines = standing().length;
     // ④ 「지금 다시 시작」: this door goes now.
     const again = askBeforeRestart("settings-notice");
@@ -56480,7 +56593,7 @@ const restartAsked = await page.evaluate(async () => {
     await tick();
     seen.now = called("now", "restart", "settings-notice");
     // ⑤ A wait the table ran out of asks again, and says so first.
-    fire("exit:overdue", { road: "restart", door: "update-install", busy, waitMin: 30, answerSec: null });
+    fire("exit:overdue", { road: "restart", requestId: 3, door: "update-install", busy, waitMin: 30, answerSec: null });
     await tick();
     seen.overdueAsked = shown();
     seen.overdueLead = document.getElementById("ask-body").textContent.startsWith(
@@ -56562,20 +56675,21 @@ ok(
  * The window's close — the road the window was left by nine times in nine
  * before this — asks the same census when it would cut work: the backend
  * holds the close and says `exit:ask`, and the window asks in the close's
- * words, with the close's patience and the minute the question stands.
+ * words, without taking silence for permission to quit.
  * 「끝나면 종료」 arms the close's wait and stands the close's line, 「지금
  * 종료」 goes now, 「취소」 lets the window stay. Five catalogs. */
 const closeAsked = await page.evaluate(async () => {
   const seen = {};
   const tick = () => new Promise((done) => setTimeout(done, 40));
   const held = {
+    leave_shown: window.__ANSWER__.leave_shown,
     leave_when_idle: window.__ANSWER__.leave_when_idle,
     leave_now: window.__ANSWER__.leave_now,
     leave_cancel: window.__ANSWER__.leave_cancel,
   };
   const calls = [];
   const busy = { busy: true, workers: 2, turning: 2, background: 0, unknown: 0, running: 1, gap: false };
-  const census = { road: "close", door: null, busy, waitMin: 10, answerSec: 60 };
+  const census = { road: "close", door: null, busy, waitMin: 10, closeId: 11 };
   const standing = () =>
     [...document.querySelectorAll(".toast")].filter(
       (one) => one.dataset.notice === "exit-wait" && !one.classList.contains("is-closing"),
@@ -56584,22 +56698,35 @@ const closeAsked = await page.evaluate(async () => {
   const fire = (name, payload) => {
     for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
   };
-  const called = (kind) => calls.some(([seenKind, args]) => seenKind === kind && args?.road === "close");
+  const called = (kind) => calls.some(([seenKind, args]) => seenKind === kind && args?.road === "close" && args.closeId === census.closeId);
+  const waitShown = async () => {
+    for (let n = 0; n < 25 && !called("shown"); n += 1) await tick();
+    return called("shown");
+  };
   try {
     for (const note of document.querySelectorAll(".toast")) note.remove();
+    let shownReply = true;
+    window.__ANSWER__.leave_shown = (args) => {
+      calls.push(["shown", { road: "close", ...args }]);
+      return shownReply;
+    };
     window.__ANSWER__.leave_when_idle = (args) => {
       calls.push(["arm", args]);
-      return { road: args.road, running: 1, unknown: 0, waitedMin: 0, waitMin: 10 };
+      return { road: args.road, requestId: args.closeId + 1, running: 1, unknown: 0, waitedMin: 0, waitMin: 10 };
     };
     window.__ANSWER__.leave_now = (args) => { calls.push(["now", args]); return null; };
-    window.__ANSWER__.leave_cancel = () => { calls.push(["cancel", { road: "close" }]); return null; };
+    window.__ANSWER__.leave_cancel = (args) => { calls.push(["cancel", { road: "close", ...args }]); return null; };
     // ① The backend held the close: the close's question, in place of a
     // restart's wait standing before it.
-    fire("exit:waiting", { road: "restart", running: 2, unknown: 0, waitedMin: 3, waitMin: 30 });
+    const oldWait = { road: "restart", requestId: 10, running: 2, unknown: 0, waitedMin: 3, waitMin: 30 };
+    fire("exit:waiting", oldWait);
     await tick();
     seen.restartLineBefore = standing().length === 1;
     fire("exit:ask", census);
-    await tick();
+    fire("exit:ask", census);
+    seen.ack = await waitShown() && calls.length === 1;
+    fire("exit:waiting", oldWait);
+    fire("exit:withdraw-notice", oldWait.requestId);
     seen.restartLineGone = standing().length === 0;
     seen.asked = shown();
     seen.title = document.getElementById("ask-title").textContent
@@ -56608,15 +56735,20 @@ const closeAsked = await page.evaluate(async () => {
     seen.census = body.includes(busyWords(busy));
     seen.patience = body.includes(t(
       "exit.closeNote",
-      "「끝나면 종료」는 워커 판 아래 도는 명령이 없고 턴 중인 대화도 없는 첫 틈에 종료합니다 · 최대 {{minutes}}분 · {{seconds}}초 안에 답이 없으면 지금 종료합니다",
-      { minutes: 10, seconds: 60 },
+      "「끝나면 종료」는 워커와 대화가 모두 쉬고 실행 중인 명령이 없을 때 종료합니다. {{minutes}}분이 지나도 일이 남아 있으면 다시 묻습니다.",
+      { minutes: 10 },
     ));
     seen.yes = document.getElementById("ask-yes").textContent === t("exit.whenIdleClose", "끝나면 종료");
     seen.no = document.getElementById("ask-no").textContent === t("exit.nowClose", "지금 종료");
     // ② 「끝나면 종료」: the close's wait, and the close's line.
     document.getElementById("ask-yes").click();
     await tick();
-    seen.armed = called("arm");
+    seen.armed = called("arm") && !shown();
+    // A delivery queued before the answer must not reopen the question or
+    // remove the wait's cancel button after the answer.
+    fire("exit:ask", census);
+    await tick();
+    seen.armed = seen.armed && !shown();
     seen.line = standing()[0]?.querySelector(".toast-text")?.textContent
       === t("exit.waitingClose", "끝나면 종료합니다 · {{state}}", {
         state: [
@@ -56626,20 +56758,116 @@ const closeAsked = await page.evaluate(async () => {
       });
     standing()[0]?.querySelector(".toast-action")?.click();
     await tick();
-    seen.cancelledWait = called("cancel") && standing().length === 0;
+    seen.cancelledWait = calls.some(([kind, args]) => kind === "cancel" && args.waitId === census.closeId + 1) && standing().length === 0;
     // ③ 「지금 종료」 goes now.
-    fire("exit:ask", census);
-    await tick();
+    census.closeId += 2;
+    fire("exit:overdue", census);
+    seen.overdue = await waitShown();
     document.getElementById("ask-no").click();
     await tick();
     seen.now = called("now");
     // ④ 「취소」: the window stays, and the backend hears it.
     calls.length = 0;
+    census.closeId += 1;
     fire("exit:ask", census);
-    await tick();
+    await waitShown();
     document.getElementById("ask-cancel").click();
     await tick();
     seen.stayed = !shown() && called("cancel") && !called("now");
+    // Ask and press Escape in one task, before a frame can run. Neither a
+    // duplicate delivery nor the delayed frame may send a second answer.
+    calls.length = 0;
+    census.closeId += 1;
+    fire("exit:ask", census);
+    seen.earlyEscape = shown();
+    document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await Promise.resolve();
+    seen.earlyEscape = seen.earlyEscape && !shown() && called("cancel") && calls.length === 1;
+    fire("exit:ask", census);
+    await new Promise(requestAnimationFrame);
+    seen.earlyEscape = seen.earlyEscape && !shown() && calls.length === 1;
+    // Neither positive choice can bypass the display acknowledgment.
+    calls.length = 0;
+    for (const button of ["ask-yes", "ask-no"]) {
+      census.closeId += 1;
+      fire("exit:ask", census);
+      document.getElementById(button).click();
+      await new Promise(requestAnimationFrame);
+    }
+    seen.noEarlyApproval = !shown() && !calls.length;
+    // A reply still in flight must not delay cancellation or dismiss a retry.
+    let reply;
+    shownReply = new Promise((done) => { reply = done; });
+    census.closeId += 1;
+    fire("exit:ask", census);
+    seen.pendingCancel = await waitShown();
+    document.getElementById("ask-cancel").click();
+    await tick();
+    seen.pendingCancel = seen.pendingCancel && !shown() && called("cancel") && calls.length === 2;
+    shownReply = true;
+    census.closeId += 1;
+    fire("exit:ask", census);
+    reply(false);
+    seen.retry = await waitShown() && shown() && calls.length === 3;
+    document.getElementById("ask-cancel").click();
+    await tick();
+    seen.retry = seen.retry && !shown() && called("cancel") && calls.length === 4;
+    // A withdrawal while approval waits for the reply wins over a late true.
+    calls.length = 0;
+    shownReply = new Promise((done) => { reply = done; });
+    census.closeId += 1;
+    fire("exit:ask", census);
+    seen.withdrawn = await waitShown();
+    document.getElementById("ask-no").click();
+    await tick();
+    fire("exit:withdraw-close", census.closeId);
+    reply(true);
+    await tick();
+    seen.withdrawn = seen.withdrawn && !shown() && calls.length === 1;
+    shownReply = true;
+    // A different visible question cannot acknowledge a queued close. The
+    // native fallback withdraws only that close, even on a late delivery.
+    calls.length = 0;
+    const unrelated = askConfirm({ title: "Other", body: "Other", confirm: "Yes", deny: "No" });
+    census.closeId += 1;
+    fire("exit:ask", census);
+    await tick();
+    fire("exit:withdraw-close", census.closeId);
+    fire("exit:ask", census);
+    seen.queued = shown() && document.getElementById("ask-title").textContent === "Other";
+    document.getElementById("ask-cancel").click();
+    await unrelated;
+    await tick();
+    seen.queued = seen.queued && !shown() && !calls.length;
+    // The popup can also be active but not yet visible.
+    const scrim = document.getElementById("ask-scrim");
+    const visibility = scrim.style.visibility;
+    scrim.style.visibility = "hidden";
+    census.closeId += 1;
+    fire("exit:ask", census);
+    await tick();
+    seen.hidden = shown() && !calls.length;
+    scrim.style.visibility = visibility;
+    seen.hidden = seen.hidden && await waitShown();
+    document.getElementById("ask-cancel").click();
+    await tick();
+    calls.length = 0;
+    census.closeId += 1;
+    window.__ANSWER__.leave_shown = (args) => {
+      calls.push(["shown", { road: "close", ...args }]);
+      return false;
+    };
+    fire("exit:ask", census);
+    await waitShown();
+    seen.rejected = !shown() && called("shown") && calls.length === 1;
+    const notice = { road: "restart", requestId: census.closeId + 1, seconds: 10, held: false };
+    const notices = () => document.querySelectorAll('.toast[data-notice="exit-notice"]:not(.is-closing)').length;
+    fire("exit:notice", notice);
+    seen.retracted = notices() === 1;
+    fire("exit:withdraw-notice", notice.requestId);
+    fire("exit:notice", notice);
+    await tick();
+    seen.retracted = seen.retracted && notices() === 0;
     const KEYS = ["exit.closeTitle", "exit.closeNote", "exit.whenIdleClose", "exit.nowClose", "exit.waitingClose"];
     seen.catalogued = ["en", "ja", "zh", "es"].every((code) => KEYS.every((key) => typeof CATALOG[code]?.[key] === "string"));
   } catch (error) {
@@ -56659,12 +56887,18 @@ const closeAsked = await page.evaluate(async () => {
   return seen;
 });
 ok(
-  "the window's close asks the same census when it would cut work (t-6428): the close's words, its ten-minute wait and its one-minute question, 「끝나면 종료」 arming the close's wait with the close's line, 「지금 종료」 going now, 「취소」 keeping the window — in five catalogs",
+  "the window's close asks once per request: 「끝나면 종료」 waits ten minutes before asking again, 「지금 종료」 goes now, 「취소」 keeps the window — in five catalogs",
   !closeAsked.error &&
     !closeAsked.cleanupError &&
     closeAsked.restartLineBefore &&
     closeAsked.restartLineGone &&
     closeAsked.asked &&
+    closeAsked.ack &&
+    closeAsked.overdue &&
+    closeAsked.queued &&
+    closeAsked.hidden &&
+    closeAsked.rejected &&
+    closeAsked.retracted &&
     closeAsked.title &&
     closeAsked.census &&
     closeAsked.patience &&
@@ -56675,6 +56909,11 @@ ok(
     closeAsked.cancelledWait &&
     closeAsked.now &&
     closeAsked.stayed &&
+    closeAsked.earlyEscape &&
+    closeAsked.noEarlyApproval &&
+    closeAsked.pendingCancel &&
+    closeAsked.retry &&
+    closeAsked.withdrawn &&
     closeAsked.catalogued,
   JSON.stringify(closeAsked),
 );

@@ -2,6 +2,114 @@ import { readFile } from "node:fs/promises";
 import { openWindowTestPage, WINDOW_MOTION_REST } from "./window-boot.mjs";
 import { frameBudgetHolds, loadNote } from "./machine-load.mjs";
 
+// Use the real row, tab and pane controls. A correct keyboardTarget alone
+// can hide a displaced caret while a typing run still holds the previous pane.
+async function testWorkerFocus(browser, origin, ok, faults) {
+  const { page } = await openWindowTestPage(browser, origin, { faults });
+  try {
+    await page.evaluate(async () => {
+      setEveryProjectClosed(false);
+      await refreshWorktrees();
+      window.__TEAM__ = {
+        keys: [],
+        tell(name, payload) {
+          for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
+        },
+        split(parent, term) {
+          this.tell("term:split", { parent, term, direction: "vertical", agent: "zo" });
+        },
+        worker(term) {
+          window.__ANSWER__.judge_worker_room = () => new Promise((resolve) => {
+            this.place = (chosen) => resolve({ applied: true, chosen });
+          });
+          this.tell("term:worker", {
+            parent: 9440, term, worktree: activeWorktreePath, agent: "zo",
+            seat: { run: "run-pick", worker: `w-${term}`, brief: "check the layout" },
+          });
+        },
+      };
+      window.__ANSWER__.term_key = ({ term, press }) => window.__TEAM__.keys.push([term, press.key]);
+      for (const term of [9440, 9450]) {
+        mountTermTab(term, { agent: "zo" }, { focus: true, placement: "tab" });
+        paneAgents.set(term, "zo");
+      }
+      paintWorktreeAgents();
+    });
+    const check = async (name, term, beside = null) => {
+      await page.keyboard.press("ArrowDown");
+      const seen = await page.evaluate(({ term, beside }) => {
+        const tab = tabOfTerm(term);
+        const slot = paneHosts.get(tab?.id)?.querySelector(`.pane-slot.is-active[data-term="${term}"]`);
+        return {
+          keys: window.__TEAM__.keys.splice(0), target: keyboardTarget()?.term, caret: document.activeElement === keySink,
+          shown: activeTabId === tab?.id && slot?.getBoundingClientRect().width > 0 && readingTerms().has(term),
+          tiled: beside === null || (tabOfTerm(beside) === tab && readingTerms().has(beside)),
+        };
+      }, { term, beside });
+      ok(name, seen.target === term && seen.caret && seen.shown && seen.tiled && seen.keys.length === 1 &&
+        seen.keys[0][0] === term && seen.keys[0][1] === "ArrowDown", JSON.stringify(seen));
+    };
+    // Before any personal pick the team can still choose a different pane
+    // from the last split. Observe both before starting a run of typing.
+    const first = await page.evaluate(() => {
+      mountTermTab(9460, { agent: "zo" }, { placement: "tab" });
+      window.__TEAM__.split(9460, 9461);
+      const target = keyboardTarget()?.term;
+      window.__TEAM__.tell("term:focus-pane", 9460);
+      return target;
+    });
+    ok("an untouched team still focuses the new teammate", first === 9461, String(first));
+    await check("the team can still name a different pane before a personal pick", 9460, 9461);
+    await page.click('.pane-slot[data-term="9461"]');
+    const mod = await page.evaluate(() => usesCommandModifier ? "Meta" : "Control");
+    await page.keyboard.press(`${mod}+]`);
+    await check("the person's next-pane command still moves the caret", 9460, 9461);
+    await page.evaluate(() => { window.__ANSWER__.open_term_tab = () => 9462; });
+    await page.keyboard.press(`${mod}+d`);
+    await page.waitForFunction(() => !!tabOfTerm(9462));
+    await check("a split requested by the person still selects the new pane", 9462, 9460);
+
+    await page.click('button.wt-agent[data-term="9440"]');
+    await page.evaluate(() => window.__TEAM__.split(9440, 9441));
+    await check("a teammate appears beside the chosen row without taking the next key", 9440, 9441);
+    await page.click('.pane-slot[data-term="9441"]');
+    await page.evaluate(() => window.__TEAM__.tell("term:focus-pane", 9440));
+    await check("a team focus request does not override a pane click", 9441, 9440);
+    const caret = await page.evaluate(() => {
+      const field = document.createElement("input");
+      document.body.append(field);
+      field.value = "keep this";
+      field.focus();
+      field.setSelectionRange(2, 6);
+      window.__TEAM__.split(9440, 9442);
+      const kept = document.activeElement === field && field.selectionStart === 2 && field.selectionEnd === 6;
+      field.remove();
+      keySink.focus();
+      return kept;
+    });
+    ok("a team split beside a chosen pane leaves an input's caret and selection alone", caret);
+    await check("a second teammate keeps the chosen sibling in front", 9441, 9442);
+    await page.evaluate(() => window.__TEAM__.split(9440, 9443));
+    await check("team overflow never parks the worker the person chose", 9441, 9440);
+
+    await page.evaluate(() => window.__TEAM__.worker(9444));
+    await page.click('.tab[data-tab="term:9450"]');
+    await page.click('.tab[data-tab="term:9440"]');
+    await page.evaluate(() => window.__TEAM__.place("split"));
+    await page.waitForFunction(() => tabOfTerm(9444) === tabOfTerm(9440));
+    await check("a delayed split keeps the tab's chosen pane and keyboard", 9441, 9444);
+    for (const [term, room] of [[9445, "split"], [9446, "background"]]) {
+      await page.evaluate((term) => window.__TEAM__.worker(term), term);
+      await page.click(`button.wt-agent[data-term="${term}"]`);
+      await page.evaluate(async (room) => {
+        window.__TEAM__.place(room);
+        await window.__PAINTED__();
+      }, room);
+      await check(`a late ${room} answer cannot remove the selected worker tab`, term);
+    }
+  } finally { await page.close(); }
+}
+
 /* Workers and helpers, on a page of their own (t-4017).
  *
  * These scenarios seat workers, split helper panes and read the sidebar's
@@ -21,6 +129,7 @@ import { frameBudgetHolds, loadNote } from "./machine-load.mjs";
  * `paneHelpers`, `paneParents`, the tabs) is put back for a neighbour. The
  * checks are the shared flow's, word for word. */
 export async function testWorkers({ browser, origin, ok, faults }) {
+  await testWorkerFocus(browser, origin, ok, faults);
   const { page } = await openWindowTestPage(browser, origin, { faults });
   try {
     // The suite works in expanded projects, as after a person opens them —
@@ -1320,7 +1429,14 @@ export async function testWorkers({ browser, origin, ok, faults }) {
     // nothing to wait for — and the window must not launch it: the person's own
     // road opens a first terminal (here the harness's plain one).
     await page.evaluate(() => {
-      window.__ANSWER__.set_active_worktree = () => "wt/t-3";
+      // As in the real backend, a refresh during the layout read must
+      // report the workspace just selected, not main.
+      window.__ANSWER__.set_active_worktree = ({ path }) => {
+        window.__ANSWER__.project_catalog = () => [{
+          name: "workers", path, worktrees: [{ path, branch: "wt/t-3", active: true }],
+        }];
+        return "wt/t-3";
+      };
       window.__ASKED_SEAT__ = [];
       window.__ANSWER__.worktree_last_agent = (args) => (
         window.__ASKED_SEAT__.push(args),
@@ -1367,9 +1483,7 @@ export async function testWorkers({ browser, origin, ok, faults }) {
     });
     const liveSeatRecovered = await page.evaluate(async () => {
       const { path, term } = window.__LIVE_SEAT__;
-      // Call the restore's one fallback directly. The harness catalog always
-      // marks main active and would race `activateWorktree` back to main; the real
-      // backend moves that mark with `set_active_worktree`.
+      // Call the restore's one fallback directly, without a catalog refresh.
       activeWorktreePath = path;
       const reserved = await openLedgerSeatedAgent();
       const tab = tabOfTerm(term);

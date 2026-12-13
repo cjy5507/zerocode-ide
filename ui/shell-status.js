@@ -5717,26 +5717,26 @@ function tabDragOver(event) {
     }
   }
   if (to === from || to < 0) return;
+  tabDrag.startIndex ??= from;
   tabs.splice(to > from ? to - 1 : to, 0, ...tabs.splice(from, 1));
   renderTabs();
 }
 
 function endTabDrag() {
   if (tabDrag === null) return;
-  const { id, target } = tabDrag;
+  const { id, target, startIndex } = tabDrag;
   tabDrag = null;
   tabstrip.classList.remove("is-dragging");
   showDropZone(null);
-  // A drag that stayed in its own strip reordered it while it moved, and the
-  // order is part of what the stage looks like — terminals' seats included
-  // (t-14036).
-  if (!target) {
-    persistStageLayouts();
-    return;
-  }
   const tab = tabs.find((held) => held.id === id);
   if (!tab) return;
   const source = tab.pane;
+  // A plain click also ends here, before the click handler selects the tab.
+  // Only a changed order (including terminal seats) belongs to the drag.
+  if (!target || (target.zone === "center" && target.group === source)) {
+    if (startIndex !== undefined && tabs.indexOf(tab) !== startIndex) persistStageLayouts();
+    return;
+  }
   // A worker's own tab, dragged by the person: the placement seat's label
   // reads the move (t-5806). A tab holding a split is the coordinator's.
   const draggedTerm =
@@ -5744,10 +5744,6 @@ function endTabDrag() {
   // Dropped in another group's middle: the tab joins that group — Orca's
   // `moveUnifiedTabToGroup` — and the group it left folds if it emptied.
   if (target.zone === "center") {
-    if (target.group === source) {
-      persistStageLayouts();
-      return;
-    }
     tab.pane = target.group;
     collapseStageGroup(source);
     setActiveTab(tab.id);
@@ -5811,7 +5807,7 @@ function previewReplaceable(kind) {
  * which must be findable afterwards and must not seize the screen of somebody
  * mid-sentence — and it is an argument rather than a second builder because
  * everything else about being born is identical. */
-function openTab(tab, { focus = true } = {}) {
+function openTab(tab, { focus = true, before = null } = {}) {
   const owned = { worktree: activeWorktreePath, ...tab };
   const held = tabs.find((existing) => existing.id === owned.id);
   // A tab opened without a leaf named lands in the one being looked at, which
@@ -5851,7 +5847,8 @@ function openTab(tab, { focus = true } = {}) {
     // nothing (the strip and the stage read the group). Every tree has
     // group 0 — it is the chassis that never folds — so that is home.
     const pane = owned.worktree === activeWorktreePath ? focusedPane : 0;
-    tabs.push({ pane, ...owned });
+    if (before) tabs.splice(tabs.indexOf(before), 0, { pane, ...owned });
+    else tabs.push({ pane, ...owned });
   }
   if (focus) {
     setActiveTab(owned.id);
@@ -5905,8 +5902,15 @@ function syncWatchedFiles() {
 }
 
 function setActiveTab(id) {
+  const previous = activeTabByWorktree.get(activeWorktreePath);
+  const changed = activeTabId !== id && previous !== id;
   activeTabId = id;
   const owner = tabs.find((tab) => tab.id === id);
+  // A restore is not a pick. Nor is the fallback tab selected when this
+  // very gesture closes a document on the way to another workspace.
+  if (handNow() === "person" && latestNavigation?.hand !== handMoved) {
+    notePanePick(owner, owner?.kind === "term" ? activePaneOf(owner) : null);
+  }
   if (owner) {
     focusedPane = owner.pane;
     activeTabByWorktree.set(owner.worktree, owner.id);
@@ -5914,6 +5918,11 @@ function setActiveTab(id) {
     // that asks again — the stage stopped asking on its own so that a repaint
     // could not turn one failure into an error per frame.
     delete owner.wakeRefused;
+    // A partial tab is already visible. Only a pick on that tab, not a
+    // programmatic selection or a repaint, retries its missing panes.
+    if (owner.partialWake && handNow() === "person" && window.event?.currentTarget?.dataset?.tab === id) {
+      void wakeStoredTab(owner);
+    }
     // Not awaited: bringing a tab forward must not wait on the disk. The
     // answer repaints when it arrives.
     checkFileMoved(owner);
@@ -5928,6 +5937,20 @@ function setActiveTab(id) {
     // And looking at it moves it up the group's recency order — the order
     // that decides where the eye lands when a tab closes.
     if (owner.pane !== undefined) pushRecentTab(owner.pane, owner.id);
+    // Opening, closing and moving a tab already flush the whole layout.
+    // Share the draft deadline so those operations still write only once.
+    if (changed && owner.worktree === activeWorktreePath) {
+      const visit = pendingPaneVisits.get(owner.worktree);
+      if (visit) visit.panePick = null;
+      if (storedInStage(owner)) persistStageLayouts({ deferred: true });
+      // Closing the previous tab clears its selection before choosing a fallback.
+      // Only a new pick of a terminal already awaiting a save can ask again.
+      else if (previous && !backendEventNow && !restoringStage && !restoringPanes && !stageRestoreRoad &&
+          owner.storedId == null && visit?.save?.has(owner)) {
+        if (visit.retry) visit.retry();
+        else visit.panePick = owner;
+      }
+    }
     // A terminal the person brought forward is a place ⌘J can go back to.
     if (owner.kind === "term") rememberRecentPlace({ kind: "pane", id: owner.id, label: tabLabel(owner) });
   }
@@ -6013,14 +6036,20 @@ function settleVisitStage(worktree) {
 }
 
 async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
+  const worktree = activeWorktreePath;
+  const pending = pendingPaneVisits.get(worktree);
   // Tabs from THIS worktree may have left while another one was on stage —
   // their groups could not fold then, because folding reads the visible
-  // tree. Now that this tree is the visible one, fold what emptied.
-  for (const group of stageGroups()) collapseStageGroup(group);
-  const worktree = activeWorktreePath;
+  // tree. On a retry an empty group can still be waiting for its terminals.
+  if (!pending?.retrying) {
+    for (const group of stageGroups()) collapseStageGroup(group);
+  }
   const remembered = activeTabByWorktree.get(activeWorktreePath);
   const owned = tabs.filter((tab) => tab.worktree === activeWorktreePath);
   const target = livingAgentTabOf(worktree) ?? owned.find((tab) => tab.id === remembered) ?? owned[owned.length - 1];
+  // A return may overtake the first visit's read. Only the newest visit can
+  // install that set; the older snapshot may even contain a since-closed tab.
+  if (pending) restoredWorkspaces.delete(worktree);
   if (target && restoredWorkspaces.has(worktree)) {
     setActiveTab(target.id);
     return;
@@ -6032,18 +6061,88 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   // Read once per workspace and no more. Everything below OPENS what the file
   // holds, and a second reading of the same file opens it a second time.
   restoredWorkspaces.add(worktree);
+  const navigation = latestNavigation;
+  // Leaving a workspace drops its documents. Only a retry in place should
+  // carry those edits and closes into another read of the same snapshot.
+  const retry = pending?.retrying;
+  const visit = {
+    // Terminals survive a switch. Once merged, even a close is authoritative
+    // while the documents are still waiting for a successful read.
+    panesReady: pending?.panesReady ?? false,
+    stageReady: Boolean(retry && pending.stageReady),
+    save: pending?.save ?? null,
+    stageSave: pendingStageLayouts.has(worktree) || (pending?.stageSave && (retry || owned.length > 0)),
+    seen: retry ? pending.seen : new Set(),
+    edited: retry ? pending.edited : new Set(),
+    preserveFocus: Boolean(pending && remembered && owned.some((tab) => tab.id === remembered)),
+  };
+  pendingPaneVisits.set(worktree, visit);
 
   // Hide the previous workspace immediately. Its PTYs keep running in the
   // registry, but none may remain visible while the new cwd is being opened.
-  activeTabId = null;
-  focusedPane = stageGroups()[0];
-  updateStage();
-  renderTabs();
+  if (visit.preserveFocus) {
+    if (!retry) setActiveTab(remembered);
+  } else {
+    activeTabId = null;
+    focusedPane = stageGroups()[0];
+    updateStage();
+    renderTabs();
+  }
   // What this worktree looked like when it was last looked at, before the
   // plain first terminal: the documents in their groups under their tree,
   // then the terminal tabs with fresh shells in them.
-  const docsRestored = await restoreStageLayout(activeWorktreePath);
-  markBootPhase("stage_restored");
+  const current = () => {
+    if (pendingPaneVisits.get(worktree) !== visit) return false;
+    if (worktree === activeWorktreePath) return true;
+    if (!visit.panesReady) restoredWorkspaces.delete(worktree);
+    return false;
+  };
+  const docsRestored = visit.stageReady || await restoreStageLayout(worktree);
+  if (!visit.stageReady) markBootPhase("stage_restored");
+  if (!current()) return;
+  const selected = activeTabId;
+  // A recovered stage has seats for the existing tabs, not a second set
+  // to open. A refused pane read, unlike an empty set, permits no save.
+  const stored = visit.panesReady ? [] : await storedPaneLayouts(worktree);
+  if (!current()) return;
+  if (!stored) restoredWorkspaces.delete(worktree);
+  const inactive = docsRestored === null || visit.stageReady || visit.panesReady || visit.preserveFocus ||
+    navigation !== latestNavigation || selected !== activeTabId || visit.save || visit.stageSave;
+  if (inactive && stored && (!visit.panesReady || docsRestored !== null)) {
+    await restoreWorktreeLayouts(worktree, stored, { inactive: true, road: "stage" });
+    if (!current()) return;
+    visit.panesReady = true;
+    if (visit.save) {
+      visit.save = null;
+      persistPaneLayouts(worktree);
+    }
+  }
+  if (docsRestored === null || !stored) {
+    if (docsRestored !== null && !visit.stageReady) {
+      visit.stageReady = true;
+      if (visit.stageSave) {
+        visit.stageSave = false;
+        persistStageLayouts({ worktree });
+      }
+    }
+    // Only the unread file stays blocked. Arm the retry after draining the
+    // other file's pending save, so the save itself cannot start a read.
+    visit.retry = () => {
+      if (!current()) return;
+      visit.retrying = true;
+      void restoreActiveWorktreeTab({ firstTerminal }).catch(showError);
+    };
+    // The save survives a retry, the pick does not. A successful read already
+    // merged the selected terminal, even if the document read failed.
+    const pick = visit.panePick;
+    if (!stored && pick && currentTab() === pick && pick.storedId == null && visit.save?.has(pick)) visit.retry();
+    return;
+  }
+  pendingPaneVisits.delete(worktree);
+  if (inactive) {
+    if (visit.stageSave) persistStageLayouts({ worktree });
+    return;
+  }
   // …except that a stored set of nothing but PLAIN SHELLS gives way to the
   // chosen default agent, which is what opening a workspace is supposed to
   // start (Orca's initial terminal is the default agent —
@@ -6055,7 +6154,6 @@ async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {
   // CONVERSATION is a thing somebody said and it always wins; a stored plain
   // shell is a shape, and a shape yields. With 자동 nothing is chosen to yield
   // to, and the stored shells come back exactly as before.
-  const stored = await storedPaneLayouts(activeWorktreePath);
   const yieldsToDefaultAgent =
     stored.length > 0 && !storedLayoutsHoldProgram(stored) && defaultAgentChosen();
   if (!yieldsToDefaultAgent) {
@@ -7005,6 +7103,8 @@ function updateStage() {
     // shells arrive — one round trip, not a frame — and until then the leaf
     // is empty rather than showing a screen with nothing behind it.
     if (active.asleep) {
+      // Before the first visit restores the groups, their fallback is not a pick.
+      if (active.id !== activeTabId && paneSetsBehind.has(active.worktree)) continue;
       void wakeStoredTab(active);
       continue;
     }

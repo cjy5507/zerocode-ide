@@ -12942,6 +12942,8 @@ function makeAgentRow(row, gutter = false) {
 const FOCUS_FOLLOW_HOPS = 3;
 
 async function focusAgentPane(worktree, tabId, term, agent = null) {
+  const navigation = beginNavigation(term);
+  const pressed = document.activeElement;
   // The tab says where the terminal stands now; the row says where it stood
   // when its card was last drawn. The ledger can seat the worker in another
   // checkout before that card repaints (t-44057), so the click follows the
@@ -12954,8 +12956,17 @@ async function focusAgentPane(worktree, tabId, term, agent = null) {
   // a worker that keeps moving is not a place the stage can settle on.
   for (let hop = 0; hop < FOCUS_FOLLOW_HOPS; hop += 1) {
     const home = holder()?.worktree ?? worktree;
-    if (!home || home === activeWorktreePath) break;
-    if (!(await activateWorktree(home))) return;
+    if (!home || (home === activeWorktreePath && !worktreeWrite)) break;
+    const switched = await activateWorktree(home, { navigation });
+    if (navigation !== latestNavigation) return;
+    if (!switched) {
+      // A refused row still owns the arrow keys unless focus went elsewhere.
+      if (pressed === document.activeElement && pressed?.matches("button.wt-agent") &&
+          pressed.dataset.term === String(term) && !modalTop() && frontKeyboardTarget()?.kind === "term") {
+        keySink.focus({ preventScroll: true });
+      }
+      return;
+    }
   }
   const tab = holder();
   // Still elsewhere after the last hop: the terminal moved again. Each activation on the way chose
@@ -21489,12 +21500,16 @@ function reseatWorkerByAnswer(term, parent, worktree, agent, room) {
   if (room !== "split" && room !== "background") return;
   const own = tabOfTerm(term);
   if (!own || paneLeaves(own.layout).length !== 1 || own.activePane !== term) return;
+  // The worker was already available to pick while the placement was pending.
+  if (own.id === activeTabId || latestNavigation?.term === term) return;
   const host = tabs.find((tab) => tab.kind === "term" && paneLeaves(tab.layout).includes(parent)) ?? null;
   if (room === "split" && !host) return;
+  // updateStage walks every slot, including those of hidden tabs. A slot
+  // left behind here would hide the same terminal in its new split.
+  dropPaneHost(own.id);
   tabs.splice(tabs.indexOf(own), 1);
   if (room === "split") {
-    const onStage = host.id === activeTabId && host.worktree === activeWorktreePath;
-    tileTermPane(host, term, agent ? { agent: agentSaidName(agent) } : {}, "down", onStage, parent);
+    tileTermPane(host, term, agent ? { agent: agentSaidName(agent) } : {}, "down", teamMayFocus(host), parent);
     schedulePaneAlignment(host);
     noteLeafLeft(term, own, "seat-answer", `tab ${host.id} in ${host.worktree}`);
   } else {
@@ -21536,9 +21551,7 @@ listen("term:worker", (event) => {
   // Then the placement seat, off this handler: the tab above is what every
   // worker got before the seat existed and what it keeps unless a seat that
   // ACTS names another room (`reseatWorkerByAnswer`). That move is this
-  // event's, though it lands after the seat's answer: a split beside the
-  // coordinator takes the keyboard, and the person's typing there stays with
-  // the pane it began in (t-97132).
+  // event's, though it lands after the seat's answer.
   void roomForWorker({ parent, term, worktree, seat }).then((room) =>
     answeringBackendEvent("term:worker", () => reseatWorkerByAnswer(term, parent, worktree, agent, room)));
   void (async () => {
@@ -21640,11 +21653,19 @@ listen("worktree:reclaimed", (event) => {
 const TEAM_VISIBLE_PANE_LIMIT = 3;
 const workerListTeams = paneLifecycle.set("workerListTeams");
 
+// The team may still choose its default pane until the person chooses one.
+// Placing a worker beside that pane must not also give it the keyboard.
+function teamMayFocus(host) {
+  return host.id === activeTabId && host.worktree === activeWorktreePath &&
+    host.activePane !== latestNavigation?.term;
+}
+
 function parkTeamWorkers(host, parent, arriving) {
   const members = paneLeaves(host.layout).filter((term) => paneParents.get(term) === parent);
   if (!workerListTeams.has(parent) && paneLeaves(host.layout).length + 1 <= TEAM_VISIBLE_PANE_LIMIT) return false;
   workerListTeams.add(parent);
   const parked = new Set([...members, arriving]);
+  parked.delete(latestNavigation?.term);
   const remaining = paneLeaves(host.layout).filter((term) => !parked.has(term));
   host.layout = prunePanes(host.layout, new Set(remaining));
   if (!remaining.includes(host.activePane)) host.activePane = parent;
@@ -21712,37 +21733,30 @@ listen("term:split", (event) => {
     return;
   }
   if (parkTeamWorkers(host, parent, term)) return;
-  // The new pane is the tab's active one — Orca's own outcome, where the
-  // reveal focuses the leaf it just made (`focusTerminalInitiatedTab`,
-  // App-BaqTRjaA.js:4128) even though the TAB is not activated. So: the pane
-  // takes the caret, the tab does not take the stage, and the workspace does
-  // not change.
   // The bar starts as the agent's NAME when an agent was asked for, and
   // nothing otherwise — the measured rule (a split carries no title of its
   // own; the tab's name shows through, and the shell's OSC title overwrites
   // either). "cd %2" — the program plus tmux's pane id — was the reported bug.
-  host.activePane = term;
-  const onStage = host.id === activeTabId && host.worktree === activeWorktreePath;
   tileTermPane(
     host,
     term,
     agent ? { agent: agentSaidName(agent) } : {},
     helper || direction === "vertical" ? "right" : "down",
-    onStage,
+    teamMayFocus(host),
     parent,
   );
   schedulePaneAlignment(host);
 });
 
-/* The leader asked for one of its panes by name. Same rule as above: the
- * caret moves inside the tab, and the stage is not rearranged around it. */
+/* The team's tmux select-pane and last-pane arrive here. The window's own
+ * pane commands go directly to the requested pane. */
 listen("term:focus-pane", (event) => {
   const term = event.payload;
   if (typeof term !== "number") return;
   const host = tabs.find(
     (tab) => tab.kind === "term" && paneLeaves(tab.layout).includes(term),
   );
-  if (!host || host.activePane === term) return;
+  if (!host || host.activePane === term || host.activePane === latestNavigation?.term) return;
   host.activePane = term;
   renderPanes(host);
   updateStage();

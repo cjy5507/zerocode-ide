@@ -9567,16 +9567,7 @@ impl Drop for Walking {
 /// made) or an agent's `stop` — and the window's one sentence for its reason
 /// and who lifts it.
 fn standing_stop() -> Option<(&'static str, computer_use::ComputerUseError)> {
-    use zerocode_core::computer_use::{STOPPED_BY_AGENT, STOPPED_BY_PERSON};
-    let reason = computer_use::guard::stopped_reason()?;
-    let by = if zerocode_core::computer_use::persons_stop(&reason)
-        || computer_use::guard::unconfirmed_stop_stands()
-    {
-        STOPPED_BY_PERSON
-    } else {
-        STOPPED_BY_AGENT
-    };
-    Some((by, computer_use::guard::refusal(&reason)))
+    Some(computer_use::guard::observe_stop()?.refusal())
 }
 
 /// A wait's refusal by the stop that ended it (t-66760), naming who stopped

@@ -1618,13 +1618,16 @@ async function refreshScm({ uncapped = false } = {}) {
   } else {
     scmPanelOwed = true;
   }
+  // `uncapped` is the banner's one-shot retry (Orca's
+  // `resolveGitStatusLimit(0)` road); every ordinary refresh caps again.
+  const asked = activeWorktreePath;
+  const asking = invoke("scm_status", { uncapped });
+  const settled = asking.catch(() => {});
+  scmStatusAsking = settled;
+  const stale = () => asked !== activeWorktreePath || settled !== scmStatusAsking;
   try {
-    // `uncapped` is the banner's one-shot retry (Orca's
-    // `resolveGitStatusLimit(0)` road); every ordinary refresh caps again.
-    const asked = activeWorktreePath;
-    const asking = invoke("scm_status", { uncapped });
-    scmStatusAsking = asking.catch(() => {});
     const tree = await asking;
+    if (stale()) return;
     scmEntries = tree?.changed ?? [];
     scmStatusOf = asked;
     // The operation this checkout is halfway through, whether or not anything
@@ -1643,6 +1646,7 @@ async function refreshScm({ uncapped = false } = {}) {
     // without listing the tree again.
     paintTreeGit();
   } catch (error) {
+    if (stale()) return;
     vcsCodes = [];
     // git failing is not the same as nothing having changed, and this panel
     // must not say the reassuring one when the true one is the other. The
@@ -1670,9 +1674,11 @@ async function refreshScm({ uncapped = false } = {}) {
   // (t-22100) — said the moment they landed, not on that page's next paint.
   paintChatStacks();
   await refreshConflictCard();
+  if (stale()) return;
   // 펼쳐 둔 서브모듈은 부모가 새로고침될 때마다 함께 신선해진다 — 접힌 것은
   // 아무 일도 만들지 않는다.
   await refreshOpenSubmodules();
+  if (stale()) return;
   scmEmpty.textContent = scmCleanText();
   paintScm();
   // 사다리는 이 목록이 도착한 다음에 묻는다 — 더러움이 그 사다리의 한 칸이다.
@@ -6440,25 +6446,7 @@ function paintIpynbView(tab) {
  * 먼저 읽고 나서 탭을 세운다. 읽히지 않는 JSON이어도 탭은 선다 — 못 읽었다는
  * 말을 할 자리와 원본으로 갈 문이 있어야 하기 때문이다. */
 async function openIpynb(path, opts = {}) {
-  const held = tabs.find((tab) => tab.id === `ipynb:${path}`);
-  if (held) {
-    setActiveTab(held.id);
-    return;
-  }
-  let opened;
-  try {
-    opened = await invoke("read_text_file", { path });
-  } catch (error) {
-    sayUnopened(path, error, opts);
-    return;
-  }
-  openTab({
-    id: `ipynb:${path}`,
-    kind: "ipynb",
-    path,
-    text: opened.text,
-    preview: Boolean(opts.preview),
-  });
+  return openTextViewer("ipynb", path, opts);
 }
 
 /* 디스크의 글자가 바뀌면 판도 다시 선다 — 저장이 부른다. */
@@ -7439,6 +7427,7 @@ function changesLoadOf(id) {
 
 /* 원본 shouldRequestCombinedDiffSectionLoad: 답도 오류도 없는 절만 묻는다. */
 function requestChangesSection(tab, path) {
+  if (tab.worktree !== activeWorktreePath || !tabs.includes(tab)) return;
   const section = tab.sections.find((one) => one.path === path);
   if (!section || section.lines !== null || section.limit || section.error) return;
   const load = changesLoadOf(tab.id);
@@ -7453,6 +7442,7 @@ async function drainChangesLoads(tab) {
   if (load.busy) return;
   load.busy = true;
   while (load.queue.length) {
+    const sections = tab.sections;
     const path = load.queue.shift();
     let answer = null;
     let fault = null;
@@ -7467,9 +7457,16 @@ async function drainChangesLoads(tab) {
     } catch (error) {
       fault = String(error);
     }
+    // A reopened tab can have the same id AND the same paths. Neither
+    // the old answer nor the rest of its queue belongs to the new list.
+    if (changesLoads.get(tab.id) !== load) return;
+    if (tab.worktree !== activeWorktreePath) {
+      load.queue.length = 0;
+      load.queued.clear();
+      break;
+    }
+    if (tab.sections !== sections) continue;
     load.queued.delete(path);
-    // 답이 오는 동안 탭이 다시 열렸을 수 있다 — 지금의 절 목록에서 다시 찾고,
-    // 없으면 그 답은 버린다: 고아 절에 쓴 답은 아무도 안 읽는다.
     const section = tab.sections.find((one) => one.path === path);
     if (!section) continue;
     if (fault !== null) {
@@ -7524,95 +7521,83 @@ function changesStatusOf(code) {
   return "modified";
 }
 
-async function openChangesSections(sections, source, baseRef = null, extra = {}) {
-  // The notes before the diff is drawn, for the same reason the single-file view
-  // does it: a diff that paints bare and grows its cards a beat later is flicker.
-  await refreshDiffNotes();
-  // Newly seen files start open, which is Orca's default
-  // (`combinedDiffCollapsedPreference ?? false`). A file the person has already
-  // closed stays closed across a refresh.
-  if (changesAllOpen) {
-    for (const section of sections) changesOpen.add(section.path);
+// A restore reads the same three sources but only installs a loader once
+// the visit owns the stage. No pending read resets a live tab's queue.
+function changesOpeners({ prepareOnly = false } = {}) {
+  async function openChangesSections(sections, source, baseRef = null, extra = {}) {
+    const { area = null, commit = null, subject = "" } = extra;
+    const show = (placement, options) => {
+      const id = changesTabId(source, area, commit);
+      if (changesAllOpen) {
+        for (const section of sections) changesOpen.add(section.path);
+      }
+      const load = changesLoadOf(id);
+      load.queue.length = 0;
+      load.queued.clear();
+      const tab = openTab({ id, kind: "changes", source, baseRef, sections, area, commit, subject, ...placement }, options);
+      for (const section of tab.sections.slice(0, CHANGES_INITIAL_LOAD)) {
+        requestChangesSection(tab, section.path);
+      }
+      return tab;
+    };
+    if (prepareOnly) return show;
+    await refreshDiffNotes();
+    show();
   }
-  const id = changesTabId(source, extra.area ?? null, extra.commit ?? null);
-  // 다시 열기는 로더도 다시 시작한다(원본 스케줄러의 reset) — 옛 절 목록을
-  // 향해 서 있던 대기열이 새 목록의 자리를 차지하면 안 된다.
-  const load = changesLoadOf(id);
-  load.queue.length = 0;
-  load.queued.clear();
-  openTab({
-    id,
-    kind: "changes",
-    source,
-    baseRef,
-    sections,
-    area: extra.area ?? null,
-    commit: extra.commit ?? null,
-    subject: extra.subject ?? "",
-  });
-  const tab = tabs.find((one) => one.id === id);
-  if (!tab) return;
-  // 처음 여섯 절은 다가오기를 기다리지 않는다 — 원본의 initial section load.
-  for (const section of tab.sections.slice(0, CHANGES_INITIAL_LOAD)) {
-    requestChangesSection(tab, section.path);
+
+  // `uncapped`: the combined view needs the full list, minus conflicts
+  // (those have their own review surface).
+  async function openChangesArea(area = null) {
+    try {
+      const tree = await invoke("scm_status", { uncapped: true });
+      const entries = (tree?.changed ?? []).filter((entry) => !entry.conflict);
+      const listed = area ? scmGroupPaths(area, entries) : entries;
+      return await openChangesSections(changesSectionsFromEntries(listed), "worktree", null, { area });
+    } catch (error) {
+      showError(String(error));
+    }
   }
+
+  async function openCommitChanges(id, subject = "") {
+    let sheet;
+    try {
+      sheet = await historySheet(id);
+    } catch (error) {
+      showError(String(error));
+      return;
+    }
+    return openChangesSections(changesSectionsFromEntries(sheet.entries), "commit", null, { commit: id, subject });
+  }
+
+  async function openCommittedChanges() {
+    try {
+      const report = await invoke("worktree_committed_diff");
+      // Restoring a comparison is not a request to change the sidebar's
+      // current base or review link.
+      if (!prepareOnly) {
+        scmCompareContext = {
+          head: report.head ?? null,
+          base_ref: report.base_ref ?? null,
+          source: report.source ?? null,
+          options: report.options ?? [],
+          error: report.error ?? null,
+        };
+        paintSourceControlCompare();
+      }
+      if (report.error) return;
+      return await openChangesSections(report.sections ?? [], "committed", report.base_ref ?? null);
+    } catch (error) {
+      showError(String(error));
+    }
+  }
+
+  return { openChangesArea, openCommitChanges, openCommittedChanges };
 }
 
-/* 결합 뷰의 항목은 상태에서 선다 — diff 전체가 아니라. `uncapped`: 이 표면의
- * 요점이 전부이므로, 목록판이 스스로 자르는 상한을 여기는 물려받지 않는다.
- * 미해결 충돌은 원본대로 결합 밖이다(getCombinedUncommittedEntries — 그
- * 파일들의 표면은 충돌 리뷰다). */
-async function openChangesArea(area = null) {
-  try {
-    const tree = await invoke("scm_status", { uncapped: true });
-    const entries = (tree?.changed ?? []).filter((entry) => !entry.conflict);
-    const listed = area ? scmGroupPaths(area, entries) : entries;
-    await openChangesSections(changesSectionsFromEntries(listed), "worktree", null, { area });
-  } catch (error) {
-    showError(String(error));
-  }
-}
+const { openChangesArea, openCommitChanges, openCommittedChanges } = changesOpeners();
 
 async function openChanges() {
   await openChangesArea(null);
-}
-
-/* 한 커밋의 모든 변경, 한 표면에 — 원본의 "Open all changes together"
- * (git-history-commit-files.tsx)가 여는 combined-commit. 절 목록은 확장이
- * 이미 캐시한 그 시트에서 서고(원본도 같은 캐시를 다시 쓴다 — "costs a
- * single round-trip"), 각 파일의 diff는 `commit_file_diff`가 절마다 답한다. */
-async function openCommitChanges(id, subject = "") {
-  let sheet;
-  try {
-    sheet = await historySheet(id);
-  } catch (error) {
-    showError(String(error));
-    return;
-  }
-  await openChangesSections(
-    changesSectionsFromEntries(sheet.entries),
-    "commit",
-    null,
-    { commit: id, subject },
-  );
-}
-
-async function openCommittedChanges() {
-  try {
-    const report = await invoke("worktree_committed_diff");
-    scmCompareContext = {
-      head: report.head ?? null,
-      base_ref: report.base_ref ?? null,
-      source: report.source ?? null,
-      options: report.options ?? [],
-      error: report.error ?? null,
-    };
-    paintSourceControlCompare();
-    if (report.error) return;
-    await openChangesSections(report.sections ?? [], "committed", report.base_ref ?? null);
-  } catch (error) {
-    showError(String(error));
-  }
 }
 
 /* One section's sticky header. Orca's row, measured: the whole line toggles, and
@@ -8195,13 +8180,20 @@ noteAdd.addEventListener("click", () => {
 let diffNotes = [];
 let composingAt = null;
 
-async function refreshDiffNotes() {
+async function readDiffNotes(workspace) {
   try {
-    diffNotes = (await invoke("list_diff_notes", { workspace: activeWorktreePath })) ?? [];
+    return (await invoke("list_diff_notes", { workspace })) ?? [];
   } catch (error) {
-    showError(error);
-    diffNotes = [];
+    if (workspace === activeWorktreePath) showError(error);
+    return [];
   }
+}
+
+async function refreshDiffNotes() {
+  const workspace = activeWorktreePath;
+  const notes = await readDiffNotes(workspace);
+  if (workspace !== activeWorktreePath) return;
+  diffNotes = notes;
   // 선반은 이 목록의 얼굴이다 — 목록을 다시 읽은 자리가 곧 선반이 다시 서는
   // 자리이므로, 부르는 쪽마다 따로 챙기지 않는다.
   paintNotesShelf();

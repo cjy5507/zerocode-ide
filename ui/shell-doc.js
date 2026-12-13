@@ -1091,9 +1091,9 @@ const CSV_BLANKS = new Set([9, 11, 12, 32, 160]);
  * history in every application does. */
 const navHistory = [];
 let navHistoryAt = -1;
-/* True while an arrow is being followed, so the activation it causes does
- * not record itself — Orca's `isNavigatingHistory`. */
-let navigatingHistory = false;
+/* Only the arrow's own visit moves the cursor without adding an entry.
+ * Another pick can reach the screen while that activation is still reading. */
+let navigatingHistory = null;
 const MAX_NAV_HISTORY = 50;
 /* True while one page closes only because the other is opening — 작업↔자동화
  * 직행 — so the close is not read as a return to the terminal. */
@@ -1108,7 +1108,13 @@ function navEntryLive(entry) {
 }
 
 function recordNavVisit(entry) {
-  if (navigatingHistory) return;
+  const walk = navigatingHistory;
+  if (walk && navHistory[walk.to] === entry && (!walk.navigation || walk.navigation === latestNavigation)) {
+    navigatingHistory = null;
+    navHistoryAt = walk.to;
+    paintHistoryButtons();
+    return;
+  }
   if (navHistory[navHistoryAt] === entry) return;
   navHistory.splice(navHistoryAt + 1);
   navHistory.push(entry);
@@ -1135,26 +1141,20 @@ async function walkNavHistory(step) {
   const to = nextLiveNavIndex(step);
   if (to === null) return;
   const entry = navHistory[to];
-  navigatingHistory = true;
+  const walk = { to };
+  navigatingHistory = walk;
   try {
-    if (entry === "tasks") {
-      setTaskOpen(true);
-      navHistoryAt = to;
-    } else if (entry === "automations") {
-      setAutoOpen(true);
-      navHistoryAt = to;
-    } else if (entry === "space") {
-      setSpaceOpen(true);
-      navHistoryAt = to;
-    } else if (await activateWorktree(entry)) {
-      navHistoryAt = to;
+    if (entry === "tasks") setTaskOpen(true);
+    else if (entry === "automations") setAutoOpen(true);
+    else if (entry === "space") setSpaceOpen(true);
+    else {
+      walk.navigation = beginNavigation();
+      await activateWorktree(entry, { navigation: walk.navigation });
     }
-    // A refused activation — unsaved documents held the move — leaves the
-    // cursor where it was, so the arrow can be pressed again.
   } finally {
-    navigatingHistory = false;
+    // A refusal leaves the cursor in place. A later arrow owns its own move.
+    if (navigatingHistory === walk) navigatingHistory = null;
   }
-  paintHistoryButtons();
 }
 
 el("nav-back").addEventListener("click", () => walkNavHistory(-1));
@@ -1162,15 +1162,19 @@ el("nav-forward").addEventListener("click", () => walkNavHistory(1));
 
 async function openFile(path, opts = {}) {
   // What the sheet was opened for is on stage now, and a sheet over it would hide that it came (t-84803).
-  closeRailSheet("aside");
+  if (!opts.prepareOnly) closeRailSheet("aside");
   // Already open with edits in it: show that, do not re-read. The second
   // open would otherwise hand the tab the text on disk and the person's
   // typing would be gone, from a click that only meant "go there".
   const held = tabs.find((tab) => tab.id === `file:${path}`);
   if (isDirty(held)) {
-    setActiveTab(held.id);
+    if (!opts.prepareOnly) setActiveTab(held.id);
     return;
   }
+  const worktree = activeWorktreePath;
+  const recovery = unrestoredDrafts.get(worktree)?.get(`file:${path}`);
+  const navigation = latestNavigation;
+  const selected = activeTabId;
   const mode = renderedAs(path);
   const cm6Ready = mode === "text" || opts.raw ? ensureVendorCm6() : null;
   let opened;
@@ -1194,12 +1198,11 @@ async function openFile(path, opts = {}) {
   }
   // Review notes are part of the first Markdown frame. Painting them a beat
   // later makes the document jump and briefly lies about the note count.
-  if (mode === "markdown") await refreshDiffNotes();
-  markFirstRun("opened_file");
+  if (mode === "markdown" && !opts.prepareOnly) await refreshDiffNotes();
   // `draft` and `saved` are set rather than left off: re-opening a tab merges
   // onto the one that is there, and an old draft left behind would be shown
   // as edits to a file that has since been re-read.
-  openTab({
+  const file = {
     id: `file:${path}`,
     kind: "file",
     path,
@@ -1214,7 +1217,30 @@ async function openFile(path, opts = {}) {
     saved: false,
     mode,
     preview: Boolean(opts.preview),
-  });
+  };
+  // A restore checks its visit and merges the draft after the last read,
+  // before the editor can be mounted or take the keyboard.
+  if (opts.prepareOnly) return file;
+  const drafts = unrestoredDrafts.get(worktree);
+  const waiting = drafts?.get(file.id);
+  // Another read may already have consumed the draft, even if that tab
+  // has since been saved or closed. Its earlier answer has no claim now.
+  if (activeWorktreePath !== worktree || (recovery && recovery !== waiting)) return;
+  markFirstRun("opened_file");
+  if (waiting) {
+    file.pane = waiting.pane;
+    file.pinned = waiting.pinned;
+    file.preview = false;
+    file.draft = waiting.draft;
+    protectRecoveredDraft(file);
+    const strip = paneTabs(file.pane);
+    drafts.delete(file.id);
+    if (!drafts.size) unrestoredDrafts.delete(worktree);
+    openTab(file, {
+      before: strip[draftSeat(strip, waiting)],
+      focus: navigation === latestNavigation && selected === activeTabId,
+    });
+  } else openTab(file);
   // A caller that named a line meant that line — a terminal printed
   // `src/foo.rs:42` and somebody clicked it. Asked for AFTER the tab exists,
   // because the editor is built from the tab and there is nothing to move
@@ -1311,7 +1337,9 @@ async function openImage(path, opts = {}) {
     sayUnopened(path, error, opts);
     return;
   }
-  openTab({ id: `file:${path}`, kind: "image", path, image, preview: Boolean(opts.preview) });
+  const tab = { id: `file:${path}`, kind: "image", path, image, preview: Boolean(opts.preview) };
+  if (opts.prepareOnly) return tab;
+  openTab(tab);
 }
 
 /* The one door every "show me this file" goes through, so the tree, quick
@@ -2279,11 +2307,21 @@ function cancelAutoSave(tab) {
   tab.autoSaveTimer = null;
 }
 
+// A recovered draft was written against an older version of the file.
+// Only a fresh edit or an explicit save may replace the text just read.
+function protectRecoveredDraft(tab) {
+  if (!tab.gone && !isDirty(tab)) return;
+  tab.raw = true;
+  tab.preview = false;
+  tab.recoveredDraft = true;
+}
+
 function canAutoSave(tab) {
   return editingPrefs?.editor_auto_save === true &&
     tabs.includes(tab) &&
     (tab.kind === "file" || (tab.kind === "diff" && tab.version != null)) &&
     isDirty(tab) &&
+    !tab.recoveredDraft &&
     !tab.stale &&
     !tab.gone;
 }
@@ -2319,6 +2357,8 @@ function rescheduleAutoSaves() {
  * and only this one is the person. */
 function editorTyped(tab, typed) {
   const was = isDirty(tab);
+  pendingPaneVisits.get(tab.worktree)?.edited.add(tab.id);
+  tab.recoveredDraft = false;
   tab.draft = typed;
   tab.saved = false;
   // Typing is the strongest possible claim on a tab: a glance the person
@@ -5732,8 +5772,13 @@ async function loadMarkdownPreview(tab) {
  * 이미지 뷰어가 하는 그대로 먼저 읽고 나서 탭을 세운다 — 읽지 못하는 파일로
  * 빈 탭을 만들지 않기 위해서다. */
 async function openMarkdownPreview(path, opts = {}) {
-  const held = tabs.find((tab) => tab.id === `mdview:${path}`);
-  if (held) {
+  return openTextViewer("mdview", path, opts);
+}
+
+async function openTextViewer(kind, path, opts) {
+  const id = `${kind}:${path}`;
+  const held = tabs.find((tab) => tab.id === id);
+  if (held && !opts.prepareOnly) {
     setActiveTab(held.id);
     return;
   }
@@ -5741,16 +5786,16 @@ async function openMarkdownPreview(path, opts = {}) {
   try {
     opened = await invoke("read_text_file", { path });
   } catch (error) {
-    showError(`${path}: ${error}`);
+    sayUnopened(path, error, opts);
     return;
   }
-  openTab({
-    id: `mdview:${path}`,
-    kind: "mdview",
-    path,
-    text: opened.text,
+  const tab = {
+    id, kind, path,
+    ...(kind === "csv" ? { csvText: opened.text } : { text: opened.text }),
     preview: Boolean(opts.preview),
-  });
+  };
+  if (opts.prepareOnly) return tab;
+  openTab(tab);
 }
 
 /* 저장은 파생된 판의 사실도 바꾼다 — 같은 파일을 보고 있는 판이 있으면 다시
@@ -6183,25 +6228,7 @@ function moveCsvMatch(tab, host, direction) {
 /* 표의 문. 이미 선 판이 있으면 그 판으로 갈 뿐이고, 없으면 먼저 읽고 나서 탭을
  * 세운다 — 미리보기 탭과 같은 예절이다(1-g36). */
 async function openCsv(path, opts = {}) {
-  const held = tabs.find((tab) => tab.id === `csv:${path}`);
-  if (held) {
-    setActiveTab(held.id);
-    return;
-  }
-  let opened;
-  try {
-    opened = await invoke("read_text_file", { path });
-  } catch (error) {
-    sayUnopened(path, error, opts);
-    return;
-  }
-  openTab({
-    id: `csv:${path}`,
-    kind: "csv",
-    path,
-    csvText: opened.text,
-    preview: Boolean(opts.preview),
-  });
+  return openTextViewer("csv", path, opts);
 }
 
 /* 디스크의 글자가 바뀌면 표도 다시 갈린다 — 저장이 부른다. */
@@ -8115,6 +8142,8 @@ function releaseArtifactsView(tab) {
 /* 무대가 이 탭을 드러낼 때 지나는 문. 카탈로그는 처음 열 때와 사이드바가 다시
  * 청할 때, 그리고 `artifacts:changed`가 울릴 때만 다시 묻는다. */
 function paintArtifactsStage(tab) {
+  // 배치 도중에는 아직 선택을 복원하지 않아 마지막에 넣은 탭이 잠시 보인다.
+  if (restoringStage) return;
   if (artifactAskedAt === 0) void refreshArtifacts();
   return paintArtifactsView(tab);
 }
@@ -8156,6 +8185,9 @@ function artifactScopeQuery() {
 }
 
 async function refreshArtifacts() {
+  // 요청할 때 표시를 지운다. 다시 그려도 같은 요청을 더하지 않고,
+  // 이전 응답이 아직 보이지 않는 복원 탭의 새 요청을 지우지도 않는다.
+  artifactAskedAt = Date.now();
   if (artifactAsking) {
     artifactAskAgain = true;
     return;
@@ -8232,7 +8264,6 @@ async function refreshArtifacts() {
     artifactError = String(error);
   } finally {
     artifactAsking = false;
-    artifactAskedAt = Date.now();
   }
   artifactBodyMatches = null;
   if (artifactSelectedId && !artifactRows.has(artifactSelectedId)

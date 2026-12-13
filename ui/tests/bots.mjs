@@ -1306,6 +1306,260 @@ async function checkRoomNamesAndUnread(page, baseUrl) {
 
 /* 1.1.202: the person's Stop ends a running turn and keeps nothing of the bot's; a question a bot asks is a card of its
  * own, with its choices and a line for the person's own words, and is never an allow or a refusal. */
+async function checkRoomReturns(page, baseUrl) {
+  const main = page.locator('.bots-channel-btn[data-channel-id="ch-main"]');
+  const design = page.locator('.bots-channel-btn[data-channel-id="ch-design"]');
+  const composer = page.locator("#composer-input");
+  const frames = () => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const pending = {
+    channel_id: "ch-main",
+    streams: [{ bot_id: "bot-reviewer", mood: "working", live_text: "현재 작업" }],
+    discussion_progress: { phase: "opening", completed: 1, total: 2 },
+    pending_approvals: [{ id: "ask-now", channel_id: "ch-main", bot_id: "bot-research", kind: "question", status: "pending",
+      questions: [{ id: "date", question: "언제 시작할까요?", options: [] }] }],
+  };
+  const working = () => page.evaluate(() => Boolean(document.querySelector('[data-approval-id="ask-now"] input')?.getClientRects().length
+    && document.getElementById("live-stream-text")?.textContent === "현재 작업"
+    && !document.getElementById("room-discussion-progress").hidden
+    && !document.getElementById("btn-stop-turn").hidden && !document.getElementById("btn-stop-turn").disabled));
+  const snapshots = () => page.evaluate(() => window.__TEST_STATE__.counts.bots_active_turns_snapshot);
+  const holdDesign = (commands) => page.evaluate((commands) => {
+    const state = window.__TEST_STATE__;
+    const invoke = window.__BOTS_BRIDGE__.invoke;
+    state.heldReads = {};
+    window.__BOTS_BRIDGE__.invoke = (cmd, args, opts) => {
+      if (args?.channel_id === "ch-design" && commands.includes(cmd) && !state.heldReads[cmd]) {
+        return new Promise((resolve, reject) => { state.heldReads[cmd] = { resolve, reject }; });
+      }
+      return invoke(cmd, args, opts);
+    };
+  }, commands);
+  const releaseDesign = async (values, fail) => {
+    await page.evaluate(({ values, fail }) => {
+      for (const [cmd, value] of Object.entries(values)) {
+        const read = window.__TEST_STATE__.heldReads[cmd];
+        if (fail) read.reject(new Error("old read failed"));
+        else read.resolve(value);
+      }
+    }, { values, fail });
+    await frames();
+  };
+
+  for (const order of ["main first", "old page first", "old page fails"]) {
+    await stageB2Case(page, baseUrl, `return to main: ${order}`, async () => {
+      await holdDesign(["bots_channel_page"]);
+      const before = await snapshots();
+      await composer.fill("첫 방 초안");
+      await design.click();
+      await page.evaluate((snap) => { Object.assign(window.__TEST_STATE__, { activeTurnsSnapshot: snap, holdSnapshot: true }); }, pending);
+      await main.click();
+      await frames();
+      const releaseMain = () => page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+      if (order === "main first") await releaseMain();
+      await releaseDesign({ bots_channel_page: { messages: [] } }, order === "old page fails");
+      if (order !== "main first") await releaseMain();
+      await frames();
+      expect(await snapshots() === before + 1, `${order}: leaving design must cancel its follow-up snapshot`);
+      expect(await working(), `${order}: main must show its question, stream, progress and enabled Stop`);
+      expect(await composer.inputValue() === "첫 방 초안" && !await page.locator("#last-compile-info").textContent(), `${order}: preserve the draft without an old error`);
+      if (order === "old page first") {
+        assert(await working(), "the restored turn must be stoppable");
+        await page.locator("#btn-stop-turn").click();
+        const calls = await page.evaluate(() => window.__TEST_STATE__.cancelCalls);
+        expect(calls?.length === 1 && calls[0].hand === "person" && calls[0].channel_id === "ch-main" && calls[0].bot_id === "bot-reviewer", "Stop must target the restored main turn once");
+      }
+    });
+  }
+
+  for (const failure of [false, true]) {
+    const name = `first design visit ${failure ? "fails" : "succeeds"} after the second`;
+    await stageB2Case(page, baseUrl, name, async () => {
+      const transcript = (seq, text) => ({ messages: [{ channel_id: "ch-design", seq, text, kind: "bot", sender_id: "bot-reviewer", created_at_ms: 1700000000000 }] });
+      const old = { bots_channel_page: transcript(1, "이전 기록"), bots_workspace_context: { branch: "old" },
+        bots_channel_usage_rollup: { total_turns: 1, total_input_tokens: 111 } };
+      await holdDesign(Object.keys(old));
+      await design.click();
+      await composer.fill("디자인 초안");
+      await main.click();
+      await page.evaluate((current) => {
+        const state = window.__TEST_STATE__;
+        state.channelPageOverrides = { "ch-design:null": current };
+        state.workspaceContextByChannel = { "ch-design": { branch: "current" } };
+        state.usageRollupsByChannel = { "ch-design": { total_turns: 1, total_input_tokens: 222 } };
+      }, transcript(2, "최신 기록"));
+      await design.click();
+      await frames();
+      const before = await snapshots();
+      await releaseDesign(old, failure);
+      expect(await snapshots() === before, `${name}: no extra snapshot`);
+      expect(await page.getByText("최신 기록", { exact: true }).isVisible() && !await page.locator("#last-compile-info").textContent(), `${name}: keep the latest transcript without an old error`);
+      expect(await page.locator("#room-workspace-chip").textContent() === "current", `${name}: keep the current workspace`);
+      expect((await page.locator("#room-usage-rollup").textContent()).includes("222"), `${name}: keep the current usage`);
+      expect(await composer.inputValue() === "디자인 초안", `${name}: keep the design draft`);
+    });
+  }
+
+  await stageB2Case(page, baseUrl, "old snapshot during the next visit's page load", async () => {
+    await page.evaluate((snap) => {
+      const state = window.__TEST_STATE__;
+      state.holdSnapshot = true;
+      state.activeTurnsSnapshot = { ...snap, channel_id: "ch-design", pending_approvals: [] };
+    }, pending);
+    await design.click();
+    await frames();
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.activeTurnsSnapshot = null;
+      state.channelPageGate = { "ch-main": new Promise((resolve) => { state.releaseMainPage = resolve; }) };
+    });
+    await main.click();
+    await holdDesign(["bots_channel_page"]);
+    await design.click();
+    const before = await snapshots();
+    await design.click();
+    await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+    await frames();
+    expect(await snapshots() === before && await page.locator("#btn-stop-turn").isHidden(), "reselecting design must not revive its first snapshot or restart a pending visit");
+    await releaseDesign({ bots_channel_page: null }, true);
+    await page.evaluate(() => window.__TEST_STATE__.releaseMainPage());
+    await frames();
+    expect(await snapshots() === before + 1 && Boolean(await page.locator("#last-compile-info").textContent()), "a current page error must still report it and read the active turn");
+  });
+
+  await page.clock.install({ time: new Date("2026-01-01T00:00:00Z") });
+  let hour = 1;
+  const windowReturn = (name, run) => stageB2Case(page, baseUrl, name, async () => {
+    await page.clock.pauseAt(new Date(Date.UTC(2026, 0, 1, hour++)));
+    try { await run(); } finally { await page.clock.resume(); }
+  });
+  const events = (...types) => page.evaluate((types) => {
+    for (const type of types) {
+      if (type === "focus" || type === "blur") window.dispatchEvent(new Event(type));
+      else {
+        Object.defineProperty(document, "hidden", { configurable: true, value: type === "hidden" });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }
+    }
+  }, types);
+  await windowReturn("one snapshot per window return", async () => {
+    const before = await snapshots();
+    await page.evaluate((snap) => {
+      const state = window.__TEST_STATE__;
+      state.activeTurnsSnapshot = snap;
+      state.holdSnapshot = true;
+    }, pending);
+    await events("hidden", "focus");
+    await page.clock.runFor(120);
+    expect(await snapshots() === before, "hidden focus must not read the room");
+    await events("visible", "focus");
+    await page.evaluate(() => { window.__TEST_STATE__.failSnapshot = true; });
+    await page.clock.runFor(120);
+    expect(await snapshots() === before + 1, "visible and focus must not schedule a second snapshot");
+    await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+    expect(await working(), "a duplicate failed read must not cost the question, stream, progress or Stop");
+    const paired = await snapshots();
+    await events("blur", "focus");
+    await page.clock.runFor(120);
+    expect(await snapshots() === paired + 1, "a separate focus must read the room");
+    await page.evaluate(() => {
+      window.__TEST_STATE__.failSnapshot = false;
+      window.__TEST_STATE__.activeTurnsSnapshot = { streams: [], pending_approvals: [] };
+    });
+    await events("hidden", "visible");
+    await page.clock.runFor(120);
+    expect(await snapshots() === paired + 2 && await page.locator("#btn-stop-turn").isHidden(), "showing the window alone must retry after failure");
+    await page.evaluate((snap) => { Object.assign(window.__TEST_STATE__, { activeTurnsSnapshot: snap, holdSnapshot: true }); }, pending);
+    await events("blur", "focus");
+    await page.clock.runFor(120);
+    const separate = await snapshots();
+    expect(separate === paired + 3, "focus alone must start just one read");
+    await page.evaluate(() => { window.__TEST_STATE__.failSnapshot = true; });
+    await events("hidden", "visible", "focus");
+    await page.clock.runFor(120);
+    await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+    expect(await snapshots() === separate + 2 && await page.locator("#btn-stop-turn").isHidden(), "a failed separate return must retry once without reviving the earlier snapshot");
+  });
+
+  const holdReturn = async () => {
+    await page.evaluate((snap) => { Object.assign(window.__TEST_STATE__, { activeTurnsSnapshot: snap, holdSnapshot: true }); }, pending);
+    await events("hidden", "visible");
+    await page.evaluate(() => { window.__TEST_STATE__.failSnapshot = true; });
+  };
+  for (const failAgain of [false, true]) {
+    const name = `visible read rejects after focus; recovery ${failAgain ? "fails" : "succeeds"}`;
+    await windowReturn(name, async () => {
+      const before = await snapshots();
+      await holdReturn();
+      await page.clock.runFor(420);
+      await events("focus");
+      expect(await snapshots() === before + 1 && await page.locator("#btn-stop-turn").isHidden(), `${name}: focus must wait for the first read`);
+      await page.evaluate((failAgain) => {
+        const state = window.__TEST_STATE__;
+        state.failSnapshot = failAgain;
+        state.rejectSnapshot();
+      }, failAgain);
+      await page.clock.runFor(420);
+      const reads = await snapshots() - before;
+      expect(reads === 2, `${name}: expected exactly two snapshots, got ${reads}`);
+      if (failAgain) {
+        expect(await page.locator("#btn-stop-turn").isHidden() && !await page.locator('[data-approval-id="ask-now"]').count(), `${name}: keep the room idle`);
+        await page.evaluate(() => { window.__TEST_STATE__.failSnapshot = false; });
+        await events("blur", "focus");
+        expect(await snapshots() === before + 3, `${name}: the next independent return must read once`);
+      }
+      expect(await working(), `${name}: restore the question, stream, progress and enabled Stop`);
+    });
+  }
+  for (const delay of [40, 420]) {
+    const name = `focus ${delay} ms after showing the window`;
+    await windowReturn(name, async () => {
+      const before = await snapshots();
+      await holdReturn();
+      await page.evaluate(() => { requestAnimationFrame(() => { window.__TEST_STATE__.painted = true; }); });
+      await page.clock.runFor(delay);
+      expect(await snapshots() === before + 1 && await page.evaluate(() => window.__TEST_STATE__.painted && !!window.__TEST_STATE__.releaseSnapshot),
+        `${name}: the first read must still be pending after a frame`);
+      await events("focus");
+      await page.clock.runFor(120);
+      const reads = await snapshots() - before;
+      expect(reads === 1, `${name}: expected one snapshot, got ${reads}`);
+      await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+      expect(await working(), `${name}: keep the question, stream, progress and enabled Stop`);
+    });
+  }
+
+  for (const reason of ["blur", "hidden", "channel_cleared"]) {
+    await windowReturn(`focus after ${reason}`, async () => {
+      const before = await snapshots();
+      await holdReturn();
+      if (reason === "channel_cleared") {
+        await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "channel_cleared", channel_id: "ch-main" }));
+        await events("focus");
+      } else if (reason === "hidden") await events("hidden", "visible", "focus");
+      else await events("blur", "focus");
+      await page.evaluate(() => window.__TEST_STATE__.releaseSnapshot());
+      const recovery = reason === "hidden" ? 1 : 0; // Only the new visible read suppressed a focus.
+      expect(await snapshots() === before + 2 + recovery && await page.locator("#btn-stop-turn").isHidden()
+        && !await page.locator('[data-approval-id="ask-now"]').count(), `${reason}: a failed new read must not revive the old turn`);
+    });
+  }
+
+  for (const fail of [true, false]) {
+    const name = `focus before paint after the first snapshot ${fail ? "fails" : "finishes"}`;
+    await windowReturn(name, async () => {
+      const before = await snapshots();
+      await page.evaluate((fail) => {
+        window.__TEST_STATE__.failSnapshot = fail;
+        window.__TEST_STATE__.activeTurnsSnapshot = { streams: [], pending_approvals: [] };
+      }, fail);
+      await events("hidden", "visible");
+      await page.evaluate((snap) => { Object.assign(window.__TEST_STATE__, { activeTurnsSnapshot: snap, failSnapshot: false }); }, pending);
+      await events("focus");
+      expect(await snapshots() === before + 2 && await working(), `${name}: read again and restore the current turn`);
+    });
+  }
+}
+
 async function checkRoomActivity(page, baseUrl) {
   const frames = () => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   const snapshot = async (snap, hold = false) => {
@@ -9202,10 +9456,14 @@ async function main() {
             return allNotes.filter((n) => !q || n.slug.toLowerCase().includes(q) || n.title.toLowerCase().includes(q) || n.snippet.toLowerCase().includes(q)).slice(0, args.limit ?? 8);
           }
           case "bots_active_turns_snapshot": {
+            if (state.failSnapshot) throw new Error("snapshot failed");
             const snap = state.activeTurnsSnapshot ? structuredClone(state.activeTurnsSnapshot) : null;
             if (!state.holdSnapshot) return snap;
             state.holdSnapshot = false;
-            return new Promise((resolve) => { state.releaseSnapshot = () => resolve(snap); });
+            return new Promise((resolve, reject) => {
+              state.releaseSnapshot = () => resolve(snap);
+              state.rejectSnapshot = () => reject(new Error("snapshot failed"));
+            });
           }
           case "open_ide_accounts_settings":
           case "focus_ide_window":
@@ -10755,6 +11013,7 @@ async function main() {
   await checkBotsV3Phase1(page, baseUrl);
   await checkBotsV3Phase2(page, baseUrl);
   await checkBots210Fixes(page, baseUrl);
+  await checkRoomReturns(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();

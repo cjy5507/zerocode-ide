@@ -307,7 +307,397 @@ export async function exerciseFollowIntoAFreshCheckout() {
   return seen;
 }
 
+// The row's click is not awaitable. Keep its actual promise so the last
+// observation includes every follow hop, not just the first paint of C.
+async function testLatestPanePick(browser, origin, ok) {
+  for (const [hold, pick, sequence, expected, directory, pin = ""] of [
+    ["files", "workspace C", "bc", 9430, "c"],
+    ["files", "refused C", "bc", 9420, "b"],
+    ["files", "refused C", "bc", 9420, "b", "sub"],
+    ["back files", "workspace C", "bac", 9430, "c"],
+    ["back write", "workspace C", "bac", 9430, "c"],
+    ["crossed reads", "workspace C", "bc", 9430, "c"],
+    ["status", "workspace C", "bc", 9430, "c"],
+    ["status failure", "workspace C", "bc", 9430, "c"],
+    ["apply", "workspace C", "bc", 9430, "c"],
+    ["apply", "workspace D", "bd", 9431, "d"],
+    ["apply", "previous tab", "ba", 9410, "a"],
+    ["apply", "same workspace", "b", 9422, "b"],
+    ["failure", "same workspace", "b", 9410, "a"],
+    ["failure", "text field", "b", 9410, "a"],
+    ["both fail", "workspace C", "bc", 9410, "a"],
+    ["newest failure", "workspace C", "bc", 9420, "b"],
+    ["success", "workspace C", "bc", 9430, "c"],
+    ["failure", "workspace C", "bc", 9430, "c"],
+    ["layouts", "workspace C", "bc", 9430, "c"],
+    ["layouts", "tab", "b", 9422, "b"],
+    ["files", "same workspace", "b", 9422, "b"],
+    ["files", "tab", "b", 9422, "b"],
+    ["files", "leaf", "b", 9421, "b"],
+  ]) {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    try {
+      const refused = pick === "refused C";
+      const back = hold.startsWith("back ");
+      await page.evaluate(async ({ hold, refused, pin, back }) => {
+        const A = activeWorktreePath;
+        const B = `${A}/wt-b`;
+        if (pin) heldTreeRoots()[B] = pin;
+        const C = `${A}/wt-c`;
+        const D = `${A}/wt-d`;
+        const test = window.__PICK__ = { backend: A, calls: [], keys: [], clicks: [], reads: 0 };
+        const name = (path) => path === A ? "a" : path.slice(-1);
+        test.history = () => ({
+          visits: navHistory.map(name).join(""), at: navHistoryAt, current: navHistory[navHistoryAt],
+          path: activeWorktreePath, shown: currentTab()?.worktree, backend: test.backend, calls: test.calls.join(""),
+          back: !el("nav-back").disabled, forward: !el("nav-forward").disabled,
+        });
+        const answer = window.__ANSWER__;
+        answer.project_catalog = () => [{ name: "pick", path: A, worktrees: [A, B, C, D].map((path) => ({
+          path, branch: name(path), active: test.backend === path, is_main: path === A,
+        })) }];
+        setEveryProjectClosed(false);
+        await refreshWorktrees();
+        el("branch").textContent = "a";
+        for (const [term, worktree] of [[9410, A], [9420, B], [9422, B], [9430, C], [9431, D]]) {
+          mountTermTab(term, { worktree, agent: "zo" }, { placement: "tab", focus: false });
+          paneAgents.set(term, "zo");
+        }
+        tileTermPane(tabOfTerm(9420), 9421, {}, "right", false);
+        paintWorktreeAgents();
+        setActiveTab(tabOfTerm(9410).id);
+        // A clean document selects a fallback tab on the way out.
+        if (hold === "success") {
+          answer.read_text_file = () => ({ text: "read me", version: 1 });
+          await openPath(`${A}/README.md`);
+        }
+        const focus = window.focusAgentPane;
+        window.focusAgentPane = (...args) => {
+          const clicked = focus(...args);
+          test.clicks.push(clicked);
+          return clicked;
+        };
+        const walk = window.walkNavHistory;
+        window.walkNavHistory = (step) => test.walk = walk(step);
+        const delay = () => new Promise((resolve) => { test.release = resolve; });
+        answer.set_active_worktree = async ({ path }) => {
+          test.calls.push(name(path));
+          if (path === A && hold === "back write" && !test.release) await delay();
+          if (path === B && ["apply", "failure", "both fail", "newest failure"].includes(hold) && !test.release) await delay();
+          if (path === B && (hold === "failure" || hold === "both fail")) throw new Error("B unavailable");
+          if (path === C && refused) await new Promise((resolve) => { test.refuse = resolve; });
+          // A second write cannot be counted on to repair a late mutation.
+          if (path === C && (refused || hold === "newest failure" || hold === "both fail" || test.calls.length > (back ? 3 : 2))) {
+            throw new Error("C unavailable");
+          }
+          test.backend = path;
+          if (path === B && hold === "success" && !test.release) await delay();
+          return name(path);
+        };
+        answer.list_dir = async ({ path }) => {
+          const root = test.backend;
+          if (path && refused) test.pinRead = true;
+          if (root === A && hold === "back files" && test.calls.length && !test.release) await delay();
+          if (root === B && hold === "files" && !test.release) await delay();
+          if (hold === "crossed reads" && root === B) await delay();
+          test.directory = root;
+          return [{ name: `${path || name(root)}.md`, is_dir: false }];
+        };
+        answer.pane_layouts = async ({ worktree }) => {
+          if (worktree === B) test.reads++;
+          if (worktree === B && hold === "layouts" && !test.release) await delay();
+          return [];
+        };
+        answer.scm_status = async () => {
+          const root = test.backend;
+          if (hold === "crossed reads" && root !== A) {
+            await new Promise((resolve) => { test[`status${name(root)}`] = resolve; });
+          }
+          if (root === B && hold.startsWith("status") && !test.release) {
+            await delay();
+            if (hold === "status failure") throw new Error("Old status unavailable");
+          }
+          return { changed: [{ path: `root-${name(root)}.txt`, code: " M" }], ignored: [] };
+        };
+        answer.term_key = ({ term, press }) => test.keys.push([term, press.key]);
+        await reloadFileSurfaces();
+      }, { hold, refused, pin, back });
+      const checkHistory = async (label, visits, at, calls) => {
+        const state = await page.evaluate(() => window.__PICK__.history());
+        ok(label, state.visits === visits && state.at === at && state.calls === calls &&
+          state.current === state.path && state.shown === state.path && state.backend === state.path &&
+          state.back === (at > 0) && state.forward === (at + 1 < visits.length) && faults.length === 0,
+          JSON.stringify({ ...state, faults }));
+      };
+      const row = (term) => `button.wt-agent[data-term="${term}"]`;
+      if (hold === "success") {
+        await page.evaluate(() => { currentTab().draft = "keep this draft"; });
+        await page.click(row(9420));
+        await page.click("#save-cancel");
+        const kept = await page.evaluate(async () => {
+          const test = window.__PICK__;
+          await test.clicks.shift();
+          const tab = currentTab();
+          const safe = tab.draft === "keep this draft" && !test.calls.length && activeWorktreePath === test.backend;
+          tab.draft = tab.text;
+          return safe;
+        });
+        ok("canceling the unsaved document prompt keeps the draft and makes no workspace request", kept);
+      }
+      await page.click(row(9420));
+      if (back) {
+        await page.evaluate(() => window.__PICK__.clicks[0]);
+        await page.click("#nav-back");
+      }
+      await page.waitForFunction(() => !!window.__PICK__.release);
+      if (back) await checkHistory(`Back moves the cursor only when A appears (${hold})`, "ab", hold === "back files" ? 0 : 1, "ba");
+      const writing = !["files", "back files", "layouts", "crossed reads"].includes(hold) && !hold.startsWith("status");
+      if (pick === "tab" || pick === "previous tab") await page.click(`.tab[data-tab="term:${expected}"]`);
+      else if (pick === "leaf") await page.click('.pane-slot[data-term="9421"]');
+      else if (pick === "same workspace" || pick === "text field") {
+        await page.click(row(9422));
+        if (pick === "text field") await page.evaluate(() => {
+          const field = document.createElement("input");
+          field.id = "next-field";
+          document.body.append(field);
+          field.focus();
+        });
+      } else {
+        await page.click(row(9430));
+        if (pick === "workspace D") await page.click(row(9431));
+      }
+      if (hold === "crossed reads") {
+        // C's files arrive first, B's files second. C must not consume that
+        // second listing when its status beats B's own status to the screen.
+        await page.waitForFunction(() => {
+          const test = window.__PICK__;
+          return test.statusb && test.statusc && test.directory === test.backend;
+        });
+        await page.evaluate(() => window.__PICK__.release());
+        await page.waitForFunction(() => window.__PICK__.directory.endsWith("wt-b"));
+        await page.evaluate(() => {
+          const test = window.__PICK__;
+          test.release = test.statusb;
+          test.statusc();
+        });
+      }
+      if (refused) await page.waitForFunction(() => !!window.__PICK__.refuse);
+      const before = await page.evaluate(async (writing) => {
+        const test = window.__PICK__;
+        if (test.refuse) {
+          // Finish B's listing and its click while C's write is still pending.
+          test.release();
+          await test.clicks[0];
+        } else if (!writing) await test.clicks[1];
+        const target = keyboardTarget()?.term;
+        const pending = {
+          target, path: activeWorktreePath, writes: test.calls.length, inert: el("activity-files").inert, pinRead: test.pinRead,
+          previous: tabOfTerm(9410).worktree, recent: navHistory[navHistoryAt],
+          marked: document.querySelector(".wt-row.is-active[data-worktree-path]")?.dataset.worktreePath,
+        };
+        (test.refuse ?? test.release)();
+        return pending;
+      }, writing);
+      await page.evaluate(async () => {
+        await Promise.all(window.__PICK__.clicks);
+        await window.__PICK__.walk;
+        await window.__PAINTED__();
+        await invoke("list_dir", { path: "" });
+      });
+      if (pick === "text field") {
+        const kept = await page.evaluate(() => document.activeElement === el("next-field"));
+        ok("a refused workspace switch leaves a later text field in focus", kept);
+        await page.click('.pane-slot[data-term="9410"]');
+      }
+      await page.keyboard.press("ArrowDown");
+      const seen = await page.evaluate((term) => {
+        const { calls, backend, directory, keys } = window.__PICK__;
+        const tab = tabOfTerm(term);
+        const slot = paneHosts.get(tab.id)?.querySelector(`.pane-slot.is-active[data-term="${term}"]`);
+        return {
+          calls: calls.join(""), backend, directory, keys,
+          path: activeWorktreePath, branch: el("branch").textContent,
+          files: fileTree.querySelector(".tree-name")?.textContent, pin: treePinnedRoot(), inert: el("activity-files").inert,
+          status: scmStatusOf, changed: scmEntries.map((entry) => entry.path),
+          expectedPath: tab.worktree, target: keyboardTarget()?.term, recent: navHistory[navHistoryAt],
+          shown: activeTabId === tab.id && readingTerms().has(term) && slot?.getBoundingClientRect().width > 0,
+        };
+      }, expected);
+      const other = pick === "workspace C";
+      const mark = sequence.endsWith("a") ? before.previous : `${before.previous}/wt-${sequence.at(-1)}`;
+      const pending = writing ? before.marked === mark && before.inert && before.writes === (back ? 2 : 1) &&
+        before.path === (back ? `${before.previous}/wt-b` : before.previous) && before.target === (back ? 9420 : 9410)
+        : before.target === expected && (!refused || (before.inert && before.marked === mark && !before.pinRead &&
+          before.recent === before.path));
+      const name = refused ? `if C fails after B's listing finishes, B keeps its ${pin ? "pinned folder" : "root files"} and next key`
+        : hold === "newest failure" ? "if C fails after B commits, the files and next key both use B"
+        : `a later ${pick} pick keeps the files and next key after B's delayed ${hold}`;
+      ok(name,
+        pending && !seen.inert && seen.pin === pin && seen.files === `${pin || directory}.md` &&
+        seen.status === seen.path && seen.changed.join() === `root-${directory}.txt` &&
+        seen.shown && seen.target === expected && seen.keys.length === 1 &&
+        seen.keys[0][0] === expected && seen.keys[0][1] === "ArrowDown" && seen.path === seen.expectedPath &&
+        seen.backend === seen.path && seen.directory === seen.path && seen.calls === sequence &&
+        seen.branch === directory && seen.recent === seen.path && faults.length === 0,
+        JSON.stringify({ before, ...seen, faults }));
+      if (back || refused) {
+        // Picking C drops B from forward history only if Back actually showed A.
+        const visits = refused ? "ab" : writing ? "abc" : "ac";
+        const reason = refused ? `C refused after B's ${pin ? "pinned" : "root"} listing` : `C picked during ${hold}`;
+        await checkHistory(`${reason}: only displayed workspaces appear in history`, visits, visits.length - 1, sequence);
+        if (await page.isEnabled("#nav-back")) {
+          await page.click("#nav-back");
+          await page.evaluate(() => window.__PICK__.walk);
+          const calls = sequence + visits.at(-2);
+          await checkHistory(`${reason}: one Back click returns to the previous workspace`, visits, visits.length - 2, calls);
+          if (refused && await page.isEnabled("#nav-forward")) {
+            await page.click("#nav-forward");
+            await page.evaluate(() => window.__PICK__.walk);
+            await checkHistory(`${reason}: one Forward click returns to B without a duplicate`, visits, 1, `${calls}b`);
+          }
+        }
+      } else if (writing) {
+        const visits = directory === "a" ? "a" : `a${directory}`;
+        await checkHistory(`${pick} after B's ${hold} skips undisplayed writes`, visits, visits.length - 1, sequence);
+      }
+      if (hold === "layouts" && other) {
+        await page.click(row(9420));
+        const retried = await page.evaluate(async () => {
+          const test = window.__PICK__;
+          await test.clicks.at(-1);
+          return test.reads === 2 && keyboardTarget()?.term === 9420 && readingTerms().has(9420);
+        });
+        ok("an interrupted first visit reads the layouts again on a deliberate return", retried);
+      }
+    } finally { await page.close(); }
+  }
+}
+
+// A chord while the old pane is still drawn must not pick that pane in
+// place of the workspace whose directory the backend is about to change.
+async function testPaneCommandDuringSwitch(browser, origin, ok) {
+  for (const [key, outcome, root, source, expected] of [
+    ["d", "accepted", "b", 9420, 9440],
+    ["d", "refused", "a", 9410, 9440],
+    ["d", "picked C", "c", 9430, 9430],
+    ["d", "another B tab", "b", 9422, 9422],
+    ["d", "source exited, refused", "a", 9410, 9411],
+    ["]", "accepted", "b", 9420, 9421],
+    ["]", "refused", "a", 9410, 9411],
+    ["]", "picked C", "c", 9430, 9430],
+    ["[", "accepted", "b", 9420, 9422],
+  ]) {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    try {
+      const mod = await page.evaluate(async ({ key, outcome }) => {
+        const A = activeWorktreePath, B = `${A}/wt-b`, C = `${A}/wt-c`;
+        const name = (path) => path === A ? "a" : path.slice(-1);
+        const test = window.__SWITCH__ = { backend: A, opens: [], keys: [], clicks: [] };
+        const answer = window.__ANSWER__;
+        answer.project_catalog = () => [{ name: "switch", path: A, worktrees: [A, B, C].map((path) => ({
+          path, branch: name(path), active: test.backend === path, is_main: path === A,
+        })) }];
+        answer.list_dir = async () => {
+          if (test.backend === B && outcome === "accepted" && !test.files) {
+            await new Promise((resolve) => { test.files = resolve; });
+          }
+          return [{ name: `${name(test.backend)}.md`, is_dir: false }];
+        };
+        answer.pane_layouts = () => [];
+        setEveryProjectClosed(false);
+        await refreshWorktrees();
+        await reloadFileSurfaces();
+        el("branch").textContent = "a";
+        for (const [term, worktree] of [[9410, A], [9420, B], [9430, C]]) {
+          mountTermTab(term, { worktree, agent: "zo" }, { placement: "tab", focus: false });
+          paneAgents.set(term, "zo");
+          if (key !== "d" || (worktree === B && outcome === "accepted") || (worktree === A && outcome === "source exited, refused")) {
+            tileTermPane(tabOfTerm(term), term + 1, {}, "right", false);
+            if (key === "[") tileTermPane(tabOfTerm(term), term + 2, {}, "right", false, term + 1);
+            else togglePaneExpanded(tabOfTerm(term), term);
+          }
+        }
+        if (outcome === "another B tab") {
+          mountTermTab(9422, { worktree: B, agent: "zo" }, { placement: "tab", focus: false });
+          paneAgents.set(9422, "zo");
+        }
+        paintWorktreeAgents();
+        setActiveTab(tabOfTerm(9410).id);
+        const focus = window.focusAgentPane;
+        window.focusAgentPane = (...args) => {
+          const click = focus(...args);
+          test.clicks.push(click);
+          return click;
+        };
+        answer.set_active_worktree = async ({ path }) => {
+          if (path === B) {
+            await new Promise((resolve) => { test.release = resolve; });
+            if (outcome.endsWith("refused")) throw new Error("B unavailable");
+          }
+          test.backend = path;
+          return name(path);
+        };
+        answer.open_term_tab = ({ plain }) => {
+          test.opens.push({ root: test.backend, plain });
+          return 9440;
+        };
+        answer.term_key = ({ term, press }) => test.keys.push([term, press.key]);
+        return usesCommandModifier ? "Meta" : "Control";
+      }, { key, outcome });
+      await page.click('button.wt-agent[data-term="9420"]');
+      await page.waitForFunction(() => !!window.__SWITCH__.release);
+      await page.evaluate(() => keySink.focus());
+      await page.keyboard.press(`${mod}+${key}`);
+      await page.keyboard.press("ArrowUp");
+      const before = await page.evaluate(() => {
+        const { keys, opens } = window.__SWITCH__;
+        return { target: keyboardTarget()?.term, opened: opens.length, keys: keys.splice(0) };
+      });
+      if (outcome === "picked C") await page.click('button.wt-agent[data-term="9430"]');
+      if (outcome === "another B tab") await page.click('button.wt-agent[data-term="9422"]');
+      if (outcome === "source exited, refused") await page.evaluate(() => dropClosedTermLeaf(9410, "exit"));
+      await page.evaluate(() => window.__SWITCH__.release());
+      // The terminal command need not wait for the file listing, and the
+      // later reply to the row click must not move the keyboard back.
+      if (outcome === "accepted") {
+        await page.waitForFunction(() => !!window.__SWITCH__.files);
+        await page.evaluate(() => window.__PAINTED__());
+        before.filesPending = await page.evaluate(() => keyboardTarget()?.term);
+        await page.evaluate(() => window.__SWITCH__.files());
+      }
+      await page.evaluate(async () => {
+        await Promise.all(window.__SWITCH__.clicks);
+        await window.__PAINTED__();
+      });
+      await page.keyboard.press("ArrowDown");
+      const seen = await page.evaluate(() => {
+        const { backend, opens, keys } = window.__SWITCH__;
+        const tab = currentTab();
+        const target = keyboardTarget()?.term;
+        const slot = paneHosts.get(tab?.id)?.querySelector(`.pane-slot.is-active[data-term="${target}"]`);
+        return {
+          backend, opens, keys, target, tab: tab?.id, worktree: tab?.worktree, root: activeWorktreePath,
+          sidebar: document.querySelector(".wt-row.is-active[data-worktree-path]")?.dataset.worktreePath,
+          branch: el("branch").textContent, files: fileTree.querySelector(".tree-name")?.textContent,
+          visible: [...readingTerms()], shown: slot?.getBoundingClientRect().width > 0,
+        };
+      });
+      const split = expected === 9440;
+      ok(`${mod}+${key} during B's write (${outcome}) keeps the shell, files and next key in ${root.toUpperCase()}`,
+        before.target === 9410 && !before.opened && before.keys.length === 1 && before.keys[0][0] === 9410 &&
+        (outcome !== "accepted" || before.filesPending === expected) && seen.backend === seen.root && seen.sidebar === seen.root &&
+        seen.branch === root && seen.files === `${root}.md` && seen.worktree === seen.root && seen.tab === `term:${source}` &&
+        seen.shown && seen.visible.includes(expected) && seen.target === expected &&
+        seen.keys.length === 1 && seen.keys[0][0] === expected && seen.keys[0][1] === "ArrowDown" &&
+        (split ? seen.opens.length === 1 && seen.opens[0].root === seen.root && seen.opens[0].plain : !seen.opens.length) && !faults.length,
+        JSON.stringify({ before, ...seen, faults }));
+    } finally { await page.close(); }
+  }
+}
+
 export async function testPaneFollowsCwd(browser, origin, ok) {
+  await testPaneCommandDuringSwitch(browser, origin, ok);
+  await testLatestPanePick(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
     const seen = await page.evaluate(exercisePaneFollow);

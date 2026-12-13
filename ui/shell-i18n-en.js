@@ -3246,7 +3246,7 @@ registerI18nCatalog("en", {
     "exit.waited": "{{minutes}} min so far",
     "exit.overdue": "Waited {{minutes}} min and commands are still running.",
     "exit.closeTitle": "Closing now cuts work in progress",
-    "exit.closeNote": "“Quit when done” quits at the first moment no command runs under any worker and no conversation is mid-turn · waits {{minutes}} min at most · quits now if unanswered for {{seconds}} s",
+    "exit.closeNote": "“Quit when done” waits until all workers and conversations are idle and no commands are running. If work remains after {{minutes}} minutes, we’ll ask again.",
     "exit.whenIdleClose": "Quit when done",
     "exit.nowClose": "Quit now",
     "exit.waitingClose": "Quitting when done · {{state}}",

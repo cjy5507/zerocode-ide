@@ -106,7 +106,137 @@ function standReopen(page) {
   }, CATALOG);
 }
 
+// A restored gallery can be behind the selected file or terminal, or visible
+// beside the file. The old catalog can answer on either side of first showing.
+async function testRestoredArtifacts(browser, origin, ok) {
+  for (const mode of [
+    "plain", "cached-plain", "pick", "cached-pick", "pending-before-pick", "pending-after-pick", "pending-plain",
+    "document-first", "artifacts-first", "cached-document-first", "cached-artifacts-first", "beside", "cached-beside",
+  ]) {
+    const { page, faults } = await openWindowTestPage(browser, origin, { context: { viewport: REAL_WINDOW } });
+    const pick = mode.endsWith("pick");
+    const pending = mode.startsWith("pending");
+    const cached = mode.startsWith("cached");
+    const sameGroup = mode.endsWith("-first");
+    const beside = mode.endsWith("beside");
+    try {
+      await page.evaluate(({ mode, pick, pending, cached, sameGroup, beside }) => {
+        const A = activeWorktreePath;
+        const B = `${A}/restore-artifacts`;
+        const test = window.__ART_RESTORE__ = { B, requests: [], keys: [], picks: [] };
+        const answer = window.__ANSWER__;
+        const file = { kind: "file", path: `${B}/note.txt`, draft: "unsaved" };
+        editingPrefs.editor_auto_save = false;
+        keybindingOverrides = {};
+        rebuildBound();
+        answer.project_catalog = () => [{ name: "visit", path: A, worktrees: [A, B].map((path) => ({
+          path, branch: path === A ? "a" : "b", active: path === activeWorktreePath, is_main: path === A,
+        })) }];
+        answer.set_active_worktree = ({ path }) => path === A ? "a" : "b";
+        answer.pane_layouts = () => [];
+        answer.save_pane_layouts = ({ layouts }) => layouts.map((tab, i) => tab.id ?? i + 1);
+        answer.open_term_tab = () => 9759;
+        answer.term_key = ({ term, press }) => test.keys.push([term, press.key]);
+        answer.read_text_file = () => ({ text: "disk", version: 1 });
+        answer.stage_layouts = async ({ worktree }) => {
+          if (worktree !== B) return null;
+          if (pick) await new Promise((done) => { test.releaseStage = done; });
+          const activate = setActiveTab;
+          setActiveTab = (id) => { test.picks.push(id); activate(id); };
+          const gallery = { kind: "artifacts" };
+          if (sameGroup) {
+            const tabs = mode.endsWith("document-first") ? [file, gallery] : [gallery, file];
+            return { root: { type: "leaf" }, groups: [{ tabs, active: tabs.indexOf(file) }], focused: 0 };
+          }
+          return {
+            root: { type: "split", direction: "horizontal", first: { type: "leaf" }, second: { type: "leaf" } },
+            groups: [{ tabs: [gallery], active: 0 }, { tabs: [file], active: 0 }], focused: beside ? 1 : 0,
+          };
+        };
+        answer.artifacts_list = async () => {
+          const id = activeWorktreePath === A ? "old" : test.clicked ? "clicked" : "new";
+          test.requests.push(id);
+          if (id === "old" && pending) await new Promise((done) => { test.releaseList = done; });
+          const [row] = __buildArtifacts__({ count: 1 });
+          return { rows: [{ ...row, id, title: id }], total: 1, truncated: false };
+        };
+        dropTab("artifacts");
+        artifactTabPicked = true;
+        Object.assign(artifactFilter, { tab: "reports", project: ARTIFACT_ALL_PROJECTS });
+        if (cached || pending) openArtifacts({ fresh: true });
+      }, { mode, pick, pending, cached, sameGroup, beside });
+      if (cached) await page.locator('.artifact-card[data-id="old"]').waitFor({ state: "visible" });
+      if (pending) await page.waitForFunction(() => !!__ART_RESTORE__.releaseList);
+      await page.evaluate(() => {
+        dropTab("artifacts");
+        __ART_RESTORE__.visit = activateWorktree(__ART_RESTORE__.B, { firstTerminal: false });
+      });
+      if (pick) {
+        await page.waitForFunction(() => !!__ART_RESTORE__.releaseStage);
+        await page.evaluate(async () => {
+          const test = __ART_RESTORE__;
+          await openTermTab({ door: "terminal" });
+          test.kept = activeTabId;
+          test.releaseStage();
+        });
+      }
+      await page.evaluate(() => __ART_RESTORE__.visit);
+      if (mode === "pending-before-pick") {
+        await page.evaluate(() => __ART_RESTORE__.releaseList());
+        await page.waitForFunction(() => !artifactAsking);
+      }
+      if (pick) {
+        await page.evaluate(() => __PAINTED__());
+        await page.keyboard.press("ArrowDown");
+        const before = await page.evaluate(() => {
+          const { requests, keys, picks, kept } = __ART_RESTORE__;
+          return { requests, keys, picks, hidden: !artifactsView(), held: activeTabId === kept &&
+            keyboardTarget()?.term === 9759 && document.activeElement === keySink && focusedPane === stageGroups()[0] };
+        });
+        ok(`${mode}: the restored gallery waits for a click and leaves the terminal the actual key`,
+          before.held && !before.picks.length && before.hidden && !before.requests.includes("new") &&
+          before.keys.length === 1 && before.keys[0][0] === 9759 && before.keys[0][1] === "ArrowDown", JSON.stringify(before));
+      }
+      if (sameGroup) {
+        const before = await page.evaluate(async () => {
+          await __PAINTED__();
+          const { B, requests, picks } = __ART_RESTORE__;
+          const file = currentTab();
+          return { requests, picks, hidden: !artifactsView(), order: paneTabs(focusedPane).map((tab) => tab.kind),
+            selected: file?.path === `${B}/note.txt` && file.draft === "unsaved" && isDirty(file) };
+        });
+        const order = mode.endsWith("document-first") ? "file,artifacts" : "artifacts,file";
+        ok(`${mode}: the file stays selected in saved order without opening or reading the hidden gallery`,
+          before.selected && before.hidden && before.order.join() === order && !before.picks.includes("artifacts") &&
+          before.requests.join() === (cached ? "old" : ""), JSON.stringify(before));
+        await page.evaluate(() => { __ART_RESTORE__.clicked = true; });
+      }
+      if (pick || sameGroup) await page.locator('.tab[data-tab="artifacts"]').click();
+      if (pending && mode !== "pending-before-pick") await page.evaluate(() => __ART_RESTORE__.releaseList());
+      await page.waitForFunction(() => !artifactAsking && !artifactAskAgain);
+      const shown = await page.evaluate(async ({ sameGroup, beside }) => {
+        await __PAINTED__();
+        const { B, requests } = __ART_RESTORE__;
+        const groups = stageGroups();
+        const gallery = tabs.filter((tab) => tab.kind === "artifacts");
+        const file = tabs.find((tab) => tab.path === `${B}/note.txt`);
+        const cards = [...document.querySelectorAll(".artifact-card[data-id]")]
+          .filter((card) => card.getClientRects().length && !card.closest("[hidden]"))
+          .map((card) => card.dataset.id);
+        return { requests, cards, error: artifactError, restored: groups.length === (sameGroup ? 1 : 2) && gallery.length === 1 &&
+          (beside ? file : gallery[0]) === currentTab() && gallery[0].worktree === B && gallery[0].pane === groups[0] &&
+          file?.pane === groups.at(-1) && file.draft === "unsaved" && isDirty(file) };
+      }, { sameGroup, beside });
+      const expected = sameGroup ? "clicked" : "new";
+      ok(`${mode}: the first showing reads one fresh list and keeps the selection, groups and draft`,
+        shown.restored && shown.requests.join() === (cached || pending ? `old,${expected}` : expected) && shown.cards.join() === expected &&
+        !shown.error && !faults.length, JSON.stringify({ shown, faults }));
+    } finally { await page.close(); }
+  }
+}
+
 export async function testArtifactReopen(browser, origin, ok) {
+  await testRestoredArtifacts(browser, origin, ok);
   const { page, faults } = await openWindowTestPage(browser, origin, { before: recordBootPhases });
   try {
     await page.setViewportSize(REAL_WINDOW);

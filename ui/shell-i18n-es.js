@@ -3246,7 +3246,7 @@ registerI18nCatalog("es", {
     "exit.waited": "{{minutes}} min de espera",
     "exit.overdue": "Se esperaron {{minutes}} min y aún hay comandos en ejecución.",
     "exit.closeTitle": "Cerrar ahora corta el trabajo en curso",
-    "exit.closeNote": "«Salir al terminar» sale en el primer momento en que ningún comando corre bajo un worker y ninguna conversación está a mitad de turno · espera {{minutes}} min como máximo · sale ya si no hay respuesta en {{seconds}} s",
+    "exit.closeNote": "«Salir al terminar» espera a que todos los workers y las conversaciones estén en reposo y no haya comandos en ejecución. Si aún queda trabajo después de {{minutes}} minutos, volveremos a preguntar.",
     "exit.whenIdleClose": "Salir al terminar",
     "exit.nowClose": "Salir ahora",
     "exit.waitingClose": "Se saldrá al terminar · {{state}}",

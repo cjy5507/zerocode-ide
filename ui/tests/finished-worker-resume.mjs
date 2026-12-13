@@ -26,6 +26,7 @@ import { openWindowTestPage } from "./window-boot.mjs";
 /* The workspace the harness boots in front (`project_root`), and four more. */
 const FRONT = "/tmp/zerocode-window-test";
 const BEHIND = "/tmp/finished-resume/behind";
+const RESEATED = "/tmp/finished-resume/reseated";
 const VISITED = "/tmp/finished-resume/visited";
 const FINISHED = "/tmp/finished-resume/finished";
 const EMPTIED = "/tmp/finished-resume/emptied";
@@ -38,6 +39,11 @@ const IDS = {
   refused: session(4),
   finished: session(5),
   reopened: session(6),
+  second: session(7),
+  reseated: session(8),
+  sleeping: session(9),
+  finishedSplit: "session-1790000000011-0",
+  leased: "session-1790000000012-0",
 };
 
 /* The backend the page stands on: the pane file as a map, every resume and
@@ -45,14 +51,25 @@ const IDS = {
  * now answers it, one wake that refuses (and whose fallback shell fails once,
  * so its tab stays asleep for a person to pick), and the boot's put-back
  * behind the front naming one workspace. */
-function standBackend({ panes, ids, standing }) {
-  window.__FINISHED__ = { resumes: [], shells: [], saves: [], lastAgentAsks: 0, launches: 0 };
+function standBackend({ panes, ids, standing, reseated }) {
+  window.__FINISHED__ = { resumes: [], leaders: [], shells: [], saves: [], lastAgentAsks: 0, launches: 0 };
   let nextTerm = 9100;
   let refuseOnce = true;
-  window.__ANSWER__.pane_layouts = ({ worktree }) => JSON.parse(JSON.stringify(panes[worktree] ?? []));
+  window.__ANSWER__.pane_layouts = ({ worktree }) => {
+    if (worktree === reseated) window.__FINISHED__.readReseated = true;
+    return JSON.parse(JSON.stringify(panes[worktree] ?? []));
+  };
   window.__ANSWER__.save_pane_layouts = ({ worktree, layouts }) => {
-    window.__FINISHED__.saves.push({ worktree, layouts: JSON.parse(JSON.stringify(layouts)) });
+    panes[worktree] = JSON.parse(JSON.stringify(layouts));
+    window.__FINISHED__.saves.push({ worktree, layouts: panes[worktree] });
     return layouts.map((tab, at) => tab.id ?? 100 + at);
+  };
+  window.__ANSWER__.restore_orchestration_workers = ({ leader }) => {
+    const id = paneSessions.get(leader)?.session?.id;
+    if (id) window.__FINISHED__.leaders.push(id);
+    // The first coordinator gets its worker back before the boot reads the
+    // other workspace. That worker does not own the workspace's stored tabs.
+    if (id === ids.front) seatLedgerManagedTerm(9981, reseated, "codex");
   };
   window.__ANSWER__.standing_pane_worktrees = () => standing;
   window.__ANSWER__.stage_layouts = () => null;
@@ -66,9 +83,12 @@ function standBackend({ panes, ids, standing }) {
     window.__FINISHED__.resumes.push({ id: args.session.id, road: args.road ?? null, worktree: args.worktree ?? null });
     if (args.session.id === ids.refused && refuseOnce) throw new Error("the vendor dropped the session");
     if (args.session.id === ids.finished) return { term: (nextTerm += 1), standing: false, finished: "w-57717" };
+    if (args.session.id === ids.finishedSplit) return { term: 0, standing: false, finished: "w-57718" };
+    if (args.session.id === ids.leased) return { term: 0, standing: true, wire: 41 };
     return { term: (nextTerm += 1), standing: false };
   };
   window.__ANSWER__.open_term_tab = (args) => {
+    if (args.restore?.id === 6) throw new Error("the fallback shell also failed");
     if (refuseOnce && typeof args?.notice === "string" && args.notice.includes("이어서 열지 못했습니다")) {
       refuseOnce = false;
       throw new Error("no shell this once");
@@ -92,8 +112,20 @@ const record = (id, agent, conversation, extra = {}) => ({
 
 export async function testFinishedWorkerResume(browser, origin, ok) {
   const panes = {
-    [FRONT]: [record(1, "claude", IDS.front, { focused: true })],
-    [BEHIND]: [record(1, "codex", IDS.behind, { focused: true, awake: true })],
+    [FRONT]: [record(1, "claude", IDS.front, { focused: true, awake: true }), record(3, "zo", IDS.second, { awake: true })],
+    [BEHIND]: [
+      record(1, "codex", IDS.behind, { awake: true }),
+      record(4, "zo", IDS.sleeping, { focused: true }),
+      {
+        id: 6, awake: true, root: { type: "split", direction: "vertical", first: { type: "leaf" }, second: { type: "leaf" } },
+        agents: {
+          0: { agent: "zo", key: "session_id", id: IDS.finishedSplit },
+          1: { agent: "zo", key: "session_id", id: IDS.leased },
+        },
+        running: { 0: "zo", 1: "zo" },
+      },
+    ],
+    [RESEATED]: [record(5, "claude", IDS.reseated, { focused: true, awake: true })],
     [VISITED]: [record(1, "claude", IDS.visited, { focused: true }), record(2, "claude", IDS.refused)],
     [FINISHED]: [record(1, "claude", IDS.finished, { focused: true })],
     [EMPTIED]: [],
@@ -104,18 +136,32 @@ export async function testFinishedWorkerResume(browser, origin, ok) {
         ({ source, args }) => {
           eval(`(${source})`)(args);
         },
-        { source: standBackend.toString(), args: { panes, ids: IDS, standing: [BEHIND] } },
+        { source: standBackend.toString(), args: { panes, ids: IDS, standing: [BEHIND, RESEATED], reseated: RESEATED } },
       ),
   });
   try {
     const seen = await page.page.evaluate(
-      async ({ FRONT, BEHIND, VISITED, FINISHED, EMPTIED, ids }) => {
+      async ({ FRONT, BEHIND, RESEATED, VISITED, FINISHED, EMPTIED, ids }) => {
         const settle = (ms = 60) => new Promise((done) => setTimeout(done, ms));
         const roadOf = (id) => window.__FINISHED__.resumes.filter((one) => one.id === id).map((one) => one.road);
         // The boot's own restores: the front, then the put-back behind it.
-        for (let tries = 0; tries < 200 && roadOf(ids.behind).length === 0; tries += 1) await settle(50);
+        for (let tries = 0; tries < 200 && !window.__FINISHED__.readReseated; tries += 1) await settle(50);
         await storedWakesSettled(FRONT);
         await storedWakesSettled(BEHIND);
+        await storedWakesSettled(RESEATED);
+        persistPaneLayouts(BEHIND);
+        await paneSaveSettled(BEHIND);
+        const behindSaved = window.__FINISHED__.saves.filter((one) => one.worktree === BEHIND).at(-1)?.layouts;
+        const boot = {
+          leaders: [...window.__FINISHED__.leaders].sort(),
+          front: currentTab()?.storedId,
+          behindFocus: behindSaved?.find((one) => one.focused)?.id,
+          refused: behindSaved?.find((one) => one.id === 6),
+          inactive: [roadOf(ids.finishedSplit), roadOf(ids.leased)],
+          second: roadOf(ids.second),
+          reseated: roadOf(ids.reseated),
+          sleeping: roadOf(ids.sleeping),
+        };
 
         // A first visit: the eye's tab wakes, the second's wake refuses and its
         // fallback shell fails, so that tab stays asleep on the strip — then
@@ -164,6 +210,7 @@ export async function testFinishedWorkerResume(browser, origin, ok) {
         await settle();
 
         return {
+          boot,
           front: roadOf(ids.front),
           behind: roadOf(ids.behind),
           visited: roadOf(ids.visited),
@@ -178,9 +225,26 @@ export async function testFinishedWorkerResume(browser, origin, ok) {
           reopened: roadOf(ids.reopened),
         };
       },
-      { FRONT, BEHIND, VISITED, FINISHED, EMPTIED, ids: IDS },
+      { FRONT, BEHIND, RESEATED, VISITED, FINISHED, EMPTIED, ids: IDS },
     );
     const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+    ok(
+      "boot restores every running coordinator exactly once even if a worker arrives before the workspace loads",
+      same(seen.boot.leaders, [IDS.front, IDS.second, IDS.behind, IDS.reseated].sort()) &&
+        same(seen.boot.second, ["restore-front"]) && same(seen.boot.reseated, ["restore-behind"]) && seen.boot.front === 1,
+      JSON.stringify(seen.boot),
+    );
+    ok(
+      "a save behind the front remembers the selected sleeping tab without resuming it",
+      seen.boot.behindFocus === 4 && seen.boot.sleeping.length === 0,
+      JSON.stringify(seen.boot),
+    );
+    ok(
+      "even a failed fallback cannot leave a finished worker or a session open on a wire eligible for retry",
+      same(seen.boot.inactive, [["restore-behind"], ["restore-behind"]]) && seen.boot.refused &&
+        !Object.keys(seen.boot.refused.agents ?? {}).length && !Object.keys(seen.boot.refused.running ?? {}).length,
+      JSON.stringify(seen.boot),
+    );
     ok(
       "every wake names its road to the backend: restore-front, restore-behind, visit, stage once a person picks the tab again, reopen for a pick by name",
       same(seen.front, ["restore-front"]) &&

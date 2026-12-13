@@ -248,6 +248,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     # above). Both classes are compiled into this binary through wry already.
     "NSApplication",
     "NSResponder",
+    # NSAlert's addButtonWithTitle also needs NSButton and NSControl.
+    "NSAlert",
+    "NSButton",
+    "NSControl",
     # The hang report's view census walks the main window's `NSView` tree and
     # counts its `NSTrackingArea`s (`view_census.rs`); all three classes are
     # already compiled into this binary through wry.
@@ -276,6 +280,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
+    "NSAppleEventManager",
+    "NSAppleEventDescriptor",
     # The `zerocode-pick` helper lifts its standing panel from a timer on the
     # modal run loop (`NSTimer` with a block, `NSRunLoop`, `NSDate` for the
     # interval); all three classes are compiled into this binary through wry.
@@ -334,6 +340,8 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The close confirmation uses Tauri's GTK3 window even when WebKit cannot answer.
+gtk = "0.18.2"
 # The helper's panel on Linux, through GTK — the backend the tauri dialog
 # plugin defaulted to here before the helper took the panel over.
 rfd = { version = "0.16", default-features = false, features = ["gtk3"] }

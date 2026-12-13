@@ -24,7 +24,9 @@
 //! rules live here, and what comes back out is already normalised.
 
 use crate::pane_layout::PaneNode;
+use crate::scm_runtime::history_hash;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -78,6 +80,46 @@ pub struct StageTab {
     /// carries one; on any other kind it is a hand edit and is shed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
+    #[serde(flatten)]
+    comparison: Comparison,
+}
+
+// A bad field must invalidate only this comparison, not the file of all
+// workspaces. Keep explicit null distinct from a missing legacy field.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+struct Comparison {
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    source: Option<Value>,
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    area: Option<Value>,
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    commit: Option<Value>,
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    subject: Option<Value>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+impl Comparison {
+    fn valid(&self) -> bool {
+        match (&self.source, &self.area, &self.commit, &self.subject) {
+            (None, None, None, None) => true, // Legacy: all worktree changes.
+            (Some(source), None, None, None) => source == "worktree" || source == "committed",
+            (Some(source), Some(area), None, None) => {
+                source == "worktree"
+                    && matches!(area.as_str(), Some("changed" | "staged" | "untracked"))
+            }
+            (Some(source), None, Some(commit), subject) => {
+                source == "commit"
+                    && commit.as_str().is_some_and(|id| history_hash(id).is_ok())
+                    && subject.as_ref().is_none_or(Value::is_string)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl StageTab {
@@ -90,7 +132,7 @@ impl StageTab {
     /// out entirely (`isTransientEditorContentType`, :50810).
     fn keeps(&self) -> bool {
         if STAGE_ARGLESS_KINDS.contains(&self.kind.as_str()) {
-            return self.path.is_none();
+            return self.path.is_none() && (self.kind != "changes" || self.comparison.valid());
         }
         if !STAGE_PATH_KINDS.contains(&self.kind.as_str()) {
             return false;
@@ -174,7 +216,7 @@ impl StageLayout {
             .groups
             .into_iter()
             .map(|group| {
-                let terms: Vec<StageTerm> = group
+                let mut terms: Vec<StageTerm> = group
                     .terms
                     .into_iter()
                     .filter(|term| seated.insert(term.id))
@@ -201,8 +243,20 @@ impl StageLayout {
                     if tab.kind != "file" {
                         tab.draft = None;
                     }
+                    if tab.kind != "changes" {
+                        tab.comparison = Comparison::default();
+                    }
                     landed.push(Some(tabs.len()));
                     tabs.push(tab);
+                }
+                // A terminal's index includes earlier terminals; landed counts
+                // documents only. Shift it past just the preceding drops.
+                if landed.len() != tabs.len() {
+                    terms.sort_by_key(|term| term.at);
+                    for (earlier, term) in terms.iter_mut().enumerate() {
+                        let docs = term.at.saturating_sub(earlier);
+                        term.at -= landed.iter().take(docs).filter(|at| at.is_none()).count();
+                    }
                 }
                 if tabs.is_empty() {
                     return (!terms.is_empty()).then(|| StageGroup {
@@ -329,6 +383,7 @@ pub fn store(layouts: &mut Layouts, worktree: String, layout: Option<StageLayout
 mod tests {
     use super::*;
     use crate::pane_layout::SplitDirection;
+    use serde_json::json;
 
     fn leaf() -> PaneNode {
         PaneNode::Leaf
@@ -350,6 +405,7 @@ mod tests {
             preview: false,
             pinned: false,
             draft: None,
+            comparison: Comparison::default(),
         }
     }
 
@@ -361,11 +417,9 @@ mod tests {
             root: leaf(),
             groups: vec![StageGroup {
                 tabs: vec![StageTab {
-                    kind: "board".to_string(),
-                    path: None,
                     preview: true,
                     pinned: true,
-                    draft: None,
+                    ..tab("board", None)
                 }],
                 active: 0,
                 recent: Vec::new(),
@@ -658,6 +712,100 @@ mod tests {
             !missing.exists(),
             "normalising a draft created its missing file"
         );
+    }
+
+    #[test]
+    fn git_targets_and_legacy_all_changes_round_trip_without_diff_contents() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let worktree = dir.path().to_str().expect("utf8").to_owned();
+        let tabs = json!([
+            {"kind":"changes"},
+            {"kind":"changes", "source":"worktree"},
+            {"kind":"changes", "source":"worktree", "area":"changed"},
+            {"kind":"changes", "source":"worktree", "area":"staged"},
+            {"kind":"changes", "source":"worktree", "area":"untracked"},
+            {"kind":"changes", "source":"committed"},
+            {"kind":"changes", "source":"commit", "commit":"abc2345", "subject":"title", "pinned":true}
+        ]);
+        let mut input = json!({"root":{"type":"leaf"}, "groups":[{"tabs":tabs, "active":6}]});
+        input["groups"][0]["tabs"][6]["sections"] = json!([{"lines":["not stored"]}]);
+        let mut layouts = Layouts::new();
+        store(
+            &mut layouts,
+            worktree.clone(),
+            Some(serde_json::from_value(input).expect("stage")),
+        );
+        let saved = serde_json::to_value(&layouts[&worktree]).expect("saved stage");
+        assert_eq!(saved["groups"][0]["tabs"], tabs);
+        let restored: StageLayout = serde_json::from_value(saved).expect("read stage");
+        assert_eq!(restored.normalized().as_ref(), layouts.get(&worktree));
+    }
+
+    #[test]
+    fn malformed_comparisons_do_not_erase_adjacent_or_other_workspaces_drafts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("layouts.json");
+        let draft = json!({"kind":"file", "path":dir.path().join("note"), "draft":"typing"});
+        let other = json!({"kind":"file", "path":dir.path().join("other"), "draft":"other typing"});
+        let mut input = json!({
+            "a":{"root":{"type":"leaf"}, "groups":[{"tabs":[
+                {"kind":"changes", "source":"commit", "commit":"HEAD"},
+                draft,
+                {"kind":"changes", "source":"unknown"},
+                {"kind":"changes", "source":null},
+                {"kind":"changes", "source":{}},
+                {"kind":"changes", "area":"staged"},
+                {"kind":"changes", "source":"worktree", "area":"other"},
+                {"kind":"changes", "source":"worktree", "area":false},
+                {"kind":"changes", "source":"commit"},
+                {"kind":"changes", "source":"commit", "commit":1234},
+                {"kind":"changes", "source":"commit", "commit":"abc2345", "subject":[]},
+                {"kind":"board", "source":"commit", "commit":"abc2345", "subject":"title"}
+            ], "terms":[{"id":61, "at":1}], "active":1, "recent":[0,11,1]}]},
+            "b":{"root":{"type":"leaf"}, "groups":[{"tabs":[other]}]}
+        });
+        input["a"]["groups"][0]["tabs"][1]["source"] = json!(42);
+        std::fs::write(&file, input.to_string()).expect("write layouts");
+        let mut layouts = read(&file);
+        let a = layouts
+            .remove("a")
+            .and_then(StageLayout::normalized)
+            .expect("a");
+        let b = layouts
+            .remove("b")
+            .and_then(StageLayout::normalized)
+            .expect("b");
+        let group = &a.groups[0];
+        assert_eq!(
+            serde_json::to_value(&group.tabs).unwrap(),
+            json!([draft, {"kind":"board"}])
+        );
+        assert_eq!(group.active, 0);
+        assert_eq!(group.recent, [1, 0]);
+        assert_eq!(group.terms, [StageTerm { id: 61, at: 0 }]);
+        assert_eq!(
+            serde_json::to_value(&b.groups[0].tabs).unwrap(),
+            json!([other])
+        );
+    }
+
+    #[test]
+    fn only_dropped_documents_before_a_terminal_shift_its_position() {
+        let layout: StageLayout = serde_json::from_value(json!({
+            "root":{"type":"leaf"}, "groups":[{
+                "tabs":[{"kind":"changes", "source":"bad"}, {"kind":"board"},
+                    {"kind":"changes", "source":"commit"}, {"kind":"vault"}],
+                "terms":[{"id":1,"at":0}, {"id":2,"at":2}, {"id":3,"at":3}, {"id":4,"at":6}, {"id":5,"at":8}]
+            }]
+        })).expect("stage");
+        let kept = layout.normalized().expect("stage with terminals");
+        let positions: Vec<_> = kept.groups[0]
+            .terms
+            .iter()
+            .map(|term| (term.id, term.at))
+            .collect();
+        assert_eq!(positions, [(1, 0), (2, 1), (3, 2), (4, 4), (5, 6)]);
+        assert_eq!(kept.clone().normalized(), Some(kept));
     }
 
     /// A draft cannot turn an empty path, a directory, or a path-bearing

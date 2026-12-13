@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { openWindowTestPage } from "./window-boot.mjs";
 
 /* A restart opens the panes that were open, where they were (t-14036).
@@ -89,7 +90,112 @@ const record = (id, agent, session, extra = {}) => ({
   ...extra,
 });
 
+// The last tab (#3) is the fallback while the stage is unread. In the split,
+// #2 is visible on the right before its turn, but neither tab was picked.
+async function testVisitDuringRestart(browser, origin, ok) {
+  for (const when of ["single", "split", "first refused"]) {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    try {
+      await page.evaluate(({ when, stored, standBackendSource }) => {
+        const A = activeWorktreePath;
+        const B = `${A}/wt-b`;
+        const stage = when === "single" ? null : {
+          root: { type: "split", direction: "horizontal", first: { type: "leaf" }, second: { type: "leaf" }, ratio: 0.6 },
+          groups: [
+            { tabs: [], terms: [{ id: 1, at: 0 }, { id: 3, at: 1 }], active: 0 },
+            { tabs: [], terms: [{ id: 2, at: 0 }], active: 0 },
+          ],
+          focused: 1,
+        };
+        eval(`(${standBackendSource})`)({ panes: { [B]: stored }, stage: { [B]: stage } });
+        const test = window.__RESTART__;
+        test.B = B;
+        test.keys = [];
+        test.leaders = [];
+        test.tab = (id) => tabs.find((tab) => tab.worktree === B && tab.storedId === id);
+        const answer = window.__ANSWER__;
+        answer.project_catalog = () => [{ name: "restart", path: A, worktrees: [A, B].map((path) => ({
+          path, branch: path === A ? "a" : "b", active: path === activeWorktreePath, is_main: path === A,
+        })) }];
+        answer.set_active_worktree = () => "b";
+        answer.term_key = ({ term, press }) => test.keys.push([term, press.key]);
+        answer.restore_orchestration_workers = ({ leader }) => test.leaders.push(leader);
+        answer.open_term_tab = ({ restore }) => {
+          if (restore) throw new Error("fallback shell refused");
+          return 9500 + ++test.shells;
+        };
+        answer.resume_session = async ({ worktree, session, restore }) => {
+          const id = restore.id;
+          test.resumes.push(worktree === B && session.id === stored[id - 1].agents[0].id ? id : "wrong session");
+          if (id === 1 && !test.releaseFirst) {
+            await new Promise((resolve) => { test.releaseFirst = resolve; });
+            if (when === "first refused") throw new Error("first resume refused");
+          }
+          return { term: 9600 + id, standing: false };
+        };
+        const read = answer.stage_layouts;
+        answer.stage_layouts = async ({ worktree }) => {
+          if (worktree === B && !test.releaseStage) await new Promise((resolve) => { test.releaseStage = resolve; });
+          return read({ worktree });
+        };
+        test.boot = restoreStandingWorkspaces();
+      }, {
+        when, standBackendSource: standBackend.toString(),
+        stored: [1, 2, 3].map((id) => record(id, "zo", `session-179060000002${id}-0`, { awake: id !== 3, focused: id === 1 })),
+      });
+      await page.waitForFunction(() => !!__RESTART__.releaseFirst);
+      await page.evaluate(() => { __RESTART__.visit = activateWorktree(__RESTART__.B); });
+      await page.waitForFunction(() => !!__RESTART__.releaseStage);
+      const held = await page.evaluate(async () => {
+        const test = __RESTART__;
+        await openTermTab({ door: "terminal" });
+        test.releaseStage();
+        await test.visit;
+        await paneSaveSettled(test.B);
+        return { calls: test.resumes, leaders: test.leaders, waiting: !!test.tab(1).waitForPick,
+          shown: stageGroups().map((group) => activeTabIn(group)?.storedId ?? null) };
+      });
+      await page.evaluate(async () => {
+        const test = __RESTART__;
+        test.releaseFirst();
+        await test.boot;
+        await storedWakesSettled(test.B);
+        await paneSaveSettled(test.B);
+      });
+      await page.keyboard.press("ArrowDown");
+      const seen = await page.evaluate(() => {
+        const { B, resumes, leaders, keys, shells, tab } = __RESTART__;
+        return { calls: resumes, leaders, keys, shells, refused: !!tab(1).wakeRefused,
+          owns: activeWorktreePath === B && currentTab() === tabOfTerm(9501) &&
+            keyboardTarget()?.term === 9501 && document.activeElement === keySink,
+          waiting: [1, 2, 3].filter((id) => tab(id).waitForPick),
+          asleep: !!tab(3).asleep, sleeper: tab(3).id };
+      });
+      const refused = when === "first refused";
+      const leaders = refused ? [9602] : [9601, 9602];
+      ok(`${when}: visiting during restart keeps the new terminal's key and resumes only running conversations in order`,
+        isDeepStrictEqual(held.calls, [1]) && !held.leaders.length && !held.waiting &&
+          isDeepStrictEqual(held.shown, when === "single" ? [4] : [4, 2]) &&
+          isDeepStrictEqual(seen.calls, [1, 2]) && isDeepStrictEqual(seen.leaders, leaders) && seen.refused === refused &&
+          seen.asleep && isDeepStrictEqual(seen.waiting, [3]) && seen.shells === 1 && seen.owns &&
+          isDeepStrictEqual(seen.keys, [[9501, "ArrowDown"]]) && !faults.length, JSON.stringify({ held, seen, faults }));
+      await page.locator(`.tab[data-tab="${seen.sleeper}"]`).click();
+      const picked = await page.evaluate(async () => {
+        const { B, resumes, leaders, tab } = __RESTART__;
+        await storedWakesSettled(B);
+        return { calls: resumes, leaders, active: currentTab() === tab(3) && tab(3).term === 9603 };
+      });
+      ok(`${when}: picking the sleeping conversation resumes it exactly once`,
+        picked.active && isDeepStrictEqual(picked.calls, [1, 2, 3]) &&
+          isDeepStrictEqual(picked.leaders, [...leaders, 9603]) && !faults.length, JSON.stringify({ picked, faults }));
+    } finally {
+      await page.close();
+    }
+  }
+}
+
 export async function testRestartSamePanes(browser, origin, ok) {
+  await testVisitDuringRestart(browser, origin, ok);
   const settle = (ms = 60) => new Promise((done) => setTimeout(done, ms));
   const session = (n) => `session-17906000000${n}-0`;
 
@@ -107,7 +213,12 @@ export async function testRestartSamePanes(browser, origin, ok) {
         focusedPane = stageGroups()[0];
         await restoreActiveWorktreeTab();
         await storedWakesSettled(B);
-        await reopenStageTab({ kind: "board" });
+        window.__RESTART__.stage[B] = {
+          root: { type: "leaf" },
+          groups: [{ tabs: [{ kind: "board" }], active: 0 }],
+          focused: 0,
+        };
+        await restoreStageLayout(B);
         const board = tabs.find((tab) => tab.worktree === B && tab.kind === "board");
         const byId = (id) => tabs.find((tab) => tab.worktree === B && tab.storedId === id);
         // The stage divided: the board and the zo conversation on the left,

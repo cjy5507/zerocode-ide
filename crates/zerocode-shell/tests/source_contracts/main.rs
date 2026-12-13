@@ -6381,11 +6381,30 @@ mod tests {
                 "the normal shutdown road does not record `{reason}`"
             );
         }
-        assert!(
-            native.contains("exit requested: native tray quit")
-                && native.find("exit requested: native tray quit") < native.find("app.exit(0)"),
-            "the tray quit gesture reaches app.exit without naming its reason"
+        let quit = block_after(native, "QUIT_ID => {");
+        let guard = block_after(shipped, "pub(crate) fn tray_quit_asks_first(");
+        let leave = block_after(
+            shipped,
+            "fn leave(app: &AppHandle, asking: exit_runtime::Asking)",
         );
+        assert!(
+            quit.contains("exit requested: native tray quit")
+                && quit.contains("crate::cmd::appearance::tray_quit_asks_first(app)")
+                && guard.contains("exit_runtime::quit_pressed(")
+                && guard.contains("ExitRoad::Tray")
+                && leave.contains("if let Some(road) = exit_runtime::approved_quit()")
+                && leave.contains("exit_runtime::begin(road);")
+                && leave.contains("app.exit(0)"),
+            "the tray must keep its origin through the shared quit decision"
+        );
+        for early in [
+            "begin_exit(",
+            "exit_runtime::begin(",
+            "goodbye_within(",
+            "app.exit(",
+        ] {
+            assert!(!quit.contains(early), "the tray bypassed approval: {quit}");
+        }
     }
 
     /// The change row speaks Orca's whole sentence, and the diff header
@@ -7854,7 +7873,10 @@ mod tests {
 
         // Built rows and rows re-dressed by a fresh answer share one painter
         // (t-24298), and the letter is its.
-        let tree = block_after(window, "async function loadTree(container, path) {");
+        let tree = block_after(
+            window,
+            "async function loadTree(container, path, rootEntries = null) {",
+        );
         assert!(
             tree.contains("paintTreeBadge(row, relative, entry.is_dir, code);"),
             "a built row no longer goes through the tree's one badge painter:\n{tree}"
@@ -20625,15 +20647,20 @@ mod tests {
         // 5. And the window draws it, beside the pane the AGENT named — the
         //    whole reason `tileTermPane` takes a source.
         let drawing = block_after(window, "listen(\"term:split\", (event) => {");
+        let focus = block_after(window, "function teamMayFocus(host) {");
+        assert!(
+            focus.contains("host.id === activeTabId && host.worktree === activeWorktreePath &&")
+                && focus.contains("host.activePane !== latestNavigation?.term")
+                && !drawing.contains("host.activePane ="),
+            "a team split can take the keyboard from another tab or the person's pane:\n{focus}\n{drawing}"
+        );
         let announced = [
-            "  host.activePane = term;",
-            "  const onStage = host.id === activeTabId && host.worktree === activeWorktreePath;",
             "  tileTermPane(",
             "    host,",
             "    term,",
             "    agent ? { agent: agentSaidName(agent) } : {},",
             "    helper || direction === \"vertical\" ? \"right\" : \"down\",",
-            "    onStage,",
+            "    teamMayFocus(host),",
             "    parent,",
             "  );",
         ]
@@ -22436,7 +22463,7 @@ mod tests {
         );
         let releasing = moving.find(&released).expect("checked above");
         let already = moving
-            .find("  if (path === activeWorktreePath) {")
+            .find("  if (path === activeWorktreePath && !worktreeWrite) {")
             .expect("the already-here road is gone");
         assert!(
             releasing < already,
@@ -31339,6 +31366,39 @@ mod tests {
              handed:\n{judgment}"
         );
 
+        let restoring = block_after(
+            window,
+            "async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {",
+        );
+        // Only the terminals may yield. Each read must reject its own stale
+        // reply before the next read or the choice of agent.
+        let (stage, panes) = restoring
+            .split_once("  const stored = ")
+            .expect("workspace activation reads the stored terminals");
+        let current = block_after(stage, "const current = () => {");
+        assert!(
+            current.contains(concat!(
+                "    if (pendingPaneVisits.get(worktree) !== visit) return false;\n",
+                "    if (worktree === activeWorktreePath) return true;"
+            )) && current.ends_with("\n    return false;"),
+            "a superseded visit or a different worktree can accept a reply:\n{current}"
+        );
+        assert!(
+            stage.contains(concat!(
+                "  const docsRestored = visit.stageReady || await restoreStageLayout(worktree);\n",
+                "  if (!visit.stageReady) markBootPhase(\"stage_restored\");\n",
+                "  if (!current()) return;"
+            )),
+            "the documents must be restored and checked before reading terminals:\n{stage}"
+        );
+        assert!(
+            panes.starts_with(concat!(
+                "visit.panesReady ? [] : await storedPaneLayouts(worktree);\n",
+                "  if (!current()) return;"
+            )),
+            "the stored terminals must be checked as soon as they arrive:\n{panes}"
+        );
+
         // The wiring, whole: read the stored set once, ask the rule, and let
         // a set of nothing but plain shells step aside for the chosen agent.
         // Every arm is one keystroke from a different product — dropping
@@ -31348,7 +31408,6 @@ mod tests {
         // a workspace that stored nothing skip a restore it was never going
         // to do — so the block travels as one.
         let wiring = [
-            "  const stored = await storedPaneLayouts(activeWorktreePath);",
             "  const yieldsToDefaultAgent =",
             "    stored.length > 0 && !storedLayoutsHoldProgram(stored) \
              && defaultAgentChosen();",
@@ -31364,28 +31423,16 @@ mod tests {
             "  }",
         ]
         .join("\n");
-        let restoring = block_after(
-            window,
-            "async function restoreActiveWorktreeTab({ firstTerminal = true } = {}) {",
-        );
-        assert!(
-            restoring.contains(&wiring),
+        let (before_choice, _) = panes.split_once(&wiring).expect(
             "workspace activation no longer weighs its stored terminals \
              against the default agent — a workspace of plain shells never \
              opens on the agent that was chosen, or a sleeping conversation \
-             is thrown away for one:\n{restoring}"
+             is thrown away for one",
         );
-
-        // The documents are not part of the bargain: the stage comes back
-        // first and unconditionally, and only the TERMINALS ever yield.
-        let stage = restoring
-            .find("const docsRestored = await restoreStageLayout(activeWorktreePath);")
-            .expect("the stage is still restored");
+        let failed = block_after(before_choice, "if (docsRestored === null || !stored) {");
         assert!(
-            stage < restoring.find("const stored =").unwrap_or(0),
-            "the documents were folded into the terminal decision — a \
-             workspace can now open without the files somebody left \
-             open:\n{restoring}"
+            failed.ends_with("\n    return;"),
+            "a failed read must return from the visit before choosing an agent:\n{failed}"
         );
 
         // One spelling of "an agent was chosen", asked by both doors: what a
@@ -40155,9 +40202,17 @@ mod tests {
             window.contains("artifacts: { build: buildArtifactsView, paint: paintArtifactsStage }"),
             "the `artifacts` doc kind is not in DOC_VIEWS"
         );
+        let reopening = block_after(&code, "async function reopenStageTab(tab) {");
+        let restoring = block_after(&code, "async function restoreStageLayout(worktree) {");
+        let placing = block_after(restoring, r#"if (tab.path || tab.kind === "artifacts") {"#);
+        let showing = block_after(&code, "function paintArtifactsStage(tab) {");
         assert!(
-            window.contains("if (tab.kind === \"artifacts\") return openArtifacts("),
-            "a restored artifacts tab does not reopen"
+            reopening.contains(r#"if (tab.kind === "artifacts") return ARTIFACTS_TAB;"#)
+                && placing.contains(r#"if (tab.kind === "artifacts") artifactAskedAt = 0;"#)
+                && placing.contains("openTab({ ...ready, pane: ids[at] }, { focus: false });")
+                && showing.contains("if (restoringStage) return;")
+                && showing.contains("if (artifactAskedAt === 0) void refreshArtifacts();"),
+            "a restored artifacts tab must wait for its first real showing to read a fresh catalog"
         );
     }
 

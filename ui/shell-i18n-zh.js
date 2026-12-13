@@ -3246,7 +3246,7 @@ registerI18nCatalog("zh", {
     "exit.waited": "已等待 {{minutes}} 分钟",
     "exit.overdue": "已等待 {{minutes}} 分钟，但仍有命令在运行。",
     "exit.closeTitle": "现在关闭会中断正在进行的工作",
-    "exit.closeNote": "“完成后退出”会在所有工作者下都没有运行命令、也没有对话正在进行本轮的第一刻退出 · 最多等待 {{minutes}} 分钟 · {{seconds}} 秒内无应答则立即退出",
+    "exit.closeNote": "“完成后退出”会等到所有工作者和对话都空闲且没有命令在运行时再退出。如果 {{minutes}} 分钟后仍有工作未完成，系统会再次询问。",
     "exit.whenIdleClose": "完成后退出",
     "exit.nowClose": "立即退出",
     "exit.waitingClose": "完成后将退出 · {{state}}",

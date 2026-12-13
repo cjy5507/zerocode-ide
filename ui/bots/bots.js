@@ -168,8 +168,7 @@
   }
   let vaultSearchTimer = null;
   let vaultSearchSeq = 0;
-  let lastRehydrateAt = 0;
-  let rehydrateDebounceTimer = null;
+  let channelVisit = 0;
   let sendComposerMessageImpl = null;
   let failedOverrideSeq = 0;
   /* The saved API connection the form was filled from, while the form still holds its address. */
@@ -1863,13 +1862,13 @@
     async onReachTop() {
       const channelId = state.activeChannelId;
       if (!channelId || !state.hasMore || state.nextBeforeOffset == null) return;
-      const gen = state.channelClearGen.get(channelId) || 0;
+      const current = currentChannelRead(channelId);
       const page = await invokeCmd("bots_channel_page", {
         channel_id: channelId,
         before_offset: state.nextBeforeOffset,
         limit: 60,
       });
-      if (state.activeChannelId !== channelId || (state.channelClearGen.get(channelId) || 0) !== gen) return;
+      if (!current()) return;
       if (page?.messages?.length) {
         prependMessagesIfNew(page.messages);
         state.nextBeforeOffset = page.next_before_offset ?? null;
@@ -2794,13 +2793,14 @@
 
   async function refreshWorkspaceContext(channelId = state.activeChannelId) {
     if (!channelId) return;
+    const current = currentChannelRead(channelId);
     try {
       const ctx = await invokeCmd("bots_workspace_context", { channel_id: channelId }).catch(() => null);
-      if (state.activeChannelId !== channelId) return;
+      if (!current()) return;
       state.workspaceContext = ctx || null;
       renderWorkspaceChip();
     } catch {
-      if (state.activeChannelId === channelId) {
+      if (current()) {
         state.workspaceContext = null;
         renderWorkspaceChip();
       }
@@ -2852,19 +2852,30 @@
 
   // A live event can arrive before an earlier snapshot returns, even before the frame that paints it.
   let activeSnapshot = null;
+  let shownSnapshot = null;
   async function rehydrateActiveChannelSnapshot(channelId = state.activeChannelId) {
-    if (!channelId) return;
-    const request = { channelId, updatedBots: new Set() };
+    if (!channelId || channelId !== state.activeChannelId) return;
+    const request = { channelId, current: currentChannelRead(channelId), updatedBots: new Set() };
     // A snapshot taken during Stop may still list the old turn or omit it before it finishes.
     for (const botId of state.stopActions) {
       if (matchesTurnChannel(botId, channelId)) request.updatedBots.add(botId);
     }
     activeSnapshot = request;
-    lastRehydrateAt = Date.now();
-    const snap = await invokeCmd("bots_active_turns_snapshot", { channel_id: channelId }).catch(() => null);
+    const read = () => invokeCmd("bots_active_turns_snapshot", { channel_id: channelId });
+    let snap;
+    try {
+      snap = await read();
+    } catch {
+      // Only replace a skipped focus read. Keep the live changes recorded since the first call.
+      if (request.focusSuppressed && activeSnapshot === request && shownSnapshot === request
+        && !document.hidden && request.current() && !deletedChannelIds.has(channelId)) {
+        snap = await read().catch(() => null);
+        if (shownSnapshot !== request || document.hidden) snap = null;
+      }
+    }
     if (activeSnapshot !== request) return;
     activeSnapshot = null;
-    if (!snap || typeof snap !== "object" || state.activeChannelId !== channelId
+    if (!snap || typeof snap !== "object" || !request.current()
       || (snap.channel_id && snap.channel_id !== channelId) || deletedChannelIds.has(channelId)) return;
 
     if (Array.isArray(snap.streams)) {
@@ -2944,23 +2955,6 @@
     } else {
       state.dirtyWhileHidden = true;
     }
-  }
-
-  function scheduleRehydrateActiveChannel(channelId = state.activeChannelId) {
-    if (!channelId) return;
-    if (rehydrateDebounceTimer) {
-      clearTimeout(rehydrateDebounceTimer);
-      rehydrateDebounceTimer = null;
-    }
-    const elapsed = Date.now() - lastRehydrateAt;
-    if (elapsed >= 120) {
-      void rehydrateActiveChannelSnapshot(channelId);
-      return;
-    }
-    rehydrateDebounceTimer = setTimeout(() => {
-      rehydrateDebounceTimer = null;
-      if (!document.hidden) void rehydrateActiveChannelSnapshot(state.activeChannelId);
-    }, 120);
   }
 
   function formatRollupUsd(value) {
@@ -3070,15 +3064,15 @@
 
   async function refreshChannelUsageRollup(channelId = state.activeChannelId) {
     if (!channelId) return;
-    const gen = state.channelClearGen.get(channelId) || 0;
+    const current = currentChannelRead(channelId);
     let rollup = null;
     try {
       rollup = await invokeCmd("bots_channel_usage_rollup", { channel_id: channelId });
     } catch {
       rollup = null;
     }
+    if (!current()) return;
     if (!rollup) state.seenUsageSeqsByChannel.delete(channelId);
-    if (state.activeChannelId !== channelId || (state.channelClearGen.get(channelId) || 0) !== gen) return;
     if (rollup) state.usageRollupByChannel.set(channelId, rollup);
     else state.usageRollupByChannel.delete(channelId);
     renderRoomUsageRollup(channelId);
@@ -3660,7 +3654,7 @@
       closeRoomModal(true);
     }
     if (wasActive) {
-      state.activeChannelId = state.channels.includes("ch-main") ? "ch-main" : (state.channels[0] || "ch-main");
+      beginChannelVisit(state.channels.includes("ch-main") ? "ch-main" : (state.channels[0] || "ch-main"));
       closeClearRoomPanel();
       closeRewindPanel();
       activateChannelDraft(state.activeChannelId);
@@ -3749,27 +3743,41 @@
     replaceKeepingFocus(dom.channelsList, frag);
   }
 
+  // Returning to the same room starts a new visit even before its first page arrives.
+  function beginChannelVisit(channelId) {
+    state.activeChannelId = channelId;
+    channelVisit++;
+    activeSnapshot = null;
+    return currentChannelRead(channelId);
+  }
+
+  function currentChannelRead(channelId) {
+    const visit = channelVisit;
+    const gen = state.channelClearGen.get(channelId);
+    return () => visit === channelVisit && channelId === state.activeChannelId && gen === state.channelClearGen.get(channelId);
+  }
+
   async function loadChannelTranscript(channelId) {
-    const gen = state.channelClearGen.get(channelId) || 0;
+    const current = currentChannelRead(channelId);
     try {
       const page = await invokeCmd("bots_channel_page", {
         channel_id: channelId,
         before_offset: null,
         limit: 60,
       });
-      if (state.activeChannelId !== channelId || (state.channelClearGen.get(channelId) || 0) !== gen) return;
+      if (!current()) return;
       state.nextBeforeOffset = page?.next_before_offset ?? null;
       state.hasMore = Boolean(page?.has_more);
       resetMessages(page?.messages || []);
     } catch (err) {
-      if (state.activeChannelId === channelId) dom.compileInfo.textContent = plainError(err);
+      if (current()) dom.compileInfo.textContent = plainError(err);
     }
   }
 
   async function switchChannel(channelId) {
     if (!channelId || channelId === state.activeChannelId) return;
     saveChannelDraft(state.activeChannelId);
-    state.activeChannelId = channelId;
+    const current = beginChannelVisit(channelId);
     state.editingHumanMsg = null;
     closeClearRoomPanel();
     closeRewindPanel();
@@ -3792,7 +3800,7 @@
     void refreshWorkspaceContext(channelId);
     void refreshChannelUsageRollup(channelId);
     await loadChannelTranscript(channelId);
-    void rehydrateActiveChannelSnapshot(channelId);
+    if (current()) void rehydrateActiveChannelSnapshot(channelId);
   }
 
   function botAccountDisplay(bot) {
@@ -6652,7 +6660,10 @@
     if (typeof ResizeObserver === "function") new ResizeObserver(() => vlist.followEnd()).observe(dom.liveStreamBanner);
     document.addEventListener("visibilitychange", () => {
       document.documentElement.dataset.windowHidden = String(document.hidden);
-      if (document.hidden) return;
+      if (document.hidden) {
+        shownSnapshot = null;
+        return;
+      }
       if (sharedContextDirtyWhileHidden) {
         sharedContextDirtyWhileHidden = false;
         void refreshSharedContext();
@@ -6674,10 +6685,18 @@
         renderQueueTray();
         void refreshChannelUsageRollup(state.activeChannelId);
       }
-      scheduleRehydrateActiveChannel(state.activeChannelId);
+      // Focus can follow a paint, or the read can fail before the first paint.
+      void rehydrateActiveChannelSnapshot();
+      shownSnapshot = activeSnapshot;
     });
+    window.addEventListener("blur", () => { shownSnapshot = null; });
     window.addEventListener("focus", () => {
-      if (!document.hidden) scheduleRehydrateActiveChannel(state.activeChannelId);
+      if (document.hidden) return;
+      if (activeSnapshot && activeSnapshot === shownSnapshot && activeSnapshot.current()) {
+        activeSnapshot.focusSuppressed = true;
+        return;
+      }
+      void rehydrateActiveChannelSnapshot();
     });
     window.addEventListener("pagehide", () => {
       vlist.destroy();
@@ -7797,7 +7816,7 @@
     pendingRewind = null;
     state.registry = snap.registry || { schema_version: 1, bots: [] };
     applySharedContext(snap);
-    state.activeChannelId = snap.active_channel_id || "ch-main";
+    const current = beginChannelVisit(snap.active_channel_id || "ch-main");
     activateChannelDraft(state.activeChannelId);
     state.channels = Array.isArray(snap.channels) && snap.channels.length ? snap.channels : [state.activeChannelId];
     state.channelNames = new Map();
@@ -7833,9 +7852,11 @@
     renderRoutines();
     if (firstBot) await selectBot(firstBot.id);
     else renderBotsRail();
-    void refreshWorkspaceContext(state.activeChannelId);
-    void refreshChannelUsageRollup(state.activeChannelId);
-    void rehydrateActiveChannelSnapshot(state.activeChannelId);
+    if (current()) {
+      void refreshWorkspaceContext();
+      void refreshChannelUsageRollup();
+      void rehydrateActiveChannelSnapshot();
+    }
     if (sharedContextQueued) void refreshSharedContext();
 
     window.__BOTS_DEBUG__ = {
