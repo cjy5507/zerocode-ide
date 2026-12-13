@@ -16399,15 +16399,19 @@ mod tests {
                     assert_eq!(nix::unistd::write(&pty.master, b"x\xed").unwrap(), 2);
                 } else if line == "send-utf8-rest" {
                     assert_eq!(nix::unistd::write(&pty.master, b"\x95\x9c").unwrap(), 2);
-                } else if line == "send-batch" {
-                    let mut batch = vec![b'x'; 1024];
-                    batch.push(b'\r');
+                } else if line == "send-batch" || line == "leave-one-slot" {
+                    let mut batch = vec![b'x'; if line == "send-batch" { 1024 } else { 1279 }];
+                    if line == "send-batch" {
+                        batch.push(b'\r');
+                    }
                     let mut pending = batch.as_slice();
                     while !pending.is_empty() {
                         let sent = nix::unistd::write(&pty.master, pending).unwrap();
                         assert_ne!(sent, 0);
                         pending = &pending[sent..];
                     }
+                } else if line == "fill-last-slot" {
+                    assert_eq!(nix::unistd::write(&pty.master, b"x\r").unwrap(), 2);
                 } else if line == "batch-stopped" {
                     assert_eq!(nix::unistd::write(&pty.master, b"\r").unwrap(), 1);
                 }
@@ -16481,6 +16485,25 @@ mod tests {
         assert_eq!(inbox.stop_prefix(), 1025);
         request("batch-stopped");
         for _ in 0..1024 {
+            assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Char('x')));
+        }
+        for _ in 0..2 {
+            assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Enter));
+        }
+        // Both keys in the last write are decoded together, with just one
+        // publication slot free. A second Stop cannot enlarge the prefix.
+        request("leave-one-slot");
+        while inbox.queued() < 1279 {
+            tokio::task::yield_now().await;
+        }
+        request("fill-last-slot");
+        while inbox.queued() < 1280 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(inbox.stop_prefix(), 1281, "decoded Enter beyond the last slot");
+        assert_eq!(inbox.stop_prefix(), 1281);
+        request("batch-stopped");
+        for _ in 0..1280 {
             assert_eq!(inbox.next().await.unwrap().unwrap(), key(KeyCode::Char('x')));
         }
         for _ in 0..2 {
