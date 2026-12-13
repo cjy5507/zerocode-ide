@@ -1367,6 +1367,10 @@ pub(crate) fn tray_quit_asks_first(app: &AppHandle) {
 struct MainWindowClose(AppHandle);
 
 impl exit_runtime::Closing for MainWindowClose {
+    fn window_is_only_exit(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
     fn census(&self) -> crate::orchestration::restart_census::Busy {
         take_census(&self.0).busy()
     }
@@ -1394,26 +1398,32 @@ impl exit_runtime::Closing for MainWindowClose {
     }
 
     fn fallback(&self, close_id: u64) -> bool {
-        #[cfg(target_os = "macos")]
-        let scheduled = {
-            let app = self.0.clone();
-            self.0
-                .run_on_main_thread(move || {
-                    if exit_runtime::confirm_native(close_id, || {
-                        let settings = remembered_settings(app.state::<AppState>().settings());
-                        let locale = match settings.document.locale.as_str() {
-                            "system" => &settings.system_locale,
-                            language => language,
-                        };
+        let app = self.0.clone();
+        let scheduled = self
+            .0
+            .run_on_main_thread(move || {
+                if exit_runtime::confirm_native(close_id, || {
+                    let Some(state) = app.try_state::<AppState>() else {
+                        return false;
+                    };
+                    let settings = remembered_settings(state.settings());
+                    let locale = match settings.document.locale.as_str() {
+                        "system" => &settings.system_locale,
+                        language => language,
+                    };
+                    #[cfg(target_os = "macos")]
+                    {
                         crate::macos_close::confirm(locale)
-                    }) {
-                        leave(&app, exit_runtime::Asking::Close);
                     }
-                })
-                .is_ok()
-        };
-        #[cfg(not(target_os = "macos"))]
-        let scheduled = false;
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        crate::native_close::confirm(&app, locale)
+                    }
+                }) {
+                    leave(&app, exit_runtime::Asking::Close);
+                }
+            })
+            .is_ok();
         let _ = self
             .0
             .emit_to(crate::MAIN_WINDOW_LABEL, "exit:withdraw-close", close_id);
@@ -1434,6 +1444,7 @@ impl exit_runtime::Closing for MainWindowClose {
 
 #[tauri::command]
 pub(crate) fn leave_shown(webview: tauri::Webview, close_id: u64) -> bool {
+    let _crumb = crate::crumbs::Command::enter("leave_shown");
     crate::from_the_main_webview(&webview).is_ok() && exit_runtime::close_shown(close_id)
 }
 
