@@ -11,7 +11,7 @@
 //! 931~988 B, 트랜스크립트를 한 줄 넘길 때 1,980 B.
 
 use super::{cup, Painter};
-use crate::tui::ansi::{write_spans, Color, Line, Span, Style, RESET};
+use crate::tui::ansi::{write_spans, Color, Hyperlink, Line, Span, Style, RESET};
 use crate::tui::test_screen::{mutate, random_line, Lcg, TestScreen};
 
 const COLS: u16 = 40;
@@ -175,6 +175,44 @@ fn a_bullet_that_changes_colour_costs_the_bullet_and_not_its_command() {
     );
     rig.assert_shows(&rows);
     assert_eq!(rig.screen.cursor(), (1, 23));
+}
+
+#[test]
+fn a_spinner_leaves_the_file_links_alone_until_a_target_or_label_changes() {
+    let mut rig = Rig::new(1);
+    let mut rows = [Line::new(vec![
+        Span::raw("  \u{280b} Read 2 files  "),
+        Span::raw("a.rs").linked(Hyperlink::checked("file:///src/a.rs")),
+        Span::raw(" / "),
+        Span::raw("b.rs").linked(Hyperlink::checked("file:///src/b.rs")),
+    ])];
+    let first = rig.frame(&rows, None);
+    assert!(first.contains("file:///src/a.rs") && first.contains("file:///src/b.rs"));
+    rows[0].spans[0] = Span::raw("  \u{2819} Read 2 files  ");
+    let tick = rig.frame(&rows, None);
+    assert!(tick.contains('\u{2819}') && !tick.contains("Read") && !tick.contains("]8;") && !tick.contains("[K"), "{tick:?}");
+    rig.assert_shows(&rows);
+
+    rows[0].spans[3].link = Hyperlink::checked("file:///lib/b.rs");
+    assert!(rig.frame(&rows, None).contains("file:///lib/b.rs"));
+    rows[0].spans[1].text = "A.rs".into();
+    assert!(rig.frame(&rows, None).contains("file:///src/a.rs"));
+    rows[0].spans[3].link = None;
+    let removed = rig.frame(&rows, None);
+    assert!(removed.contains("b.rs") && !removed.contains("file:///lib/b.rs"));
+    rig.assert_shows(&rows);
+}
+
+#[test]
+fn dimming_an_ordinary_space_does_not_emit_a_reset_only_frame() {
+    let mut rig = Rig::new(1);
+    let mut rows = [Line::new(vec![Span::raw("a"), Span::raw(" "), Span::raw("b")])];
+    let cursor = Some((3, rig.top()));
+    rig.frame(&rows, cursor);
+    rows[0].spans[1] = Span::dim(" ");
+    let tick = rig.frame(&rows, cursor);
+    assert!(tick.is_empty(), "{tick:?}");
+    rig.assert_shows(&rows);
 }
 
 /// The quiet-loop cell `tests/tui_bytes.rs` pins as a byte golden: one live row whose counter

@@ -1356,8 +1356,8 @@ impl<W: Write> Painter<W> {
         let old = rendered
             .get(row)
             .and_then(|slot| slot.cells.as_ref())
-            .filter(|old| modeled && old.width() == cols);
-        if let Some(old) = old {
+            .filter(|old| modeled && old.can_diff(&cells));
+        let partial = old.is_some_and(|old| {
             trial.clear();
             let mut pen = sgr.clone();
             let mut place = *at;
@@ -1366,30 +1366,29 @@ impl<W: Write> Painter<W> {
                 pen.reset();
             }
             let moves = rowdiff::write_diff(trial, &mut pen, &mut place, screen_row, old, &cells, runs_scratch);
-            if trial.len() < payload.len() + cup_len(0, screen_row) {
+            if trial.len() >= payload.len() + cup_len(0, screen_row) {
+                return false;
+            }
+            // Different SGR bytes can describe identical visible cells.
+            // In that case update the cache without sending even a reset.
+            if !runs_scratch.is_empty() {
                 frame.push_str(trial);
                 *moved |= moves;
                 *sgr = pen;
                 *at = place;
                 *reset_sent = true;
-                if let Some(slot) = rendered.get_mut(row) {
-                    slot.payload.clear();
-                    slot.payload.push_str(payload);
-                    if let Some(existing) = slot.cells.as_mut() {
-                        std::mem::swap(existing, &mut cells);
-                    }
-                }
-                *cells_scratch = cells;
-                return;
             }
+            true
+        });
+        if !partial {
+            *moved = true;
+            cup(frame, 0, screen_row);
+            frame.push_str(payload);
+            // 페이로드는 리셋으로 시작해 리셋으로 끝난다.
+            sgr.reset();
+            *at = None;
+            *reset_sent = true;
         }
-        *moved = true;
-        cup(frame, 0, screen_row);
-        frame.push_str(payload);
-        // 페이로드는 리셋으로 시작해 리셋으로 끝난다.
-        sgr.reset();
-        *at = None;
-        *reset_sent = true;
         if let Some(slot) = rendered.get_mut(row) {
             slot.payload.clear();
             slot.payload.push_str(payload);
