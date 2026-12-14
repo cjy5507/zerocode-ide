@@ -12642,11 +12642,13 @@ async function turnOnSecondBrainIngest() {
   button.disabled = true;
   try {
     if (ingest.automationId) {
-      applyAutomations(await invoke("enable_automation", { id: ingest.automationId, enabled: true }, { hand }));
+      const updated = await invoke("enable_automation", { id: ingest.automationId, enabled: true }, { hand });
+      applyAutomations(updated);
     } else {
       if (agentRows.length === 0) await refreshAgents();
       const automation = newAutomationDraft({ ...AUTO_TEMPLATES["raw-ingest"](), workspace: vault });
-      applyAutomations(await invoke("save_automation", { automation }, { hand }));
+      const updated = await invoke("save_automation", { automation }, { hand });
+      applyAutomations(updated);
     }
     paintAutomations();
   } catch (error) {
