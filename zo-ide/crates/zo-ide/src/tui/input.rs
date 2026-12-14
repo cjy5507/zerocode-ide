@@ -1045,6 +1045,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn trust_prompt_lone_escape_exits_immediately_on_pty() {
+        let pty = open_pty();
+        let mut input = TrustInput::default();
+        let mut master = std::fs::File::from(pty.master);
+        // Lone ESC on a real PTY returns Esc immediately without waiting for a follow-up key.
+        master.write_all(b"\x1b").unwrap();
+        wait_for_bytes(&pty.slave, 1);
+        let first = input.read_trust_event(pty.slave.as_fd()).unwrap();
+        assert_eq!(first, InputEvent::fresh(Event::Key(KeyCode::Esc.into())));
+
+        // A multi-byte arrow written together still joins via `more = pending_bytes(fd)? > 0`.
+        master.write_all(b"\x1b[B").unwrap();
+        wait_for_bytes(&pty.slave, 3);
+        let second = input.read_trust_event(pty.slave.as_fd()).unwrap();
+        assert_eq!(second, InputEvent::fresh(Event::Key(KeyCode::Down.into())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_snapshot_errors_on_hung_up_pty_without_looping() {
+        let pty = open_pty();
+        let slave = pty.slave;
+        drop(pty.master);
+        let err = read_snapshot(&slave, 1, |_, _| Ok(())).unwrap_err();
+        assert!(matches!(err.kind(), io::ErrorKind::Other) || err.raw_os_error().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn trust_prompt_discards_interrupted_csi_and_remainder_without_widening() {
         let pty = open_pty();
         let mut input = TrustInput::default();

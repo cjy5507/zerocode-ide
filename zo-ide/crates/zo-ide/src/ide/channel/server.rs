@@ -579,8 +579,27 @@ fn answered(state: &ChannelState, id: u64, prompt_id: u64, answer: Answer) -> Rp
     }
 }
 
-fn cancel_turn(state: &ChannelState, params: &Value, id: u64) -> RpcResponse {
+fn parse_optional_turn_id(
+    params: &Value,
+    id: u64,
+    method: &str,
+) -> Result<Option<u64>, RpcResponse> {
     let asked = params.get("turn_id").and_then(Value::as_u64);
+    if asked.is_none() && !params["turn_id"].is_null() {
+        return Err(RpcResponse::err(
+            id,
+            CODE_INVALID_PARAMS,
+            format!("{method} needs an unsigned turn_id"),
+        ));
+    }
+    Ok(asked)
+}
+
+fn cancel_turn(state: &ChannelState, params: &Value, id: u64) -> RpcResponse {
+    let asked = match parse_optional_turn_id(params, id, "session.cancel_turn") {
+        Ok(asked) => asked,
+        Err(response) => return response,
+    };
     // 도는 턴이 없는데 누른 Stop 은 실패가 아니다 — 사람이 늦게 누른 것이고,
     // 오류로 답하면 IDE 가 실패 배너를 띄운다. 무엇이 일어났는지만 말한다.
     let (cancelled, running) = state.cancel_turn(asked);
@@ -610,10 +629,10 @@ fn steer(state: &ChannelState, params: &Value, id: u64, receipt: Option<oneshot:
             );
         }
     }
-    let asked = params.get("turn_id").and_then(Value::as_u64);
-    if asked.is_none() && !params["turn_id"].is_null() {
-        return RpcResponse::err(id, CODE_INVALID_PARAMS, "session.steer needs an unsigned turn_id");
-    }
+    let asked = match parse_optional_turn_id(params, id, "session.steer") {
+        Ok(asked) => asked,
+        Err(response) => return response,
+    };
     // `receipt` is appended for the parent's reader (t-2513 §2.3); the
     // `turn_id` older callers read is unchanged.
     match state.queue_steer(asked, text.to_string(), receipt) {
@@ -663,7 +682,10 @@ fn notice(state: &ChannelState, params: &Value, text: &str, id: u64) -> RpcRespo
             "a notice is not a slash command; those are the person's to type",
         );
     }
-    let asked = params.get("turn_id").and_then(Value::as_u64);
+    let asked = match parse_optional_turn_id(params, id, "session.steer") {
+        Ok(asked) => asked,
+        Err(response) => return response,
+    };
     match state.queue_notice_for_turn(asked, text.to_string()) {
         Ok((running, merged)) => {
             let receipt = if running.is_some() {
@@ -902,6 +924,59 @@ mod tests {
         );
         assert_eq!(code_of(&wrong), Some(CODE_STEER_DENIED));
         assert!(state.take_commands().is_empty());
+    }
+
+    #[test]
+    fn cancel_turn_rejects_non_unsigned_turn_id_without_cancelling_running_turn() {
+        let state = ChannelState::new("s".to_string());
+        let _turn1 = state.begin_turn();
+        state.end_turn();
+        let turn2 = state.begin_turn();
+        let mut subscribed = None;
+        for bad in [json!("1"), json!(-1), json!(1.5), json!(true), json!([])] {
+            let resp = dispatch(
+                &state,
+                &request(method::CANCEL_TURN, json!({"turn_id": bad})),
+                &mut subscribed,
+            );
+            assert_eq!(code_of(&resp), Some(CODE_INVALID_PARAMS), "bad={bad}");
+        }
+        assert!(state.take_commands().is_empty(), "invalid turn_id must not cancel turn {turn2}");
+
+        let ok_valid = dispatch(
+            &state,
+            &request(method::CANCEL_TURN, json!({"turn_id": turn2})),
+            &mut subscribed,
+        );
+        assert!(ok_valid.error.is_none(), "{ok_valid:?}");
+        assert_eq!(ok_valid.result.unwrap()["cancelled"], json!(true));
+        state.end_turn();
+    }
+
+    #[test]
+    fn notice_rejects_non_unsigned_turn_id_without_queuing() {
+        let state = ChannelState::new("s".to_string());
+        let mut subscribed = None;
+        for bad in [json!("1"), json!(-1), json!(1.5), json!(false)] {
+            let resp = dispatch(
+                &state,
+                &request(
+                    method::STEER,
+                    json!({"id": "s", "kind": "notice", "text": "ping", "turn_id": bad}),
+                ),
+                &mut subscribed,
+            );
+            assert_eq!(code_of(&resp), Some(CODE_INVALID_PARAMS), "bad={bad}");
+        }
+        assert!(state.take_commands().is_empty(), "invalid notice turn_id must not queue");
+
+        let ok_omitted = dispatch(
+            &state,
+            &request(method::STEER, json!({"id": "s", "kind": "notice", "text": "ping"})),
+            &mut subscribed,
+        );
+        assert!(ok_omitted.error.is_none(), "{ok_omitted:?}");
+        assert_eq!(state.take_commands().len(), 1);
     }
 
     /// A notice is never a slash command, which is the person's to type, and

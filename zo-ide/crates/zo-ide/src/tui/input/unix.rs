@@ -177,9 +177,9 @@ impl Decoder {
             return None;
         }
         if self.pending.ends_with(b"\x1b") {
-            // A colour terminator is ESC followed by a backslash. A lone ESC
-            // belongs to the user unless Stop already owns that byte; once
-            // emitted as Esc, the decoder returns to ground state.
+            // A colour terminator is ESC followed by a backslash. Trailing ESC
+            // inside an unfinished OSC belongs to the user unless Stop owns it;
+            // once emitted as Esc, the decoder returns to ground state.
             let emit = self.protected != Some(self.pending.len());
             self.reset();
             if emit {
@@ -343,7 +343,9 @@ impl Decoder {
         if self.protected.is_some()
             || (self.pending.starts_with(b"\x1b]") && !self.pending.ends_with(b"\x1b"))
         {
-            let _ = self.expire(Instant::now());
+            if let Some(event) = self.expire(Instant::now()) {
+                publish(event)?;
+            }
         }
         self.deadline = None;
         for &byte in bytes {
@@ -1343,6 +1345,23 @@ mod tests {
             InputEvent::fresh(Event::Key(KeyCode::Esc.into())),
             InputEvent::fresh(Event::Key(KeyCode::Char('2').into())),
         ]);
+    }
+
+    #[test]
+    fn feed_publishes_expired_escape_instead_of_dropping_it() {
+        let mut dec = Decoder::default();
+        let mut events = Vec::new();
+        dec.feed(b"\x1b[1\x1b", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+        // Simulate a deadline already in the past while `protected` is set.
+        dec.protected = Some(2);
+        dec.deadline = Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("subtract 1s from Instant::now"),
+        );
+        dec.feed(b";1R", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
+        assert!(dec.at_boundary());
+        assert_eq!(events, [InputEvent::fresh(Event::Key(KeyCode::Esc.into()))]);
     }
 
     #[test]
