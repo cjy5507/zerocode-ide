@@ -53,7 +53,7 @@ const DESIGN_COMPONENTS = Object.freeze([
     // 걸러내기 칩은 쓸 수 없을 때 꺼지지 않고 줄에서 빠진다.
     na: { disabled: true } },
   { id: "row", name: () => t("design.comp.row", "행"), cls: ".nav-row", on: "aria-current",
-    html: (attrs) => `<button type="button" class="nav-row" ${attrs}><span>${t("design.sample.row", "작업")}</span></button>`, na: {} },
+    html: (attrs) => `<button type="button" class="nav-row" ${attrs}>${icon("tasks")}<span>${t("design.sample.row", "작업")}</span></button>`, na: {} },
   { id: "badge", name: () => t("design.comp.badge", "배지"), cls: ".nav-badge", on: "class",
     html: (attrs) => `<span class="nav-badge" ${attrs}>8</span>`,
     // 배지는 눌리지 않고 꺼지지도 않는다: 호버·눌림·비활성이 낼 것이 없다.
@@ -206,6 +206,9 @@ function designCell(component, state) {
   holder.innerHTML = component.html(attrs);
   const target = holder.querySelector(component.cls.split(" ").pop()) ?? holder.firstElementChild;
   if (cls) target.classList.add(cls);
+  if (state !== "active" && (component.on === "aria-checked" || component.on === "aria-pressed")) {
+    target.setAttribute(component.on, "false");
+  }
   return { holder, target };
 }
 
@@ -267,6 +270,7 @@ async function paintDesignPage() {
   }
   // 긴 꼬리는 펼칠 때 그린다.
   const more = designNode("details", "ds-more");
+  more.open = Boolean(body.querySelector(".ds-more[open]"));
   more.append(designNode("summary", "", t("design.more", "그 밖 — 화면·컴포넌트 전용 토큰 {{n}}개 (펼치면 그립니다)", { n: tail.length })));
   more.addEventListener("toggle", () => {
     if (!more.open || more.dataset.filled) return;
@@ -306,6 +310,7 @@ async function paintDesignPage() {
   pane.dataset.tail = String(tail.length);
   pane.dataset.names = String(names.length);
   paintDesignStats(pane);
+  invalidateSettingsSearchIndex("design-system");
 }
 
 /* 맨 위 줄: 토큰 수, 그림에 든 수, 누락, 조건부, 해당 없음 칸. 그림에서 센다 — 파일의 수와 같은지는

@@ -15052,34 +15052,10 @@ body.is-dragging-pane {
   font-variant-numeric: tabular-nums;
 }
 
-/* The settings usage pane reuses the status-bar read model and row renderer, and
- * for a while it reused that renderer's own 620px measure too — the popover it
- * was written inside is that wide. In a 1,096 column that put a 620 card under a
- * 1,096 section head and over a 980 one: three right edges down one stack. These
- * rows are a label at one end and a figure at the other with a bar between, so
- * width is what they are for. Neither card carries a measure now; a block-level
- * card fills its column on its own, which is why there is no rule here saying so.
- *
- * The picker below is a NAME — 「Claude」, 「Codex」 — so it is as wide as what
- * it holds. `flex: 1` here used to do two jobs at once: fill the row, and push
- * the reload to the far end. That was fine at a 620 card and absurd at 1,096,
- * where it came to a 894px select for one word — six times the width of the
- * analytics head's picker further down the same screen, which is the same
- * choice. The reload keeps its place by its own auto margin, so the row's own
- * `justify-content` is left alone. */
-.settings-usage-provider {
-  flex: none;
-  margin: 0;
-}
-
-.settings-usage .settings-action-row > .btn {
-  margin-inline-start: auto;
-}
-
 .usage-provider-strip {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: var(--space-2);
   margin-top: var(--space-3);
 }
 
@@ -15112,10 +15088,6 @@ body.is-dragging-pane {
   border-color: var(--edge-mark);
   color: var(--ink-chalk);
   font-weight: 500;
-}
-
-.usage-provider-pill:focus-visible {
-  outline: var(--focus-ring);
 }
 
 .usage-provider-pill-ico {
@@ -15173,13 +15145,6 @@ body.is-dragging-pane {
   min-width: 0;
 }
 
-.usage-stats-title {
-  margin: 0;
-  font-size: var(--text-sm);
-  font-weight: 600;
-  color: var(--ink-chalk);
-}
-
 .usage-stats-status {
   margin: var(--space-1) 0 0;
   color: var(--ink-mist);
@@ -15191,7 +15156,7 @@ body.is-dragging-pane {
  * form fields — the header states what you are looking at, it is not a form. */
 .usage-stats-controls {
   display: flex;
-  flex-shrink: 0;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
 }
@@ -15250,6 +15215,7 @@ body.is-dragging-pane {
 .usage-stats-body {
   margin-top: var(--space-4);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-4);
 }
 
@@ -15406,6 +15372,7 @@ body.is-dragging-pane {
 }
 
 .usage-stats-section {
+  container-type: inline-size;
   border: var(--rule-width) solid var(--edge-rule);
   border-radius: var(--radius-md);
   background: var(--surface-well);
@@ -15413,6 +15380,10 @@ body.is-dragging-pane {
 }
 
 .usage-stats-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-2);
   margin-bottom: var(--space-3);
 }
 
@@ -15427,19 +15398,19 @@ body.is-dragging-pane {
   margin: var(--space-1) 0 0;
   color: var(--ink-mist);
   font-size: var(--text-2xs);
+  overflow-wrap: anywhere;
 }
 
 .usage-stats-pair {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
   gap: var(--space-4);
 }
 
 /* ---- the day chart ----
  *
- * Ten columns whatever the data: a week of usage drawn as seven fat bars and
- * a month drawn as ten thin ones is a chart that changes shape with its
- * range, which reads as a different measurement rather than the same one. */
+ * Keep the same scale across days, including when the ten dates need two
+ * rows to fit their labels. */
 /* Orca's own geometry (`ClaudeUsageDailyChart.tsx:52-56`): `h-56` tall, ten
  * columns, `gap-3` between them. */
 .usage-chart {
@@ -15448,6 +15419,14 @@ body.is-dragging-pane {
   align-items: end;
   gap: var(--space-3);
   height: 224px;
+}
+
+@container settings (max-width: 619px) {
+  .usage-chart {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-auto-rows: minmax(0, 1fr);
+    gap: var(--space-1);
+  }
 }
 
 .usage-chart-column {
@@ -15578,12 +15557,6 @@ body.is-dragging-pane {
   font-variant-numeric: tabular-nums;
 }
 
-.usage-stats-section-head {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-2);
-}
-
 .usage-stats-section-head > div:first-child {
   min-width: 0;
 }
@@ -15596,7 +15569,7 @@ body.is-dragging-pane {
   gap: var(--space-1);
 }
 
-@media (min-width: 640px) {
+@container (min-width: 640px) {
   .usage-heatmap {
     grid-template-columns: repeat(21, minmax(0, 1fr));
   }
@@ -23197,20 +23170,17 @@ button.helper-sib:hover {
  * kinds of place. */
 .settings-view {
   container: settings-view / inline-size;
-  flex-wrap: wrap;
   position: absolute;
   inset: 0;
   /* Above the tab strip and whatever document is staged under it, and below
    * the floating terminal, which is drawn over every surface in this window
    * and keeps its keys accordingly. */
   z-index: 6;
-  /* Two columns — the rail and the pane — each scrolling on its own, the way
-   * Orca's settings does. The ground is `bg-background` (#0a0a0a), not the
-   * card surface: this screen replaces the window, so it stands on the
-   * window's own ground (`settings-view-shell … bg-background`,
-   * Settings-UurIK2fv.js:692). */
-  display: flex;
-  align-items: stretch;
+  /* Side by side both columns span the view. Stacked, the rail takes at
+   * most half the height and the frame gets the rest, even in a split. */
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: fit-content(50%) minmax(0, 1fr);
   background: var(--surface-abyss);
 }
 
@@ -23225,12 +23195,10 @@ button.helper-sib:hover {
  * +0.18em spaced Korean into 「AI 기 능」 — and the open row on the column's
  * chosen grey with no ring. */
 .settings-rail {
-  flex: none;
   width: 280px;
   border-right: var(--rule-width) solid var(--nav-plane-rule);
   display: flex;
   flex-direction: column;
-  min-height: 0;
   background: var(--nav-plane);
 }
 
@@ -23294,6 +23262,7 @@ button.helper-sib:hover {
  * the search glyph's room on the left (10px in, 16px wide, 8px to the text). */
 .settings-search-input {
   width: 100%;
+  min-width: 0;
   height: var(--control-height-sm);
   padding: 0 var(--space-2) 0 calc(var(--control-pad-inline) + 16px + var(--space-2));
   border: 0;
@@ -23307,12 +23276,6 @@ button.helper-sib:hover {
 
 .settings-search-input:hover {
   box-shadow: 0 0 0 var(--rule-width) var(--edge-mark);
-}
-
-.settings-search-input:focus-visible {
-  outline: var(--focus-ring);
-  outline-offset: calc(var(--focus-ring-offset) * -1);
-  box-shadow: none;
 }
 
 .settings-search-input::placeholder {
@@ -23380,30 +23343,9 @@ button.helper-sib:hover {
   color: var(--nav-plane-accent-ink);
 }
 
-.settings-rail-item:focus-visible,
-.settings-back:focus-visible {
-  outline: var(--focus-ring);
-  outline-offset: calc(var(--focus-ring-offset) * -1);
-  box-shadow: none;
-}
-
-/* The reading column inside it — the same measure the Task screen keeps, for
- * the same reason: a label on the left and its control a hand's width away on
- * the right is two facts, not one row. Orca's own is
- * `mx-auto max-w-4xl px-8 pt-10 pb-24`. */
-/* Orca's content column: `mx-auto max-w-4xl px-8 pt-10 pb-24`
- * (Settings-UurIK2fv.js:36206) — 896px centered, 32px sides, deep bottom
- * padding so the last control is not pinned to the window edge. */
-/* The pane column scrolls WHOLE, and the content is centred inside it.
- *
- * The original's two elements (`Settings.tsx:1218-1230`): an outer
- * `min-h-0 flex-1 overflow-y-auto` and an inner `mx-auto w-full max-w-4xl
- * px-8 pt-10`. Ours had been one element doing both jobs, which put the
- * scrollbar on the CONTENT's right edge — a rule floating in the middle of a
- * wide window, reading as the screen being cut short there — and left the
- * empty bands either side dead to the wheel. */
+/* Keep absolutely positioned screen-reader text inside the scroller too. */
 .settings-frame {
-  flex: 1;
+  position: relative;
   min-width: 0;
   padding: 40px 0 96px;
   overflow-y: auto;
@@ -23413,14 +23355,10 @@ button.helper-sib:hover {
   overflow-anchor: none;
 }
 
-/* The view wraps for its narrow layout (t-74119), and a wrapping flex line is
- * as tall as its tallest item: held to the view's height, the rail and the
- * pane each scroll on their own again instead of growing the line and handing
- * the scroll to the window, rail and search box included. The narrow layout
- * below sets its own bounds. */
 .settings-rail,
 .settings-frame {
-  max-height: 100%;
+  grid-row: 1 / -1;
+  min-height: 0;
 }
 
 /* The column FILLS, and the reading bound rides the prose instead.
@@ -23455,9 +23393,8 @@ button.helper-sib:hover {
   container: settings / inline-size;
 }
 
-/* The one-line helpers under a field are sentences too, so they keep a measure
- * now that the column around them has none. Scoped to the settings screen: the
- * same two classes stand in dialogs whose own width is already the bound. */
+/* Limit prose, not live status rows or dialogs that share these classes. */
+.settings-pane .settings-row-desc:not([role="status"]),
 .settings-pane .settings-hint,
 .settings-pane .settings-note {
   max-width: 60ch;
@@ -23614,19 +23551,26 @@ button.helper-sib:hover {
  * list. */
 .settings-subhead--acts {
   display: flex;
+  flex-wrap: wrap;
   align-items: start;
   justify-content: space-between;
   gap: var(--space-3);
 }
 
+.settings-subhead--acts > :first-child {
+  flex: 1 1 var(--field-md);
+  min-width: 0;
+}
+
+.settings-subhead-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
 .ui-zoom-setting {
   align-items: center;
   padding-block: var(--space-3);
-}
-
-.ui-zoom-setting > :first-child {
-  flex: 1 1 220px;
-  min-width: 0;
 }
 
 /* A Geist control at a control's height: the ring around the whole stepper,
@@ -23692,26 +23636,17 @@ button.helper-sib:hover {
   font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 720px) {
-  .ui-zoom-setting {
-    align-items: stretch;
-    flex-direction: column;
-  }
-
+@container settings (max-width: 619px) {
   .ui-zoom-control {
     width: 100%;
+    min-width: 0;
     margin-left: 0;
   }
 }
 
-.left-sidebar-appearance-setting {
+.left-sidebar-appearance-setting,
+.usage-percentage-setting {
   align-items: center;
-  flex-wrap: wrap;
-}
-
-.left-sidebar-appearance-setting > :first-child {
-  flex: 1 1 220px;
-  min-width: 0;
 }
 
 .left-sidebar-appearance-choice {
@@ -23925,7 +23860,7 @@ button.helper-sib:hover {
   height: 12px;
 }
 
-@media (max-width: 760px) {
+@container settings (max-width: 619px) {
   .terminal-color-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -23933,14 +23868,6 @@ button.helper-sib:hover {
 
 /* Orca puts Used / Remaining first inside Status Bar. The choice is a single
  * compact control, while its explanatory copy keeps the flexible width. */
-.usage-percentage-setting {
-  align-items: center;
-}
-
-.usage-percentage-setting > :first-child {
-  min-width: 0;
-}
-
 .usage-percentage-choice {
   min-width: 164px;
   margin-bottom: 0;
@@ -24030,9 +23957,10 @@ button.helper-sib:hover {
 
 .settings-scope-line {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: var(--space-3);
+  gap: var(--space-1) var(--space-3);
   margin: 0 var(--space-4) var(--space-3);
   padding-bottom: var(--space-3);
   border-bottom: var(--rule-width) solid var(--edge-rule);
@@ -24042,11 +23970,9 @@ button.helper-sib:hover {
 
 .settings-scope-line code {
   min-width: 0;
-  overflow: hidden;
+  overflow-wrap: anywhere;
   color: var(--ink-chalk);
   font-family: var(--font-mono);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* Integration providers form one divided list. Each provider gets one row of
@@ -24070,7 +23996,6 @@ button.helper-sib:hover {
 .integration-actions,
 .integration-site,
 .integration-site-actions,
-.settings-option-row,
 .settings-action-row {
   display: flex;
   align-items: center;
@@ -24335,39 +24260,6 @@ button.integration-context-action:hover {
   color: var(--signal-halt);
 }
 
-/* ---- SSH targets (1-g55a) ----------------------------------------------
- *
- * Orca's `SshPane` draws a header row over a stack of cards rather than the
- * ruled rows the integration lists use: a target is a machine, and a machine
- * is a thing you look at one of. Tokens only — the status dot has one state in
- * this slice and reads as OFF, which is what a target with no connection is. */
-.ssh-target-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--space-4);
-  flex-wrap: wrap;
-}
-
-.ssh-target-head-copy {
-  flex: 1;
-  min-width: 0;
-}
-
-.ssh-target-head-title {
-  margin: 0;
-  color: var(--ink-chalk);
-  font-size: var(--text-sm);
-  font-weight: 600;
-}
-
-.ssh-target-head-hint {
-  margin: var(--space-1) 0 0;
-  color: var(--ink-mist);
-  font-size: var(--text-xs);
-  line-height: var(--leading-body);
-}
-
 /* 브라우저 프로필 목록. 행 하나가 쿠키 단지 하나이고, 그 안에서 읽을 것은
  * 이름과 "마지막으로 어디에서 마셨나" 두 줄뿐이다 — 원본의 같은 행
  * (`BrowserProfileRow.tsx`)이 세는 만료 개수는 다음 판이다. */
@@ -24394,7 +24286,8 @@ button.integration-context-action:hover {
   text-align: center;
 }
 
-.browser-profile-row {
+.browser-profile-row,
+.ssh-target-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -24403,20 +24296,27 @@ button.integration-context-action:hover {
   border: var(--rule-width) solid var(--edge-rule);
   border-radius: var(--radius-md);
   background: var(--surface-deck);
-  /* 카드 자체가 "새 탭 기본으로" 단추다(role=button) — 원본 BrowserProfileRow. */
+}
+
+.browser-profile-row {
+  position: relative;
+  isolation: isolate;
   cursor: pointer;
   transition:
     border-color var(--motion-fast) var(--ease-standard),
     background var(--motion-fast) var(--ease-standard);
 }
 
-.browser-profile-row:hover:not(.is-active) {
-  background: var(--row-hover);
+/* Keep the card's padding clickable without nesting the other actions. */
+.browser-profile-identity::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
 }
 
-.browser-profile-row:focus-visible {
-  outline: 2px solid var(--ink-chalk);
-  outline-offset: 2px;
+.browser-profile-row:hover:not(.is-active) {
+  background: var(--row-hover);
 }
 
 /* 새 탭이 입는 프로필. 원본의 활성 카드(border-foreground/20 bg-accent/15)를
@@ -24427,19 +24327,18 @@ button.integration-context-action:hover {
   border-color: color-mix(in srgb, var(--ink-chalk) 22%, var(--edge-rule));
 }
 
-.browser-profile-identity {
-  flex: 1;
+.browser-profile-identity,
+.ssh-target-identity {
+  flex: 1 1 var(--field-sm);
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .browser-profile-name {
   margin: 0;
-  overflow: hidden;
   color: var(--ink-chalk);
   font-size: var(--text-sm);
   font-weight: 550;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .browser-profile-note {
@@ -24448,15 +24347,13 @@ button.integration-context-action:hover {
   font-size: var(--text-2xs);
 }
 
-.browser-profile-head {
+.browser-profile-head,
+.ssh-target-name {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-}
-
-.browser-profile-head .browser-profile-name {
-  flex: 0 1 auto;
 }
 
 /* "활성" — 이 프로필이 새 탭의 기본이라는 작은 알약. */
@@ -24484,9 +24381,11 @@ button.integration-context-action:hover {
   line-height: 1.5;
 }
 
-.browser-profile-acts {
+.browser-profile-acts,
+.ssh-target-acts {
   display: flex;
-  flex: none;
+  flex-wrap: wrap;
+  margin-inline-start: auto;
   align-items: center;
   gap: var(--space-2);
 }
@@ -24615,40 +24514,15 @@ button.integration-context-action:hover {
   text-align: center;
 }
 
-.ssh-target-row {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-3);
-  border: var(--rule-width) solid var(--edge-rule);
-  border-radius: var(--radius-md);
-  background: var(--surface-deck);
-}
-
 .ssh-target-mark {
   flex: none;
   color: var(--ink-mist);
 }
 
-.ssh-target-identity {
-  flex: 1;
-  min-width: 0;
-}
-
 .ssh-target-name {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
   color: var(--ink-chalk);
   font-size: var(--text-sm);
   font-weight: 550;
-}
-
-.ssh-target-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* `size-2` in Orca, and one colour per status. Only `disconnected` can be
@@ -24757,24 +24631,12 @@ button.integration-context-action:hover {
   font-weight: 400;
 }
 
-.ssh-target-endpoint {
+.ssh-target-endpoint,
+.ssh-target-probe {
   display: block;
-  overflow: hidden;
   margin-top: var(--space-1);
   color: var(--ink-mist);
   font-size: var(--text-xs);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* What the Test button learned, on the card that asked. */
-.ssh-target-probe {
-  display: block;
-  overflow: hidden;
-  margin-top: var(--space-1);
-  font-size: var(--text-xs);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .ssh-target-probe[data-tone="wait"] { color: var(--ink-mist); }
@@ -24782,8 +24644,6 @@ button.integration-context-action:hover {
 .ssh-target-probe[data-tone="halt"] { color: var(--signal-halt); }
 
 .ssh-target-acts {
-  display: flex;
-  flex: none;
   gap: var(--space-1);
 }
 
@@ -26120,9 +25980,9 @@ button.integration-context-action:hover {
   border-top: var(--rule-width) solid var(--edge-rule);
 }
 
-/* Dynamic Jira rows use these class hooks. Selection owns the flexible first
- * column; test and disconnect remain reachable at the end of the row. */
+/* Keep the identity and status readable even when a host has several actions. */
 .integration-site {
+  flex-wrap: wrap;
   gap: var(--space-3);
   min-height: 44px;
   padding: var(--space-2) 0;
@@ -26131,8 +25991,9 @@ button.integration-context-action:hover {
 
 .integration-site-pick,
 .integration-site-summary {
-  flex: 1;
+  flex: 1 1 var(--field-sm);
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .integration-site-pick {
@@ -26146,15 +26007,13 @@ button.integration-context-action:hover {
 }
 
 .integration-site-summary {
-  overflow: hidden;
   color: var(--ink-mist);
   font-size: var(--text-xs);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .integration-site-actions {
-  flex: none;
+  flex-wrap: wrap;
+  margin-inline-start: auto;
   gap: var(--space-1);
 }
 
@@ -26189,12 +26048,12 @@ button.integration-context-action:hover {
   margin: var(--space-3) 0 0 var(--integration-indent);
 }
 
-/* Settings rows that carry a status use the same left inset as ordinary
- * switches and keep the status at the far edge. Unsupported rows remain in
- * the information architecture without presenting a working-looking toggle. */
+.settings-pane :is(.integration-form-grid, .second-brain-picker) > .settings-field {
+  padding: 0;
+}
+
+/* Each label owns both columns, including fields that stack in a narrow pane. */
 .settings-option-row {
-  justify-content: space-between;
-  gap: var(--space-3);
   min-height: 40px;
 }
 
@@ -26202,29 +26061,9 @@ button.integration-context-action:hover {
   border-top: var(--rule-width) solid var(--edge-rule);
 }
 
-.settings-option-row > .settings-check {
-  flex: 1;
-  min-width: 0;
-}
-
-.settings-option-row > .settings-state {
-  margin-right: var(--space-4);
-}
-
-/* A control at the end of an option row takes a rung, not the row. With no
- * `--field-w` of its own a select there resolved to the full 100% and
- * pressed the words beside it into a one-word column (알림 › 「작업을
- * 마쳤을 때」). It stands where the switches above it stand, 16px in. */
-.settings-view .settings-option-row > .settings-input {
-  flex: none;
-  width: min(100%, var(--field-md));
-  margin-inline-end: var(--space-4);
-}
-
-.settings-option-row--copy .settings-check {
+.settings-view .settings-option-row--copy > label {
   align-items: flex-start;
-  padding-top: var(--space-3);
-  padding-bottom: var(--space-3);
+  padding-block: var(--space-3);
 }
 
 .settings-option-row--copy label.settings-check > input {
@@ -26253,7 +26092,7 @@ button.integration-context-action:hover {
   border-top: var(--rule-width) solid var(--edge-rule);
 }
 
-.settings-judgment-actions {
+.settings-view .settings-action-row {
   flex-wrap: wrap;
 }
 
@@ -26282,17 +26121,7 @@ button.integration-context-action:hover {
 }
 
 #managed-judgment-panel .settings-action-row {
-  flex-wrap: wrap;
   margin-inline: 0;
-}
-
-.settings-pane[data-pane="judgment-models"] > .settings-section-head,
-.settings-pane[data-pane="judgment-models"] > .settings-card,
-.model-catalog > .settings-card,
-.model-catalog > .model-sources {
-  width: 100%;
-  max-width: 72rem;
-  margin-inline: auto;
 }
 
 .judgment-connection-settings {
@@ -26792,15 +26621,16 @@ progress:indeterminate::-webkit-progress-bar {
 
 .settings-command-meta,
 .settings-command-body {
-  overflow: hidden;
+  overflow-wrap: anywhere;
   color: var(--ink-mist);
   font-size: var(--text-2xs);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .settings-command-body {
+  overflow: hidden;
   font-family: var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .settings-command-delete {
@@ -27047,7 +26877,11 @@ progress:indeterminate::-webkit-progress-bar {
   word-break: var(--prose-word-break);
 }
 
-@media (max-width: 720px) {
+@container settings (max-width: 619px) {
+  .settings-view .btn {
+    white-space: normal;
+  }
+
   .settings-section-head--scoped {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -27056,8 +26890,14 @@ progress:indeterminate::-webkit-progress-bar {
     justify-self: start;
   }
 
+  .integration-provider {
+    --integration-indent: 0;
+  }
+
   .integration-provider-head {
     align-items: flex-start;
+    flex-wrap: wrap;
+    gap: var(--space-2);
   }
 
   .integration-facts,
@@ -27071,6 +26911,16 @@ progress:indeterminate::-webkit-progress-bar {
     border-left: 0;
   }
 
+  .integration-site:not(.developer-permission-row) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+
+  .integration-site-actions {
+    margin-inline-start: 0;
+  }
+
   .integration-actions {
     align-items: flex-start;
     flex-direction: column;
@@ -27080,29 +26930,25 @@ progress:indeterminate::-webkit-progress-bar {
     align-items: stretch;
   }
 
-  .second-brain-picker {
+  .second-brain-picker,
+  .integration-form-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .second-brain-picker #second-brain-detected-field {
-    grid-column: auto;
   }
 
   .developer-permission-row {
     align-items: flex-start;
-    flex-wrap: wrap;
   }
 
   .developer-permission-copy {
-    flex-basis: calc(100% - 96px);
+    flex-basis: var(--field-sm);
   }
 
   .developer-permission-row > .btn {
     width: 100%;
   }
 
-  .integration-form-grid {
-    grid-template-columns: minmax(0, 1fr);
+  .settings-view .keys-title {
+    flex-basis: var(--field-sm);
   }
 }
 
@@ -27318,6 +27164,10 @@ progress:indeterminate::-webkit-progress-bar {
   overflow-wrap: anywhere;
 }
 
+.agent-row-note:empty {
+  display: none;
+}
+
 /* 「로그인 필요」 (t-3996): the one note that changes what a launch does, so
  * it reads as a figure rather than as a footnote — the same ink the status
  * bar's signed-out word wears. */
@@ -27433,6 +27283,7 @@ progress:indeterminate::-webkit-progress-bar {
 .account-row {
   align-items: center;
   gap: var(--space-2);
+  overflow-wrap: anywhere;
 }
 
 /* The account's own gauge under its name (t-7538): the same quiet line the
@@ -27742,11 +27593,6 @@ progress:indeterminate::-webkit-progress-bar {
   flex-basis: 100%;
 }
 
-.has-pending-identity .agent-row-cmd {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
 .account-identity-choices {
   display: flex;
   flex-wrap: wrap;
@@ -27758,14 +27604,6 @@ progress:indeterminate::-webkit-progress-bar {
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-}
-
-/* A long email gives way to the badge rather than pushing it off the row —
- * Orca truncates the same span for the same reason (`AccountsPane.tsx:1432`). */
-.account-topline .agent-row-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* ---- a row whose login has come undone ------------------------------------
@@ -27857,6 +27695,7 @@ progress:indeterminate::-webkit-progress-bar {
  * the arguments that say so, and the way back to the default. */
 .agent-launch {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
@@ -27894,7 +27733,7 @@ progress:indeterminate::-webkit-progress-bar {
  * these declarations is where the two would start drifting apart. */
 .agent-launch-args,
 .agent-launch-env {
-  flex: 1;
+  flex: 1 1 var(--field-sm);
   min-width: 0;
   height: 20px;
   padding: 0 var(--space-1);
@@ -27913,7 +27752,6 @@ progress:indeterminate::-webkit-progress-bar {
 .agent-launch-args:focus,
 .agent-launch-env:focus {
   border-color: var(--edge-rule);
-  outline: var(--ring-width) solid color-mix(in srgb, var(--ring) 50%, transparent);
   color: var(--ink-chalk);
 }
 
@@ -27934,14 +27772,39 @@ progress:indeterminate::-webkit-progress-bar {
   background: var(--row-hover);
 }
 
+@container settings (max-width: 619px) {
+  .agent-row:has(> .agent-row-note) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    row-gap: var(--space-1);
+  }
+
+  .agent-row-link {
+    grid-area: 1 / 3;
+  }
+
+  .agent-row-note {
+    grid-column: 2 / -1;
+    margin-left: 0;
+  }
+
+  .account-row,
+  .account-topline,
+  .orch-title-row {
+    flex-wrap: wrap;
+  }
+
+  .account-row .account-body,
+  .account-pick {
+    flex-basis: var(--field-md);
+  }
+}
 
 /* A query that matches no section. Orca draws this where the section would
  * have been, in a dashed box (:30798-30804) — an empty content area with a
  * rail still full of names reads as a screen that failed to load. */
 .settings-nothing {
-  display: grid;
-  place-items: center;
-  min-height: 24rem;
+  overflow-wrap: anywhere;
   margin: 0;
   padding: var(--space-6);
   border: var(--rule-width) dashed var(--edge-rule);
@@ -32156,12 +32019,6 @@ progress:indeterminate::-webkit-progress-bar {
   box-shadow: 0 0 0 var(--rule-width) var(--edge-mark);
 }
 
-.settings-view .keys-search:focus-visible {
-  outline: var(--focus-ring);
-  outline-offset: calc(var(--focus-ring-offset) * -1);
-  box-shadow: none;
-}
-
 .qo--settings .keys-search::placeholder,
 .settings-view .keys-search::placeholder {
   color: var(--ink-mist);
@@ -32534,9 +32391,9 @@ progress:indeterminate::-webkit-progress-bar {
   font-size: var(--text-xs);
 }
 
-@media (max-width: 760px) {
+@container settings (max-width: 619px) {
   .settings-open-in-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     align-items: stretch;
   }
 
@@ -32801,10 +32658,22 @@ select {
   box-shadow: 0 0 0 var(--rule-width) var(--edge-mark);
 }
 
-.settings-view .settings-input:focus-visible {
+/* The same keyboard focus for row actions, switches and fields. Inset the
+ * outline where an edge or the zoom stepper would clip it. */
+.settings-view :focus-visible,
+.settings-view .settings-check input:focus-visible {
   outline: var(--focus-ring);
-  outline-offset: calc(var(--focus-ring-offset) * -1);
+  outline-offset: var(--focus-ring-offset);
   box-shadow: none;
+}
+
+.settings-rail-item:focus-visible,
+.settings-back:focus-visible,
+.settings-search-input:focus-visible,
+.settings-view .ui-zoom-control :focus-visible,
+.settings-view .keys-search:focus-visible,
+.settings-view .settings-input:focus-visible {
+  outline-offset: calc(var(--focus-ring-offset) * -1);
 }
 
 /* A file field is its button and the name it chose: the button is a Geist
@@ -32923,11 +32792,6 @@ select {
   box-shadow: var(--shadow-2);
   color: var(--ink-chalk);
   font-weight: 600;
-}
-
-.settings-view :is(.btn, .segment-btn, .icon-btn):focus-visible {
-  outline: var(--focus-ring);
-  outline-offset: var(--focus-ring-offset);
 }
 
 /* Something is set but not in force yet. Orca drew this as a bordered amber
@@ -33076,11 +32940,6 @@ select {
 
 .update-policy-option > input:checked::before {
   opacity: 1;
-}
-
-.update-policy-option > input:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--ai-accent) 60%, transparent);
-  outline-offset: 2px;
 }
 
 .update-policy-option > span {
@@ -34381,8 +34240,7 @@ input[type="search"]::-webkit-search-cancel-button {
 .orch-command code {
   flex: 1;
   min-width: 0;
-  overflow-x: auto;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   color: var(--ink-mist);
@@ -34621,17 +34479,16 @@ input[type="search"]::-webkit-search-cancel-button {
 }
 
 .worker-models-fields {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, max-content);
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
   gap: var(--space-1);
 }
 
-/* A table's cell holds two pickers side by side, so they are Geist's dense
- * control: 28px, an 8px lead and the chevron's own room on the right, the
- * model id in Label 12 Mono — the screen's 10px lead and wider chevron room
- * cut 「gpt-6-luna」 to 「gpt-6-lu」 here. */
+/* Use the pickers' own translated widths to decide when to stack them. */
 .settings-view .worker-models-fields .settings-input {
-  width: 100%;
+  flex: 1 1 auto;
+  width: auto;
   min-width: 0;
   height: var(--control-height-sm);
   padding-inline: var(--space-2) var(--space-5);
@@ -34928,8 +34785,7 @@ input[type="search"]::-webkit-search-cancel-button {
   font-size: var(--text-2xs);
 }
 
-@media (max-width: 760px) {
-  .computer-use-summary,
+@container settings (max-width: 619px) {
   .computer-use-permission {
     grid-template-columns: 20px minmax(0, 1fr);
   }
@@ -64393,7 +64249,6 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
  * a phone does. */
 .connection-steps { display: flex; flex-wrap: wrap; gap: var(--space-5); padding-inline-start: var(--space-5); color: var(--ink-mist); font: var(--type-label-12); }
 .connection-delete-note { flex-basis: 100%; min-width: 0; }
-.connection-delete-note .settings-action-row { flex-wrap: wrap; }
 .model-catalog { display: grid; gap: var(--space-5); min-width: 0; margin-block-start: var(--space-4); }
 .model-catalog > .settings-card { width: 100%; margin-block: 0; }
 .model-settings, .model-setup { display: grid; gap: var(--space-4); min-width: 0; padding: var(--space-4); }
@@ -64408,13 +64263,13 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 .model-role-title { margin: 0; color: var(--ink-chalk); font: var(--type-heading-16); }
 .model-step > h4, .model-question, .model-reco h4, .model-advanced-item > h4 { margin: 0 0 var(--space-2); color: var(--ink-chalk); font: var(--type-label-14); }
 .model-switch .settings-check { display: inline-flex; align-items: center; gap: var(--space-2); }
-.model-judgment-about { max-width: none; margin-block: var(--space-2) 0; }
+.model-judgment-about { margin-block: var(--space-2) 0; }
 .model-off { margin: var(--space-2) 0 0; padding: 0; }
 .model-lines { display: grid; min-width: 0; }
 .model-line { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-2) var(--space-3); min-width: 0; padding-block: var(--space-3); border-block-end: var(--rule-width) solid var(--edge-rule); }
 /* The last row of a group sits on the group's own edge. */
 .model-group .model-lines > .model-line:last-child { border-block-end: 0; }
-.model-line-copy { display: grid; gap: var(--space-1); flex: 1 1 var(--field-sm); min-width: 0; }
+.model-line-copy, .model-pick-copy, .model-group-copy { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-1); flex: 1 1 var(--field-sm); min-width: 0; }
 .model-line-name { color: var(--ink-chalk); font: var(--type-label-14); word-break: keep-all; overflow-wrap: break-word; }
 .model-line-way, .model-line-note { color: var(--ink-mist); font: var(--type-copy-13); word-break: keep-all; overflow-wrap: break-word; }
 .model-line-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); min-width: 0; }
@@ -64435,7 +64290,6 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 .model-pick { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-2) var(--space-3); min-width: 0; padding: var(--space-2) var(--space-2); border-radius: var(--radius-sm); cursor: pointer; transition: background var(--motion-fast) var(--ease-standard); }
 .model-pick:hover { background: var(--row-hover); }
 .model-pick > input { flex: none; margin-block-start: var(--space-1); }
-.model-pick-copy { display: grid; gap: var(--space-1); flex: 1 1 var(--field-sm); min-width: 0; }
 .model-pick-name { color: var(--ink-chalk); font: var(--type-label-13); word-break: keep-all; overflow-wrap: break-word; }
 .model-pick-way { color: var(--ink-mist); font: var(--type-copy-13); word-break: keep-all; overflow-wrap: break-word; }
 .model-names > summary { color: var(--ink-mist); font: var(--type-label-13); cursor: pointer; transition: color var(--motion-fast) var(--ease-standard); }
@@ -64459,11 +64313,11 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 .model-sources { display: grid; gap: var(--space-3); min-width: 0; }
 .model-sources-head { display: grid; gap: var(--space-1); min-width: 0; }
 .model-sources-title { margin: 0; color: var(--ink-chalk); font: var(--type-heading-16); letter-spacing: var(--tracking-heading-16); }
-.model-sources :is(.settings-row-desc, .settings-hint) { max-width: none; margin: 0; padding: 0; }
+.model-sources :is(.settings-row-desc, .settings-hint) { margin: 0; padding: 0; }
 .model-connections { display: grid; gap: var(--space-4); min-width: 0; }
 .model-group { min-width: 0; border-radius: var(--radius-md); background: var(--surface-deck); box-shadow: var(--shadow-border-small); }
 .model-group-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-4); padding: var(--space-3) var(--space-4); border-block-end: var(--rule-width) solid var(--edge-rule); }
-.model-group-copy { display: grid; gap: var(--space-1); flex: 1 1 var(--field-md); min-width: 0; }
+.model-group-copy { flex-basis: var(--field-md); }
 .model-group-title { margin: 0; color: var(--ink-chalk); font: var(--type-heading-14); letter-spacing: var(--tracking-heading-14); }
 .model-group-about { margin: 0; color: var(--ink-mist); font: var(--type-copy-13); word-break: var(--prose-word-break); overflow-wrap: break-word; }
 .model-group-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); min-width: 0; }
@@ -64490,13 +64344,29 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   .settings-frame > .settings-pane { padding-inline: var(--space-5); }
 }
 @container settings-view (max-width: 640px) {
-  .settings-rail { width: 100%; max-height: calc(var(--space-6) * 5); flex-basis: 100%; border-right: 0; border-bottom: var(--rule-width) solid var(--edge-rule); }
+  .settings-rail,
+  .settings-frame {
+    grid-column: 1 / -1;
+    grid-row: auto;
+  }
+  .settings-rail {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    width: auto;
+    max-height: calc(var(--space-6) * 5);
+    border-right: 0;
+    border-bottom: var(--rule-width) solid var(--nav-plane-rule);
+  }
   .settings-rail-top { padding-block: var(--space-2); }
-  .settings-frame { flex-basis: 100%; min-height: 0; max-height: calc(100% - var(--space-6) * 5 - var(--rule-width)); padding-block-start: var(--space-4); }
+  .settings-rail-list { grid-column: 1 / -1; padding-block: var(--space-2); }
+  .settings-frame { padding-block: var(--space-4) var(--space-5); }
+  .settings-frame > .settings-health,
+  .settings-frame > .settings-nothing,
   .settings-frame > .settings-pane { padding-inline: var(--space-3); }
 }
 @container settings (max-width: 640px) {
-  [data-connection-view] .settings-subhead--acts { flex-wrap: wrap; padding-inline: 0; }
+  [data-connection-view] .settings-subhead--acts { padding-inline: 0; }
   .model-line-actions { justify-content: flex-start; }
   .model-line .btn, .model-choice, .model-pick .btn, .model-group-actions .btn { white-space: normal; }
   .model-group-head, .model-runtimes { padding-inline: var(--space-3); }
@@ -66033,8 +65903,8 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 
 .ds-cell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-2);
-  justify-items: start;
   min-width: 0;
   padding: var(--space-3);
   border-right: var(--rule-width) solid var(--edge-rule);
@@ -66054,6 +65924,7 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
   font-style: normal;
 }
 
+.ds-cell .nav-row,
 .ds-cell .settings-input {
   width: 100%;
 }

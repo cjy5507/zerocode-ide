@@ -33,7 +33,7 @@ const INTERACTIVE_SELECTOR = [
 ].join(",");
 
 export async function settingsPaneIds(page) {
-  return page.locator(".settings-rail-item[data-pane]").evaluateAll((items) =>
+  return page.locator(".settings-rail-item[data-pane]:visible").evaluateAll((items) =>
     [...new Set(items.map((item) => item.dataset.pane).filter(Boolean))]);
 }
 

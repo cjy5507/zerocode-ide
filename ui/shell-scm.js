@@ -8892,8 +8892,7 @@ async function openSendToAgent(button, prompt, onDelivered, { submit = true, age
   door.appendChild(doorWords);
   door.addEventListener("click", () => {
     closeNoteSend();
-    setSettingsOpen(true);
-    showSettingsPane("agents");
+    setSettingsOpen(true, "agents");
   });
   host.appendChild(door);
   showing(notePop);

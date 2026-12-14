@@ -4155,6 +4155,8 @@
                 id="settings-search"
                 type="search"
                 autocomplete="off"
+                data-i18n-aria="settings.search"
+                aria-label="설정 검색"
                 data-i18n-placeholder="settings.search"
                 placeholder="설정 검색"
               />
@@ -4323,7 +4325,7 @@
         </div>
         <!-- A query that matches nothing says so where the section would have
              been. Orca's own words and its own dashed box (:30798-30804). -->
-        <p class="settings-nothing" id="settings-nothing" hidden></p>
+        <p class="settings-nothing" id="settings-nothing" role="status" hidden></p>
 
         <!-- Orca's `AgentsPane` (`plugin-command-keybindings-BRnuynSD.js:1420`).
              Its `TUI_AGENT_CONFIG` knows how to drive thirty-five agents; this
@@ -4351,7 +4353,7 @@
             새 터미널이 무엇을 띄울지. 「자동」은 설정의 터미널 명령을 그대로 씁니다.
           </p>
         </div>
-        <div class="agent-pills" id="agent-pills" role="group" data-i18n-aria="settings.agents.default" aria-label="기본 에이전트"></div>
+        <div class="agent-pills" id="agent-pills" role="group" tabindex="-1" data-i18n-aria="settings.agents.default" aria-label="기본 에이전트"></div>
 
         <!-- Orca 1.4.180's `AgentPermissionsSetting`: one global choice backed
              by the same per-agent args/env document the rows below expose.
@@ -4500,16 +4502,14 @@
              (it switches and says so). Every account's own gauge is read as
              that account, and only a pane standing at its quota wall ever
              moves — a working pane keeps the login it was started with. -->
-        <div class="settings-grid">
-          <label class="settings-field">
-            <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
-            <select class="settings-input" id="account-autoswitch">
-              <option value="off" data-i18n="settings.accounts.autoSwitchOff">끔</option>
-              <option value="ask" data-i18n="settings.accounts.autoSwitchAsk">물어보기</option>
-              <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
-            </select>
-          </label>
-        </div>
+        <label class="settings-field">
+          <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
+          <select class="settings-input" id="account-autoswitch">
+            <option value="off" data-i18n="settings.accounts.autoSwitchOff">끔</option>
+            <option value="ask" data-i18n="settings.accounts.autoSwitchAsk">물어보기</option>
+            <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
+          </select>
+        </label>
         <p class="settings-hint" data-i18n="settings.accounts.autoSwitchHint">계정마다 사용량을 따로 읽어, 고른 계정이 한도에 가까워지면 남은 몫이 가장 큰 계정으로 다음 소환을 보냅니다. 일하는 판은 제 로그인으로 계속하고, 한도에 닿은 판만 같은 대화·같은 자리로 새 계정에서 이어집니다.</p>
         <p class="settings-hint account-switch-note" id="account-switch-note" hidden>
           <span id="account-switch-said"></span>
@@ -4538,16 +4538,14 @@
         </div>
         <div class="agent-list" id="codex-account-list"></div>
         <p class="settings-hint" id="codex-account-note"></p>
-        <div class="settings-grid">
-          <label class="settings-field">
-            <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
-            <select class="settings-input" id="codex-autoswitch" data-person-only>
-              <option value="off" data-i18n="settings.accounts.autoSwitchOff">끔</option>
-              <option value="ask" data-i18n="settings.accounts.autoSwitchAsk">물어보기</option>
-              <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
-            </select>
-          </label>
-        </div>
+        <label class="settings-field">
+          <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
+          <select class="settings-input" id="codex-autoswitch" data-person-only>
+            <option value="off" data-i18n="settings.accounts.autoSwitchOff">끔</option>
+            <option value="ask" data-i18n="settings.accounts.autoSwitchAsk">물어보기</option>
+            <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
+          </select>
+        </label>
         <p class="settings-hint" data-i18n="settings.codexAccounts.autoSwitchHint">고른 계정의 사용량을 읽어 한도에 가까워지면 남은 몫이 가장 큰 관리 계정으로 바꿉니다. 바꾸면 쉬는 Codex 판은 바로, 일하는 판은 턴이 끝난 뒤 같은 대화로 새 계정에서 이어지고, 원장 워커는 제 로그인으로 계속합니다. 물어보기에서는 제안 줄의 확인을 누를 때만 바꿉니다.</p>
         <p class="settings-hint account-switch-note" id="codex-switch-note" role="status" aria-live="polite" hidden>
           <span id="codex-switch-said"></span>
@@ -4568,7 +4566,7 @@
               agy CLI는 기기의 단일 자격 증명 슬롯을 쓰므로, 저장한 프로필을 전환하면 그 슬롯이 선택한 계정으로 바뀝니다.
             </p>
           </div>
-          <div class="settings-action-row">
+          <div class="settings-subhead-actions">
             <button class="btn" id="antigravity-account-save" type="button" data-i18n="settings.antigravityAccounts.saveCurrent">현재 계정 저장</button>
             <button class="btn" id="antigravity-account-add" type="button" data-i18n="settings.antigravityAccounts.add">계정 추가</button>
           </div>
@@ -4589,16 +4587,14 @@
         </div>
         <div class="agent-list" id="antigravity-account-list"></div>
         <p class="settings-hint" id="antigravity-account-note"></p>
-        <div class="settings-grid">
-          <label class="settings-field">
-            <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
-            <select class="settings-input" id="antigravity-autoswitch">
-              <option value="off" data-i18n="settings.accounts.autoSwitchOff">끔</option>
-              <option value="ask" data-i18n="settings.accounts.autoSwitchAsk">물어보기</option>
-              <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
-            </select>
-          </label>
-        </div>
+        <label class="settings-field">
+          <span class="settings-label" data-i18n="settings.accounts.autoSwitch">한도 앞에서 계정 자동 전환</span>
+          <select class="settings-input" id="antigravity-autoswitch">
+            <option value="off" data-i18n="settings.accounts.autoSwitchOff">끔</option>
+            <option value="ask" data-i18n="settings.accounts.autoSwitchAsk">물어보기</option>
+            <option value="auto" data-i18n="settings.accounts.autoSwitchAuto">자동</option>
+          </select>
+        </label>
         <p class="settings-hint" data-i18n="settings.antigravityAccounts.autoSwitchHint">활성 계정의 최근 사용량과 저장된 계정의 마지막 기록을 비교해 새 agy 실행 전 기본 계정을 바꿉니다. 비활성 계정은 전환 전까지 백그라운드에서 키체인을 바꾸지 않습니다.</p>
         <p class="settings-hint account-switch-note" id="antigravity-switch-note" hidden>
           <span id="antigravity-switch-said"></span>
@@ -5780,11 +5776,11 @@
                     data-state="unchecked" data-i18n="settings.integrations.unchecked">확인 전</span>
             </header>
             <div class="second-brain-picker">
-              <label class="settings-field" id="second-brain-detected-field" for="second-brain-detected" hidden>
+              <label class="settings-field" data-field="full" id="second-brain-detected-field" for="second-brain-detected" hidden>
                 <span class="settings-label" data-i18n="settings.secondBrain.detected">감지된 Obsidian 볼트</span>
                 <select class="settings-input" id="second-brain-detected"></select>
               </label>
-              <label class="settings-field" for="second-brain-path">
+              <label class="settings-field" data-field="full" for="second-brain-path">
                 <span class="settings-label" data-i18n="settings.secondBrain.path">볼트 경로</span>
                 <input class="settings-input settings-input--mono" id="second-brain-path" type="text" readonly
                        data-i18n-placeholder="settings.secondBrain.pathPlaceholder"
@@ -5974,21 +5970,17 @@
         <section class="settings-pane" data-pane="ssh" hidden
                  data-keywords="ssh 호스트 터미널 원격 서버 연결 폰 휴대폰 아이폰 안드로이드 알림 푸시 페어링 QR 코드 Tailscale Serve phone mobile iPhone Android remote link server host push notification pairing">
         <header class="settings-section-head">
-          <h2 class="settings-section-title" data-i18n="settings.ssh.title">SSH 호스트</h2>
+          <h2 class="settings-section-title" id="ssh-target-list-title" data-i18n="settings.ssh.title">SSH 호스트</h2>
           <p class="settings-section-desc" data-i18n="settings.ssh.about">
             SSH로 기존 머신을 추가해 프로젝트와 워크스페이스를 그곳에서 실행합니다.
           </p>
         </header>
         <div class="settings-card">
-          <header class="ssh-target-head">
-            <div class="ssh-target-head-copy">
-              <h3 class="ssh-target-head-title" id="ssh-target-list-title"
-                  data-i18n="settings.ssh.saved">SSH 호스트</h3>
-              <p class="ssh-target-head-hint" data-i18n="settings.ssh.savedHint">
-                대상은 이 기기의 설정에만 저장되며, 열쇠 파일은 경로만 기록합니다.
-              </p>
-            </div>
-            <div class="integration-actions">
+          <header class="settings-subhead settings-subhead--acts">
+            <p class="settings-subhead-desc" data-i18n="settings.ssh.savedHint">
+              대상은 이 기기의 설정에만 저장되며, 열쇠 파일은 경로만 기록합니다.
+            </p>
+            <div class="settings-subhead-actions">
               <button class="btn" id="ssh-target-import" type="button">
                 <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg>
                 <span data-i18n="settings.ssh.import">가져오기</span>
@@ -6231,12 +6223,12 @@
               </div>
             </header>
             <div class="integration-form-grid">
-              <label class="settings-field" for="local-network-host">
+              <label class="settings-field" data-field="full" for="local-network-host">
                 <span class="settings-label" data-i18n="settings.permissions.host">호스트</span>
                 <input class="settings-input settings-input--mono" id="local-network-host" type="text"
                        autocomplete="off" spellcheck="false" placeholder="build-box.local" />
               </label>
-              <label class="settings-field" for="local-network-port">
+              <label class="settings-field" data-field="full" for="local-network-port">
                 <span class="settings-label" data-i18n="settings.permissions.port">포트</span>
                 <input class="settings-input" id="local-network-port" type="number"
                        min="1" max="65535" step="1" inputmode="numeric" value="22" />
@@ -6380,7 +6372,7 @@
             자주 쓰는 터미널 입력이나 에이전트 프롬프트를 프로젝트별 또는 전역으로 저장합니다.
           </p>
         </header>
-        <div class="settings-card settings-card--list">
+        <div class="settings-card">
           <div class="settings-subhead settings-subhead--acts">
             <div>
               <h3 class="settings-subhead-title" data-i18n="settings.quickCommands.saved">저장됨</h3>
@@ -6872,7 +6864,7 @@
           </div>
           <span class="settings-badge" id="term-session-count" aria-live="polite"></span>
         </div>
-        <div class="settings-card settings-card--list">
+        <div class="settings-card">
           <div class="settings-command-list" id="term-session-list" role="list"
                aria-busy="false"></div>
           <p class="settings-empty" id="term-session-empty"
@@ -6944,11 +6936,8 @@
         <div class="stats-head" id="stats-head"></div>
 
         <div class="settings-card settings-usage">
-          <div class="settings-action-row">
-            <label class="settings-field settings-usage-provider" for="settings-usage-provider">
-              <span class="settings-label" data-i18n="settings.stats.provider">제공자</span>
-              <select class="settings-input" id="settings-usage-provider"></select>
-            </label>
+          <div class="usage-stats-head">
+            <h3 class="settings-subhead-title" data-i18n="usage.title">플랜 사용량</h3>
             <button class="btn" id="settings-usage-refresh" type="button">
               <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
               <span data-i18n="usage.refresh">다시 확인</span>
@@ -6967,7 +6956,7 @@
         <div class="settings-card usage-stats">
           <div class="usage-stats-head">
             <div class="usage-stats-heading">
-              <h3 class="usage-stats-title" data-i18n="stats.analytics">사용량 분석</h3>
+              <h3 class="settings-subhead-title" data-i18n="stats.analytics">사용량 분석</h3>
               <p class="usage-stats-status" id="usage-stats-status" role="status" aria-live="polite"></p>
             </div>
             <!-- The original puts ONE control on this row — the provider —
@@ -8073,19 +8062,19 @@
             </label>
           </div>
           <div class="settings-option-row settings-option-row--copy">
-            <label class="settings-check" for="notify-finish-mode">
-              <span>
+            <label class="settings-field" data-field="md" for="notify-finish-mode">
+              <span class="settings-field-copy">
                 <span class="settings-label" data-i18n="settings.notifications.completion">작업을 마쳤을 때</span>
                 <span class="settings-row-desc" data-i18n="settings.notifications.completionHint">
                   막힘은 10초, 끝남은 1분 동안 그대로 남아 있어야 알립니다. 긴 작업만은 1분 이상 걸린 턴만 알립니다.
                 </span>
               </span>
+              <select class="settings-input" id="notify-finish-mode" data-i18n-aria="settings.notifications.completion" aria-label="작업을 마쳤을 때">
+                <option value="off" data-i18n="settings.notifications.finishOff">끔</option>
+                <option value="long" data-i18n="settings.notifications.finishLong">1분 이상 걸린 작업만</option>
+                <option value="always" data-i18n="settings.notifications.finishAlways">항상</option>
+              </select>
             </label>
-            <select class="settings-input" id="notify-finish-mode" data-i18n-aria="settings.notifications.completion" aria-label="작업을 마쳤을 때">
-              <option value="off" data-i18n="settings.notifications.finishOff">끔</option>
-              <option value="long" data-i18n="settings.notifications.finishLong">1분 이상 걸린 작업만</option>
-              <option value="always" data-i18n="settings.notifications.finishAlways">항상</option>
-            </select>
           </div>
           <div class="settings-action-row">
             <p class="settings-inline-status" id="notify-test-status" role="status" aria-live="polite"></p>
@@ -8113,35 +8102,22 @@
           </div>
           <!-- The way back for each task source's Hide action. These controls
                change visibility; they never install or authenticate a provider. -->
-          <div class="settings-option-row">
-            <label class="settings-check" for="show-source-jira">
-              <input type="checkbox" id="show-source-jira" />
-              <span class="settings-label">Jira</span>
-            </label>
-            <span class="settings-state" data-state="available" data-i18n="settings.sources.available">표시 가능</span>
-          </div>
-          <div class="settings-option-row">
-            <label class="settings-check" for="show-source-github">
-              <input type="checkbox" id="show-source-github" />
-              <span class="settings-label">GitHub</span>
-            </label>
-            <span class="settings-state" data-state="available" data-i18n="settings.sources.available">표시 가능</span>
-          </div>
-          <div class="settings-option-row">
-            <label class="settings-check" for="show-source-gitlab">
-              <input type="checkbox" id="show-source-gitlab" />
-              <span class="settings-label">GitLab</span>
-            </label>
-            <span class="settings-state" data-state="available" data-i18n="settings.sources.available">표시 가능</span>
-          </div>
-          <div class="settings-option-row">
-            <label class="settings-check" for="show-source-linear">
-              <input type="checkbox" id="show-source-linear" />
-              <span class="settings-label">Linear</span>
-            </label>
-            <span class="settings-state" data-state="available"
-                  data-i18n="settings.sources.available">표시 가능</span>
-          </div>
+          <label class="settings-check settings-option-row" for="show-source-jira">
+            <input type="checkbox" id="show-source-jira" />
+            <span class="settings-label">Jira</span>
+          </label>
+          <label class="settings-check settings-option-row" for="show-source-github">
+            <input type="checkbox" id="show-source-github" />
+            <span class="settings-label">GitHub</span>
+          </label>
+          <label class="settings-check settings-option-row" for="show-source-gitlab">
+            <input type="checkbox" id="show-source-gitlab" />
+            <span class="settings-label">GitLab</span>
+          </label>
+          <label class="settings-check settings-option-row" for="show-source-linear">
+            <input type="checkbox" id="show-source-linear" />
+            <span class="settings-label">Linear</span>
+          </label>
           <label class="settings-field settings-field--separated" for="task-default-source">
             <span class="settings-label" data-i18n="settings.sources.default">기본 작업 소스</span>
             <select class="settings-input" id="task-default-source">
