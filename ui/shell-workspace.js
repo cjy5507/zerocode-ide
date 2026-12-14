@@ -4888,7 +4888,9 @@ function dressWorktreeLanding(row, state, phase) {
   const landing = worktreeLandings.get(path);
   // The mark folds closed and superseded work into no phase (`worktreeMark`); the chip reads the ledger's
   // ranked phase for those two itself, so a closed attempt's old drift is not painted as a clash (t-186151).
-  const ranked = landing && phase === "" ? worktreeReviewPhase(path) : "";
+  const ranked = landing && phase === "" && WORKTREE_LEDGER_REFINES.has(WORKTREE_INDICATOR[state] ?? "inactive")
+    ? worktreeReviewPhase(path)
+    : "";
   const say = landing
     ? worktreeLandingSay(landing, {
       phase: ranked === "closed" || ranked === "superseded" ? ranked : phase,

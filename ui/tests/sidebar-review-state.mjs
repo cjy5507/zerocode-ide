@@ -1113,6 +1113,7 @@ export async function testSidebarReviewState({ browser, origin, ok, faults }) {
       "/r/x-mixrev": { closed: { kind: "folded", into: "t-902" }, term: 8121, hook: "done", stage: "report_only" },
       "/r/x-mixwork": { closed: { kind: "folded", into: "t-902" }, term: 8122, hook: "working", stage: "working" },
       "/r/x-landed": { closed: { kind: "folded", into: "t-902" }, landed: true },
+      "/r/x-folded-live": { closed: { kind: "folded", into: "t-902" }, term: 8123, hook: "working", unseated: true },
     };
     const closedLanding = await page.evaluate(async (scene) => {
       setLocale("ko", { persist: false });
@@ -1158,8 +1159,10 @@ export async function testSidebarReviewState({ browser, origin, ok, faults }) {
           tabs.push({ kind: "term", worktree: path, id: `tab-${one.term}`, layout: { type: "leaf", term: one.term } });
           paneAgents.set(one.term, "claude");
           tell("hook:agent", { term: one.term, state: one.hook, agent: "claude", session: `s-${one.term}` });
-          added.push(row({ worker: `w-${path.slice(3)}-2`, checkout: path, term: one.term, task: "second attempt",
-            task_id: "t-902", reported: one.stage === "report_only", progress: { stage: one.stage } }));
+          if (!one.unseated) {
+            added.push(row({ worker: `w-${path.slice(3)}-2`, checkout: path, term: one.term, task: "second attempt",
+              task_id: "t-902", reported: one.stage === "report_only", progress: { stage: one.stage } }));
+          }
         }
       }
       const settle = async (payload, done) => {
@@ -1231,6 +1234,12 @@ export async function testSidebarReviewState({ browser, origin, ok, faults }) {
       "work no ledger closed keeps the red clash it always had — with no phase, with a vouched one, and on the sidebar's chip",
       [landSaid.plain, landSaid.vouched, clash].every((one) => one.tone === "conflict" && one.word.startsWith("미반영 2 · 충돌 3")),
       JSON.stringify({ plain: landSaid.plain, vouched: landSaid.vouched, clash }),
+    );
+    const live = landChips["/r/x-folded-live"];
+    ok(
+      "a checkout with a folded ledger record but a live unseated session streaming in it keeps the red clash, 미반영 2 · 충돌 3 — a ledger verdict never speaks over live work",
+      live.tone === "conflict" && live.word?.startsWith("미반영 2 · 충돌 3"),
+      JSON.stringify(live),
     );
     const landedClosed = landChips["/r/x-landed"];
     ok(
