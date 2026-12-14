@@ -38,6 +38,9 @@ use runtime::message_stream::{
 };
 use runtime::PermissionMode;
 
+#[cfg(unix)]
+const PASTE_LIMIT_NOTICE: &str = "Paste discarded: limit is 16 MiB. Paste smaller sections.";
+
 use super::agents;
 use super::bell;
 use super::transcript;
@@ -3567,7 +3570,7 @@ impl Ui {
             }
             #[cfg(unix)]
             Event::Paste(text) if text.is_empty() => {
-                self.note(SystemLevel::Warn, "Paste discarded: limit is 16 MiB. Paste smaller sections.");
+                self.note(SystemLevel::Warn, PASTE_LIMIT_NOTICE);
                 KeyOutcome::Nothing
             }
             Event::Paste(text) => {
@@ -5792,7 +5795,7 @@ impl Ui {
             Event::Paste(_) if closing => false,
             #[cfg(unix)]
             Event::Paste(text) if text.is_empty() => {
-                self.note(SystemLevel::Warn, "Paste discarded: limit is 16 MiB. Paste smaller sections.");
+                self.note(SystemLevel::Warn, PASTE_LIMIT_NOTICE);
                 true
             }
             Event::Paste(text) => {
@@ -17140,6 +17143,19 @@ mod tests {
                 assert_eq!(decision.try_recv(), Ok(PermissionDecision::Deny), "{entry} {seq:?}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_paste_posts_limit_warning_in_idle() {
+        let mut ui = test_ui();
+        let outcome = ui.idle_input_event(&crossterm::event::Event::Paste(String::new()), false);
+        assert!(matches!(outcome, super::KeyOutcome::Nothing));
+        let history: Vec<String> = ui.pending_history.iter().map(super::Line::plain).collect();
+        assert!(
+            history.iter().any(|row| row.contains(super::PASTE_LIMIT_NOTICE)),
+            "expected PASTE_LIMIT_NOTICE in pending_history: {history:#?}"
+        );
     }
 
     #[cfg(unix)]
