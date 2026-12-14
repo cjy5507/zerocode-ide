@@ -46,7 +46,6 @@ const PERSON_ONLY_BOTS_COMMANDS: &[&str] = &[
     "bots_send_message",
     "bots_continue_relay",
     "bots_stop_relay",
-    "bots_peer_reply",
     "bots_queue_enqueue",
     "bots_queue_cancel",
     "bots_queue_resume",
@@ -166,8 +165,7 @@ fn person_only_bots_commands_carry_hand_and_check_person() {
         );
         assert!(
             !pressed.contains(&format!("invokeCmd(\"{command}\""))
-                && (command == "bots_peer_reply"
-                    || pressed.contains(&format!("invokePerson(\"{command}\""))),
+                && pressed.contains(&format!("invokePerson(\"{command}\"")),
             "ui/bots/bots.js must press `{command}` through `invokePerson`, with the person's hand"
         );
     }
@@ -288,7 +286,6 @@ fn bots_turns_run_on_the_blocking_pool_not_the_async_runtime() {
     let code = shipped_bots_cmd();
     for command in [
         "bots_send_message",
-        "bots_peer_reply",
         "bots_continue_relay",
         "bots_discussion_round",
         "bots_stop_relay",
@@ -610,12 +607,6 @@ fn a_stopped_turn_keeps_nothing_asks_no_peer_and_starts_nothing_queued() {
         routines.contains("Some(Err(error))iferror.is_cancelled()=>{}"),
         "a routine run the person stopped is recorded as a failure"
     );
-    let peer = squash(block_after(&code, "fn peer_reply_turn("));
-    assert!(
-        peer.contains("error.is_cancelled()")
-            && peer.contains("finish_guard.final_mood=BotMood::Idle;"),
-        "a manual peer reply the person stopped is left as a failed turn"
-    );
 
     // The command itself: the person's press, naming the room and the bot.
     let command = squash(block_after(&code, "fn bots_cancel_turn("));
@@ -931,21 +922,19 @@ fn a_routine_run_that_failed_keeps_why() {
 }
 
 /// The words a turn failed with — a CLI's diagnostic may name an account or
-/// carry a token — reach only the person's own press, as its error: a send
-/// and a relay. A routine's record, the room, the bots' history and the
+/// carry a token — reach only the person's own press, as its error: a send.
+/// A routine's record, the room, the bots' history and the
 /// window's log keep the turn's fixed reason (review 1.1.200, round 3, item 5).
 #[test]
 fn only_the_persons_own_press_hears_what_a_turn_failed_with() {
     let code = shipped_bots_cmd();
-    for press in ["fn send_message_turn(", "fn peer_reply_turn("] {
-        assert!(
-            block_after(&code, press).contains(".map_err(|error| error.detail)"),
-            "`{press}` no longer gives the person the words their turn failed with"
-        );
-    }
+    assert!(
+        block_after(&code, "fn send_message_turn(").contains(".map_err(|error| error.detail)"),
+        "`send_message_turn` no longer gives the person the words their turn failed with"
+    );
     assert_eq!(
         code.matches(".detail").count(),
-        2,
+        1,
         "the words a turn failed with are read somewhere other than the person's own press"
     );
 }
@@ -1253,10 +1242,12 @@ fn peer_reply_limit_constant_matches_ui_wording_in_five_languages() {
             && js.contains("invokePerson(\"bots_clear_channel\""),
         "ui/bots must expose #btn-discuss, #btn-clear-room, and invokePerson(\"bots_clear_channel\")"
     );
-    assert!(
-        !js.contains("invokePerson(\"bots_peer_reply\""),
-        "ui/bots/bots.js must no longer invoke bots_peer_reply"
-    );
+    for (name, source) in [("ui/bots/bots.js", BOTS_JS), ("main.rs", SHELL_MAIN)] {
+        assert!(
+            !source.contains("bots_peer_reply"),
+            "{name} still invokes or registers the removed bots_peer_reply"
+        );
+    }
     assert!(
         SHELL_I18N_CATALOGS.contains("\"bots.navLabel\":"),
         "shell i18n catalogs missing bots.navLabel"
@@ -1714,16 +1705,6 @@ fn an_endpoint_hops_slot_is_taken_before_its_call_and_closed_after_it() {
     assert!(
         hops.contains("Some(grant.deadline_ms)"),
         "a relay hop does not hold to the time the chain has left"
-    );
-    let manual = block_after(&code, "fn peer_reply_turn(");
-    assert!(
-        manual.contains("ReservedSlotGuard {") && manual.contains("Some(deadline_ms)"),
-        "a manual peer reply does not close its slot or hold to the chain's time"
-    );
-    assert!(
-        block_after(&code, "impl Drop for ReservedSlotGuard<'_>")
-            .contains(".finish_reserved_peer_reply("),
-        "the guard does not close the slot"
     );
 }
 
