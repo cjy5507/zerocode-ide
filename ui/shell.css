@@ -23343,7 +23343,15 @@ button.helper-sib:hover {
   color: var(--nav-plane-accent-ink);
 }
 
-/* Keep absolutely positioned screen-reader text inside the scroller too. */
+/* The pane column scrolls WHOLE, and the content is centred inside it.
+ *
+ * The original's two elements (`Settings.tsx:1218-1230`): an outer
+ * `min-h-0 flex-1 overflow-y-auto` and an inner `mx-auto w-full max-w-4xl
+ * px-8 pt-10`. Ours had been one element doing both jobs, which put the
+ * scrollbar on the CONTENT's right edge — a rule floating in the middle of a
+ * wide window, reading as the screen being cut short there — and left the
+ * empty bands either side dead to the wheel. `position: relative` keeps
+ * absolutely positioned screen-reader text inside the scroller too. */
 .settings-frame {
   position: relative;
   min-width: 0;
@@ -34485,7 +34493,11 @@ input[type="search"]::-webkit-search-cancel-button {
   gap: var(--space-1);
 }
 
-/* Use the pickers' own translated widths to decide when to stack them. */
+/* A table's cell holds two pickers side by side, stacking them when their own
+ * translated widths do not fit, so they are Geist's dense control: 28px, an
+ * 8px lead and the chevron's own room on the right, the model id in Label 12
+ * Mono — the screen's 10px lead and wider chevron room cut 「gpt-6-luna」 to
+ * 「gpt-6-lu」 here. */
 .settings-view .worker-models-fields .settings-input {
   flex: 1 1 auto;
   width: auto;

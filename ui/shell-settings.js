@@ -3211,8 +3211,22 @@ function agentRow(row) {
   } else {
     note.textContent = "";
   }
-  // An available agent has one action, so the whole row is one link.
-  // Installed rows have editable fields; only their docs icon navigates.
+  // Orca ends every row with the vendor's page behind an external-link icon
+  // (`AgentRow`, plugin-command-keybindings-Do9s02Z7.js:1290). One URL, two
+  // names: docs for an agent that is here, install instructions for one that
+  // is not — which is what makes the "available" list actionable instead of
+  // a label. Through `openExternal`, so the backend's scheme guard is the one
+  // that decides what a browser may be handed. No link for a row with no
+  // vendor page (`zo`): a button leading nowhere is worse than none.
+  //
+  // An AVAILABLE row is a door in its whole width — a recorded deviation from
+  // Orca, whose `AgentRow` clicks nowhere. The end icon alone was reported
+  // missed three times over ("설치 클릭해도 반응없고", "에이전트 클릭해도
+  // 이동안하고"): on a row whose only verb is "go get it", the 28px icon is
+  // the target a person aims past. Installed rows stay plain — their body
+  // holds the launch line, and a field that navigates when missed would be
+  // worse than the small door was. On an available row the icon is only the
+  // door's picture, with no button of its own, so one press opens the page once.
   if (row.homepage_url) {
     const away = document.createElement(row.installed ? "button" : "span");
     away.className = "agent-row-link";
@@ -12073,7 +12087,12 @@ terminalCommandField.addEventListener("change", async () => {
 let settingsSection = null;
 let settingsReturnFocus = null;
 
-/* Resolve a shortcut before opening so the remembered pane never loads in between. */
+/* `focus` names the control this dialog should open on, or a pane by its
+ * name. Three controls used to lead here and all three called this with one
+ * argument, so 자동화, 단축키 and the gear were three names for the top of one
+ * dialog — which is the shape a dead control has even when the thing it opens
+ * is real. The destination is resolved before the dialog opens, so the
+ * remembered pane never loads in between. */
 function setSettingsOpen(on, focus = null) {
   const wasOpen = !settingsView.hidden;
   if (on && !wasOpen) {
@@ -12115,6 +12134,8 @@ function setSettingsOpen(on, focus = null) {
     // missing most of itself for a reason nobody can see.
     settingsSearchOrigin = null;
     el("settings-search").value = "";
+    // Search selects a pane itself. Choose the destination once so opening
+    // here runs only the active pane's on-arrival probes.
     paintSettingsSearch(PANE_OF[focus] ?? focus ?? settingsPane);
   }
   settingsSection = on ? focus : null;
@@ -12147,7 +12168,10 @@ function setSettingsOpen(on, focus = null) {
     } else if (focus) {
       settingsFrame.scrollTop = 0;
     }
-    // A status or a still-loading list must not leave focus in the terminal.
+    // Nothing in particular to land on — or a status or a still-loading list
+    // that cannot take it — so the screen itself takes the focus. Left on the
+    // sink, the caret would still be sitting in a terminal this screen is
+    // covering.
     if (!at || !settingsView.contains(document.activeElement)) settingsView.focus({ preventScroll: true });
   }
   paintNavCurrent();
