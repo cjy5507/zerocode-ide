@@ -1299,6 +1299,41 @@ mod tests {
     /// A command file in zo's home is the person's own: it runs what its
     /// `allowed-tools` grants with no trust record, even though the walk up
     /// from a project below the home passes the same `.zo/commands` folder.
+    #[cfg(unix)]
+    #[test]
+    fn trust_prompt_lone_escape_exits_immediately_before_next_key() {
+        use super::{apply_trust_input, TrustKey, TRUST_DEFAULT};
+        use crossterm::event::Event;
+
+        for follow in [b"j".as_slice(), b"n", b"1", b"\r", b"["] {
+            let mut tty = crate::tui::input::TestTerminal::default();
+            let mut selected = TRUST_DEFAULT; // WorkspaceWrite
+            let mut enter_confirmable = true;
+            let mut outcome = None;
+            for chunk in [b"\x1b".as_slice(), follow, b"\r"] {
+                for item in tty.read(chunk) {
+                    let Event::Key(key) = item.event else { continue };
+                    match apply_trust_input(selected, &mut enter_confirmable, key, item.ambiguous) {
+                        TrustKey::Move(next) => selected = next,
+                        TrustKey::Nothing => {}
+                        done => {
+                            outcome = Some(done);
+                            break;
+                        }
+                    }
+                }
+                if outcome.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(
+                outcome,
+                Some(TrustKey::Leave),
+                "Esc followed immediately by {follow:?} must leave trust prompt, not confirm {selected}",
+            );
+        }
+    }
+
     #[test]
     fn zo_home_commands_run_by_allowed_tools_without_a_trust_record() {
         let _guard = crate::test_env_lock();

@@ -202,7 +202,7 @@ const INBOX_CAPACITY: usize = 256;
 const DECODE_BATCH: usize = 1024;
 
 #[cfg(unix)]
-fn pending_bytes(fd: &OwnedFd) -> io::Result<usize> {
+fn pending_bytes(fd: impl std::os::fd::AsFd) -> io::Result<usize> {
     usize::try_from(rustix::io::ioctl_fionread(fd)?)
         .map_err(|_| io::Error::other("terminal input count out of range"))
 }
@@ -262,11 +262,11 @@ impl InputEvent {
 
 #[cfg(all(test, unix))]
 #[derive(Default)]
-pub(super) struct TestTerminal(unix::Decoder);
+pub(crate) struct TestTerminal(unix::Decoder);
 
 #[cfg(all(test, unix))]
 impl TestTerminal {
-    pub(super) fn read(&mut self, bytes: &[u8]) -> Vec<InputEvent> {
+    pub(crate) fn read(&mut self, bytes: &[u8]) -> Vec<InputEvent> {
         let mut events = Vec::new();
         self.0.feed(bytes, false, &mut |event| {
             events.push(event);
@@ -351,9 +351,10 @@ impl TrustInput {
             if retry_on_intr(|| read(fd, &mut byte[..]))? == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
+            let more = pending_bytes(fd)? > 0;
             let mut event = None;
             let mut slots = 1;
-            decoder.feed_reserved(&byte, false, &mut slots, &mut |decoded| {
+            decoder.feed_reserved(&byte, more, &mut slots, &mut |decoded| {
                 event = Some(decoded);
                 Ok(())
             })?;
@@ -933,7 +934,7 @@ mod tests {
     #[test]
     fn stop_owns_an_unfinished_key_but_not_the_next_one() {
         for (sequence, key) in [(b"\x1b[49u", KeyCode::Char('1')), (b"\x1b[13u", KeyCode::Enter)] {
-            for split in (1..sequence.len()).rev() {
+            for split in (2..sequence.len()).rev() {
                 for already_read in [false, true] {
                     let pty = open_pty();
                     let mut decoder = unix::Decoder::default();
