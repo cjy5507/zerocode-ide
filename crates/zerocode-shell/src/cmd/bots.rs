@@ -1977,7 +1977,7 @@ pub(crate) struct CreatedBot {
 
 pub(crate) fn register_bot(root: &Path, spec: &BotSpec) -> Result<BotRegistry, String> {
     let mut registry = load_registry(root)?;
-    let routines = load_routines(root)?;
+    let routines = load_routines(root).unwrap_or_default();
     if registry.get(&spec.id).is_none()
         && reserved_bot_ids(&registry, routines.list().iter().map(|r| &r.spec)).contains(&spec.id)
     {

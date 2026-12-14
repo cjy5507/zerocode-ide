@@ -39229,6 +39229,29 @@ mod bot_turns {
     }
 
     #[test]
+    fn register_bot_succeeds_when_routines_file_is_corrupt() {
+        use crate::bots_store::{load_registry, load_routines};
+        use crate::cmd::bots::register_bot;
+
+        let config = tempfile::tempdir().expect("temp config");
+        let bots = config.path().join("bots");
+        std::fs::create_dir(&bots).unwrap();
+        std::fs::write(bots.join("routines.json"), "{not valid json").unwrap();
+        assert!(load_routines(config.path()).is_err());
+
+        let spec = bot("bot-fresh", BotProvider::Codex, None, None);
+        let saved = register_bot(config.path(), &spec)
+            .expect("corrupt routines.json must not block bot creation");
+        assert!(saved.get("bot-fresh").is_some());
+        assert!(
+            load_registry(config.path())
+                .unwrap()
+                .get("bot-fresh")
+                .is_some()
+        );
+    }
+
+    #[test]
     fn deleted_room_never_reappears_in_list_channels_or_after_reload() {
         use crate::bots_runtime::BotsRuntime;
         use crate::bots_store::{
