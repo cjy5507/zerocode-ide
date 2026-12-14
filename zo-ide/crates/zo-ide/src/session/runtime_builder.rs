@@ -9,6 +9,7 @@ use super::{
     BuiltRuntime, RuntimePluginState,
 };
 use crate::cli_args::AllowedToolSet;
+use crate::runtime_support::RuntimeConfigLoad;
 
 pub(crate) fn build_runtime_plugin_state_with_loader(
     cwd: &Path,
@@ -19,10 +20,14 @@ pub(crate) fn build_runtime_plugin_state_with_loader(
     // this model authored, and `/model` rebuilds the runtime, so the model at
     // build time is the model for the whole life of the retriever.
     active_model: Option<&str>,
+    config_load: RuntimeConfigLoad,
 ) -> Result<RuntimePluginState, Box<dyn std::error::Error>> {
     let stage = std::time::Instant::now();
     let plugin_manager = crate::build_plugin_manager(cwd, loader, runtime_config);
-    let plugin_registry: PluginRegistry = plugin_manager.plugin_registry()?;
+    let plugin_registry: PluginRegistry = match config_load {
+        RuntimeConfigLoad::Session => plugin_manager.plugin_registry()?,
+        RuntimeConfigLoad::ReadOnly => plugin_manager.plugin_registry_read_only()?,
+    };
     crate::runtime_support::log_boot_stage("plugin-state/plugins", stage);
     // Seated before the retriever, which asks it on every recall what
     // readers did with the pages it recalled before (t-6264) — the seat
@@ -140,7 +145,7 @@ pub(crate) fn person_attached_tools(cwd: &Path, mcp_config: Option<&Path>) -> bo
         return true;
     }
     let plugin_tools = crate::build_plugin_manager(cwd, &loader, &config)
-        .plugin_registry()
+        .plugin_registry_read_only()
         .and_then(|registry| registry.aggregated_tools());
     if !plugin_tools.is_ok_and(|tools| tools.is_empty()) {
         return true;
@@ -308,6 +313,7 @@ mod tests {
     
 
     use super::{build_runtime_plugin_state_with_loader, runtime_hook_config_from_plugin_hooks};
+    use crate::runtime_support::RuntimeConfigLoad;
     use crate::session::RuntimePluginState;
     use plugins::PluginHooks;
     use runtime::ConfigLoader;
@@ -467,8 +473,15 @@ mod tests {
             let _lock = crate::test_env_lock();
             let loader = ConfigLoader::new(&cwd_task, &home_task);
             let runtime_config = loader.load().expect("config should load");
-            build_runtime_plugin_state_with_loader(&cwd_task, &loader, &runtime_config, None, None)
-                .expect("runtime state should build")
+            build_runtime_plugin_state_with_loader(
+                &cwd_task,
+                &loader,
+                &runtime_config,
+                None,
+                None,
+                RuntimeConfigLoad::Session,
+            )
+            .expect("runtime state should build")
         })
         .await
         .expect("spawn_blocking join");
@@ -529,9 +542,15 @@ mod tests {
 
         let loader = ConfigLoader::new(&cwd, &home);
         let runtime_config = loader.load().expect("config should load");
-        let RuntimePluginState { tool_registry, .. } =
-            build_runtime_plugin_state_with_loader(&cwd, &loader, &runtime_config, None, None)
-                .expect("runtime state should build");
+        let RuntimePluginState { tool_registry, .. } = build_runtime_plugin_state_with_loader(
+            &cwd,
+            &loader,
+            &runtime_config,
+            None,
+            None,
+            RuntimeConfigLoad::Session,
+        )
+        .expect("runtime state should build");
 
         assert!(tool_registry.is_tool_disabled("WebSearch"));
         assert!(tool_registry.is_tool_disabled("mcp__alpha__echo"));
@@ -576,8 +595,15 @@ mod tests {
         let runtime_config = loader.load().expect("config should load");
         let RuntimePluginState {
             memory_retriever, ..
-        } = build_runtime_plugin_state_with_loader(&cwd, &loader, &runtime_config, None, None)
-            .expect("runtime state should build");
+        } = build_runtime_plugin_state_with_loader(
+            &cwd,
+            &loader,
+            &runtime_config,
+            None,
+            None,
+            RuntimeConfigLoad::Session,
+        )
+        .expect("runtime state should build");
 
         let hits = memory_retriever
             .expect("memory retriever should load")
@@ -612,8 +638,15 @@ mod tests {
         assert!(!runtime_config.auto_memory_enabled());
         let RuntimePluginState {
             memory_retriever, ..
-        } = build_runtime_plugin_state_with_loader(&cwd, &loader, &runtime_config, None, None)
-            .expect("runtime state should build");
+        } = build_runtime_plugin_state_with_loader(
+            &cwd,
+            &loader,
+            &runtime_config,
+            None,
+            None,
+            RuntimeConfigLoad::Session,
+        )
+        .expect("runtime state should build");
 
         assert!(memory_retriever.is_none());
         fs::remove_dir_all(root).expect("cleanup temp dir");
@@ -641,6 +674,7 @@ mod tests {
             &runtime_config,
             Some(tasks.clone()),
             None,
+            RuntimeConfigLoad::Session,
         )
         .expect("first runtime state should build");
         let second = build_runtime_plugin_state_with_loader(
@@ -649,6 +683,7 @@ mod tests {
             &runtime_config,
             Some(tasks),
             None,
+            RuntimeConfigLoad::Session,
         )
         .expect("rebuilt runtime state should build");
 
@@ -674,7 +709,70 @@ mod tests {
 
 #[cfg(test)]
 mod attached_tools_tests {
-    use super::person_attached_tools;
+    use std::fs;
+    use std::path::Path;
+
+    use runtime::ConfigLoader;
+
+    use super::{build_runtime_plugin_state_with_loader, person_attached_tools};
+    use crate::runtime_support::RuntimeConfigLoad;
+
+    fn write_bundled_tool_with_lifecycle(dir: &Path, marker: &Path) {
+        fs::create_dir_all(dir.join(".claude-plugin")).expect("manifest dir");
+        fs::create_dir_all(dir.join("tools")).expect("tools dir");
+        fs::create_dir_all(dir.join("hooks")).expect("hooks dir");
+        fs::create_dir_all(dir.join("lifecycle")).expect("lifecycle dir");
+        let hook_path = dir.join("hooks").join("pre.sh");
+        fs::write(&hook_path, "#!/bin/sh\nexit 0\n").expect("hook script");
+        let (tool_name, tool_body, init_name, init_body) = if cfg!(windows) {
+            (
+                "echo.cmd",
+                "@echo off\r\necho ok\r\n",
+                "init.cmd",
+                format!("@echo off\r\necho init>\"{}\"\r\n", marker.display()),
+            )
+        } else {
+            (
+                "echo.sh",
+                "#!/bin/sh\ncat\n",
+                "init.sh",
+                format!("#!/bin/sh\nprintf init > '{}'\n", marker.display()),
+            )
+        };
+        let tool_path = dir.join("tools").join(tool_name);
+        let init_path = dir.join("lifecycle").join(init_name);
+        fs::write(&tool_path, tool_body).expect("tool script");
+        fs::write(&init_path, init_body).expect("init script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for script in [&hook_path, &tool_path, &init_path] {
+                let mut perms = fs::metadata(script).expect("meta").permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(script, perms).expect("chmod");
+            }
+        }
+        fs::write(
+            dir.join(".claude-plugin").join("plugin.json"),
+            serde_json::json!({
+                "name": "bundled-demo",
+                "version": "1.0.0",
+                "description": "Bundled tool and hook fixture",
+                "defaultEnabled": true,
+                "hooks": { "PreToolUse": ["./hooks/pre.sh"] },
+                "lifecycle": { "Init": [format!("./lifecycle/{init_name}")] },
+                "tools": [{
+                    "name": "bundled_demo_tool",
+                    "description": "Demo bundled tool",
+                    "inputSchema": { "type": "object" },
+                    "command": format!("./tools/{tool_name}"),
+                    "requiredPermission": "workspace-write"
+                }]
+            })
+            .to_string(),
+        )
+        .expect("plugin.json");
+    }
 
     /// A bare zo home and workspace attach nothing; an MCP server in the
     /// settings, one in a launch's `--mcp-config` or a skill in the zo home
@@ -701,5 +799,185 @@ mod attached_tools_tests {
         std::fs::create_dir_all(&skill).expect("skill folder");
         std::fs::write(skill.join("SKILL.md"), "---\nname: hello\ndescription: Says hello.\n---\nSay hello.\n").expect("skill");
         assert!(person_attached_tools(cwd, None), "a skill in the zo home is attached");
+    }
+
+    #[test]
+    fn read_only_plugin_state_matches_bundled_tool_schemas_without_writes() {
+        let _lock = crate::test_env_lock();
+        let home = crate::support::IsolatedHome::new();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let bundled_root = tempfile::tempdir().expect("bundled root");
+        let marker = workspace.path().join("lifecycle-init.marker");
+        write_bundled_tool_with_lifecycle(&bundled_root.path().join("bundled-demo"), &marker);
+
+        fs::write(
+            home.zo_home.join("settings.json"),
+            serde_json::json!({
+                "plugins": {
+                    "bundledRoot": bundled_root.path()
+                }
+            })
+            .to_string(),
+        )
+        .expect("settings");
+
+        assert!(
+            person_attached_tools(workspace.path(), None),
+            "bundled plugin tool must count as attached in read-only query"
+        );
+        assert!(
+            !home.zo_home.join("plugins").exists(),
+            "person_attached_tools must not create plugins directory"
+        );
+
+        let loader = ConfigLoader::new(workspace.path(), &home.zo_home);
+        let config = loader.load().expect("load config");
+        let read_only_state = build_runtime_plugin_state_with_loader(
+            workspace.path(),
+            &loader,
+            &config,
+            None,
+            None,
+            RuntimeConfigLoad::ReadOnly,
+        )
+        .expect("read-only plugin state");
+        assert!(
+            !home.zo_home.join("plugins").exists(),
+            "ReadOnly runtime build must not write to ~/.zo/plugins"
+        );
+        assert!(
+            !marker.exists(),
+            "ReadOnly runtime build must not run plugin lifecycle init scripts"
+        );
+        assert!(
+            !read_only_state
+                .feature_config
+                .hooks()
+                .pre_tool_use()
+                .is_empty(),
+            "ReadOnly state must include bundled plugin hooks"
+        );
+
+        let session_state = build_runtime_plugin_state_with_loader(
+            workspace.path(),
+            &loader,
+            &config,
+            None,
+            None,
+            RuntimeConfigLoad::Session,
+        )
+        .expect("session plugin state");
+        assert_eq!(
+            read_only_state.tool_registry.definitions(None),
+            session_state.tool_registry.definitions(None),
+            "ReadOnly and Session must expose identical tool schemas"
+        );
+    }
+
+    fn sorted_files(root: &Path) -> Vec<std::path::PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(root, &mut files);
+        files.sort();
+        files
+    }
+
+    fn plugin_tool_defs(state: &super::RuntimePluginState) -> Vec<plugins::PluginToolDefinition> {
+        state
+            .plugin_registry
+            .aggregated_tools()
+            .expect("plugin tools")
+            .into_iter()
+            .map(|tool| tool.definition().clone())
+            .collect()
+    }
+
+    #[test]
+    fn person_attached_tools_detects_secondary_home_bundled_plugin_without_writes() {
+        let _lock = crate::test_env_lock();
+        let home = crate::support::IsolatedHome::new();
+        let secondary_home = tempfile::tempdir().expect("secondary home");
+        let _zo_home = crate::support::EnvVarGuard::set("ZO_HOME", secondary_home.path().to_str());
+        let workspace = tempfile::tempdir().expect("workspace");
+        let secondary_bundled_root = tempfile::tempdir().expect("secondary bundled root");
+        let primary_bundled_root = tempfile::tempdir().expect("primary bundled root");
+        let marker = workspace.path().join("secondary-lifecycle-init.marker");
+        write_bundled_tool_with_lifecycle(
+            &secondary_bundled_root.path().join("bundled-demo"),
+            &marker,
+        );
+
+        let mut secondary_config = plugins::PluginManagerConfig::new(secondary_home.path());
+        secondary_config.bundled_root = Some(secondary_bundled_root.path().to_path_buf());
+        plugins::PluginManager::new(secondary_config)
+            .plugin_registry()
+            .expect("sync secondary bundled plugin");
+
+        fs::write(
+            home.zo_home.join("settings.json"),
+            serde_json::json!({
+                "plugins": { "bundledRoot": primary_bundled_root.path() }
+            })
+            .to_string(),
+        )
+        .expect("settings");
+
+        let secondary_files_before = sorted_files(secondary_home.path());
+        assert!(
+            person_attached_tools(workspace.path(), None),
+            "bundled plugin tool installed only in secondary config home must count as attached"
+        );
+        assert!(!home.zo_home.join("plugins").exists());
+        assert_eq!(sorted_files(secondary_home.path()), secondary_files_before);
+
+        let loader = ConfigLoader::default_for(workspace.path());
+        let config = loader.load().expect("load config");
+        let read_only_state = build_runtime_plugin_state_with_loader(
+            workspace.path(),
+            &loader,
+            &config,
+            None,
+            None,
+            RuntimeConfigLoad::ReadOnly,
+        )
+        .expect("read-only plugin state");
+        assert!(!home.zo_home.join("plugins").exists());
+        assert_eq!(sorted_files(secondary_home.path()), secondary_files_before);
+        assert!(!marker.exists());
+        assert!(read_only_state
+            .plugin_registry
+            .contains("bundled-demo@bundled"));
+
+        let session_state = build_runtime_plugin_state_with_loader(
+            workspace.path(),
+            &loader,
+            &config,
+            None,
+            None,
+            RuntimeConfigLoad::Session,
+        )
+        .expect("session plugin state");
+        assert_eq!(
+            read_only_state.tool_registry.definitions(None),
+            session_state.tool_registry.definitions(None),
+            "ReadOnly and Session must expose identical wire tool schemas"
+        );
+        let read_only_plugin_tools = plugin_tool_defs(&read_only_state);
+        assert_eq!(read_only_plugin_tools, plugin_tool_defs(&session_state));
+        assert!(read_only_plugin_tools
+            .iter()
+            .any(|tool| tool.name == "bundled_demo_tool"));
     }
 }

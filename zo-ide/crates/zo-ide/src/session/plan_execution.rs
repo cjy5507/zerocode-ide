@@ -98,7 +98,7 @@ impl PlanTurn {
 
     pub(crate) fn model(&self) -> &str { &self.receipt.plan.model }
 
-    pub(crate) fn finish(mut self, cwd: &Path, session: &str, result: &Result<runtime::TurnSummary, String>) {
+    pub(crate) fn finish(mut self, cwd: &Path, session: &str, summary: Option<&runtime::TurnSummary>) {
         self.receipt.at_ms = now_ms();
         self.receipt.duration_ms = self.receipt.at_ms.saturating_sub(self.began_ms);
         // Older zo releases could reuse an attempt key after rewinding. Keep
@@ -107,7 +107,7 @@ impl PlanTurn {
             runtime::model_router::read_route_outcomes_since(cwd, self.began_ms / 1_000)
                 .unwrap_or_default();
         let mut checked = false;
-        let mut failed = result.is_err();
+        let mut failed = summary.is_none();
         for record in records.iter().filter(|record| record.run_id.as_deref() == Some(self.receipt.attempt.as_str())
             && record.decision_kind() == DecisionKind::Verify && record.verdict_basis_kind() == VerdictBasis::Objective
             && record.verdict_subject_kind() == runtime::VerdictSubject::Work)
@@ -116,8 +116,8 @@ impl PlanTurn {
             failed |= record.status != runtime::OUTCOME_COMPLETED;
         }
         self.receipt.verified = checked.then_some(!failed);
-        match result {
-            Ok(summary) => {
+        match summary {
+            Some(summary) => {
                 if summary.assistant_messages.iter().any(|message| message.model.as_deref().is_none_or(|model|
                     api::resolve_model_alias(model) != api::resolve_model_alias(&self.receipt.plan.model))) {
                     self.receipt.held.push("work_model_changed_or_missing".into());
@@ -132,7 +132,7 @@ impl PlanTurn {
                     self.receipt.held.push("child_usage_not_settled".into());
                 }
             }
-            Err(_) => self.receipt.held.push("turn_failed_or_cancelled".into()),
+            None => self.receipt.held.push("turn_failed_or_cancelled".into()),
         }
         if self.receipt.plan.shape != PlanShape::Solo.label() {
             self.receipt.held.push("shape_usage_not_settled".into());

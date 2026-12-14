@@ -547,7 +547,7 @@ pub fn is_managed_session_file(path: &Path) -> bool {
     // extensions but are NOT resumable transcripts: the append-only Raw Vault
     // (`<id>.vault.jsonl`), rotated transcript fragments
     // (`<id>.rot-<ts>.jsonl`), per-session todo stores (`<id>.todos.json`), and
-    // preference stores (`<id>.prefs.json`), and ATIF (`<id>.atif.json`). Excluding them keeps
+    // preference stores (`<id>.prefs.json`), ATIF (`<id>.atif.json`), and system prompts (`<id>.system-prompt.json`). Excluding them keeps
     // them out of session listings and out of `resume latest` (which picks by
     // mtime — sidecars can be touched after their owning transcript and would
     // otherwise win).
@@ -560,6 +560,7 @@ pub fn is_managed_session_file(path: &Path) -> bool {
         && !name.ends_with(".todos.json")
         && !name.ends_with(".prefs.json")
         && !name.ends_with(ATIF_DOCUMENT_SUFFIX)
+        && !name.ends_with(".system-prompt.json")
 }
 
 pub fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, SessionControlError> {
@@ -1259,11 +1260,13 @@ mod tests {
         with_config_home(&config_home, || {
             let real = persist_session(&root, "real session");
             let dir = managed_sessions_dir_path_for(&root);
+            let real_path = dir.join(format!("{}.jsonl", real.session_id));
 
-            // Sidecars next to the real transcript: a Raw Vault and a rotated
-            // fragment. Both share the `.jsonl` extension but must never surface
-            // as resumable sessions (a vault is touched on every compaction, so
-            // it would otherwise win `resume latest` by mtime).
+            // Sidecars next to the real transcript: a Raw Vault, a rotated
+            // fragment, todo state, and a stored system prompt. They share
+            // transcript extensions but must never surface as resumable
+            // sessions (sidecars can be touched after the transcript, so they
+            // would otherwise win `resume latest` by mtime).
             fs::write(
                 dir.join(format!("{}.vault.jsonl", real.session_id)),
                 "{\"type\":\"vault\",\"vault_seq\":0,\"message\":{}}\n",
@@ -1276,6 +1279,12 @@ mod tests {
             .expect("rotation sidecar should write");
             fs::write(dir.join(format!("{}.todos.json", real.session_id)), "[]")
                 .expect("todo sidecar should write");
+            fs::write(
+                dir.join(format!("{}.system-prompt.json", real.session_id)),
+                "{\"sections\":[]}",
+            )
+            .expect("system prompt sidecar should write");
+            age(&real_path, 1);
 
             let sessions =
                 list_managed_sessions_for(&root).expect("managed sessions should list");
@@ -1283,9 +1292,21 @@ mod tests {
             assert_eq!(
                 sessions.len(),
                 1,
-                "only the real transcript lists; vault/rotation/todo sidecars are skipped"
+                "only the real transcript lists; vault/rotation/todo/system-prompt sidecars are skipped"
             );
             assert_eq!(sessions[0].id, real.session_id);
+            assert_eq!(sessions[0].path, real_path);
+
+            let latest = super::latest_managed_session_for(&root)
+                .expect("latest managed session should resolve");
+            assert_eq!(latest.id, real.session_id);
+            assert_eq!(latest.path, real_path);
+
+            let loaded = load_managed_session_for(&root, LATEST_SESSION_REFERENCE)
+                .expect("latest managed session should load");
+            assert_eq!(loaded.handle.id, real.session_id);
+            assert_eq!(loaded.handle.path, real_path);
+            assert_eq!(loaded.session.messages.len(), 1);
         });
         fs::remove_dir_all(root).expect("temp dir should clean up");
     }
@@ -1307,6 +1328,9 @@ mod tests {
             "session-1-2.prefs.json"
         )));
         assert!(!is_managed_session_file(Path::new("session-1-2.atif.json")));
+        assert!(!is_managed_session_file(Path::new(
+            "session-1-2.system-prompt.json"
+        )));
         assert!(!is_managed_session_file(Path::new("notes.txt")));
     }
 

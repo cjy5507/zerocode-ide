@@ -63,7 +63,9 @@ fn main() -> ExitCode {
     // start (t-87506).
     let _ = zerocode_core::jev::erase::lift_kept_seats(&runtime::default_config_home().join("settings.json"));
     let mut process_exit = zo_ide::session::process_lifecycle::install();
-    match run(&mut process_exit) {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut json_output = argv_requests_json(&argv);
+    match run(&argv, &mut process_exit, &mut json_output) {
         Ok((reason, code)) => {
             process_exit.finish(reason, None);
             ExitCode::from(code)
@@ -71,10 +73,20 @@ fn main() -> ExitCode {
         Err(error) => {
             process_exit.finish("error", Some(&error.to_string()));
             let _ = writeln!(std::io::stderr().lock(), "{error}");
-            say_on_the_terminal(&error.to_string());
+            say_on_the_terminal(&error.to_string(), json_output);
             ExitCode::FAILURE
         }
     }
+}
+
+fn argv_requests_json(argv: &[String]) -> bool {
+    argv.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| matches!(arg.as_str(), "--json" | "--orchestration-accuracy"))
+}
+
+const fn should_say_on_terminal(stdout_is_tty: bool, stderr_is_tty: bool, json_output: bool) -> bool {
+    stdout_is_tty && !stderr_is_tty && !json_output
 }
 
 /// A refusal said where the person is looking, too (t-12063).
@@ -84,9 +96,14 @@ fn main() -> ExitCode {
 /// session ended with nothing on its terminal: the window's restore read a
 /// blank pane and could say only "exited (code 1)", and a person who typed a
 /// resume of a conversation from another folder got silence. When stdout is a
-/// terminal and stderr is not, the reason goes to the terminal as one line.
-fn say_on_the_terminal(error: &str) {
-    if std::io::stdout().is_terminal() && !std::io::stderr().is_terminal() {
+/// terminal and stderr is not, the reason goes to the terminal as one line —
+/// never in `--json` mode, where stdout must stay strictly JSON lines.
+fn say_on_the_terminal(error: &str, json_output: bool) {
+    if should_say_on_terminal(
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+        json_output,
+    ) {
         let cwd = std::env::current_dir().ok();
         let _ = writeln!(std::io::stdout().lock(), "{}", terminal_exit_line(error, cwd.as_deref()));
     }
@@ -153,13 +170,15 @@ fn run_doctor(_: &[String]) -> Answered {
 }
 
 fn run(
+    argv: &[String],
     process_exit: &mut zo_ide::session::process_lifecycle::ProcessExitGuard,
+    json_output: &mut bool,
 ) -> Result<(&'static str, u8), Box<dyn std::error::Error>> {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(answered) = answered_before_a_session(&argv) {
+    if let Some(answered) = answered_before_a_session(argv) {
         return answered;
     }
-    let mut launch = args::parse(&argv)?;
+    let mut launch = args::parse(argv)?;
+    *json_output = launch.render.json || launch.action == Action::OrchestrationAccuracy;
     for &entry in &launch.retired { eprintln!("{}", args::retired_notice(entry)); }
     install_settings_file(&launch);
     if let Some(done) = run_without_a_session(&launch)? {
@@ -230,7 +249,11 @@ fn run(
         return run_teammate(&tokio_runtime()?, launch, &directory, process_exit);
     }
 
-    let mut session = PlainSession::open(launch.open)?;
+    let mut session = if launch.action == Action::PromptInput {
+        PlainSession::open_ephemeral(launch.open)?
+    } else {
+        PlainSession::open(launch.open)?
+    };
     session.configure_invocation(launch.invocation);
     if let Some(path) = launch.last_message.as_deref() {
         if core_types::session::writer_lease_holder(path).is_some() {
@@ -262,19 +285,7 @@ fn run(
         return Ok(success("prompt_input"));
     }
     if launch.action == Action::Status {
-        let status = session.status();
-        println!(
-            "{} · {} · effort {} · session {} · {}{}",
-            status.model,
-            status.permission_mode,
-            status.effort.unwrap_or("-"),
-            status.session_id,
-            zo_ide::status_format::format_context_usage(
-                status.context_tokens as u64,
-                api::context_window_for_model(&status.model),
-            ),
-            if session.resumed() { " · resumed" } else { "" }
-        );
+        print_status(&session);
         return Ok(success("status"));
     }
 
@@ -315,6 +326,22 @@ fn run(
         launch.headless_loop,
     )?;
     Ok((reason_label(reason), exit_code))
+}
+
+fn print_status(session: &PlainSession) {
+    let status = session.status();
+    println!(
+        "{} · {} · effort {} · session {} · {}{}",
+        status.model,
+        status.permission_mode,
+        status.effort.unwrap_or("-"),
+        status.session_id,
+        zo_ide::status_format::format_context_usage(
+            status.context_tokens as u64,
+            api::context_window_for_model(&status.model),
+        ),
+        if session.resumed() { " · resumed" } else { "" }
+    );
 }
 
 /// All file/input/target errors precede trust prompts, sessions, and model calls.
@@ -1061,3 +1088,25 @@ fn run_teammate(
 
 #[cfg(test)]
 mod main_tests;
+
+#[cfg(test)]
+mod terminal_output_tests {
+    use super::{argv_requests_json, should_say_on_terminal};
+
+    #[test]
+    fn json_mode_suppresses_terminal_error_line_when_stderr_is_redirected() {
+        assert!(should_say_on_terminal(true, false, false));
+        assert!(!should_say_on_terminal(true, false, true));
+        assert!(!should_say_on_terminal(true, true, false));
+        assert!(!should_say_on_terminal(false, false, false));
+    }
+
+    #[test]
+    fn argv_json_detection_respects_flag_terminator() {
+        let args = |words: &[&str]| words.iter().copied().map(str::to_string).collect::<Vec<_>>();
+        assert!(argv_requests_json(&args(&["--json", "hello"])));
+        assert!(argv_requests_json(&args(&["--orchestration-accuracy"])));
+        assert!(!argv_requests_json(&args(&["--plain", "hello"])));
+        assert!(!argv_requests_json(&args(&["--", "--json"])));
+    }
+}

@@ -1277,6 +1277,367 @@ async fn e2e_a_notice_wakes_an_idle_root_and_leaves_the_draft() {
     let _ = run.finish();
 }
 
+/// Hitting the verification-treadmill stop in an interactive session ends only
+/// that turn: a later window notice and a later user turn on the same PTY still
+/// run and reach the provider with their own inputs and origins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
+    const FIRST_PROMPT: &str = "run the workflow verification loop";
+    const FOLLOWUP: &str = "fresh user turn after verification treadmill";
+    const TREADMILL_ENDED: &str = "turn ended: runtime budget exhausted: VerificationTreadmill";
+    const AFTER_TREADMILL_ANSWER: &str = "Recovered after verification treadmill.";
+
+    let layout = Layout::new();
+    layout.model_led();
+    let calls: Vec<(&str, serde_json::Value)> = (1..=5)
+        .map(|round| {
+            (
+                "WorkflowValidate",
+                serde_json::json!({
+                    "name": format!("treadmill-round-{round}"),
+                    "description": "preview only",
+                    "mode": "phases",
+                    "budget": { "max_agents": 5 },
+                    "isolation": "none",
+                    "apply": "none",
+                    "phases": [
+                        { "id": "p", "prompt": "do it" },
+                        { "id": "review", "over": "p", "prompt": "review {item}", "schema": { "type": "object" } }
+                    ]
+                }),
+            )
+        })
+        .collect();
+    let service = ScriptedAnthropicService::tool_calls_strict(&calls, AFTER_TREADMILL_ANSWER)
+        .await
+        .expect("start provider");
+    let address = layout.root.path().join("treadmill-notice.addr");
+    let address_text = address.to_string_lossy().into_owned();
+    let mut run = PtyRun::spawn_with_env(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &interactive_args(),
+        &[
+            ("ZO_EVENTS_ADDR_FILE", address_text.as_str()),
+            ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN),
+            ("ZO_VERIFY_TREADMILL_ROUNDS", "1"),
+        ],
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+
+    let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
+    let info = client.call(method::INFO, serde_json::json!({})).await.expect("session.info");
+    let session = info["id"].as_str().expect("the channel names its session").to_string();
+    let (frames, watcher) = watch_frames(&address, &session).await;
+
+    run.send(format!("{FIRST_PROMPT}\r").as_bytes()).expect("send first prompt");
+    wait_for_turn_ends(&frames, 1).await;
+    run.wait_for_history_row(TREADMILL_ENDED, TEST_TIMEOUT);
+    let requests_after_treadmill = service.request_bodies().await.len();
+    assert_eq!(requests_after_treadmill, calls.len(), "treadmill must stop after five rounds");
+
+    let queued = client
+        .call(method::STEER, serde_json::json!({"id": session, "kind": "notice", "text": NOTICE_POINTER}))
+        .await
+        .expect("an idle root after verification treadmill takes a notice");
+    assert!(queued["turn_id"].is_null(), "{queued}");
+    assert_eq!(queued["receipt"], "queued", "{queued}");
+    assert_eq!(queued["merged"], 0, "{queued}");
+    wait_for_turn_ends(&frames, 2).await;
+
+    run.send(format!("{FOLLOWUP}\r").as_bytes()).expect("send follow-up user input");
+    wait_for_turn_ends(&frames, 3).await;
+
+    let bodies = service.request_bodies().await;
+    assert_treadmill_request_bodies(&bodies, calls.len(), FIRST_PROMPT, FOLLOWUP);
+    assert_post_treadmill_turns(&bodies[requests_after_treadmill..], FOLLOWUP, AFTER_TREADMILL_ANSWER);
+    assert_treadmill_events_and_records(&frames, &layout.sessions, FIRST_PROMPT, FOLLOWUP);
+    watcher.abort();
+    let _ = run.finish();
+}
+
+struct TrailingUserTurn {
+    boundary: usize,
+    prev_assistant: Vec<String>,
+    user_inputs: Vec<String>,
+    reminders: Vec<String>,
+}
+
+fn message_text_blocks(message: &serde_json::Value) -> Vec<String> {
+    match &message["content"] {
+        serde_json::Value::String(text) => vec![text.clone()],
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn message_has_tool_blocks(message: &serde_json::Value) -> bool {
+    message["content"].as_array().is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|block| matches!(block["type"].as_str(), Some("tool_use" | "tool_result")))
+    })
+}
+
+fn assert_treadmill_request_bodies(
+    bodies: &[String],
+    treadmill_rounds: usize,
+    first_prompt: &str,
+    followup: &str,
+) {
+    let expected_ids: Vec<String> = (0..treadmill_rounds)
+        .map(|index| format!("toolu_scheduled_{index}"))
+        .collect();
+    assert_eq!(
+        expected_ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        treadmill_rounds,
+        "all five scheduled tool call ids must be unique"
+    );
+    assert_eq!(
+        bodies.len(),
+        treadmill_rounds + 2,
+        "expected five treadmill requests plus notice and user requests: {bodies:?}"
+    );
+    for (request_index, raw_body) in bodies.iter().enumerate() {
+        let body = parse_body(raw_body);
+        let paired = e2e::scripted::validate_tool_call_pairs(&body)
+            .unwrap_or_else(|error| panic!("request {request_index} broke tool pairing ({error}): {body}"));
+        let expected_slice = &expected_ids[..request_index.min(treadmill_rounds)];
+        assert_eq!(
+            paired.as_slice(),
+            expected_slice,
+            "request {request_index} paired tool ids did not match expected order/count: {body}"
+        );
+        let messages = body["messages"].as_array().expect("messages array");
+        assert!(!messages.is_empty(), "request {request_index} must not be empty");
+        let mut tool_use_ids = Vec::new();
+        let mut tool_result_ids = Vec::new();
+        for message in messages {
+            for block in message["content"].as_array().into_iter().flatten() {
+                match block["type"].as_str() {
+                    Some("tool_use") => {
+                        assert_eq!(
+                            block["name"].as_str(),
+                            Some("WorkflowValidate"),
+                            "request {request_index} carried unexpected tool_use: {block}"
+                        );
+                        tool_use_ids.push(block["id"].as_str().expect("tool_use id").to_string());
+                    }
+                    Some("tool_result") => {
+                        assert_ne!(
+                            block.get("is_error").and_then(serde_json::Value::as_bool),
+                            Some(true),
+                            "request {request_index} carried error or synthetic tool_result: {block}"
+                        );
+                        tool_result_ids.push(
+                            block["tool_use_id"].as_str().expect("tool_result tool_use_id").to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(tool_use_ids.as_slice(), expected_slice, "request {request_index} tool_use ids: {body}");
+        assert_eq!(tool_result_ids.as_slice(), expected_slice, "request {request_index} tool_result ids: {body}");
+        assert_eq!(
+            tool_use_ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            expected_slice.len(),
+            "request {request_index} duplicated a tool_use id: {tool_use_ids:?}"
+        );
+        assert_eq!(
+            tool_result_ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            expected_slice.len(),
+            "request {request_index} duplicated a tool_result id: {tool_result_ids:?}"
+        );
+        assert_eq!(messages[0]["role"].as_str(), Some("user"), "request {request_index} must open with user");
+        assert_eq!(
+            message_text_blocks(&messages[0]),
+            [first_prompt],
+            "request {request_index} must preserve the opening user prompt: {body}"
+        );
+        if request_index < treadmill_rounds {
+            assert!(
+                !user_text_contains(&body, NOTICE_POINTER),
+                "treadmill request {request_index} unexpectedly carried notice: {body}"
+            );
+            assert!(
+                !user_text_contains(&body, followup),
+                "treadmill request {request_index} unexpectedly carried follow-up: {body}"
+            );
+        }
+    }
+}
+
+fn trailing_user_turn(body: &serde_json::Value) -> TrailingUserTurn {
+    let messages = body["messages"].as_array().expect("messages array");
+    assert_eq!(
+        messages.last().and_then(|message| message["role"].as_str()),
+        Some("user"),
+        "request must end with a user-role message: {body}"
+    );
+    let boundary = messages
+        .iter()
+        .rposition(|message| message["role"] == "assistant")
+        .unwrap_or_else(|| panic!("request must contain a preceding assistant turn: {body}"));
+    let prev_assistant = message_text_blocks(&messages[boundary]);
+    assert!(
+        !message_has_tool_blocks(&messages[boundary]),
+        "preceding assistant boundary must be a settled text reply, not a tool call: {body}"
+    );
+    let tail = &messages[boundary + 1..];
+    assert!(!tail.is_empty(), "trailing user turn must not be empty: {body}");
+    let mut user_inputs = Vec::new();
+    let mut reminders = Vec::new();
+    for message in tail {
+        assert_eq!(
+            message["role"].as_str(),
+            Some("user"),
+            "every message after the last assistant turn must have role user: {body}"
+        );
+        assert!(!message_has_tool_blocks(message), "new turn tail must not carry tool blocks: {body}");
+        for text in message_text_blocks(message) {
+            if text.contains("<system-reminder>") {
+                reminders.push(text);
+            } else {
+                user_inputs.push(text);
+            }
+        }
+    }
+    TrailingUserTurn { boundary, prev_assistant, user_inputs, reminders }
+}
+
+fn assert_post_treadmill_turns(
+    post_treadmill: &[String],
+    followup: &str,
+    after_treadmill_answer: &str,
+) {
+    assert_eq!(post_treadmill.len(), 2, "expected notice and user provider requests: {post_treadmill:?}");
+    let notice_body = parse_body(&post_treadmill[0]);
+    let notice_turn = trailing_user_turn(&notice_body);
+    assert!(
+        notice_turn.prev_assistant.iter().any(|text| text.contains("self-verification loop")),
+        "notice turn must follow the verification-treadmill closer: {:?}",
+        notice_turn.prev_assistant
+    );
+    assert_eq!(
+        notice_turn.user_inputs,
+        [NOTICE_POINTER],
+        "notice turn's latest user input must be only the notice pointer: {notice_body}"
+    );
+    assert!(
+        notice_turn.reminders.iter().any(|text| {
+            text.contains("[zo:task-continuity]") && text.contains("<system-reminder>")
+        }),
+        "notice turn's trailing user role must carry its task-continuity reminder wrapper: {:?}",
+        notice_turn.reminders
+    );
+    assert!(
+        notice_turn.reminders.iter().any(|text| {
+            text.contains("[zo:turn-budget-continuation]") && text.contains("<system-reminder>")
+        }),
+        "notice turn's trailing user role must carry the post-treadmill continuation wrapper: {:?}",
+        notice_turn.reminders
+    );
+    assert!(!user_text_contains(&notice_body, followup), "notice request carried follow-up: {notice_body}");
+
+    let followup_body = parse_body(&post_treadmill[1]);
+    let followup_turn = trailing_user_turn(&followup_body);
+    assert!(
+        followup_turn.boundary > notice_turn.boundary,
+        "follow-up turn must open after the notice turn's assistant reply ({} <= {})",
+        followup_turn.boundary,
+        notice_turn.boundary
+    );
+    assert_eq!(
+        followup_turn.prev_assistant,
+        [after_treadmill_answer],
+        "follow-up turn must directly follow the notice turn's assistant answer: {followup_body}"
+    );
+    assert!(
+        followup_body["messages"].as_array().expect("messages array")
+            [notice_turn.boundary + 1..followup_turn.boundary]
+            .iter()
+            .any(|message| {
+                message["role"] == "user"
+                    && message_text_blocks(message).iter().any(|text| text.as_str() == NOTICE_POINTER)
+            }),
+        "notice input must stay in the turn before the notice assistant reply: {followup_body}"
+    );
+    assert_eq!(
+        followup_turn.user_inputs,
+        [followup],
+        "follow-up turn's latest user input must be only the fresh person input: {followup_body}"
+    );
+    assert!(
+        followup_turn.reminders.iter().all(|text| !text.contains(NOTICE_POINTER)),
+        "follow-up trailing reminders must not repeat the notice pointer: {:?}",
+        followup_turn.reminders
+    );
+    assert!(
+        followup_turn.reminders.iter().all(|text| !text.contains("[zo:task-continuity]")),
+        "follow-up person turn should not carry a mail-pointer continuity wrapper: {:?}",
+        followup_turn.reminders
+    );
+}
+
+fn assert_treadmill_events_and_records(
+    frames: &Frames,
+    sessions_root: &std::path::Path,
+    first_prompt: &str,
+    followup: &str,
+) {
+    let turn_events: Vec<(String, u64, Option<String>)> = frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| frame["type"] == "turn")
+        .map(|frame| {
+            (
+                frame["phase"].as_str().unwrap_or_default().to_string(),
+                frame["turn_id"].as_u64().expect("turn frame carries turn_id"),
+                frame["origin"].as_str().map(str::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        turn_events.len(),
+        6,
+        "expected three non-overlapping start/end turn boundaries: {turn_events:?}"
+    );
+    let phases: Vec<&str> = turn_events.iter().map(|(phase, _, _)| phase.as_str()).collect();
+    assert_eq!(
+        phases,
+        ["start", "end", "start", "end", "start", "end"],
+        "turn phases must alternate start/end: {turn_events:?}"
+    );
+    assert_eq!(turn_events[0].1, turn_events[1].1, "first turn start/end id mismatch: {turn_events:?}");
+    assert_eq!(turn_events[2].1, turn_events[3].1, "notice turn start/end id mismatch: {turn_events:?}");
+    assert_eq!(turn_events[4].1, turn_events[5].1, "follow-up turn start/end id mismatch: {turn_events:?}");
+    assert!(
+        turn_events[0].1 < turn_events[2].1 && turn_events[2].1 < turn_events[4].1,
+        "turn ids must advance across distinct turns: {turn_events:?}"
+    );
+    assert_eq!(turn_starts(frames), vec![None, Some("notice".to_string()), None], "turn origins");
+    let records = user_records(sessions_root);
+    assert_eq!(
+        records,
+        vec![
+            (first_prompt.to_string(), None),
+            (NOTICE_POINTER.to_string(), Some("notice".to_string())),
+            (followup.to_string(), None),
+        ],
+        "stored user records must preserve all three turns and their origins"
+    );
+}
+
 /// The plain front-end takes a notice between turns too (t-75726): the turn
 /// runs, its words show once, as the window's line and not as a prompt of
 /// the person's, and its record says `notice`.
@@ -12378,7 +12739,7 @@ async fn e2e_an_unattended_run_refuses_a_kill_only_a_person_may_allow() {
         ("bash", serde_json::json!({ "command": format!("kill $(cat {})", pid_file.display()) })),
     ], "kill-unanswered").await.unwrap();
     let output = run_pipe_with_env(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"], b"Stop the stray sleep.\n/exit\n",
+        &["--plain", "--permission-mode", "danger-full-access"], b"Stop the stray sleep.\n",
         &[("ZEROCODE_WINDOW_PID", window.as_str())]).unwrap();
     let lived = bait.try_wait().expect("the bait can be asked").is_none();
     let _ = bait.kill();
@@ -12403,8 +12764,9 @@ async fn e2e_an_unattended_run_still_approves_an_ordinary_escalation_once() {
         ("bash", serde_json::json!({ "command": "touch approved-once.txt && printf approved-once-ran" })),
     ], "ordinary-approved").await.unwrap();
     let output = run_pipe(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "workspace-write"], b"Touch the marker.\n/exit\n").unwrap();
+        &["--plain", "--permission-mode", "workspace-write"], b"Touch the marker.\n").unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(layout.cwd.join("approved-once.txt").is_file());
     let requests = service.request_bodies().await;
     assert!(
         requests.iter().any(|body| body.contains("approved-once-ran")),
@@ -12438,7 +12800,7 @@ async fn e2e_an_unattended_approval_is_for_one_call_and_writes_no_lasting_allow(
         .await
         .unwrap();
     let output = run_pipe(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "workspace-write"], b"Touch the marker twice.\n/exit\n").unwrap();
+        &["--plain", "--permission-mode", "workspace-write"], b"Touch the marker twice.\n").unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let after = fs::read(&settings).expect("the local settings are still there");
     assert_eq!(
@@ -12489,7 +12851,7 @@ async fn e2e_a_broad_allow_saved_by_an_older_zo_is_narrowed_before_the_first_ses
         .await
         .unwrap();
     let output = run_pipe(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "workspace-write"], b"Run it.\n/exit\n").unwrap();
+        &["--plain", "--permission-mode", "workspace-write"], b"Run it.\n").unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let screen = format!(
         "{}{}",
@@ -13963,4 +14325,1484 @@ async fn marks_new_chat_reads_saved_roles_independently() {
     run.wait_for_screen(&format!("{haiku} auto (when delegated)"), 40, TEST_TIMEOUT);
     let _ = run.finish();
     assert!(service.request_bodies().await.is_empty());
+}
+
+/// `--plain` on an open PTY must exit 0 on `/exit` + Enter alone without any
+/// further input, EOF (Ctrl-D), or terminal hang-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_plain_pty_exits_on_slash_exit_alone_with_open_terminal() {
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("unused")
+        .await
+        .expect("start unused provider");
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "danger-full-access"],
+    );
+    run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"/exit\r").expect("send /exit and Enter");
+    let code = run.exit_code(Duration::from_secs(5));
+    assert_eq!(
+        code,
+        Some(0),
+        "zo --plain did not exit 0 on /exit alone with an open PTY; output:\n{}",
+        String::from_utf8_lossy(&run.snapshot_output())
+    );
+    let _ = run.finish();
+    assert!(service.request_bodies().await.is_empty());
+}
+
+fn configure_hermetic_zo_command(
+    command: &mut tokio::process::Command,
+    layout: &Layout,
+    base_url: &str,
+    args: &[&str],
+) {
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy();
+        if key.starts_with("ZEROCODE_")
+            || key.starts_with("ZO_EVENTS_")
+            || key.starts_with("ZO_SERVE_")
+            || key.starts_with("ZO_MODEL_")
+            || key.starts_with("ZO_LAUNCH_")
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+        .args(args)
+        .current_dir(&layout.cwd)
+        .env("HOME", &layout.home)
+        .env("USERPROFILE", &layout.home)
+        .env("ZO_CONFIG_HOME", &layout.home)
+        .env("TMPDIR", &layout.state)
+        .env("ZO_DISABLE_MODEL_DISCOVERY", "1")
+        .env("CODEX_HOME", layout.home.join("codex"))
+        .env("ZO_CODEX_HOME", layout.home.join("codex"))
+        .env("CLAUDE_CONFIG_DIR", layout.home.join("claude"))
+        .env_remove(api::managed_account::CLAUDE_SECURE_STORAGE_DIR_ENV)
+        .env("ZO_SESSION_ROOT", &layout.sessions)
+        .env("ZO_STATE_DIR", &layout.state)
+        .env("ANTHROPIC_BASE_URL", base_url)
+        .env("ANTHROPIC_API_KEY", "test-dummy-key")
+        .env("ZO_DISABLE_KEYCHAIN", "1")
+        .env_remove("ZO_TUI_STYLE")
+        .env_remove(zo_ide::tui::theme::THEME_ENV)
+        .env_remove(zo_ide::tui::ground::TERMINAL_BACKGROUND_ENV)
+        .env_remove(zo_ide::tui::ground::COLORFGBG_ENV)
+        .env("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1")
+        .env("TERM", "xterm-256color")
+        .env("RUST_BACKTRACE", "1")
+        .env_remove("NO_COLOR")
+        .env_remove("ZO_HOME")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("XAI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("ZO_CUSTOM_PROVIDERS")
+        .env_remove(runtime::second_brain::VAULT_ENV)
+        .env_remove("ZO_AUTO_VERIFY")
+        .env_remove("ZO_AUTO_VERIFY_CMD")
+        .env_remove("ZO_TUI_FOLD_MARKERS")
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .env_remove("ZO_SUBAGENT_MODE");
+}
+
+async fn run_plain_on_shared_pipe(
+    layout: &Layout,
+    base_url: &str,
+    input: &[u8],
+    timeout: Duration,
+) -> (std::process::ExitStatus, Vec<u8>, String, String) {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let (pipe_read, mut pipe_write) = std::io::pipe().expect("open shared pipe");
+    pipe_write.write_all(input).expect("write shared pipe");
+    pipe_write.flush().expect("flush shared pipe");
+
+    let child_stdin = pipe_read.try_clone().expect("clone shared pipe read end");
+    let stdout_path = layout.state.join("shared-pipe-stdout.log");
+    let stderr_path = layout.state.join("shared-pipe-stderr.log");
+    let stdout_file = fs::File::create(&stdout_path).expect("create stdout log");
+    let stderr_file = fs::File::create(&stderr_path).expect("create stderr log");
+
+    let binary = std::env::var_os("ZO_E2E_BIN")
+        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_zo")), PathBuf::from);
+    let mut command = tokio::process::Command::new(binary);
+    configure_hermetic_zo_command(
+        &mut command,
+        layout,
+        base_url,
+        &["--plain", "--permission-mode", "danger-full-access"],
+    );
+    let mut child = command
+        .stdin(Stdio::from(child_stdin))
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn zo --plain on shared pipe");
+    drop(command);
+
+    let Ok(result) = tokio::time::timeout(timeout, child.wait()).await else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+        let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+        panic!(
+            "zo --plain did not exit within {timeout:?} while pipe writer stayed open;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    };
+    let status = result.expect("wait for zo --plain");
+
+    // Close the writer only after zo exits so the second reader gets EOF
+    // right after whatever unread bytes remain in the shared pipe.
+    drop(pipe_write);
+
+    let next_reader = tokio::time::timeout(
+        timeout,
+        tokio::process::Command::new("cat")
+            .stdin(Stdio::from(pipe_read))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .expect("second reader timed out reading shared pipe")
+    .expect("run second reader on shared pipe");
+    assert!(
+        next_reader.status.success(),
+        "second reader exited with {:?}: {}",
+        next_reader.status,
+        String::from_utf8_lossy(&next_reader.stderr)
+    );
+
+    let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+    (status, next_reader.stdout, stdout, stderr)
+}
+
+/// Two CLI readers sharing one OS pipe: `zo --plain` must exit 0 on `/exit`
+/// (and its `/quit` alias, with outer whitespace or CRLF) even while the pipe
+/// writer stays open, leaving the next reader's bytes unread in the pipe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_plain_shared_pipe_preserves_next_reader_bytes_while_writer_stays_open() {
+    for (label, input, expected_unread) in [
+        ("lf", b"/exit\nnext\n".as_slice(), b"next\n".as_slice()),
+        (
+            "crlf-alias",
+            b"  /quit \r\nnext\r\n".as_slice(),
+            b"next\r\n".as_slice(),
+        ),
+    ] {
+        let layout = Layout::new();
+        let service = ScriptedAnthropicService::text("unused")
+            .await
+            .expect("start unused provider");
+        let (status, unread, stdout, stderr) = run_plain_on_shared_pipe(
+            &layout,
+            service.base_url(),
+            input,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            status.success(),
+            "case {label}: zo --plain exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            service.request_bodies().await.is_empty(),
+            "case {label}: exit command must not send a model request"
+        );
+        assert_eq!(
+            unread.as_slice(),
+            expected_unread,
+            "case {label}: next reader got {:?}, expected {:?}",
+            String::from_utf8_lossy(&unread),
+            String::from_utf8_lossy(expected_unread)
+        );
+    }
+}
+
+/// Bracketed paste mode must keep a pasted `/exit` line inside the single turn
+/// submission while stopping at the real `/exit` line after it so the next
+/// reader on the same pipe receives its trailing bytes intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_shared_pipe_preserves_paste_mode_before_exit() {
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("ok")
+        .await
+        .expect("start scripted provider");
+    let input = b"\x1b[200~alpha\n/exit\nbeta\x1b[201~\n/exit\nnext\n";
+    let (status, unread, stdout, stderr) =
+        run_plain_on_shared_pipe(&layout, service.base_url(), input, TEST_TIMEOUT).await;
+    assert!(
+        status.success(),
+        "zo --plain exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(bodies.len(), 1, "expected one pasted turn request: {bodies:?}");
+    let body = parse_body(&bodies[0]);
+    assert_eq!(
+        user_texts(&body),
+        vec![vec!["alpha\n/exit\nbeta".to_string()]],
+        "pasted /exit must stay inside one user turn: {body}"
+    );
+    assert!(
+        !stdout.contains("steer queued"),
+        "pasted lines must not split into steers:\n{stdout}"
+    );
+    assert_eq!(
+        unread.as_slice(),
+        b"next\n".as_slice(),
+        "next reader got {:?}, expected \"next\\n\"",
+        String::from_utf8_lossy(&unread)
+    );
+}
+
+struct SharedPipePlain {
+    child: tokio::process::Child,
+    pipe_read: std::io::PipeReader,
+    pipe_write: std::io::PipeWriter,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+}
+
+impl SharedPipePlain {
+    fn spawn(layout: &Layout, base_url: &str) -> Self {
+        use std::process::Stdio;
+
+        let (pipe_read, pipe_write) = std::io::pipe().expect("open shared pipe");
+        let child_stdin = pipe_read.try_clone().expect("clone shared pipe read end");
+        let stdout_path = layout.state.join("shared-pipe-stdout.log");
+        let stderr_path = layout.state.join("shared-pipe-stderr.log");
+        let stdout_file = fs::File::create(&stdout_path).expect("create stdout log");
+        let stderr_file = fs::File::create(&stderr_path).expect("create stderr log");
+
+        let binary = std::env::var_os("ZO_E2E_BIN")
+            .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_zo")), PathBuf::from);
+        let mut command = tokio::process::Command::new(binary);
+        configure_hermetic_zo_command(
+            &mut command,
+            layout,
+            base_url,
+            &["--plain", "--permission-mode", "danger-full-access"],
+        );
+        let child = command
+            .stdin(Stdio::from(child_stdin))
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn zo --plain on shared pipe");
+        drop(command);
+
+        Self {
+            child,
+            pipe_read,
+            pipe_write,
+            stdout_path,
+            stderr_path,
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        use std::io::Write as _;
+
+        self.pipe_write.write_all(bytes).expect("write shared pipe");
+        self.pipe_write.flush().expect("flush shared pipe");
+    }
+
+    async fn wait_for_stdout_count(&mut self, needle: &str, expected: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+            if stdout.matches(needle).count() >= expected {
+                return;
+            }
+            if let Some(status) = self.child.try_wait().expect("poll zo --plain status") {
+                let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+                if stdout.matches(needle).count() >= expected {
+                    return;
+                }
+                let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+                panic!(
+                    "zo --plain exited early ({status:?}) before stdout showed {needle:?} {expected} time(s);\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill().await;
+                let _ = self.child.wait().await;
+                let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+                panic!(
+                    "timed out waiting for stdout to show {needle:?} {expected} time(s);\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_exit_and_read_remaining(
+        mut self,
+        timeout: Duration,
+    ) -> (std::process::ExitStatus, Vec<u8>, String, String) {
+        use std::process::Stdio;
+
+        let Ok(result) = tokio::time::timeout(timeout, self.child.wait()).await else {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+            let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+            let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+            panic!(
+                "zo --plain did not exit within {timeout:?} while pipe writer stayed open;\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        };
+        let status = result.expect("wait for zo --plain");
+
+        drop(self.pipe_write);
+
+        let next_reader = tokio::time::timeout(
+            timeout,
+            tokio::process::Command::new("cat")
+                .stdin(Stdio::from(self.pipe_read))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .expect("second reader timed out reading shared pipe")
+        .expect("run second reader on shared pipe");
+        assert!(
+            next_reader.status.success(),
+            "second reader exited with {:?}: {}",
+            next_reader.status,
+            String::from_utf8_lossy(&next_reader.stderr)
+        );
+
+        let stdout = fs::read_to_string(&self.stdout_path).unwrap_or_default();
+        let stderr = fs::read_to_string(&self.stderr_path).unwrap_or_default();
+        (status, next_reader.stdout, stdout, stderr)
+    }
+}
+
+/// Idle `/exit <arg>` and `/quit <arg>` actually exit via `handle_slash`, so
+/// the stdin pump must stop after them and leave the next reader's bytes
+/// unread in the shared pipe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_plain_shared_pipe_preserves_next_reader_bytes_on_idle_exit_with_arg() {
+    for (label, input, expected_unread) in [
+        ("exit-arg", b"/exit foo\nnext\n".as_slice(), b"next\n".as_slice()),
+        (
+            "quit-arg-crlf",
+            b"  /quit bar \r\nnext\r\n".as_slice(),
+            b"next\r\n".as_slice(),
+        ),
+    ] {
+        let layout = Layout::new();
+        let service = ScriptedAnthropicService::text("unused")
+            .await
+            .expect("start unused provider");
+        let (status, unread, stdout, stderr) = run_plain_on_shared_pipe(
+            &layout,
+            service.base_url(),
+            input,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            status.success(),
+            "case {label}: zo --plain exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            service.request_bodies().await.is_empty(),
+            "case {label}: idle exit with arg must not send a model request"
+        );
+        assert_eq!(
+            unread.as_slice(),
+            expected_unread,
+            "case {label}: next reader got {:?}, expected {:?}",
+            String::from_utf8_lossy(&unread),
+            String::from_utf8_lossy(expected_unread)
+        );
+    }
+}
+
+/// Answering a parked `AskUserQuestion` prompt with `/exit` in `--plain` mode
+/// must resolve the question and keep reading subsequent input rather than
+/// stopping the stdin pump early; only a later real `/exit` exits 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_pty_keeps_reading_after_exit_answers_question() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Which command should be logged?", "header": "Command", "options": [
+            { "label": "status", "description": "Log the status command." },
+            { "label": "help", "description": "Log the help command." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question)],
+        "Question turn done.",
+    )
+    .await
+    .expect("start scripted question provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "danger-full-access"],
+    );
+    let idle0 = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask me which command to log\r")
+        .expect("send initial prompt");
+    let asked = run.wait_for_after("[1]-[2] or free text", idle0, TEST_TIMEOUT);
+
+    run.send(b"/exit\r").expect("answer question with /exit");
+    let done1 = run.wait_for_after("Question turn done.", asked, TEST_TIMEOUT);
+    let idle1 = run.wait_for_after("❯ ", done1, TEST_TIMEOUT);
+
+    run.send(b"Follow up after question\r")
+        .expect("send follow-up prompt");
+    let done2 = run.wait_for_after("Question turn done.", idle1, TEST_TIMEOUT);
+    let _idle2 = run.wait_for_after("❯ ", done2, TEST_TIMEOUT);
+
+    run.send(b"/exit\r").expect("send real /exit");
+    let code = run.exit_code(Duration::from_secs(5));
+    assert_eq!(
+        code,
+        Some(0),
+        "zo --plain did not exit 0 on final /exit; output:\n{}",
+        String::from_utf8_lossy(&run.snapshot_output())
+    );
+    let _ = run.finish();
+
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        3,
+        "expected question request, question-answer continuation, and follow-up turn: {bodies:?}"
+    );
+    let answer_request = parse_body(&bodies[1]);
+    assert!(
+        e2e::scripted::body_text_contains(
+            &answer_request,
+            "\"Which command should be logged?\": \"/exit\"",
+        ),
+        "question answer must carry literal /exit: {}",
+        bodies[1]
+    );
+    let followup_request = parse_body(&bodies[2]);
+    assert!(
+        user_text_contains(&followup_request, "Follow up after question"),
+        "follow-up turn must reach the model after /exit answered the question: {}",
+        bodies[2]
+    );
+}
+
+/// An ignored `/exit <arg>` during a running turn must keep reading follow-up
+/// input; only an idle `/exit <arg>` actually exits and preserves trailing
+/// bytes for the next reader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_shared_pipe_keeps_reading_after_mid_turn_ignored_exit() {
+    let layout = Layout::new();
+    layout.model_led();
+    let hold = layout.root.path().join("hold");
+    fs::create_dir(&hold).expect("create held-tool folder");
+    let service = ScriptedAnthropicService::held_tool(&hold, "Held turn finished.")
+        .await
+        .expect("start held-tool provider");
+
+    let mut run = SharedPipePlain::spawn(&layout, service.base_url());
+    run.write_bytes(b"Run held tool\n");
+    wait_for_path(&hold.join("started"), TEST_TIMEOUT);
+
+    run.write_bytes(b"/exit foo\n");
+    run.wait_for_stdout_count("턴이 끝난 뒤 실행하세요 (지금 입력은 무시)", 1, TEST_TIMEOUT)
+        .await;
+
+    fs::write(hold.join("release"), "").expect("release held tool");
+    run.wait_for_stdout_count("Held turn finished.", 1, TEST_TIMEOUT)
+        .await;
+    run.wait_for_stdout_count("tokens used", 1, TEST_TIMEOUT)
+        .await;
+
+    run.write_bytes(b"Follow up after ignored exit\n");
+    run.wait_for_stdout_count("Held turn finished.", 2, TEST_TIMEOUT)
+        .await;
+    run.wait_for_stdout_count("tokens used", 2, TEST_TIMEOUT)
+        .await;
+
+    run.write_bytes(b"/exit done\nnext\n");
+    let (status, unread, stdout, stderr) = run.wait_exit_and_read_remaining(TEST_TIMEOUT).await;
+    assert!(
+        status.success(),
+        "zo --plain exited with {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        3,
+        "expected held-tool request, tool-result completion, and follow-up turn: {bodies:?}"
+    );
+    let followup_request = parse_body(&bodies[2]);
+    assert!(
+        user_text_contains(&followup_request, "Follow up after ignored exit"),
+        "follow-up turn must reach the model after ignored mid-turn /exit foo: {}",
+        bodies[2]
+    );
+    assert_eq!(
+        unread.as_slice(),
+        b"next\n".as_slice(),
+        "next reader got {:?}, expected \"next\\n\"",
+        String::from_utf8_lossy(&unread)
+    );
+}
+
+/// Closing TTY input while an `AllowOnce`-capable approval is parked must deny
+/// that approval rather than auto-approving it, and a later `AskUserQuestion`
+/// arriving after the TTY closed must dismiss without hanging the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_denies_parked_approval_and_dismisses_late_question() {
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch tty-eof-should-not-run.txt && printf should-not-run"
+    });
+    let question = serde_json::json!({ "questions": [
+        { "question": "Pick an option after TTY closed?", "header": "Closed", "options": [
+            { "label": "alpha", "description": "First option." },
+            { "label": "beta", "description": "Second option." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call), ("AskUserQuestion", question)],
+        "Closed TTY turn finished.",
+    )
+    .await
+    .expect("start scripted closed-tty provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Run bash then ask\r").expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let _choices = run.wait_for_after(" — [", parked, TEST_TIMEOUT);
+
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY must not hang on parked approval or late question:\n{shown}"
+    );
+    assert!(
+        !layout.cwd.join("tty-eof-should-not-run.txt").exists(),
+        "TTY EOF must deny parked AllowOnce approval rather than executing bash:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never emit unattended approval:\n{shown}"
+    );
+    assert!(
+        shown.contains("Closed TTY turn finished."),
+        "turn must complete after denying parked approval and dismissing late question:\n{shown}"
+    );
+    assert_eq!(
+        service.request_bodies().await.len(),
+        3,
+        "expected bash request, late question request, and final response"
+    );
+}
+
+/// Closing TTY input while a question is parked must dismiss the question and
+/// deny a later `AllowOnce`-capable approval without parking or executing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_dismisses_parked_question_and_denies_late_approval() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Pick before TTY closes?", "header": "First", "options": [
+            { "label": "one", "description": "Option one." },
+            { "label": "two", "description": "Option two." }
+        ]}
+    ]});
+    let bash_call = serde_json::json!({
+        "command": "touch late-tty-should-not-run.txt && printf late-should-not-run"
+    });
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question), ("bash", bash_call)],
+        "Late approval denied cleanly.",
+    )
+    .await
+    .expect("start scripted late-approval provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask then run bash\r").expect("send initial prompt");
+    let _asked = run.wait_for_after("[1]-[2] or free text", initial_idle, TEST_TIMEOUT);
+
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY must not hang on a late AllowOnce approval:\n{shown}"
+    );
+    assert!(
+        !layout.cwd.join("late-tty-should-not-run.txt").exists(),
+        "late bash approval after TTY closed must be denied, not executed:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never auto-approve late tools:\n{shown}"
+    );
+    assert!(
+        shown.contains("Late approval denied cleanly."),
+        "turn must complete after dismissing question and denying late approval:\n{shown}"
+    );
+    assert_eq!(
+        service.request_bodies().await.len(),
+        3,
+        "expected question request, late bash request, and final response"
+    );
+}
+
+/// Non-TTY pipe runs keep the existing unattended policy: dismiss questions
+/// and approve `AllowOnce`-capable calls once under `workspace-write`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_pipe_keeps_unattended_approval_and_question_dismissal() {
+    check_plain_pipe_question_and_permission(b"Ask then run bash\n", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_pipe_explicit_exit_dismisses_late_question_and_denies_execution() {
+    check_plain_pipe_question_and_permission(b"Ask then run bash\n/exit\n", true).await;
+}
+
+async fn run_pipe_until_explicit_exit(
+    layout: &Layout,
+    base_url: &str,
+    input: &[u8],
+    first_reply: &tokio::sync::Notify,
+) -> std::process::Output {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt as _;
+    use zerocode_harness::{HarnessError, Incoming, ServeErrorKind};
+
+    let address = layout.state.join("exit-before-question.addr");
+    let binary = std::env::var_os("ZO_E2E_BIN")
+        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_zo")), PathBuf::from);
+    let mut command = tokio::process::Command::new(binary);
+    configure_hermetic_zo_command(
+        &mut command, layout, base_url,
+        &["--plain", "--events-bind", "127.0.0.1:0", "--permission-mode", "workspace-write"],
+    );
+    let mut child = command.env("ZO_EVENTS_ADDR_FILE", &address)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .kill_on_drop(true).spawn().expect("start plain pipe");
+    let mut writer = child.stdin.take().unwrap();
+    let mut client = connect_to_addr_file(&address, "").await;
+    let info = client.call(method::INFO, serde_json::json!({})).await.unwrap();
+    let session = info["id"].as_str().unwrap();
+    client.subscribe(session, true).await.unwrap();
+    writer.write_all(input).await.unwrap();
+    let turn = loop {
+        if let Incoming::Frame(frame) = client.next_incoming().await.unwrap().unwrap() {
+            if frame["type"] == "turn" && frame["phase"] == "start" {
+                break frame["turn_id"].as_u64().unwrap();
+            }
+        }
+    };
+    // The provider cannot finish this turn and stdin has not reached EOF.
+    // Refusal for this live turn witnesses the frontend processing /exit.
+    loop {
+        match client.steer(session, "exit barrier", Some(turn)).await {
+            Ok(receipt) => {
+                assert_eq!(receipt["turn_id"], turn);
+                tokio::task::yield_now().await;
+            }
+            Err(HarnessError::Rpc { kind: ServeErrorKind::SteerDenied, .. }) => break,
+            Err(error) => panic!("exit barrier: {error}"),
+        }
+    }
+    first_reply.notify_one();
+    let output = child.wait_with_output().await.unwrap();
+    drop(writer);
+    output
+}
+
+async fn check_plain_pipe_question_and_permission(input: &[u8], explicit_exit: bool) {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Pipe question?", "header": "Pipe", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let bash_call = serde_json::json!({
+        "command": "touch pipe-approved.txt && printf pipe-ran"
+    });
+    let first_reply = explicit_exit.then(|| std::sync::Arc::new(tokio::sync::Notify::new()));
+    let service = ScriptedAnthropicService::spawn_tool_calls(
+        &[("AskUserQuestion", question), ("bash", bash_call)],
+        "Pipe policy kept.",
+        false,
+        first_reply.clone(),
+    )
+    .await
+    .expect("start scripted pipe provider");
+
+    let output = if let Some(door) = first_reply {
+        tokio::time::timeout(TEST_TIMEOUT, run_pipe_until_explicit_exit(&layout, service.base_url(), input, &door))
+            .await.expect("plain pipe must process /exit before the question and finish without EOF")
+    } else {
+        run_pipe(
+            &layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
+            &["--plain", "--permission-mode", "workspace-write"], input,
+        ).expect("run plain pipe")
+    };
+    let screen = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "pipe run must succeed:\n{screen}");
+    if explicit_exit {
+        assert!(screen.contains("input closed: question dismissed"), "{screen}");
+        let bash = core_types::tool_names::CoreTool::Bash.wire();
+        assert!(screen.contains(&format!("input closed: {bash} denied")), "{screen}");
+        assert!(!screen.contains("approved once"), "{screen}");
+        assert!(!layout.cwd.join("pipe-approved.txt").exists(), "{screen}");
+        assert!(screen.contains("Pipe policy kept."), "{screen}");
+        return;
+    }
+    assert!(
+        layout.cwd.join("pipe-approved.txt").exists(),
+        "non-TTY pipe under workspace-write must still approve once and run bash:\n{screen}"
+    );
+    assert!(
+        screen.contains("unattended: a question had nobody to answer it"),
+        "non-TTY pipe must still note dismissed question:\n{screen}"
+    );
+    let approved_note = format!(
+        "unattended: {} approved once",
+        core_types::tool_names::CoreTool::Bash.wire()
+    );
+    assert!(
+        screen.contains(&approved_note),
+        "non-TTY pipe must still emit unattended allow-once note:\n{screen}"
+    );
+    assert!(
+        screen.contains("Pipe policy kept."),
+        "non-TTY pipe must finish the turn cleanly:\n{screen}"
+    );
+}
+
+/// Closing TTY input while a bracketed paste is still open on a parked
+/// `AllowOnce` approval must discard the unfinished paste and deny the call
+/// rather than flushing `o` as an approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_incomplete_paste_does_not_approve_tool() {
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch incomplete-paste-should-not-run.txt && printf should-not-run"
+    });
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call)],
+        "Incomplete paste approval denied.",
+    )
+    .await
+    .expect("start scripted incomplete-paste approval provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Run bash with incomplete paste\r")
+        .expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let _choices = run.wait_for_after(" — [", parked, TEST_TIMEOUT);
+
+    run.send(b"\x1b[200~o\n")
+        .expect("send unclosed bracketed paste");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY after unclosed paste must exit 0 cleanly:\n{shown}"
+    );
+    assert!(
+        !layout.cwd.join("incomplete-paste-should-not-run.txt").exists(),
+        "TTY EOF must not flush unclosed paste into tool approval:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never auto-approve:\n{shown}"
+    );
+    let denied_note = format!(
+        "input closed: {} denied",
+        core_types::tool_names::CoreTool::Bash.wire()
+    );
+    assert!(
+        shown.contains(&denied_note),
+        "closed TTY must record denied approval:\n{shown}"
+    );
+    assert!(
+        shown.contains("Incomplete paste approval denied."),
+        "turn must finish after denying parked approval:\n{shown}"
+    );
+    assert_eq!(
+        service.request_bodies().await.len(),
+        2,
+        "expected bash request and final response after denial"
+    );
+}
+
+/// Closing TTY input while a bracketed paste is still open on a parked
+/// `AskUserQuestion` must discard the unfinished paste and dismiss the
+/// question rather than submitting partial text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_incomplete_paste_does_not_answer_question() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Which branch should be tagged?", "header": "Tag", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question)],
+        "Incomplete paste question dismissed.",
+    )
+    .await
+    .expect("start scripted incomplete-paste question provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask me a question\r")
+        .expect("send initial prompt");
+    let _asked = run.wait_for_after("[1]-[2] or free text", initial_idle, TEST_TIMEOUT);
+
+    run.send(b"\x1b[200~partial-paste-answer\n")
+        .expect("send unclosed bracketed paste");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY after unclosed question paste must exit 0 cleanly:\n{shown}"
+    );
+    assert!(
+        shown.contains("input closed: question dismissed"),
+        "closed TTY must dismiss question instead of submitting unclosed paste:\n{shown}"
+    );
+    assert!(
+        shown.contains("Incomplete paste question dismissed."),
+        "turn must finish after dismissing parked question:\n{shown}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        2,
+        "expected question request and final response after dismissal"
+    );
+    let follow_up = parse_body(&bodies[1]);
+    assert!(
+        !e2e::scripted::body_text_contains(&follow_up, "partial-paste-answer"),
+        "unclosed paste must not be submitted as question answer: {}",
+        bodies[1]
+    );
+}
+
+/// Completed bracketed pastes on a TTY before EOF still submit their answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_completed_tty_paste_before_eof_submits_answers() {
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch completed-paste-approved.txt && printf completed-ran"
+    });
+    let question = serde_json::json!({ "questions": [
+        { "question": "Confirm paste answer?", "header": "Confirm", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call), ("AskUserQuestion", question)],
+        "Completed paste turn finished.",
+    )
+    .await
+    .expect("start scripted completed-paste provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Approve then answer with paste\r")
+        .expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let choices = run.wait_for_after(" — [", parked, TEST_TIMEOUT);
+    run.send(b"\x1b[200~o\x1b[201~\n")
+        .expect("send completed paste approval");
+    let _asked = run.wait_for_after("[1]-[2] or free text", choices, TEST_TIMEOUT);
+    run.send(b"\x1b[200~completed-paste-answer\x1b[201~\n")
+        .expect("send completed paste question answer");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "completed TTY paste before EOF must exit 0:\n{shown}"
+    );
+    assert!(
+        layout.cwd.join("completed-paste-approved.txt").exists(),
+        "completed paste `o` must approve and run bash:\n{shown}"
+    );
+    assert!(
+        shown.contains("Completed paste turn finished."),
+        "turn must complete after completed paste answers:\n{shown}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        3,
+        "expected bash request, question request, and final response"
+    );
+    let answer_request = parse_body(&bodies[2]);
+    assert!(
+        e2e::scripted::body_text_contains(&answer_request, "completed-paste-answer"),
+        "completed paste answer must reach the model: {}",
+        bodies[2]
+    );
+}
+
+/// Non-TTY pipes keep flushing an unterminated bracketed paste on EOF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_pipe_flushes_open_paste_on_eof() {
+    let pipe_layout = Layout::new();
+    pipe_layout.model_led();
+    let pipe_service = ScriptedAnthropicService::text("Piped paste finished.")
+        .await
+        .expect("start scripted piped-paste provider");
+    let pipe_output = run_pipe(
+        &pipe_layout.cwd,
+        &pipe_layout.home,
+        &pipe_layout.sessions,
+        &pipe_layout.state,
+        pipe_service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+        b"\x1b[200~piped open paste\n",
+    )
+    .expect("run plain pipe with open paste");
+    let pipe_screen = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pipe_output.stdout),
+        String::from_utf8_lossy(&pipe_output.stderr)
+    );
+    assert!(
+        pipe_output.status.success(),
+        "non-TTY pipe with open paste at EOF must succeed:\n{pipe_screen}"
+    );
+    assert!(
+        pipe_screen.contains("Piped paste finished."),
+        "non-TTY pipe must flush open paste on EOF:\n{pipe_screen}"
+    );
+    let pipe_bodies = pipe_service.request_bodies().await;
+    assert_eq!(pipe_bodies.len(), 1, "expected one piped turn request");
+    let pipe_request = parse_body(&pipe_bodies[0]);
+    assert!(
+        user_text_contains(&pipe_request, "piped open paste"),
+        "non-TTY pipe must keep flushing unclosed paste on EOF: {}",
+        pipe_bodies[0]
+    );
+}
+
+/// Closing TTY input while a second bracketed paste started on the same line
+/// as a completed paste is still open must discard the unfinished paste and
+/// deny a parked `AllowOnce` approval rather than running a later `o` line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_second_incomplete_paste_on_same_line_does_not_approve_tool() {
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch second-incomplete-paste-should-not-run.txt && printf should-not-run"
+    });
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call)],
+        "Second incomplete paste approval denied.",
+    )
+    .await
+    .expect("start scripted second-incomplete-paste approval provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Run bash with second incomplete paste\r")
+        .expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let _choices = run.wait_for_after(" — [", parked, TEST_TIMEOUT);
+
+    run.send(b"\x1b[200~A\x1b[201~\x1b[200~B\no\n")
+        .expect("send completed then unclosed bracketed paste");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY after second unclosed paste must exit 0 cleanly:\n{shown}"
+    );
+    assert!(
+        !layout
+            .cwd
+            .join("second-incomplete-paste-should-not-run.txt")
+            .exists(),
+        "TTY EOF must not let a second unclosed paste approve bash:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never auto-approve:\n{shown}"
+    );
+    let denied_note = format!(
+        "input closed: {} denied",
+        core_types::tool_names::CoreTool::Bash.wire()
+    );
+    assert!(
+        shown.contains(&denied_note),
+        "closed TTY must record denied approval:\n{shown}"
+    );
+    assert!(
+        shown.contains("Second incomplete paste approval denied."),
+        "turn must finish after denying parked approval:\n{shown}"
+    );
+    assert_eq!(
+        service.request_bodies().await.len(),
+        2,
+        "expected bash request and final response after denial"
+    );
+}
+
+/// Closing TTY input while a second bracketed paste started on the same line
+/// as a completed paste is still open must dismiss a parked `AskUserQuestion`
+/// rather than submitting partial text from the line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closed_tty_second_incomplete_paste_on_same_line_does_not_answer_question() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Which branch should be tagged?", "header": "Tag", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question)],
+        "Second incomplete paste question dismissed.",
+    )
+    .await
+    .expect("start scripted second-incomplete-paste question provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask me a question with second incomplete paste\r")
+        .expect("send initial prompt");
+    let _asked = run.wait_for_after("[1]-[2] or free text", initial_idle, TEST_TIMEOUT);
+
+    run.send(b"\x1b[200~first-part\x1b[201~\x1b[200~second-unclosed\n")
+        .expect("send completed then unclosed bracketed paste");
+    run.send(&[0x04]).expect("send TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "closed TTY after second unclosed question paste must exit 0 cleanly:\n{shown}"
+    );
+    assert!(
+        shown.contains("input closed: question dismissed"),
+        "closed TTY must dismiss question instead of submitting second unclosed paste:\n{shown}"
+    );
+    assert!(
+        shown.contains("Second incomplete paste question dismissed."),
+        "turn must finish after dismissing parked question:\n{shown}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(
+        bodies.len(),
+        2,
+        "expected question request and final response after dismissal"
+    );
+    let follow_up = parse_body(&bodies[1]);
+    assert!(
+        !e2e::scripted::body_text_contains(&follow_up, "first-part")
+            && !e2e::scripted::body_text_contains(&follow_up, "second-unclosed"),
+        "second unclosed paste must not be submitted as question answer: {}",
+        bodies[1]
+    );
+}
+
+/// Typing `o` on a real PTY without Enter and then closing with double Ctrl-D
+/// must discard the unterminated fragment, deny the parked approval without
+/// running the tool or persisting any lasting allow, and exit 0 cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closing_tty_unterminated_o_double_ctrl_d_denies_without_running_or_lasting_allow() {
+    let layout = Layout::new();
+    layout.model_led();
+    let git = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&layout.cwd)
+        .status()
+        .expect("git init");
+    assert!(git.success(), "workspace git init must succeed");
+    let settings = layout.cwd.join(".zo").join("settings.local.json");
+    fs::create_dir_all(settings.parent().expect(".zo dir")).expect("create .zo dir");
+    let before = "{\"permissions\":{\"allow\":[]}}\n";
+    fs::write(&settings, before).expect("seed local settings");
+
+    let bash_call = serde_json::json!({
+        "command": "touch unterminated-o-should-not-run.txt && printf should-not-run"
+    });
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call)],
+        "Unterminated o denied.",
+    )
+    .await
+    .expect("start scripted unterminated-o provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Run bash without Enter\r")
+        .expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let choices = run.wait_for_after("[o] Allow once  [n] Deny", parked, TEST_TIMEOUT);
+
+    run.send(b"o").expect("send unterminated o");
+    let _echoed = run.wait_for_after("o", choices, TEST_TIMEOUT);
+    run.send(&[0x04]).expect("send first Ctrl-D");
+    run.send(&[0x04]).expect("send second Ctrl-D");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "unterminated TTY o followed by double Ctrl-D must exit 0:\n{shown}"
+    );
+    assert!(
+        !layout.cwd.join("unterminated-o-should-not-run.txt").exists(),
+        "unterminated TTY o must not approve or run bash:\n{shown}"
+    );
+    assert_eq!(
+        fs::read_to_string(&settings).expect("read local settings"),
+        before,
+        "unterminated TTY input must not persist any lasting allow:\n{shown}"
+    );
+    assert!(
+        !shown.contains("approved once"),
+        "closed TTY must never auto-approve:\n{shown}"
+    );
+    let denied_note = format!(
+        "input closed: {} denied",
+        core_types::tool_names::CoreTool::Bash.wire()
+    );
+    assert!(shown.contains(&denied_note), "{shown}");
+    assert!(shown.contains("Unterminated o denied."), "{shown}");
+    assert_eq!(service.request_bodies().await.len(), 2);
+}
+
+/// An unterminated bracketed paste on a real PTY without Enter followed by
+/// double Ctrl-D must dismiss a parked `AskUserQuestion` without sending the
+/// partial answer to the provider, and exit 0 cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closing_tty_unterminated_paste_double_ctrl_d_dismisses_question_without_sending_answer() {
+    let layout = Layout::new();
+    layout.model_led();
+    let question = serde_json::json!({ "questions": [
+        { "question": "Which release label?", "header": "Release", "options": [
+            { "label": "alpha", "description": "Alpha label." },
+            { "label": "beta", "description": "Beta label." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("AskUserQuestion", question)],
+        "Unterminated paste question dismissed.",
+    )
+    .await
+    .expect("start scripted unterminated-paste provider");
+
+    let mut run = pty(
+        &layout,
+        service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Ask without Enter\r")
+        .expect("send initial prompt");
+    let asked = run.wait_for_after("[1]-[2] or free text", initial_idle, TEST_TIMEOUT);
+
+    run.send(b"\x1b[200~unterminated-paste-answer")
+        .expect("send unterminated bracketed paste");
+    let _echoed = run.wait_for_after("unterminated-paste-answer", asked, TEST_TIMEOUT);
+    run.send(&[0x04]).expect("send first Ctrl-D");
+    run.send(&[0x04]).expect("send second Ctrl-D");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "unterminated TTY paste followed by double Ctrl-D must exit 0:\n{shown}"
+    );
+    assert!(
+        shown.contains("input closed: question dismissed"),
+        "closed TTY must dismiss question instead of submitting partial paste:\n{shown}"
+    );
+    assert!(
+        shown.contains("Unterminated paste question dismissed."),
+        "{shown}"
+    );
+    let bodies = service.request_bodies().await;
+    assert_eq!(bodies.len(), 2);
+    let follow_up = parse_body(&bodies[1]);
+    assert!(
+        !e2e::scripted::body_text_contains(&follow_up, "unterminated-paste-answer"),
+        "unterminated paste must not reach the provider: {}",
+        bodies[1]
+    );
+}
+
+/// Contrast: an Enter-confirmed TTY `o` before EOF approves and runs the tool,
+/// while an explicit piped `n` denies the tool without unattended approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closing_tty_enter_confirmed_answer_before_eof_succeeds_and_pipe_n_denies() {
+    let tty_layout = Layout::new();
+    tty_layout.model_led();
+    let tty_bash = serde_json::json!({
+        "command": "touch enter-confirmed-approved.txt && printf enter-ran"
+    });
+    let tty_service = ScriptedAnthropicService::tool_calls(
+        &[("bash", tty_bash)],
+        "Enter confirmed finished.",
+    )
+    .await
+    .expect("start scripted enter-confirmed provider");
+
+    let mut run = pty(
+        &tty_layout,
+        tty_service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+    );
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Run bash with Enter\r")
+        .expect("send initial prompt");
+    let parked = run.wait_for_after("⏸ ", initial_idle, TEST_TIMEOUT);
+    let _choices = run.wait_for_after("[o] Allow once  [n] Deny", parked, TEST_TIMEOUT);
+    run.send(b"o\r").expect("send Enter-confirmed allow once");
+    run.send(&[0x04]).expect("send trailing TTY EOF");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+    assert_eq!(code, Some(0), "Enter-confirmed answer + EOF must exit 0:\n{shown}");
+    assert!(
+        tty_layout.cwd.join("enter-confirmed-approved.txt").exists(),
+        "Enter-confirmed o must approve and run bash:\n{shown}"
+    );
+    assert!(shown.contains("Enter confirmed finished."), "{shown}");
+
+    let pipe_layout = Layout::new();
+    pipe_layout.model_led();
+    let pipe_bash = serde_json::json!({
+        "command": "touch pipe-n-should-not-run.txt && printf pipe-n-ran"
+    });
+    let pipe_service = ScriptedAnthropicService::tool_calls(
+        &[("bash", pipe_bash)],
+        "Pipe explicit deny finished.",
+    )
+    .await
+    .expect("start scripted pipe-deny provider");
+    let pipe_output = run_pipe(
+        &pipe_layout.cwd,
+        &pipe_layout.home,
+        &pipe_layout.sessions,
+        &pipe_layout.state,
+        pipe_service.base_url(),
+        &["--plain", "--permission-mode", "workspace-write"],
+        b"Run bash then deny\nn\n",
+    )
+    .expect("run plain pipe with explicit n");
+    let pipe_screen = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pipe_output.stdout),
+        String::from_utf8_lossy(&pipe_output.stderr)
+    );
+    assert!(pipe_output.status.success(), "{pipe_screen}");
+    assert!(
+        !pipe_layout.cwd.join("pipe-n-should-not-run.txt").exists(),
+        "explicit piped n must deny bash:\n{pipe_screen}"
+    );
+    assert!(
+        !pipe_screen.contains("approved once"),
+        "explicit piped n must not fall back to unattended approval:\n{pipe_screen}"
+    );
+    assert!(pipe_screen.contains("Pipe explicit deny finished."), "{pipe_screen}");
+}
+
+async fn wait_for_prompt_frame(
+    subscriber: &mut Client,
+    kind: &str,
+    deadline: tokio::time::Instant,
+) -> u64 {
+    use zerocode_harness::Incoming;
+
+    loop {
+        let incoming = tokio::time::timeout_at(deadline, subscriber.next_incoming())
+            .await
+            .expect("prompt frame within timeout")
+            .expect("read frame")
+            .expect("stream open");
+        if let Incoming::Frame(frame) = incoming {
+            if frame["type"] == kind {
+                return frame["prompt_id"].as_u64().expect("prompt_id");
+            }
+        }
+    }
+}
+
+/// Contrast: with an open plain PTY and no TTY input, answering solely over
+/// the real IDE events channel approves the tool, allows a follow-up question,
+/// and rejects a late duplicate response for the retired prompt ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_plain_closing_normal_ide_only_answer_runs_tool_and_allows_followup_question() {
+    use zerocode_harness::{HarnessError, ServeErrorKind};
+
+    let layout = Layout::new();
+    layout.model_led();
+    let bash_call = serde_json::json!({
+        "command": "touch ide-only-approved.txt && printf ide-only-ran"
+    });
+    let question = serde_json::json!({ "questions": [
+        { "question": "Follow-up after IDE approval?", "header": "Followup", "options": [
+            { "label": "alpha", "description": "Option alpha." },
+            { "label": "beta", "description": "Option beta." }
+        ]}
+    ]});
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("bash", bash_call), ("AskUserQuestion", question)],
+        "IDE only turn finished.",
+    )
+    .await
+    .expect("start scripted ide-only provider");
+
+    let addr_file = layout.root.path().join("plain-closing-ide.addr");
+    let addr_text = addr_file.to_string_lossy().into_owned();
+    let token = "plain-closing-ide-token";
+    let mut run = PtyRun::spawn_with_env(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &["--plain", "--events-bind", "127.0.0.1:0", "--permission-mode", "workspace-write"],
+        &[("ZO_EVENTS_ADDR_FILE", &addr_text), ("ZO_SERVE_TOKEN", token)],
+    )
+    .expect("spawn plain PTY with events channel");
+
+    let mut subscriber = connect_to_addr_file(&addr_file, token).await;
+    let info = subscriber.call(method::INFO, serde_json::json!({})).await.expect("session.info");
+    let session_id = info["id"].as_str().expect("session id").to_string();
+    subscriber.subscribe(&session_id, true).await.expect("subscribe events");
+    let mut answerer = connect_to_addr_file(&addr_file, token).await;
+
+    let initial_idle = run.wait_for("❯ ", TEST_TIMEOUT);
+    run.send(b"Approve via IDE then answer question\r").expect("send initial prompt");
+
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    let perm_id = wait_for_prompt_frame(&mut subscriber, "permission_prompt", deadline).await;
+    answerer.respond_to_permission(perm_id, "allow_once").await.expect("IDE allow_once");
+
+    let question_id =
+        wait_for_prompt_frame(&mut subscriber, "user_question_prompt", deadline).await;
+    let late = answerer.respond_to_permission(perm_id, "deny").await;
+    assert!(
+        matches!(late, Err(HarnessError::Rpc { kind: ServeErrorKind::NoSuchSession, .. })),
+        "late duplicate permission response must be rejected, got {late:?}"
+    );
+    answerer
+        .call(
+            zo_ide::ide::channel::wire::method::QUESTION_RESPOND,
+            serde_json::json!({ "prompt_id": question_id, "answers": ["beta"] }),
+        )
+        .await
+        .expect("IDE question.respond");
+
+    let _done = run.wait_for_after("IDE only turn finished.", initial_idle, TEST_TIMEOUT);
+    run.send(b"/exit\r").expect("send /exit");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let output = run.finish();
+    let shown = String::from_utf8_lossy(&output);
+
+    assert_eq!(code, Some(0), "IDE-only turn must exit 0:\n{shown}");
+    assert!(layout.cwd.join("ide-only-approved.txt").exists(), "IDE allow_once must run bash:\n{shown}");
+    let bodies = service.request_bodies().await;
+    assert_eq!(bodies.len(), 3);
+    assert!(
+        e2e::scripted::body_text_contains(&parse_body(&bodies[2]), "beta"),
+        "IDE question answer must reach the provider: {}",
+        bodies[2]
+    );
 }

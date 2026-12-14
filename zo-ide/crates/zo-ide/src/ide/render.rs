@@ -46,9 +46,8 @@ use std::io::Write;
 use std::time::Instant;
 
 use runtime::message_stream::{
-    AgentResultStatus, BashResult, DiffLineKind, DiffView, NotificationRoad, PermissionPrompt,
-    RenderBlock, SystemLevel, TodoResultItem, TodoResultStatus, ToolCallStatus, ToolPreview, ToolResultBody,
-    UserQuestionPrompt,
+    AgentResultStatus, NotificationRoad, PermissionPrompt, RenderBlock, SystemLevel,
+    ToolCallStatus, ToolPreview, ToolResultBody, UserQuestionPrompt,
 };
 
 use crate::render::no_color_env;
@@ -658,9 +657,15 @@ impl<W: Write> Renderer<W> {
         &self.last_answer
     }
 
+    /// 턴 완료 뒤 검증된 최종 어시스턴트 원문을 그대로 보존한다.
+    pub fn set_last_assistant_message(&mut self, answer: impl Into<String>) {
+        self.last_answer = answer.into();
+    }
+
     /// 턴을 닫는다: 열린 텍스트 세그먼트를 flush 하고, 본 적 있는 `Usage` 로
     /// `tokens used` 푸터를 찍는다. `Usage` 가 없었으면 푸터도 없다.
     pub fn finish_turn(&mut self) {
+        self.answer_so_far.clear();
         // JSON 모드의 사용량은 이미 `{"type":"usage"}` 로 나갔다. 그 위에 산문
         // 푸터를 얹으면 파싱되지 않는 줄이 턴마다 하나씩 생긴다.
         if self.options.json {
@@ -1048,83 +1053,12 @@ fn preview_summary(preview: &ToolPreview, fallback: &str) -> String {
     }
 }
 
+const TRUNCATION_NOTE: &str = "… (truncated)";
+
 /// 툴 결과 본문 — codex 는 출력 **원문**을 그대로 흘린다. 여기서도 색·아이콘·
 /// 잘라내기를 얹지 않는다.
 fn result_body_text(body: &ToolResultBody) -> String {
-    match body {
-        ToolResultBody::Bash(result) => bash_body_text(result),
-        ToolResultBody::Text { content, truncated }
-        | ToolResultBody::Generic {
-            content, truncated, ..
-        }
-        | ToolResultBody::Read {
-            content, truncated, ..
-        } => with_truncation_note(content.trim_end_matches('\n'), *truncated),
-        ToolResultBody::Listing { entries, truncated } => {
-            with_truncation_note(&entries.join("\n"), *truncated)
-        }
-        ToolResultBody::Diff(diff) => diff_body_text(diff),
-        ToolResultBody::Todos(items) => todos_body_text(items),
-        ToolResultBody::Declined { reason } | ToolResultBody::NotRun { reason } => reason.trim_end_matches('\n').to_string(),
-    }
-}
-
-fn bash_body_text(result: &BashResult) -> String {
-    let mut parts = Vec::new();
-    let stdout = result.stdout.trim_end_matches('\n');
-    if !stdout.is_empty() {
-        parts.push(stdout.to_string());
-    }
-    let stderr = result.stderr.trim_end_matches('\n');
-    if !stderr.is_empty() {
-        parts.push(stderr.to_string());
-    }
-    with_truncation_note(&parts.join("\n"), result.truncated)
-}
-
-fn diff_body_text(diff: &DiffView) -> String {
-    let mut lines = Vec::new();
-    for hunk in &diff.hunks {
-        lines.push(format!(
-            "@@ -{},{} +{},{} @@",
-            hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
-        ));
-        for line in &hunk.lines {
-            let marker = match line.kind {
-                DiffLineKind::Added => '+',
-                DiffLineKind::Removed => '-',
-                DiffLineKind::Context => ' ',
-            };
-            lines.push(format!("{marker}{}", line.text));
-        }
-    }
-    lines.join("\n")
-}
-
-fn todos_body_text(items: &[TodoResultItem]) -> String {
-    items
-        .iter()
-        .map(|item| match item.status {
-            TodoResultStatus::Pending => format!("[ ] {}", item.content),
-            TodoResultStatus::InProgress => format!("[~] {}", item.active_form),
-            TodoResultStatus::Completed => format!("[x] {}", item.content),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// 어댑터가 이미 자른 본문에 그 사실만 한 줄 덧붙인다. 렌더러가 스스로
-/// 자르지는 않는다 — 툴은 인프로세스라 본문 전체가 여기 있다.
-fn with_truncation_note(text: &str, truncated: bool) -> String {
-    let text = text.trim_end_matches('\n');
-    if !truncated {
-        return text.to_string();
-    }
-    if text.is_empty() {
-        "… (truncated)".to_string()
-    } else {
-        format!("{text}\n… (truncated)")
-    }
+    crate::render::tool_result_body_text(body, TRUNCATION_NOTE)
 }
 
 /// 천 단위 콤마 — 캡처의 `6,575`.
@@ -1195,9 +1129,20 @@ mod tests {
 
     #[test]
     fn truncation_note_is_only_added_when_flagged() {
-        assert_eq!(with_truncation_note("out", false), "out");
-        assert_eq!(with_truncation_note("out", true), "out\n… (truncated)");
-        assert_eq!(with_truncation_note("", true), "… (truncated)");
+        let text_body = |content: &str, truncated| ToolResultBody::Text {
+            content: content.to_string(),
+            truncated,
+        };
+        assert_eq!(result_body_text(&text_body("out", false)), "out");
+        assert_eq!(
+            result_body_text(&text_body("out\n", true)),
+            "out\n… (truncated)"
+        );
+        assert_eq!(result_body_text(&text_body("", true)), "… (truncated)");
+        assert_eq!(
+            result_body_text(&text_body("\n\n", true)),
+            "… (truncated)"
+        );
     }
 
     /// A fetch and a search say the same detail on the IDE's row as before
@@ -1208,6 +1153,72 @@ mod tests {
         for fetch in [false, true] {
             let preview = ToolPreview::Search { query: "https://example.com/models/zq".to_string(), fetch };
             assert_eq!(super::preview_summary(&preview, "fallback"), "https://example.com/models/zq");
+        }
+    }
+
+    #[test]
+    fn unfinished_text_buffer_clears_at_turn_boundary_without_merging_across_turns() {
+        use runtime::message_stream::{BlockIdGen, RenderBlock};
+
+        let assistant_texts = |output: &str| -> Vec<String> {
+            output
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json line"))
+                .filter(|event| event["type"] == "assistant")
+                .map(|event| event["text"].as_str().expect("assistant text").to_string())
+                .collect()
+        };
+
+        for json in [false, true] {
+            let ids = BlockIdGen::default();
+            let options = RenderOptions { json, color: false, ..RenderOptions::default() };
+
+            // Interrupted before any completed answer.
+            let mut before_out = Vec::new();
+            let mut before = Renderer::new(&mut before_out, options.clone());
+            let _ = before.push(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: false });
+            before.finish_turn();
+            assert_eq!(before.last_assistant_message(), "");
+            let _ = before.push(RenderBlock::TextDelta { id: ids.next(), text: "나".into(), done: true });
+            before.finish_turn();
+            assert_eq!(before.last_assistant_message(), "나");
+            drop(before);
+            let before_text = String::from_utf8_lossy(&before_out);
+            assert!(before_text.contains('가') && before_text.contains('나'), "{before_text}");
+            if json {
+                assert_eq!(assistant_texts(&before_text), vec!["나"]);
+            }
+
+            // Interrupted after a completed answer keeps the prior done result and screen output.
+            let mut after_out = Vec::new();
+            let mut after = Renderer::new(&mut after_out, options.clone());
+            let _ = after.push(RenderBlock::TextDelta { id: ids.next(), text: "이전".into(), done: true });
+            after.finish_turn();
+            assert_eq!(after.last_assistant_message(), "이전");
+            let _ = after.push(RenderBlock::TextDelta { id: ids.next(), text: "가".into(), done: false });
+            after.finish_turn();
+            assert_eq!(after.last_assistant_message(), "이전");
+            let _ = after.push(RenderBlock::TextDelta { id: ids.next(), text: "나".into(), done: true });
+            after.finish_turn();
+            assert_eq!(after.last_assistant_message(), "나");
+            drop(after);
+            let after_text = String::from_utf8_lossy(&after_out);
+            assert!(
+                after_text.contains("이전") && after_text.contains('가') && after_text.contains('나'),
+                "{after_text}"
+            );
+            if json {
+                assert_eq!(assistant_texts(&after_text), vec!["이전", "나"]);
+            }
+
+            // Multi-chunk done:true within one turn still joins.
+            let mut joined_out = Vec::new();
+            let mut joined = Renderer::new(&mut joined_out, options);
+            let same = ids.next();
+            let _ = joined.push(RenderBlock::TextDelta { id: same, text: "가".into(), done: false });
+            let _ = joined.push(RenderBlock::TextDelta { id: same, text: "나".into(), done: true });
+            joined.finish_turn();
+            assert_eq!(joined.last_assistant_message(), "가나");
         }
     }
 }

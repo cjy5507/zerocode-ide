@@ -223,11 +223,49 @@ enum TrustKey {
     Nothing,
 }
 
-fn trust_choice_key(selected: usize, code: crossterm::event::KeyCode, control: bool) -> TrustKey {
-    use crossterm::event::KeyCode;
+fn apply_trust_input(
+    selected: usize,
+    enter_confirmable: &mut bool,
+    key: crossterm::event::KeyEvent,
+    ambiguous: bool,
+) -> TrustKey {
+    if ambiguous {
+        return match trust_choice_key(selected, key) {
+            TrustKey::Answer(index) if TRUST_CHOICES[index].0 == PermissionMode::ReadOnly => {
+                TrustKey::Answer(index)
+            }
+            TrustKey::Leave => TrustKey::Leave,
+            TrustKey::Interrupt => TrustKey::Interrupt,
+            TrustKey::Answer(_) | TrustKey::Move(_) | TrustKey::Nothing => {
+                *enter_confirmable = false;
+                TrustKey::Nothing
+            }
+        };
+    }
+    match trust_choice_key(selected, key) {
+        TrustKey::Answer(_)
+            if key.code == crossterm::event::KeyCode::Enter && !*enter_confirmable =>
+        {
+            TrustKey::Nothing
+        }
+        TrustKey::Move(to) => {
+            *enter_confirmable = true;
+            TrustKey::Move(to)
+        }
+        action => action,
+    }
+}
+
+fn trust_choice_key(selected: usize, key: crossterm::event::KeyEvent) -> TrustKey {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return TrustKey::Interrupt;
+    }
+    if !crate::tui::input::is_plain_press(key) {
+        return TrustKey::Nothing;
+    }
     let last = TRUST_CHOICES.len() - 1;
-    match code {
-        KeyCode::Char('c') if control => TrustKey::Interrupt,
+    match key.code {
         KeyCode::Up | KeyCode::Char('k') => TrustKey::Move(selected.saturating_sub(1)),
         KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => TrustKey::Move((selected + 1).min(last)),
         KeyCode::Char(digit @ '1'..='3') => TrustKey::Answer(usize::from(digit as u8 - b'1')),
@@ -316,8 +354,10 @@ fn back_to_first_row(drawn: usize) -> String {
 /// terminal that will not give its keys this way is asked the typed question
 /// instead ([`prompt_workspace_trust_typed`]).
 fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
-    use crossterm::event::{self, Event, KeyEventKind, KeyModifiers};
+    use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event};
     use std::io::Write;
+    #[cfg(unix)]
+    use std::os::fd::AsFd as _;
 
     if crossterm::terminal::enable_raw_mode().is_err() {
         return prompt_workspace_trust_typed(cwd, inline);
@@ -326,9 +366,18 @@ fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
     let color = std::env::var_os("NO_COLOR").is_none();
     let folder = crate::tui::sessions::directory_display(cwd);
     let mut out = std::io::stdout();
+    // This prompt runs before the TUI takes ownership of paste mode.
+    if crossterm::execute!(out, EnableBracketedPaste).is_err() {
+        let _ = crossterm::execute!(out, DisableBracketedPaste);
+        let _ = crossterm::terminal::disable_raw_mode();
+        return None;
+    }
     let mut selected = TRUST_DEFAULT;
     let mut drawn = 0usize;
     let mut interrupted = false;
+    #[cfg(unix)]
+    let mut input = crate::tui::input::TrustInput::default();
+    let mut enter_confirmable = true;
     let answer = loop {
         let rows = trust_rows(&folder, selected, width, color);
         // The mark on the chosen row says where the person is; the cursor
@@ -346,12 +395,16 @@ fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
             break None;
         }
         drawn = rows.len();
-        let key = match event::read() {
-            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => key,
+        #[cfg(unix)]
+        let event = input.read_trust_event(std::io::stdin().as_fd());
+        #[cfg(not(unix))]
+        let event = crossterm::event::read().map(crate::tui::input::InputEvent::fresh);
+        let (key, ambiguous) = match event {
+            Ok(crate::tui::input::InputEvent { event: Event::Key(key), ambiguous }) => (key, ambiguous),
             Ok(_) => continue,
             Err(_) => break None,
         };
-        match trust_choice_key(selected, key.code, key.modifiers.contains(KeyModifiers::CONTROL)) {
+        match apply_trust_input(selected, &mut enter_confirmable, key, ambiguous) {
             TrustKey::Move(to) => selected = to,
             TrustKey::Answer(index) => break Some(index),
             TrustKey::Leave => break None,
@@ -368,7 +421,7 @@ fn prompt_workspace_trust(cwd: &Path, inline: bool) -> Option<PermissionMode> {
     frame.push_str("\r\x1b[J");
     frame.push_str(SHOW_CURSOR);
     let _ = out.write_all(frame.as_bytes());
-    let _ = out.flush();
+    let _ = crossterm::execute!(out, DisableBracketedPaste);
     let _ = crossterm::terminal::disable_raw_mode();
     if interrupted {
         // ctrl+c before the session exists: there is nothing to save.
@@ -408,20 +461,75 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn ambiguous_colour_keys_cannot_widen_trust_or_confirm_the_default() {
+        use super::{apply_trust_input, TrustKey, TRUST_DEFAULT};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut enter_confirmable = true;
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyCode::Char('1').into(), true), TrustKey::Nothing);
+        assert!(!enter_confirmable);
+        // A trailing Enter after an ambiguous digit cannot submit WorkspaceWrite.
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyCode::Enter.into(), false), TrustKey::Nothing);
+        // An ambiguous ReadOnly ('3'), Esc or Ctrl-C still takes effect safely.
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyCode::Char('3').into(), true), TrustKey::Answer(2));
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyCode::Esc.into(), true), TrustKey::Leave);
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), true), TrustKey::Interrupt);
+        // Moving the selection re-enables Enter for the chosen row.
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut enter_confirmable, KeyCode::Down.into(), false), TrustKey::Move(2));
+        assert!(enter_confirmable);
+        assert_eq!(apply_trust_input(2, &mut enter_confirmable, KeyCode::Enter.into(), false), TrustKey::Answer(2));
+        // Non-Enter ambiguous keys (e.g. Tab/Backspace/Korean aborting a colour
+        // prefix that swallowed a denial digit) also clear Enter confirmation.
+        for key in [
+            KeyCode::Tab.into(),
+            KeyCode::Backspace.into(),
+            KeyCode::Char('한').into(),
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            KeyCode::Left.into(),
+        ] {
+            let mut non_cr_confirmable = true;
+            assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut non_cr_confirmable, key, true), TrustKey::Nothing, "{key:?}");
+            assert!(!non_cr_confirmable, "{key:?}");
+            assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut non_cr_confirmable, KeyCode::Enter.into(), false), TrustKey::Nothing, "{key:?}");
+        }
+        // Fresh digits always work immediately without an extra press.
+        let mut fresh_confirmable = true;
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut fresh_confirmable, KeyCode::Char('1').into(), false), TrustKey::Answer(0));
+        assert_eq!(apply_trust_input(TRUST_DEFAULT, &mut fresh_confirmable, KeyCode::Enter.into(), false), TrustKey::Answer(1));
+    }
+
+    #[test]
+    fn trust_choices_ignore_shortcuts_and_held_keys() {
+        use super::{trust_choice_key, TrustKey, TRUST_DEFAULT};
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        for code in [KeyCode::Char('1'), KeyCode::Enter, KeyCode::Up] {
+            for modifier in [KeyModifiers::ALT, KeyModifiers::CONTROL, KeyModifiers::SHIFT] {
+                let key = KeyEvent::new(code, modifier);
+                assert_eq!(trust_choice_key(TRUST_DEFAULT, key), TrustKey::Nothing, "{key:?}");
+            }
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                let key = KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind);
+                assert_eq!(trust_choice_key(TRUST_DEFAULT, key), TrustKey::Nothing, "{key:?}");
+            }
+        }
+    }
+
+    #[test]
     fn the_trust_question_is_a_choice_the_arrows_move_and_the_numbers_pick() {
         use super::{trust_choice_key, trust_rows, TrustKey, TRUST_CHOICES, TRUST_DEFAULT};
-        use crossterm::event::KeyCode;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use runtime::PermissionMode;
 
         assert_eq!(TRUST_CHOICES[TRUST_DEFAULT].0, PermissionMode::WorkspaceWrite, "Enter alone keeps the old default");
-        assert_eq!(trust_choice_key(1, KeyCode::Up, false), TrustKey::Move(0));
-        assert_eq!(trust_choice_key(0, KeyCode::Up, false), TrustKey::Move(0), "the first row holds");
-        assert_eq!(trust_choice_key(2, KeyCode::Down, false), TrustKey::Move(2), "the last row holds");
-        assert_eq!(trust_choice_key(1, KeyCode::Enter, false), TrustKey::Answer(1));
-        assert_eq!(trust_choice_key(1, KeyCode::Char('3'), false), TrustKey::Answer(2));
-        assert_eq!(trust_choice_key(1, KeyCode::Esc, false), TrustKey::Leave);
-        assert_eq!(trust_choice_key(1, KeyCode::Char('c'), true), TrustKey::Interrupt);
-        assert_eq!(trust_choice_key(1, KeyCode::Char('x'), false), TrustKey::Nothing);
+        assert_eq!(trust_choice_key(1, KeyCode::Up.into()), TrustKey::Move(0));
+        assert_eq!(trust_choice_key(0, KeyCode::Up.into()), TrustKey::Move(0), "the first row holds");
+        assert_eq!(trust_choice_key(2, KeyCode::Down.into()), TrustKey::Move(2), "the last row holds");
+        assert_eq!(trust_choice_key(1, KeyCode::Enter.into()), TrustKey::Answer(1));
+        assert_eq!(trust_choice_key(1, KeyCode::Char('3').into()), TrustKey::Answer(2));
+        assert_eq!(trust_choice_key(1, KeyCode::Esc.into()), TrustKey::Leave);
+        assert_eq!(trust_choice_key(1, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)), TrustKey::Interrupt);
+        assert_eq!(trust_choice_key(1, KeyCode::Char('x').into()), TrustKey::Nothing);
 
         let rows = trust_rows("~/work/acme-api", 1, 100, false);
         assert_eq!(rows[0], "✻ Trust this folder?");
@@ -1191,6 +1299,41 @@ mod tests {
     /// A command file in zo's home is the person's own: it runs what its
     /// `allowed-tools` grants with no trust record, even though the walk up
     /// from a project below the home passes the same `.zo/commands` folder.
+    #[cfg(unix)]
+    #[test]
+    fn trust_prompt_lone_escape_exits_immediately_before_next_key() {
+        use super::{apply_trust_input, TrustKey, TRUST_DEFAULT};
+        use crossterm::event::Event;
+
+        for follow in [b"j".as_slice(), b"n", b"1", b"\r", b"["] {
+            let mut tty = crate::tui::input::TestTerminal::default();
+            let mut selected = TRUST_DEFAULT; // WorkspaceWrite
+            let mut enter_confirmable = true;
+            let mut outcome = None;
+            for chunk in [b"\x1b".as_slice(), follow, b"\r"] {
+                for item in tty.read(chunk) {
+                    let Event::Key(key) = item.event else { continue };
+                    match apply_trust_input(selected, &mut enter_confirmable, key, item.ambiguous) {
+                        TrustKey::Move(next) => selected = next,
+                        TrustKey::Nothing => {}
+                        done => {
+                            outcome = Some(done);
+                            break;
+                        }
+                    }
+                }
+                if outcome.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(
+                outcome,
+                Some(TrustKey::Leave),
+                "Esc followed immediately by {follow:?} must leave trust prompt, not confirm {selected}",
+            );
+        }
+    }
+
     #[test]
     fn zo_home_commands_run_by_allowed_tools_without_a_trust_record() {
         let _guard = crate::test_env_lock();

@@ -478,6 +478,12 @@ where
          self.invocation_output_budget.map(|(baseline, _)| self.usage_tracker.cumulative_usage().output_tokens.saturating_sub(baseline)))
     }
 
+    pub(super) fn consume_invocation_iteration(&mut self) {
+        if let Some(remaining) = &mut self.invocation_iterations_remaining {
+            *remaining = remaining.saturating_sub(1);
+        }
+    }
+
     /// Set the per-turn cumulative-output-token budget (the cost circuit
     /// breaker). `None` clears it (unbounded). See
     /// `ConversationRuntime::turn_output_token_budget`.
@@ -1509,10 +1515,32 @@ where
         // and carrying the outgoing session's set would collapse an entry to a
         // pointer aimed at a body that is not in this context.
         self.recalled_memory_slugs = super::recalled_slugs_from_session(&session);
-        // The stretches name messages of the outgoing transcript, and so does
-        // the floor its last compaction left.
+        // The stretches name messages of the outgoing transcript, and so do
+        // the floor and pending reminders/notices its last compaction left.
         self.dropped_thinking_spans.clear();
         self.post_compaction_context_tokens = None;
+        self.drop_compaction_status_reminder();
+        self.replace_transient_system_reminder_by_prefix(
+            crate::turn_trace::EDITED_FILES_REMINDER_PREFIX,
+            None,
+        );
+        self.replace_transient_system_reminder_by_prefix(
+            crate::turn_trace::HISTORY_ATTRIBUTION_REMINDER_PREFIX,
+            None,
+        );
+        self.replace_transient_system_reminder_by_prefix(
+            super::reminders::POST_COMPACT_HOOK_CONTEXT_REMINDER_PREFIX,
+            None,
+        );
+        self.replace_transient_system_reminder_by_prefix(
+            super::STATE_DISTILL_REMINDER_PREFIX,
+            None,
+        );
+        self.replace_transient_system_reminder_by_prefix(
+            super::reminders::TODO_PROGRESS_REMINDER_PREFIX,
+            None,
+        );
+        self.state_distill_deferred_precompaction = false;
         self.hook_runner.bind_session(&session);
         self.session = session;
     }

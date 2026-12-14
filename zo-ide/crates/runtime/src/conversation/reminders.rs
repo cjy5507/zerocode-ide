@@ -516,6 +516,49 @@ where
         self.hold_turn_notice(prefix, notice, false);
     }
 
+    /// Set (or, with `None`, clear) a post-compaction notice backed by
+    /// [`Self::set_turn_notice`]'s `told` tracking. If the transcript's newest
+    /// persisted `System` block declaring `prefix` already holds the exact
+    /// wrapped text, its position is marked `told` so repeated compaction keeps
+    /// the kept tail copy instead of re-persisting an identical block; when the
+    /// rendered list changed or compaction evicted the old copy, `told` stays
+    /// `None` so the next request delivers it once.
+    pub(super) fn set_persisted_compaction_notice(&mut self, prefix: &str, body: Option<&str>) {
+        self.set_turn_notice(prefix, body);
+        let Some(body) = body.filter(|body| !prefix.is_empty() && !body.is_empty()) else {
+            return;
+        };
+        let expected = crate::convert_messages::wrap_reminder(body);
+        let already_told_at = self
+            .session
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, message)| message.role == crate::session::MessageRole::System)
+            .find_map(|(at, message)| {
+                message.blocks.iter().rev().find_map(|block| match block {
+                    crate::ContentBlock::Text { text }
+                        if reminder_block_declares_prefix(text, prefix) =>
+                    {
+                        Some((at, text.as_str() == expected.as_str()))
+                    }
+                    _ => None,
+                })
+            })
+            .and_then(|(at, same_text)| same_text.then_some(at));
+        if let Some(at) = already_told_at {
+            self.note_told(&[body.to_string()], at);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_turn_notice_with_prefix(&self, prefix: &str) -> bool {
+        self.turn_notices
+            .iter()
+            .any(|notice| notice.text.starts_with(prefix))
+    }
+
     /// [`Self::set_turn_notice`] for a notice that, read mid-turn as news,
     /// would stop the work or stand a question before the person: once its
     /// session compacts, the notice stays told, so a summary that took its

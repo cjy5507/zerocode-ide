@@ -23,7 +23,7 @@
 //! 2. 그 `prompt_id` 로 [`wait_answer`] 를 `select!` 한 갈래에 건다.
 //!    IDE 가 먼저 답하면 [`resolve_pending`] 이 패인의 파킹을 대신 풀고,
 //!    패인이 먼저 답하면 [`EventsChannel::retire_prompt`] 가 IDE 모달을 내린다.
-//!    **먼저 온 답이 이긴다** — 등록부가 한 번만 값을 받는다
+//!    IDE 답은 한 번만 접수한다. 동시에 들어온 패인 답과는 권한 거절이 우선이다
 //!    ([`channel::state::ChannelState::answer_prompt`]).
 //! 3. 턴 앞뒤로 [`EventsChannel::begin_turn`] / [`EventsChannel::end_turn`].
 //! 4. [`next_command`](또는 폴링 쪽 [`EventsChannel::take_incoming`])으로
@@ -39,7 +39,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use runtime::message_stream::RenderBlock;
+use runtime::message_stream::{PermissionDecision, RenderBlock};
 use serde::Serialize;
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -51,6 +51,7 @@ use tools::AgentRegistry;
 use crate::sinks::SerializableRenderBlock;
 
 pub use channel::auth::TOKEN_ENV;
+pub(crate) use channel::state::{NamedSteer, SelectedCommand};
 pub use channel::state::{
     AccountCard, ActivityCard, Answer, Command, HistoryEntry, PromptKind, StatusCard,
 };
@@ -164,6 +165,8 @@ impl Drop for EventsChannel {
         if let Some(accept) = self.accept.as_ref() {
             accept.abort();
         }
+        // Connections may still hold the state after the frontend goes away.
+        self.state.end_turn();
         if let Some(path) = self.discovery_file.as_ref() {
             let _ = std::fs::remove_file(path);
         }
@@ -495,6 +498,17 @@ impl EventsChannel {
         shells: usize,
         helpers: usize,
     ) {
+        self.finish_turn(turn_id, outcome, error, (shells, helpers), false);
+    }
+
+    pub(crate) fn finish_turn(
+        &self,
+        turn_id: u64,
+        outcome: TurnOutcome,
+        error: Option<&str>,
+        (shells, helpers): (usize, usize),
+        stopped: bool,
+    ) {
         for prompt_id in self.state.drain_prompts() {
             self.state
                 .publish(&channel::wire::PromptResolvedFrame::new(
@@ -502,7 +516,7 @@ impl EventsChannel {
                     ResolvedBy::Dismissed,
                 ));
         }
-        self.state.end_turn();
+        self.state.finish_turn(!stopped && outcome == TurnOutcome::Completed);
         self.state.told_shells(shells);
         self.state.publish_snapshot(
             FRAME_TURN,
@@ -558,6 +572,18 @@ impl EventsChannel {
         }
     }
 
+    /// Close a pane answer before waking the runtime. An accepted IDE denial
+    /// takes precedence, and an expired id cannot grant a new permission.
+    #[must_use]
+    pub(crate) fn retire_pane_prompt(&self, prompt_id: u64) -> Option<PermissionDecision> {
+        let Ok(denial) = self.state.take_prompt(prompt_id) else {
+            return Some(PermissionDecision::Deny);
+        };
+        let by = if denial.is_some() { ResolvedBy::Ide } else { ResolvedBy::Pane };
+        self.state.publish(&channel::wire::PromptResolvedFrame::new(prompt_id, by));
+        denial
+    }
+
     /// 들어온 명령을 비우고 가져간다(폴링 쪽).
     #[must_use]
     pub fn take_incoming(&self) -> Vec<Command> {
@@ -567,6 +593,12 @@ impl EventsChannel {
     /// 명령 하나가 올 때까지 기다린다(`select!` 갈래 쪽).
     pub async fn next_command(&self) -> Command {
         self.state.wait_command().await
+    }
+
+    /// 큐에서 첫 턴 중지 명령(`CancelTurn` 또는 release 가 아닌 `Close`)만
+    /// 기다린다(`select!` 갈래 쪽).
+    pub async fn next_stop_command(&self) -> Command {
+        self.state.wait_stop_command().await
     }
 
     /// 등록부에 살아 있는 프롬프트 수 — 테스트·진단용.
@@ -847,6 +879,44 @@ pub fn retire_prompt(prompt_id: Option<u64>, by: ResolvedBy) {
 pub async fn next_command(ide: Option<&EventsChannel>) -> Command {
     match ide {
         Some(channel) => channel.next_command().await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(crate) async fn next_turn_command(
+    ide: Option<&EventsChannel>,
+    accept_named: bool,
+) -> SelectedCommand {
+    match ide {
+        Some(channel) => channel.state.wait_selection(accept_named).await,
+        None => std::future::pending().await,
+    }
+}
+
+pub(crate) fn deliver_steer(
+    ide: Option<&EventsChannel>,
+    steer: NamedSteer,
+    accept: impl FnOnce(String) -> bool,
+) {
+    if let Some(channel) = ide {
+        steer.deliver(&channel.state, accept);
+    }
+}
+
+/// Closing and compaction can process controls but cannot accept a steer
+/// addressed to a running model turn.
+pub(crate) async fn next_unscoped_command(ide: Option<&EventsChannel>) -> Command {
+    match ide {
+        Some(channel) => channel.state.wait_command_for_turn(false).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// IDE 의 턴 중지 명령(`CancelTurn` 또는 실제 `Close`) 하나만 기다린다 —
+/// 채널이 없으면 영원히 기다린다([`wait_answer`] 와 같은 이유다).
+pub async fn next_stop_command(ide: Option<&EventsChannel>) -> Command {
+    match ide {
+        Some(channel) => channel.next_stop_command().await,
         None => std::future::pending().await,
     }
 }
@@ -1474,6 +1544,152 @@ mod tests {
         events.retire_prompt(prompt_id, ResolvedBy::Pane);
         assert_eq!(waiting.await.expect("join"), None);
         assert_eq!(events.live_prompts(), 0);
+    }
+
+    #[tokio::test]
+    async fn d6_completion_successful_teammate_delivers_unnamed_steers_once() {
+        check_unread_steers(true, TurnOutcome::Completed, false, true).await;
+    }
+
+    #[tokio::test]
+    async fn d6_completion_only_a_successful_teammate_keeps_unread_steers() {
+        use TurnOutcome::{Cancelled, Completed, Failed};
+
+        for (teammate, outcome, stop) in [
+            (false, Completed, false),
+            (true, Cancelled, false),
+            (true, Failed, false),
+            (true, Completed, true),
+        ] {
+            check_unread_steers(teammate, outcome, stop, false).await;
+        }
+    }
+
+    async fn check_unread_steers(teammate: bool, outcome: TurnOutcome, stop: bool, keep: bool) {
+        use channel::wire::method;
+        let events = open_channel().await;
+        events.set_idle_steer(teammate);
+        let mut client = zerocode_harness::Client::connect(&events.local_addr().to_string(), None)
+            .await
+            .expect("connect to the session");
+        let turn = events.begin_turn();
+        let mut expected = Vec::new();
+        for text in ["first", "mail", "last"] {
+            let mut params = json!({"text": text});
+            if text == "mail" {
+                params["kind"] = json!("notice");
+                params["turn_id"] = json!(turn);
+                expected.push(Command::Notice { text: text.into() });
+            } else if keep {
+                expected.push(Command::Steer { text: text.into() });
+            }
+            let reply = client.call(method::STEER, params).await.unwrap();
+            assert_eq!(reply["turn_id"], turn);
+        }
+        if stop {
+            let reply = client.call(method::CANCEL_TURN, json!({"turn_id": turn})).await.unwrap();
+            assert_eq!(reply["cancelled"], true);
+        }
+        events.end_turn(turn, outcome, None);
+        let next = events.begin_turn();
+        assert_eq!(events.take_incoming(), expected, "{teammate} {outcome:?} {stop}");
+        events.end_turn(next, TurnOutcome::Completed, None);
+        assert!(events.take_incoming().is_empty());
+    }
+
+    async fn check_write_half_close(consume: bool) {
+        use channel::wire::{method, CODE_STEER_DENIED};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let events = open_channel().await;
+        let turn = events.begin_turn();
+        let stream = tokio::net::TcpStream::connect(events.local_addr()).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let steer = json!({"jsonrpc":"2.0", "id":1, "method":method::STEER,
+            "params":{"text":"current", "turn_id":turn}});
+        let barrier = json!({"jsonrpc":"2.0", "id":2, "method":method::INFO, "params":{}});
+        // No trailing newline: the server can only answer INFO after seeing EOF.
+        write.write_all(format!("{steer}\n{barrier}").as_bytes()).await.unwrap();
+        write.shutdown().await.unwrap();
+        let first = lines.next_line().await.unwrap().unwrap();
+        let info: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(info["id"], 2, "{info}");
+        assert!(info.get("error").is_none());
+        if consume {
+            assert_eq!(events.take_incoming(), [Command::Steer { text: "current".into() }]);
+        }
+        events.end_turn(turn, TurnOutcome::Completed, None);
+        let line = lines.next_line().await.unwrap().expect("missing steer response after write shutdown");
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], 1);
+        if consume {
+            assert_eq!(response["result"], json!({"turn_id":turn,"receipt":"consumed"}));
+        } else {
+            assert_eq!(response["error"]["code"], CODE_STEER_DENIED);
+        }
+        assert!(events.take_incoming().is_empty());
+        assert!(lines.next_line().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn d7_channel_half_close_keeps_delivery_and_response() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), check_write_half_close(true)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn d7_channel_half_close_keeps_expiry_response() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), check_write_half_close(false)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn d6_completion_a_named_steer_expires_on_its_own_connection() {
+        use channel::wire::{method, CODE_STEER_DENIED};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        for (teammate, control) in [
+            (false, method::INFO), (true, method::INFO),
+            (true, method::CANCEL_TURN), (false, method::PERMISSION_RESPOND),
+        ] {
+            let events = open_channel().await;
+            events.set_idle_steer(teammate);
+            let turn = events.begin_turn();
+            let stream = tokio::net::TcpStream::connect(events.local_addr()).await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let steer = json!({"jsonrpc":"2.0", "id":1, "method":method::STEER,
+                "params":{"text":"only now", "turn_id":turn}});
+            // A second request proves the steer has reached the queue without
+            // relying on a delay or waiting for the turn to finish first.
+            let mut barrier = json!({"jsonrpc":"2.0", "id":2, "method":control, "params":{}});
+            let prompt = (control == method::PERMISSION_RESPOND)
+                .then(|| events.publish(&permission_block(0)).unwrap());
+            if let Some(prompt_id) = prompt {
+                barrier["params"] = json!({"prompt_id":prompt_id, "decision":"deny"});
+            }
+            write.write_all(format!("{steer}\n{barrier}\n").as_bytes()).await.unwrap();
+            let read_reply = |line: &str| serde_json::from_str::<serde_json::Value>(line).unwrap();
+            let deadline = std::time::Duration::from_secs(5);
+            let first = tokio::time::timeout(deadline, lines.next_line()).await.unwrap().unwrap().unwrap();
+            let reply = read_reply(&first);
+            assert_eq!(reply["id"], 2, "{reply}");
+            assert!(reply.get("error").is_none(), "{reply}");
+            if control == method::CANCEL_TURN {
+                assert_eq!(reply["result"]["cancelled"], true);
+            }
+            if let Some(prompt_id) = prompt {
+                let decision = tokio::time::timeout(deadline, events.answer(prompt_id)).await.unwrap();
+                assert_eq!(decision, Some(Answer::Permission(runtime::message_stream::PermissionDecision::Deny)));
+            }
+            events.end_turn(turn, TurnOutcome::Completed, None);
+            let next = events.begin_turn();
+            assert!(events.take_incoming().is_empty());
+            let last = tokio::time::timeout(deadline, lines.next_line()).await.unwrap().unwrap().unwrap();
+            let expired = read_reply(&last);
+            assert_eq!(expired["id"], 1);
+            assert_eq!(expired["error"]["code"], CODE_STEER_DENIED, "{expired}");
+            events.end_turn(next, TurnOutcome::Completed, None);
+        }
     }
 
     #[tokio::test]

@@ -22,7 +22,7 @@ use super::agent_completion_pump::{
 };
 use super::mcp_runtime::discover_pending_mcp_tools_in_background;
 use super::model_setup::{ModelSetup, SelectionScope};
-use super::stream::drive_render_stream;
+use super::stream::{drive_render_stream, RenderSink, TurnAborted};
 use super::task_continuity::{SendWords, TaskContinuity, TurnEnd, TurnOrigin};
 use super::{BuiltRuntime, SessionHandle, TurnHarness};
 use crate::cli_args::{AllowedToolSet, DisallowedToolSet};
@@ -35,10 +35,10 @@ use crate::autonomy::Autonomy;
 use crate::goal::{GoalCommandResult, GoalPhase, GoalTurn, GoalTurnReport};
 use crate::runtime_support::{
     build_runtime_with_thinking,
-    install_cli_runtime_overrides, CliRuntimeOverrides,
+    install_cli_runtime_overrides, CliRuntimeOverrides, RuntimeConfigLoad,
 };
 use crate::session_registry::{
-    create_managed_session_handle_at, resolve_session_reference,
+    create_managed_session_handle_at, ephemeral_session_handle_in, resolve_session_reference,
 };
 
 /// 시작 effort — zo-cli 와 동일(`High`).
@@ -178,6 +178,9 @@ pub struct PlainSession {
     pub(crate) runtime: BuiltRuntime,
     tasks: Arc<runtime::task_registry::TaskRegistry>,
     pub handle: SessionHandle,
+    /// Keeps an ephemeral `--prompt-input` handle directory alive for the
+    /// session's lifetime without touching the user's session root.
+    _ephemeral_root: Option<tempfile::TempDir>,
     /// WHERE this session's helper manifests live (t-2511): the store root
     /// fixed from the cwd the session was born in, the legacy mirrors adopted
     /// for it, and its roster generation. Shared with the tool context, every
@@ -614,16 +617,18 @@ fn keep_stores_out_of_the_tree(session_path: &Path) {
 /// The catalog first: the persisted model is an alias, and an alias resolves
 /// against whatever the bridge has published — so discovery's rows must be
 /// live before the alias is read.
-fn preferences_behind_the_catalog() -> crate::preferences::Preferences {
+fn preferences_behind_the_catalog(ephemeral: bool) -> crate::preferences::Preferences {
     // A session start is a connection: the quiet sources are asked again.
     crate::runtime_support::connect_model_catalog();
-    match crate::preferences::pin_persisted_model_alias() {
-        Ok(Some(migration)) => crate::runtime_support::push_catalog_notice(format!(
-            "settings: model {} → {} (pinned to the family alias; it now follows the family)",
-            migration.from, migration.to
-        )),
-        Ok(None) => {}
-        Err(error) => eprintln!("[zo] could not pin the persisted model alias: {error}"),
+    if !ephemeral {
+        match crate::preferences::pin_persisted_model_alias() {
+            Ok(Some(migration)) => crate::runtime_support::push_catalog_notice(format!(
+                "settings: model {} → {} (pinned to the family alias; it now follows the family)",
+                migration.from, migration.to
+            )),
+            Ok(None) => {}
+            Err(error) => eprintln!("[zo] could not pin the persisted model alias: {error}"),
+        }
     }
     crate::preferences::load()
 }
@@ -903,45 +908,79 @@ pub(crate) enum HarnessDisplay {
     Panel { all: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionPersistence {
+    Persisted,
+    Ephemeral,
+}
+
 impl PlainSession {
     /// 세션을 열고(새로 또는 `--resume`) 런타임을 빌드한다.
     pub fn open(options: OpenOptions) -> Result<Self, Box<dyn std::error::Error>> {
         Self::open_prepared(options, None)
     }
 
+    /// `--prompt-input` 용 조회 세션 — 실제 프롬프트·도구·설정 구성과
+    /// `--resume` 의 기존 설정·권한 이관은 유지하되, 새 세션의 영구 쓰기와
+    /// 조회 목적의 transcript 초기 저장·종료 진단 추적 등록은 건너뛴다.
+    pub fn open_ephemeral(options: OpenOptions) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_prepared_with(options, None, SessionPersistence::Ephemeral)
+    }
+
+    pub(crate) fn open_prepared(options: OpenOptions, prepared: Option<PreparedResume>) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_prepared_with(options, prepared, SessionPersistence::Persisted)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "session construction is one ordered lifecycle and only crossed the lint by loading autonomy sidecars"
     )]
-    pub(crate) fn open_prepared(options: OpenOptions, prepared: Option<PreparedResume>) -> Result<Self, Box<dyn std::error::Error>> {
+    fn open_prepared_with(
+        options: OpenOptions,
+        prepared: Option<PreparedResume>,
+        persistence: SessionPersistence,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // 시작 비용은 `ZO_PROFILE_BOOT=1` 한 채널로 나간다 — 프로파일러가
         // 둘이면 어느 쪽이 진실인지 다시 재야 한다.
         let opened = std::time::Instant::now();
-        let persisted_preferences = preferences_behind_the_catalog();
+        let ephemeral = persistence == SessionPersistence::Ephemeral
+            && prepared.is_none()
+            && options.resume.is_none();
+        let persisted_preferences = preferences_behind_the_catalog(ephemeral);
         configure_tool_digest_from(&persisted_preferences);
         crate::runtime_support::log_boot_stage("open/preferences", opened);
         let cwd = options.cwd;
-        let (mut session, handle, resumed) = if let Some(prepared) = prepared {
-            (prepared.session, prepared.handle, true)
+        let (mut session, handle, resumed, ephemeral_root) = if let Some(prepared) = prepared {
+            (prepared.session, prepared.handle, true, None)
         } else if let Some(reference) = options.resume.as_deref() {
             let handle = resolve_session_reference(reference)?;
             let mut session = Session::load_from_path(&handle.path)?;
             handle.id.clone_into(&mut session.session_id);
-            (session, handle, true)
+            (session, handle, true, None)
         } else {
             let session = Session::new();
-            let handle = create_managed_session_handle_at(&session.session_id, &cwd)?;
-            (session, handle, false)
+            if ephemeral {
+                let root = tempfile::Builder::new()
+                    .prefix("zo-prompt-input-")
+                    .tempdir()?;
+                let handle = ephemeral_session_handle_in(&session.session_id, root.path());
+                (session, handle, false, Some(root))
+            } else {
+                let handle = create_managed_session_handle_at(&session.session_id, &cwd)?;
+                (session, handle, false, None)
+            }
         };
         // Process diagnostics are transcript records so a dead pane leaves its
         // cause beside the conversation. They are host metadata, not model
         // context: consume them before a resumed session builds its request.
         super::process_lifecycle::strip_process_events(&mut session);
-        // Session transcripts do not carry their workspace path. Keep a tiny
-        // sidecar for the public resume picker; old sessions simply render an
-        // explicit "not recorded" location.
-        let _ = crate::resume::write_session_cwd_if_missing(&handle.path, &cwd);
-        keep_stores_out_of_the_tree(&handle.path);
+        if !ephemeral {
+            // Session transcripts do not carry their workspace path. Keep a tiny
+            // sidecar for the public resume picker; old sessions simply render an
+            // explicit "not recorded" location.
+            let _ = crate::resume::write_session_cwd_if_missing(&handle.path, &cwd);
+            keep_stores_out_of_the_tree(&handle.path);
+        }
         // The session's agent registry: rooted at the cwd it was BORN in — the
         // `.cwd` sidecar for a resumed session, this launch's cwd for a new
         // one — and found again through the locator its own sidecar names,
@@ -951,32 +990,37 @@ impl PlainSession {
         } else {
             cwd.clone()
         };
-        let locator_hint = crate::resume::load_session_registry_locator(&handle.path);
-        // A teammate opens its PARENT's registry (t-2513 §2.5) — the record
-        // the brief named, under the parent's session id — so what it stamps
-        // and reaps lands where the parent reads. A root session opens its own.
-        let registry = match options.parent_registry.as_ref() {
-            Some(parent) => tools::AgentRegistry::open_for_session(
-                &parent.session_id,
-                &origin_cwd,
-                Some(&parent.locator),
-                false,
-            ),
-            None => tools::AgentRegistry::open_for_session(
-                &handle.id,
-                &origin_cwd,
-                locator_hint.as_deref(),
-                resumed,
-            ),
-        }
-        .map_err(|error| format!("startup stage agent-registry: {error}"))?;
-        if let Some(locator) = registry.locator() {
-            let _ = crate::resume::write_session_registry_locator(&handle.path, locator);
-        }
-        // From here the cwd fallback is a bug in this process (debug builds
-        // assert it): every agent road below carries this handle.
-        tools::mark_session_process();
-        crate::runtime_support::spawn_orphaned_agent_reap(&registry);
+        let registry = if let Some(root) = ephemeral_root.as_ref() {
+            tools::AgentRegistry::at_root_for_tests(&handle.id, &root.path().join("agents"))
+        } else {
+            let locator_hint = crate::resume::load_session_registry_locator(&handle.path);
+            // A teammate opens its PARENT's registry (t-2513 §2.5) — the record
+            // the brief named, under the parent's session id — so what it stamps
+            // and reaps lands where the parent reads. A root session opens its own.
+            let registry = match options.parent_registry.as_ref() {
+                Some(parent) => tools::AgentRegistry::open_for_session(
+                    &parent.session_id,
+                    &origin_cwd,
+                    Some(&parent.locator),
+                    false,
+                ),
+                None => tools::AgentRegistry::open_for_session(
+                    &handle.id,
+                    &origin_cwd,
+                    locator_hint.as_deref(),
+                    resumed,
+                ),
+            }
+            .map_err(|error| format!("startup stage agent-registry: {error}"))?;
+            if let Some(locator) = registry.locator() {
+                let _ = crate::resume::write_session_registry_locator(&handle.path, locator);
+            }
+            // From here the cwd fallback is a bug in this process (debug builds
+            // assert it): every agent road below carries this handle.
+            tools::mark_session_process();
+            crate::runtime_support::spawn_orphaned_agent_reap(&registry);
+            registry
+        };
 
         if options.disable_spawn_family {
             let disallowed: DisallowedToolSet = SPAWN_FAMILY_TOOLS
@@ -1031,7 +1075,9 @@ impl PlainSession {
         record.helper.clone_from(&helper);
         record.advisor.clone_from(&advisor);
         record.session_only = scope == SelectionScope::Session;
-        let _ = crate::resume::write_session_selection(&handle.path, &record);
+        if !ephemeral {
+            let _ = crate::resume::write_session_selection(&handle.path, &record);
+        }
         let person_chose_the_model = opening.person_chose_the_model();
         let OpeningSelection {
             model,
@@ -1082,35 +1128,58 @@ impl PlainSession {
         // drift). A resumed teammate replays the stored one, like any session.
         let system_prompt = match options.teammate_harness.as_ref() {
             Some(harness) if !harness.system_prompt.is_empty() => {
-                carried_system_prompt(&handle.path, stored_prompt, &harness.system_prompt, kept_tools)
+                if ephemeral {
+                    harness.system_prompt.clone()
+                } else {
+                    carried_system_prompt(&handle.path, stored_prompt, &harness.system_prompt, kept_tools)
+                }
             }
-            _ => session_system_prompt(&handle.path, stored_prompt, kept_tools, || {
-                crate::conversation_support::build_system_prompt_for_mode(
-                    &cwd,
-                    if options.headless {
-                        runtime::PromptMode::Autonomous
-                    } else {
-                        runtime::PromptMode::Interactive
-                    },
-                    &model,
-                    offer,
-                    helper.as_ref(),
-                    advisor.is_some(),
-                )
-            })?,
+            _ => {
+                let build = || {
+                    crate::conversation_support::build_system_prompt_for_mode(
+                        &cwd,
+                        if options.headless {
+                            runtime::PromptMode::Autonomous
+                        } else {
+                            runtime::PromptMode::Interactive
+                        },
+                        &model,
+                        offer,
+                        helper.as_ref(),
+                        advisor.is_some(),
+                    )
+                };
+                if ephemeral {
+                    build()?
+                } else {
+                    session_system_prompt(&handle.path, stored_prompt, kept_tools, build)?
+                }
+            }
         };
         crate::runtime_support::log_boot_stage("open/system-prompt", prompt_started);
         let runtime_started = std::time::Instant::now();
         let effort = Some(opening_effort);
-        let tasks = Arc::new(runtime::task_registry::TaskRegistry::for_session(&runtime::zo_project_state_dir(registry.origin_cwd()), &handle.id)?);
+        let tasks = Arc::new(if ephemeral {
+            runtime::task_registry::TaskRegistry::new_in_memory()
+        } else {
+            runtime::task_registry::TaskRegistry::for_session(
+                &runtime::zo_project_state_dir(registry.origin_cwd()),
+                &handle.id,
+            )?
+        });
         tasks.set_reach(offer.task_reach());
 
         let persisted_goal = session.session_goal.clone();
         let had_goal_reminder = session_has_goal_reminder(&session);
-        let mut runtime = build_runtime(
+        let session_for_runtime = if ephemeral {
+            session
+        } else {
+            session.with_persistence_path(handle.path.clone())
+        };
+        let mut runtime = build_runtime_with_config_load(
             &cwd,
             options.mcp_config.as_ref(),
-            session.with_persistence_path(handle.path.clone()),
+            session_for_runtime,
             &handle.id,
             model.clone(),
             system_prompt.clone(),
@@ -1121,10 +1190,18 @@ impl PlainSession {
             effort.and_then(Effort::band_ceiling),
             tasks.as_ref().clone(),
             options.remote_mcp.clone(),
+            if ephemeral {
+                RuntimeConfigLoad::ReadOnly
+            } else {
+                RuntimeConfigLoad::Session
+            },
         )?;
         crate::runtime_support::log_boot_stage("open/runtime", runtime_started);
         if let Some(inner) = runtime.try_runtime_mut() {
-            inner.set_hook_session_context(handle.id.clone(), Some(handle.path.clone()));
+            inner.set_hook_session_context(
+                handle.id.clone(),
+                (!ephemeral).then(|| handle.path.clone()),
+            );
         }
         install_agent_registry(&runtime, &registry);
         if let Some(inner) = runtime.runtime.as_ref() {
@@ -1208,6 +1285,7 @@ impl PlainSession {
             runtime,
             tasks,
             handle,
+            _ephemeral_root: ephemeral_root,
             registry,
             effort,
             mcp_config: options.mcp_config,
@@ -1226,16 +1304,17 @@ impl PlainSession {
             pending_scheduled_workflow: None,
             last_scheduled_workflow_status: None,
         };
-        // A new session has no file yet, so this publishes its initial
-        // snapshot. A resumed session is already persistence-bound and clean;
-        // append-aware persistence therefore does no I/O. In particular, the
-        // provider-only process-event filter above must not rewrite the source
-        // transcript or contaminate its resume-list mtime.
-        session
-            .runtime
-            .session()
-            .persist_appended_state_to_path(&session.handle.path)?;
-        super::process_lifecycle::track_session(&session.handle.id, &session.handle.path);
+        if persistence == SessionPersistence::Persisted {
+            // Persisted sessions publish their initial snapshot (a clean resumed
+            // transcript does no I/O) and register process-exit tracking;
+            // read-only `--prompt-input` inspection must never write or track
+            // the source transcript.
+            session
+                .runtime
+                .session()
+                .persist_appended_state_to_path(&session.handle.path)?;
+            super::process_lifecycle::track_session(&session.handle.id, &session.handle.path);
+        }
         crate::runtime_support::log_boot_stage("open/total", opened);
         Ok(session)
     }
@@ -1380,18 +1459,16 @@ impl PlainSession {
             .map(ConversationRuntime::agent_notification_inbox)
     }
 
-    /// 스트리밍 턴 하나. 블록은 `block_tx` 로 흘러가고, 권한 프롬프트는
-    /// `prompter` 가 답한다. Ctrl-C 는 호출자가 `user_cancel_requested` 를
-    /// 세우고 `hook_abort_signal.abort()` 를 부르는 것으로 전달한다.
-    pub(crate) async fn run_turn(
+    #[cfg(all(test, unix))]
+    pub(crate) async fn run_turn_outcome(
         &mut self,
         input: &str,
         block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
         prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
         hook_abort_signal: HookAbortSignal,
         user_cancel_requested: Arc<AtomicBool>,
-    ) -> Result<runtime::TurnSummary, String> {
-        self.run_turn_with_images(
+    ) -> Result<runtime::TurnSummary, TurnAborted> {
+        self.run_turn_with_images_outcome(
             input,
             Vec::new(),
             block_tx,
@@ -1422,16 +1499,47 @@ impl PlainSession {
         Ok(())
     }
 
-    /// 스트리밍 턴 하나를 이미지 첨부와 함께 실행한다. 이미지 쌍은 엔진의
-    /// `push_user_with_images` 입력과 같은 `(media_type, base64)` 모양이다.
-    pub(crate) async fn run_turn_with_images(
-        &mut self, input: &str, images: Vec<(String, String)>,
+    #[cfg(all(test, unix))]
+    pub(crate) async fn run_turn_with_images_outcome(
+        &mut self,
+        input: &str,
+        images: Vec<(String, String)>,
         block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
         prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
-        hook_abort_signal: HookAbortSignal, user_cancel_requested: Arc<AtomicBool>,
-    ) -> Result<runtime::TurnSummary, String> {
-        let outcome = Box::pin(self.run_turn_with_images_inner(input, images, block_tx, prompter, hook_abort_signal, user_cancel_requested)).await;
-        self.invocation.observe_turn(&outcome);
+        hook_abort_signal: HookAbortSignal,
+        user_cancel_requested: Arc<AtomicBool>,
+    ) -> Result<runtime::TurnSummary, TurnAborted> {
+        self.run_turn_with_images_outcome_to(
+            input,
+            images,
+            RenderSink::channel(block_tx),
+            prompter,
+            hook_abort_signal,
+            user_cancel_requested,
+        )
+        .await
+    }
+
+    pub(in crate::session) async fn run_turn_with_images_outcome_to(
+        &mut self,
+        input: &str,
+        images: Vec<(String, String)>,
+        sink: RenderSink,
+        prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
+        hook_abort_signal: HookAbortSignal,
+        user_cancel_requested: Arc<AtomicBool>,
+    ) -> Result<runtime::TurnSummary, TurnAborted> {
+        let outcome = Box::pin(self.run_turn_with_images_inner(
+            input,
+            images,
+            sink,
+            prompter,
+            hook_abort_signal,
+            user_cancel_requested,
+        ))
+        .await;
+        self.invocation
+            .observe_turn_outcome(outcome.as_ref().map(|_| ()));
         outcome
     }
 
@@ -1440,21 +1548,30 @@ impl PlainSession {
         &mut self,
         input: &str,
         images: Vec<(String, String)>,
-        block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
+        sink: RenderSink,
         prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
         hook_abort_signal: HookAbortSignal,
         user_cancel_requested: Arc<AtomicBool>,
-    ) -> Result<runtime::TurnSummary, String> {
-        self.invocation.check_remaining()?;
+    ) -> Result<runtime::TurnSummary, TurnAborted> {
+        self.invocation
+            .check_remaining()
+            .inspect_err(|_| self.clear_notice_mark())
+            .map_err(TurnAborted::Failed)?;
         let schema_input = self.invocation.schema.as_ref().map(|schema| schema.instruction(input));
         let input = schema_input.as_deref().unwrap_or(input);
         if let Some(payload) = self.pending_scheduled_workflow.take() {
-            return self.run_scheduled_workflow(input, payload, block_tx, hook_abort_signal, user_cancel_requested).await;
+            return self
+                .run_scheduled_workflow(input, payload, sink.tx, hook_abort_signal, user_cancel_requested)
+                .await
+                .map_err(TurnAborted::Failed);
         }
         self.sync_project_rule_advice();
         self.sync_role_notices();
-        self.refresh_credentials_for_turn(&block_tx).await.inspect_err(|_| self.clear_notice_mark())?;
-        let origin = self.begin_task_continuity(input, &block_tx).await;
+        self.refresh_credentials_for_turn(&sink.tx)
+            .await
+            .inspect_err(|_| self.clear_notice_mark())
+            .map_err(TurnAborted::Failed)?;
+        let origin = self.begin_task_continuity(input, &sink.tx).await;
         self.runtime
             .set_hook_abort_signal(hook_abort_signal.clone());
         self.install_turn_stop(&hook_abort_signal);
@@ -1504,7 +1621,7 @@ impl PlainSession {
         installed.orchestration =
             host_orchestration_for(installed.orchestration, self.headless, tools::ledger_reachable());
         let (plan_turn, live_client) = self.prepare_measured_plan(
-            input, &turn_setup, &installed, plan_began_ms, &block_tx, live_client,
+            input, &turn_setup, &installed, plan_began_ms, &sink.tx, live_client,
         ).await;
         self.arm_turn_limits();
         self.begin_workspace_checkpoint();
@@ -1514,39 +1631,30 @@ impl PlainSession {
         // 이 턴의 문맥에 앉고, 모델은 그 위에서 시작한다. 예산·출석 선언 뒤라
         // 헬퍼도 같은 한도를 받는다.
         let input = self
-            .input_after_host_prelude(host_turn, &turn_setup, input, &block_tx, || {
+            .input_after_host_prelude(host_turn, &turn_setup, input, &sink.tx, || {
                 user_cancel_requested.load(Ordering::SeqCst) || hook_abort_signal.is_aborted()
             })
             .await;
         let model = plan_turn.as_ref().map_or_else(|| self.model.clone(), |plan| plan.model().to_string());
         let result = match self.runtime.runtime.as_mut() {
             Some(rt) => {
-                let completed = until_aborted(
+                let completed = if hook_abort_signal.is_aborted() {
+                    None
+                } else {
                     Box::pin(drive_render_stream(
                         rt,
                         live_client,
                         input,
                         images,
                         &model,
-                        block_tx,
+                        sink,
                         prompter,
-                    )),
-                    &hook_abort_signal,
-                )
-                .await;
-                if user_cancel_requested.load(Ordering::SeqCst) {
-                    Err(rt
-                        .cancel_streaming_turn_by_user("turn cancelled by user")
-                        .to_string())
-                } else if hook_abort_signal.is_aborted() {
-                    Err(rt
-                        .cancel_streaming_turn_by_host("turn aborted by host")
-                        .to_string())
-                } else {
-                    completed.expect("turn completed when no stop signal is set")
-                }
+                    ))
+                    .await
+                };
+                resolve_turn_drive_result(rt, completed, &hook_abort_signal, &user_cancel_requested)
             }
-            None => Err("runtime not available".to_string()),
+            None => Err(TurnAborted::Failed("runtime not available".to_string())),
         };
         self.finish_workspace_checkpoint(turn_message_from);
         TurnHarness::restore_deep_gate(&mut self.runtime, restore_reactive_gate);
@@ -1555,28 +1663,36 @@ impl PlainSession {
         // seat put first was read. Judged on what is already in memory — the
         // switch the observer saw, and the messages this turn appended — and
         // not on a cancelled turn, which says nothing about either.
-        self.label_jev_seats(
-            installed.route_watch.taken(), turn_from,
-            user_cancel_requested.load(Ordering::SeqCst) || hook_abort_signal.is_aborted(),
-        );
+        let aborted = matches!(&result, Err(TurnAborted::UserCancelled))
+            || (result.is_err() && hook_abort_signal.is_aborted());
+        self.label_jev_seats(installed.route_watch.taken(), turn_from, aborted);
         if let Some(plan) = plan_turn {
-            plan.finish(&self.cwd, &self.handle.id, &result);
+            plan.finish(&self.cwd, &self.handle.id, result.as_ref().ok());
         }
         self.clear_notice_mark();
-        self.end_task_continuity(origin, user_cancel_requested.load(Ordering::SeqCst));
-        let mut summary = result?;
-        self.persist().map_err(|error| error.to_string())?;
+        self.end_task_continuity(origin, matches!(&result, Err(TurnAborted::UserCancelled)));
+        let mut summary = match result {
+            Ok(summary) => summary,
+            Err(aborted) => {
+                if let Some(inner) = self.runtime.try_runtime() {
+                    let (iterations, tokens) = inner.invocation_usage();
+                    self.invocation
+                        .record_usage(iterations.unwrap_or(0), tokens.unwrap_or(0));
+                }
+                return Err(aborted);
+            }
+        };
         if let Some(inner) = self.runtime.try_runtime() {
             let (iterations, tokens) = inner.invocation_usage();
             if let Some(iterations) = iterations { summary.iterations = iterations; }
             if let Some(tokens) = tokens { summary.turn_output_tokens = summary.turn_output_tokens.max(tokens); }
         }
-        self.invocation.record(&summary)?;
+        let record_result = self.invocation.record(&summary).map_err(TurnAborted::Failed);
+        self.persist().map_err(|error| TurnAborted::Failed(error.to_string()))?;
+        record_result?;
         if let Some(schema) = &self.invocation.schema {
-            let answer = summary.assistant_messages.last().map(|message| message.blocks.iter().filter_map(|block| match block {
-                core_types::ContentBlock::Text { text } => Some(text.as_str()), _ => None,
-            }).collect::<String>()).unwrap_or_default();
-            schema.validate(&answer)?;
+            let answer = runtime::final_assistant_text(&summary);
+            schema.validate(&answer).map_err(TurnAborted::Failed)?;
         }
         Ok(summary)
     }
@@ -3176,23 +3292,53 @@ impl PlainSession {
     }
 }
 
-/// How often a stop is looked for while a turn or a `/compact` is in flight.
-/// The stop is a flag with no waker ([`HookAbortSignal`]), so it is polled.
-const ABORT_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+/// Resolve the outcome of [`drive_render_stream`] without letting a late cancel
+/// flag overwrite a completed turn or a real provider/host/channel failure.
+pub(in crate::session) fn resolve_turn_drive_result<C, E>(
+    rt: &mut ConversationRuntime<C, E>,
+    completed: Option<Result<runtime::TurnSummary, TurnAborted>>,
+    hook_abort_signal: &HookAbortSignal,
+    user_cancel_requested: &AtomicBool,
+) -> Result<runtime::TurnSummary, TurnAborted>
+where
+    C: runtime::ApiClient,
+    E: runtime::ToolExecutor,
+{
+    match completed {
+        Some(Ok(summary)) => Ok(summary),
+        Some(Err(TurnAborted::UserCancelled)) => {
+            if !rt.hook_abort_signal().is_handled() {
+                let _ = rt.cancel_streaming_turn_by_user("turn cancelled by user");
+            }
+            Err(TurnAborted::UserCancelled)
+        }
+        Some(Err(TurnAborted::Failed(error))) => Err(TurnAborted::Failed(error)),
+        None => {
+            let user_cancelled = match hook_abort_signal.origin() {
+                Some(runtime::HookAbortOrigin::User) => true,
+                Some(runtime::HookAbortOrigin::Host) => false,
+                None => user_cancel_requested.load(Ordering::SeqCst),
+            };
+            if user_cancelled {
+                let _ = rt.cancel_streaming_turn_by_user("turn cancelled by user");
+                Err(TurnAborted::UserCancelled)
+            } else {
+                let _ = rt.cancel_streaming_turn_by_host("turn aborted by host");
+                Err(TurnAborted::Failed("turn aborted by host".to_string()))
+            }
+        }
+    }
+}
 
 /// Run `work` until it finishes or `abort` is raised — `None` when the stop
-/// came first, `work` dropped where it stood. A turn and a `/compact` stop
-/// the same way through here (t-10956).
+/// came first, `work` dropped where it stood. `/compact` stops through here
+/// (t-10956).
 async fn until_aborted<F: std::future::Future>(work: F, abort: &HookAbortSignal) -> Option<F::Output> {
     tokio::pin!(work);
     tokio::select! {
         biased;
         done = &mut work => Some(done),
-        () = async {
-            while !abort.is_aborted() {
-                tokio::time::sleep(ABORT_POLL).await;
-            }
-        } => None,
+        () = super::stream::wait_for_abort(abort) => None,
     }
 }
 
@@ -3701,6 +3847,41 @@ fn build_runtime(
     tasks: runtime::task_registry::TaskRegistry,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
+    build_runtime_with_config_load(
+        cwd,
+        mcp_config,
+        session,
+        session_id,
+        model,
+        system_prompt,
+        allowed_tools,
+        permission_mode,
+        thinking,
+        named_effort,
+        effort_band_ceiling,
+        tasks,
+        remote_mcp,
+        RuntimeConfigLoad::Session,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_with_config_load(
+    cwd: &Path,
+    mcp_config: Option<&PathBuf>,
+    session: Session,
+    session_id: &str,
+    model: String,
+    system_prompt: Vec<String>,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    thinking: Option<api::ThinkingConfig>,
+    named_effort: Option<api::EffortLevel>,
+    effort_band_ceiling: Option<api::EffortLevel>,
+    tasks: runtime::task_registry::TaskRegistry,
+    remote_mcp: Option<runtime::subagent_panes::McpRoute>,
+    config_load: RuntimeConfigLoad,
+) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     const ENABLE_TOOLS: bool = true;
     // 한 길만 있다. `--mcp-config` 도 정본 빌더가 받는다 — 예전에는 이 자리에서
     // 빌더 앞부분을 복사해 분기했고, 그 복사본이 커스텀 프로바이더 env·모델
@@ -3720,6 +3901,7 @@ fn build_runtime(
         effort_band_ceiling,
         Some(tasks),
         remote_mcp,
+        config_load,
     )
 }
 
@@ -4929,6 +5111,178 @@ mod opening_tool_list_tests {
             load_stored_prompt(&session).map(|stored| (stored.sections, stored.tools)),
             Some((sections, Some(read))),
             "a list of this store's is written over"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+impl PlainSession {
+    /// 스트리밍 턴 하나. 블록은 `block_tx` 로 흘러가고, 권한 프롬프트는
+    /// `prompter` 가 답한다. Ctrl-C 는 호출자가 `user_cancel_requested` 를
+    /// 세우고 `hook_abort_signal.abort()` 를 부르는 것으로 전달한다.
+    pub(crate) async fn run_turn(
+        &mut self,
+        input: &str,
+        block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
+        prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
+        hook_abort_signal: HookAbortSignal,
+        user_cancel_requested: Arc<AtomicBool>,
+    ) -> Result<runtime::TurnSummary, String> {
+        self.run_turn_with_images(
+            input,
+            Vec::new(),
+            block_tx,
+            prompter,
+            hook_abort_signal,
+            user_cancel_requested,
+        )
+        .await
+    }
+
+    /// 스트리밍 턴 하나를 이미지 첨부와 함께 실행한다. 이미지 쌍은 엔진의
+    /// `push_user_with_images` 입력과 같은 `(media_type, base64)` 모양이다.
+    pub(crate) async fn run_turn_with_images(
+        &mut self,
+        input: &str,
+        images: Vec<(String, String)>,
+        block_tx: tokio::sync::mpsc::Sender<RenderBlock>,
+        prompter: std::sync::Arc<dyn runtime::permission::PermissionPrompter>,
+        hook_abort_signal: HookAbortSignal,
+        user_cancel_requested: Arc<AtomicBool>,
+    ) -> Result<runtime::TurnSummary, String> {
+        self.run_turn_with_images_outcome(
+            input,
+            images,
+            block_tx,
+            prompter,
+            hook_abort_signal,
+            user_cancel_requested,
+        )
+        .await
+        .map_err(|aborted| aborted.to_string())
+    }
+}
+
+#[cfg(test)]
+mod turn_cancel_tests {
+    use super::TurnAborted;
+    use crate::session::stream::tests::{test_runtime, test_summary};
+    use runtime::HookAbortSignal;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn until_aborted_prefers_completion_over_abort_poll() {
+        let abort = HookAbortSignal::new();
+        abort.abort();
+        let out = super::until_aborted(std::future::ready(42_u8), &abort).await;
+        assert_eq!(out, Some(42));
+    }
+
+    fn aborted_user_signal() -> HookAbortSignal {
+        let signal = HookAbortSignal::new();
+        signal.abort();
+        signal
+    }
+
+    #[test]
+    fn resolve_turn_drive_result_preserves_completed_and_real_failure_on_late_user_cancel() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let run_none = |signal: &HookAbortSignal, flag: &AtomicBool| {
+            let (mut rt, id) = test_runtime(dir.path(), signal);
+            let outcome = super::resolve_turn_drive_result(&mut rt, None, signal, flag);
+            let trace = runtime::turn_trace::read_session(dir.path(), &id)
+                .last()
+                .map(|record| record.outcome);
+            (outcome, trace)
+        };
+
+        let late_signal = HookAbortSignal::new();
+        late_signal.abort();
+        let late_flag = Arc::new(AtomicBool::new(true));
+        let (mut rt_ok, _) = test_runtime(dir.path(), &late_signal);
+        let ok = super::resolve_turn_drive_result(
+            &mut rt_ok,
+            Some(Ok(test_summary(7))),
+            &late_signal,
+            &late_flag,
+        )
+        .expect("completed turn survives late cancel flag");
+        assert_eq!(ok.turn_output_tokens, 7);
+
+        let mut invocation = crate::automation::Invocation {
+            max_turns: Some(2),
+            ..Default::default()
+        };
+        invocation.observe_turn_outcome(Ok(()));
+        invocation.record(&ok).expect("usage recorded");
+        assert_eq!((invocation.used_turns, invocation.used_output_tokens), (1, 7));
+        assert_eq!(invocation.failure, None);
+
+        let (mut rt_err, _) = test_runtime(dir.path(), &late_signal);
+        let real_err = super::resolve_turn_drive_result(
+            &mut rt_err,
+            Some(Err(TurnAborted::Failed("provider 500".to_string()))),
+            &late_signal,
+            &late_flag,
+        )
+        .expect_err("real provider failure survives concurrent cancel flag");
+        assert_eq!(real_err, TurnAborted::Failed("provider 500".to_string()));
+        invocation.observe_turn_outcome(Err(&real_err));
+        assert_eq!(invocation.failure.as_deref(), Some("provider 500"));
+        assert_eq!(invocation.blocked.as_deref(), Some("provider 500"));
+
+        let stream_cancel_signal = aborted_user_signal();
+        let (mut rt_stream_cancel, stream_cancel_id) = test_runtime(dir.path(), &stream_cancel_signal);
+        let stream_cancel = super::resolve_turn_drive_result(
+            &mut rt_stream_cancel,
+            Some(Err(TurnAborted::UserCancelled)),
+            &stream_cancel_signal,
+            &late_flag,
+        )
+        .expect_err("stream user cancel");
+        assert_eq!(stream_cancel, TurnAborted::UserCancelled);
+        assert_eq!(
+            runtime::turn_trace::read_session(dir.path(), &stream_cancel_id)
+                .last()
+                .map(|record| record.outcome),
+            Some(runtime::TurnOutcome::Cancelled)
+        );
+        invocation.observe_turn_outcome(Err(&stream_cancel));
+        assert_eq!(invocation.failure.as_deref(), Some("provider 500"));
+        assert_eq!(invocation.blocked.as_deref(), Some("provider 500"));
+
+        let host_signal = HookAbortSignal::new();
+        host_signal.abort_host();
+        let false_flag = Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            run_none(&host_signal, &false_flag),
+            (
+                Err(TurnAborted::Failed("turn aborted by host".to_string())),
+                Some(runtime::TurnOutcome::Failed),
+            )
+        );
+        assert_eq!(
+            run_none(&aborted_user_signal(), &late_flag),
+            (
+                Err(TurnAborted::UserCancelled),
+                Some(runtime::TurnOutcome::Cancelled),
+            )
+        );
+
+        assert_eq!(
+            run_none(&HookAbortSignal::new(), &false_flag),
+            (
+                Err(TurnAborted::Failed("turn aborted by host".to_string())),
+                Some(runtime::TurnOutcome::Failed),
+            )
+        );
+        assert_eq!(
+            run_none(&HookAbortSignal::new(), &late_flag),
+            (
+                Err(TurnAborted::UserCancelled),
+                Some(runtime::TurnOutcome::Cancelled),
+            )
         );
     }
 }

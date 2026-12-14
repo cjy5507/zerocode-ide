@@ -188,6 +188,19 @@ pub(crate) fn withhold_tools(names: &[&str]) {
     install_cli_runtime_overrides(overrides);
 }
 
+/// Whether [`build_runtime_with_thinking`] loads settings with session
+/// migrations (`load_for_session`) or read-only (`load`).
+///
+/// Only a new ephemeral `--prompt-input` diagnostic uses `ReadOnly`, so it
+/// avoids writing `allow-always-narrow/done`, plugin install/registry state,
+/// or running plugin lifecycle scripts while still reading and validating the
+/// full configuration, plugins, and permission policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeConfigLoad {
+    Session,
+    ReadOnly,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_runtime_with_thinking(
     cwd: &Path,
@@ -207,6 +220,7 @@ pub(crate) fn build_runtime_with_thinking(
     effort_band_ceiling: Option<api::EffortLevel>,
     tasks: Option<runtime::task_registry::TaskRegistry>,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
+    config_load: RuntimeConfigLoad,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     let runtime_started = std::time::Instant::now();
     let loader = match mcp_config {
@@ -217,12 +231,15 @@ pub(crate) fn build_runtime_with_thinking(
     // startup error must name the stage it escaped from or a rare failure
     // (the 2026-08-10 `Io(EINVAL)` flake) dies unattributable.
     let config_started = std::time::Instant::now();
-    // The session's own load: it first narrows the "always allow" rules an
-    // older zo saved wider than the command approved (t-105662), so the
-    // policy built below already reads them narrow.
-    let runtime_config = loader
-        .load_for_session()
-        .map_err(|error| format!("startup stage config-load: {error:?}"))?;
+    // Normal sessions and resumes load via `load_for_session` so they first
+    // narrow any broad "always allow" rules an older zo saved (t-105662).
+    // New ephemeral `--prompt-input` diagnostics use read-only `load` instead
+    // so inspecting the prompt never writes user-state files.
+    let runtime_config = match config_load {
+        RuntimeConfigLoad::Session => loader.load_for_session(),
+        RuntimeConfigLoad::ReadOnly => loader.load(),
+    }
+    .map_err(|error| format!("startup stage config-load: {error:?}"))?;
     log_boot_stage("config-load", config_started);
     apply_custom_providers_env(&runtime_config);
     apply_model_wire_env();
@@ -230,11 +247,19 @@ pub(crate) fn build_runtime_with_thinking(
     // vault from the environment, so a settings-only vault has to be published
     // by now or the first session of a fresh install would recall nothing.
     runtime::second_brain::publish_vault_from_config(&runtime_config);
-    spawn_session_retention_cleanup(&runtime_config);
+    if config_load == RuntimeConfigLoad::Session {
+        spawn_session_retention_cleanup(&runtime_config);
+    }
     let plugin_state_started = std::time::Instant::now();
-    let runtime_plugin_state =
-        build_runtime_plugin_state_with_loader(cwd, &loader, &runtime_config, tasks, Some(&model))
-            .map_err(|error| format!("startup stage plugin-state: {error:?}"))?;
+    let runtime_plugin_state = build_runtime_plugin_state_with_loader(
+        cwd,
+        &loader,
+        &runtime_config,
+        tasks,
+        Some(&model),
+        config_load,
+    )
+    .map_err(|error| format!("startup stage plugin-state: {error:?}"))?;
     log_boot_stage("plugin-state", plugin_state_started);
     let built = build_runtime_with_plugin_state(
         session,
@@ -249,6 +274,7 @@ pub(crate) fn build_runtime_with_thinking(
         named_effort,
         effort_band_ceiling,
         remote_mcp,
+        config_load,
     )?;
     log_boot_stage("runtime-ready", runtime_started);
     Ok(built)
@@ -268,6 +294,7 @@ pub(crate) fn build_runtime_with_plugin_state(
     named_effort: Option<api::EffortLevel>,
     effort_band_ceiling: Option<api::EffortLevel>,
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
+    config_load: RuntimeConfigLoad,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     let RuntimePluginState {
         feature_config,
@@ -314,11 +341,13 @@ pub(crate) fn build_runtime_with_plugin_state(
     // "escapes workspace boundary". A live Shift+Tab / `/permission` switch
     // refreshes it through the same shared cell (see `apply_permission_change`).
     tool_registry.context().set_permission_mode(permission_mode);
-    let plugin_initialize_started = std::time::Instant::now();
-    plugin_registry
-        .initialize()
-        .map_err(|error| format!("startup stage plugin-initialize: {error:?}"))?;
-    log_boot_stage("plugin-initialize", plugin_initialize_started);
+    if config_load == RuntimeConfigLoad::Session {
+        let plugin_initialize_started = std::time::Instant::now();
+        plugin_registry
+            .initialize()
+            .map_err(|error| format!("startup stage plugin-initialize: {error:?}"))?;
+        log_boot_stage("plugin-initialize", plugin_initialize_started);
+    }
     let permission_started = std::time::Instant::now();
     let policy = permission_policy(permission_mode, &feature_config, &tool_registry)
         .map_err(|error| format!("startup stage permission-policy: {error:?}"))?;
@@ -429,12 +458,16 @@ pub(crate) fn build_runtime_with_plugin_state(
         long_running_registry.has_runtime_tool(name)
     }));
 
-    Ok(BuiltRuntime::new(
+    let mut built = BuiltRuntime::new(
         runtime,
         plugin_registry,
         mcp_state,
         lsp_state,
-    ))
+    );
+    if config_load == RuntimeConfigLoad::ReadOnly {
+        built.plugins_active = false;
+    }
+    Ok(built)
 }
 
 /// Install the sub-agent MCP passthrough on the registry: spawned agents
@@ -4079,10 +4112,18 @@ mod tests {
         assert!(body_of("pub fn connect_model_catalog(").contains("spawn_model_discovery_refresh("));
         assert!(body_of("fn apply_model_wire_env(").contains("connect_model_catalog()"));
         assert!(body_of("pub fn model_picker_opening(").contains("connect_model_catalog()"));
+        let plain_session = include_str!("session/plain_session.rs");
         assert!(
-            include_str!("session/plain_session.rs")
-                .contains("fn preferences_behind_the_catalog() -> crate::preferences::Preferences {\n    // A session start is a connection: the quiet sources are asked again.\n    crate::runtime_support::connect_model_catalog();"),
-            "the session start no longer connects"
+            plain_session.contains(
+                "fn preferences_behind_the_catalog(ephemeral: bool) -> crate::preferences::Preferences {\n    // A session start is a connection: the quiet sources are asked again.\n    crate::runtime_support::connect_model_catalog();\n    if !ephemeral {\n        match crate::preferences::pin_persisted_model_alias() {"
+            ),
+            "the session start no longer connects or no longer gates persisted alias pinning on !ephemeral"
+        );
+        assert!(
+            plain_session.contains(
+                "let ephemeral = persistence == SessionPersistence::Ephemeral\n            && prepared.is_none()\n            && options.resume.is_none();\n        let persisted_preferences = preferences_behind_the_catalog(ephemeral);"
+            ),
+            "open_prepared_with must pass the computed ephemeral flag to preferences_behind_the_catalog"
         );
         for (file, text) in [
             ("cli_args.rs", include_str!("cli_args.rs")),

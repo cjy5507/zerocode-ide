@@ -144,7 +144,12 @@ enum Script {
     /// a turn that calls the scheduling tools one after another, and the
     /// turn the session's scheduler opens later, which gets a plain answer.
     #[allow(dead_code)] // e2e_hermetic only; the module is shared by every e2e binary.
-    ToolCalls { calls: Vec<(String, String)>, final_text: String },
+    ToolCalls {
+        calls: Vec<(String, String)>,
+        final_text: String,
+        strict_sequence: bool,
+        first_reply: Option<Arc<Notify>>,
+    },
     /// `files` written with `write_file` and, after them, one `bash` running
     /// `command` — all announced in ONE assistant message, the batch shape
     /// whose `bash` announce used to close the running writes as failed —
@@ -289,6 +294,7 @@ impl Script {
     /// for a script whose answer waits for the test and not for a clock.
     fn door_before(&self, request_index: usize) -> Option<Arc<Notify>> {
         match self {
+            Self::ToolCalls { first_reply, .. } if request_index == 0 => first_reply.clone(),
             Self::WritesThenBash { door, .. } if request_index == 1 => door.clone(),
             _ => None,
         }
@@ -327,25 +333,47 @@ impl Script {
     }
 
     /// The whole HTTP answer for a request this script refuses — a body past
-    /// a [`Script::Window`]'s limit — or `None` to answer it.
-    fn refusal(&self, request: &str) -> Option<String> {
+    /// a [`Script::Window`]'s limit, or a [`Script::ToolCalls`] request whose
+    /// `tool_use`/`tool_result` history breaks Anthropic pairing — or `None`
+    /// to answer it.
+    fn refusal(&self, request_index: usize, request: &str) -> Option<String> {
         match self {
-            Self::Window { limit, .. } if request.len() / 4 > *limit => {
-                let body = json!({
-                    "type": "error",
-                    "error": {
-                        "type": "invalid_request_error",
-                        "message": format!(
-                            "prompt is too long: {} tokens > {limit} maximum",
-                            request.len() / 4
-                        ),
-                    },
-                })
-                .to_string();
-                Some(format!(
-                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                ))
+            Self::Window { limit, .. } if request.len() / 4 > *limit => Some(bad_request_refusal(
+                &format!(
+                    "prompt is too long: {} tokens > {limit} maximum",
+                    request.len() / 4
+                ),
+            )),
+            Self::ToolCalls { calls, strict_sequence, .. } => {
+                let body: Value = match serde_json::from_str(request) {
+                    Ok(body) => body,
+                    Err(error) => {
+                        return Some(bad_request_refusal(&format!(
+                            "invalid JSON request body: {error}"
+                        )));
+                    }
+                };
+                let paired_ids = match validate_tool_call_pairs(&body) {
+                    Ok(ids) => ids,
+                    Err(error) => return Some(bad_request_refusal(&error)),
+                };
+                if *strict_sequence {
+                    let expected: Vec<String> = (0..request_index.min(calls.len()))
+                        .map(|call_index| format!("toolu_scheduled_{call_index}"))
+                        .collect();
+                    let unique: BTreeSet<&str> = paired_ids.iter().map(String::as_str).collect();
+                    if unique.len() != paired_ids.len() {
+                        return Some(bad_request_refusal(&format!(
+                            "duplicate tool_use ids in request {request_index}: {paired_ids:?}"
+                        )));
+                    }
+                    if paired_ids != expected {
+                        return Some(bad_request_refusal(&format!(
+                            "request {request_index} paired tool ids {paired_ids:?} did not match expected {expected:?}"
+                        )));
+                    }
+                }
+                None
             }
             _ => None,
         }
@@ -670,12 +698,35 @@ impl ScriptedAnthropicService {
         calls: &[(&str, Value)],
         final_text: impl Into<String>,
     ) -> io::Result<Self> {
+        Self::spawn_tool_calls(calls, final_text, false, None).await
+    }
+
+    /// Like [`Self::tool_calls`], and also refuses any request whose paired
+    /// `tool_use`/`tool_result` history does not match the exact prior
+    /// scheduled calls in order with unique ids.
+    #[allow(dead_code)] // e2e_hermetic only; the module is shared by every e2e binary.
+    pub async fn tool_calls_strict(
+        calls: &[(&str, Value)],
+        final_text: impl Into<String>,
+    ) -> io::Result<Self> {
+        Self::spawn_tool_calls(calls, final_text, true, None).await
+    }
+
+    #[allow(dead_code)] // e2e_hermetic only; the module is shared by every e2e binary.
+    pub async fn spawn_tool_calls(
+        calls: &[(&str, Value)],
+        final_text: impl Into<String>,
+        strict_sequence: bool,
+        first_reply: Option<Arc<Notify>>,
+    ) -> io::Result<Self> {
         Self::spawn(Script::ToolCalls {
             calls: calls
                 .iter()
                 .map(|(name, input)| ((*name).to_string(), input.to_string()))
                 .collect(),
             final_text: final_text.into(),
+            strict_sequence,
+            first_reply,
         })
         .await
     }
@@ -809,7 +860,7 @@ async fn handle_connection(
             let request_index = captured.len();
             let response = script.response(request_index, &body);
             let pacing = script.pacing(request_index, &body);
-            let refusal = script.refusal(&body);
+            let refusal = script.refusal(request_index, &body);
             let hold = script.delay_before(request_index, &body);
             let door = script.door_before(request_index);
             let rendezvous = script.rendezvous(&body);
@@ -1835,4 +1886,142 @@ pub fn body_text_contains(body: &Value, needle: &str) -> bool {
         .iter()
         .flat_map(|message| text_of(&message["content"]))
         .any(|text| text.contains(needle))
+}
+
+pub fn bad_request_refusal(message: &str) -> String {
+    let body = json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": message,
+        },
+    })
+    .to_string();
+    format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Validate Anthropic wire `tool_use`/`tool_result` pairing across `messages`:
+/// every `assistant` message with `tool_use` blocks must be immediately
+/// followed by a `user` message whose leading `tool_result` blocks match those
+/// `tool_use` ids in exact count and order, with no missing, duplicate, or
+/// stray `tool_result` blocks. Returns every paired id in message order.
+#[allow(dead_code)] // e2e_hermetic only; the module is shared by every e2e binary.
+pub fn validate_tool_call_pairs(body: &Value) -> Result<Vec<String>, String> {
+    let Some(messages) = body["messages"].as_array() else {
+        return Err("request body is missing messages array".to_string());
+    };
+    let mut paired_ids = Vec::new();
+    let mut index = 0;
+    while index < messages.len() {
+        let message = &messages[index];
+        let role = message["role"].as_str().unwrap_or("");
+        let blocks: &[Value] = message["content"].as_array().map_or(&[], Vec::as_slice);
+        if role == "assistant" {
+            let mut use_ids = Vec::new();
+            let mut seen_in_message = BTreeSet::new();
+            for block in blocks {
+                match block["type"].as_str() {
+                    Some("tool_result") => {
+                        return Err(format!("assistant message {index} contains a tool_result block"));
+                    }
+                    Some("tool_use") => {
+                        let id = block["id"]
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .ok_or_else(|| format!("assistant message {index} has a tool_use without id"))?;
+                        if !seen_in_message.insert(id) {
+                            return Err(format!("assistant message {index} duplicates tool_use id {id:?}"));
+                        }
+                        use_ids.push(id.to_string());
+                    }
+                    _ => {}
+                }
+            }
+            if !use_ids.is_empty() {
+                validate_following_tool_results(messages, index, &use_ids)?;
+                paired_ids.extend(use_ids);
+                index += 2;
+                continue;
+            }
+        } else {
+            for block in blocks {
+                match block["type"].as_str() {
+                    Some("tool_use") => {
+                        return Err(format!(
+                            "non-assistant message {index} ({role:?}) contains a tool_use block"
+                        ));
+                    }
+                    Some("tool_result") => {
+                        return Err(format!(
+                            "message {index} ({role:?}) contains a stray tool_result without a preceding tool_use"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        index += 1;
+    }
+    Ok(paired_ids)
+}
+
+fn validate_following_tool_results(
+    messages: &[Value],
+    assistant_index: usize,
+    use_ids: &[String],
+) -> Result<(), String> {
+    let Some(next) = messages.get(assistant_index + 1) else {
+        return Err(format!(
+            "tool_use ids were found without tool_result blocks immediately after: {use_ids:?}"
+        ));
+    };
+    if next["role"].as_str() != Some("user") {
+        return Err(format!(
+            "tool_use message {assistant_index} is not followed by a user message (found {:?})",
+            next["role"]
+        ));
+    }
+    let next_index = assistant_index + 1;
+    let next_blocks: &[Value] = next["content"].as_array().map_or(&[], Vec::as_slice);
+    let mut result_ids = Vec::new();
+    let mut seen_results = BTreeSet::new();
+    let mut saw_non_result = false;
+    for block in next_blocks {
+        match block["type"].as_str() {
+            Some("tool_use") => {
+                return Err(format!("user message {next_index} contains a tool_use block"));
+            }
+            Some("tool_result") => {
+                if saw_non_result {
+                    return Err(format!(
+                        "user message {next_index} has a tool_result block after non-tool_result content"
+                    ));
+                }
+                let id = block["tool_use_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        format!("user message {next_index} has a tool_result without tool_use_id")
+                    })?;
+                if !seen_results.insert(id) {
+                    return Err(format!(
+                        "user message {next_index} duplicates tool_result id {id:?}"
+                    ));
+                }
+                result_ids.push(id.to_string());
+            }
+            _ => {
+                saw_non_result = true;
+            }
+        }
+    }
+    if result_ids.as_slice() != use_ids {
+        return Err(format!(
+            "tool_result ids {result_ids:?} after message {assistant_index} do not match tool_use ids {use_ids:?}"
+        ));
+    }
+    Ok(())
 }

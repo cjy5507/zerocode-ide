@@ -15,8 +15,13 @@ use runtime::message_stream::RenderBlock;
 use runtime::{HookAbortSignal, PermissionMode};
 use serde_json::{json, Value};
 
+use crate::automation::Invocation;
 use crate::autonomy::runner::{BlockedReason, TurnReceipt};
+use crate::ide::render::{RenderOptions, Renderer};
+use crate::ide::run_loop::write_last_message;
 use super::plain_session::{OpenOptions, PlainSession, TeammateHarness};
+use super::stream::{RenderSink, TurnAborted, TurnVerdict};
+use super::turn_scaffold::TurnScaffold;
 
 const CHECK: &str = "printf 'checked\\n' >> automatic-witness.txt";
 
@@ -455,4 +460,585 @@ fn conversation_legacy_rewind_retires_the_same_message_anchors() {
     let preview = session.conversation_action(&id, &Action::Preview { message_index: 0 }).unwrap().response;
     assert_eq!(preview["files_available"], false);
     assert_eq!(fs::read_to_string(file).unwrap(), "after", "the legacy conversation rewind keeps files");
+}
+
+#[test]
+fn preflight_blocked_turn_clears_notice_mark_before_next_user_input() {
+    if isolated_process("preflight_blocked_turn_clears_notice_mark_before_next_user_input") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::ReadOnly);
+    session.invocation.blocked = Some("prior invocation block".to_string());
+    session.mark_notice_turn();
+    assert!(session.notice_marked());
+    let err = executor.block_on(execute_scheduled(&mut session, "window notice")).unwrap_err();
+    assert_eq!(err, "prior invocation block");
+    assert!(!session.notice_marked(), "preflight check_remaining block must clear notice mark");
+    assert_eq!(session.invocation.blocked.as_deref(), Some("prior invocation block"));
+    assert_eq!(session.invocation.failure.as_deref(), Some("prior invocation block"));
+    assert!(executor.block_on(provider.captured_requests()).is_empty());
+}
+
+struct CancelOnPrompt {
+    abort: HookAbortSignal,
+    user_cancel: Arc<AtomicBool>,
+}
+
+impl runtime::permission::PermissionPrompter for CancelOnPrompt {
+    fn decide<'a>(
+        &'a self,
+        _: runtime::permission::PermissionRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        runtime::permission::PermissionDecision,
+                        runtime::permission::PermissionError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.user_cancel.store(true, Ordering::SeqCst);
+        self.abort.abort();
+        Box::pin(std::future::pending())
+    }
+}
+
+async fn run_outcome_drained(
+    session: &mut PlainSession,
+    prompt: &str,
+    prompter: Arc<dyn runtime::permission::PermissionPrompter>,
+    abort: HookAbortSignal,
+    user_cancel: Arc<AtomicBool>,
+) -> Result<runtime::TurnSummary, TurnAborted> {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(32);
+    let drain = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.run_turn_outcome(prompt, sender, prompter, abort, user_cancel),
+    )
+    .await
+    .expect("turn outcome must settle within timeout");
+    drain.await.unwrap();
+    result
+}
+
+async fn run_cancelled_prompt_turn(
+    session: &mut PlainSession,
+) -> Result<runtime::TurnSummary, TurnAborted> {
+    let abort = HookAbortSignal::new();
+    let user_cancel = Arc::new(AtomicBool::new(false));
+    let cancel_prompter = Arc::new(CancelOnPrompt {
+        abort: abort.clone(),
+        user_cancel: Arc::clone(&user_cancel),
+    });
+    run_outcome_drained(
+        session,
+        "PARITY_SCENARIO:bash_permission_prompt_approved",
+        cancel_prompter,
+        abort,
+        user_cancel,
+    )
+    .await
+}
+
+async fn run_streaming_text_turn(
+    session: &mut PlainSession,
+) -> Result<runtime::TurnSummary, TurnAborted> {
+    run_outcome_drained(
+        session,
+        "PARITY_SCENARIO:streaming_text",
+        Arc::new(NoPrompt::default()),
+        HookAbortSignal::new(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+}
+
+#[test]
+fn cancelled_turn_preserves_max_turns_budget_and_contrasts_pre_request_cancel_and_success() {
+    if isolated_process(
+        "cancelled_turn_preserves_max_turns_budget_and_contrasts_pre_request_cancel_and_success",
+    ) {
+        return;
+    }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+
+    // 1) Pre-request cancel deducts zero turns; a subsequent completed turn counts exactly once.
+    let mut pre_cancel = world.open(PermissionMode::Prompt);
+    pre_cancel.configure_invocation(Invocation {
+        max_turns: Some(1),
+        ..Default::default()
+    });
+    let pre_abort = HookAbortSignal::new();
+    pre_abort.abort();
+    let pre_outcome = executor.block_on(run_outcome_drained(
+        &mut pre_cancel,
+        "PARITY_SCENARIO:streaming_text",
+        Arc::new(NoPrompt::default()),
+        pre_abort,
+        Arc::new(AtomicBool::new(true)),
+    ));
+    assert_eq!(pre_outcome, Err(TurnAborted::UserCancelled));
+    assert_eq!(
+        (pre_cancel.invocation.used_turns, pre_cancel.invocation.used_output_tokens),
+        (0, 0)
+    );
+    assert_eq!((pre_cancel.invocation.failure.as_deref(), pre_cancel.invocation.blocked.as_deref()), (None, None));
+    assert!(executor.block_on(provider.captured_requests()).is_empty());
+
+    let ok_summary = executor
+        .block_on(run_streaming_text_turn(&mut pre_cancel))
+        .expect("follow-up turn after pre-request cancel succeeds");
+    assert_eq!((ok_summary.iterations, ok_summary.turn_output_tokens), (1, 8));
+    assert_eq!(
+        (pre_cancel.invocation.used_turns, pre_cancel.invocation.used_output_tokens),
+        (1, 8)
+    );
+    assert_eq!((pre_cancel.invocation.failure.as_deref(), pre_cancel.invocation.blocked.as_deref()), (None, None));
+    assert_eq!(executor.block_on(provider.captured_requests()).len(), 1);
+
+    // 2) Mid-turn user cancel with --max-turns 1 keeps the spent turn and blocks the next prompt.
+    let mut limited = world.open(PermissionMode::Prompt);
+    limited.configure_invocation(Invocation {
+        max_turns: Some(1),
+        ..Default::default()
+    });
+    let requests_before = executor.block_on(provider.captured_requests()).len();
+    assert_eq!(
+        executor.block_on(run_cancelled_prompt_turn(&mut limited)),
+        Err(TurnAborted::UserCancelled)
+    );
+    assert_eq!(limited.invocation.used_turns, 1);
+    assert_eq!((limited.invocation.failure.as_deref(), limited.invocation.blocked.as_deref()), (None, None));
+    assert_eq!(executor.block_on(provider.captured_requests()).len(), requests_before + 1);
+
+    assert_eq!(
+        executor.block_on(run_streaming_text_turn(&mut limited)),
+        Err(TurnAborted::Failed("invocation turn budget exhausted".to_string()))
+    );
+    assert_eq!(limited.invocation.used_turns, 1);
+    assert_eq!(executor.block_on(provider.captured_requests()).len(), requests_before + 1);
+
+    // 3) Unconstrained user cancel does not mark the conversation failed or blocked.
+    let mut unconstrained = world.open(PermissionMode::Prompt);
+    assert_eq!(
+        executor.block_on(run_cancelled_prompt_turn(&mut unconstrained)),
+        Err(TurnAborted::UserCancelled)
+    );
+    assert_eq!((unconstrained.invocation.failure.as_deref(), unconstrained.invocation.blocked.as_deref()), (None, None));
+
+    let followup = executor
+        .block_on(run_streaming_text_turn(&mut unconstrained))
+        .expect("unconstrained conversation continues after user cancel");
+    assert_eq!((followup.iterations, followup.turn_output_tokens), (1, 8));
+    assert_eq!((unconstrained.invocation.failure.as_deref(), unconstrained.invocation.blocked.as_deref()), (None, None));
+}
+
+#[test]
+fn cancelled_turn_preserves_known_output_tokens_for_followup_and_budget_gate() {
+    if isolated_process(
+        "cancelled_turn_preserves_known_output_tokens_for_followup_and_budget_gate",
+    ) {
+        return;
+    }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+
+    // 1) Known output tokens (4 from tool_use SSE) exhaust max_output_tokens=4 and block next turn.
+    let mut exact = world.open(PermissionMode::Prompt);
+    exact.configure_invocation(Invocation {
+        max_output_tokens: Some(4),
+        ..Default::default()
+    });
+    assert_eq!(
+        executor.block_on(run_cancelled_prompt_turn(&mut exact)),
+        Err(TurnAborted::UserCancelled)
+    );
+    assert_eq!(exact.invocation.used_output_tokens, 4);
+    assert_eq!((exact.invocation.failure.as_deref(), exact.invocation.blocked.as_deref()), (None, None));
+    assert_eq!(executor.block_on(provider.captured_requests()).len(), 1);
+
+    assert_eq!(
+        executor.block_on(run_streaming_text_turn(&mut exact)),
+        Err(TurnAborted::Failed(
+            "invocation output-token budget exhausted".to_string()
+        ))
+    );
+    assert_eq!(exact.invocation.used_output_tokens, 4);
+    assert_eq!(executor.block_on(provider.captured_requests()).len(), 1);
+
+    // 2) Partial spend carries into the next question without double-counting the prior turn.
+    let mut carry = world.open(PermissionMode::Prompt);
+    carry.configure_invocation(Invocation {
+        max_turns: Some(2),
+        max_output_tokens: Some(12),
+        ..Default::default()
+    });
+    let before = executor.block_on(provider.captured_requests()).len();
+    assert_eq!(
+        executor.block_on(run_cancelled_prompt_turn(&mut carry)),
+        Err(TurnAborted::UserCancelled)
+    );
+    assert_eq!((carry.invocation.used_turns, carry.invocation.used_output_tokens), (1, 4));
+    assert_eq!((carry.invocation.failure.as_deref(), carry.invocation.blocked.as_deref()), (None, None));
+
+    let followup = executor
+        .block_on(run_streaming_text_turn(&mut carry))
+        .expect("remaining output-token budget allows next question");
+    assert_eq!((followup.iterations, followup.turn_output_tokens), (1, 8));
+    assert_eq!((carry.invocation.used_turns, carry.invocation.used_output_tokens), (2, 12));
+    assert_eq!((carry.invocation.failure.as_deref(), carry.invocation.blocked.as_deref()), (None, None));
+    assert_eq!(executor.block_on(provider.captured_requests()).len(), before + 2);
+
+    assert_eq!(
+        executor.block_on(run_streaming_text_turn(&mut carry)),
+        Err(TurnAborted::Failed("invocation turn budget exhausted".to_string()))
+    );
+    assert_eq!((carry.invocation.used_turns, carry.invocation.used_output_tokens), (2, 12));
+    assert_eq!(executor.block_on(provider.captured_requests()).len(), before + 2);
+}
+
+#[test]
+fn persist_failure_after_completed_turn_preserves_recorded_usage() {
+    if isolated_process("persist_failure_after_completed_turn_preserves_recorded_usage") {
+        return;
+    }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::Prompt);
+    session.configure_invocation(Invocation {
+        max_turns: Some(1),
+        max_output_tokens: Some(100),
+        ..Default::default()
+    });
+    let blocker = world.cwd.join("persist-blocker");
+    fs::write(&blocker, b"x").unwrap();
+    session.handle.path = blocker.join("child.jsonl");
+
+    let outcome = executor.block_on(run_streaming_text_turn(&mut session));
+    assert!(
+        matches!(outcome, Err(TurnAborted::Failed(_))),
+        "persist failure must report turn failure, got {outcome:?}"
+    );
+    assert_eq!(
+        (session.invocation.used_turns, session.invocation.used_output_tokens),
+        (1, 8)
+    );
+    assert!(session.invocation.failure.is_some());
+    assert!(session.invocation.blocked.is_some());
+    assert_eq!(executor.block_on(provider.captured_requests()).len(), 1);
+}
+
+#[derive(Clone, Copy)]
+enum LateQueueEvent {
+    UserCancel,
+    HostAbort,
+    ReceiverDrop,
+}
+
+#[test]
+fn late_cancel_and_drop_during_full_render_queue_preserve_completed_turn() {
+    if isolated_process("late_cancel_and_drop_during_full_render_queue_preserve_completed_turn") {
+        return;
+    }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+
+    for event in [
+        LateQueueEvent::UserCancel,
+        LateQueueEvent::HostAbort,
+        LateQueueEvent::ReceiverDrop,
+    ] {
+        let mut session = world.open(PermissionMode::Prompt);
+        session
+            .runtime
+            .try_runtime_mut()
+            .unwrap()
+            .set_workspace_cwd(world.cwd.clone());
+        let session_id = session.runtime.session().session_id.clone();
+        let (sender, receiver) = tokio::sync::mpsc::channel::<RenderBlock>(1);
+        let (decided_tx, decided_rx) = tokio::sync::oneshot::channel();
+        let abort = HookAbortSignal::new();
+        let user_cancel = Arc::new(AtomicBool::new(false));
+        let (keep_rx_alive, drop_rx) = match event {
+            LateQueueEvent::ReceiverDrop => (None, Some(receiver)),
+            LateQueueEvent::UserCancel | LateQueueEvent::HostAbort => (Some(receiver), None),
+        };
+        let trigger_abort = abort.clone();
+        let trigger_cancel = Arc::clone(&user_cancel);
+        let trigger = executor.spawn(async move {
+            decided_rx
+                .await
+                .expect("turn must decide before late queue event");
+            match event {
+                LateQueueEvent::UserCancel => {
+                    trigger_cancel.store(true, Ordering::SeqCst);
+                    trigger_abort.abort();
+                }
+                LateQueueEvent::HostAbort => trigger_abort.abort_host(),
+                LateQueueEvent::ReceiverDrop => drop(drop_rx),
+            }
+        });
+
+        let summary = executor
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    session.run_turn_with_images_outcome_to(
+                        "PARITY_SCENARIO:streaming_text",
+                        Vec::new(),
+                        RenderSink::channel(sender).with_decided_signal(decided_tx),
+                        Arc::new(NoPrompt::default()),
+                        abort,
+                        user_cancel,
+                    ),
+                )
+                .await
+                .expect("late cancel or drop must not hang full render queue")
+            })
+            .expect("completed turn must survive late cancel or receiver drop");
+        drop(keep_rx_alive);
+        executor.block_on(trigger).unwrap();
+
+        assert_eq!((summary.iterations, summary.turn_output_tokens), (1, 8));
+        assert_eq!(
+            (session.invocation.used_turns, session.invocation.used_output_tokens),
+            (1, 8)
+        );
+        assert_eq!((session.invocation.failure.as_deref(), session.invocation.blocked.as_deref()), (None, None));
+        let traces = runtime::turn_trace::read_session(&world.cwd, &session_id);
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].outcome, runtime::TurnOutcome::Completed);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScaffoldLaunchMode {
+    Drive,
+    Spawn,
+}
+
+#[derive(Clone, Copy)]
+enum LateAbortKind {
+    UserCancel,
+    HostAbort,
+}
+
+struct DrainedScaffold {
+    deltas: Vec<(String, bool)>,
+    observed: String,
+    final_answer: String,
+    rendered_bytes: Vec<u8>,
+}
+
+fn drain_scaffold_through_renderer(
+    scaffold: &TurnScaffold<'_>,
+    block_rx: &mut tokio::sync::mpsc::Receiver<RenderBlock>,
+    last_path: &std::path::Path,
+) -> DrainedScaffold {
+    let mut rendered_bytes = Vec::new();
+    let mut deltas = Vec::new();
+    let mut observed = String::new();
+    fs::write(last_path, "prior answer").expect("seed prior last-message");
+    let final_answer = {
+        let mut renderer = Renderer::new(
+            &mut rendered_bytes,
+            RenderOptions { json: true, ..RenderOptions::default() },
+        );
+        let _ = renderer.push(RenderBlock::TextDelta {
+            id: scaffold.ids.next(),
+            text: "prior answer".to_string(),
+            done: true,
+        });
+        renderer.finish_turn();
+        assert_eq!(renderer.last_assistant_message(), "prior answer");
+
+        scaffold.drain(block_rx, |block| {
+            if let RenderBlock::TextDelta { text, done, .. } = &block {
+                deltas.push((text.clone(), *done));
+                observed.push_str(text);
+            }
+            if let Some(prompt) = renderer.push(block) {
+                prompt.dismiss();
+            }
+        });
+        scaffold.drain(block_rx, |block| {
+            if let RenderBlock::TextDelta { text, done, .. } = &block {
+                deltas.push((text.clone(), *done));
+            }
+        });
+        renderer.finish_turn();
+        let answer = renderer.last_assistant_message().to_string();
+        write_last_message(Some(last_path), &answer);
+        answer
+    };
+    DrainedScaffold {
+        deltas,
+        observed,
+        final_answer,
+        rendered_bytes,
+    }
+}
+
+const STALLED_EXPECTED_ANSWER: &str = "Mock streaming says hello from the parity harness.";
+
+fn assert_stalled_scaffold_result(
+    session: &PlainSession,
+    cwd: &std::path::Path,
+    session_id: &str,
+    summary: &runtime::TurnSummary,
+    last_path: &std::path::Path,
+    drained: &DrainedScaffold,
+) {
+    assert_eq!((summary.iterations, summary.turn_output_tokens), (1, 8));
+    assert_eq!(
+        (session.invocation.used_turns, session.invocation.used_output_tokens),
+        (1, 8)
+    );
+    assert_eq!(
+        (session.invocation.failure.as_deref(), session.invocation.blocked.as_deref()),
+        (None, None)
+    );
+    let traces = runtime::turn_trace::read_session(cwd, session_id);
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].outcome, runtime::TurnOutcome::Completed);
+    assert_eq!(
+        drained.deltas,
+        vec![
+            ("Mock streaming ".to_string(), false),
+            ("says hello from the parity harness.".to_string(), false),
+            (String::new(), true),
+        ]
+    );
+    assert_eq!(drained.observed, STALLED_EXPECTED_ANSWER);
+    assert_eq!(drained.final_answer, STALLED_EXPECTED_ANSWER);
+    assert_eq!(
+        fs::read_to_string(last_path).expect("read last-message"),
+        STALLED_EXPECTED_ANSWER
+    );
+
+    let assistant_events: Vec<String> = String::from_utf8_lossy(&drained.rendered_bytes)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["type"] == "assistant")
+        .filter_map(|event| event["text"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        assistant_events,
+        vec![
+            "prior answer".to_string(),
+            STALLED_EXPECTED_ANSWER.to_string()
+        ]
+    );
+}
+
+async fn run_stalled_scaffold_case(
+    world: &World,
+    mode: ScaffoldLaunchMode,
+    abort_kind: LateAbortKind,
+) {
+    let mut session = world.open(PermissionMode::Prompt);
+    session
+        .runtime
+        .try_runtime_mut()
+        .unwrap()
+        .set_workspace_cwd(world.cwd.clone());
+    let session_id = session.runtime.session().session_id.clone();
+
+    let (mut scaffold, _default_rx) = TurnScaffold::start(&mut session);
+    let mut launch = scaffold.launch();
+    let (block_tx, mut block_rx) = tokio::sync::mpsc::channel::<RenderBlock>(1);
+    let (decided_tx, decided_rx) = tokio::sync::oneshot::channel();
+    launch.set_blocks_for_test(block_tx);
+    launch.set_decided_signal_for_test(decided_tx);
+    let abort_signal = scaffold.abort_signal_for_test();
+
+    let trigger = async {
+        decided_rx
+            .await
+            .expect("turn must decide before late abort");
+        match abort_kind {
+            LateAbortKind::UserCancel => scaffold.cancel_turn(),
+            LateAbortKind::HostAbort => abort_signal.abort_host(),
+        }
+    };
+
+    let (session, outcome) = match mode {
+        ScaffoldLaunchMode::Drive => {
+            let drive = tokio::time::timeout(
+                Duration::from_secs(5),
+                launch.drive(&mut session, "PARITY_SCENARIO:streaming_text"),
+            );
+            let (outcome, ()) = tokio::join!(drive, trigger);
+            (
+                session,
+                outcome.expect("stalled receiver after late abort must not hang TurnLaunch::drive"),
+            )
+        }
+        ScaffoldLaunchMode::Spawn => {
+            let handle = launch.spawn(
+                session,
+                "PARITY_SCENARIO:streaming_text".to_string(),
+                Vec::new(),
+            );
+            let spawned = tokio::time::timeout(Duration::from_secs(5), handle);
+            let (joined, ()) = tokio::join!(spawned, trigger);
+            joined
+                .expect("stalled receiver after late abort must not hang TurnLaunch::spawn")
+                .expect("spawned turn task must not panic")
+        }
+    };
+
+    let last_path = world.cwd.join(format!("last-message-{session_id}.txt"));
+    let drained = drain_scaffold_through_renderer(&scaffold, &mut block_rx, &last_path);
+
+    let verdict = TurnVerdict::of(&outcome);
+    assert!(verdict.completed());
+    assert!(!verdict.cancelled);
+    assert!(!verdict.failed);
+    assert!(verdict.error_note.is_none());
+    scaffold.finish(&outcome);
+
+    let summary = outcome.expect("decided completion survives late abort and >250ms stall");
+    assert_stalled_scaffold_result(
+        &session,
+        &world.cwd,
+        &session_id,
+        &summary,
+        &last_path,
+        &drained,
+    );
+}
+
+#[test]
+fn stalled_render_channel_after_late_abort_preserves_final_answer_and_done_via_turn_scaffold() {
+    if isolated_process(
+        "stalled_render_channel_after_late_abort_preserves_final_answer_and_done_via_turn_scaffold",
+    ) {
+        return;
+    }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+
+    for (mode, abort_kind) in [
+        (ScaffoldLaunchMode::Drive, LateAbortKind::UserCancel),
+        (ScaffoldLaunchMode::Spawn, LateAbortKind::HostAbort),
+    ] {
+        executor.block_on(run_stalled_scaffold_case(&world, mode, abort_kind));
+    }
 }

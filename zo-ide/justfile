@@ -66,9 +66,46 @@ doc:
 # test its crate's folder as the working folder, zo writes `.zo/` there, and
 # `.gitignore` hides it: this is the only place it shows. It runs after `test`,
 # whose binaries it has to see the leftovers of.
-# Use `--workspace` so feature unification matches `test:` above and reuses its
-# compiled binary (~0.5s) instead of rebuilding all crates with `-p zo-ide`.
+# Scan `crates/` directly with `python3` instead of re-invoking `cargo`,
+# falling back to the Rust guard only when `python3` is unavailable.
 stray-zo:
+    #!/usr/bin/env sh
+    set -eu
+    cd {{quote(justfile_directory())}}
+    if command -v python3 >/dev/null 2>&1; then
+        exec python3 - <<'PY'
+    import os, sys
+
+    skip = {"target", "node_modules", ".git"}
+    stray = []
+
+    def fail(err):
+        raise err
+
+    for root, dirs, _ in os.walk("crates", onerror=fail, followlinks=False):
+        kept = []
+        for name in sorted(dirs):
+            path = os.path.join(root, name)
+            if os.path.islink(path):
+                continue
+            if name == ".zo":
+                stray.append(path.replace(os.sep, "/"))
+            elif name not in skip:
+                kept.append(name)
+        dirs[:] = kept
+
+    if stray:
+        stray.sort()
+        print(
+            f"a test left zo's bookkeeping in {len(stray)} crate folder(s):",
+            *stray,
+            "`.gitignore` hides them. Find the test by the file names inside (a session id, an artifact's sha) and give it a folder of its own: a temp folder as the working folder or root, or `ZO_ARTIFACT_STORE` / `ZO_TRACE_ROOT` pointed at one. Delete the folders afterwards; nothing of value is in them.",
+            sep="\n",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    PY
+    fi
     cargo test --workspace --test stray_dot_zo
 
 verify: fmt-check doc clippy test stray-zo win-check-if-available

@@ -420,10 +420,36 @@ where
     /// them), and a mark surviving its body would collapse the next attempt to
     /// a pointer aimed at a body that is not in context.
     pub(super) fn withdraw_undispatched_reminders(&mut self, keep: usize) {
-        if self.session.messages.len() > keep {
-            Arc::make_mut(&mut self.session.messages).truncate(keep);
+        if let Err(error) = self.withdraw_undispatched_reminders_persisted(keep) {
+            self.report_withdraw_persist_failure(&error);
+        }
+    }
+
+    pub(super) fn withdraw_undispatched_reminders_persisted(
+        &mut self,
+        keep: usize,
+    ) -> Result<(), crate::session::SessionError> {
+        if self.session.messages.len() <= keep {
+            return Ok(());
+        }
+        Arc::make_mut(&mut self.session.messages).truncate(keep);
+        self.resync_recalled_memory_slugs();
+        if self.turn_notices_withheld {
             self.session.mark_transcript_dirty();
-            self.resync_recalled_memory_slugs();
+            return Ok(());
+        }
+        self.session.publish_transcript_rewrite()
+    }
+
+    pub(super) fn report_withdraw_persist_failure(&self, error: &crate::session::SessionError) {
+        eprintln!(
+            "zo: failed to persist withdrawn transcript rollback ({error}); transcript remains marked dirty"
+        );
+        if let Some(tracer) = &self.session_tracer {
+            tracer.record(
+                "withdraw_persist_failed",
+                trace_attrs(json!({ "error": error.to_string() })),
+            );
         }
     }
 

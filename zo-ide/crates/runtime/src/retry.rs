@@ -301,6 +301,33 @@ async fn cancellable_sleep(delay: Duration, cancel: Option<&AtomicBool>) -> bool
     cancel.load(Ordering::Relaxed)
 }
 
+/// Typed error returned by [`retry_async_checked`] so callers can distinguish
+/// a concrete provider failure from cancellation during retry backoff.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RetryError<E> {
+    /// The operation returned a concrete error (fatal, capped, retry-exhausted,
+    /// or returned when the cancel flag was already set).
+    Failed(E),
+    /// The cancel flag flipped while waiting in backoff before the next retry.
+    /// Keeps the last error so [`retry_async`] can preserve its `Result<T, E>`
+    /// public signature.
+    CancelledDuringBackoff(E),
+}
+
+impl<E> RetryError<E> {
+    fn into_inner(self) -> E {
+        match self {
+            Self::Failed(error) | Self::CancelledDuringBackoff(error) => error,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreCancelBehavior {
+    EmitNoticeThenStop,
+    FailFast,
+}
+
 /// Async retry helper that retries a future-producing closure on transient
 /// errors.
 ///
@@ -323,10 +350,67 @@ pub async fn retry_async<F, Fut, T, E, O, R>(
     _operation_name: &str,
     cancel: Option<&AtomicBool>,
     rate_limit_retry_cap: Option<u32>,
+    on_error: O,
+    on_retry: R,
+    make_future: F,
+) -> Result<T, E>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+    O: FnMut(u32, &E),
+    R: FnMut(u32, Duration, &E),
+{
+    retry_async_inner(
+        cancel,
+        rate_limit_retry_cap,
+        PreCancelBehavior::EmitNoticeThenStop,
+        on_error,
+        on_retry,
+        make_future,
+    )
+    .await
+    .map_err(RetryError::into_inner)
+}
+
+/// Crate-internal sibling of [`retry_async`] that distinguishes a concrete
+/// failure returned concurrently with `cancel` ([`RetryError::Failed`]) from a
+/// cancellation observed while waiting in backoff
+/// ([`RetryError::CancelledDuringBackoff`]).
+pub(crate) async fn retry_async_checked<F, Fut, T, E, O, R>(
+    _operation_name: &str,
+    cancel: Option<&AtomicBool>,
+    rate_limit_retry_cap: Option<u32>,
+    on_error: O,
+    on_retry: R,
+    make_future: F,
+) -> Result<T, RetryError<E>>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+    O: FnMut(u32, &E),
+    R: FnMut(u32, Duration, &E),
+{
+    retry_async_inner(
+        cancel,
+        rate_limit_retry_cap,
+        PreCancelBehavior::FailFast,
+        on_error,
+        on_retry,
+        make_future,
+    )
+    .await
+}
+
+async fn retry_async_inner<F, Fut, T, E, O, R>(
+    cancel: Option<&AtomicBool>,
+    rate_limit_retry_cap: Option<u32>,
+    pre_cancel: PreCancelBehavior,
     mut on_error: O,
     mut on_retry: R,
     mut make_future: F,
-) -> Result<T, E>
+) -> Result<T, RetryError<E>>
 where
     F: FnMut(u32) -> Fut,
     Fut: std::future::Future<Output = Result<T, E>>,
@@ -341,7 +425,11 @@ where
         match make_future(attempt).await {
             Ok(value) => return Ok(value),
             Err(error) => {
+                let already_cancelled = cancel.is_some_and(|flag| flag.load(Ordering::SeqCst));
                 on_error(attempt, &error);
+                if already_cancelled && pre_cancel == PreCancelBehavior::FailFast {
+                    return Err(RetryError::Failed(error));
+                }
                 let error_text = error.to_string();
                 // The cap counts *capacity* retries of either scope: its purpose
                 // is "hand over to a higher-level failover instead of absorbing
@@ -362,11 +450,15 @@ where
                         }
                         on_retry(attempt + 1, delay, &error);
                         if cancellable_sleep(delay, cancel).await {
-                            return Err(error);
+                            return Err(if already_cancelled {
+                                RetryError::Failed(error)
+                            } else {
+                                RetryError::CancelledDuringBackoff(error)
+                            });
                         }
                         attempt += 1;
                     }
-                    RetryVerdict::Fail => return Err(error),
+                    RetryVerdict::Fail => return Err(RetryError::Failed(error)),
                 }
             }
         }
@@ -930,5 +1022,84 @@ mod tests {
             RetryVerdict::Retry { .. }
         ));
         assert!(OVERLOAD_MAX_ELAPSED < RATE_LIMIT_MAX_ELAPSED);
+    }
+
+    #[tokio::test]
+    async fn retry_async_checked_distinguishes_concurrent_error_from_backoff_cancel() {
+        let pre_cancel = AtomicBool::new(false);
+        let pre_attempts = std::cell::Cell::new(0u32);
+        let pre_notices = std::cell::Cell::new(0u32);
+        let concurrent: Result<(), RetryError<String>> = retry_async_checked(
+            "test",
+            Some(&pre_cancel),
+            None,
+            |_, _| {},
+            |_, _, _| pre_notices.set(pre_notices.get() + 1),
+            |attempt| {
+                pre_attempts.set(attempt + 1);
+                pre_cancel.store(true, Ordering::SeqCst);
+                async move { Err::<(), String>("provider 500 boom".to_string()) }
+            },
+        )
+        .await;
+        assert_eq!(
+            concurrent,
+            Err(RetryError::Failed("provider 500 boom".to_string()))
+        );
+        assert_eq!(pre_attempts.get(), 1);
+        assert_eq!(pre_notices.get(), 0);
+
+        let fatal_cancel = AtomicBool::new(false);
+        let fatal_attempts = std::cell::Cell::new(0u32);
+        let fatal_notices = std::cell::Cell::new(0u32);
+        let nonretryable: Result<(), RetryError<String>> = retry_async_checked(
+            "test",
+            Some(&fatal_cancel),
+            None,
+            |_, _| {},
+            |_, _, _| {
+                fatal_notices.set(fatal_notices.get() + 1);
+                fatal_cancel.store(true, Ordering::SeqCst);
+            },
+            |attempt| {
+                fatal_attempts.set(attempt + 1);
+                async move { Err::<(), String>("HTTP 400 Bad Request".to_string()) }
+            },
+        )
+        .await;
+        assert_eq!(
+            nonretryable,
+            Err(RetryError::Failed("HTTP 400 Bad Request".to_string()))
+        );
+        assert_eq!(fatal_attempts.get(), 1);
+        assert_eq!(fatal_notices.get(), 0);
+        assert!(!fatal_cancel.load(Ordering::SeqCst));
+
+        let backoff_cancel = AtomicBool::new(false);
+        let backoff_attempts = std::cell::Cell::new(0u32);
+        let backoff_notices = std::cell::Cell::new(0u32);
+        let cancelled: Result<(), RetryError<String>> = retry_async_checked(
+            "test",
+            Some(&backoff_cancel),
+            None,
+            |_, _| {},
+            |_, _, _| {
+                backoff_notices.set(backoff_notices.get() + 1);
+                backoff_cancel.store(true, Ordering::SeqCst);
+            },
+            |attempt| {
+                backoff_attempts.set(attempt + 1);
+                async move { Err::<(), String>("HTTP 429 Too Many Requests".to_string()) }
+            },
+        )
+        .await;
+        assert_eq!(
+            cancelled,
+            Err(RetryError::CancelledDuringBackoff(
+                "HTTP 429 Too Many Requests".to_string()
+            ))
+        );
+        assert_eq!(backoff_attempts.get(), 1);
+        assert_eq!(backoff_notices.get(), 1);
     }
 }

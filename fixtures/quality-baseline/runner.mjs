@@ -22,6 +22,21 @@ export function options(args) {
   return result;
 }
 
+export function hasAcceptedInterventions(row) {
+  return row !== null && typeof row === "object"
+    && Object.hasOwn(row, "interventions")
+    && (row.interventions === null || row.interventions === 0);
+}
+
+export function formatInterventions(selected) {
+  const observed = selected
+    .map(row => row.interventions)
+    .filter(value => Number.isInteger(value) && value >= 0);
+  if (observed.length === 0) return "unmeasured";
+  if (observed.length < selected.length) return `unmeasured (${observed.length}/${selected.length} observed)`;
+  return String(observed.reduce((n, value) => n + value, 0));
+}
+
 export function requireDeterministicRows(rows, opts) {
   const tasks = opts.task ? [opts.task] : Object.keys(table.Tasks);
   assert(tasks.length > 0 && Number.isInteger(opts.repeat) && opts.repeat > 0, "no deterministic runs requested");
@@ -29,7 +44,7 @@ export function requireDeterministicRows(rows, opts) {
   assert.equal(rows.length, expected.size, "incomplete deterministic task/repeat coverage");
   for (const row of rows) {
     assert(expected.delete(JSON.stringify([row.task, row.repeat])), "unexpected or duplicate deterministic task/repeat");
-    assert(row.verified === true && row.interventions === 0, "failed baseline verdict");
+    assert(row.verified === true && hasAcceptedInterventions(row), "failed baseline verdict");
   }
   assert.equal(expected.size, 0, "missing deterministic runs");
   return rows;
@@ -72,7 +87,7 @@ export async function report(output) {
   const models = [...new Set(rows.map(row => row.account.provider + ":" + row.model.effective))].sort();
   const tasks = [...new Set(rows.map(row => row.task))].sort();
   let text = "# Lane A — deterministic, zero provider spend\n\n";
-  text += "Each cell: verified k/k · interventions (sum) · elapsed ms (min of N) · tokens in/out/cached (sum) · queue max · paint p95 ms (min of N) · live heap MiB (max sampled) · host RAM GiB. First-visible means first PTY render byte after submission, including composer echo.\n\n";
+  text += "Each cell: verified k/k · interventions (sum when all observed, else unmeasured) · elapsed ms (min of N) · tokens in/out/cached (sum) · queue max · paint p95 ms (min of N) · live heap MiB (max sampled) · host RAM GiB. First-visible means first PTY render byte after submission, including composer echo.\n\n";
   text += `| Task | ${models.join(" | ")} |\n|---|${models.map(() => "---").join("|")}|\n`;
   for (const task of tasks) {
     const cells = models.map(model => {
@@ -81,11 +96,11 @@ export async function report(output) {
       const sum = f => selected.reduce((n, row) => n + f(row), 0);
       const min = f => Math.min(...selected.map(f)).toFixed(3);
       const max = f => Math.max(...selected.map(f));
-      return `${selected.filter(row => row.verified).length}/${selected.length} · ${sum(r => r.interventions)} · ${Math.min(...selected.map(r => r.elapsed_ms))} ms · ${sum(r => r.tokens.in)}/${sum(r => r.tokens.out)}/${sum(r => r.tokens.cached)} · q ${max(r => r.stream.queue_max)} · paint ${min(r => r.stream.paint_p95_ms)} ms · heap ${max(r => r.rss_peak_mb).toFixed(3)} MiB · RAM ${(max(r => r.host.mem) / table.Limits.bytes_per_mb / 1024).toFixed(1)} GiB`;
+      return `${selected.filter(row => row.verified).length}/${selected.length} · ${formatInterventions(selected)} · ${Math.min(...selected.map(r => r.elapsed_ms))} ms · ${sum(r => r.tokens.in)}/${sum(r => r.tokens.out)}/${sum(r => r.tokens.cached)} · q ${max(r => r.stream.queue_max)} · paint ${min(r => r.stream.paint_p95_ms)} ms · heap ${max(r => r.rss_peak_mb).toFixed(3)} MiB · RAM ${(max(r => r.host.mem) / table.Limits.bytes_per_mb / 1024).toFixed(1)} GiB`;
     });
     text += `| ${task} | ${cells.join(" | ")} |\n`;
   }
-  text += "\nEvery row is validated with baseline::Fields (serde). zo paint is frame draw-to-flush time (probe enabled); queue counts pending render-channel blocks plus rendered lines. Window paint is pane submission-to-engine-Paint completion, from CDP timeline marks; queue counts submitted pane frames awaiting paint. Window rows use an isolated pane replay of each verified task result, not native WKWebView timing. The existing rss_peak_mb field is the maximum sampled turn-end live malloc bytes from exact heap --showSizes classes, not process RSS or a continuous high-water mark; window rows take the larger zo/renderer sample, not their sum. Chromium PartitionAlloc/V8 mappings are outside its malloc histogram. Heap collection overhead is excluded from workflow elapsed time. Host CPU is architecture; host RAM is bytes from hw.memsize. Heap sampling currently requires macOS and fails explicitly elsewhere (no RSS fallback). Q5 is a scripted window tool sequence and consumes zero model tokens. Browser and ledger transports use isolated deterministic endpoints; Chromium renders real DOM/PNG, while native WKWebView and live ledger persistence are outside lane A. Q3 destroys the renderer, restores the interrupted pane and resumes a SIGTERM-interrupted zo conversation. This report contains no real-provider results; Lane B writes separate evidence.\n";
+  text += "\nEvery row is validated with baseline::Fields (serde). Unobserved human intervention stays null (reported as unmeasured, never summed to 0 across missing rows). zo paint is frame draw-to-flush time (probe enabled); queue counts pending render-channel blocks plus rendered lines. Window paint is pane submission-to-engine-Paint completion, from CDP timeline marks; queue counts submitted pane frames awaiting paint. Window rows use an isolated pane replay of each verified task result, not native WKWebView timing. The existing rss_peak_mb field is the maximum sampled turn-end live malloc bytes from exact heap --showSizes classes, not process RSS or a continuous high-water mark; window rows take the larger zo/renderer sample, not their sum. Chromium PartitionAlloc/V8 mappings are outside its malloc histogram. Heap collection overhead is excluded from workflow elapsed time. Host CPU is architecture; host RAM is bytes from hw.memsize. Heap sampling currently requires macOS and fails explicitly elsewhere (no RSS fallback). Q5 is a scripted window tool sequence and consumes zero model tokens. Browser and ledger transports use isolated deterministic endpoints; Chromium renders real DOM/PNG, while native WKWebView and live ledger persistence are outside lane A. Q3 destroys the renderer, restores the interrupted pane and resumes a SIGTERM-interrupted zo conversation. This report contains no real-provider results; Lane B writes separate evidence.\n";
   await writeFile(join(output, "report.md"), text);
   return rows;
 }

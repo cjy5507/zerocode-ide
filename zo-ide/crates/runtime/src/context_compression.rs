@@ -619,9 +619,103 @@ fn compress_edit_file(raw: &str) -> CompressionOutcome {
         view.push_str(" · user_modified");
     }
     view.push('\n');
-    render_patch_hunks(&mut view, hunks, AddedLines::Shown);
+    render_patch_hunks(&mut view, hunks, edit_added_lines(obj, hunks));
     append_tool_feedback(&mut view, obj);
     CompressionOutcome::pick_smaller(raw, view)
+}
+
+/// Count added lines in `edit_file` only when one ordinary replacement emits a
+/// single contiguous `+` run matching `newString` line-for-line and shorter as
+/// `+⟨N lines as sent⟩`.
+fn edit_added_lines(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    hunks: &[serde_json::Value],
+) -> AddedLines {
+    let Some(new_string) = obj.get("newString").and_then(serde_json::Value::as_str) else {
+        return AddedLines::Shown;
+    };
+    if obj.get("userModified").and_then(serde_json::Value::as_bool) != Some(false)
+        || obj.get("replaceAll").and_then(serde_json::Value::as_bool) != Some(false)
+        || obj.contains_key("editsApplied")
+        || !matches!(
+            obj.get("reformatted"),
+            None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))
+        )
+        || !matches!(
+            obj.get("formatRestoreFailed"),
+            None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))
+        )
+        || match obj.get("toolFeedback") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::String(feedback)) => !feedback.trim().is_empty(),
+            Some(_) => true,
+        }
+    {
+        return AddedLines::Shown;
+    }
+
+    let [hunk] = hunks else {
+        return AddedLines::Shown;
+    };
+    let Some(lines) = hunk
+        .as_object()
+        .and_then(|map| map.get("lines"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return AddedLines::Shown;
+    };
+
+    let mut expected = new_string.lines();
+    let mut stage = 0_u8;
+    let mut added_count = 0_usize;
+    let mut added_chars = 0_usize;
+    let mut added_bytes = 0_usize;
+
+    for item in lines {
+        let Some(text) = item.as_str() else {
+            return AddedLines::Shown;
+        };
+        if let Some(body) = text.strip_prefix('+') {
+            if stage > 2 {
+                return AddedLines::Shown;
+            }
+            stage = 2;
+            if expected.next() != Some(body) {
+                return AddedLines::Shown;
+            }
+            added_count += 1;
+            added_chars += text.chars().count() + 1;
+            added_bytes += text.len() + 1;
+        } else if text.starts_with('-') {
+            if stage >= 2 {
+                return AddedLines::Shown;
+            }
+            stage = 1;
+        } else if text.starts_with(' ') {
+            if matches!(stage, 1 | 2) {
+                stage = 3;
+            }
+        } else {
+            return AddedLines::Shown;
+        }
+    }
+
+    if expected.next().is_some() || added_count == 0 {
+        return AddedLines::Shown;
+    }
+
+    let mut marker_chars = if added_count == 1 { 18 } else { 19 };
+    let mut remaining = added_count;
+    while remaining >= 10 {
+        remaining /= 10;
+        marker_chars += 1;
+    }
+    let marker_bytes = marker_chars + 4;
+    if marker_chars < added_chars && marker_bytes <= added_bytes {
+        AddedLines::Counted
+    } else {
+        AddedLines::Shown
+    }
 }
 
 /// `write_file` echoes the full written `content` back at the model — the
@@ -2269,6 +2363,403 @@ mod tests {
         let raw = r#"{"filePath": "/ws/a.rs", "somethingElse": true}"#;
         let out = compress_tool_output(raw, "edit_file", None);
         assert!(!out.was_compressed);
+    }
+
+    #[test]
+    fn edit_file_counts_matching_multiline_and_korean_added_run() {
+        let new_rust = concat!(
+            "    let subtotal: usize = items.iter().sum();\n",
+            "    let adjusted = subtotal.saturating_add(bonus);\n",
+            "    let clamped = adjusted.min(limit);\n",
+            "    clamped",
+        );
+        let raw = serde_json::to_string_pretty(&serde_json::json!({
+            "filePath": "/ws/src/lib.rs",
+            "oldString": "    let total = 0;\n    let count = 1;\n    let legacy = total + count;",
+            "newString": new_rust,
+            "structuredPatch": [{
+                "oldStart": 10, "oldLines": 5, "newStart": 10, "newLines": 6,
+                "lines": [
+                    " fn sum(items: &[usize], bonus: usize, limit: usize) -> usize {",
+                    "-    let total = 0;",
+                    "-    let count = 1;",
+                    "-    let legacy = total + count;",
+                    "+    let subtotal: usize = items.iter().sum();",
+                    "+    let adjusted = subtotal.saturating_add(bonus);",
+                    "+    let clamped = adjusted.min(limit);",
+                    "+    clamped",
+                    " }",
+                ],
+            }],
+            "userModified": false,
+            "replaceAll": false,
+            "gitDiff": null,
+        }))
+        .unwrap();
+        let out = compress_tool_output(&raw, "edit_file", None);
+        assert!(out.was_compressed);
+        assert_eq!(
+            out.content,
+            concat!(
+                "[edit] /ws/src/lib.rs · applied\n",
+                "@@ -10,5 +10,6 @@\n",
+                " fn sum(items: &[usize], bonus: usize, limit: usize) -> usize {\n",
+                "-    let total = 0;\n",
+                "-    let count = 1;\n",
+                "-    let legacy = total + count;\n",
+                "+⟨4 lines as sent⟩\n",
+                " }\n",
+            )
+        );
+
+        let new_korean = concat!(
+            "    // 첫 번째 처리 단계 결과를 검증합니다.\n",
+            "    // 두 번째 보정 값을 계산해서 반영합니다.\n",
+            "    // 세 번째 최종 합계를 반환합니다.",
+        );
+        let raw_ko = serde_json::to_string_pretty(&serde_json::json!({
+            "filePath": "/ws/src/ko.rs",
+            "oldString": "    // 이전 한글 설명 한 줄입니다.",
+            "newString": new_korean,
+            "structuredPatch": [{
+                "oldStart": 1, "oldLines": 3, "newStart": 1, "newLines": 5,
+                "lines": [
+                    " fn run() {",
+                    "-    // 이전 한글 설명 한 줄입니다.",
+                    "+    // 첫 번째 처리 단계 결과를 검증합니다.",
+                    "+    // 두 번째 보정 값을 계산해서 반영합니다.",
+                    "+    // 세 번째 최종 합계를 반환합니다.",
+                    " }",
+                ],
+            }],
+            "userModified": false,
+            "replaceAll": false,
+        }))
+        .unwrap();
+        let out_ko = compress_tool_output(&raw_ko, "edit_file", None);
+        assert!(out_ko.was_compressed);
+        assert!(out_ko.content.contains("@@ -1,3 +1,5 @@\n"));
+        assert!(out_ko.content.contains("-    // 이전 한글 설명 한 줄입니다.\n"));
+        assert!(out_ko.content.contains("+⟨3 lines as sent⟩\n"));
+        assert!(!out_ko.content.contains("첫 번째 처리 단계"));
+    }
+
+    #[test]
+    fn edit_file_keeps_partial_line_and_short_added_lines_shown() {
+        let partial = serde_json::to_string_pretty(&serde_json::json!({
+            "filePath": "/ws/src/lib.rs",
+            "oldString": "old_call()",
+            "newString": "new_call(\n    first_arg,\n    second_arg,\n    third_arg,\n)",
+            "structuredPatch": [{
+                "oldStart": 4, "oldLines": 3, "newStart": 4, "newLines": 7,
+                "lines": [
+                    " fn f() {",
+                    "-    let value = old_call();",
+                    "+    let value = new_call(",
+                    "+    first_arg,",
+                    "+    second_arg,",
+                    "+    third_arg,",
+                    "+);",
+                    " }",
+                ],
+            }],
+            "userModified": false,
+            "replaceAll": false,
+        }))
+        .unwrap();
+        let partial_out = compress_tool_output(&partial, "edit_file", None);
+        assert!(partial_out.was_compressed);
+        assert!(!partial_out.content.contains("as sent"));
+        assert!(partial_out.content.contains("+    let value = new_call(\n"));
+        assert!(partial_out.content.contains("+);\n"));
+
+        let short = serde_json::to_string_pretty(&serde_json::json!({
+            "filePath": "/ws/src/lib.rs",
+            "oldString": "    let legacy_line_for_padding = 1;\n".repeat(4),
+            "newString": "a\nb",
+            "structuredPatch": [{
+                "oldStart": 1, "oldLines": 4, "newStart": 1, "newLines": 2,
+                "lines": ["-    let legacy = 1;", "+a", "+b"],
+            }],
+            "userModified": false,
+            "replaceAll": false,
+        }))
+        .unwrap();
+        let short_out = compress_tool_output(&short, "edit_file", None);
+        assert!(short_out.was_compressed);
+        assert!(!short_out.content.contains("as sent"));
+        assert!(short_out.content.contains("+a\n+b\n"));
+    }
+
+    #[test]
+    fn edit_file_keeps_blank_line_mismatch_and_split_shown() {
+        let trailing_blank = serde_json::to_string_pretty(&serde_json::json!({
+            "filePath": "/ws/src/lib.rs",
+            "oldString": "    old_line()",
+            "newString": "    alpha_line_one()\n    beta_line_two()\n    gamma_line_three()\n",
+            "structuredPatch": [{
+                "oldStart": 2, "oldLines": 3, "newStart": 2, "newLines": 6,
+                "lines": [
+                    " fn f() {",
+                    "-    old_line()",
+                    "+    alpha_line_one()",
+                    "+    beta_line_two()",
+                    "+    gamma_line_three()",
+                    "+",
+                    " }",
+                ],
+            }],
+            "userModified": false,
+            "replaceAll": false,
+        }))
+        .unwrap();
+        let trailing_out = compress_tool_output(&trailing_blank, "edit_file", None);
+        assert!(trailing_out.was_compressed);
+        assert!(!trailing_out.content.contains("as sent"));
+        assert!(trailing_out.content.contains("+    gamma_line_three()\n+\n }\n"));
+
+        let split_blank = serde_json::to_string_pretty(&serde_json::json!({
+            "filePath": "/ws/src/lib.rs",
+            "oldString": "    old_first_call();\n\n    old_second_call();",
+            "newString": "    new_first_call();\n\n    new_second_call();",
+            "structuredPatch": [{
+                "oldStart": 2, "oldLines": 5, "newStart": 2, "newLines": 5,
+                "lines": [
+                    " fn f() {",
+                    "-    old_first_call();",
+                    "+    new_first_call();",
+                    " ",
+                    "-    old_second_call();",
+                    "+    new_second_call();",
+                    " }",
+                ],
+            }],
+            "userModified": false,
+            "replaceAll": false,
+        }))
+        .unwrap();
+        let split_out = compress_tool_output(&split_blank, "edit_file", None);
+        assert!(split_out.was_compressed);
+        assert!(!split_out.content.contains("as sent"));
+        assert!(split_out.content.contains("+    new_first_call();\n"));
+        assert!(split_out.content.contains("+    new_second_call();\n"));
+    }
+
+    #[test]
+    fn edit_file_keeps_ambiguous_hunks_and_duplicate_lines_shown() {
+        let two_runs = serde_json::to_string_pretty(&serde_json::json!({
+            "filePath": "/ws/src/lib.rs",
+            "oldString": "old_block",
+            "newString": "    first_new_statement();\n    second_new_statement();",
+            "structuredPatch": [{
+                "oldStart": 1, "oldLines": 5, "newStart": 1, "newLines": 5,
+                "lines": [
+                    "-    first_old_statement();",
+                    "+    first_new_statement();",
+                    "     shared_middle_line();",
+                    "-    second_old_statement();",
+                    "+    second_new_statement();",
+                ],
+            }],
+            "userModified": false,
+            "replaceAll": false,
+        }))
+        .unwrap();
+        let two_runs_out = compress_tool_output(&two_runs, "edit_file", None);
+        assert!(two_runs_out.was_compressed);
+        assert!(!two_runs_out.content.contains("as sent"));
+
+        let two_hunks = serde_json::to_string_pretty(&serde_json::json!({
+            "filePath": "/ws/src/lib.rs",
+            "oldString": "old_block",
+            "newString": "    first_new_statement();\n    second_new_statement();",
+            "structuredPatch": [
+                {
+                    "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
+                    "lines": ["-    first_old();", "+    first_new_statement();"],
+                },
+                {
+                    "oldStart": 20, "oldLines": 1, "newStart": 20, "newLines": 1,
+                    "lines": ["-    second_old();", "+    second_new_statement();"],
+                },
+            ],
+            "userModified": false,
+            "replaceAll": false,
+        }))
+        .unwrap();
+        let two_hunks_out = compress_tool_output(&two_hunks, "edit_file", None);
+        assert!(two_hunks_out.was_compressed);
+        assert!(!two_hunks_out.content.contains("as sent"));
+
+        let interleaved = serde_json::to_string_pretty(&serde_json::json!({
+            "filePath": "/ws/src/lib.rs",
+            "oldString": "old_block",
+            "newString": "    first_new_statement();\n    second_new_statement();",
+            "structuredPatch": [{
+                "oldStart": 1, "oldLines": 2, "newStart": 1, "newLines": 2,
+                "lines": [
+                    "-    old_head();",
+                    "+    first_new_statement();",
+                    "+    second_new_statement();",
+                    "-    old_tail();",
+                ],
+            }],
+            "userModified": false,
+            "replaceAll": false,
+        }))
+        .unwrap();
+        let interleaved_out = compress_tool_output(&interleaved, "edit_file", None);
+        assert!(interleaved_out.was_compressed);
+        assert!(!interleaved_out.content.contains("as sent"));
+
+        let duplicate_ctx = serde_json::to_string_pretty(&serde_json::json!({
+            "filePath": "/ws/src/lib.rs",
+            "oldString": "    dup_line();\n    dup_line();",
+            "newString": "    dup_line();\n    dup_line();\n    extra_added_line_that_is_long();",
+            "structuredPatch": [{
+                "oldStart": 4, "oldLines": 2, "newStart": 4, "newLines": 3,
+                "lines": [
+                    "     dup_line();",
+                    "     dup_line();",
+                    "+    extra_added_line_that_is_long();",
+                ],
+            }],
+            "userModified": false,
+            "replaceAll": false,
+        }))
+        .unwrap();
+        let dup_out = compress_tool_output(&duplicate_ctx, "edit_file", None);
+        assert!(dup_out.was_compressed);
+        assert!(!dup_out.content.contains("as sent"));
+        assert!(dup_out
+            .content
+            .contains("+    extra_added_line_that_is_long();\n"));
+    }
+
+    fn assert_edit_file_formatter_and_multi_keys_shown(
+        matching_new: &str,
+        matching_patch: &serde_json::Value,
+    ) {
+        for (key, value) in [
+            ("reformatted", serde_json::json!(true)),
+            ("formatRestoreFailed", serde_json::json!(true)),
+            (
+                "toolFeedback",
+                serde_json::json!("--- LSP Diagnostics (1 issue) ---\n  5:5: [error] mismatch"),
+            ),
+            ("userModified", serde_json::json!(true)),
+            ("replaceAll", serde_json::json!(true)),
+            ("editsApplied", serde_json::json!(1)),
+        ] {
+            let mut obj = serde_json::json!({
+                "filePath": "/ws/src/lib.rs",
+                "oldString": "    old_computation()",
+                "newString": matching_new,
+                "structuredPatch": matching_patch,
+                "userModified": false,
+                "replaceAll": false,
+            });
+            obj.as_object_mut().unwrap().insert(key.to_string(), value);
+            let raw = serde_json::to_string_pretty(&obj).unwrap();
+            let out = compress_tool_output(&raw, "edit_file", None);
+            assert!(out.was_compressed, "case {key}");
+            assert!(!out.content.contains("as sent"), "case {key}");
+            assert!(
+                out.content.contains("+    let first_value = compute_one();\n"),
+                "case {key}"
+            );
+            if key == "toolFeedback" {
+                assert!(out.content.contains("5:5: [error] mismatch"));
+            }
+        }
+    }
+
+    fn assert_edit_file_malformed_cases_shown(
+        matching_new: &str,
+        matching_patch: &serde_json::Value,
+    ) {
+        let malformed_cases = [
+            serde_json::json!({
+                "filePath": "/ws/src/lib.rs",
+                "structuredPatch": matching_patch,
+                "userModified": false,
+                "replaceAll": false,
+            }),
+            serde_json::json!({
+                "filePath": "/ws/src/lib.rs",
+                "newString": 123,
+                "structuredPatch": matching_patch,
+                "userModified": false,
+                "replaceAll": false,
+            }),
+            serde_json::json!({
+                "filePath": "/ws/src/lib.rs",
+                "newString": matching_new,
+                "structuredPatch": matching_patch,
+                "userModified": "false",
+                "replaceAll": false,
+            }),
+            serde_json::json!({
+                "filePath": "/ws/src/lib.rs",
+                "newString": matching_new,
+                "structuredPatch": [{
+                    "oldStart": 5, "oldLines": 1, "newStart": 5, "newLines": 3,
+                    "lines": [
+                        "-    old_computation()",
+                        "+    let first_value = compute_one();",
+                        "+    let second_value = compute_two();",
+                        "+    first_value + second_value",
+                        "\\ No newline at end of file",
+                    ],
+                }],
+                "userModified": false,
+                "replaceAll": false,
+            }),
+            serde_json::json!({
+                "filePath": "/ws/src/lib.rs",
+                "newString": matching_new,
+                "structuredPatch": [{
+                    "oldStart": 5, "oldLines": 1, "newStart": 5, "newLines": 3,
+                    "lines": [
+                        "+    let first_value = compute_one();",
+                        "+    let second_value = compute_two();",
+                        "+    first_value + second_value",
+                        42,
+                    ],
+                }],
+                "userModified": false,
+                "replaceAll": false,
+            }),
+        ];
+        for case in malformed_cases {
+            let raw = serde_json::to_string_pretty(&case).unwrap();
+            let out = compress_tool_output(&raw, "edit_file", None);
+            assert!(
+                !out.content.contains("as sent"),
+                "malformed case stayed shown: {}",
+                out.content
+            );
+        }
+    }
+
+    #[test]
+    fn edit_file_keeps_formatter_flags_multi_and_malformed_shown() {
+        let matching_new = concat!(
+            "    let first_value = compute_one();\n",
+            "    let second_value = compute_two();\n",
+            "    first_value + second_value",
+        );
+        let matching_patch = serde_json::json!([{
+            "oldStart": 5, "oldLines": 1, "newStart": 5, "newLines": 3,
+            "lines": [
+                "-    old_computation()",
+                "+    let first_value = compute_one();",
+                "+    let second_value = compute_two();",
+                "+    first_value + second_value",
+            ],
+        }]);
+        assert_edit_file_formatter_and_multi_keys_shown(matching_new, &matching_patch);
+        assert_edit_file_malformed_cases_shown(matching_new, &matching_patch);
     }
 
     #[test]

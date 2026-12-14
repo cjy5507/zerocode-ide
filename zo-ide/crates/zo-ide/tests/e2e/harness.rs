@@ -133,7 +133,7 @@ fn zo_binary() -> PathBuf {
 /// A child connected to a real PTY master.
 pub struct PtyRun {
     writer: Option<File>,
-    human_inputs: u64,
+    human_inputs: Option<u64>,
     visibility: Arc<Mutex<VisibilityProbe>>,
     output: Arc<Mutex<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
@@ -367,7 +367,7 @@ impl PtyRun {
 
         Ok(Self {
             writer: Some(master),
-            human_inputs: 0,
+            human_inputs: None,
             visibility,
             output,
             reader: Some(reader),
@@ -442,12 +442,15 @@ impl PtyRun {
     /// Human-origin writes, separate from scripted fixture input and shutdown.
     #[allow(dead_code)]
     pub fn send_human(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.human_inputs += 1;
-        self.send(bytes)
+        self.send(bytes)?;
+        self.human_inputs = Some(self.human_inputs.unwrap_or(0).saturating_add(1));
+        Ok(())
     }
 
     #[allow(dead_code)]
-    pub fn interventions(&self) -> u64 { self.human_inputs }
+    pub fn interventions(&self) -> Option<u64> {
+        self.human_inputs
+    }
 
     /// Arm a constant-size first-byte probe immediately before scripted input.
     #[allow(dead_code)]
@@ -1449,5 +1452,58 @@ mod tests {
         assert_eq!(parse_ps_time("2:03.50"), Some(123_500));
         assert_eq!(parse_ps_time("1:00:00.00"), Some(3_600_000));
         assert_eq!(parse_ps_time(""), None);
+    }
+
+    #[test]
+    fn interventions_stay_none_for_scripted_and_failed_writes_and_count_only_successful_send_human() {
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        let _ = dead.wait();
+        let mut closed = super::PtyRun {
+            writer: None,
+            human_inputs: None,
+            visibility: std::sync::Arc::default(),
+            output: std::sync::Arc::default(),
+            reader: None,
+            hung_up: std::sync::Arc::default(),
+            paused: std::sync::Arc::default(),
+            child: dead,
+            slave_path: std::path::PathBuf::new(),
+        };
+        assert_eq!(closed.interventions(), None);
+        assert!(closed.send_human(b"unwritten").is_err());
+        assert_eq!(closed.interventions(), None);
+
+        let pair = super::pty_open::open_pty(None).unwrap();
+        let master = File::from(pair.master);
+        let slave = File::from(pair.slave);
+        let slave_path = slave_device_path(&slave).unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let _ = child.wait();
+        let mut pty = super::PtyRun {
+            writer: Some(master),
+            human_inputs: None,
+            visibility: std::sync::Arc::default(),
+            output: std::sync::Arc::default(),
+            reader: None,
+            hung_up: std::sync::Arc::default(),
+            paused: std::sync::Arc::default(),
+            child,
+            slave_path,
+        };
+        assert_eq!(pty.interventions(), None);
+        pty.send(b"scripted\r").unwrap();
+        assert_eq!(pty.interventions(), None);
+
+        pty.send_human(b"human-1\r").unwrap();
+        assert_eq!(pty.interventions(), Some(1));
+        pty.send(b"scripted-after\r").unwrap();
+        assert_eq!(pty.interventions(), Some(1));
+        pty.send_human(b"human-2\r").unwrap();
+        assert_eq!(pty.interventions(), Some(2));
+
+        pty.writer.take();
+        assert!(pty.send_human(b"lost").is_err());
+        assert_eq!(pty.interventions(), Some(2));
+        drop(slave);
     }
 }

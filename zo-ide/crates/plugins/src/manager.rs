@@ -104,6 +104,12 @@ pub struct UpdateOutcome {
     pub install_path: PathBuf,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiscoveryMode {
+    SyncAndLease,
+    ReadOnly,
+}
+
 impl PluginManager {
     #[must_use]
     pub fn new(config: PluginManagerConfig) -> Self {
@@ -156,15 +162,45 @@ impl PluginManager {
             return Ok(PluginRegistryReport::new(registry, Vec::new()));
         }
 
+        let report = self.discover_registry_report(DiscoveryMode::SyncAndLease)?;
+        if !report.has_failures() {
+            self.store_cached_registry(report.registry().clone());
+        }
+        Ok(report)
+    }
+
+    pub fn plugin_registry_read_only(&self) -> Result<PluginRegistry, PluginError> {
+        self.plugin_registry_report_read_only()?.into_registry()
+    }
+
+    pub fn plugin_registry_report_read_only(&self) -> Result<PluginRegistryReport, PluginError> {
+        self.discover_registry_report(DiscoveryMode::ReadOnly)
+    }
+
+    fn discover_registry_report(
+        &self,
+        mode: DiscoveryMode,
+    ) -> Result<PluginRegistryReport, PluginError> {
         // Held across sync *and* the installed scan: the scan must never observe
         // the install root while a peer in this process is swapping a tree in.
         let sync_guard = bundled_sync_guard();
-        self.sync_bundled_plugins()?;
-
         let mut discovery = PluginDiscovery::default();
         discovery.plugins.extend(builtin_plugins());
 
-        let installed = self.discover_installed_plugins_with_failures()?;
+        let preloaded_bundled_ids = match mode {
+            DiscoveryMode::SyncAndLease => {
+                self.sync_bundled_plugins()?;
+                BTreeSet::new()
+            }
+            DiscoveryMode::ReadOnly => {
+                let (bundled, bundled_ids) = self.discover_bundled_plugins_read_only()?;
+                discovery.extend(bundled);
+                bundled_ids
+            }
+        };
+
+        let installed =
+            self.discover_installed_plugins_with_mode(mode, &preloaded_bundled_ids)?;
         discovery.extend(installed);
         drop(sync_guard);
 
@@ -172,11 +208,34 @@ impl PluginManager {
             self.discover_external_directory_plugins_with_failures(&discovery.plugins)?;
         discovery.extend(external);
 
-        let report = self.build_registry_report(discovery);
-        if !report.has_failures() {
-            self.store_cached_registry(report.registry().clone());
+        Ok(self.build_registry_report(discovery))
+    }
+
+    fn bundled_source_root(&self) -> PathBuf {
+        self.config
+            .bundled_root
+            .clone()
+            .unwrap_or_else(Self::bundled_root)
+    }
+
+    fn discover_bundled_plugins_read_only(
+        &self,
+    ) -> Result<(PluginDiscovery, BTreeSet<String>), PluginError> {
+        let mut discovery = PluginDiscovery::default();
+        let mut bundled_ids = BTreeSet::new();
+        for source_root in discover_plugin_dirs(&self.bundled_source_root())? {
+            let source = source_root.display().to_string();
+            let plugin = load_plugin_definition(
+                &source_root,
+                PluginKind::Bundled,
+                source,
+                BUNDLED_MARKETPLACE,
+            )?
+            .with_install_record();
+            bundled_ids.insert(plugin.metadata().id.clone());
+            discovery.push_plugin(plugin);
         }
-        Ok(report)
+        Ok((discovery, bundled_ids))
     }
 
     pub fn list_plugins(&self) -> Result<Vec<PluginSummary>, PluginError> {
@@ -339,11 +398,19 @@ impl PluginManager {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
     fn discover_installed_plugins_with_failures(&self) -> Result<PluginDiscovery, PluginError> {
+        self.discover_installed_plugins_with_mode(DiscoveryMode::SyncAndLease, &BTreeSet::new())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn discover_installed_plugins_with_mode(
+        &self,
+        mode: DiscoveryMode,
+        preloaded_bundled_ids: &BTreeSet<String>,
+    ) -> Result<PluginDiscovery, PluginError> {
         let mut registry = self.load_registry()?;
         let mut discovery = PluginDiscovery::default();
-        let mut seen_ids = BTreeSet::<String>::new();
+        let mut seen_ids = preloaded_bundled_ids.clone();
         let mut seen_paths = BTreeSet::<PathBuf>::new();
         let mut stale_registry_ids = Vec::new();
 
@@ -355,13 +422,17 @@ impl PluginManager {
                 .values()
                 .find(|record| record.install_path == install_path);
             let kind = matched_record.map_or(PluginKind::External, |record| record.kind);
+            if mode == DiscoveryMode::ReadOnly && kind == PluginKind::Bundled {
+                seen_paths.insert(install_path);
+                continue;
+            }
             let source = matched_record.map_or_else(
                 || install_path.display().to_string(),
                 |record| describe_install_source(&record.source),
             );
             // Records and seen paths speak of the logical path; the tree read
             // is whatever it points at.
-            let tree = published::hold_installed_tree(&install_path, kind == PluginKind::Bundled);
+            let tree = resolve_installed_tree(mode, &install_path, kind == PluginKind::Bundled);
             if tree == install_path && retired.contains(&install_path) {
                 // A bundled plugin that left the bundle while a reader still
                 // held it: it waits for removal and is never loaded again.
@@ -399,28 +470,30 @@ impl PluginManager {
                     }
                 }
                 Err(error) => {
+                    if let Some(record) = matched_record {
+                        seen_ids.insert(record.id.clone());
+                    }
                     seen_paths.insert(install_path);
                     discovery.push_failure(PluginLoadFailure::new(tree, kind, source, error));
                 }
             }
         }
 
-        self.discover_secondary_installed_plugins(
-            &mut discovery,
-            &mut seen_ids,
-            &mut seen_paths,
-        )?;
-
         for record in registry.plugins.values() {
-            if seen_paths.contains(&record.install_path) {
+            if seen_paths.contains(&record.install_path)
+                || (mode == DiscoveryMode::ReadOnly && record.kind == PluginKind::Bundled)
+            {
                 continue;
             }
-            let tree = published::hold_installed_tree(
+            let tree = resolve_installed_tree(
+                mode,
                 &record.install_path,
                 record.kind == PluginKind::Bundled,
             );
             if !tree.exists() || plugin_manifest_path(&tree).is_err() {
-                stale_registry_ids.push(record.id.clone());
+                if mode == DiscoveryMode::SyncAndLease {
+                    stale_registry_ids.push(record.id.clone());
+                }
                 continue;
             }
             let source = describe_install_source(&record.source);
@@ -443,17 +516,25 @@ impl PluginManager {
                     }
                 }
                 Err(error) => {
+                    seen_ids.insert(record.id.clone());
                     discovery.push_failure(PluginLoadFailure::new(tree, record.kind, source, error));
                 }
             }
         }
 
-        if !stale_registry_ids.is_empty() {
+        if mode == DiscoveryMode::SyncAndLease && !stale_registry_ids.is_empty() {
             for plugin_id in stale_registry_ids {
                 registry.plugins.remove(&plugin_id);
             }
             self.store_registry(&registry)?;
         }
+
+        self.discover_secondary_installed_plugins(
+            mode,
+            &mut discovery,
+            &mut seen_ids,
+            &mut seen_paths,
+        )?;
 
         Ok(discovery)
     }
@@ -461,6 +542,7 @@ impl PluginManager {
     #[allow(clippy::too_many_lines)]
     fn discover_secondary_installed_plugins(
         &self,
+        mode: DiscoveryMode,
         discovery: &mut PluginDiscovery,
         seen_ids: &mut BTreeSet<String>,
         seen_paths: &mut BTreeSet<PathBuf>,
@@ -485,7 +567,7 @@ impl PluginManager {
                     |record| describe_install_source(&record.source),
                 );
                 let tree =
-                    published::hold_installed_tree(&install_path, kind == PluginKind::Bundled);
+                    resolve_installed_tree(mode, &install_path, kind == PluginKind::Bundled);
                 if tree == install_path && retired.contains(&install_path) {
                     seen_paths.insert(install_path);
                     continue;
@@ -527,7 +609,8 @@ impl PluginManager {
                 if seen_paths.contains(&record.install_path) {
                     continue;
                 }
-                let tree = published::hold_installed_tree(
+                let tree = resolve_installed_tree(
+                    mode,
                     &record.install_path,
                     record.kind == PluginKind::Bundled,
                 );
@@ -645,11 +728,7 @@ impl PluginManager {
     /// time publishes nothing, logs that, and the trees already published are
     /// read as they are.
     fn sync_bundled_plugins_within(&self, wait: Duration) -> Result<BundledSync, PluginError> {
-        let bundled_root = self
-            .config
-            .bundled_root
-            .clone()
-            .unwrap_or_else(Self::bundled_root);
+        let bundled_root = self.bundled_source_root();
         let install_root = self.install_root();
         prune_stale_staging(&install_root);
         let mut bundled = Vec::new();
@@ -907,6 +986,13 @@ impl BundledSource {
                     || record.description != self.manifest.description
                     || record.install_path != self.install_path
             })
+    }
+}
+
+fn resolve_installed_tree(mode: DiscoveryMode, install_path: &Path, lease_legacy: bool) -> PathBuf {
+    match mode {
+        DiscoveryMode::SyncAndLease => published::hold_installed_tree(install_path, lease_legacy),
+        DiscoveryMode::ReadOnly => published::installed_tree(install_path),
     }
 }
 

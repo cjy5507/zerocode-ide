@@ -153,8 +153,8 @@ pub const BINDINGS: &[BindingSpec] = &[
         ..BindingSpec::new(QueueMessage, KEY_QUEUE, strings::SHORTCUT_QUEUE, Session, &[Chord::new(KeyCode::Tab, NONE).allow(ANY.difference(SHIFT))])
     },
     BindingSpec::new(CyclePermissions, KEY_PERMISSIONS, strings::SHORTCUT_PERMISSIONS, Session, &[
-        Chord::new(KeyCode::BackTab, NONE).allow(ANY),
-        Chord::new(KeyCode::Tab, SHIFT).allow(ANY),
+        Chord::new(KeyCode::BackTab, NONE).allow(SHIFT),
+        Chord::new(KeyCode::Tab, SHIFT),
     ]),
     BindingSpec::new(OpenAgents, KEY_AGENTS, strings::SHORTCUT_AGENTS, Session, &[
         Chord::new(Char('a'), ALT).allow(ANY.difference(CTRL)).ignore_ascii_case(),
@@ -184,6 +184,7 @@ pub fn match_shortcut(key: &KeyEvent, running: bool, empty_composer: bool) -> Op
         return None;
     }
     BINDINGS.iter()
+        .filter(|binding| binding.action != CyclePermissions || key.kind == KeyEventKind::Press)
         .find(|binding| binding.available(running) && binding.chords.iter().any(|chord| chord.matches(key, empty_composer)))
         .map(|binding| binding.action)
 }
@@ -191,6 +192,23 @@ pub fn match_shortcut(key: &KeyEvent, running: bool, empty_composer: bool) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_cycle_requires_exactly_one_shift_tab_press() {
+        for running in [false, true] {
+            for (code, modifiers) in [(KeyCode::Tab, SHIFT), (KeyCode::BackTab, SHIFT), (KeyCode::BackTab, NONE)] {
+                assert_eq!(match_shortcut(&KeyEvent::new(code, modifiers), running, true), Some(CyclePermissions));
+                for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                    let key = KeyEvent::new_with_kind(code, modifiers, kind);
+                    assert_eq!(match_shortcut(&key, running, true), None, "{key:?}");
+                }
+                for extra in [ALT, CTRL, KeyModifiers::SUPER] {
+                    let key = KeyEvent::new(code, modifiers | extra);
+                    assert_eq!(match_shortcut(&key, running, true), None, "{key:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn bindings_do_not_overlap_in_either_context() {
