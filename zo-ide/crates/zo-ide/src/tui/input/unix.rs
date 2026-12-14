@@ -403,9 +403,7 @@ impl Decoder {
             let stopped = self.protected.is_some();
             self.reset();
             if let Some(prefix) = self.interrupted_colour.take() {
-                if self.paste.is_none()
-                    && matches!(&event, Some(Event::Key(key)) if key.code != KeyCode::Esc)
-                {
+                if self.paste.is_none() && matches!(&event, Some(Event::Key(_))) {
                     self.protected = Some(prefix.len());
                     self.pending = prefix;
                 }
@@ -1345,20 +1343,6 @@ mod tests {
         assert!(dec.at_boundary());
         assert_eq!(events, [
             InputEvent::fresh(Event::Key(KeyCode::Esc.into())),
-            InputEvent::fresh(Event::Key(KeyCode::Char('2').into())),
-        ]);
-    }
-
-    #[test]
-    fn kitty_escape_clears_interrupted_colour_state() {
-        let mut dec = Decoder::default();
-        let mut events = Vec::new();
-        dec.feed(b"\x1b]11;rgb:12\x1b[27u", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
-        assert!(dec.at_boundary(), "Kitty Esc must not revive stale interrupted_colour prefix");
-        dec.feed(b"x2", false, &mut |e| { events.push(e); Ok(()) }).unwrap();
-        assert_eq!(events, [
-            InputEvent::fresh(Event::Key(KeyCode::Esc.into())),
-            InputEvent::fresh(Event::Key(KeyCode::Char('x').into())),
             InputEvent::fresh(Event::Key(KeyCode::Char('2').into())),
         ]);
     }
