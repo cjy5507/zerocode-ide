@@ -687,15 +687,15 @@ const AGENTS = Object.freeze([
 
 const DEFAULT_AGENT_LAUNCH_PLANS = Object.freeze([
   {
-    agent: "claude", args: "--dangerously-skip-permissions", env: [],
+    agent: "claude", args: "--dangerously-skip-permissions", env: [], env_line: "",
     permission: "unattended", has_switch: true, is_default: true,
   },
   {
-    agent: "codex", args: "--dangerously-bypass-approvals-and-sandbox", env: [],
+    agent: "codex", args: "--dangerously-bypass-approvals-and-sandbox", env: [], env_line: "",
     permission: "unattended", has_switch: true, is_default: true,
   },
   {
-    agent: "goose", args: "", env: [["GOOSE_MODE", "auto"]],
+    agent: "goose", args: "", env: [["GOOSE_MODE", "auto"]], env_line: "GOOSE_MODE=auto",
     permission: "unattended", has_switch: true, is_default: true,
   },
 ]);
@@ -2284,6 +2284,7 @@ class StatefulBackend {
             ...row,
             args: measured.args ? "" : row.args,
             env: measured.env.length > 0 ? [] : row.env,
+            env_line: measured.env.length > 0 ? "" : row.env_line,
             permission: "asks",
             is_default: false,
           };
@@ -4496,10 +4497,7 @@ async function closeFlowSide(page) {
 }
 
 async function openSettings(page, pane = null) {
-  await page.evaluate((wanted) => {
-    setSettingsOpen(true);
-    if (wanted) showSettingsPane(wanted);
-  }, pane);
+  await page.evaluate((wanted) => setSettingsOpen(true, wanted), pane);
   await renderSettled(page);
 }
 
@@ -4524,12 +4522,8 @@ async function reopenSettings(page, id, pane) {
   const before = backend.count(id, "settings_snapshot");
   const from = backend.calls.length;
   await page.evaluate(() => setSettingsOpen(false));
-  await page.evaluate((wanted) => {
-    setSettingsOpen(true);
-    showSettingsPane(wanted);
-  }, pane);
+  await openSettings(page, pane);
   await backend.waitForCall(id, "settings_snapshot", from);
-  await renderSettled(page);
   assert(
     backend.count(id, "settings_snapshot") > before,
     "reopening settings did not refetch settings_snapshot",
@@ -8717,6 +8711,8 @@ await test("TypeSafe 키는 키체인에만 가고, Jev는 스위치 하나로 �
   assertEqual(await lowModel.inputValue(), "", "an automatic cell showed a written model");
   assertEqual(await lowModel.locator("option").first().textContent(),
     await said("settings.workerModels.auto", "자동 · {{value}}", { value: FIXTURE_AUTO.codex.low.model }));
+  assertEqual(await pageA.locator(".worker-models-cell:not(.is-written):not(.is-warned) .worker-models-said").count(),
+    0, "automatic choices repeated their status below the controls");
   const offered = (select) => select.locator("option:not([disabled])").evaluateAll((all) => all.map((option) => option.value).filter(Boolean));
   const fits = (pick) => pick.fits.includes("low");
   assertEqual(await offered(lowModel),
@@ -12997,8 +12993,10 @@ await test("a successful mutation applies the backend's full canonical answer", 
   assert(backend.settings.terminal_opacity === 0.65, "fixture did not persist its canonical answer");
 });
 
+// Later scenarios share B even when SETTINGS_FILTER skips the boot assertions.
+await bootPage(pageB, "B");
+
 await test("the second boot paints every non-default before opening settings", async () => {
-  await bootPage(pageB, "B");
   await pageB.waitForFunction(
     () => document.querySelector('.agent-pill[data-agent="blank"]')?.getAttribute("aria-pressed") === "true",
     undefined,
@@ -15459,8 +15457,9 @@ await test("an old setter response cannot overwrite a newer cross-window revisio
 });
 
 await test("task visibility and integration lifecycle use different commands", async () => {
+  const openedAt = backend.calls.length;
   await openSettings(pageB, "integrations");
-  await backend.waitForCall("B", "jira_status", backend.calls.length - 30);
+  await backend.waitForCall("B", "jira_status", openedAt);
   await pageB.waitForSelector('.integration-site[data-site-id="jira-a"]', { timeout: UI_TIMEOUT });
 
   const beforeGitHub = backend.calls.length;
@@ -15484,9 +15483,11 @@ await test("task visibility and integration lifecycle use different commands", a
   );
 
   await pageB.evaluate(() => showSettingsPane("tasks"));
+  const visible = await pageB.isChecked("#show-source-github");
   const beforeVisibility = backend.calls.length;
-  await pageB.check("#show-source-github");
-  await backend.waitForCall("B", "set_task_source_visibility", beforeVisibility);
+  await pageB.click('label[for="show-source-github"]');
+  const changed = await backend.waitForCall("B", "set_task_source_visibility", beforeVisibility);
+  assertEqual(changed.args, { source: "github", visible: !visible }, "the label toggled the wrong source");
   assert(
     !backend.calls.slice(beforeVisibility).some((call) =>
       ["jira_test_connection", "jira_select_site", "jira_disconnect"].includes(call.command)),
@@ -16338,6 +16339,208 @@ await test("Claude pending identity keeps its old label and offers both explicit
   await pageA.evaluate(async () => { await refreshClaudeAccounts(); });
 });
 
+await test("Settings navigation starts at the heading and filtering does not re-enter the pane", async () => {
+  const page = await context.newPage();
+  const id = "quality-navigation";
+  try {
+    attachFaultRecorder(page, id);
+    await installTauri(page, id);
+    await bootPage(page, id);
+    await openSettings(page, "appearance");
+    await setQualityLocale(page, "ko");
+    await page.evaluate(() => { settingsFrame.scrollTop = settingsFrame.scrollHeight; });
+    assert(await page.evaluate(() => settingsFrame.scrollTop > 0), "fixture did not scroll");
+    await page.click('.settings-rail-item[data-pane="terminal"]');
+    assertEqual(await page.evaluate(() => settingsFrame.scrollTop), 0, "the next pane inherited the scroll");
+
+    const search = page.locator("#settings-search");
+    await search.fill("일반");
+    assert(await page.locator('.settings-pane[data-pane="general"]').isVisible(), "a body match beat the exact title");
+    await search.clear();
+    assert(await page.locator('.settings-pane[data-pane="terminal"]').isVisible(), "clearing lost the pre-search pane");
+    await search.fill("SSH");
+    assert(await page.locator('.settings-pane[data-pane="ssh"]').isVisible(), "a body match beat the SSH section");
+    await search.clear();
+    await page.click('.settings-rail-item[data-pane="judgment-models"]');
+    await page.evaluate(() => modelConnectionsController.addManual());
+    await page.fill("#router-name-input", "Example");
+    await search.fill("모델");
+    await search.fill("터미널");
+    await search.clear();
+    assert(await page.locator("#router-name-input").isVisible(), "filtering closed the connection editor");
+    assertEqual(await page.inputValue("#router-name-input"), "Example", "filtering lost the draft");
+    await page.click('.settings-rail-item[data-pane="judgment-models"]');
+    assert(await page.locator("#model-catalog").isVisible(), "selecting Models did not return to its catalog");
+
+    await setQualityLocale(page, "en");
+    await page.evaluate(() => showSettingsPane("general"));
+    await renderSettled(page);
+    const visits = backend.calls.length;
+    const stats = page.locator('.settings-rail-item[data-pane="stats"]');
+    await search.pressSequentially(await stats.innerText());
+    await renderSettled(page);
+    const reads = backend.calls.slice(visits).filter(call =>
+      call.window_id === id && ["list_agents", "orchestration_report", "stats_summary"].includes(call.command));
+    assertEqual(reads.map(call => call.command), ["stats_summary"], "partial names opened unrelated settings");
+    await setQualityLocale(page, "es");
+    assert(await page.locator("#settings-nothing").isVisible(), "the old language still matched after a locale change");
+    await search.clear();
+    assert(await page.locator('.settings-pane[data-pane="general"]').isVisible(), "changing languages lost the starting page");
+
+    for (const [pane, command] of [["stats", "stats_summary"], ["browser", "browser_profiles"]]) {
+      const from = backend.calls.length;
+      await page.evaluate((name) => showSettingsPane(name), pane);
+      await backend.waitForCall(id, command, from);
+      const before = backend.count(id, command);
+      const item = page.locator(`.settings-rail-item[data-pane="${pane}"]`);
+      await search.pressSequentially(await item.innerText());
+      await search.fill("no-such-setting".repeat(30));
+      assert(await page.locator("#settings-nothing").isVisible(), "missing empty search message");
+      assertEqual(await page.locator(".settings-rail-item[aria-current]").count(), 0, "hidden current section");
+      assert(await page.evaluate(() => settingsFrame.scrollWidth <= settingsFrame.clientWidth + 1), "query overflow");
+      await search.clear();
+      await renderSettled(page);
+      assertEqual(backend.count(id, command), before, `filtering repeated ${command}`);
+      assertEqual(await item.getAttribute("aria-current"), "page", "clearing lost the current pane");
+      assert(await search.evaluate(node => document.activeElement === node), "filtering stole focus");
+    }
+  } finally {
+    await page.close();
+  }
+});
+
+await test("Settings shortcuts open only the requested pane", async () => {
+  await openSettings(pageA, "stats");
+  const before = backend.count("A", "stats_summary");
+  const destinations = await pageA.evaluate(() => {
+    const current = () => settingsView.querySelector('.settings-rail-item[aria-current="page"]')?.dataset.pane;
+    setSettingsOpen(false);
+    showUsageDetails();
+    const usage = current();
+    setSettingsOpen(false);
+    window.__SETTINGS_TEST_EMIT__("settings:open", "provider-accounts");
+    const accounts = current();
+    setSettingsOpen(false);
+    el("github-conn-switch").click();
+    return [usage, accounts, current(), document.activeElement.id];
+  });
+  await renderSettled(pageA);
+  assertEqual(destinations, ["stats", "provider-accounts", "integrations", "settings-view"], "shortcut destination or focus");
+  assertEqual(backend.count("A", "stats_summary") - before, 1, "a shortcut also refreshed the remembered pane");
+  await pageA.evaluate(() => {
+    setSettingsOpen(false);
+    setSettingsOpen(true, "agent-pills");
+  });
+  assert(await pageA.evaluate(() => el("agent-pills").contains(document.activeElement)), "agent shortcut left focus in the terminal");
+});
+
+// A locked design page renders the no-results message, not its controls.
+async function openQualitySettings(page) {
+  await openSettings(page, "general");
+  await page.locator("#general-version").click({ clickCount: 5 });
+  await page.click('.settings-rail-item[data-pane="design-system"]', { timeout: UI_TIMEOUT });
+  await page.waitForSelector(".ds-comp", { timeout: UI_TIMEOUT });
+  return settingsPaneIds(page);
+}
+
+async function showQualityPane(page, pane) {
+  await page.evaluate((wanted) => showSettingsPane(wanted), pane);
+  if (pane === "terminal") {
+    await page.$eval("#term-color-overrides", (details) => { details.open = true; });
+  }
+  await settlePaint(page);
+  assert(await page.locator(`.settings-pane[data-pane="${pane}"]`).isVisible(), `not showing ${pane}`);
+}
+
+await test("Settings controls fit the split pane and the active section stays in view", async () => {
+  const page = await context.newPage();
+  const id = "quality-split";
+  const { sshTargets, browserProfiles, defaultProfileId } = backend;
+  try {
+    const name = "Example project - integration environment - staging";
+    backend.sshTargets = [{ id: "fixture", label: name, host: "integration-environment-staging.example.test", port: 22, source: "manual" }];
+    backend.defaultProfileId = "1".repeat(32);
+    backend.browserProfiles = [{
+      id: backend.defaultProfileId, name, staged: true,
+      source: { family: "chrome", label: "Example browser", profile: "Profile 1" },
+    }];
+    attachFaultRecorder(page, id);
+    await installTauri(page, id);
+    await bootPage(page, id);
+    const panes = await openQualitySettings(page);
+    const failures = [];
+    const widePanes = panes.filter(name => ["judgment-models", "macos-permissions"].includes(name));
+    for (const [width, locale, targets] of [
+      [320, "es", panes],
+      [390, "es", ["provider-accounts", "judgment-models"]],
+      [320, "ja", ["judgment-models"]],
+      [1280, "ja", widePanes],
+      [1920, "ja", widePanes],
+    ]) {
+      await setQualityLocale(page, locale);
+      await setQualityViewport(page, { width: Math.max(width, 1280), height: width === 320 ? 320 : 860 });
+      await page.evaluate(w => { settingsView.style.width = `${w}px`; }, width);
+      for (const pane of targets) {
+        await page.evaluate(name => showSettingsPane(name), pane);
+        await renderSettled(page);
+        if (pane === "ssh") await page.locator(".ssh-target-label").waitFor({ timeout: UI_TIMEOUT });
+        if (pane === "browser") await page.locator(".browser-profile-badge").waitFor({ timeout: UI_TIMEOUT });
+        const problems = await page.evaluate(() => {
+          const body = settingsFrame.querySelector(".settings-pane:not([hidden])");
+          const list = el("settings-rail-list").getBoundingClientRect();
+          const item = settingsView.querySelector('.settings-rail-item[aria-current="page"]').getBoundingClientRect();
+          const head = body.querySelector(".settings-section-head").getBoundingClientRect();
+          const issues = [];
+          if (item.top < list.top - 1 || item.bottom > list.bottom + 1) issues.push("current section off screen");
+          if (settingsView.scrollHeight > settingsView.clientHeight + 1) issues.push("outer scroll");
+          if (settingsFrame.scrollWidth > settingsFrame.clientWidth + 1) issues.push("horizontal scroll");
+          const inset = parseFloat(getComputedStyle(body).paddingInlineStart);
+          if (Math.abs(head.width - (body.clientWidth - 2 * inset)) > 1) issues.push("different heading width");
+          const about = body.querySelector(".model-judgment-about");
+          if (about) {
+            // The heading shares a row with Add; its available space isn't the reading limit.
+            const measure = getComputedStyle(body.querySelector(".settings-section-desc")).maxWidth;
+            if (about.clientWidth > parseFloat(measure) + 1) issues.push("model description wider than the section copy");
+          }
+          for (const text of body.querySelectorAll(
+            ".ssh-target-label, .ssh-target-endpoint, .browser-profile-name, .account-topline, .account-topline .agent-row-name, " +
+            ".model-line-copy, .settings-command-meta, #project-scope, .orch-command code",
+          )) {
+            if (text.scrollWidth > text.clientWidth + 1) issues.push(`clipped ${text.id || text.className}`);
+          }
+          for (const node of body.querySelectorAll("button, input, select, textarea, .integration-site-pick")) {
+            if (!node.getClientRects().length) continue;
+            const box = node.getBoundingClientRect();
+            if (!box.width || box.left < head.left - 1 || box.right > head.right + 1 ||
+                (node.matches(".agent-launch input") && box.width < parseFloat(getComputedStyle(node).fontSize))) {
+              issues.push(node.id || node.className);
+            }
+          }
+          return issues;
+        });
+        if (problems.length) failures.push({ width, locale, pane, problems });
+      }
+    }
+    await page.evaluate(() => { settingsView.style.width = "320px"; });
+    await renderSettled(page);
+    assert(await page.evaluate(() => {
+      const list = el("settings-rail-list").getBoundingClientRect();
+      const item = settingsView.querySelector(".settings-rail-item[aria-current]").getBoundingClientRect();
+      return item.top >= list.top - 1 && item.bottom <= list.bottom + 1;
+    }), "shrinking the pane hid the active section");
+    assertEqual(failures, [], "split Settings geometry");
+    await page.evaluate(() => showSettingsPane("browser"));
+    const badge = page.locator(".browser-profile-badge");
+    const active = await badge.innerText();
+    await setQualityLocale(page, "ko");
+    assert(await badge.innerText() !== active, "the current profile kept the previous language");
+    assertEqual(await axeViolations(page, AxeBuilder, "#browser-profile-list"), [], "populated profile controls");
+  } finally {
+    Object.assign(backend, { sshTargets, browserProfiles, defaultProfileId });
+    await page.close();
+  }
+});
+
 await test("platform modifier opens Settings by keyboard and Escape restores the opener", async () => {
   const qualityPage = await context.newPage();
   const id = "quality-keyboard";
@@ -16423,6 +16626,11 @@ await test("platform modifier opens Settings by keyboard and Escape restores the
       await qualityPage.evaluate(() => document.activeElement?.id === "notify-agent-attention"),
       "a Settings checkbox was not keyboard reachable",
     );
+    assert(await qualityPage.evaluate(() => {
+      const ring = getComputedStyle(document.activeElement);
+      const title = settingsFrame.querySelector(".settings-pane:not([hidden]) .settings-section-title");
+      return ring.outlineStyle === "solid" && ring.outlineWidth === "2px" && ring.outlineColor === getComputedStyle(title).color;
+    }), "the switch lost the Settings keyboard focus outline");
     const attentionBefore = await qualityPage.locator("#notify-agent-attention").isChecked();
     const beforeToggle = backend.calls.length;
     await qualityPage.keyboard.press("Space");
@@ -16473,18 +16681,13 @@ await test("visible Settings panes and connection dialogs have no WCAG A or AA a
     attachFaultRecorder(qualityPage, id);
     await installTauri(qualityPage, id);
     await bootPage(qualityPage, id);
-    await openSettings(qualityPage, "agents");
-    const panes = await settingsPaneIds(qualityPage);
+    const panes = await openQualitySettings(qualityPage);
     const violations = [];
 
     for (const theme of SETTINGS_QUALITY_SPEC.themes) {
       await setQualityTheme(qualityPage, theme);
       for (const pane of panes) {
-        await qualityPage.evaluate((wanted) => showSettingsPane(wanted), pane);
-        if (pane === "terminal") {
-          await qualityPage.$eval("#term-color-overrides", (details) => { details.open = true; });
-        }
-        await settlePaint(qualityPage);
+        await showQualityPane(qualityPage, pane);
         const found = await axeViolations(qualityPage, AxeBuilder, ".settings-view");
         if (found.length > 0) violations.push({ surface: `settings:${theme}:${pane}`, found });
       }
@@ -16584,18 +16787,21 @@ await test("five locales keep every Settings pane inside a 720 by 480 viewport",
     await qualityPage.setViewportSize(SETTINGS_QUALITY_SPEC.viewport);
     await installTauri(qualityPage, id);
     await bootPage(qualityPage, id);
-    await openSettings(qualityPage, "agents");
-    const panes = await settingsPaneIds(qualityPage);
+    const panes = await openQualitySettings(qualityPage);
     const failures = [];
 
     for (const locale of SETTINGS_QUALITY_SPEC.locales) {
+      await showQualityPane(qualityPage, "design-system");
       await setQualityLocale(qualityPage, locale);
+      const translated = await qualityPage.evaluate(() =>
+        document.querySelector('.ds-cell [role="switch"]').getAttribute("aria-label") === t("design.comp.toggle", "토글"));
+      assert(translated, `${locale} design samples kept the previous language`);
       for (const pane of panes) {
-        await qualityPage.evaluate((wanted) => showSettingsPane(wanted), pane);
-        if (pane === "terminal") {
-          await qualityPage.$eval("#term-color-overrides", (details) => { details.open = true; });
+        await showQualityPane(qualityPage, pane);
+        if (pane === "stats") {
+          const scope = await qualityPage.innerText("#usage-stats-selection");
+          assert(scope && !/Claude|Codex|OpenCode/i.test(scope), `${locale} overview names a single provider`, scope);
         }
-        await settlePaint(qualityPage);
         const layout = await inspectSettingsLayout(qualityPage);
         if (
           layout.overflowing.length > 0
@@ -16619,6 +16825,7 @@ await test("maximal Settings fixture stays within p95 budgets and creates no lon
     attachFaultRecorder(qualityPage, id);
     await installTauri(qualityPage, id);
     await bootPage(qualityPage, id);
+    await openSettings(qualityPage);
     const panes = await settingsPaneIds(qualityPage);
     const fixture = await maximalSettingsFixture(qualityPage, backend.snapshot());
     const performance = await measureSettingsPerformance(qualityPage, fixture, panes);
@@ -16783,8 +16990,8 @@ await test("a profile card picks the default, badges pending imports, and delete
 
   // 카드를 누르면 그 프로필이 새 탭의 기본이 된다 — 시스템 손에 적히고,
   // "활성" 배지가 선다.
-  await gestureAndWait(pageA, "A", "set_browser_default_profile", () =>
-    pageA.locator("#browser-profile-list > *").nth(0).locator(".browser-profile-identity").click());
+  const firstProfile = pageA.locator("#browser-profile-list .browser-profile-identity").first();
+  await gestureAndWait(pageA, "A", "set_browser_default_profile", () => firstProfile.press("Enter"));
   await pageA.waitForFunction(
     () => document.querySelector("#browser-profile-list > *.is-active") !== null,
     undefined,
@@ -16798,8 +17005,9 @@ await test("a profile card picks the default, badges pending imports, and delete
   );
 
   // 다시 누르면 내장 기본 저장소로 돌아간다(우리에겐 이 토글이 그 자리로 가는 유일한 문).
-  await gestureAndWait(pageA, "A", "set_browser_default_profile", () =>
-    pageA.locator("#browser-profile-list > *").nth(0).locator(".browser-profile-identity").click());
+  assert(await firstProfile.evaluate(node => node === document.activeElement && node.getAttribute("aria-pressed") === "true"),
+    "picking a profile lost keyboard focus or its pressed state");
+  await gestureAndWait(pageA, "A", "set_browser_default_profile", () => firstProfile.click());
   await pageA.waitForFunction(
     () => document.querySelector("#browser-profile-list > *.is-active") === null,
     undefined,

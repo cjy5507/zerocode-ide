@@ -1823,15 +1823,12 @@ function paintUsageRoster(host) {
 function showUsageDetails(provider = null) {
   setUsageOpen(false);
   if (provider) settingsUsageProvider = provider;
-  setSettingsOpen(true);
-  showSettingsPane("stats");
-  paintStatsUsage();
+  setSettingsOpen(true, "stats");
 }
 
 function showProviderAccounts() {
   setUsageOpen(false);
-  setSettingsOpen(true);
-  showSettingsPane("provider-accounts");
+  setSettingsOpen(true, "provider-accounts");
 }
 
 /* 발 밑의 「방금 확인」은 이제 판 하나가 아니라 **판 전체**에 대한 말이므로 여러
@@ -1918,17 +1915,7 @@ function paintUsageProviderStrip(selected) {
 }
 
 function paintStatsUsage() {
-  const select = el("settings-usage-provider");
   const selected = usageProvider(settingsUsageProvider);
-  if (select.options.length !== USAGE_PROVIDERS.length) {
-    select.replaceChildren(...USAGE_PROVIDERS.map((provider) => {
-      const option = document.createElement("option");
-      option.value = provider.id;
-      option.textContent = provider.name;
-      return option;
-    }));
-  }
-  select.value = selected.id;
   paintUsageProviderStrip(selected);
   const { usage, fetching } = selected.read();
   paintUsageRows(el("settings-usage-body"), usage, fetching);
@@ -1940,7 +1927,7 @@ function paintStatsUsage() {
  *
  * A different question from the card above it. The plan-limit rows say how
  * much of a subscription window is spent; these say what the tokens actually
- * were, counted off the transcripts Claude Code writes to disk. The two are
+ * were, counted from each provider's local transcripts. The two are
  * never mixed: a percentage drawn under a token label is the one mistake in
  * this pane that a person cannot detect by looking.
  *
@@ -1952,7 +1939,7 @@ function paintStatsUsage() {
 
 const USAGE_STATS_SCOPES = [
   { value: "zerocode", label: () => t("stats.scopeOurs", "이 앱의 워크트리만") },
-  { value: "all", label: () => t("stats.scopeAll", "이 컴퓨터의 모든 Claude 사용량") },
+  { value: "all", label: () => t("stats.scopeAll", "이 컴퓨터의 모든 사용량") },
 ];
 
 const USAGE_STATS_RANGES = [
@@ -3806,10 +3793,6 @@ el("sb-usage-roster").addEventListener("click", () =>
  * 새로 고침이 이미 이 길이다(`sb-usage-refresh`). */
 el("usage-refresh").addEventListener("click", () => {
   for (const provider of usageRosterProviders()) void refreshProviderUsage(provider, true);
-});
-el("settings-usage-provider").addEventListener("change", (event) => {
-  settingsUsageProvider = event.target.value;
-  paintStatsUsage();
 });
 el("settings-usage-refresh").addEventListener("click", () =>
   refreshProviderUsage(usageProvider(settingsUsageProvider), true),

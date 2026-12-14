@@ -280,10 +280,7 @@ async function paintTabCreate() {
       glyph: "gear",
       label: t("review.agentSettings", "에이전트 설정…"),
       hint: "",
-      run: () => {
-        setSettingsOpen(true);
-        showSettingsPane("agents");
-      },
+      run: () => setSettingsOpen(true, "agents"),
     });
   }
   paint(true);

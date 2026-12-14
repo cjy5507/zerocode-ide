@@ -2143,10 +2143,7 @@ function wireBrowserHost(host) {
       },
       {
         label: t("browser.openSettings", "브라우저 설정…"),
-        run: () => {
-          setSettingsOpen(true);
-          showSettingsPane("browser");
-        },
+        run: () => setSettingsOpen(true, "browser"),
       },
     ];
     openSidebarMenu(box.left, box.bottom + 4, items, opener);
