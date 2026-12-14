@@ -1,13 +1,12 @@
 Three marks in this folder are drawn from LobeHub's icon set, lobe-icons
-(https://github.com/lobehub/lobe-icons, npm @lobehub/icons-static-svg 1.102.0
-and master):
+(https://github.com/lobehub/lobe-icons, npm @lobehub/icons-static-svg 1.102.0):
 - claude.svg from packages/static-svg/icons/claude-color.svg (Anthropic)
 - codex.svg from packages/static-svg/icons/codex.svg with the three-stop band
   of codex-color.svg (OpenAI)
 - antigravity.svg from packages/static-svg/icons/antigravity-color.svg
   (Google / Antigravity), simplified by removing its eleven feGaussianBlur
-  filter passes and replacing them with a single linearGradient over Google's
-  four brand hues (#4285F4, #34A853, #FBBC04, #EA4335).
+  filter passes and replacing them with pure SVG radial gradients over the
+  upstream hues (#3186FF, #00B95C, #FBBC04, #FC413D).
 
 The marks themselves are trademarks of Anthropic (Claude), OpenAI (Codex),
 and Google (Antigravity); they name those agents and nothing else.

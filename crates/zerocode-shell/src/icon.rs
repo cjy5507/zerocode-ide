@@ -9,11 +9,15 @@
 //! with a favicon and the only version guaranteed to be the vendor's current
 //! one.
 //!
-//! Carried marks are the exception, by the person's choice: Claude, Codex,
-//! and Antigravity travel with the window under `ui/marks/` (LobeHub's MIT
-//! drawings, licence beside them), along with ZeroCode's own `zo.svg`. The
-//! page draws those itself (`CARRIED_AGENT_MARKS`) and never asks this module
-//! for them.
+//! Carried marks are the exception, by the person's choice (Claude and Codex
+//! on 2026-11-05; Antigravity and ZO on 2026-12-14): Claude, Codex, and
+//! Antigravity travel with the window under `ui/marks/` (LobeHub's MIT
+//! drawings, licence beside them), along with ZeroCode's own `zo.svg`. Their
+//! sites' favicons are not the agents' own crisp marks — claude.ai answers
+//! with the old tile, every OpenAI host with the company knot rather than
+//! Codex's cloud, Antigravity's remote favicon blurs at 14-16px, and ZO has
+//! no external site — so the page draws those four itself
+//! (`CARRIED_AGENT_MARKS`) and never asks this module for them.
 //!
 //! The window used to fetch it directly and that is why every agent wore a
 //! letter tile: `https://www.google.com/s2/favicons?domain=…` answers **301 to
