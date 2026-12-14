@@ -710,11 +710,14 @@ pub(crate) fn list_channel_infos_for_registry(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Ok(mut file) = load_channels_meta_file_strict(config_root) else {
-        // A damaged file is not evidence the person invited every bot.
-        return vec![BotChannelInfo::of(
-            MAIN_CHANNEL.to_string(),
-            ChannelMeta::default(),
-        )];
+        // A damaged file is not evidence the person invited every bot,
+        // but rooms with transcript files on disk still stay visible.
+        let empty_meta = BTreeMap::new();
+        let empty_retired = BTreeSet::new();
+        return list_channels_locked(config_root, &empty_meta, &empty_retired)
+            .into_iter()
+            .map(|id| BotChannelInfo::of(id, ChannelMeta::default()))
+            .collect();
     };
     list_channels_locked(config_root, &file.channels, &file.retired_ids)
         .into_iter()
@@ -3092,5 +3095,47 @@ mod tests {
             || Err("channel_busy".into()),
         );
         assert_eq!(busy.unwrap_err(), "channel_busy");
+    }
+
+    #[test]
+    fn corrupt_channels_meta_keeps_all_rooms_with_transcripts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let mut registry = BotRegistry::default();
+        for id in ["bot-a", "bot-b"] {
+            registry.add_bot(sample_spec(id)).unwrap();
+        }
+        let alpha = create_room(
+            root,
+            TurnHand::Person,
+            "Alpha",
+            "",
+            &[],
+            &[],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        append_channel_message(
+            root,
+            &ChannelMessage {
+                seq: 1,
+                channel_id: alpha.id.clone(),
+                sender_id: "person".into(),
+                kind: ChannelMessageKind::Human,
+                text: "hello alpha".into(),
+                reply_to_seq: None,
+                created_at_ms: 1_700_000_000_000,
+                metrics: None,
+                attachments: None,
+            },
+        )
+        .unwrap();
+        fs::write(channels_meta_path(root), b"{not valid json").unwrap();
+
+        let infos = list_channel_infos_for_registry(root, &registry);
+        let ids: Vec<&str> = infos.iter().map(|info| info.id.as_str()).collect();
+        assert_eq!(ids, vec![MAIN_CHANNEL, alpha.id.as_str()]);
+        assert!(infos[0].member_bot_ids.is_empty());
+        assert!(infos[1].member_bot_ids.is_empty());
     }
 }
