@@ -2342,7 +2342,7 @@ fn maybe_spawn_stale_session_sweep(paths: &PromptCachePaths) {
     }
     let root = paths.root.clone();
     let current_session_dir = paths.session_dir.clone();
-    std::thread::spawn(move || {
+    let sweep = std::thread::spawn(move || {
         let outcome = sweep_stale_session_dirs(
             &root,
             &current_session_dir,
@@ -2369,6 +2369,11 @@ fn maybe_spawn_stale_session_sweep(paths: &PromptCachePaths) {
             }
         }
     });
+    // A unit test can remove its temporary cache root as soon as this returns.
+    // Only the shipped client should leave the marker write in the background.
+    if cfg!(test) {
+        sweep.join().expect("prompt cache sweep panicked");
+    }
 }
 
 /// Outcome of [`arm_sweep_marker`]: whether this process won the right to run
@@ -6254,25 +6259,14 @@ mod tests {
         assert!(!marker.exists());
         super::maybe_spawn_stale_session_sweep(&paths);
         assert!(marker.exists(), "an armed sweep must leave the daily marker");
-        // Wait for the detached sweep thread to write its attestation.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let attested = loop {
-            if let Some(outcome) = super::read_sweep_marker(&root) {
-                break outcome;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "sweep thread must attest its outcome in the marker"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
+        let attested = super::read_sweep_marker(&root)
+            .expect("the sweep must finish before a test can remove its cache root");
         assert_eq!(attested.removed, 0, "an empty store sweeps nothing");
         let first_bytes = std::fs::read(&marker).expect("marker bytes");
 
         // Fresh marker → the gate short-circuits: neither a new touch nor a
         // new attestation may change the marker bytes.
         super::maybe_spawn_stale_session_sweep(&paths);
-        std::thread::sleep(std::time::Duration::from_millis(50));
         let second_bytes = std::fs::read(&marker).expect("marker bytes");
         assert_eq!(
             first_bytes, second_bytes,

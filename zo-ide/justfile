@@ -49,13 +49,18 @@ e2e:
 test-twice:
     cargo test -p runtime --lib && cargo test -p runtime --lib
 
-# Offline harness loop: check the bytes, timers and rendered rows, then print
-# the shipped prompt budgets. Real session replay stays opt-in; compare release
-# timings separately with `just tui-bench --clis zo --zo-extra <binary>:before`.
+# Offline harness loop: check the wire, timers, rendered rows, model profiles
+# and recovery across real CLI restarts. Session replay stays opt-in; compare
+# release timings separately with `just tui-bench --clis zo --zo-extra <binary>:before`.
 [env("ZO_DISABLE_KEYCHAIN", "1")]
 harness-check:
-    cargo test --locked -q -p api -p runtime -p zo-ide --lib --no-fail-fast -- prompt_cache cache_policy:: idle_refresh restart context_compression:: convert_messages:: tui::cells:: tui::markdown:: tui::reveal:: tui::view::clip_tests:: active_cell
-    cargo test --locked -q -p api -p runtime -p zo-ide --test client_integration --test openai_compat_integration --test wire_prefix_stability_measure --test harness_budget --no-fail-fast -- --nocapture
+    cargo test --locked -q -p api -p runtime -p zo-ide --lib --no-fail-fast -- \
+        prompt_cache cache_policy:: idle_refresh restart context_compression:: convert_messages:: \
+        tui::cells:: tui::markdown:: tui::reveal:: tui::view::clip_tests:: active_cell
+    cargo test --locked -q -p api -p runtime -p zo-ide --no-fail-fast \
+        --test client_integration --test openai_compat_integration --test wire_prefix_stability_measure \
+        --test harness_budget --test harness_profile_sets --test harness_provenance \
+        --test portable_workflow_acceptance -- --nocapture
 
 # 판 벤치 — 같은 대화를 zo 와 설치된 다른 에이전트 CLI(claude·codex·gemini)에
 # 흘려 상태마다 CPU 시간·깨움·pty 바이트·키 입력 에코·메모리를 잰다

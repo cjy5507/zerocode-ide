@@ -120,11 +120,25 @@ class Echo(unittest.TestCase):
 
 
 class Screens(unittest.TestCase):
+    def test_codex_shows_the_model_in_the_header_or_below_the_composer(self) -> None:
+        ready = bench.codex_cli("codex").ready
+        self.assertRegex("model:   bench-model", ready)
+        self.assertRegex("› Ask Codex to do anything\n   \n  bench-model default · project", ready)
+        self.assertNotRegex("Could not load bench-model", ready)
+
     def test_elapsed_time_and_the_wave_do_not_make_two_screens_differ(self) -> None:
         a = ["• Working (3s • esc to interrupt)", "done in 12.5s"]
         b = ["• Working (4s • esc to interrupt)", "done in 13.1s"]
         self.assertEqual(bench.normalize_screen(a), bench.normalize_screen(b))
         self.assertNotEqual(bench.normalize_screen(a), bench.normalize_screen(["• Working", "other"]))
+
+    def test_the_turn_clock_is_variable_but_times_in_the_reply_are_not(self) -> None:
+        for label in ("✓ Worked for", "⏺ Ended in"):
+            a = [f"{label} 18s · done 09:59 · 2 steps"]
+            b = [f"{label} 19s · done 10:00 · 2 steps"]
+            self.assertEqual(bench.normalize_screen(a), bench.normalize_screen(b))
+            self.assertNotEqual(bench.normalize_screen(["done 09:59", *a]),
+                                bench.normalize_screen(["done 10:00", *b]))
 
     def test_the_runs_temporary_folder_does_not_make_two_screens_differ(self) -> None:
         a = ["directory: /private/var/folders/yv/…/before-1/project",
