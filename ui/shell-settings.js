@@ -4911,7 +4911,7 @@ function flowScheduleRow(job) {
 async function toggleFlowSchedule(job, toggle) {
   toggle.disabled = true;
   try {
-    automations = await invoke("enable_automation", { id: job.id, enabled: !job.enabled }, { hand: handNow() });
+    applyAutomations(await invoke("enable_automation", { id: job.id, enabled: !job.enabled }, { hand: handNow() }));
     await refreshFlows();
   } catch (error) {
     showFlowError(error);
@@ -12642,11 +12642,13 @@ async function turnOnSecondBrainIngest() {
   button.disabled = true;
   try {
     if (ingest.automationId) {
-      automations = await invoke("enable_automation", { id: ingest.automationId, enabled: true }, { hand });
+      const updated = await invoke("enable_automation", { id: ingest.automationId, enabled: true }, { hand });
+      applyAutomations(updated);
     } else {
       if (agentRows.length === 0) await refreshAgents();
       const automation = newAutomationDraft({ ...AUTO_TEMPLATES["raw-ingest"](), workspace: vault });
-      automations = await invoke("save_automation", { automation }, { hand });
+      const updated = await invoke("save_automation", { automation }, { hand });
+      applyAutomations(updated);
     }
     paintAutomations();
   } catch (error) {
@@ -12832,6 +12834,13 @@ let autoSort = null;
 let autoDetailTab = "overview";
 let autoRunsRequest = 0;
 let autoRefreshGeneration = 0;
+/* The read that is out now, and the one a window return started: a `focus`
+ * that follows that return's `visibilitychange` is the same return (the Bots
+ * screen pairs them the same way). A failed read is not an empty list. */
+let activeAutoRefresh = null;
+let shownAutoRefresh = null;
+let autoLoadFailed = false;
+let autoLoadErrorText = "";
 let autoViewMode = "list";
 let autoAllRuns = [];
 let autoPausedOpen = false;
@@ -12988,21 +12997,51 @@ for (const tab of document.querySelectorAll("[data-auto-page]")) {
   tab.addEventListener("click", () => setAutoPage(tab.dataset.autoPage));
 }
 
-async function refreshAutomations() {
+/* A job list the person's own action just returned: it outranks any read still out. */
+function applyAutomations(rows) {
+  ++autoRefreshGeneration;
+  activeAutoRefresh = null;
+  shownAutoRefresh = null;
+  autoLoading = false;
+  autoLoadFailed = false;
+  autoLoadErrorText = "";
+  automations = rows ?? [];
+}
+
+async function refreshAutomations({ fromVisibility = false } = {}) {
   const generation = ++autoRefreshGeneration;
+  const request = { generation, focusSuppressed: false };
+  activeAutoRefresh = request;
+  shownAutoRefresh = fromVisibility ? request : null;
   autoLoading = true;
   paintAutomations();
+  const live = () => generation === autoRefreshGeneration;
   try {
-    if (agentRows.length === 0) await refreshAgents();
-    const rows = (await invoke("list_automations")) ?? [];
-    if (generation !== autoRefreshGeneration) return;
+    if (agentRows.length === 0) await refreshAgents().catch(() => {});
+    const read = () => invoke("list_automations");
+    let rows;
+    try {
+      rows = (await read()) ?? [];
+    } catch (error) {
+      // Only a read the paired `focus` skipped is read again, once.
+      if (!(request.focusSuppressed && activeAutoRefresh === request && shownAutoRefresh === request
+        && !document.hidden && !autoView.hidden && live())) throw error;
+      rows = (await read()) ?? [];
+      if (!(live() && shownAutoRefresh === request && !document.hidden && !autoView.hidden)) throw error;
+    }
+    if (!live()) return;
     automations = rows;
+    autoLoadFailed = false;
+    autoLoadErrorText = "";
   } catch (error) {
-    if (generation !== autoRefreshGeneration) return;
+    if (!live()) return;
     showError(error);
-    automations = [];
+    autoLoadFailed = true;
+    autoLoadErrorText = String(error?.message || error || "");
   } finally {
-    if (generation === autoRefreshGeneration) autoLoading = false;
+    if (live()) autoLoading = false;
+    if (activeAutoRefresh === request) activeAutoRefresh = null;
+    if (shownAutoRefresh === request) shownAutoRefresh = null;
   }
   if (generation !== autoRefreshGeneration) return;
   if (autoSelectedId && !selectedAutomation()) autoSelectedId = null;
@@ -13184,11 +13223,32 @@ function paintAutoOwed() {
   strip.replaceChildren(...nodes);
 }
 
+function paintAutoLoadError(hidden) {
+  let box = document.getElementById("auto-load-error");
+  if (!box) {
+    if (hidden) return;
+    box = document.createElement("div");
+    box.id = "auto-load-error";
+    box.className = "auto-empty";
+    box.setAttribute("role", "alert");
+    const message = document.createElement("p");
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.addEventListener("click", () => void refreshAutomations());
+    box.append(message, retry);
+    el("auto-list-page").prepend(box);
+  }
+  box.querySelector("p").textContent = autoLoadErrorText;
+  box.querySelector("button").textContent = t("app.refresh", "새로고침");
+  box.hidden = hidden;
+}
+
 function paintAutomations() {
   const initialLoading = autoLoading && automations.length === 0;
   el("auto-loading").hidden = !initialLoading;
   el("auto-refresh").classList.toggle("is-loading", autoLoading);
-  el("auto-empty").hidden = initialLoading || automations.length > 0;
+  el("auto-empty").hidden = initialLoading || autoLoadFailed || automations.length > 0;
+  paintAutoLoadError(!autoLoadFailed || initialLoading || automations.length > 0);
   el("auto-catalog").hidden = initialLoading || automations.length === 0;
   paintAutoOwed();
 
@@ -13250,7 +13310,7 @@ function paintAutomations() {
         else autoJustToggledIds.delete(current.id);
         invoke("enable_automation", { id: current.id, enabled: !current.enabled }, { hand: handNow() })
           .then((updated) => {
-            automations = updated;
+            applyAutomations(updated);
             paintAutomations();
             paintAutomationDetail();
           })
@@ -14588,7 +14648,7 @@ async function saveAutomation(hand) {
     return;
   }
   try {
-    automations = await invoke("save_automation", { automation }, { hand });
+    applyAutomations(await invoke("save_automation", { automation }, { hand }));
   } catch (error) {
     // Shown on the form rather than as a window-wide error: what is wrong is
     // a field the person is looking at — the schedule it cannot read, or an
@@ -14914,7 +14974,7 @@ async function approveAutomationFlowAgain(row) {
   });
   if (confirmed !== true) return;
   try {
-    automations = await invoke("approve_automation_flow", { id: row.id, seen }, { hand: flowHand(started) });
+    applyAutomations(await invoke("approve_automation_flow", { id: row.id, seen }, { hand: flowHand(started) }));
     paintAutomations();
     paintAutomationDetail();
   } catch (error) {
@@ -14950,7 +15010,7 @@ el("auto-detail-toggle").addEventListener("click", async () => {
   const button = el("auto-detail-toggle");
   button.disabled = true;
   try {
-    automations = await invoke("enable_automation", { id: row.id, enabled: !row.enabled }, { hand: handNow() });
+    applyAutomations(await invoke("enable_automation", { id: row.id, enabled: !row.enabled }, { hand: handNow() }));
     paintAutomations();
     paintAutomationDetail();
   } catch (error) {
@@ -15030,11 +15090,18 @@ el("auto-cal-today")?.addEventListener("click", () => {
   autoCalSelectedDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
   paintAutomationCalendar();
 });
+window.addEventListener("blur", () => { shownAutoRefresh = null; });
 window.addEventListener("focus", () => {
-  if (!autoView.hidden) void refreshAutomations();
+  if (autoView.hidden) return;
+  if (activeAutoRefresh && activeAutoRefresh === shownAutoRefresh && !document.hidden) {
+    activeAutoRefresh.focusSuppressed = true;
+    return;
+  }
+  void refreshAutomations();
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && !autoView.hidden) void refreshAutomations();
+  if (document.hidden) shownAutoRefresh = null;
+  if (document.visibilityState === "visible" && !autoView.hidden) void refreshAutomations({ fromVisibility: true });
   if (!document.hidden) maybePollAntigravityLogin();
 });
 for (const button of document.querySelectorAll("[data-auto-filter]")) {
@@ -15057,7 +15124,7 @@ for (const button of document.querySelectorAll("[data-auto-sort]")) {
 }
 
 async function deleteAutomationAndHistory(automation, hand) {
-  automations = await invoke("delete_automation", { id: automation.id }, { hand });
+  applyAutomations(await invoke("delete_automation", { id: automation.id }, { hand }));
   if (autoSelectedId === automation.id) autoSelectedId = null;
   closeAutoForm();
   autoRuns = [];
