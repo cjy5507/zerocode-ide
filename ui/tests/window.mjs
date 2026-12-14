@@ -16355,6 +16355,183 @@ ok(
   JSON.stringify(autoEmpty),
 );
 
+/* Coming back to the Automations screen reads the list once, and a failed read
+ * is not the same as an empty list (W3, W5). The window's return fires
+ * `visibilitychange` and `focus` together; the first read stands for both
+ * (the Bots screen's pairing), a failed one is read again once, and a late
+ * read never writes over what the person just changed. */
+const autoReturn = await page.evaluate(async () => {
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  const row = (id, enabled) => ({
+    id, name: `점검 ${id}`, enabled, workspace: "/tmp/side", workspace_mode: "existing",
+    base_branch: null, agent: "codex", prompt: "무엇이 깨졌나", command: "", reuse_session: false,
+    schedule: { cadence: "weekdays", time: "09:00", day_of_week: 1, custom: "" },
+    precheck: "", precheck_timeout_seconds: 60, missed_run_grace_minutes: 60,
+    last_run_at: null, runs: 0, cron: "0 9 * * 1-5", next_run_at: null,
+  });
+  const shown = (id) => !el(id)?.hidden && Boolean(el(id));
+  const setHidden = (hidden) => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true, get: () => (hidden ? "hidden" : "visible"),
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  const comeBack = () => {
+    setHidden(true);
+    setHidden(false);
+    window.dispatchEvent(new Event("focus"));
+  };
+  const heldAnswers = {};
+  for (const name of ["list_automations", "list_agents", "delete_automation"]) {
+    heldAnswers[name] = window.__ANSWER__[name];
+  }
+  const heldAgents = agentRows;
+  let calls = 0;
+  let impl = () => [];
+  window.__ANSWER__.list_automations = () => { calls += 1; return impl(calls); };
+  const held = {};
+  const seen = {};
+  // A failed read says so through `showError`, which writes on the stage: kept off it here.
+  const realShowError = showError;
+  const toldErrors = [];
+  showError = (error) => { toldErrors.push(String(error)); };
+  try {
+    el("nav-automations").click();
+    await wait(200);
+
+    // 1. one read for the paired return; a plain blur then focus reads again.
+    calls = 0;
+    impl = () => new Promise((done) => { held.release = done; });
+    comeBack();
+    await wait(60);
+    seen.pairedWhileHeld = calls;
+    held.release([]);
+    await wait(80);
+    impl = () => [];
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    await wait(80);
+    seen.afterBlurFocus = calls;
+
+    // a blur between the return and the focus makes that focus a fresh read.
+    calls = 0;
+    impl = () => new Promise((done) => { held.release = done; });
+    setHidden(true);
+    setHidden(false);
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+    await wait(60);
+    seen.blurBetween = calls;
+    held.release([]);
+    await wait(60);
+    impl = () => [];
+
+    // 2. a failed first read of the pair is read once more.
+    calls = 0;
+    impl = (n) => (n === 1 ? Promise.reject(new Error("boom")) : [row("a1", true)]);
+    comeBack();
+    await wait(120);
+    seen.retryCalls = calls;
+    seen.retryCatalog = shown("auto-catalog") && !shown("auto-load-error");
+    // both reads failing stops at two and says so; the list shown is not wiped.
+    await refreshAutomations();
+    impl = () => [];
+    await refreshAutomations();
+    calls = 0;
+    impl = () => Promise.reject(new Error("still down"));
+    comeBack();
+    await wait(120);
+    seen.bothFailCalls = calls;
+    seen.bothFail = {
+      error: shown("auto-load-error"), empty: shown("auto-empty"),
+      text: el("auto-load-error")?.textContent.includes("still down") ?? false,
+    };
+
+    // 4. a failed read of an empty list is not "no automations"; Refresh reads again.
+    impl = () => [];
+    await refreshAutomations();
+    impl = () => Promise.reject(new Error("down"));
+    await refreshAutomations();
+    seen.emptyFail = {
+      empty: shown("auto-empty"), error: shown("auto-load-error"), catalog: shown("auto-catalog"),
+    };
+    impl = () => [];
+    el("auto-load-error")?.querySelector("button")?.click();
+    await wait(80);
+    seen.afterRetry = { empty: shown("auto-empty"), error: shown("auto-load-error") };
+
+    // 3. a failed read keeps the list that is on screen.
+    impl = () => [row("a1", true)];
+    await refreshAutomations();
+    impl = () => Promise.reject(new Error("down"));
+    await refreshAutomations();
+    seen.keptList = {
+      catalog: shown("auto-catalog"), empty: shown("auto-empty"), error: shown("auto-load-error"),
+      rows: automations.length,
+    };
+
+    // 5. a delete that lands while an older read is out is not written over.
+    impl = () => [row("a1", true)];
+    await refreshAutomations();
+    impl = () => new Promise((done) => { held.late = done; });
+    const older = refreshAutomations();
+    await wait(30);
+    window.__ANSWER__.delete_automation = () => [];
+    await deleteAutomationAndHistory(row("a1", true), undefined);
+    held.late([row("a1", true)]);
+    await older;
+    await wait(40);
+    seen.lateRead = { rows: automations.length, empty: shown("auto-empty") };
+
+    // 6. a failed agent list does not stop or mark the automations read.
+    impl = () => [row("a2", true)];
+    agentRows = [];
+    window.__ANSWER__.list_agents = () => Promise.reject(new Error("no agents"));
+    await refreshAutomations();
+    seen.agentsDown = { rows: automations.length, error: shown("auto-load-error") };
+    seen.told = toldErrors.length;
+  } finally {
+    delete document.hidden;
+    delete document.visibilityState;
+    for (const [name, answer] of Object.entries(heldAnswers)) {
+      if (answer === undefined) delete window.__ANSWER__[name];
+      else window.__ANSWER__[name] = answer;
+    }
+    agentRows = heldAgents;
+    showError = realShowError;
+    setAutoOpen(false);
+  }
+  return seen;
+});
+ok(
+  "a paired window return reads the automation list once and a blur then focus reads again",
+  autoReturn.pairedWhileHeld === 1 && autoReturn.afterBlurFocus === 2 &&
+    autoReturn.blurBetween === 2,
+  JSON.stringify(autoReturn),
+);
+ok(
+  "a failed first read of the pair is read once more and two failures say so",
+  autoReturn.retryCalls === 2 && autoReturn.retryCatalog && autoReturn.bothFailCalls === 2 &&
+    autoReturn.bothFail.error && !autoReturn.bothFail.empty && autoReturn.bothFail.text &&
+    autoReturn.told >= 3,
+  JSON.stringify(autoReturn),
+);
+ok(
+  "a failed automation read is not shown as no automations and Refresh clears it",
+  !autoReturn.emptyFail.empty && autoReturn.emptyFail.error && !autoReturn.emptyFail.catalog &&
+    autoReturn.afterRetry.empty && !autoReturn.afterRetry.error &&
+    autoReturn.keptList.catalog && !autoReturn.keptList.empty && !autoReturn.keptList.error &&
+    autoReturn.keptList.rows === 1,
+  JSON.stringify(autoReturn),
+);
+ok(
+  "a late automation read does not write over a delete and a failed agent list does not block it",
+  autoReturn.lateRead.rows === 0 && autoReturn.lateRead.empty &&
+    autoReturn.agentsDown.rows === 1 && !autoReturn.agentsDown.error,
+  JSON.stringify(autoReturn),
+);
+
 /* The populated scheduler route, driven through list → detail → editor. */
 await page.evaluate(() => {
   window.__ANSWER__.list_automations = () => [
