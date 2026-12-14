@@ -749,34 +749,23 @@ body {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 6px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--edge-rule);
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-border-small);
   background: var(--surface-well);
-  font-size: 11px;
+  font: var(--type-label-12);
+  overflow-wrap: break-word;
   transition:
-    border-color var(--motion-fast) var(--ease-standard),
-    opacity var(--motion-fast) var(--ease-standard);
-}
-
-.bots-routine-card.is-fatigued {
-  border-color: var(--signal-wait);
+    color var(--motion-fast) var(--ease-standard);
 }
 
 .bots-routine-card.is-disabled {
-  opacity: 0.68;
+  color: var(--ink-mist);
 }
 
 .bots-routine-badge {
-  display: inline-block;
-  align-self: flex-start;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10px;
-  background: var(--surface-raised);
-  color: var(--signal-wait);
-  border: 1px solid var(--signal-wait);
+  color: var(--signal-wait-ink);
 }
 
 .bots-routine-actions {
@@ -876,10 +865,12 @@ body {
 .bots-approvals {
   display: flex;
   flex-direction: column;
-  max-block-size: 40%;
+  /* Let the stage scroll in a short pane, not a sliver of a decision button. */
+  flex: none;
+  max-block-size: max(40%, 8lh);
   overflow-y: auto;
-  gap: 6px;
-  padding: 8px 16px;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
   background: var(--surface-deck);
   border-bottom: 1px solid var(--edge-rule);
 }
@@ -891,13 +882,14 @@ body {
 .bots-approval-card {
   display: flex;
   flex: none;
-  overflow-wrap: anywhere;
+  min-inline-size: 0;
+  overflow-wrap: break-word;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 8px 12px;
-  border-radius: 6px;
-  border: 1px solid var(--signal-you);
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-edge);
+  border: var(--rule-width) solid var(--signal-you);
   background: var(--signal-you-ground);
   color: var(--signal-you-ink);
   flex-wrap: wrap;
@@ -906,7 +898,17 @@ body {
 .bots-approval-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: var(--space-1);
+}
+
+.bots-approval-card > span {
+  min-inline-size: 0;
+}
+
+.bots-request-share {
+  display: block;
+  margin-block: var(--space-1);
+  font: var(--type-copy-13);
 }
 
 .bots-question-card {
@@ -999,7 +1001,7 @@ body {
   position: relative;
   flex: 1;
   /* Keep several lines of chat reachable even when approvals or the composer grow. */
-  min-block-size: 6lh;
+  min-block-size: 5lh;
 }
 
 .bots-transcript-viewport {
@@ -1860,6 +1862,21 @@ h3.bots-md-h {
   gap: 4px;
 }
 
+#memory-sections:not([hidden]) {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+#memory-source textarea,
+#memory-conflict pre {
+  width: 100%;
+  margin: var(--space-2) 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
 .bots-doc-label {
   display: flex;
   align-items: center;
@@ -1964,6 +1981,28 @@ h3.bots-md-h {
   gap: 14px;
 }
 
+#bot-options {
+  flex: none;
+  min-inline-size: 0;
+  container-type: inline-size;
+}
+
+#bot-options > :not(summary) {
+  margin-block-start: var(--space-3);
+}
+
+#bot-defaults {
+  display: block;
+  margin-block-start: var(--space-1);
+  color: var(--ink-chalk);
+  font: var(--type-copy-13);
+  overflow-wrap: break-word;
+}
+
+#bot-options[open] #bot-defaults {
+  display: none;
+}
+
 .bots-modal-section {
   display: flex;
   flex-direction: column;
@@ -2027,8 +2066,9 @@ h3.bots-md-h {
 .bots-picker-col {
   flex: 1;
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
+  min-inline-size: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
 }
 
 .bots-grid-2 {
@@ -2864,6 +2904,24 @@ h3.bots-md-h {
   color: var(--signal-ready-ink);
 }
 
+.bots-next-steps {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.bots-next-steps[open] {
+  flex-basis: 100%;
+}
+
+.bots-next-steps .bots-btn {
+  display: block;
+  max-inline-size: 100%;
+  text-align: start;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  font: var(--type-copy-13);
+}
+
 .bots-note-actions {
   display: flex;
   align-items: center;
@@ -3506,13 +3564,6 @@ h3.bots-md-h {
     visibility: visible;
     transform: translateX(0);
   }
-  .bots-grid-2,
-  .bots-picker-col {
-    grid-template-columns: 1fr;
-  }
-  .bots-autogen-row {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 @container (max-width: 40rem) {
@@ -3561,6 +3612,20 @@ h3.bots-md-h {
   }
   .bots-composer-actions {
     margin-inline-start: auto;
+  }
+}
+
+@container (max-width: 26rem) {
+  .bots-autogen-row,
+  .bots-picker-col,
+  .bots-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bots-approvals,
+  .bots-approval-card {
+    padding: var(--space-1) var(--space-2);
+    gap: var(--space-1);
   }
 }
 

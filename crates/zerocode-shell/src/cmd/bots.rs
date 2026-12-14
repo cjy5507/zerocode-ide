@@ -29,22 +29,24 @@ use zerocode_core::explain::{self, OneShotPrompt};
 use zerocode_core::provider_profile::{ProfileSummary, short_profile_id};
 use zeroize::Zeroizing;
 
+use crate::bots_attachments::MAX_COMPOSER_ATTACHMENTS;
 use crate::bots_runtime::{
     APPROVAL_CARD, ApprovalReply, BotApproval, BotQuestionOption, BotQuestionPrompt,
     BotsRelayContinueResponse, BotsRuntime, HumanQueueError, HumanRelayAdmission, PendingRelayHop,
-    PendingRelaySummary, QUESTION_CARD, QueuedHumanTurn, RelayGrant, RelayWindow,
-    RuntimeBudgetSnapshot, TurnAdmissionError, TurnCancel, WarmPoolKey, WarmSessionFingerprint,
-    binding_mode_summary, clamp_bounds_to_primary_monitor, delegation_hops, discussion_hops,
-    format_channel_history, opens_discussion, peer_hops_after_reply, room_members,
+    PendingRelaySummary, PersonMessage, QUESTION_CARD, QueuedHumanTurn, RelayGrant, RelayWindow,
+    RoutineSnapshot, RuntimeBudgetSnapshot, TurnAdmissionError, TurnCancel, WarmPoolKey,
+    WarmSessionFingerprint, binding_mode_summary, clamp_bounds_to_primary_monitor, delegation_hops,
+    discussion_hops, format_channel_history, room_members,
 };
 use crate::bots_store::{
-    BotChannelInfo, BotDocsPayload, ChannelPage, QueueLoadWarning, RewindChannelOutcome,
-    append_channel_message, bot_workspace_dir, clear_channel, count_channel_messages, create_room,
-    delete_channel, effective_channel_members, ensure_bot_docs, fork_channel, is_memory_seq_saved,
-    list_channel_infos, list_channel_infos_for_registry, load_registry, load_routines,
-    read_bot_docs, read_channel_messages_since_seq, read_channel_page, record_saved_memory_seq,
-    remove_bot_dir, rewind_channel, room_discussion, save_bot_docs, save_registry, save_routines,
-    undo_rewind_channel, update_channel_meta,
+    BotChannelInfo, BotDocsPayload, ChannelPage, MEMORY_HEADINGS, QueueLoadWarning,
+    RewindChannelOutcome, append_channel_message, bot_workspace_dir, clear_channel,
+    count_channel_messages, create_room, delete_channel, editable_memory,
+    effective_channel_members, ensure_bot_docs, find_channel_message_by_seq, fork_channel,
+    is_memory_seq_saved, list_channel_infos, list_channel_infos_for_registry, load_registry,
+    load_routines, main_channel_info, read_bot_docs, read_channel_messages_since_seq,
+    read_channel_page, record_saved_memory_seq, registry_bot_ids, remove_bot_dir, rewind_channel,
+    room_discussion, save_bot_docs, save_registry, undo_rewind_channel, update_channel_meta,
 };
 use crate::bots_zo_endpoint::{EndpointRunError, EndpointTurn};
 use crate::computer_use::self_surface::{Hand, PERSON_HAND};
@@ -233,10 +235,16 @@ pub(crate) struct BotsBootstrapPayload {
     pub(crate) queued_messages: Vec<QueuedHumanMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) queue_load_warning: Option<QueueLoadWarning>,
-    pub(crate) routines: Vec<RoutineRecord>,
+    #[serde(flatten)]
+    schedule: RoutineSnapshot,
+    min_routine_interval_ms: i64,
+    max_active_routines: usize,
+    max_room_members: usize,
     pub(crate) runtime_budget: RuntimeBudgetSnapshot,
     pub(crate) endpoint_key_present: HashMap<String, bool>,
     pub(crate) max_composer_attachments: usize,
+    pub(crate) max_memory_bytes: usize,
+    pub(crate) memory_headings: [&'static str; MEMORY_HEADINGS.len()],
     pub(crate) max_backup_accounts: usize,
     #[serde(default)]
     pub(crate) turn_channels: HashMap<String, String>,
@@ -1035,15 +1043,14 @@ pub(crate) fn reserved_bot_ids_from_store_or_empty(
     } else {
         snapshot
     };
-    let routines: Vec<_> = records.into_iter().map(|record| record.spec).collect();
-    reserved_bot_ids(registry, &routines)
+    reserved_bot_ids(registry, records.iter().map(|record| &record.spec))
 }
 
 fn collect_shared_context(state: &AppState, registry: &BotRegistry) -> BotsSharedContext {
     let reserved_bot_ids = reserved_bot_ids_from_store_or_empty(
         state.config_root(),
         registry,
-        state.bots().routines_snapshot(),
+        state.bots().routines_snapshot().routines,
     );
     let settings = load_settings_resilient(state.settings()).document;
     let accounts = collect_accounts(state.config_root(), state.local_data_root(), &settings);
@@ -1085,9 +1092,7 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let registry = load_registry(state.config_root())?;
-        if let Ok(disk_routines) = load_routines(state.config_root()) {
-            state.bots().hydrate_routines_if_empty(disk_routines);
-        }
+        state.bots().hydrate_routines(state.config_root());
         let queue_load = state.bots().hydrate_human_queue(state.config_root());
         let moods = state.bots().moods_snapshot(&registry.bots);
         let recent_page = read_channel_page(state.config_root(), DEFAULT_CHANNEL_ID, None, 60)?;
@@ -1121,10 +1126,15 @@ pub(crate) async fn bots_bootstrap(app: AppHandle) -> Result<BotsBootstrapPayloa
             pending_relays: state.bots().pending_relays_snapshot(),
             queued_messages: state.bots().queued_human_messages_snapshot(),
             queue_load_warning: queue_load.unwrap_or_else(Some),
-            routines: state.bots().routines_snapshot(),
+            schedule: state.bots().routines_snapshot(),
+            min_routine_interval_ms: zerocode_core::bots::MIN_INTERVAL_MS,
+            max_active_routines: zerocode_core::bots::MAX_ACTIVE_ROUTINES,
+            max_room_members: zerocode_core::bots::MAX_ROOM_MEMBERS,
             runtime_budget: state.bots().budget_snapshot(),
             endpoint_key_present,
             max_composer_attachments: MAX_COMPOSER_ATTACHMENTS,
+            max_memory_bytes: MAX_MEMORY_BYTES,
+            memory_headings: MEMORY_HEADINGS,
             max_backup_accounts: zerocode_core::bots::MAX_BOT_BACKUP_ACCOUNTS,
             turn_channels: state.bots().turn_channels_snapshot(),
         })
@@ -1151,15 +1161,7 @@ pub(crate) struct ChannelDeletePreview {
 
 fn hydrate_room_runtime_for_checks(config_root: &Path, runtime: &BotsRuntime) {
     let _ = runtime.hydrate_human_queue(config_root);
-    match load_routines(config_root) {
-        Ok(disk_routines) => {
-            runtime.hydrate_routines_if_empty(disk_routines);
-            runtime.set_routines_unavailable(false);
-        }
-        Err(_) => {
-            runtime.set_routines_unavailable(true);
-        }
-    }
+    runtime.hydrate_routines(config_root);
 }
 
 pub(crate) fn channel_delete_preview(
@@ -1250,11 +1252,7 @@ pub(crate) fn bots_create_room(
     if turn_hand != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
-    let known: Vec<String> = load_registry(state.config_root())?
-        .bots
-        .into_iter()
-        .map(|bot| bot.id)
-        .collect();
+    let known = registry_bot_ids(&load_registry(state.config_root())?);
     let info = create_room(
         state.config_root(),
         turn_hand,
@@ -1286,20 +1284,16 @@ pub(crate) fn bots_update_channel_meta(
     channel_id: String,
     display_name: Option<String>,
     topic: String,
-    member_bot_ids: Vec<String>,
+    member_bot_ids: Option<Vec<String>>,
 ) -> Result<BotChannelInfo, String> {
-    let known: Vec<String> = load_registry(state.config_root())?
-        .bots
-        .into_iter()
-        .map(|bot| bot.id)
-        .collect();
+    let known = registry_bot_ids(&load_registry(state.config_root())?);
     update_channel_meta(
         state.config_root(),
         turn_hand_of(hand),
         &channel_id,
         display_name.as_deref(),
         &topic,
-        &member_bot_ids,
+        member_bot_ids.as_deref(),
         &known,
     )
 }
@@ -1372,6 +1366,43 @@ pub(crate) fn bots_clear_channel(
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub(crate) struct EditAttachments {
+    seq: u64,
+    bot_id: String,
+}
+
+// Check the stored question while the channel writer still owns the original
+// history. An unverifiable file stops the edit before a fork or a rewind.
+fn check_edit(
+    state: &AppState,
+    channel_id: &str,
+    up_to_seq: u64,
+    edit: Option<&EditAttachments>,
+) -> Result<(), String> {
+    let Some(edit) = edit else { return Ok(()) };
+    let registry = load_registry(state.config_root())?;
+    let bot = registry
+        .get(&edit.bot_id)
+        .ok_or(ATTACHMENT_RETRY_RESELECT_ERROR)?;
+    let message = find_channel_message_by_seq(state.config_root(), channel_id, edit.seq)?
+        .filter(|m| {
+            m.channel_id == channel_id
+                && m.kind == ChannelMessageKind::Human
+                && m.seq > up_to_seq
+                && m.attachments.as_ref().is_some_and(|a| !a.is_empty())
+        })
+        .ok_or(ATTACHMENT_RETRY_RESELECT_ERROR)?;
+    rehydrate_retry_attachments(
+        state.config_root(),
+        channel_id,
+        &[message],
+        edit.seq,
+        Some(&bot_workspace_root(bot, state)),
+    )?;
+    Ok(())
+}
+
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_fork_channel(
     app: AppHandle,
@@ -1380,6 +1411,7 @@ pub(crate) fn bots_fork_channel(
     source_channel_id: String,
     up_to_seq: u64,
     name: Option<String>,
+    edit_attachments: Option<EditAttachments>,
 ) -> Result<BotChannelInfo, String> {
     let turn_hand = turn_hand_of(hand);
     if turn_hand != TurnHand::Person {
@@ -1391,6 +1423,15 @@ pub(crate) fn bots_fork_channel(
         &source_channel_id,
         up_to_seq,
         name.as_deref(),
+        edit_attachments.as_ref().map(|edit| edit.seq),
+        || {
+            check_edit(
+                &state,
+                &source_channel_id,
+                up_to_seq,
+                edit_attachments.as_ref(),
+            )
+        },
     )?;
     emit_bots_delta(
         &app,
@@ -1412,6 +1453,7 @@ pub(crate) fn bots_rewind_channel(
     hand: Hand<'_>,
     channel_id: String,
     up_to_seq: u64,
+    edit_attachments: Option<EditAttachments>,
 ) -> Result<RewindChannelOutcome, String> {
     let turn_hand = turn_hand_of(hand);
     if turn_hand != TurnHand::Person {
@@ -1423,7 +1465,10 @@ pub(crate) fn bots_rewind_channel(
         turn_hand,
         &channel_id,
         up_to_seq,
-        || state.bots().check_channel_clearable(&channel_id),
+        || {
+            state.bots().check_channel_clearable(&channel_id)?;
+            check_edit(&state, &channel_id, up_to_seq, edit_attachments.as_ref())
+        },
     )?;
     stop_warm_sessions(
         &state.shell_runtime().wires,
@@ -1588,12 +1633,15 @@ const AUTOGEN_SHAPES: [&str; 6] = ["bloub", "cloud", "sprout", "pebble", "star",
 const AUTOGEN_PALETTES: [&str; 6] = ["emerald", "sky", "amber", "rose", "violet", "slate"];
 const AUTOGEN_WALL_TIMEOUT: Duration = Duration::from_secs(45);
 
-pub(crate) fn reserved_bot_ids(registry: &BotRegistry, routines: &[RoutineSpec]) -> Vec<String> {
+pub(crate) fn reserved_bot_ids<'a>(
+    registry: &BotRegistry,
+    routines: impl IntoIterator<Item = &'a RoutineSpec>,
+) -> Vec<String> {
     let mut ids: Vec<_> = registry
         .bots
         .iter()
         .map(|bot| &bot.id)
-        .chain(routines.iter().map(|routine| &routine.bot_id))
+        .chain(routines.into_iter().map(|routine| &routine.bot_id))
         .cloned()
         .collect();
     ids.sort_unstable();
@@ -1819,15 +1867,10 @@ pub(crate) async fn bots_auto_generate_draft(
     let config_root = state.config_root().to_path_buf();
     let local_data_root = state.local_data_root().to_path_buf();
     let settings = state.settings().clone();
-    let routines: Vec<_> = state
-        .bots()
-        .routines_snapshot()
-        .into_iter()
-        .map(|routine| routine.spec)
-        .collect();
+    let routines = state.bots().routines_snapshot().routines;
     tauri::async_runtime::spawn_blocking(move || {
         let registry = load_registry(&config_root).map_err(|_| "generation_failed")?;
-        let existing_ids = reserved_bot_ids(&registry, &routines);
+        let existing_ids = reserved_bot_ids_from_store_or_empty(&config_root, &registry, routines);
         let settings = load_settings_resilient(&settings).document;
         let accounts = collect_accounts(&config_root, &local_data_root, &settings);
         let lineup = collect_lineup();
@@ -1912,13 +1955,33 @@ fn cancel_running_turns_for_bot(app: &AppHandle, state: &AppState, hand: TurnHan
     }
 }
 
+#[derive(Serialize)]
+pub(crate) struct CreatedBot {
+    #[serde(flatten)]
+    bot: BotSpec,
+    main_room: BotChannelInfo,
+}
+
+pub(crate) fn register_bot(root: &Path, spec: &BotSpec) -> Result<BotRegistry, String> {
+    let mut registry = load_registry(root)?;
+    let routines = load_routines(root).unwrap_or_default();
+    if registry.get(&spec.id).is_none()
+        && reserved_bot_ids(&registry, routines.list().iter().map(|r| &r.spec)).contains(&spec.id)
+    {
+        return Err("bot_id_reserved".into());
+    }
+    registry.add_bot(spec.clone()).map_err(|e| e.to_string())?;
+    save_registry(root, &registry)?;
+    Ok(registry)
+}
+
 #[tauri::command(async, rename_all = "snake_case")]
 pub(crate) fn bots_create(
     app: AppHandle,
     state: State<'_, AppState>,
     hand: Hand<'_>,
     mut draft: BotDraftInput,
-) -> Result<BotSpec, String> {
+) -> Result<CreatedBot, String> {
     if turn_hand_of(hand) != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
@@ -1936,10 +1999,14 @@ pub(crate) fn bots_create(
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
     };
-    let mut registry = load_registry(state.config_root())?;
-    registry.add_bot(spec.clone()).map_err(|e| e.to_string())?;
-    save_registry(state.config_root(), &registry)?;
-    ensure_bot_docs(state.config_root(), &spec, draft.role_md.as_deref())?;
+    let registry = {
+        let _write = DOCS_WRITE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registry = register_bot(state.config_root(), &spec)?;
+        ensure_bot_docs(state.config_root(), &spec, draft.role_md.as_deref())?;
+        registry
+    };
     // A new bot starts without a key, whatever an earlier bot of that ID left.
     settle_endpoint_key(state.local_data_root(), None, &spec);
     emit_bots_delta(
@@ -1952,7 +2019,10 @@ pub(crate) fn bots_create(
         },
         true,
     );
-    Ok(spec)
+    Ok(CreatedBot {
+        bot: spec,
+        main_room: main_channel_info(state.config_root(), &registry),
+    })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -2069,7 +2139,7 @@ pub(crate) fn bots_delete(
     state: State<'_, AppState>,
     hand: Hand<'_>,
     bot_id: String,
-) -> Result<(), String> {
+) -> Result<BotChannelInfo, String> {
     if turn_hand_of(hand) != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
@@ -2091,8 +2161,13 @@ pub(crate) fn bots_delete(
     let _ = state
         .bots()
         .set_human_takeover(TurnHand::Person, &bot_id, false);
-    save_registry(state.config_root(), &registry)?;
-    remove_bot_dir(state.config_root(), &bot_id)?;
+    {
+        let _write = DOCS_WRITE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        save_registry(state.config_root(), &registry)?;
+        remove_bot_dir(state.config_root(), &bot_id)?;
+    }
     if was_endpoint {
         forget_endpoint_key(state.local_data_root(), &bot_id);
     }
@@ -2110,7 +2185,7 @@ pub(crate) fn bots_delete(
         },
         true,
     );
-    Ok(())
+    Ok(main_channel_info(state.config_root(), &registry))
 }
 
 /// What `validate_bot_endpoint_key` asks of a key's characters, met by any key that was saved: the key kept for
@@ -2336,7 +2411,39 @@ pub(crate) fn bots_read_docs(
     state: State<'_, AppState>,
     bot_id: String,
 ) -> Result<BotDocsPayload, String> {
+    ensure_registered_bot(state.config_root(), &bot_id)?;
     read_bot_docs(state.config_root(), &bot_id)
+}
+
+fn ensure_registered_bot(root: &Path, id: &str) -> Result<(), String> {
+    if load_registry(root)?.get(id).is_none() {
+        return Err(zerocode_core::bots::BotsError::BotNotFound(id.to_string()).to_string());
+    }
+    Ok(())
+}
+
+// A conclusion append and a person's edit are both read/modify/write operations.
+static DOCS_WRITE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn save_edited_bot_docs(
+    root: &Path,
+    bot_id: &str,
+    role_md: &str,
+    expected_role_md: &str,
+    memory_md: Option<&str>,
+    expected_memory_md: Option<&str>,
+) -> Result<BotDocsPayload, String> {
+    let _write = DOCS_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ensure_registered_bot(root, bot_id)?;
+    let current = read_bot_docs(root, bot_id)?;
+    if current.role_md != expected_role_md
+        || (memory_md.is_some() && expected_memory_md != Some(current.memory_md.as_str()))
+    {
+        return Err("docs_changed".into());
+    }
+    save_bot_docs(root, bot_id, role_md, memory_md)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -2346,11 +2453,20 @@ pub(crate) fn bots_save_docs(
     bot_id: String,
     role_md: String,
     memory_md: Option<String>,
+    expected_role_md: String,
+    expected_memory_md: Option<String>,
 ) -> Result<BotDocsPayload, String> {
     if turn_hand_of(hand) != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
-    let saved = save_bot_docs(state.config_root(), &bot_id, &role_md, memory_md.as_deref())?;
+    let saved = save_edited_bot_docs(
+        state.config_root(),
+        &bot_id,
+        &role_md,
+        &expected_role_md,
+        memory_md.as_deref(),
+        expected_memory_md.as_deref(),
+    )?;
     stop_warm_sessions(
         &state.shell_runtime().wires,
         state.bots().evict_warm_for_bot(&bot_id),
@@ -2901,6 +3017,30 @@ pub(crate) fn record_routine_failure(
 ) {
     let failure = reason_kept(local_data_root, bot_id, &error);
     let _ = runtime.record_routine_outcome(routine_id, Err(failure));
+}
+
+fn publish_routine_progress(app: &AppHandle, state: &AppState) -> bool {
+    #[derive(Clone, Serialize)]
+    struct Update {
+        kind: &'static str,
+        #[serde(flatten)]
+        schedule: RoutineSnapshot,
+    }
+    let (ready, update) = state.bots().persist_routine_progress(state.config_root());
+    if let Some(schedule) = update {
+        emit_bots_delta_keyed(
+            app,
+            state,
+            "",
+            "",
+            Update {
+                kind: "routines_updated",
+                schedule,
+            },
+            true,
+        );
+    }
+    ready
 }
 
 /// The environment a bot's wire turn launches with: every pane's
@@ -3625,6 +3765,8 @@ fn run_warm_wire_turn(
         session: &session,
         bot,
         channel_id,
+        // This is the line already supplied as input (the plan for an assigned turn).
+        trigger_seq: spec.exclude_seq,
         cancel,
         log_after,
         current_activity: Mutex::new((BotActivityKind::Thinking, None)),
@@ -4014,6 +4156,7 @@ struct LiveWire<'a> {
     session: &'a wire_runtime::WireSession,
     bot: &'a BotSpec,
     channel_id: &'a str,
+    trigger_seq: Option<u64>,
     cancel: &'a TurnCancel,
     log_after: u64,
     current_activity: Mutex<(BotActivityKind, Option<String>)>,
@@ -4118,6 +4261,7 @@ impl WireTurnPort for LiveWire<'_> {
             id: format!("appr-{}", next_message_seq(now_ms)),
             bot_id: self.bot.id.clone(),
             channel_id: self.channel_id.to_string(),
+            trigger_seq: self.trigger_seq,
             tool: ask.tool.clone(),
             summary: ask.summary.clone().unwrap_or_else(|| ask.tool.clone()),
             created_at_ms: now_ms,
@@ -4677,9 +4821,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
         .spawn(move || {
             {
                 let state = app.state::<AppState>();
-                if let Ok(disk_routines) = load_routines(state.config_root()) {
-                    state.bots().hydrate_routines_if_empty(disk_routines);
-                }
+                state.bots().hydrate_routines(state.config_root());
             }
             // What came due while the window was closed is found by the first
             // sweep: it runs no endpoint bot on the strength of that wait.
@@ -4695,7 +4837,11 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                 for bot in &registry.bots {
                     schedule_human_queue_drain(&app, &state, &bot.id);
                 }
-                let due = if std::mem::take(&mut first_sweep) {
+                if !publish_routine_progress(&app, &state) {
+                    continue;
+                }
+                let starting = std::mem::take(&mut first_sweep);
+                let due = if starting {
                     state
                         .bots()
                         .sweep_routines_after_start(epoch_ms_now(), &registry)
@@ -4703,6 +4849,10 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                     state.bots().sweep_routines(epoch_ms_now())
                 };
                 let ready = state.bots().take_ready_deferred_routines();
+                // The first sweep can advance an endpoint without starting it.
+                if starting && due.is_empty() {
+                    publish_routine_progress(&app, &state);
+                }
                 let mut seen_routines = HashSet::new();
                 for action in ready.into_iter().chain(due) {
                     // A new due window and an earlier deferred run count as one run.
@@ -4719,10 +4869,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                             &action.bot_id,
                             gone.to_string().into(),
                         );
-                        let _ = save_routines(
-                            state.config_root(),
-                            &state.bots().routines_scheduler_snapshot(),
-                        );
+                        publish_routine_progress(&app, &state);
                         continue;
                     };
                     let prompt = state
@@ -4811,16 +4958,12 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                         ),
                         None => {}
                     }
-                    let _ = save_routines(
-                        state.config_root(),
-                        &state.bots().routines_scheduler_snapshot(),
-                    );
+                    publish_routine_progress(&app, &state);
                 }
             }
         });
 }
 
-use crate::bots_attachments::MAX_COMPOSER_ATTACHMENTS;
 // chosen, not measured: keeps each attached file excerpt small enough to fit cleanly in turn context
 const MAX_ATTACHMENT_BYTES: usize = 24 * 1024;
 // chosen, not measured: rejects oversized files before reading into memory while allowing typical source files
@@ -4898,31 +5041,31 @@ pub(crate) fn resolve_composer_attachments_with_images(
     is_picked: impl Fn(&Path) -> bool,
 ) -> Result<(String, Vec<BotMessageAttachmentMeta>, Vec<PathBuf>), String> {
     resolve_composer_attachments_inner(
-        Some(config_root),
-        Some(channel_id),
+        config_root,
+        channel_id,
         inputs,
         workspace_root,
-        is_picked,
+        |_, path| is_picked(path),
         |canonical, _raw_bytes| Ok(canonical.to_path_buf()),
     )
 }
 
 fn resolve_composer_attachments_inner(
-    config_root: Option<&Path>,
-    channel_id: Option<&str>,
+    config_root: &Path,
+    channel_id: &str,
     inputs: &[ComposerAttachmentInput],
     workspace_root: Option<&Path>,
-    is_picked: impl Fn(&Path) -> bool,
+    is_picked: impl Fn(usize, &Path) -> bool,
     mut on_image: impl FnMut(&Path, &[u8]) -> Result<PathBuf, String>,
 ) -> Result<(String, Vec<BotMessageAttachmentMeta>, Vec<PathBuf>), String> {
     if inputs.is_empty() {
         return Ok((String::new(), Vec::new(), Vec::new()));
     }
     let canon_root = workspace_root.and_then(|root| std::fs::canonicalize(root).ok());
-    let canon_attach_dir = config_root
-        .zip(channel_id)
-        .and_then(|(cfg, ch)| crate::bots_attachments::channel_attachments_dir(cfg, ch).ok())
-        .and_then(|dir| std::fs::canonicalize(dir).ok());
+    let canon_attach_dir =
+        crate::bots_attachments::channel_attachments_dir(config_root, channel_id)
+            .ok()
+            .and_then(|dir| std::fs::canonicalize(dir).ok());
     let canon_vault_wiki = crate::hooks::second_brain_vault()
         .map(|v| PathBuf::from(v).join(zerocode_core::second_brain::WIKI_DIR))
         .and_then(|wiki| std::fs::canonicalize(wiki).ok());
@@ -4932,7 +5075,7 @@ fn resolve_composer_attachments_inner(
     let mut metas = Vec::new();
     let mut image_paths = Vec::new();
 
-    for input in inputs.iter().take(MAX_COMPOSER_ATTACHMENTS) {
+    for (index, input) in inputs.iter().take(MAX_COMPOSER_ATTACHMENTS).enumerate() {
         let raw_trimmed = input.path.trim();
         if raw_trimmed.is_empty() {
             continue;
@@ -4966,7 +5109,7 @@ fn resolve_composer_attachments_inner(
         if !inside_workspace
             && !inside_channel_attach
             && !inside_vault_wiki
-            && !is_picked(&canonical)
+            && !is_picked(index, &canonical)
         {
             return Err("attachment_outside_workspace".to_string());
         }
@@ -5090,6 +5233,13 @@ fn resolve_composer_attachments_inner(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum SendAttachment {
+    Original(BotMessageAttachmentMeta),
+    Picked(ComposerAttachmentInput),
+}
+
 /// A bot's turn runs for minutes — a 120 s wire turn, up to 300 s more for each
 /// approval, two collaboration turns after it — so it runs on the blocking
 /// pool, as the usage reads do (`cmd/usage.rs`), and never holds one of the
@@ -5104,7 +5254,7 @@ pub(crate) async fn bots_send_message(
     text: String,
     force_reanchor: Option<bool>,
     discuss: Option<bool>,
-    attachments: Option<Vec<ComposerAttachmentInput>>,
+    attachments: Option<Vec<SendAttachment>>,
 ) -> Result<SendTurnOutcome, String> {
     let verified_hand = turn_hand_of(hand);
     tauri::async_runtime::spawn_blocking(move || {
@@ -5134,7 +5284,7 @@ fn send_message_turn(
     text: String,
     force_reanchor: Option<bool>,
     discuss: Option<bool>,
-    attachments: Option<Vec<ComposerAttachmentInput>>,
+    attachments: Option<Vec<SendAttachment>>,
 ) -> Result<SendTurnOutcome, String> {
     if verified_hand != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
@@ -5150,31 +5300,25 @@ fn send_message_turn(
         .ok_or_else(|| format!("bot `{bot_id}` not found"))?;
     // Untagged messages in a >=2 member room route through single-turn chair triage
     // unless `discuss = Some(true)` forces direct 2-wave parallel discussion.
-    let RoomTurn {
-        discussion,
-        discusses,
-    } = room_discussion_for(
+    let room_turn = room_discussion_for(
         state.config_root(),
         &registry,
         &channel_id,
         trimmed,
         discuss,
     );
-    let bot = discussion
-        .as_ref()
-        .and_then(|run| registry.get(&run.members[0]))
-        .unwrap_or(bot);
+    let bot = resolve_human_turn_bot(&registry, bot, &room_turn);
+    let RoomTurn { discussion, person } = room_turn;
     let workspace_root = bot_workspace_root(bot, &state);
-    let (attachments_block, attachment_metas, image_paths) = match attachments.as_deref() {
-        Some(inputs) if !inputs.is_empty() => resolve_composer_attachments_with_images(
-            state.config_root(),
-            &channel_id,
-            inputs,
-            Some(&workspace_root),
-            |canon| state.bots().is_picked_context_file_allowed(canon),
-        )?,
-        _ => (String::new(), Vec::new(), Vec::new()),
-    };
+    let mut guard = RetryAttachmentGuard::default();
+    let (attachments_block, attachment_metas, image_paths) = resolve_send_attachments(
+        state.config_root(),
+        &channel_id,
+        attachments.unwrap_or_default(),
+        Some(&workspace_root),
+        |canon| state.bots().is_picked_context_file_allowed(canon),
+        &mut guard,
+    )?;
     let relay = state
         .bots()
         .begin_human_turn(verified_hand, &channel_id, bot, epoch_ms_now())?;
@@ -5185,7 +5329,7 @@ fn send_message_turn(
         bot,
         HumanMessageTurn {
             channel_id: &channel_id,
-            text: trimmed,
+            person,
             attachments_block: (!attachments_block.is_empty()).then_some(&attachments_block),
             attachment_metas,
             image_paths,
@@ -5193,7 +5337,6 @@ fn send_message_turn(
             relay,
             queued_human_seq: None,
             discussion,
-            room_discusses: discusses,
         },
     )
     .map_err(|error| error.detail)
@@ -5207,35 +5350,67 @@ pub(crate) struct DiscussionRun {
     pub(crate) force_discuss: bool,
 }
 
-/// How a room takes a person's message: the discussion it opens, if any, and
-/// whether the room discusses at all. A room of two bots or more that opens no
-/// discussion for a message was tagged, and the tagged bot answers it alone.
-pub(crate) struct RoomTurn {
+pub(crate) struct RoomTurn<'a> {
     pub(crate) discussion: Option<DiscussionRun>,
-    pub(crate) discusses: bool,
+    pub(crate) person: PersonMessage<'a>,
 }
 
-/// How the room takes a person's message: any untagged message in a room with at
-/// least two existing member bots opens chair triage (or forced discussion when
-/// `discuss == Some(true)`), while tagged messages go to the tagged bot alone.
-pub(crate) fn room_discussion_for(
+/// Resolves which registered bot receives a human turn: the first `@mention`
+/// wins, then the discussion room's chair, then the caller's fallback bot.
+pub(crate) fn resolve_human_turn_bot<'a>(
+    registry: &'a BotRegistry,
+    fallback: &'a BotSpec,
+    room_turn: &RoomTurn<'_>,
+) -> &'a BotSpec {
+    room_turn
+        .person
+        .mentions
+        .first()
+        .or_else(|| {
+            room_turn
+                .discussion
+                .as_ref()
+                .and_then(|run| run.members.first())
+        })
+        .and_then(|id| registry.get(id))
+        .unwrap_or(fallback)
+}
+
+pub(crate) fn resolve_queued_human_bot_id(
     config_root: &Path,
     registry: &BotRegistry,
     channel_id: &str,
+    fallback_bot_id: &str,
     text: &str,
+) -> Result<String, HumanQueueError> {
+    let fallback = registry
+        .get(fallback_bot_id)
+        .ok_or(HumanQueueError::BotNotFound)?;
+    let room_turn = room_discussion_for(config_root, registry, channel_id, text.trim(), None);
+    Ok(resolve_human_turn_bot(registry, fallback, &room_turn)
+        .id
+        .clone())
+}
+
+/// Only an untagged message can open a discussion. A direct message may name
+/// more than one bot, regardless of whether the room can discuss.
+pub(crate) fn room_discussion_for<'a>(
+    config_root: &Path,
+    registry: &BotRegistry,
+    channel_id: &str,
+    text: &'a str,
     discuss: Option<bool>,
-) -> RoomTurn {
+) -> RoomTurn<'a> {
     let (topic, member_ids) = effective_channel_members(config_root, channel_id, registry);
     let members = room_members(registry, &member_ids);
-    let discusses = members.len() >= 2;
-    let force_discuss = discuss == Some(true);
+    let person = PersonMessage::resolve(text, &registry.bots);
     RoomTurn {
-        discussion: opens_discussion(registry, &members, text).then_some(DiscussionRun {
+        discussion: person.opens_discussion(&members).then_some(DiscussionRun {
             topic,
             members,
-            force_discuss,
+            force_discuss: discuss == Some(true),
         }),
-        discusses,
+        person,
     }
 }
 
@@ -5269,7 +5444,7 @@ pub(crate) fn compact_member_roster(
 
 struct HumanMessageTurn<'a> {
     channel_id: &'a str,
-    text: &'a str,
+    person: PersonMessage<'a>,
     attachments_block: Option<&'a str>,
     attachment_metas: Vec<BotMessageAttachmentMeta>,
     image_paths: Vec<PathBuf>,
@@ -5277,7 +5452,6 @@ struct HumanMessageTurn<'a> {
     relay: HumanRelayAdmission,
     queued_human_seq: Option<&'a mut Option<u64>>,
     discussion: Option<DiscussionRun>,
-    room_discusses: bool,
 }
 
 pub(crate) struct ConcurrencyGate {
@@ -6202,7 +6376,7 @@ fn run_human_message_turn(
 ) -> Result<SendTurnOutcome, TurnError> {
     let HumanMessageTurn {
         channel_id,
-        text,
+        person,
         attachments_block,
         attachment_metas,
         image_paths,
@@ -6210,8 +6384,8 @@ fn run_human_message_turn(
         relay,
         queued_human_seq,
         discussion,
-        room_discusses,
     } = turn;
+    let text = person.text;
     let mut finish_guard = TurnFinishGuard {
         app,
         state,
@@ -6530,14 +6704,7 @@ fn run_human_message_turn(
         });
     }
 
-    let hops = peer_hops_after_reply(
-        room_discusses,
-        text,
-        &bot_msg.text,
-        &registry.bots,
-        &bot.id,
-        bot_msg.seq,
-    );
+    let hops = person.peer_hops_after_reply(&bot.id, bot_msg.seq);
     let window =
         state
             .bots()
@@ -6755,9 +6922,12 @@ fn run_relay_hops(
             // A share whose turn went on to ask the person for something that was not granted is kept
             // as waiting on the person, its words as they were.
             let waits = matches!(hop.role, Some(DiscussionRole::Assigned { .. }))
-                && state
-                    .bots()
-                    .turn_waits_on_person(channel_id, &peer_bot.id, began_ms);
+                && state.bots().turn_waits_on_person(
+                    channel_id,
+                    &peer_bot.id,
+                    hop.reply_to_seq,
+                    began_ms,
+                );
             let kind = delegation_member_kind(kind, waits);
             let ran = kind != ChannelMessageKind::TurnFailed;
             // Sequence allocation precedes the store lock. Serialize only this
@@ -7009,33 +7179,32 @@ fn schedule_human_queue_drain(app: &AppHandle, state: &AppState, bot_id: &str) {
 
 fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
     // Successful turns schedule the next entry after they record their reply.
-    if !state.bots().queued_human_message_is_ready(bot_id) {
+    let Some(head) = state.bots().peek_ready_queued_human_message(bot_id) else {
         return;
-    }
+    };
     let Ok(registry) = load_registry(state.config_root()) else {
         return;
     };
-    let Some(bot) = registry.get(bot_id) else {
+    let Some(fallback_bot) = registry.get(bot_id) else {
         return;
     };
+    // Queued messages for the chair triage normally unless explicitly sent as direct.
+    let room_turn = room_discussion_for(
+        state.config_root(),
+        &registry,
+        &head.channel_id,
+        &head.text,
+        None,
+    );
+    let bot = resolve_human_turn_bot(&registry, fallback_bot, &room_turn);
     let Ok(Some(QueuedHumanTurn { item, relay })) = state
         .bots()
-        .take_next_pending_human_message(bot, epoch_ms_now())
+        .take_next_pending_human_message_for(bot_id, &head.id, bot, epoch_ms_now())
     else {
         return;
     };
-    emit_queue_updated(app, state, Some(bot_id));
-    // Queued messages for the chair triage normally unless explicitly sent as direct.
-    let RoomTurn {
-        discussion,
-        discusses,
-    } = room_discussion_for(
-        state.config_root(),
-        &registry,
-        &item.channel_id,
-        &item.text,
-        None,
-    );
+    emit_queue_updated(app, state, (bot.id == bot_id).then_some(bot_id));
+    let RoomTurn { discussion, person } = room_turn;
     let discussion = discussion.filter(|run| run.members.first() == Some(&bot.id));
     let mut saved_human_seq = None;
     let turn = run_human_message_turn(
@@ -7045,7 +7214,7 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
         bot,
         HumanMessageTurn {
             channel_id: &item.channel_id,
-            text: &item.text,
+            person,
             attachments_block: None,
             attachment_metas: Vec::new(),
             image_paths: Vec::new(),
@@ -7053,7 +7222,6 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
             relay,
             queued_human_seq: Some(&mut saved_human_seq),
             discussion,
-            room_discusses: discusses,
         },
     );
     if let Err(error) = turn {
@@ -7061,12 +7229,12 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
         if error.is_cancelled() {
             return;
         }
-        let (kind, text) = failed_turn_line(state.local_data_root(), bot_id, error);
+        let (kind, text) = failed_turn_line(state.local_data_root(), &bot.id, error);
         let now_ms = epoch_ms_now();
         let message = ChannelMessage {
             seq: next_message_seq(now_ms),
             channel_id: item.channel_id,
-            sender_id: bot_id.to_string(),
+            sender_id: bot.id.clone(),
             kind,
             text,
             reply_to_seq: saved_human_seq,
@@ -7079,7 +7247,7 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
             app,
             state,
             BotDeltaEvent {
-                bot_id: Some(bot_id.to_string()),
+                bot_id: Some(bot.id.clone()),
                 channel_id: Some(message.channel_id.clone()),
                 mood: Some(BotMood::Failed),
                 message: Some(message),
@@ -7106,9 +7274,14 @@ pub(crate) async fn bots_queue_enqueue(
         let state = app.state::<AppState>();
         let registry =
             load_registry(state.config_root()).map_err(|_| HumanQueueError::QueueUnavailable)?;
-        if registry.get(&bot_id).is_none() {
-            return Err(HumanQueueError::BotNotFound);
-        }
+        let trimmed = text.trim().to_string();
+        let target_bot_id = resolve_queued_human_bot_id(
+            state.config_root(),
+            &registry,
+            &channel_id,
+            &bot_id,
+            &trimmed,
+        )?;
         state
             .bots()
             .hydrate_human_queue(state.config_root())
@@ -7118,15 +7291,15 @@ pub(crate) async fn bots_queue_enqueue(
             QueuedHumanMessage {
                 id: uuid::Uuid::new_v4().to_string(),
                 channel_id,
-                bot_id: bot_id.clone(),
-                text: text.trim().to_string(),
+                bot_id: target_bot_id.clone(),
+                text: trimmed,
                 force_reanchor,
                 created_ms: epoch_ms_now(),
                 status: QueuedMessageStatus::Pending,
             },
         )?;
-        emit_queue_updated(&app, &state, Some(&bot_id));
-        schedule_human_queue_drain(&app, &state, &bot_id);
+        emit_queue_updated(&app, &state, Some(&target_bot_id));
+        schedule_human_queue_drain(&app, &state, &target_bot_id);
         Ok(item)
     })
     .await
@@ -7356,22 +7529,20 @@ pub(crate) fn bots_routine_save(
     state: State<'_, AppState>,
     hand: Hand<'_>,
     spec: RoutineSpec,
-) -> Result<Vec<RoutineRecord>, String> {
-    if turn_hand_of(hand) != TurnHand::Person {
+) -> Result<RoutineSnapshot, String> {
+    let hand = turn_hand_of(hand);
+    if hand != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
-    if let Ok(disk_routines) = load_routines(state.config_root()) {
-        state.bots().hydrate_routines_if_empty(disk_routines);
-    }
-    let updated = state
+    let _write = DOCS_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ensure_registered_bot(state.config_root(), &spec.bot_id)?;
+    state
         .bots()
-        .register_routine(spec, epoch_ms_now())
-        .map_err(|err| err.to_string())?;
-    save_routines(
-        state.config_root(),
-        &state.bots().routines_scheduler_snapshot(),
-    )?;
-    Ok(updated)
+        .edit_routines(state.config_root(), hand, |routines| {
+            routines.register(spec, epoch_ms_now())
+        })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -7379,19 +7550,13 @@ pub(crate) fn bots_routine_resume(
     state: State<'_, AppState>,
     hand: Hand<'_>,
     routine_id: String,
-) -> Result<Vec<RoutineRecord>, String> {
-    if let Ok(disk_routines) = load_routines(state.config_root()) {
-        state.bots().hydrate_routines_if_empty(disk_routines);
-    }
-    let updated = state
+) -> Result<RoutineSnapshot, String> {
+    let hand = turn_hand_of(hand);
+    state
         .bots()
-        .resume_routine_from_fatigue(&routine_id, turn_hand_of(hand), epoch_ms_now())
-        .map_err(|err| err.to_string())?;
-    save_routines(
-        state.config_root(),
-        &state.bots().routines_scheduler_snapshot(),
-    )?;
-    Ok(updated)
+        .edit_routines(state.config_root(), hand, |routines| {
+            routines.resume_from_fatigue(&routine_id, hand, epoch_ms_now())
+        })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -7400,22 +7565,12 @@ pub(crate) fn bots_routine_toggle(
     hand: Hand<'_>,
     routine_id: String,
     enabled: bool,
-) -> Result<Vec<RoutineRecord>, String> {
-    if turn_hand_of(hand) != TurnHand::Person {
-        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
-    }
-    if let Ok(disk_routines) = load_routines(state.config_root()) {
-        state.bots().hydrate_routines_if_empty(disk_routines);
-    }
-    let updated = state
+) -> Result<RoutineSnapshot, String> {
+    state
         .bots()
-        .set_routine_enabled(&routine_id, enabled, epoch_ms_now())
-        .map_err(|err| err.to_string())?;
-    save_routines(
-        state.config_root(),
-        &state.bots().routines_scheduler_snapshot(),
-    )?;
-    Ok(updated)
+        .edit_routines(state.config_root(), turn_hand_of(hand), |routines| {
+            routines.set_enabled(&routine_id, enabled, epoch_ms_now())
+        })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -7423,22 +7578,12 @@ pub(crate) fn bots_routine_delete(
     state: State<'_, AppState>,
     hand: Hand<'_>,
     routine_id: String,
-) -> Result<Vec<RoutineRecord>, String> {
-    if turn_hand_of(hand) != TurnHand::Person {
-        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
-    }
-    if let Ok(disk_routines) = load_routines(state.config_root()) {
-        state.bots().hydrate_routines_if_empty(disk_routines);
-    }
-    let updated = state
+) -> Result<RoutineSnapshot, String> {
+    state
         .bots()
-        .remove_routine(&routine_id)
-        .map_err(|err| err.to_string())?;
-    save_routines(
-        state.config_root(),
-        &state.bots().routines_scheduler_snapshot(),
-    )?;
-    Ok(updated)
+        .edit_routines(state.config_root(), turn_hand_of(hand), |routines| {
+            routines.remove(&routine_id)
+        })
 }
 
 pub(crate) fn append_memory_to_bot_docs(
@@ -7448,8 +7593,9 @@ pub(crate) fn append_memory_to_bot_docs(
     items: &[String],
 ) -> Result<BotDocsPayload, String> {
     let docs = read_bot_docs(config_root, bot_id)?;
-    let mut mem_doc = MemoryDocument::parse(&docs.memory_md);
-    mem_doc.append_proposal_dedup(heading, items, MAX_MEMORY_BYTES);
+    let mut mem_doc = editable_memory(&docs.memory_md)?;
+    // A full document must refuse the proposal, not evict it and issue a receipt.
+    mem_doc.append_proposal_dedup(heading, items, usize::MAX);
     let rendered = mem_doc.render();
     save_bot_docs(config_root, bot_id, &docs.role_md, Some(&rendered))
 }
@@ -7475,6 +7621,10 @@ pub(crate) fn bots_append_memory(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let write = DOCS_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ensure_registered_bot(state.config_root(), &bot_id)?;
     if let (Some(ch), Some(seq)) = (clean_channel.as_deref(), source_seq)
         && is_memory_seq_saved(state.config_root(), ch, seq)?
     {
@@ -7484,6 +7634,7 @@ pub(crate) fn bots_append_memory(
     if let (Some(ch), Some(seq)) = (clean_channel.as_deref(), source_seq) {
         let _ = record_saved_memory_seq(state.config_root(), turn_hand, ch, seq)?;
     }
+    drop(write);
     emit_bots_delta(
         &app,
         &state,
@@ -7753,15 +7904,46 @@ pub(crate) fn rehydrate_retry_attachments(
         .find(|m| m.seq == human_seq && m.kind == ChannelMessageKind::Human)
         .and_then(|m| m.attachments.as_deref())
         .unwrap_or(&[]);
-    if saved_metas.is_empty() {
-        return Ok((None, Vec::new(), RetryAttachmentGuard::default()));
-    }
-    if saved_metas.len() > MAX_COMPOSER_ATTACHMENTS {
+    let mut guard = RetryAttachmentGuard::default();
+    let (block, _, images) = resolve_send_attachments(
+        config_root,
+        channel_id,
+        saved_metas
+            .iter()
+            .cloned()
+            .map(SendAttachment::Original)
+            .collect(),
+        workspace_root,
+        |_| false,
+        &mut guard,
+    )?;
+    Ok(((!block.is_empty()).then_some(block), images, guard))
+}
+
+/// Recovery can mix an original range with a newly picked file. Only the latter
+/// may use the picker's permission. Check the former again at the point of use.
+pub(crate) fn resolve_send_attachments(
+    config_root: &Path,
+    channel_id: &str,
+    attachments: Vec<SendAttachment>,
+    workspace_root: Option<&Path>,
+    is_picked: impl Fn(&Path) -> bool,
+    guard: &mut RetryAttachmentGuard,
+) -> Result<(String, Vec<BotMessageAttachmentMeta>, Vec<PathBuf>), String> {
+    if attachments.len() > MAX_COMPOSER_ATTACHMENTS {
         return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string());
     }
 
-    let mut inputs = Vec::with_capacity(saved_metas.len());
-    for meta in saved_metas {
+    let mut inputs = Vec::with_capacity(attachments.len());
+    let mut originals = Vec::new();
+    for attachment in attachments {
+        let meta = match attachment {
+            SendAttachment::Picked(input) => {
+                inputs.push(input);
+                continue;
+            }
+            SendAttachment::Original(meta) => meta,
+        };
         if meta.retry_fingerprint.as_deref().is_none_or(str::is_empty)
             || (meta.is_image && (meta.line_start.is_some() || meta.line_end.is_some()))
         {
@@ -7783,21 +7965,31 @@ pub(crate) fn rehydrate_retry_attachments(
             }
             _ => return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string()),
         };
+        let index = inputs.len();
         inputs.push(ComposerAttachmentInput {
             path,
             line_start: meta.line_start,
             line_end: meta.line_end,
         });
+        originals.push((index, meta));
     }
 
-    let mut guard = RetryAttachmentGuard::default();
+    if originals.is_empty() {
+        return resolve_composer_attachments_with_images(
+            config_root,
+            channel_id,
+            &inputs,
+            workspace_root,
+            is_picked,
+        );
+    }
     let mut snapshot_failed = false;
     let (block, current_metas, image_paths) = resolve_composer_attachments_inner(
-        Some(config_root),
-        Some(channel_id),
+        config_root,
+        channel_id,
         &inputs,
         workspace_root,
-        |_| false,
+        |index, path| !originals.iter().any(|(i, _)| *i == index) && is_picked(path),
         |canonical, raw_bytes| {
             guard.snapshot_image(canonical, raw_bytes).inspect_err(|_| {
                 snapshot_failed = true;
@@ -7812,11 +8004,15 @@ pub(crate) fn rehydrate_retry_attachments(
         }
     })?;
 
-    if current_metas.as_slice() != saved_metas {
+    if current_metas.len() != inputs.len()
+        || originals
+            .iter()
+            .any(|(index, meta)| current_metas.get(*index) != Some(meta))
+    {
         return Err(ATTACHMENT_RETRY_RESELECT_ERROR.to_string());
     }
 
-    Ok(((!block.is_empty()).then_some(block), image_paths, guard))
+    Ok((block, current_metas, image_paths))
 }
 
 #[tauri::command(rename_all = "snake_case")]

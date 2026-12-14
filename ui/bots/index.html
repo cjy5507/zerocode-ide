@@ -120,14 +120,17 @@
             <span data-i18n="bots.routinesSection">루틴 자동화</span>
           </div>
           <div class="bots-routines-box">
-            <ul class="bots-routines-list" id="routines-list"></ul>
+            <ul class="bots-routines-list" id="routines-list" aria-live="polite"></ul>
             <details class="bots-disclosure" id="routine-create">
               <summary data-i18n="bots.newRoutine">새 루틴</summary>
               <form class="bots-routine-form" id="routine-form">
+                <div class="bots-field-hint" id="routine-target"></div>
                 <input
                   type="text"
                   class="bots-input"
                   id="routine-prompt"
+                  required
+                  aria-describedby="routine-target routine-subscription-note"
                   placeholder="반복할 작업"
                   aria-label="반복할 작업"
                   data-i18n-aria="bots.routinePlaceholder"
@@ -139,16 +142,15 @@
                     type="number"
                     class="bots-input"
                     id="routine-minutes"
-                    min="15"
-                    value="15"
+                    required
                     aria-describedby="routine-limits"
                   />
                   <span data-i18n="bots.routineUnit">분마다</span>
-                  <button type="submit" class="bots-btn bots-btn-secondary" data-i18n="bots.addRoutine">
+                  <button type="submit" class="bots-btn bots-btn-secondary" data-i18n="bots.addRoutine" disabled>
                     추가
                   </button>
                 </div>
-                <div class="bots-field-hint" id="routine-limits">최소 15분 · 0/20개</div>
+                <div class="bots-field-hint" id="routine-limits"></div>
                 <p class="bots-field-hint bots-routine-subscription" id="routine-subscription-note" hidden></p>
               </form>
             </details>
@@ -222,16 +224,6 @@
             </span>
             <button
               type="button"
-              class="bots-btn bots-btn-ghost bots-room-clear-btn"
-              id="btn-clear-room"
-              title="방 이름과 참여 봇은 그대로 두고 대화 기록만 모두 지웁니다"
-              data-i18n="bots.clearRoom"
-              data-i18n-title="bots.clearRoomTitle"
-            >
-              대화 비우기
-            </button>
-            <button
-              type="button"
               class="bots-btn bots-btn-ghost"
               id="btn-room-settings"
               aria-haspopup="dialog"
@@ -298,7 +290,7 @@
             </div>
           </section>
 
-          <section class="bots-approvals" id="approvals-strip" hidden aria-label="승인 요청"></section>
+          <section class="bots-approvals" id="approvals-strip" hidden aria-label="승인 요청 및 질문" data-i18n-aria="bots.requests"></section>
 
           <div class="bots-transcript-wrap">
             <div class="bots-transcript-viewport" id="transcript-viewport" tabindex="0">
@@ -439,6 +431,7 @@
             <div class="bots-composer-bar">
               <div class="bots-composer-meta">
                 <span class="bots-field-hint" id="last-compile-info" role="status"></span>
+                <button type="button" class="bots-btn bots-btn-secondary" id="btn-reload-transcript" data-i18n="bots.reload" hidden>다시 읽기</button>
               </div>
               <div class="bots-inline-actions bots-composer-actions">
                 <button type="button" class="bots-btn bots-btn-secondary" id="btn-more-round" hidden></button>
@@ -498,23 +491,39 @@
                   <label for="doc-role-md" data-i18n="bots.roleDocLabel">역할</label>
                   <span class="bots-meter-text" id="role-bytes-label"></span>
                 </div>
-                <textarea id="doc-role-md" class="bots-code-area" rows="7"></textarea>
+                <textarea id="doc-role-md" class="bots-code-area" rows="5" disabled></textarea>
               </div>
 
               <div class="bots-doc-block">
                 <div class="bots-doc-label">
                   <label for="doc-memory-md" data-i18n="bots.memoryDocLabel">기억</label>
-                  <span class="bots-meter-text" id="memory-bytes-label">0 / 8,192 B</span>
+                  <span class="bots-meter-text" id="memory-bytes-label"></span>
                 </div>
-                <textarea id="doc-memory-md" class="bots-code-area" rows="9"></textarea>
+                <div id="memory-sections" hidden>
+                  <label for="memory-facts" data-i18n="bots.memoryFacts">확인한 사실</label>
+                  <textarea id="memory-facts" class="bots-code-area" rows="2" disabled></textarea>
+                  <label for="memory-decisions" data-i18n="bots.memoryDecisions">결정한 일</label>
+                  <textarea id="memory-decisions" class="bots-code-area" rows="2" disabled></textarea>
+                  <label for="memory-threads" data-i18n="bots.memoryThreads">열린 질문</label>
+                  <textarea id="memory-threads" class="bots-code-area" rows="2" disabled></textarea>
+                </div>
+                <details class="bots-disclosure" id="memory-source">
+                  <summary data-i18n="bots.memorySource">기억 원문 편집</summary>
+                  <textarea id="doc-memory-md" class="bots-code-area" rows="9" disabled></textarea>
+                </details>
+                <details class="bots-disclosure" id="memory-conflict" hidden>
+                  <summary data-i18n="bots.memoryCurrent">저장된 역할·기억과 비교</summary>
+                  <pre></pre>
+                </details>
               </div>
 
               <div class="bots-inspector-actions">
-                <button type="button" class="bots-btn bots-btn-primary" id="btn-save-docs" data-i18n="bots.saveDocs">
+                <button type="button" class="bots-btn bots-btn-primary" id="btn-save-docs" data-i18n="bots.saveDocs" disabled>
                   저장
                 </button>
+                <button type="button" class="bots-btn bots-btn-secondary" id="btn-reload-docs" data-i18n="bots.reload" hidden>다시 읽기</button>
               </div>
-              <div class="bots-field-hint" id="inspector-feedback"></div>
+              <div class="bots-field-hint" id="inspector-feedback" role="status"></div>
             </div>
           </div>
 
@@ -601,7 +610,7 @@
           </div>
 
           <div class="bots-field" role="group" aria-labelledby="room-modal-picks-label">
-            <span class="bots-label" id="room-modal-picks-label" data-i18n="bots.roomMembersLabel">참여 봇 (클릭해 넣기 · 빼기)</span>
+            <span class="bots-label" id="room-modal-picks-label"></span>
             <div class="bots-room-picks" id="room-modal-picks"></div>
           </div>
 
@@ -623,7 +632,9 @@
 
         <div class="bots-modal-foot">
           <div class="bots-modal-foot-left">
-            <button type="button" class="bots-btn bots-btn-ghost" id="btn-room-modal-clear" hidden data-i18n="bots.clearRoom">대화 비우기</button>
+            <button type="button" class="bots-btn bots-btn-ghost bots-room-clear-btn" id="btn-clear-room" hidden
+              title="방 이름과 참여 봇은 그대로 두고 대화 기록만 모두 지웁니다"
+              data-i18n="bots.clearRoom" data-i18n-title="bots.clearRoomTitle">대화 비우기</button>
             <button type="button" class="bots-btn bots-btn-danger" id="btn-room-modal-delete" hidden data-i18n="bots.deleteRoom">방 삭제</button>
           </div>
           <div class="bots-modal-foot-right">
@@ -655,6 +666,25 @@
 
           <section class="bots-modal-section" aria-labelledby="bot-section-basic">
             <h3 class="bots-modal-section-title" id="bot-section-basic" data-i18n="bots.sectionBasic">기본 정보</h3>
+            <div class="bots-field">
+              <label class="bots-label" for="form-bot-name" data-i18n="bots.botNameLabel">표시 이름</label>
+              <input id="form-bot-name" class="bots-input" required />
+            </div>
+            <div class="bots-field">
+              <label class="bots-label" for="form-bot-summary" data-i18n="bots.botSummaryLabel">맡길 일 한 줄</label>
+              <input id="form-bot-summary" class="bots-input" required />
+            </div>
+          </section>
+
+          <details class="bots-disclosure" id="bot-options">
+            <summary>
+              <span data-i18n="bots.botOptions">캐릭터 · 연결 · 역할 설정</span>
+              <span id="bot-defaults"></span>
+            </summary>
+            <div class="bots-field">
+              <label class="bots-label" for="form-bot-id" data-i18n="bots.botIdLabel">봇 ID</label>
+              <input id="form-bot-id" class="bots-input" required maxlength="48" pattern="[a-z0-9][a-z0-9_\-]*" placeholder="bot-architect" />
+            </div>
             <div class="bots-field bots-autogen-box" id="autogen-panel" hidden>
               <label for="form-autogen-idea" data-i18n="bots.autogenIdeaLabel">봇 아이디어</label>
               <p class="bots-field-hint" id="autogen-hint" data-i18n="bots.autogenHint">한 줄로 설명하면 메인 모델이 이름·캐릭터·소울을 만들어 줍니다 (모델 사용량이 듭니다)</p>
@@ -686,23 +716,6 @@
                 </div>
               </div>
             </div>
-
-            <div class="bots-grid-2">
-              <div class="bots-field">
-                <label class="bots-label" for="form-bot-name" data-i18n="bots.botNameLabel">표시 이름</label>
-                <input id="form-bot-name" class="bots-input" required placeholder="아키텍트 봇" />
-              </div>
-              <div class="bots-field">
-                <label class="bots-label" for="form-bot-id" data-i18n="bots.botIdLabel">봇 ID</label>
-                <input id="form-bot-id" class="bots-input" required maxlength="48" pattern="[a-z0-9][a-z0-9_\-]*" placeholder="bot-architect" />
-              </div>
-            </div>
-
-            <div class="bots-field">
-              <label class="bots-label" for="form-bot-summary" data-i18n="bots.botSummaryLabel">역할 한 줄 요약</label>
-              <input id="form-bot-summary" class="bots-input" required placeholder="코드 구조와 성능 병목을 점검합니다." />
-            </div>
-          </section>
 
           <section class="bots-modal-section" aria-labelledby="bot-section-connection">
             <h3 class="bots-modal-section-title" id="bot-section-connection" data-i18n="bots.sectionConnection">연결 · 모델</h3>
@@ -899,6 +912,8 @@
               <p class="bots-field-hint" id="form-role-status" role="status" hidden></p>
             </div>
           </section>
+
+          </details>
 
           <div class="bots-modal-confirm" id="bot-delete-panel" data-tone="danger" hidden>
             <strong id="bot-delete-title"></strong>

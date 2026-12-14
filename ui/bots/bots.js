@@ -60,7 +60,7 @@
     roomDraft: [],
     roundActions: new Set(),
     unread: new Map(),
-    creatingChannel: false,
+    maxRoomMembers: null,
     activeBotId: null,
     messages: [],
     indexBySeq: new Map(),
@@ -70,6 +70,9 @@
     moods: {},
     approvals: [],
     routines: [],
+    routinesRevision: -1,
+    routinesUnavailable: false,
+    maxActiveRoutines: null,
     editingBotId: null,
     takeoverByBot: new Set(),
     pendingRelays: new Map(),
@@ -125,14 +128,12 @@
   let pendingRewind = null;
   let modalInitialSnapshot = "";
   let modalInitialRoleMd = "";
-  let modalLoadedDocs = null;
   let modalRoleDirty = false;
   let modalDocsState = "loaded";
-  let inspectorDocsBotId = null;
-  let inspectorSavedRoleMd = "";
-  let inspectorSavedMemoryMd = "";
-  let inspectorRoleDirty = false;
-  let inspectorMemoryDirty = false;
+  const docDrafts = new Map();
+  const savingDocs = new Set();
+  let inspectorDocs = null;
+  let inspectorRead = 0;
   let lastSharedSig = "";
   let lastRailSig = "";
   let lastMentionSig = "";
@@ -169,6 +170,11 @@
   let vaultSearchTimer = null;
   let vaultSearchSeq = 0;
   let channelVisit = 0;
+  let transcriptRead = 0;
+  let transcriptStatus = "ready";
+  let usageRead = 0;
+  const preparingFiles = new Map();
+  const pendingRewinds = new Set();
   let sendComposerMessageImpl = null;
   let failedOverrideSeq = 0;
   /* The saved API connection the form was filled from, while the form still holds its address. */
@@ -197,6 +203,11 @@
       if (spec.confirmStrip) spec.confirmStrip.hidden = true;
       spec.backdrop.hidden = false;
       spec.initialFocus?.focus();
+    },
+    setSaving(editor, saving) {
+      if (editor !== this.active) return;
+      editor.saving = saving;
+      editor.syncFooter();
     },
     requestClose() {
       const cur = this.active;
@@ -232,7 +243,7 @@
       '[tabindex]:not([tabindex="-1"])',
     ].join(", ");
     return [...modalEl.querySelectorAll(selector)].filter(
-      (el) => !el.closest("[hidden]") && el.offsetParent !== null,
+      (el) => !el.closest("[hidden], [inert]") && el.offsetParent !== null,
     );
   }
 
@@ -343,6 +354,7 @@
     roomModalTitle: document.getElementById("room-modal-title"),
     roomModalName: document.getElementById("room-modal-name"),
     roomModalTopic: document.getElementById("room-modal-topic"),
+    roomModalPicksLabel: document.getElementById("room-modal-picks-label"),
     roomModalPicks: document.getElementById("room-modal-picks"),
     roomModalShareNote: document.getElementById("room-modal-share-note"),
     roomModalHint: document.getElementById("room-modal-hint"),
@@ -354,7 +366,6 @@
     roomDeleteDesc: document.getElementById("room-delete-desc"),
     btnRoomConfirmDelete: document.getElementById("btn-room-confirm-delete"),
     btnRoomCancelDelete: document.getElementById("btn-room-cancel-delete"),
-    btnRoomModalClear: document.getElementById("btn-room-modal-clear"),
     btnRoomModalDelete: document.getElementById("btn-room-modal-delete"),
     btnRoomModalSave: document.getElementById("btn-room-modal-save"),
     btnRoomModalCancel: document.getElementById("btn-room-modal-cancel"),
@@ -368,6 +379,11 @@
     mentionChips: document.getElementById("mention-chips"),
     mentionPopup: document.getElementById("mention-popup"),
     routinesList: document.getElementById("routines-list"),
+    routineForm: document.getElementById("routine-form"),
+    routinePrompt: document.getElementById("routine-prompt"),
+    routineMinutes: document.getElementById("routine-minutes"),
+    routineSubmit: document.querySelector("#routine-form button[type=submit]"),
+    routineTarget: document.getElementById("routine-target"),
     routineLimits: document.getElementById("routine-limits"),
     routineSubscriptionNote: document.getElementById("routine-subscription-note"),
     oauthPill: document.getElementById("oauth-sync-pill"),
@@ -417,8 +433,15 @@
     btnStopTurn: document.getElementById("btn-stop-turn"),
     queueUsage: document.getElementById("queue-usage"),
     compileInfo: document.getElementById("last-compile-info"),
+    reloadTranscript: document.getElementById("btn-reload-transcript"),
     roleDoc: document.getElementById("doc-role-md"),
     memoryDoc: document.getElementById("doc-memory-md"),
+    memorySource: document.getElementById("memory-source"),
+    memorySections: document.getElementById("memory-sections"),
+    memoryFields: [...document.querySelectorAll("#memory-sections textarea")],
+    memoryConflict: document.getElementById("memory-conflict"),
+    saveDocs: document.getElementById("btn-save-docs"),
+    reloadDocs: document.getElementById("btn-reload-docs"),
     roleBytes: document.getElementById("role-bytes-label"),
     memoryBytes: document.getElementById("memory-bytes-label"),
     inspectorFeedback: document.getElementById("inspector-feedback"),
@@ -427,6 +450,8 @@
     btnToggleYolo: document.getElementById("btn-toggle-yolo"),
     modal: document.getElementById("bot-modal"),
     modalTitle: document.getElementById("modal-title"),
+    botOptions: document.getElementById("bot-options"),
+    botDefaults: document.getElementById("bot-defaults"),
     modalPreview: document.getElementById("modal-avatar-preview"),
     modalAccountStatus: document.getElementById("modal-account-status"),
     botBackupAccountsWrap: document.getElementById("bot-backup-accounts-wrap"),
@@ -510,7 +535,8 @@
 
   function updateDocByteLabels() {
     dom.roleBytes.textContent = `${utf8Len(dom.roleDoc.value).toLocaleString()} / ${MAX_ROLE_BYTES.toLocaleString()} B`;
-    dom.memoryBytes.textContent = `${utf8Len(dom.memoryDoc.value).toLocaleString()} / 8,192 B`;
+    const limit = state.maxMemoryBytes ? ` / ${state.maxMemoryBytes.toLocaleString()}` : "";
+    dom.memoryBytes.textContent = `${utf8Len(dom.memoryDoc.value).toLocaleString()}${limit} B`;
   }
 
   function updateFormRoleBytes() {
@@ -539,7 +565,7 @@
     const noBots = state.registry.bots.length === 0;
     dom.onboard.hidden = !noBots;
     dom.viewport.inert = noBots;
-    dom.empty.hidden = noBots || state.messages.length > 0;
+    dom.empty.hidden = noBots || transcriptStatus !== "ready" || state.messages.length > 0;
     renderMoreRound();
   }
 
@@ -565,6 +591,7 @@
     state.messages.forEach((msg, index) => {
       if (msg.seq != null) state.indexBySeq.set(msg.seq, index);
     });
+    if (state.approvals.length) renderApprovals();
   }
 
   function appendMessageIfNew(msg) {
@@ -877,6 +904,7 @@
   function recordSavedMemorySeq(channelId, seq) {
     if (seq == null) return;
     const ch = channelId || state.activeChannelId;
+    if (deletedChannelIds.has(ch)) return;
     const key = memoryKey(ch, seq);
     state.savedMemoryKeys.add(key);
     state.savingMemoryKeys.delete(key);
@@ -884,16 +912,6 @@
     if (room) {
       if (!Array.isArray(room.saved_memory_seqs)) room.saved_memory_seqs = [];
       if (!room.saved_memory_seqs.includes(seq)) room.saved_memory_seqs.push(seq);
-    } else {
-      state.rooms.set(ch, {
-        topic: "",
-        member_bot_ids: [],
-        discussion_max_turns: null,
-        extra_round_max_turns: null,
-        delegation_max_turns: null,
-        saved_memory_seqs: [seq],
-        forked_from: null,
-      });
     }
   }
 
@@ -957,12 +975,15 @@
     const shape = [ch, msg.seq, msg.kind, facts.first ? 1 : 0, facts.last ? 1 : 0, facts.divider ? 1 : 0, facts.replyTo];
     if (msg.kind === "human") {
       const editingSig = !msg._live && !msg._optimistic && isEditingHumanMsg(ch, msg.seq) ? 1 : 0;
+      if (editingSig) {
+        return [ch, msg.seq, msg.kind, facts.first ? 1 : 0, facts.divider ? 1 : 0, facts.replyTo, "editing"].join("|");
+      }
       const attSig = (msg.attachments || []).map((a) => `${a.stored_rel_path || a.display_path || a.path}:${a.is_image ? 1 : 0}`).join(",");
       return [...shape, msg.text?.length || 0, msg.attachments?.length || 0, attSig, editingSig, afterSig, lockedSig].join("|");
     }
     const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
     const mood = facts.first ? state.moods[msg.sender_id] || sender?.appearance?.mood || "idle" : "";
-    const standing = msg.kind === "delegation_plan" ? delegationSignature(msg) : "";
+    const standing = delegationView(msg)?.signature ?? "";
     const memorySaved = (msg.kind === "discussion_conclusion" || msg.kind === "delegation_result")
       ? `${isMemorySeqSaved(ch, msg.seq) ? 1 : 0}:${state.savingMemoryKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}:${state.handedOffIdeKeys.get(memoryKey(ch, msg.seq)) ?? ""}:${state.handingOffIdeKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}`
       : "";
@@ -979,8 +1000,9 @@
     const note = msg.kind === "system_handoff" || msg.kind === "turn_failed" || msg.kind === "discussion_skip";
     const conclusion = msg.kind === "discussion_conclusion" && !msg._live;
     // A plan the window can read is a card; any other is the chair's words, drawn as a bot's reply is.
-    const plan = msg.kind === "delegation_plan" && !msg._live ? delegationView(msg) : null;
-    const resultCard = msg.kind === "delegation_result" && !msg._live;
+    const delegation = delegationView(msg);
+    const plan = msg.kind === "delegation_plan" && delegation;
+    const resultCard = msg.kind === "delegation_result" && delegation;
     const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
     const provider = !mine ? (sender?.binding?.provider || "default") : "";
     node.className = [
@@ -1122,12 +1144,14 @@
     const editingThisHuman = mine && !msg._live && !msg._optimistic && typeof msg.seq === "number" && isEditingHumanMsg(msgChannelId, msg.seq);
 
     if (editingThisHuman) {
+      const edit = state.editingHumanMsg;
       const editBox = document.createElement("div");
       editBox.className = "bots-msg-edit-box";
       const editInput = document.createElement("textarea");
       editInput.className = "bots-textarea bots-msg-edit-input";
       editInput.rows = 2;
-      editInput.value = msg.text || "";
+      editInput.value = edit.text;
+      editInput.addEventListener("input", () => { edit.text = editInput.value; });
       editInput.setAttribute("aria-label", t("bots.msgEditInputAria", "메시지 수정"));
       const editActions = document.createElement("div");
       editActions.className = "bots-msg-edit-actions";
@@ -1144,28 +1168,58 @@
       forkSendBtn.className = "bots-btn bots-btn-primary bots-msg-edit-fork-send";
       forkSendBtn.textContent = t("bots.editForkAndSend", "새 방으로 분기해 보내기");
       const prevSeq = prevSeqBefore(msg);
-      forkSendBtn.addEventListener("click", (ev) => {
-        const nextText = editInput.value.trim();
-        if (!nextText) {
-          editInput.focus();
-          return;
-        }
-        void editAndForkSend(msgChannelId, prevSeq, nextText, ev);
-      });
-      rewindSendBtn.addEventListener("click", (ev) => {
-        const nextText = editInput.value.trim();
-        if (!nextText) {
-          editInput.focus();
-          return;
-        }
-        void editAndRewindSend(msgChannelId, prevSeq, nextText, ev);
-      });
+      const sync = () => {
+        for (const field of editBox.querySelectorAll("textarea, button")) field.disabled = Boolean(edit.pending);
+        editBox.setAttribute("aria-busy", String(Boolean(edit.pending)));
+      };
+      for (const button of [forkSendBtn, rewindSendBtn]) {
+        button.addEventListener("click", async (ev) => {
+          if (!edit.text.trim()) return editInput.focus();
+          if (edit.pending || edit !== state.editingHumanMsg || isChannelLocked(msgChannelId)) return;
+          edit.pending = true;
+          sync();
+          try {
+            await editAndSend(edit, prevSeq, button === forkSendBtn, ev);
+          } finally {
+            edit.pending = false;
+            sync();
+          }
+        });
+      }
       cancelEditBtn.addEventListener("click", () => {
         state.editingHumanMsg = null;
         vlist.refreshNow();
       });
+      editBox.appendChild(editInput);
+      if (edit.attachments.length) {
+        const files = buildMessageAttachments(edit.attachments, msgChannelId);
+        const replace = document.createElement("button");
+        replace.type = "button";
+        replace.className = "bots-btn bots-btn-secondary";
+        replace.textContent = t("bots.reattachFiles", "파일 다시 첨부");
+        replace.addEventListener("click", async (ev) => {
+          if (edit.pending || state.editingHumanMsg !== edit) return;
+          edit.pending = true;
+          sync();
+          try {
+            const picked = await invokePerson("bots_pick_context_files", { channel_id: msgChannelId }, ev);
+            if (edit !== state.editingHumanMsg || !picked?.length) return;
+            edit.attachments = picked;
+            files.replaceChildren(...picked.map((att) => buildAttachmentChip(att, { channelId: msgChannelId })));
+            dom.compileInfo.textContent = "";
+          } catch (err) {
+            if (edit === state.editingHumanMsg) dom.compileInfo.textContent = plainError(err);
+          } finally {
+            edit.pending = false;
+            sync();
+          }
+        });
+        editBox.appendChild(files);
+        editActions.appendChild(replace);
+      }
       editActions.append(cancelEditBtn, rewindSendBtn, forkSendBtn);
-      editBox.append(editInput, editActions);
+      editBox.appendChild(editActions);
+      sync();
       col.appendChild(editBox);
       return;
     }
@@ -1181,12 +1235,7 @@
     if (resultCard) bubble.classList.add("bots-result");
     if (msg._live && msg.text) bubble.classList.add("is-streaming");
     if (mine && Array.isArray(msg.attachments) && msg.attachments.length) {
-      const attList = document.createElement("div");
-      attList.className = "bots-msg-attachments";
-      for (const att of msg.attachments) {
-        attList.appendChild(buildAttachmentChip(att, { removable: false, channelId: msgChannelId }));
-      }
-      bubble.appendChild(attList);
+      bubble.appendChild(buildMessageAttachments(msg.attachments, msgChannelId));
     }
     const words = document.createElement("div");
     words.className = "bots-msg-text";
@@ -1211,7 +1260,7 @@
     } else if (plan) {
       renderDelegationCard(words, plan);
     } else if (resultCard) {
-      renderResultCells(words, msg);
+      renderResultCells(words, msg, resultCard);
     } else {
       // What a bot wrote is read as markdown. The person's own words stand as typed.
       words.classList.add("bots-md");
@@ -1314,7 +1363,7 @@
         editBtn.disabled = locked;
         editBtn.addEventListener("click", () => {
           if (isChannelLocked(msgChannelId)) return;
-          state.editingHumanMsg = { channelId: msgChannelId, seq: msg.seq };
+          state.editingHumanMsg = { channelId: msgChannelId, seq: msg.seq, text: msg.text ?? "", attachments: msg.attachments ?? [] };
           vlist.refreshNow();
           node.querySelector(".bots-msg-edit-input")?.focus();
         });
@@ -1324,26 +1373,18 @@
     }
   }
 
-  /* The chair's closing turn is written as labelled lines (`CONCLUSION:`, an optional `DISSENT:`, `NEXT:`), in the
-   * person's language after the label. Each label opens its cell; words before any label belong to the conclusion, and
-   * a reply that kept none of them is shown whole as the conclusion rather than dropped. */
-  function parseConclusion(text) {
-    const parts = { conclusion: "", dissent: "", next: "" };
-    const keys = { CONCLUSION: "conclusion", DISSENT: "dissent", NEXT: "next" };
-    let at = "conclusion";
+  // A chair's unlabelled words belong in the first cell. Only the labels of this card start a new cell.
+  function parseCardSections(text, parts) {
+    let at = Object.keys(parts)[0];
     for (const line of String(text ?? "").split("\n")) {
-      const label = /^\s*(?:[-*#>\s]*)(?:\*\*|__)?(CONCLUSION|DISSENT|NEXT)(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?(.*)$/i.exec(line);
-      if (label) {
-        at = keys[label[1].toUpperCase()];
+      const label = /^[-*#>\s]*(?:__)?([a-z]+)(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?(.*)$/i.exec(line);
+      if (label && Object.hasOwn(parts, label[1].toLowerCase())) {
+        at = label[1].toLowerCase();
         parts[at] = parts[at] ? `${parts[at]}\n${label[2]}` : label[2];
       } else {
         parts[at] = parts[at] || line.trim() ? `${parts[at]}\n${line}` : parts[at];
       }
     }
-    return trimCardSections(parts);
-  }
-
-  function trimCardSections(parts) {
     // NEXT on its own line keeps the first step's indent. Inline steps start at the label's base.
     for (const key of Object.keys(parts)) {
       parts[key] = key === "next" ? parts[key].replace(/^(?:[^\S\n]*\n)+/, "").trimEnd() : parts[key].trim();
@@ -1407,19 +1448,6 @@
     dom.compileInfo.replaceChildren(ideHandoffNotice);
   }
 
-  function syncInspectorMemoryDocs(botId, docs) {
-    if (!docs || !botId || botId !== state.activeBotId || botId !== inspectorDocsBotId) return;
-    if (docs.role_md != null) {
-      inspectorSavedRoleMd = docs.role_md;
-      if (!inspectorRoleDirty) dom.roleDoc.value = docs.role_md;
-    }
-    if (docs.memory_md != null) {
-      inspectorSavedMemoryMd = docs.memory_md;
-      if (!inspectorMemoryDirty) dom.memoryDoc.value = docs.memory_md;
-    }
-    updateDocByteLabels();
-  }
-
   function extractVaultRefsFromText(text) {
     return [...new Set(Array.from(String(text || "").matchAll(/\[\[([^\]]+)\]\]/g), (m) => m[1].trim()).filter(Boolean))];
   }
@@ -1477,44 +1505,79 @@
     const bar = document.createElement("div");
     bar.className = "bots-memory-proposal-bar";
     if (items.length) {
+      const targetBotId = msg.sender_id;
+      const target = state.registry.bots.find((bot) => bot.id === targetBotId);
+      const bot = target ? recipientName(target) : targetBotId;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "bots-btn bots-btn-secondary bots-btn-memory-save";
       const saved = isMemorySeqSaved(channelId, msg.seq);
       const saving = state.savingMemoryKeys.has(key);
-      btn.disabled = saved || saving;
+      btn.disabled = saved || saving || !target;
       if (saved) {
         btn.dataset.saved = "true";
-        btn.textContent = t("bots.addedToMemory", "기억에 저장됨");
+        btn.textContent = t("bots.addedToMemory", "{{bot}} 기억에 저장됨", { bot });
       } else {
-        btn.textContent = t("bots.addToMemory", "기억에 추가");
+        btn.textContent = t("bots.addToMemory", "{{bot}} 기억에 추가", { bot });
       }
       if (saving) btn.setAttribute("aria-busy", "true");
       btn.addEventListener("click", async (ev) => {
-        const targetBotId = msg.sender_id || state.activeBotId;
-        if (!targetBotId || isMemorySeqSaved(channelId, msg.seq) || state.savingMemoryKeys.has(key)) return;
+        if (!target || isMemorySeqSaved(channelId, msg.seq) || state.savingMemoryKeys.has(key)) return;
+        if (docDrafts.get(targetBotId)?.memory != null || savingDocs.has(targetBotId)) {
+          dom.compileInfo.textContent = t("bots.saveMemoryFirst", "{{bot}}의 편집 중인 기억을 먼저 저장하세요.", { bot });
+          return;
+        }
         state.savingMemoryKeys.add(key);
+        savingDocs.add(targetBotId);
+        syncDocControls();
         vlist.refreshNow();
         try {
           const docs = await invokePerson("bots_append_memory", {
             bot_id: targetBotId,
             channel_id: channelId,
-            heading: "## Active Decisions",
+            heading: state.memoryHeadings[1],
             items,
             source_seq: msg.seq,
           }, ev);
           recordSavedMemorySeq(channelId, msg.seq);
-          syncInspectorMemoryDocs(targetBotId, docs);
+          if (docs?.bot_id === targetBotId) syncInspectorDocs(docs);
+          if (state.activeChannelId === channelId) dom.compileInfo.textContent = "";
         } catch (err) {
-          dom.compileInfo.textContent = plainError(err);
+          if (state.activeChannelId === channelId) dom.compileInfo.textContent = plainError(err, { bot });
         } finally {
           state.savingMemoryKeys.delete(key);
+          savingDocs.delete(targetBotId);
+          syncDocControls();
           vlist.refreshNow();
         }
       });
       bar.appendChild(btn);
     }
     if (handoffSpec) {
+      if (handoffSpec.nextItems.length) {
+        const steps = document.createElement("details");
+        steps.className = "bots-disclosure bots-next-steps";
+        const summary = document.createElement("summary");
+        summary.textContent = t("bots.nextToDraft", "다음 할 일을 입력란에 추가");
+        steps.appendChild(summary);
+        for (const item of handoffSpec.nextItems) {
+          const step = document.createElement("button");
+          step.type = "button";
+          step.className = "bots-btn bots-btn-ghost";
+          step.textContent = item;
+          step.addEventListener("click", () => {
+            if (channelId !== state.activeChannelId) return;
+            const input = dom.composerInput;
+            const end = input.value.length;
+            input.setRangeText((end && !input.value.endsWith("\n") ? "\n" : "") + item, end, end, "end");
+            steps.open = false;
+            input.focus();
+            syncComposerTarget();
+          });
+          steps.appendChild(step);
+        }
+        bar.appendChild(steps);
+      }
       const handoffBtn = document.createElement("button");
       handoffBtn.type = "button";
       handoffBtn.className = "bots-btn bots-btn-secondary bots-btn-ide-handoff";
@@ -1527,7 +1590,7 @@
         handoffBtn.dataset.handedOff = "true";
         handoffBtn.textContent = t("bots.handedOffToIde", "IDE 초안 다시 보내기");
       } else {
-        handoffBtn.textContent = t("bots.handoffToIde", "IDE 작업으로 보내기");
+        handoffBtn.textContent = t("bots.handoffToIde", "IDE에 초안 보내기");
       }
       if (handingOff) handoffBtn.setAttribute("aria-busy", "true");
       handoffBtn.addEventListener("click", async (ev) => {
@@ -1563,7 +1626,7 @@
   /* The conclusion card: two cells, what the room concluded (and, only when someone still disagrees, one line of
    * it) and what to do next. */
   function renderConclusionCells(host, msg) {
-    const parts = parseConclusion(typeof msg === "string" ? msg : msg?.text);
+    const parts = parseCardSections(typeof msg === "string" ? msg : msg?.text, { conclusion: "", dissent: "", next: "" });
     const cell = (heading, body, extra) => {
       const box = document.createElement("section");
       box.className = "bots-conclusion-cell";
@@ -1628,11 +1691,19 @@
     return null;
   }
 
+  function approvalForShare(card, plan, share) {
+    return card.status === "pending" && card.trigger_seq != null && card.trigger_seq === plan.seq
+      && card.channel_id === plan.channel_id && !share.skipped && card.bot_id === share.id.toLowerCase();
+  }
+
   /* How a delegation stands, read from what the room holds: each member's reply to the plan says whether it is done,
    * waiting on the person or did not run; a member with no reply is working (its turn is on), waiting on a card of the
    * person's, still to come, or — when nothing runs any more — stopped. Nothing here is kept: it is read again from the
    * room's lines whenever a row is drawn. */
-  function delegationView(planMsg) {
+  function delegationView(msg) {
+    if (msg._live || (msg.kind !== "delegation_plan" && msg.kind !== "delegation_result")) return null;
+    const planMsg = msg.kind === "delegation_plan" ? msg : state.messages[state.indexBySeq.get(msg.reply_to_seq)];
+    if (planMsg?.kind !== "delegation_plan" || planMsg.channel_id !== msg.channel_id || planMsg.sender_id !== msg.sender_id) return null;
     const plan = confirmedDelegationPlan(planMsg.delegation_plan);
     if (!plan) return null;
     const channelId = planMsg.channel_id ?? state.activeChannelId;
@@ -1651,7 +1722,7 @@
     const live = !result && (isChannelLocked(channelId) || plan.shares.some((share) => turnOn(memberBot(share))));
     const members = plan.shares.map((share) => {
       const bot = memberBot(share);
-      const base = { ...share, bot, name: bot?.name ?? share.id };
+      const base = { ...share, bot, name: bot ? recipientName(bot) : share.id };
       if (share.skipped) return { ...base, state: "skipped" };
       const reply = replies.get(bot?.id ?? share.id);
       if (reply) {
@@ -1659,7 +1730,7 @@
         const waiting = reply.kind === "delegation_waiting" || reply.kind === "system_handoff";
         return { ...base, state: done ? "done" : waiting ? "waiting_person" : "failed" };
       }
-      if (bot && state.approvals.some((card) => card.status === "pending" && card.bot_id === bot.id && card.channel_id === channelId)) {
+      if (bot && state.approvals.some((card) => approvalForShare(card, planMsg, share))) {
         return { ...base, state: "waiting_person" };
       }
       if (bot && isBusyMood(botMood(bot)) && turnOn(bot)) return { ...base, state: "working" };
@@ -1679,10 +1750,6 @@
       phase,
       signature: [phase, ...members.map((member) => `${member.id}:${member.state}`), document.documentElement.lang].join(","),
     };
-  }
-
-  function delegationSignature(planMsg) {
-    return delegationView(planMsg)?.signature ?? "";
   }
 
   /* A standing is a word and a shape, never a colour alone. */
@@ -1767,35 +1834,14 @@
     host.replaceChildren(...[view.lead && words(view.lead), title, list, bar, caption, view.tail && words(view.tail)].filter(Boolean));
   }
 
-  /* The chair's last turn of a delegation is written as four labelled lines (`RESULT:`, `WHO:`, `REMAINING:`, `NEXT:`),
-   * in the person's language after the label. As with the conclusion, words before any label belong to the result, and
-   * a reply that kept none of the labels is shown whole as the result rather than dropped. */
-  function parseResult(text) {
-    const parts = { result: "", who: "", remaining: "", next: "" };
-    const keys = { RESULT: "result", WHO: "who", REMAINING: "remaining", NEXT: "next" };
-    let at = "result";
-    for (const line of String(text ?? "").split("\n")) {
-      const label = /^\s*(?:[-*#>\s]*)(?:\*\*|__)?(RESULT|WHO|REMAINING|NEXT)(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?(.*)$/i.exec(line);
-      if (label) {
-        at = keys[label[1].toUpperCase()];
-        parts[at] = parts[at] ? `${parts[at]}\n${label[2]}` : label[2];
-      } else {
-        parts[at] = parts[at] || line.trim() ? `${parts[at]}\n${line}` : parts[at];
-      }
-    }
-    return trimCardSections(parts);
-  }
-
   /* The result card: four cells — what came of it, who did what, what is left (any member still waiting on the
    * person, or that did not run, is named there) and what to do next. The third cell does not rest on the chair's words
    * alone: each member of the plan that waits on the person or failed is listed from how the room stands, so none
    * vanishes from the card whatever the chair wrote. */
-  function renderResultCells(host, msg) {
-    const parts = parseResult(msg.text);
+  function renderResultCells(host, msg, view) {
+    const parts = parseCardSections(msg.text, { result: "", who: "", remaining: "", next: "" });
     const nothingLeft = EMPTY_ITEM.test(parts.remaining);
-    const plan = state.messages[state.indexBySeq.get(msg.reply_to_seq)];
-    const view = plan?.kind === "delegation_plan" ? delegationView(plan) : null;
-    const open = (view?.members ?? []).filter((member) => member.state === "waiting_person" || member.state === "failed");
+    const open = view.members.filter((member) => member.state === "waiting_person" || member.state === "failed");
     const cell = (heading, body, { marked = false, standing = [] } = {}) => {
       const box = document.createElement("section");
       box.className = "bots-result-cell";
@@ -1928,7 +1974,7 @@
   /* What a failed call says to the person: one sentence in their language, never the words the backend failed with —
    * a Rust error's text, an enum's name or `Error: …`. A refusal the window knows has its own sentence; any other
    * failure is told as one that did not go through (audit item 2). */
-  function plainError(err) {
+  function plainError(err, ctx = {}) {
     const words = errorWords(err);
     const known = [
       // The draft's wall was reached (`timed_out`, the backend's own word for it).
@@ -1942,11 +1988,18 @@
       [/bot registry capacity exceeded/i, () => t("bots.errBotLimit", "봇을 더 만들 수 없습니다. 쓰지 않는 봇을 지운 뒤 다시 시도하세요.")],
       [/ROLE\.md cannot be empty/i, () => t("bots.errRoleEmpty", "역할을 비워 둘 수 없습니다.")],
       [/ROLE\.md size .* exceeds limit/i, () => t("bots.errRoleLong", "역할이 너무 깁니다. 줄인 뒤 저장하세요.")],
-      [/routine interval .* below minimum/i, () => t("bots.errRoutineShort", "반복 간격은 15분 이상이어야 합니다.")],
+      [/^memory_heading_required$/, () => t("bots.memoryHeading", "첫 줄에 {{heading}} 같은 기억 제목을 넣어 주세요.", { heading: state.memoryHeadings[0] })],
+      [/^memory_too_large$/, () => t("bots.memoryFull", "{{bot}}의 기억이 한도를 넘었습니다. {{bot}}의 역할·기억 편집에서 내용을 줄인 뒤 다시 저장하세요.", {
+        bot: ctx?.bot || activeBot()?.name || state.activeBotId || "bot",
+      })],
+      [/^docs_changed$/, () => t("bots.memoryChanged", "저장된 역할이나 기억이 바뀌었습니다. 원문과 비교한 뒤 다시 저장하세요.")],
+      [/routine interval .* below minimum/i, () => t("bots.errRoutineShort", "반복 간격은 {{min}}분 이상이어야 합니다.", { min: dom.routineMinutes.min })],
+      [/^bot_id_reserved$/, () => t("bots.botIdReserved", "기존 루틴이 쓰는 ID입니다. 다른 ID를 쓰거나 그 루틴을 먼저 삭제하세요.")],
+      [/^routine_save_failed$/, () => t("bots.routineWriteFailed", "루틴을 저장하지 못했습니다. 기존 일정은 바뀌지 않았습니다.")],
       [/routine capacity exceeded/i, () => t("bots.errRoutineLimit", "루틴을 더 만들 수 없습니다. 쓰지 않는 루틴을 지운 뒤 다시 시도하세요.")],
       [/invalid channel name/i, () => t("bots.channelNameInvalid", "방 이름을 확인하세요. 1~40자로 적고, 줄바꿈이나 제어 문자는 쓸 수 없습니다.")],
       [/invalid room topic/i, () => t("bots.errRoomTopic", "방 주제를 확인하세요. 한 줄로 120자 안에 적고, 제어 문자는 쓸 수 없습니다.")],
-      [/invalid room members/i, () => t("bots.errRoomMembers", "참여 봇을 확인하세요. 없는 봇을 넣었거나 6명을 넘었습니다.")],
+      [/invalid room members/i, () => t("bots.errRoomMembers", "참여할 봇을 중복 없이 최대 {{max}}개까지 선택하세요.", { max: state.maxRoomMembers })],
       [/^channel_already_exists:/i, () => t("bots.errChannelAlreadyExists", "이미 있는 방입니다")],
       [/^cannot_delete_main_channel$/i, () => t("bots.errCannotDeleteMainChannel", "기본 대화방(#ch-main)은 삭제할 수 없습니다.")],
       [/^channel_busy$/i, () => t("bots.errChannelBusy", "진행 중인 대화가 끝나야 방을 삭제할 수 있습니다.")],
@@ -1961,7 +2014,7 @@
       [/^channels_meta_unreadable$/i, () => t("bots.errChannelsMetaUnreadable", "대화방 설정 파일을 읽을 수 없어 변경을 중단했습니다.")],
       [/^channel_not_found$/i, () => t("bots.errChannelNotFound", "이미 삭제되었거나 찾을 수 없는 대화방입니다.")],
       [/^queue_unavailable$/i, () => t("bots.errQueueUnavailable", "대기 줄 상태를 확인할 수 없어 지금은 처리할 수 없습니다.")],
-      [/^routines_unavailable$/i, () => t("bots.roomDeleteBlockedRoutinesUnavailable", "루틴 상태를 확인할 수 없어 삭제할 수 없습니다")],
+      [/^routines_unavailable$/i, () => t("bots.routinesUnavailable", "루틴 파일을 확인할 수 없습니다. 파일을 확인한 뒤 다시 시도하세요.")],
       [/\battachment_too_large\b/i, () => errorKindNote("attachment_too_large")],
       [/\battachment_retry_reselect\b/i, () => errorKindNote("attachment_retry_reselect")],
       // What the form's own fields can be refused for (core `BotsError`): each says which field to fix and how.
@@ -1977,6 +2030,10 @@
 
   function plainRoomError(err, busyMessage) {
     return /^channel_busy$/i.test(errorWords(err).trim()) ? busyMessage : plainError(err);
+  }
+
+  function plainRewindError(err) {
+    return plainRoomError(err, t("bots.rewindBusy", "진행 중인 대화나 승인 대기가 끝나야 되감을 수 있습니다."));
   }
 
   function providerMeta(provider) {
@@ -2465,6 +2522,10 @@
     return name && !nameIsShared(bot) && mentionedBots(`@${name}`)[0] === bot ? name : bot.id;
   }
 
+  function recipientName(bot) {
+    return nameIsShared(bot) ? `${bot.name} (${bot.id})` : bot.name;
+  }
+
   function renderMentionChips() {
     if (!dom.mentionChips) return;
     const mentionSig = state.registry.bots.map((b) => `${b.id}:${b.name}`).join(",");
@@ -2476,7 +2537,7 @@
       chip.type = "button";
       chip.className = "bots-mention-chip";
       chip.dataset.botId = bot.id;
-      chip.textContent = nameIsShared(bot) ? `@${bot.name} (${bot.id})` : `@${bot.name}`;
+      chip.textContent = `@${recipientName(bot)}`;
       chip.addEventListener("click", () => {
         const prefix = dom.composerInput.value && !dom.composerInput.value.endsWith(" ") ? " " : "";
         dom.composerInput.value += `${prefix}@${mentionAlias(bot)} `;
@@ -2490,10 +2551,10 @@
   }
 
   // Match parse_mentioned_bot_ids: longest alias first, ID before a name of equal length.
-  function mentionedBots(text, excludeBotId = null) {
+  function mentionedBots(text) {
     const ats = [...text.matchAll(/(?<![\p{Alphabetic}\p{N}_])@/gu)];
     if (!ats.length) return [];
-    const bots = state.registry.bots.filter((bot) => bot.id !== excludeBotId);
+    const bots = state.registry.bots;
     const aliases = [
       ...bots.map((bot) => ({ bot, alias: bot.id, flags: "i" })),
       ...bots.map((bot) => ({ bot, alias: bot.name.trim(), flags: "iu" })),
@@ -2629,7 +2690,7 @@
   }
 
   function rememberChannel(room) {
-    if (!room?.id) return;
+    if (!room?.id || deletedChannelIds.has(room.id)) return;
     if (!state.channels.includes(room.id)) state.channels.push(room.id);
     if (room.display_name) state.channelNames.set(room.id, room.display_name);
     const prev = state.rooms.get(room.id);
@@ -2677,38 +2738,42 @@
     return roomMembers(channelId).length >= 2;
   }
 
-  /* Who a send goes to: the tagged bot alone, else the room's chair when the room discusses, else the bot in view. */
-  function composerTarget(text, tags = mentionedBots(text), members = roomMembers()) {
+  /* The first recipient. The runtime, not the window, schedules subsequent mentions. */
+  function composerTarget(tags, members = roomMembers()) {
     return tags[0] || (members.length >= 2 ? members[0] : activeBot());
   }
 
-  /* What a send costs and who receives it before sending: a tag runs one bot alone; otherwise the chair receives
-   * untagged messages (direct answer, topic discussion or task split up to server-computed turn caps) on all
-   * participating room accounts. */
   function renderDiscussionCost(members = roomMembers(), tags = mentionedBots(dom.composerInput.value.trim())) {
-    const chair = members[0];
     const tagged = tags[0];
-    const name = tagged && (nameIsShared(tagged) ? `${tagged.name} (${tagged.id})` : tagged.name);
-    const words = members.length < 2
-      ? tags.length > 1 ? t("bots.firstRecipient", "@{{name}}에게 먼저 전송", { name }) : ""
-      : !tagged ? t("bots.chairRecipient", "진행자 {{chair}}에게 전송", { chair: chair.name })
-        : tags.length > 1 ? t("bots.firstTagged", "첫 멘션 @{{name}}만 응답 · 1턴", { name })
-          : t("bots.costTagged", "@{{name}}만 응답 · 1턴", { name });
+    const target = composerTarget(tags, members);
+    const name = target && recipientName(target);
+    let words = "";
+    if (tags.length > 1) {
+      words = t("bots.firstRecipient", "@{{name}}에게 먼저 전송 · 다음 후보: {{peers}}", {
+        name, peers: tags.slice(1).map((bot) => `@${recipientName(bot)}`).join(", "),
+      });
+    } else if (tagged) {
+      words = t("bots.costTagged", "@{{name}}만 응답 · 1턴", { name });
+    } else if (members.length >= 2) {
+      words = t("bots.chairRecipient", "진행자 {{chair}}에게 전송", { chair: name });
+    } else if (target && (members.length || dom.composerInput.value.trim())) {
+      words = t("bots.directRecipient", "{{name}}에게 전송", { name });
+    }
     dom.discussionCost.hidden = !words;
     if (dom.discussionCost.textContent !== words) dom.discussionCost.textContent = words;
     dom.discussionCost.dataset.tagged = String(Boolean(tagged));
     const caps = roomTurnCaps(activeChannelInfo());
-    const details = tagged ? `@${name} · ${botAccountDisplay(tagged)}`
+    const details = tagged ? tags.map((bot) => `@${recipientName(bot)} · ${botAccountDisplay(bot)}`).join(" / ")
       : members.length < 2 ? ""
         : (caps.discussionMaxTurns !== null && caps.delegationMaxTurns !== null)
           ? t("bots.costDiscussionHint", "진행자({{chair}})가 받아 인사면 바로 답하고, 주제면 토론(최대 {{turns}}턴)·업무면 분담(최대 {{delegateTurns}}턴)합니다 · 사용 계정: {{accounts}} · 한 봇만 부르려면 @태그", {
-            chair: chair.name,
+            chair: name,
             turns: caps.discussionMaxTurns,
             delegateTurns: caps.delegationMaxTurns,
             accounts: roomAccountSummary(members),
           })
           : t("bots.costDiscussionHintNoCaps", "진행자({{chair}})가 받아 인사면 바로 답하고, 주제면 토론·업무면 분담합니다 · 사용 계정: {{accounts}} · 한 봇만 부르려면 @태그", {
-            chair: chair.name,
+            chair: name,
             accounts: roomAccountSummary(members),
           });
     dom.roomCostDetails.hidden = !details;
@@ -3063,7 +3128,8 @@
   }
 
   async function refreshChannelUsageRollup(channelId = state.activeChannelId) {
-    if (!channelId) return;
+    if (!channelId || channelId !== state.activeChannelId) return;
+    const read = ++usageRead;
     const current = currentChannelRead(channelId);
     let rollup = null;
     try {
@@ -3071,7 +3137,7 @@
     } catch {
       rollup = null;
     }
-    if (!current()) return;
+    if (!current() || read !== usageRead) return;
     if (!rollup) state.seenUsageSeqsByChannel.delete(channelId);
     if (rollup) state.usageRollupByChannel.set(channelId, rollup);
     else state.usageRollupByChannel.delete(channelId);
@@ -3122,13 +3188,20 @@
     dom.roomTopic.textContent = topic === label || topic === `#${label}` ? "" : topic;
     const chips = document.createDocumentFragment();
     members.forEach((bot, index) => {
+      if (members.length < 2) {
+        const member = document.createElement("span");
+        member.className = "bots-room-chip";
+        member.textContent = recipientName(bot);
+        chips.appendChild(member);
+        return;
+      }
       const chip = document.createElement("button");
       chip.type = "button";
       chip.className = index === 0 ? "bots-room-chip is-chair" : "bots-room-chip";
       chip.dataset.botId = bot.id;
       chip.setAttribute("aria-pressed", String(index === 0));
       const name = document.createElement("span");
-      name.textContent = bot.name;
+      name.textContent = recipientName(bot);
       chip.appendChild(name);
       if (index === 0) {
         const role = document.createElement("span");
@@ -3145,15 +3218,19 @@
   }
 
   /* Saves what a room carries; what the change leaves out stays as it was. */
-  async function saveRoom(change, ev) {
-    const channel_id = state.activeChannelId;
+  async function saveRoom(channel_id, { display_name, topic, member_bot_ids: members }, ev) {
     const room = state.rooms.get(channel_id);
-    const saved = await invokePerson("bots_update_channel_meta", {
-      channel_id,
-      display_name: change.display_name ?? null,
-      topic: change.topic ?? room?.topic ?? "",
-      member_bot_ids: change.member_bot_ids ?? roomMembers(channel_id).map((bot) => bot.id),
-    }, ev);
+    // Sending the inherited roster back would turn a topic edit into a membership choice.
+    const unchanged = members.length === room?.member_bot_ids.length
+      && members.every((id, i) => id === room.member_bot_ids[i]);
+    const saved = channel_id
+      ? await invokePerson("bots_update_channel_meta", {
+        channel_id,
+        display_name: display_name && display_name !== state.channelNames.get(channel_id) ? display_name : null,
+        topic: topic ?? room?.topic ?? "",
+        member_bot_ids: unchanged ? null : members,
+      }, ev)
+      : await invokePerson("bots_create_room", { name: display_name, topic, member_bot_ids: members }, ev);
     rememberChannel(saved);
     renderChannels();
     renderStageBanner();
@@ -3164,7 +3241,7 @@
   async function promoteMember(botId, ev) {
     const ids = roomMembers().map((bot) => bot.id);
     try {
-      await saveRoom({ member_bot_ids: [botId, ...ids.filter((id) => id !== botId)] }, ev);
+      await saveRoom(state.activeChannelId, { member_bot_ids: [botId, ...ids.filter((id) => id !== botId)] }, ev);
     } catch (err) {
       dom.compileInfo.textContent = plainError(err);
     }
@@ -3196,6 +3273,9 @@
   }
 
   function renderRoomPicks() {
+    dom.roomModalPicksLabel.textContent = t("bots.roomMembersLabel", "참여 봇 {{count}}개 · 직접 선택은 최대 {{max}}개", {
+      count: state.roomDraft.length, max: state.maxRoomMembers,
+    });
     const picks = document.createDocumentFragment();
     for (const bot of state.registry.bots) {
       const at = state.roomDraft.indexOf(bot.id);
@@ -3204,7 +3284,7 @@
       pick.className = at >= 0 ? "bots-room-chip is-picked" : "bots-room-chip";
       pick.setAttribute("aria-pressed", String(at >= 0));
       pick.dataset.botId = bot.id;
-      pick.textContent = at >= 0 ? `${at + 1} · ${bot.name}` : bot.name;
+      pick.textContent = at >= 0 ? `${at + 1} · ${recipientName(bot)}` : recipientName(bot);
       pick.addEventListener("click", () => {
         state.roomDraft = at >= 0 ? state.roomDraft.filter((id) => id !== bot.id) : [...state.roomDraft, bot.id];
         renderRoomPicks();
@@ -3218,12 +3298,21 @@
   function setRoomDeleteConfirming(open) {
     dom.roomDeletePanel.hidden = !open;
     if (!open) pendingDeleteRoomId = null;
+    syncRoomModalFooter();
+    if (open) dom.roomDeletePanel.scrollIntoView({ block: "nearest" });
+  }
+
+  function syncRoomModalFooter() {
+    const open = !dom.roomDeletePanel.hidden;
+    const saving = Boolean(modalCtrl.active?.saving);
+    dom.roomModalName.readOnly = dom.roomModalTopic.readOnly = saving;
+    dom.roomModalPicks.inert = saving;
     dom.roomModalFoot?.classList.toggle("is-confirming-delete", open);
-    dom.btnRoomModalClear.disabled = open;
-    dom.btnRoomModalDelete.disabled = open;
+    dom.btnClearRoom.disabled = open || saving;
+    dom.btnRoomModalDelete.disabled = open || saving;
     dom.btnRoomModalCancel.disabled = open;
-    dom.btnRoomModalSave.disabled = open;
-    if (open) dom.roomDeletePanel?.scrollIntoView({ block: "nearest" });
+    dom.btnRoomModalSave.disabled = open || saving;
+    dom.btnRoomModalSave.setAttribute("aria-busy", String(saving));
   }
 
   function closeRoomDeleteStrip(restoreFocus = false) {
@@ -3302,7 +3391,7 @@
     dom.roomModalName.value = creating ? "" : (state.channelNames.get(channelId) ?? "");
     dom.roomModalTopic.value = creating ? "" : (room?.topic ?? "");
     state.roomDraft = creating ? [] : roomMembers(channelId).map((bot) => bot.id);
-    dom.btnRoomModalClear.hidden = creating;
+    dom.btnClearRoom.hidden = creating;
     dom.btnRoomModalDelete.hidden = creating || channelId === "ch-main";
     setRoomDeleteConfirming(false);
     showRoomDuplicate("");
@@ -3313,6 +3402,7 @@
     modalCtrl.open({
       backdrop: dom.roomModal,
       modal: dom.roomModalForm,
+      syncFooter: syncRoomModalFooter,
       opener,
       initialFocus: creating ? dom.roomModalName : dom.roomModalTopic,
       isDirty: isRoomModalDirty,
@@ -3382,14 +3472,14 @@
     dom.btnCancelClearRoom.focus();
   }
 
-  function applyChannelCleared(channelId) {
-    if (!channelId) return;
+  function forgetChannelActivity(channelId) {
     bumpChannelClearGen(channelId);
     clearCancelledStreamsForChannel(channelId);
-    clearMemoryKeysForChannel(channelId);
     state.unread.delete(channelId);
     state.pendingRelays.delete(channelId);
     state.discardedRelays.delete(channelId);
+    state.stoppedPlans.delete(channelId);
+    state.relayDeltaVersions.delete(channelId);
     state.discussionProgressByChannel.delete(channelId);
     state.activeDiscussionChannels.delete(channelId);
     state.failedTurnsByChannel.delete(channelId);
@@ -3402,7 +3492,6 @@
     }
     state.usageRollupByChannel.delete(channelId);
     state.seenUsageSeqsByChannel.delete(channelId);
-    state.undoRewindChannels.delete(channelId);
     state.backgroundActiveByChannel.delete(channelId);
     evictChannelAttachmentPreviews(channelId);
     clearChannelStream(channelId);
@@ -3414,16 +3503,21 @@
       closeRewindPanel();
     }
     if (channelId === state.activeChannelId) {
-      state.messages = [];
-      state.seenSeqs.clear();
-      state.indexBySeq = new Map();
       state.nextBeforeOffset = null;
       state.hasMore = false;
-      closeClearRoomPanel();
-      closeRewindPanel();
+      setTranscriptStatus("ready");
+      resetMessages([]);
+    }
+  }
+
+  function applyChannelCleared(channelId) {
+    if (!channelId) return;
+    forgetChannelActivity(channelId);
+    clearMemoryKeysForChannel(channelId);
+    state.undoRewindChannels.delete(channelId);
+    if (channelId === state.activeChannelId) {
+      dom.compileInfo.textContent = "";
       if (!document.hidden) {
-        vlist.setItems([]);
-        renderTranscriptEmpty();
         renderDiscussionProgress();
         renderBackgroundIndicator();
         renderFailedTurnStrip();
@@ -3470,20 +3564,55 @@
       : t("bots.undoRewindBanner", "대화를 이전 시점으로 되감았습니다.");
   }
 
-  async function forkChannelAt(sourceChannelId, upToSeq, ev) {
-    if (!sourceChannelId || upToSeq == null) return;
+  async function forkChannelAt(sourceChannelId, upToSeq, ev, editAttachments = null) {
+    if (!sourceChannelId || upToSeq == null) return null;
+    const current = currentChannelRead(sourceChannelId);
     try {
       const forked = await invokePerson("bots_fork_channel", {
         source_channel_id: sourceChannelId,
         up_to_seq: upToSeq,
+        edit_attachments: editAttachments,
       }, ev);
-      if (forked?.id) {
+      if (forked?.id && !deletedChannelIds.has(forked.id)) {
         rememberChannel(forked);
         renderChannels();
-        await switchChannel(forked.id);
+        if (current()) await switchChannel(forked.id);
+        return forked.id;
       }
     } catch (err) {
-      dom.compileInfo.textContent = plainError(err);
+      if (current()) dom.compileInfo.textContent = plainError(err);
+    }
+    return null;
+  }
+
+  // Only the command result confirms a backup. The event has no such field.
+  async function changeRewind(channelId, ev, upToSeq = null, editAttachments = null) {
+    if (pendingRewinds.has(channelId)) return false;
+    pendingRewinds.add(channelId);
+    syncComposerTarget();
+    try {
+      const result = upToSeq == null
+        ? await invokePerson("bots_undo_rewind_channel", { channel_id: channelId }, ev)
+        : await invokePerson("bots_rewind_channel", {
+            channel_id: channelId, up_to_seq: upToSeq, edit_attachments: editAttachments,
+          }, ev);
+      if (deletedChannelIds.has(channelId)) return false;
+      forgetChannelActivity(channelId);
+      if (result?.has_undo_backup) {
+        state.undoRewindChannels.set(channelId, { removedCount: result.removed_count });
+      } else {
+        state.undoRewindChannels.delete(channelId);
+      }
+      if (state.activeChannelId === channelId) {
+        renderUndoRewindBar();
+        renderDiscussionProgress();
+        void refreshChannelUsageRollup(channelId);
+        await loadChannelTranscript(channelId);
+      }
+      return true;
+    } finally {
+      pendingRewinds.delete(channelId);
+      syncSendButtonState();
     }
   }
 
@@ -3498,27 +3627,11 @@
       dom.btnConfirmRewind.setAttribute("aria-busy", "true");
     }
     try {
-      bumpChannelClearGen(target.channelId);
-      const res = await invokePerson("bots_rewind_channel", {
-        channel_id: target.channelId,
-        up_to_seq: target.upToSeq,
-      }, ev);
-      closeRewindPanel();
-      if (state.editingHumanMsg?.channelId === target.channelId) state.editingHumanMsg = null;
-      if (res?.has_undo_backup !== false) {
-        state.undoRewindChannels.set(target.channelId, {
-          removedCount: Number(res?.removed_count ?? target.removedCount ?? 0),
-        });
-      } else {
-        state.undoRewindChannels.delete(target.channelId);
-      }
-      renderUndoRewindBar();
-      await loadChannelTranscript(target.channelId);
-      void refreshChannelUsageRollup(target.channelId);
-      syncSendButtonState();
+      await changeRewind(target.channelId, ev, target.upToSeq);
     } catch (err) {
+      if (pendingRewind !== target) return;
       closeRewindPanel();
-      dom.compileInfo.textContent = plainRoomError(err, t("bots.rewindBusy", "진행 중인 대화나 승인 대기가 끝나야 되감을 수 있습니다."));
+      dom.compileInfo.textContent = plainRewindError(err);
     } finally {
       if (dom.btnConfirmRewind) {
         dom.btnConfirmRewind.disabled = false;
@@ -3530,20 +3643,15 @@
   async function undoRewindAction(ev) {
     const channelId = state.activeChannelId;
     if (!channelId || isChannelLocked(channelId) || dom.btnUndoRewind?.disabled) return;
+    const current = currentChannelRead(channelId);
     if (dom.btnUndoRewind) {
       dom.btnUndoRewind.disabled = true;
       dom.btnUndoRewind.setAttribute("aria-busy", "true");
     }
     try {
-      bumpChannelClearGen(channelId);
-      await invokePerson("bots_undo_rewind_channel", { channel_id: channelId }, ev);
-      state.undoRewindChannels.delete(channelId);
-      renderUndoRewindBar();
-      await loadChannelTranscript(channelId);
-      void refreshChannelUsageRollup(channelId);
-      syncSendButtonState();
+      await changeRewind(channelId, ev);
     } catch (err) {
-      dom.compileInfo.textContent = plainError(err);
+      if (current()) dom.compileInfo.textContent = plainRewindError(err);
     } finally {
       if (dom.btnUndoRewind) {
         dom.btnUndoRewind.disabled = false;
@@ -3566,89 +3674,49 @@
     return pinnedIntent?.selectedBotId ?? null;
   }
 
-  async function editAndForkSend(sourceChannelId, prevSeq, editedText, ev) {
-    if (!sourceChannelId || isChannelLocked(sourceChannelId) || !sendComposerMessageImpl) return;
+  async function editAndSend(edit, prevSeq, fork, ev) {
+    const { channelId, seq, attachments } = edit;
+    const editedText = edit.text.trim();
     const pinnedIntent = captureEditSendIntent(editedText);
+    const sourceBotId = resolvePinnedSendBotId(channelId, pinnedIntent);
+    const original = attachments.length && !attachments[0].path
+      ? { seq, bot_id: sourceBotId }
+      : null;
     try {
-      const forked = await invokePerson("bots_fork_channel", {
-        source_channel_id: sourceChannelId,
-        up_to_seq: prevSeq,
-      }, ev);
-      if (state.editingHumanMsg?.channelId === sourceChannelId) state.editingHumanMsg = null;
-      if (forked?.id) {
-        rememberChannel(forked);
-        renderChannels();
-        if (!deletedChannelIds.has(forked.id) && state.activeChannelId === sourceChannelId) {
-          await switchChannel(forked.id);
-        }
-        const targetBotId = resolvePinnedSendBotId(forked.id, pinnedIntent);
-        await sendComposerMessageImpl(ev, {
-          discuss: false,
-          overrideText: editedText,
-          channelId: forked.id,
-          targetBotId,
-          preserveActiveBot: state.activeBotId !== pinnedIntent.activeBotId,
-        });
+      let destination = channelId;
+      if (fork) {
+        destination = await forkChannelAt(channelId, prevSeq, ev, original);
+        if (!destination) return;
+      } else if (!await changeRewind(channelId, ev, prevSeq, original)) {
+        return;
       }
-    } catch (err) {
-      if (state.activeChannelId === sourceChannelId) {
-        dom.compileInfo.textContent = plainError(err);
-      }
-    }
-  }
-
-  async function editAndRewindSend(channelId, prevSeq, editedText, ev) {
-    if (!channelId || isChannelLocked(channelId) || !sendComposerMessageImpl) return;
-    const pinnedIntent = captureEditSendIntent(editedText);
-    try {
-      bumpChannelClearGen(channelId);
-      await invokePerson("bots_rewind_channel", {
-        channel_id: channelId,
-        up_to_seq: prevSeq,
-      }, ev);
-      if (state.editingHumanMsg?.channelId === channelId) state.editingHumanMsg = null;
-      state.undoRewindChannels.delete(channelId);
-      if (state.activeChannelId === channelId) renderUndoRewindBar();
-      await loadChannelTranscript(channelId);
-      const targetBotId = resolvePinnedSendBotId(channelId, pinnedIntent);
+      const targetBotId = fork ? resolvePinnedSendBotId(destination, pinnedIntent) : sourceBotId;
       await sendComposerMessageImpl(ev, {
-        discuss: false,
         overrideText: editedText,
-        channelId,
+        overrideAttachments: attachments,
+        channelId: destination,
         targetBotId,
         preserveActiveBot: state.activeBotId !== pinnedIntent.activeBotId,
       });
     } catch (err) {
-      if (state.activeChannelId === channelId) {
-        dom.compileInfo.textContent = plainError(err);
+      if (state.editingHumanMsg === edit) {
+        dom.compileInfo.textContent = fork ? plainError(err) : plainRewindError(err);
       }
     }
   }
 
   function removeChannelLocally(channelId) {
-    if (!channelId) return false;
+    if (!channelId || deletedChannelIds.has(channelId)) return false;
     deletedChannelIds.add(channelId);
-    clearCancelledStreamsForChannel(channelId);
+    forgetChannelActivity(channelId);
     clearMemoryKeysForChannel(channelId);
     const wasActive = state.activeChannelId === channelId;
-    if (channelId === pendingClearRoomId) closeClearRoomPanel();
-    if (pendingRewind?.channelId === channelId) closeRewindPanel();
-    if (state.editingHumanMsg?.channelId === channelId) state.editingHumanMsg = null;
     state.channels = state.channels.filter((ch) => ch !== channelId);
     state.channelNames.delete(channelId);
     state.rooms.delete(channelId);
-    state.unread.delete(channelId);
-    state.pendingRelays.delete(channelId);
-    state.discardedRelays.delete(channelId);
-    state.discussionProgressByChannel.delete(channelId);
-    state.failedTurnsByChannel.delete(channelId);
-    state.usageRollupByChannel.delete(channelId);
-    state.seenUsageSeqsByChannel.delete(channelId);
     state.undoRewindChannels.delete(channelId);
-    state.backgroundActiveByChannel.delete(channelId);
     state.roundActions.delete(channelId);
     state.sendingTurns.delete(channelId);
-    deleteChannelStreams(channelId);
     deleteChannelDraftState(channelId);
     if (editingRoomId === channelId) {
       closeRoomModal(true);
@@ -3748,6 +3816,11 @@
     state.activeChannelId = channelId;
     channelVisit++;
     activeSnapshot = null;
+    setTranscriptStatus("ready");
+    dom.compileInfo.textContent = "";
+    state.nextBeforeOffset = null;
+    state.hasMore = false;
+    resetMessages([]);
     return currentChannelRead(channelId);
   }
 
@@ -3757,21 +3830,41 @@
     return () => visit === channelVisit && channelId === state.activeChannelId && gen === state.channelClearGen.get(channelId);
   }
 
+  function setTranscriptStatus(status) {
+    transcriptStatus = status;
+    dom.viewport.setAttribute("aria-busy", String(status === "loading"));
+    dom.reloadTranscript.hidden = status !== "failed";
+    if (status === "failed") dom.compileInfo.textContent = t("bots.roomReadFailed", "대화를 읽지 못했습니다. 초안은 이 방에 남아 있습니다.");
+    if (status === "loading") dom.compileInfo.textContent = "";
+  }
+
   async function loadChannelTranscript(channelId) {
+    if (channelId !== state.activeChannelId) return;
     const current = currentChannelRead(channelId);
+    const read = ++transcriptRead;
+    setTranscriptStatus("loading");
+    renderTranscriptEmpty();
+    syncComposerTarget();
+    const before = new Set(state.messages);
     try {
       const page = await invokeCmd("bots_channel_page", {
         channel_id: channelId,
         before_offset: null,
         limit: 60,
       });
-      if (!current()) return;
+      if (!current() || read !== transcriptRead) return;
+      if (!Array.isArray(page?.messages)) throw new Error("invalid channel page");
       state.nextBeforeOffset = page?.next_before_offset ?? null;
       state.hasMore = Boolean(page?.has_more);
-      resetMessages(page?.messages || []);
-    } catch (err) {
-      if (current()) dom.compileInfo.textContent = plainError(err);
+      setTranscriptStatus("ready");
+      // A live answer may have arrived after the store read its snapshot.
+      resetMessages([...page.messages, ...state.messages.filter((msg) => !before.has(msg))]);
+    } catch {
+      if (!current() || read !== transcriptRead) return;
+      setTranscriptStatus("failed");
+      renderTranscriptEmpty();
     }
+    syncComposerTarget();
   }
 
   async function switchChannel(channelId) {
@@ -3795,8 +3888,7 @@
     renderUndoRewindBar();
     renderChannels();
     closeRoomModal(true);
-    renderRoomBar();
-    if (!activeBot()) renderStageBanner();
+    renderStageBanner();
     void refreshWorkspaceContext(channelId);
     void refreshChannelUsageRollup(channelId);
     await loadChannelTranscript(channelId);
@@ -3821,6 +3913,7 @@
 
   function renderStageBanner() {
     const bot = activeBot();
+    syncRoutineForm();
     renderTranscriptEmpty();
     renderRoomBar();
     renderDiscussionCost();
@@ -3868,6 +3961,7 @@
     dom.activeStatus.hidden = !acc;
     dom.activeAccount.hidden = false;
     dom.activeAccount.textContent = `${bot.name} · ${acc ? accountLabel(acc) : botAccountDisplay(bot)}`;
+    dom.routineTarget.textContent = `${dom.activeAccount.textContent} · #${channelLabel(state.activeChannelId)}`;
     // The same resolved account drives both displays. Only the backend's
     // subscription OAuth kind counts, not an API key or generic Google OAuth.
     const usesSubscription = acc?.active && acc.signed_in && acc.auth_kind === "oauth";
@@ -3912,6 +4006,24 @@
       const title = card.querySelector(".bots-request-title");
       const label = `#${room} · ${appr.kind === "question" ? t("bots.questionTitle", "{{bot}}의 질문", { bot }) : bot}`;
       if (title.textContent !== label) title.textContent = label;
+      const plan = state.messages[state.indexBySeq.get(appr.trigger_seq)];
+      const assignment = plan?.kind === "delegation_plan"
+        ? confirmedDelegationPlan(plan.delegation_plan)?.shares.find((share) => approvalForShare(appr, plan, share))
+        : null;
+      let task = card.querySelector(".bots-request-share");
+      if (assignment) {
+        if (!task) {
+          task = document.createElement("span");
+          task.className = "bots-request-share";
+          task.id = `share-${appr.id}`;
+          title.after(task);
+          card.setAttribute("aria-describedby", task.id);
+        }
+        task.textContent = t("bots.assignedTask", "맡은 일: {{task}}", { task: assignment.text });
+      } else if (task) {
+        task.remove();
+        card.removeAttribute("aria-describedby");
+      }
     }
   }
 
@@ -3928,6 +4040,7 @@
       if (idx >= 0) state.approvals[idx] = updated;
       if (decision === "take_control") state.takeoverByBot.add(appr.bot_id);
       renderApprovals();
+      if (appr.trigger_seq != null && appr.channel_id === state.activeChannelId) vlist.refreshNow();
       renderBotsRail();
       renderStageBanner();
     } catch (err) {
@@ -4079,100 +4192,129 @@
     dom.routineFeedback.hidden = !message;
   }
 
+  const MINUTE_MS = 60_000;
+  const pendingRoutines = new Set();
+
+  function acceptSchedule(snapshot) {
+    if (snapshot.routines_revision > state.routinesRevision) {
+      state.routinesRevision = snapshot.routines_revision;
+      state.routines = snapshot.routines;
+      state.routinesUnavailable = Boolean(snapshot.routines_unavailable);
+      setRoutineFeedback(state.routinesUnavailable ? plainError("routines_unavailable") : "");
+    }
+    renderRoutines();
+  }
+
+  function syncRoutineForm() {
+    const count = state.routines.filter((r) => r.spec.enabled).length;
+    const max = state.maxActiveRoutines;
+    const pending = pendingRoutines.has(null);
+    const limits = t("bots.routineLimits", "최소 {{min}}분 · {{count}}/{{max}}개", {
+      min: dom.routineMinutes.min, count, max,
+    });
+    if (dom.routineLimits.textContent !== limits) dom.routineLimits.textContent = limits;
+    dom.routineForm.setAttribute("aria-busy", String(pending));
+    dom.routineSubmit.disabled = pending || !state.activeBotId || !dom.routinePrompt.value.trim() || count >= max;
+    if (!state.activeBotId) dom.routineTarget.textContent = t("bots.onboardTitle", "첫 봇 만들기");
+  }
+
+  async function changeRoutine(id, request) {
+    if (pendingRoutines.has(id)) return false;
+    const revision = state.routinesRevision;
+    pendingRoutines.add(id);
+    setRoutineFeedback("");
+    if (id == null) syncRoutineForm();
+    else renderRoutines();
+    let schedule;
+    try {
+      schedule = await request();
+    } catch (err) {
+      if (errorWords(err) === "routines_unavailable" && revision === state.routinesRevision) {
+        state.routinesUnavailable = true;
+      }
+      setRoutineFeedback(plainError(err));
+    } finally {
+      pendingRoutines.delete(id);
+    }
+    if (schedule) acceptSchedule(schedule);
+    else renderRoutines();
+    return Boolean(schedule);
+  }
+
   function renderRoutines() {
-    const enabledCount = state.routines.filter((r) => r.spec.enabled).length;
-    dom.routineLimits.textContent = t("bots.routineLimits", "최소 15분 · {{count}}/{{max}}개", { count: enabledCount, max: 20 });
+    syncRoutineForm();
+    const focus = document.activeElement;
+    const focusedCard = focus?.closest(".bots-routine-card");
     const frag = document.createDocumentFragment();
+    let focusAfter;
     for (const r of state.routines) {
+      const { id, bot_id: botId, channel_id: channelId, enabled } = r.spec;
+      const missing = !state.registry.bots.some((bot) => bot.id === botId);
       const li = document.createElement("li");
       li.className = "bots-routine-card";
+      li.dataset.routineId = id;
       if (r.paused_for_fatigue) li.classList.add("is-fatigued");
-      if (!r.spec.enabled) li.classList.add("is-disabled");
-      const info = document.createElement("div");
-      const mins = Math.round(r.spec.interval_ms / 60000);
-      info.textContent = `${r.spec.prompt} (${mins}m)`;
+      if (!enabled) li.classList.add("is-disabled");
+      const info = document.createElement("strong");
+      info.textContent = r.spec.prompt;
       const meta = document.createElement("div");
       meta.className = "bots-routine-meta";
-      meta.textContent = `${botName(r.spec.bot_id)} · #${channelLabel(r.spec.channel_id)}`;
-      li.append(info, meta);
+      meta.textContent = `${botName(botId)} · #${channelLabel(channelId)}`;
+      const timing = document.createElement("div");
+      const cadence = t("bots.routineCadence", "{{minutes}}분마다", { minutes: Math.round(r.spec.interval_ms / MINUTE_MS) });
+      const next = new Date(r.next_run_ms);
+      const scheduled = enabled && !missing && !r.paused_for_fatigue && !state.routinesUnavailable && Number.isFinite(next.getTime());
+      timing.textContent = `${cadence} · ${scheduled
+        ? t("bots.routineNext", "다음 실행: {{time}}", { time: next.toLocaleString(document.documentElement.lang, { dateStyle: "short", timeStyle: "short" }) })
+        : t("bots.routineNoNext", "다음 실행 없음")}`;
+      li.append(info, meta, timing);
 
-      if (r.paused_for_fatigue) {
+      if (missing || r.paused_for_fatigue) {
         const badge = document.createElement("span");
         badge.className = "bots-routine-badge";
-        badge.textContent = t("bots.fatiguePaused", "연속 실패로 정지됨");
+        badge.textContent = missing
+          ? t("bots.routineNoBot", "담당 봇이 삭제됨")
+          : t("bots.fatiguePaused", "{{count}}회 연속 실패로 정지", { count: r.consecutive_failures });
         li.appendChild(badge);
+        if (!missing && r.last_failure) {
+          const reason = document.createElement("div");
+          reason.textContent = turnFailedNote(r.last_failure);
+          li.appendChild(reason);
+        }
       }
 
       const actions = document.createElement("div");
       actions.className = "bots-routine-actions";
-
-      if (r.paused_for_fatigue) {
-        const resumeBtn = document.createElement("button");
-        resumeBtn.type = "button";
-        resumeBtn.className = "bots-btn bots-btn-secondary";
-        resumeBtn.textContent = t("bots.resumeRoutine", "피로 일시정지 해제");
-        resumeBtn.addEventListener("click", async (ev) => {
-          setRoutineFeedback("");
-          try {
-            state.routines = await invokePerson(
-              "bots_routine_resume",
-              { routine_id: r.spec.id },
-              ev,
-            );
-            renderRoutines();
-          } catch (err) {
-            setRoutineFeedback(plainError(err));
-          }
+      const action = (name, label, request) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = name === "delete" ? "bots-btn bots-btn-danger" : "bots-btn bots-btn-secondary";
+        button.dataset.action = name;
+        button.textContent = label;
+        button.setAttribute("aria-disabled", String(pendingRoutines.has(id)));
+        button.addEventListener("click", async (ev) => {
+          if (await changeRoutine(id, () => request(ev)) && name === "delete") void refreshSharedContext();
         });
-        actions.appendChild(resumeBtn);
+        actions.appendChild(button);
+      };
+      if (r.paused_for_fatigue && !missing) {
+        action("resume", t("bots.resumeRoutine", "실패 정지 해제"),
+          (ev) => invokePerson("bots_routine_resume", { routine_id: id }, ev));
       }
-
-      const toggleBtn = document.createElement("button");
-      toggleBtn.type = "button";
-      toggleBtn.className = "bots-btn bots-btn-secondary";
-      toggleBtn.textContent = r.spec.enabled ? t("bots.pauseRoutine", "중지") : t("bots.enableRoutine", "활성화");
-      toggleBtn.addEventListener("click", async (ev) => {
-        setRoutineFeedback("");
-        try {
-          state.routines = await invokePerson(
-            "bots_routine_toggle",
-            {
-              routine_id: r.spec.id,
-              enabled: !r.spec.enabled,
-            },
-            ev,
-          );
-          renderRoutines();
-        } catch (err) {
-          setRoutineFeedback(plainError(err));
-        }
-      });
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "bots-btn bots-btn-danger";
-      delBtn.textContent = t("bots.deleteRoutine", "삭제");
-      delBtn.addEventListener("click", async (ev) => {
-        setRoutineFeedback("");
-        try {
-          state.routines = await invokePerson(
-            "bots_routine_delete",
-            { routine_id: r.spec.id },
-            ev,
-          );
-          renderRoutines();
-        } catch (err) {
-          setRoutineFeedback(plainError(err));
-        } finally {
-          void refreshSharedContext();
-        }
-      });
-
-      actions.append(toggleBtn, delBtn);
+      if (!missing || enabled) {
+        action("toggle", enabled ? t("bots.pauseRoutine", "중지") : t("bots.enableRoutine", "활성화"),
+          (ev) => invokePerson("bots_routine_toggle", { routine_id: id, enabled: !enabled }, ev));
+      }
+      action("delete", t("bots.deleteRoutine", "삭제"),
+        (ev) => invokePerson("bots_routine_delete", { routine_id: id }, ev));
+      if (focusedCard?.dataset.routineId === id) {
+        focusAfter = actions.querySelector(`[data-action="${focus.dataset.action}"]`) ?? actions.firstElementChild;
+      }
       li.appendChild(actions);
       frag.appendChild(li);
     }
     dom.routinesList.replaceChildren(frag);
+    if (focusedCard) (focusAfter ?? document.querySelector("#routine-create > summary")).focus({ preventScroll: true });
   }
 
   /* The composer has one button. It sends while the bot is free and adds to the queue while the bot is busy; it says
@@ -4182,20 +4324,21 @@
   function syncComposerTarget(typing = false) {
     const text = dom.composerInput.value.trim();
     const tags = mentionedBots(text);
-    const target = `${tags[0]?.id ?? ""}:${tags.length > 1}:${Boolean(text)}`;
+    const target = `${tags.map((bot) => bot.id).join(",")}:${Boolean(text)}`;
     if (typing && lastDraftTarget === target) return;
     lastDraftTarget = target;
     const members = roomMembers();
-    const bot = composerTarget(text, tags, members);
+    const bot = composerTarget(tags, members);
     const queueAction = state.queueActions.has(bot?.id);
     const mode = canQueueFor(bot) ? "queue" : isChannelLocked(state.activeChannelId) || queueAction ? "locked" : "send";
     const discussRoom = members.length >= 2;
+    const blocked = composerBlocked();
     dom.btnDiscuss.hidden = !discussRoom;
-    dom.btnDiscuss.disabled = !discussRoom || mode !== "send" || tags.length > 0;
+    dom.btnDiscuss.disabled = blocked || !discussRoom || mode !== "send" || tags.length > 0;
     dom.btnSend.dataset.mode = mode;
     dom.btnSend.type = mode === "queue" ? "button" : "submit";
-    dom.btnSend.disabled = mode === "queue" ? !text || queueAction : mode === "locked";
-    dom.btnSend.setAttribute("aria-busy", String(mode === "queue" && queueAction));
+    dom.btnSend.disabled = blocked || (mode === "queue" ? !text || queueAction : mode === "locked");
+    dom.btnSend.setAttribute("aria-busy", String(transcriptStatus === "loading" || preparingFiles.has(state.activeChannelId) || (mode === "queue" && queueAction)));
     if (mode === "queue") dom.btnSend.setAttribute("aria-describedby", "queue-usage");
     else dom.btnSend.removeAttribute("aria-describedby");
     dom.btnSend.textContent = mode === "queue" ? t("bots.queueEnqueue", "대기 줄에 올리기")
@@ -4378,11 +4521,15 @@
   }
 
   function canQueueFor(bot) {
-    return Boolean(bot && (state.sendingTurns.has(state.activeChannelId) || isBotBusy(activeBot()) || isBotBusy(bot)));
+    return Boolean(bot && (state.sendingTurns.has(state.activeChannelId) || isTurnMood(botMood(bot))));
   }
 
   function isChannelLocked(channelId) {
-    return state.sendingTurns.has(channelId) || state.relayActions.has(channelId) || state.roundActions.has(channelId);
+    return state.sendingTurns.has(channelId) || state.relayActions.has(channelId) || state.roundActions.has(channelId) || pendingRewinds.has(channelId);
+  }
+
+  function composerBlocked() {
+    return transcriptStatus !== "ready" || preparingFiles.has(state.activeChannelId) || pendingRewinds.has(state.activeChannelId);
   }
 
   function peerNames(ids) {
@@ -4558,7 +4705,7 @@
   }
 
   function attachmentDedupeKey(att) {
-    return att?.stored_rel_path || att?.path || "";
+    return att?.stored_rel_path || att?.path || formatAttachmentLabel(att);
   }
 
   function addComposerAttachment(att) {
@@ -4578,7 +4725,8 @@
 
   function composerHasDraftContent() {
     if (!dom.composerInput) return false;
-    return dom.composerInput.value !== "" || state.composerAttachments.length > 0 || state.composerVaultNotes.length > 0;
+    return dom.composerInput.value !== "" || state.composerAttachments.length > 0
+      || state.composerVaultNotes.length > 0 || preparingFiles.has(state.activeChannelId);
   }
 
   function isDraftMatchingTextOnly(draft, originalText) {
@@ -4620,8 +4768,10 @@
   }
 
   function restoreChannelDraft(channelId = state.activeChannelId) {
-    if (!dom.composerInput) return;
-    const draft = channelId ? state.channelDrafts.get(channelId) : null;
+    applyDraft(state.channelDrafts.get(channelId));
+  }
+
+  function applyDraft(draft) {
     dom.composerInput.value = draft?.text ?? "";
     state.composerAttachments = draft ? [...draft.attachments] : [];
     state.composerVaultNotes = draft ? [...draft.vaultNotes] : [];
@@ -4630,6 +4780,7 @@
 
   function deleteChannelDraftState(channelId) {
     if (!channelId) return;
+    preparingFiles.delete(channelId);
     state.channelDrafts.delete(channelId);
     for (const key of [...state.failedDrafts.keys()]) {
       if (key.startsWith(`${channelId}::`)) state.failedDrafts.delete(key);
@@ -4637,6 +4788,7 @@
   }
 
   function clearAllDraftState() {
+    preparingFiles.clear();
     state.channelDrafts.clear();
     state.failedDrafts.clear();
     failedOverrideSeq = 0;
@@ -4669,26 +4821,40 @@
     return true;
   }
 
-  async function pickContextFilesForActiveRoom(ev, { beforeStage = null } = {}) {
+  async function stageComposerFiles(ev, request, beforeStage = null) {
     if (ev?.isTrusted === false && window.__ALLOW_SYNTHETIC_TESTS__ !== true) return false;
     const targetChannelId = state.activeChannelId;
+    const batch = preparingFiles.get(targetChannelId) ?? new Set();
+    preparingFiles.set(targetChannelId, batch);
+    batch.add(request);
+    renderComposerAttachments();
+    syncComposerTarget();
     try {
-      const picked = await invokePerson("bots_pick_context_files", { channel_id: targetChannelId }, ev);
-      if (!Array.isArray(picked) || !picked.length || deletedChannelIds.has(targetChannelId)) return false;
+      const result = await request(targetChannelId);
+      if (!result || preparingFiles.get(targetChannelId) !== batch) return false;
       if (beforeStage && !beforeStage(targetChannelId)) return false;
       let added = false;
-      for (const file of picked) {
+      for (const file of Array.isArray(result) ? result : [result]) {
         if (addAttachmentToChannelDraft(targetChannelId, file)) added = true;
-      }
-      if (state.activeChannelId === targetChannelId) {
-        renderComposerAttachments();
-        syncSendButtonState();
       }
       return added;
     } catch (err) {
-      if (state.activeChannelId === targetChannelId) dom.compileInfo.textContent = plainError(err);
+      if (preparingFiles.get(targetChannelId) === batch && state.activeChannelId === targetChannelId) dom.compileInfo.textContent = plainError(err);
       return false;
+    } finally {
+      batch.delete(request);
+      if (preparingFiles.get(targetChannelId) === batch) {
+        if (!batch.size) preparingFiles.delete(targetChannelId);
+        if (state.activeChannelId === targetChannelId) {
+          renderComposerAttachments();
+          syncComposerTarget();
+        }
+      }
     }
+  }
+
+  function pickContextFilesForActiveRoom(ev, { beforeStage = null } = {}) {
+    return stageComposerFiles(ev, (channel_id) => invokePerson("bots_pick_context_files", { channel_id }, ev), beforeStage);
   }
 
   function loadAttachmentPreview(imgEl, channelId, relPath) {
@@ -4773,19 +4939,30 @@
     return chip;
   }
 
+  function buildMessageAttachments(attachments, channelId) {
+    const list = document.createElement("div");
+    list.className = "bots-msg-attachments";
+    list.append(...attachments.map((att) => buildAttachmentChip(att, { channelId })));
+    return list;
+  }
+
   function renderComposerAttachments() {
     if (!dom.composerAttachments) return;
     paintAttachFilesTitle();
     const list = state.composerAttachments;
     const vaultNotes = state.composerVaultNotes;
     const limit = composerAttachmentLimit();
-    dom.composerAttachments.hidden = list.length === 0 && vaultNotes.length === 0;
+    const preparing = preparingFiles.has(state.activeChannelId);
+    dom.composerAttachments.hidden = !preparing && list.length === 0 && vaultNotes.length === 0;
     if (dom.btnAttachFiles) dom.btnAttachFiles.disabled = limit !== null && list.length >= limit;
-    if (!list.length && !vaultNotes.length) {
-      dom.composerAttachments.replaceChildren();
-      return;
-    }
     const frag = document.createDocumentFragment();
+    if (preparing) {
+      const status = document.createElement("span");
+      status.className = "bots-attachment-chip";
+      status.setAttribute("role", "listitem");
+      status.textContent = t("bots.preparingFiles", "첨부 준비 중… 준비가 끝나면 보낼 수 있습니다.");
+      frag.appendChild(status);
+    }
     for (const att of list) {
       frag.appendChild(buildAttachmentChip(att, { removable: true, channelId: state.activeChannelId }));
     }
@@ -4996,6 +5173,7 @@
     preview.className = "bots-msg-text bots-failed-edit-text";
     preview.textContent = draft.text;
     textWrap.append(who, reason, preview);
+    if (draft.attachments.length) textWrap.appendChild(buildMessageAttachments(draft.attachments, channelId));
 
     const actions = document.createElement("div");
     actions.className = "bots-inline-actions";
@@ -5013,8 +5191,7 @@
       if (draft.botId && draft.botId !== state.activeBotId && state.registry.bots.some((b) => b.id === draft.botId)) {
         void selectBot(draft.botId, { restoreDraft: false });
       }
-      dom.composerInput.value = draft.text;
-      renderComposerAttachments();
+      applyDraft(draft);
       renderFailedTurnStrip();
       syncSendButtonState();
       dom.composerInput.focus();
@@ -5243,16 +5420,17 @@
   }
 
   async function enqueueComposerMessage(ev) {
+    if (composerBlocked()) return;
     const draft = dom.composerInput.value;
     const text = draft.trim();
-    const bot = composerTarget(text);
+    const bot = composerTarget(mentionedBots(text));
     if (!text || !canQueueFor(bot) || state.queueActions.has(bot.id)) return;
     if (state.composerAttachments.length > 0 || state.composerVaultNotes.length > 0) {
       dom.compileInfo.textContent = t("bots.queueAttachmentsUnsupported", "대기 줄에는 파일이나 볼트 노트를 함께 올릴 수 없습니다. 첨부를 빼고 글만 올리거나, 봇 응답이 끝난 뒤 함께 보내세요.");
       return;
     }
     const channel_id = state.activeChannelId;
-    if (bot.id !== state.activeBotId) void selectBot(bot.id, { restoreDraft: false });
+    if (bot.id !== state.activeBotId && !docDrafts.has(state.activeBotId)) void selectBot(bot.id, { restoreDraft: false });
     if (!await actOnQueue(bot.id, ev, (triggerEvent) => invokePerson("bots_queue_enqueue", {
       channel_id, bot_id: bot.id, text, force_reanchor: false,
     }, triggerEvent))) return;
@@ -5277,7 +5455,7 @@
     return `${channelId}::${botId}::override::${attemptId}`;
   }
 
-  function saveFailedOverrideDraft(channelId, botId, text, errorKind = "execution_failed") {
+  function saveFailedOverrideDraft(channelId, botId, text, errorKind, attachments) {
     if (!channelId || !botId || typeof text !== "string" || !text || deletedChannelIds.has(channelId)) return;
     const key = failedOverrideDraftKey(channelId, botId);
     state.failedDrafts.set(key, {
@@ -5286,7 +5464,7 @@
       text,
       errorKind,
       fromOverride: true,
-      attachments: [],
+      attachments,
       vaultNotes: [],
     });
   }
@@ -5310,71 +5488,108 @@
   function restoreFailedDraft() {
     if (!state.activeBotId || composerHasDraftContent()) return;
     const channelId = state.activeChannelId;
-    const key = failedDraftKey(channelId, state.activeBotId);
-    const draft = state.failedDrafts.get(key);
-    if (draft) {
-      state.failedDrafts.delete(key);
-      dom.composerInput.value = draft.text ?? "";
-      if (Array.isArray(draft.attachments) && draft.attachments.length) {
-        state.composerAttachments = [...draft.attachments];
-      }
-      if (Array.isArray(draft.vaultNotes) && draft.vaultNotes.length) {
-        state.composerVaultNotes = [...draft.vaultNotes];
-      }
-      renderComposerAttachments();
-      return;
+    let key = failedDraftKey(channelId, state.activeBotId);
+    if (!state.failedDrafts.has(key)) {
+      const latest = findFailedOverrideDraft(channelId);
+      if (latest?.draft.botId !== state.activeBotId) return;
+      key = latest.key;
     }
-    const prefix = `${channelId}::${state.activeBotId}::override::`;
-    let latestOverride = null;
-    for (const [overrideKey, overrideDraft] of state.failedDrafts.entries()) {
-      if (overrideKey.startsWith(prefix)
-        && overrideDraft?.fromOverride
-        && overrideDraft.channelId === channelId
-        && overrideDraft.botId === state.activeBotId) {
-        latestOverride = { key: overrideKey, draft: overrideDraft };
-      }
+    applyDraft(state.failedDrafts.get(key));
+    state.failedDrafts.delete(key);
+  }
+
+  function memoryFromFields() {
+    return dom.memoryFields.map((field, index) => {
+      const items = field.value.split("\n").map((line) => line.trim()).filter(Boolean);
+      return `${state.memoryHeadings[index]}\n${items.map((item) => `- ${item}\n`).join("")}`;
+    }).join("\n");
+  }
+
+  // The section editor is a projection of canonical Markdown, not a second
+  // parser. Leave legacy or hand-formatted text intact in the source editor.
+  function showMemoryFields() {
+    const raw = dom.memoryDoc.value;
+    const blocks = raw.split("\n\n");
+    dom.memoryFields.forEach((field, i) => {
+      field.value = (blocks[i] || "").split("\n").slice(1).map((line) => line.replace(/^- /, "")).join("\n").trimEnd();
+    });
+    const canonical = state.memoryHeadings.length === dom.memoryFields.length && memoryFromFields() === raw;
+    dom.memorySections.hidden = !canonical;
+    if (!canonical && raw) dom.memorySource.open = true;
+  }
+
+  function syncDocControls() {
+    const locked = !inspectorDocs || inspectorDocs.bot_id !== state.activeBotId || savingDocs.has(state.activeBotId);
+    for (const el of [dom.roleDoc, dom.memoryDoc, ...dom.memoryFields, dom.saveDocs]) el.disabled = locked;
+  }
+
+  function rememberDocEdit() {
+    if (!inspectorDocs || inspectorDocs.bot_id !== state.activeBotId) return;
+    const id = inspectorDocs.bot_id;
+    const draft = {};
+    if (dom.roleDoc.value !== inspectorDocs.role_md) {
+      draft.role = dom.roleDoc.value;
+      draft.baseRole = docDrafts.get(id)?.baseRole ?? inspectorDocs.role_md;
     }
-    if (latestOverride) {
-      state.failedDrafts.delete(latestOverride.key);
-      dom.composerInput.value = latestOverride.draft.text ?? "";
-      renderComposerAttachments();
+    if (dom.memoryDoc.value !== inspectorDocs.memory_md) {
+      draft.memory = dom.memoryDoc.value;
+      draft.base = docDrafts.get(id)?.base ?? inspectorDocs.memory_md;
+    }
+    if (draft.role != null || draft.memory != null) docDrafts.set(id, draft);
+    else docDrafts.delete(id);
+    dom.inspectorFeedback.textContent = "";
+    updateDocByteLabels();
+  }
+
+  function syncInspectorDocs(docs) {
+    if (docs && docs.bot_id !== state.activeBotId) return;
+    if (docs) {
+      inspectorRead++;
+      dom.inspectorDocs.removeAttribute("aria-busy");
+    }
+    inspectorDocs = docs;
+    const draft = docs && docDrafts.get(docs.bot_id);
+    dom.roleDoc.value = draft?.role ?? docs?.role_md ?? "";
+    dom.memoryDoc.value = draft?.memory ?? docs?.memory_md ?? "";
+    showMemoryFields();
+    const conflict = (draft?.base != null && draft.base !== docs.memory_md)
+      || (draft?.baseRole != null && draft.baseRole !== docs.role_md);
+    dom.memoryConflict.hidden = !conflict;
+    dom.memoryConflict.open = false;
+    dom.memoryConflict.querySelector("pre").textContent = conflict ? `${docs.role_md}\n\n${docs.memory_md}` : "";
+    dom.inspectorFeedback.textContent = conflict ? plainError("docs_changed") : "";
+    dom.reloadDocs.hidden = true;
+    syncDocControls();
+    updateDocByteLabels();
+  }
+
+  async function loadInspectorDocs(botId) {
+    const read = ++inspectorRead;
+    syncInspectorDocs(null);
+    dom.memorySource.open = false;
+    dom.inspectorDocs.setAttribute("aria-busy", "true");
+    try {
+      const docs = await invokeCmd("bots_read_docs", { bot_id: botId });
+      if (read !== inspectorRead || state.activeBotId !== botId) return;
+      if (docs?.bot_id !== botId) throw new Error("document owner mismatch");
+      syncInspectorDocs(docs);
+    } catch {
+      if (read !== inspectorRead || state.activeBotId !== botId) return;
+      dom.inspectorFeedback.textContent = t("bots.docsReadFailed", "{{bot}}의 역할과 기억을 읽지 못했습니다.", { bot: botName(botId) });
+      dom.reloadDocs.hidden = false;
+    } finally {
+      if (read === inspectorRead) dom.inspectorDocs.removeAttribute("aria-busy");
     }
   }
 
   async function selectBot(botId, { restoreDraft = true } = {}) {
-    const sameBot = inspectorDocsBotId === botId;
-    if (!sameBot) {
-      inspectorDocsBotId = botId;
-      inspectorSavedRoleMd = "";
-      inspectorSavedMemoryMd = "";
-      inspectorRoleDirty = false;
-      inspectorMemoryDirty = false;
-    }
     state.activeBotId = botId;
     if (restoreDraft) restoreFailedDraft();
     syncSendButtonState();
     renderQueueTray();
     renderBotsRail();
     renderStageBanner();
-    try {
-      const docs = await invokeCmd("bots_read_docs", { bot_id: botId });
-      if (state.activeBotId !== botId) return;
-      inspectorDocsBotId = botId;
-      inspectorSavedRoleMd = docs.role_md || "";
-      inspectorSavedMemoryMd = docs.memory_md || "";
-      if (!sameBot || !inspectorRoleDirty) {
-        dom.roleDoc.value = inspectorSavedRoleMd;
-        inspectorRoleDirty = false;
-      }
-      if (!sameBot || !inspectorMemoryDirty) {
-        dom.memoryDoc.value = inspectorSavedMemoryMd;
-        inspectorMemoryDirty = false;
-      }
-      dom.inspectorFeedback.textContent = "";
-      updateDocByteLabels();
-    } catch (err) {
-      if (state.activeBotId === botId) dom.inspectorFeedback.textContent = plainError(err);
-    }
+    if (inspectorDocs?.bot_id !== botId) await loadInspectorDocs(botId);
   }
 
   function populateModalPickers() {
@@ -5712,6 +5927,20 @@
     if (modelOptions.some((opt) => opt.value === model)) dom.formModel.value = model;
     refreshEffortOptions(effort);
     renderModalBackupAccounts();
+    showBotDefaults();
+  }
+
+  function showBotDefaults() {
+    if (dom.botOptions.open) return;
+    const provider = dom.formProvider.value;
+    const connection = isEndpointProvider(provider) ? dom.formEndpointModel.value
+      : provider === "acp" ? dom.formAcpAgent.selectedOptions[0]?.textContent
+        : dom.formAccount.selectedOptions[0]?.textContent;
+    const permission = isEndpointProvider(provider) ? ""
+      : dom.formYolo.checked ? t("bots.yoloToggleOn", "YOLO 켜짐") : t("bots.askFirst", "도구 사용 전 묻기");
+    const warning = dom.modalAccountStatus.matches(".is-warn, .is-halt") && !dom.modalAccountStatus.hidden
+      ? dom.modalAccountStatus.textContent : "";
+    dom.botDefaults.textContent = [providerLabel(provider), connection, permission, warning].filter(Boolean).join(" · ");
   }
 
   function updateModalAvatar() {
@@ -5744,10 +5973,15 @@
 
   function syncBotModalFooter() {
     const confirmingDelete = !dom.botDeletePanel.hidden;
+    const saving = Boolean(modalCtrl.active?.saving);
+    dom.formName.readOnly = dom.formSummary.readOnly = saving;
+    dom.botOptions.inert = saving;
     dom.botModalFoot?.classList.toggle("is-confirming-delete", confirmingDelete);
-    dom.btnModalDeleteBot.disabled = confirmingDelete;
+    dom.btnModalDeleteBot.disabled = confirmingDelete || saving;
+    dom.btnModalConfirmDeleteBot.disabled = saving;
     dom.btnCancelModal.disabled = confirmingDelete;
-    dom.btnSubmitBot.disabled = confirmingDelete
+    dom.btnSubmitBot.setAttribute("aria-busy", String(saving));
+    dom.btnSubmitBot.disabled = confirmingDelete || saving
       || state.isAutoGenerating
       || !dom.formProvider.value
       || (Boolean(state.editingBotId) && modalDocsState === "loading");
@@ -5991,11 +6225,11 @@
     modalBackupAccountIds = Array.isArray(bot?.binding?.backup_account_ids) ? [...bot.binding.backup_account_ids] : [];
     modalSavedApiId = "";
     savedApiKeyProbes = new Map();
-    modalLoadedDocs = null;
     modalInitialRoleMd = "";
     modalRoleDirty = false;
     modalDocsState = bot ? "loading" : "loaded";
     dom.formExternal.open = false;
+    dom.botOptions.open = Boolean(bot || preset || state.registry.bots.length || opener === dom.btnOnboardAutogen);
     setModalError("");
     dom.botDeletePanel.hidden = true;
     dom.btnModalDeleteBot.hidden = !bot;
@@ -6028,12 +6262,14 @@
     dom.formEndpointModel.value = bot?.custom_endpoint?.model_id ?? "";
     dom.formEndpointKey.value = "";
     if (dom.formYolo) dom.formYolo.checked = Boolean(bot?.binding?.yolo);
+    showBotDefaults();
     setModalWorkspacePath(bot?.workspace_path || "");
     updateModalAvatar();
     modalInitialSnapshot = botModalSnapshot();
     modalCtrl.open({
       backdrop: dom.modal,
       modal: dom.form,
+      syncFooter: syncBotModalFooter,
       opener,
       initialFocus: dom.formName,
       isDirty: isBotModalDirty,
@@ -6057,7 +6293,6 @@
         modalBackupAccountIds = [];
         renderModalBackupAccounts();
         modalSavedApiId = "";
-        modalLoadedDocs = null;
         modalInitialRoleMd = "";
         modalRoleDirty = false;
         modalDocsState = "loaded";
@@ -6072,19 +6307,18 @@
     if (bot) {
       void invokeCmd("bots_read_docs", { bot_id: bot.id }).then((docs) => {
         if (modalRevision !== rev || state.editingBotId !== bot.id || dom.modal.hidden) return;
-        modalLoadedDocs = docs;
+        if (docs?.bot_id !== bot.id) throw new Error("document owner mismatch");
+        modalInitialRoleMd = docs.role_md;
         modalDocsState = "loaded";
         dom.formRoleMd.disabled = false;
         setFormRoleStatus("", "");
         syncBotModalFooter();
         if (!modalRoleDirty) {
-          const loadedRole = docs?.role_md || "";
-          dom.formRoleMd.value = loadedRole;
-          modalInitialRoleMd = loadedRole;
+          dom.formRoleMd.value = modalInitialRoleMd;
           updateFormRoleBytes();
           try {
             const baseline = JSON.parse(modalInitialSnapshot);
-            baseline.roleMd = loadedRole;
+            baseline.roleMd = dom.formRoleMd.value;
             modalInitialSnapshot = JSON.stringify(baseline);
           } catch {
             modalInitialSnapshot = botModalSnapshot();
@@ -6179,7 +6413,8 @@
   }
 
   function botName(botId) {
-    return state.registry.bots.find((b) => b.id === botId)?.name || botId;
+    const bot = state.registry.bots.find((b) => b.id === botId);
+    return bot ? recipientName(bot) : botId;
   }
 
   function syncLiveStreamBanner() {
@@ -6310,6 +6545,8 @@
   const queuedDeltas = [];
   const afterDraws = [];
   function handleDelta(delta) {
+    if (delta.kind === "routines_updated") return acceptSchedule(delta);
+    if (delta.kind === "channel_rewound" && pendingRewinds.has(delta.channel_id)) return;
     if ((delta.kind === "channel_cleared" || delta.kind === "channel_rewound") && delta.channel_id) {
       bumpChannelClearGen(delta.channel_id);
     }
@@ -6410,22 +6647,8 @@
           continue;
         }
         if (ev.kind === "channel_rewound" && ev.channel_id) {
-          clearCancelledStreamsForChannel(ev.channel_id);
-          clearChannelStream(ev.channel_id);
-          state.pendingRelays.delete(ev.channel_id);
-          state.discardedRelays.delete(ev.channel_id);
-          state.discussionProgressByChannel.delete(ev.channel_id);
-          state.activeDiscussionChannels.delete(ev.channel_id);
-          state.failedTurnsByChannel.delete(ev.channel_id);
-          state.seenUsageSeqsByChannel.delete(ev.channel_id);
-          if (state.editingHumanMsg?.channelId === ev.channel_id) state.editingHumanMsg = null;
-          if (ev.has_undo_backup === true) {
-            state.undoRewindChannels.set(ev.channel_id, {
-              removedCount: Number(ev.removed_count ?? 0),
-            });
-          } else if (ev.has_undo_backup === false) {
-            state.undoRewindChannels.delete(ev.channel_id);
-          }
+          forgetChannelActivity(ev.channel_id);
+          if (ev.source_seq == null) state.undoRewindChannels.delete(ev.channel_id);
           if (ev.channel_id === state.activeChannelId) {
             closeRewindPanel();
             rewoundActiveChanged = true;
@@ -6505,13 +6728,16 @@
           if (ev.channel_id === state.activeChannelId) progressChanged = true;
         }
         if (ev.kind === "doc_saved") {
+          const known = ev.source_seq != null && (isMemorySeqSaved(ev.channel_id, ev.source_seq)
+            || state.savingMemoryKeys.has(memoryKey(ev.channel_id, ev.source_seq)));
           if (ev.source_seq != null) {
             recordSavedMemorySeq(ev.channel_id || state.activeChannelId, ev.source_seq);
             appended = true;
           }
-          if (ev.bot_id && ev.bot_id === inspectorDocsBotId && (!ev.doc_kind || ev.doc_kind === "memory")) {
+          if (!known && ev.bot_id && ev.bot_id === inspectorDocs?.bot_id && (!ev.doc_kind || ev.doc_kind === "memory")) {
+            const owner = inspectorDocs;
             void invokeCmd("bots_read_docs", { bot_id: ev.bot_id }).then((docs) => {
-              if (docs && inspectorDocsBotId === ev.bot_id) syncInspectorMemoryDocs(ev.bot_id, docs);
+              if (docs && owner === inspectorDocs) syncInspectorDocs(docs);
             }).catch(() => {});
           }
         }
@@ -6628,7 +6854,7 @@
         refreshUsageForCompletionSeqs(state.activeChannelId, usageSeqs, seqlessUsageDelta);
       }
       renderStageBanner();
-      if (approvalsChanged || channelsChanged) renderApprovals();
+      if (approvalsChanged || channelsChanged || (appended && state.approvals.length)) renderApprovals();
       syncSendButtonState();
       if (queueChanged) renderQueueTray();
       if (!dom.mentionPopup.hidden) renderMentionPopup(true);
@@ -6730,7 +6956,19 @@
     });
 
     dom.btnAttachFiles?.addEventListener("click", (ev) => void pickContextFilesForActiveRoom(ev));
+    dom.reloadTranscript.addEventListener("click", async () => {
+      const channelId = state.activeChannelId;
+      const current = currentChannelRead(channelId);
+      await loadChannelTranscript(channelId);
+      if (current() && transcriptStatus === "ready") dom.composerInput.focus();
+    });
 
+    dom.approvalsStrip.addEventListener("focusin", ({ target }) => {
+      // Keep the work in view with the decision, without moving a button under the pointer.
+      if (!target.matches(":focus-visible")) return;
+      const card = target.closest(".bots-approval-card");
+      if (card && card.offsetHeight <= dom.approvalsStrip.clientHeight) card.scrollIntoView({ block: "nearest" });
+    });
     dom.btnStopTurn.addEventListener("click", (ev) => void stopTurn(ev));
 
     document.getElementById("btn-focus-ide").addEventListener("click", () => {
@@ -6828,6 +7066,9 @@
         "bots.deleteBotConfirmDesc",
         "역할(ROLE.md) · 기억(MEMORY.md) · 대기 메시지 · 저장된 API 키가 영구 삭제됩니다. 되돌릴 수 없습니다.",
       );
+      const count = state.routines.filter((r) => r.spec.bot_id === bot.id).length;
+      if (count) dom.botDeleteDesc.textContent += " " + t("bots.deleteKeepsRoutines",
+        "루틴 {{count}}개는 남습니다. 루틴을 삭제하기 전까지 이 ID는 다시 쓸 수 없습니다.", { count });
       dom.botDeletePanel.hidden = false;
       syncBotModalFooter();
       dom.btnModalCancelDeleteBot.focus();
@@ -6837,24 +7078,31 @@
     });
     dom.btnModalConfirmDeleteBot.addEventListener("click", async (ev) => {
       const botId = state.editingBotId;
-      if (!botId) return;
+      const editor = modalCtrl.active;
+      if (!botId || editor?.modal !== dom.form || editor.saving) return;
+      modalCtrl.setSaving(editor, true);
       try {
-        await invokePerson("bots_delete", { bot_id: botId }, ev);
+        const mainRoom = await invokePerson("bots_delete", { bot_id: botId }, ev);
         state.registry.bots = state.registry.bots.filter((b) => b.id !== botId);
-        if (state.activeBotId === botId) {
-          state.activeBotId = state.registry.bots[0]?.id || null;
-        }
-        closeModal(true);
-        renderBotsRail();
-        if (state.activeBotId) await selectBot(state.activeBotId);
+        renderRoutines();
+        docDrafts.delete(botId);
+        if (inspectorDocs?.bot_id === botId) syncInspectorDocs(null);
+        rememberChannel(mainRoom);
+        if (editor === modalCtrl.active) closeModal(true);
+        const removedSelection = state.activeBotId === botId;
+        if (removedSelection) state.activeBotId = state.registry.bots[0]?.id || null;
+        if (state.activeBotId) await selectBot(state.activeBotId, { restoreDraft: removedSelection });
         else {
+          renderBotsRail();
           syncSendButtonState();
           renderQueueTray();
           renderStageBanner();
         }
       } catch (err) {
-        setModalError(plainError(err));
+        if (editor === modalCtrl.active) setModalError(plainError(err));
+        else dom.compileInfo.textContent = plainError(err);
       } finally {
+        modalCtrl.setSaving(editor, false);
         void refreshSharedContext();
       }
     });
@@ -6900,9 +7148,10 @@
     });
     async function sendComposerMessage(
       triggerEvent,
-      { discuss = false, overrideText = null, channelId = null, targetBotId = undefined, preserveActiveBot = false } = {},
+      { discuss = false, overrideText = null, overrideAttachments = [], channelId = null, targetBotId = undefined, preserveActiveBot = false } = {},
     ) {
       const fromOverride = typeof overrideText === "string";
+      if (!fromOverride && composerBlocked()) return;
       const rawDraft = fromOverride ? "" : dom.composerInput.value;
       const text = (fromOverride ? overrideText : rawDraft).trim();
       const targetChannelId = channelId || state.activeChannelId;
@@ -6912,9 +7161,10 @@
       }
       if (deletedChannelIds.has(targetChannelId)) return;
       const hasPinnedBot = targetBotId !== undefined;
+      const tags = mentionedBots(text);
       const bot = hasPinnedBot
         ? (targetBotId ? state.registry.bots.find((b) => b.id === targetBotId) || null : null)
-        : composerTarget(text);
+        : composerTarget(tags);
       const targetBusy = hasPinnedBot
         ? Boolean(bot && isBotBusy(bot))
         : canQueueFor(bot);
@@ -6922,7 +7172,7 @@
         if (fromOverride) {
           const ownerBotId = bot?.id ?? (hasPinnedBot ? targetBotId : state.activeBotId);
           if (ownerBotId) {
-            saveFailedOverrideDraft(targetChannelId, ownerBotId, text, targetBusy ? "rate_limited" : "execution_failed");
+            saveFailedOverrideDraft(targetChannelId, ownerBotId, text, targetBusy ? "rate_limited" : "execution_failed", overrideAttachments);
           }
           if (state.activeChannelId === targetChannelId) {
             if (ownerBotId && state.activeBotId === ownerBotId && !composerHasDraftContent()) {
@@ -6941,12 +7191,13 @@
       if (!fromOverride) state.failedDrafts.delete(failedDraftKey(targetChannelId, bot.id));
       state.discardedRelays.delete(targetChannelId);
       state.failedTurnsByChannel.delete(targetChannelId);
+      const peers = tags.filter((peer) => peer.id !== bot.id);
       if (discuss) {
         clearCancelledStreamsForChannel(targetChannelId);
         state.activeDiscussionChannels.add(targetChannelId);
       } else {
         state.cancelledStreams.delete(streamKey(targetChannelId, bot.id));
-        for (const peer of mentionedBots(text, bot.id)) {
+        for (const peer of peers) {
           if (!state.stoppingBots.has(peer.id)) state.cancelledStreams.delete(streamKey(targetChannelId, peer.id));
         }
       }
@@ -6955,16 +7206,17 @@
       const deltaVersion = relayDeltaVersion(targetChannelId);
       const turn = { botId: bot.id, ended: false, humanSeq: null, failedErrorKind: null };
       state.sendingTurns.set(targetChannelId, turn);
-      if (state.activeChannelId === targetChannelId && bot.id !== state.activeBotId && !preserveActiveBot) {
+      if (state.activeChannelId === targetChannelId && bot.id !== state.activeBotId && !preserveActiveBot && !docDrafts.has(state.activeBotId)) {
         void selectBot(bot.id, { restoreDraft: false });
       }
-      const savedAttachments = fromOverride ? [] : [...state.composerAttachments];
+      const savedAttachments = fromOverride ? overrideAttachments : [...state.composerAttachments];
       const savedVaultNotes = fromOverride ? [] : [...state.composerVaultNotes];
       const attachCap = composerAttachmentLimit();
       const pickedAttachments = attachCap !== null ? savedAttachments.slice(0, attachCap) : savedAttachments;
       const vaultPrefix = savedVaultNotes.map((note) => `[[${note.slug}]]`).join(" ");
       const sendText = vaultPrefix ? `${vaultPrefix}\n${text}` : text;
-      const attachmentsArg = pickedAttachments.map((att) => ({
+      // A saved range carries its receipt, never a guessed path or a fresh file selection.
+      const attachmentsArg = pickedAttachments.map((att) => !att.path ? att : ({
         path: att.path,
         ...(att.line_start != null ? { line_start: att.line_start } : {}),
         ...(att.line_end != null ? { line_end: att.line_end } : {}),
@@ -7041,7 +7293,6 @@
         }
         if (isActiveTarget()) {
           dom.compileInfo.textContent = "";
-          const peers = mentionedBots(text, bot.id);
           showBusyPeers(peers.filter((peer) => busyAtStart.has(peer) || isBotBusy(peer)).map((peer) => peer.id));
         }
         renderStageBanner();
@@ -7080,7 +7331,7 @@
             });
           } else if (!deletedChannelIds.has(targetChannelId)) {
             if (fromOverride) {
-              saveFailedOverrideDraft(targetChannelId, bot.id, text, errorKind);
+              saveFailedOverrideDraft(targetChannelId, bot.id, text, errorKind, savedAttachments);
             } else {
               state.failedDrafts.set(failedDraftKey(targetChannelId, bot.id), {
                 text: rawDraft,
@@ -7119,41 +7370,15 @@
       if (!hasImage) return;
       ev.preventDefault();
       if (ev.isTrusted === false && window.__ALLOW_SYNTHETIC_TESTS__ !== true) return;
-      const targetChannelId = state.activeChannelId;
-      try {
-        const staged = await invokePerson("bots_paste_clipboard_image", { channel_id: targetChannelId }, ev);
-        if (staged && addAttachmentToChannelDraft(targetChannelId, staged) && state.activeChannelId === targetChannelId) {
-          renderComposerAttachments();
-          syncSendButtonState();
-        }
-      } catch (err) {
-        if (state.activeChannelId === targetChannelId) dom.compileInfo.textContent = plainError(err);
-      }
+      await stageComposerFiles(ev, (channel_id) => invokePerson("bots_paste_clipboard_image", { channel_id }, ev));
     });
     async function stageDroppedFilePaths(paths, triggerEvent = null) {
       const cleanPaths = Array.isArray(paths)
         ? paths.filter((p) => typeof p === "string" && p.trim().length > 0)
         : [];
       if (!cleanPaths.length) return;
-      const targetChannelId = state.activeChannelId;
-      try {
-        const staged = await invokePerson(
-          "bots_stage_dropped_files",
-          { channel_id: targetChannelId, paths: cleanPaths },
-          triggerEvent,
-        );
-        if (Array.isArray(staged) && !deletedChannelIds.has(targetChannelId)) {
-          for (const item of staged) {
-            addAttachmentToChannelDraft(targetChannelId, item);
-          }
-          if (state.activeChannelId === targetChannelId) {
-            renderComposerAttachments();
-            syncSendButtonState();
-          }
-        }
-      } catch (err) {
-        if (state.activeChannelId === targetChannelId) dom.compileInfo.textContent = plainError(err);
-      }
+      await stageComposerFiles(triggerEvent, (channel_id) =>
+        invokePerson("bots_stage_dropped_files", { channel_id, paths: cleanPaths }, triggerEvent));
     }
     state.stageDroppedFilePaths = stageDroppedFilePaths;
     dom.composerForm.addEventListener("dragover", (ev) => {
@@ -7279,15 +7504,23 @@
       refreshEffortOptions();
     });
     dom.formEffort.addEventListener("change", () => modalTouched.add("effort"));
+    dom.botOptions.addEventListener("toggle", showBotDefaults);
+    dom.botOptions.addEventListener("invalid", () => { dom.botOptions.open = true; }, true);
 
     dom.form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      if (!dom.formProvider.value || state.isAutoGenerating || (state.editingBotId && modalDocsState === "loading")) return;
+      const editor = modalCtrl.active;
+      if (editor?.modal !== dom.form || dom.btnSubmitBot.disabled) return;
       setModalError("");
+      // The same controls may belong to a different bot by the time the save returns.
+      const creating = !state.editingBotId;
+      const firstBot = creating && !state.registry.bots.length;
       const name = dom.formName.value.trim();
       const summary = dom.formSummary.value.trim();
-      const roleMd = dom.formRoleMd.value.trim() || `# ${name}\n${summary}\n`;
-      if (!state.editingBotId && utf8Len(roleMd) > MAX_ROLE_BYTES) {
+      const roleMd = creating ? dom.formRoleMd.value.trim() || `# ${name}\n${summary}\n` : dom.formRoleMd.value;
+      const expectedRole = modalInitialRoleMd;
+      const roleChangedInEdit = !creating && modalDocsState === "loaded" && roleMd !== expectedRole;
+      if ((creating || roleChangedInEdit) && utf8Len(roleMd) > MAX_ROLE_BYTES) {
         setModalError(t("bots.formRoleTooLarge", "소울이 너무 깁니다. 바이트 한도에 맞게 줄이세요."));
         return;
       }
@@ -7336,45 +7569,31 @@
         role_md: roleMd,
       };
       const apiKey = endpoint ? dom.formEndpointKey.value.trim() : "";
-      if (endpoint && !apiKey && savedApiApplies()) {
-        const chosen = savedApiById(modalSavedApiId);
-        if (chosen && chosen.api_style === "openai_compatible" && !chosen.has_api_key) {
-          await probeSavedApiKey(chosen.id, ev);
-        }
-      }
-      const selectedSavedApi = savedApiById(modalSavedApiId);
-      const copyFrom = endpoint && !apiKey && savedApiApplies()
-        && selectedSavedApi?.api_style === "openai_compatible" && selectedSavedApi?.has_api_key
-        ? modalSavedApiId
-        : "";
-      const creating = !state.editingBotId;
-      const roleChangedInEdit = !creating && modalDocsState === "loaded" && dom.formRoleMd.value !== modalInitialRoleMd;
-      if (roleChangedInEdit && utf8Len(dom.formRoleMd.value) > MAX_ROLE_BYTES) {
-        setModalError(t("bots.formRoleTooLarge", "소울이 너무 깁니다. 바이트 한도에 맞게 줄이세요."));
-        return;
-      }
+      const chosen = endpoint && !apiKey && savedApiApplies() ? savedApiById(modalSavedApiId) : null;
+      modalCtrl.setSaving(editor, true);
       try {
+        if (chosen?.api_style === "openai_compatible" && !chosen.has_api_key) {
+          await probeSavedApiKey(chosen.id, ev);
+          if (editor !== modalCtrl.active) return;
+        }
+        const copyFrom = chosen?.api_style === "openai_compatible" && chosen.has_api_key ? chosen.id : "";
         // An endpoint is where a key goes, so the save is the person's own press, as the key's is.
-        const saved = creating
+        const { main_room, ...saved } = creating
           ? await invokePerson("bots_create", { draft }, ev)
           : await invokePerson("bots_update", { draft }, ev);
         const idx = state.registry.bots.findIndex((b) => b.id === saved.id);
         if (idx >= 0) state.registry.bots[idx] = saved;
         else state.registry.bots.push(saved);
+        renderRoutines();
+        rememberChannel(main_room);
         if (roleChangedInEdit) {
           const docsSaved = await invokePerson("bots_save_docs", {
             bot_id: saved.id,
-            role_md: dom.formRoleMd.value,
+            role_md: roleMd,
             memory_md: null,
+            expected_role_md: expectedRole,
           }, ev);
-          if (state.activeBotId === saved.id) {
-            inspectorDocsBotId = saved.id;
-            inspectorSavedRoleMd = docsSaved.role_md;
-            inspectorSavedMemoryMd = docsSaved.memory_md;
-            if (!inspectorRoleDirty) dom.roleDoc.value = docsSaved.role_md;
-            if (!inspectorMemoryDirty) dom.memoryDoc.value = docsSaved.memory_md;
-            updateDocByteLabels();
-          }
+          syncInspectorDocs(docsSaved);
         }
         if (apiKey || copyFrom) {
           try {
@@ -7383,26 +7602,38 @@
             state.endpointKeyPresent = { ...state.endpointKeyPresent, [saved.id]: true };
           } catch (err) {
             // The bot is kept and only its key is not: the form stays, now editing that bot, without the key typed.
-            await selectBot(saved.id);
-            openBotModal(saved);
-            setModalError(t("bots.endpointKeyNotSaved", "봇은 저장했지만 키는 저장하지 못했어요 — {{reason}}", { reason: endpointKeyErrorNote(err) }));
+            const message = t("bots.endpointKeyNotSaved", "봇은 저장했지만 키는 저장하지 못했어요 — {{reason}}", { reason: endpointKeyErrorNote(err) });
+            if (editor === modalCtrl.active) await selectBot(saved.id);
+            if (editor === modalCtrl.active) {
+              openBotModal(saved);
+              setModalError(message);
+            } else dom.compileInfo.textContent = message;
             return;
           }
         }
-        const keepActiveInspector = !creating && state.activeBotId && state.activeBotId !== saved.id
-          && (inspectorRoleDirty || inspectorMemoryDirty);
-        closeModal(true);
+        const current = editor === modalCtrl.active;
+        const keepActiveInspector = !current || (!creating && state.activeBotId && state.activeBotId !== saved.id
+          && docDrafts.has(state.activeBotId));
+        if (current) closeModal(true);
         if (keepActiveInspector) {
           renderBotsRail();
           syncSendButtonState();
           renderQueueTray();
           renderStageBanner();
         } else {
-          await selectBot(saved.id);
+          const selected = selectBot(saved.id);
+          if (firstBot) {
+            setRailOpen(false);
+            if (narrowLayout.matches) setInspectorOpen(false);
+            dom.composerInput.focus();
+          }
+          await selected;
         }
       } catch (err) {
-        setModalError(endpointKeyErrorNote(err));
+        if (editor === modalCtrl.active) setModalError(endpointKeyErrorNote(err));
+        else dom.compileInfo.textContent = endpointKeyErrorNote(err);
       } finally {
+        modalCtrl.setSaving(editor, false);
         if (creating || endpoint) void refreshSharedContext();
       }
     });
@@ -7471,22 +7702,15 @@
       state.undoRewindChannels.delete(state.activeChannelId);
       renderUndoRewindBar();
     });
-    dom.btnClearRoom.addEventListener("click", () => {
-      if (!dom.roomClearPanel.hidden) {
-        closeClearRoomPanel();
-        return;
-      }
-      openClearRoomPanel(state.activeChannelId);
-    });
-    dom.btnCancelClearRoom.addEventListener("click", () => {
+    const cancelClear = () => {
       closeClearRoomPanel();
-      dom.btnClearRoom.focus();
-    });
+      dom.btnRoomSettings.focus();
+    };
+    dom.btnCancelClearRoom.addEventListener("click", cancelClear);
     dom.roomClearPanel.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         ev.preventDefault();
-        closeClearRoomPanel();
-        dom.btnClearRoom.focus();
+        cancelClear();
       }
     });
     dom.btnConfirmClearRoom.addEventListener("click", async (ev) => {
@@ -7498,10 +7722,12 @@
       clearRoomClearError();
       dom.btnConfirmClearRoom.disabled = true;
       dom.btnConfirmClearRoom.setAttribute("aria-busy", "true");
+      const current = currentChannelRead(targetId);
       try {
         await invokePerson("bots_clear_channel", { channel_id: targetId }, ev);
-        applyChannelCleared(targetId);
+        if (current()) applyChannelCleared(targetId);
       } catch (err) {
+        if (!current() || pendingClearRoomId !== targetId) return;
         const msg = plainRoomError(err, t("bots.clearRoomBusy", "진행 중인 차례나 승인이 끝난 뒤에 대화를 비울 수 있습니다."));
         if (dom.roomClearError) {
           dom.roomClearError.textContent = msg;
@@ -7513,7 +7739,7 @@
         dom.btnConfirmClearRoom.setAttribute("aria-busy", "false");
       }
     });
-    dom.btnRoomModalClear.addEventListener("click", async () => {
+    dom.btnClearRoom.addEventListener("click", async () => {
       const targetId = editingRoomId;
       if (!targetId) return;
       if (isRoomModalDirty()) {
@@ -7521,8 +7747,12 @@
         return;
       }
       closeRoomModal(true);
-      if (targetId !== state.activeChannelId) await switchChannel(targetId);
-      if (state.activeChannelId !== targetId) return;
+      if (targetId !== state.activeChannelId) {
+        const switching = switchChannel(targetId);
+        const current = currentChannelRead(targetId);
+        await switching;
+        if (!current()) return;
+      }
       openClearRoomPanel(targetId);
     });
     dom.btnNewRoom?.addEventListener("click", (ev) => openRoomModal(null, ev.currentTarget));
@@ -7552,69 +7782,48 @@
     dom.btnRoomConfirmDelete.addEventListener("click", async (ev) => {
       const targetId = pendingDeleteRoomId;
       if (!targetId || targetId === "ch-main" || targetId !== editingRoomId) return;
+      const editor = modalCtrl.active;
+      dom.btnRoomConfirmDelete.disabled = true;
       try {
         await invokePerson("bots_delete_channel", { channel_id: targetId }, ev);
-        pendingDeleteRoomId = null;
         const wasActive = removeChannelLocally(targetId);
-        closeRoomModal(true);
         renderChannels();
         renderRoomBar();
         if (wasActive) {
           await loadChannelTranscript(state.activeChannelId);
         }
       } catch (err) {
+        if (editor !== modalCtrl.active || pendingDeleteRoomId !== targetId) return;
+        dom.btnRoomConfirmDelete.disabled = false;
         showRoomHint(errorWords(err) || "channel_busy");
         dom.roomModalHint?.scrollIntoView({ block: "nearest" });
       }
     });
     dom.roomModalForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      if (state.creatingChannel) return;
+      const editor = modalCtrl.active;
+      if (editor?.modal !== dom.roomModalForm || dom.btnRoomModalSave.disabled) return;
+      const targetId = editingRoomId;
+      modalCtrl.setSaving(editor, true);
       showRoomHint("");
       showRoomDuplicate("");
-      const name = dom.roomModalName.value.trim();
-      if (!editingRoomId) {
-        state.creatingChannel = true;
-        try {
-          const room = await invokePerson("bots_create_room", {
-            name,
-            topic: dom.roomModalTopic.value,
-            member_bot_ids: state.roomDraft,
-          }, ev);
-          rememberChannel(room);
-          closeRoomModal(true);
-          renderChannels();
-          await switchChannel(room.id);
-        } catch (err) {
-          const words = errorWords(err);
-          const dupMatch = words.match(/^channel_already_exists:(.+)$/i);
-          if (dupMatch) {
-            showRoomDuplicate(dupMatch[1].trim());
-          } else {
-            showRoomHint(words || "invalid channel name");
-          }
-        } finally {
-          state.creatingChannel = false;
-        }
-        return;
-      }
-      const targetId = editingRoomId;
-      const prevName = state.channelNames.get(targetId);
       try {
-        const saved = await invokePerson("bots_update_channel_meta", {
-          channel_id: targetId,
-          display_name: name && name !== prevName ? name : null,
+        const room = await saveRoom(targetId, {
+          display_name: dom.roomModalName.value.trim(),
           topic: dom.roomModalTopic.value,
           member_bot_ids: state.roomDraft,
         }, ev);
-        rememberChannel(saved);
+        if (editor !== modalCtrl.active) return;
         closeRoomModal(true);
-        renderChannels();
-        renderRoomBar();
-        renderStageBanner();
-        syncSendButtonState();
+        if (!targetId && !deletedChannelIds.has(room.id)) await switchChannel(room.id);
       } catch (err) {
-        showRoomHint(errorWords(err) || "invalid room topic");
+        if (editor !== modalCtrl.active) return;
+        const words = errorWords(err);
+        const duplicate = !targetId && words.match(/^channel_already_exists:(.+)$/i);
+        if (duplicate) showRoomDuplicate(duplicate[1].trim());
+        else showRoomHint(words || (targetId ? "invalid room topic" : "invalid channel name"));
+      } finally {
+        modalCtrl.setSaving(editor, false);
       }
     });
 
@@ -7634,66 +7843,69 @@
       }
     });
 
-    dom.roleDoc.addEventListener("input", () => {
-      if (state.activeBotId && state.activeBotId === inspectorDocsBotId) {
-        inspectorRoleDirty = dom.roleDoc.value !== inspectorSavedRoleMd;
-      }
-      updateDocByteLabels();
-    });
+    dom.roleDoc.addEventListener("input", rememberDocEdit);
     dom.memoryDoc.addEventListener("input", () => {
-      if (state.activeBotId && state.activeBotId === inspectorDocsBotId) {
-        inspectorMemoryDirty = dom.memoryDoc.value !== inspectorSavedMemoryMd;
-      }
-      updateDocByteLabels();
+      showMemoryFields();
+      rememberDocEdit();
     });
-
-    document.getElementById("btn-save-docs").addEventListener("click", async (event) => {
-      const bot = activeBot();
-      if (!bot) return;
+    dom.memorySections.addEventListener("input", () => {
+      dom.memoryDoc.value = memoryFromFields();
+      rememberDocEdit();
+    });
+    dom.reloadDocs.addEventListener("click", () => void loadInspectorDocs(state.activeBotId));
+    dom.saveDocs.addEventListener("click", async (event) => {
+      const botId = state.activeBotId;
+      if (!botId || inspectorDocs?.bot_id !== botId || savingDocs.has(botId)) return;
+      const draft = docDrafts.get(botId);
+      if (!dom.memoryConflict.hidden && !dom.memoryConflict.open) {
+        dom.memoryConflict.open = true;
+        dom.inspectorFeedback.textContent = plainError("docs_changed");
+        return;
+      }
+      savingDocs.add(botId);
+      syncDocControls();
       try {
         const saved = await invokePerson("bots_save_docs", {
-          bot_id: bot.id,
+          bot_id: botId,
           role_md: dom.roleDoc.value,
-          memory_md: dom.memoryDoc.value,
+          memory_md: draft?.memory ?? null,
+          expected_role_md: inspectorDocs.role_md,
+          expected_memory_md: draft?.memory != null ? inspectorDocs.memory_md : null,
         }, event);
-        inspectorDocsBotId = bot.id;
-        inspectorSavedRoleMd = saved.role_md;
-        inspectorSavedMemoryMd = saved.memory_md;
-        inspectorRoleDirty = false;
-        inspectorMemoryDirty = false;
-        dom.roleDoc.value = saved.role_md;
-        dom.memoryDoc.value = saved.memory_md;
-        updateDocByteLabels();
+        if (saved?.bot_id !== botId) return;
+        docDrafts.delete(botId);
+        if (state.activeBotId !== botId) return;
+        syncInspectorDocs(saved);
         dom.inspectorFeedback.textContent = t("bots.docsSaved", "저장했습니다");
       } catch (err) {
-        dom.inspectorFeedback.textContent = plainError(err);
+        if (state.activeBotId !== botId) return;
+        if (errorWords(err) === "docs_changed") await loadInspectorDocs(botId);
+        else dom.inspectorFeedback.textContent = plainError(err, { bot: botName(botId) });
+      } finally {
+        savingDocs.delete(botId);
+        syncDocControls();
       }
     });
 
-    document.getElementById("routine-form").addEventListener("submit", async (ev) => {
+    dom.routinePrompt.addEventListener("input", syncRoutineForm);
+    dom.routineForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      setRoutineFeedback("");
-      const bot = activeBot();
-      const prompt = document.getElementById("routine-prompt").value.trim();
-      const mins = Number(document.getElementById("routine-minutes").value || 15);
-      if (!bot || !prompt) return;
+      if (dom.routineSubmit.disabled) return;
+      const draft = dom.routinePrompt.value;
       const spec = {
-        id: `r-${Date.now()}`,
-        bot_id: bot.id,
+        id: `r-${crypto.randomUUID()}`,
+        bot_id: state.activeBotId,
         channel_id: state.activeChannelId,
-        prompt,
-        interval_ms: Math.max(15, mins) * 60 * 1000,
+        prompt: draft.trim(),
+        interval_ms: dom.routineMinutes.valueAsNumber * MINUTE_MS,
         enabled: true,
       };
-      try {
-        state.routines = await invokePerson("bots_routine_save", { spec }, ev);
-        document.getElementById("routine-prompt").value = "";
-        renderRoutines();
-      } catch (err) {
-        setRoutineFeedback(plainError(err));
-      } finally {
-        void refreshSharedContext();
+      const saved = await changeRoutine(null, () => invokePerson("bots_routine_save", { spec }, ev));
+      if (saved && dom.routinePrompt.value === draft && spec.bot_id === state.activeBotId
+        && spec.channel_id === state.activeChannelId && spec.interval_ms === dom.routineMinutes.valueAsNumber * MINUTE_MS) {
+        dom.routinePrompt.value = "";
       }
+      syncRoutineForm();
     });
   }
 
@@ -7799,6 +8011,9 @@
     applyDom();
     deletedChannelIds.clear();
     state.maxComposerAttachments = positiveIntOrNull(snap.max_composer_attachments);
+    state.maxRoomMembers = snap.max_room_members;
+    state.memoryHeadings = snap.memory_headings ?? [];
+    state.maxMemoryBytes = positiveIntOrNull(snap.max_memory_bytes);
     state.maxBackupAccounts = positiveIntOrNull(snap.max_backup_accounts);
     paintAttachFilesTitle();
     paintBackupAccountsLabel();
@@ -7838,7 +8053,8 @@
     state.queuedMessages = snap.queued_messages ?? [];
     state.queueLoadWarning = snap.queue_load_warning;
     renderQueueLoadWarning();
-    state.routines = snap.routines || [];
+    state.maxActiveRoutines = snap.max_active_routines;
+    dom.routineMinutes.min = dom.routineMinutes.value = String(Math.ceil(snap.min_routine_interval_ms / MINUTE_MS));
 
     const msgs = snap.recent_page?.messages || [];
     state.nextBeforeOffset = snap.recent_page?.next_before_offset ?? null;
@@ -7849,7 +8065,7 @@
     renderChannels();
     renderSharedContext({ paintBanner: !firstBot });
     renderApprovals();
-    renderRoutines();
+    acceptSchedule(snap);
     if (firstBot) await selectBot(firstBot.id);
     else renderBotsRail();
     if (current()) {

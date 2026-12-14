@@ -20,8 +20,8 @@ use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
     BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MAX_ROOM_MEMBERS, MAX_ROOM_TOPIC_CHARS,
     MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoutineScheduler,
-    TurnContextCursor, TurnHand, delegation_turns, extra_round_max_turns,
-    parallel_discussion_max_turns,
+    SECTION_DECISIONS, SECTION_FACTS, SECTION_OPEN_THREADS, TurnContextCursor, TurnHand,
+    delegation_turns, extra_round_max_turns, parallel_discussion_max_turns,
 };
 #[cfg(test)]
 use zerocode_core::bots::{RosterMember, build_member_roster};
@@ -35,6 +35,8 @@ const BOTS_SUBDIR: &str = "bots";
 const CHANNELS_SUBDIR: &str = "channels";
 const ROLE_FILE: &str = "ROLE.md";
 const MEMORY_FILE: &str = "MEMORY.md";
+pub(crate) const MEMORY_HEADINGS: [&str; 3] =
+    [SECTION_FACTS, SECTION_DECISIONS, SECTION_OPEN_THREADS];
 const CURSOR_FILE: &str = "cursor.json";
 const WORKSPACE_SUBDIR: &str = "workspace";
 const REVERSE_CHUNK_BYTES: u64 = 8_192;
@@ -165,13 +167,23 @@ pub(crate) fn save_registry(config_root: &Path, registry: &BotRegistry) -> Resul
 
 /// Loads `bots/routines.json`, returning an empty scheduler if not yet saved.
 pub(crate) fn load_routines(config_root: &Path) -> Result<RoutineScheduler, String> {
-    let path = routines_path(config_root);
-    if !path.exists() {
-        return Ok(RoutineScheduler::default());
+    let bytes = match fs::read(routines_path(config_root)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RoutineScheduler::default());
+        }
+        Err(_) => return Err("routines_unavailable".into()),
+    };
+    let schedule: RoutineScheduler =
+        serde_json::from_slice(&bytes).map_err(|_| "routines_unavailable")?;
+    let mut ids = BTreeSet::new();
+    for record in schedule.list() {
+        record.spec.validate().map_err(|_| "routines_unavailable")?;
+        if !ids.insert(&record.spec.id) {
+            return Err("routines_unavailable".into());
+        }
     }
-    let raw = fs::read_to_string(&path)
-        .map_err(|err| format!("failed reading {}: {err}", path.display()))?;
-    serde_json::from_str(&raw).map_err(|err| format!("invalid routines JSON: {err}"))
+    Ok(schedule)
 }
 
 /// Atomically writes `bots/routines.json`.
@@ -338,6 +350,21 @@ pub(crate) fn read_bot_docs(config_root: &Path, bot_id: &str) -> Result<BotDocsP
     })
 }
 
+/// Prompt compilation tolerates a preamble and evicts old entries. A person's
+/// edit must not silently discard either.
+pub(crate) fn editable_memory(raw: &str) -> Result<MemoryDocument, String> {
+    if let Some(first) = raw.lines().map(str::trim).find(|line| !line.is_empty())
+        && !MEMORY_HEADINGS.contains(&first)
+    {
+        return Err("memory_heading_required".into());
+    }
+    let doc = MemoryDocument::parse(raw);
+    if doc.rendered_len() > MAX_MEMORY_BYTES {
+        return Err("memory_too_large".into());
+    }
+    Ok(doc)
+}
+
 /// Validates and atomically writes `ROLE.md` (0600) and, when `memory_md` is
 /// `Some`, bounded `MEMORY.md`. When `memory_md` is `None`, `MEMORY.md` on disk
 /// is never modified and is read only to populate the returned payload.
@@ -351,22 +378,20 @@ pub(crate) fn save_bot_docs(
     ensure_dir(&dir)?;
 
     let validated_role = RoleDocument::parse(role_md).map_err(|err| err.to_string())?;
-    write_private_file(&dir.join(ROLE_FILE), validated_role.as_str().as_bytes())?;
-
     let mem_path = dir.join(MEMORY_FILE);
     let rendered_mem = if let Some(raw_mem) = memory_md {
-        let mut mem_doc = MemoryDocument::parse(raw_mem);
-        mem_doc.compact_to_budget(MAX_MEMORY_BYTES);
-        let rendered = mem_doc.render();
-        write_atomically(&mem_path, rendered.as_bytes())
-            .map_err(|err| format!("failed writing MEMORY.md: {err}"))?;
-        rendered
+        editable_memory(raw_mem)?.render()
     } else if mem_path.exists() {
         fs::read_to_string(&mem_path)
             .map_err(|err| format!("failed reading {}: {err}", mem_path.display()))?
     } else {
         MemoryDocument::default().render()
     };
+    write_private_file(&dir.join(ROLE_FILE), validated_role.as_str().as_bytes())?;
+    if memory_md.is_some() {
+        write_atomically(&mem_path, rendered_mem.as_bytes())
+            .map_err(|err| format!("failed writing MEMORY.md: {err}"))?;
+    }
 
     let cursor_path = dir.join(CURSOR_FILE);
     let cursor = if cursor_path.exists() {
@@ -400,6 +425,10 @@ pub(crate) struct ChannelMeta {
     /// opens a discussion and closes it. Fewer than two means a room of one bot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) member_bot_ids: Vec<String>,
+    // Older files omitted an explicitly empty list. Only a new, positive
+    // marker can safely keep a main room following the registry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    registry_members: bool,
     /// What the room is about, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) topic: Option<String>,
@@ -409,6 +438,22 @@ pub(crate) struct ChannelMeta {
     /// Origin room and cutoff sequence when this room was forked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) forked_from: Option<ChannelForkOrigin>,
+}
+
+impl ChannelMeta {
+    fn initial(id: &str) -> Self {
+        Self {
+            registry_members: id == MAIN_CHANNEL,
+            ..Self::default()
+        }
+    }
+
+    fn resolved(mut self, bots: &[String]) -> Self {
+        if self.registry_members && bots.len() >= 2 {
+            self.member_bot_ids = bots.to_vec();
+        }
+        self
+    }
 }
 
 /// Origin room and cutoff sequence for a forked channel.
@@ -453,8 +498,7 @@ pub(crate) struct BotChannelInfo {
 }
 
 impl BotChannelInfo {
-    fn of(id: String, meta: Option<ChannelMeta>) -> Self {
-        let meta = meta.unwrap_or_default();
+    fn of(id: String, meta: ChannelMeta) -> Self {
         let member_count = meta.member_bot_ids.len();
         Self {
             id,
@@ -509,16 +553,27 @@ fn clean_topic(raw: &str) -> Result<Option<String>, String> {
     Ok((!topic.is_empty()).then_some(topic))
 }
 
-/// A room's member list as it is kept: valid ids, each once, in the order given,
-/// at most [`MAX_ROOM_MEMBERS`].
+/// Enforce the limit on new selections, never truncate a stored roster when
+/// saving an unrelated change (a topic or a memory receipt).
 fn clean_members(ids: Vec<String>) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::new();
-    for id in ids {
-        if validate_bot_id(&id).is_ok() && !kept.contains(&id) && kept.len() < MAX_ROOM_MEMBERS {
-            kept.push(id);
-        }
+    let mut seen = BTreeSet::new();
+    ids.into_iter()
+        .filter(|id| validate_bot_id(id).is_ok() && seen.insert(id.clone()))
+        .collect()
+}
+
+fn selected_members(ids: &[String], known: &[String]) -> Result<Vec<String>, String> {
+    if ids.len() > MAX_ROOM_MEMBERS {
+        return Err(format!(
+            "invalid room members: at most {MAX_ROOM_MEMBERS} bots may talk in one room"
+        ));
     }
-    kept
+    let mut members = clean_members(ids.to_vec());
+    if members.len() != ids.len() {
+        return Err("invalid room members: a bot id is malformed or listed twice".to_string());
+    }
+    members.retain(|id| known.contains(id));
+    Ok(members)
 }
 
 fn sanitize_channels_meta_file(file: ChannelsMetaFile) -> ChannelsMetaFile {
@@ -530,11 +585,14 @@ fn sanitize_channels_meta_file(file: ChannelsMetaFile) -> ChannelsMetaFile {
             let display_name = meta
                 .display_name
                 .and_then(|name| clean_channel_name(&name).ok());
+            let registry_members =
+                id == MAIN_CHANNEL && meta.registry_members && meta.member_bot_ids.is_empty();
             (
                 id,
                 ChannelMeta {
                     display_name,
                     created_ms: meta.created_ms,
+                    registry_members,
                     member_bot_ids: clean_members(meta.member_bot_ids),
                     topic: meta
                         .topic
@@ -636,12 +694,12 @@ pub(crate) fn list_channels(config_root: &Path) -> Vec<String> {
     list_channels_locked(config_root, &file.channels, &file.retired_ids)
 }
 
-fn registry_bot_ids(registry: &BotRegistry) -> Vec<String> {
+pub(crate) fn registry_bot_ids(registry: &BotRegistry) -> Vec<String> {
     registry.bots.iter().map(|bot| bot.id.clone()).collect()
 }
 
 /// Every room with the name its person gave it, defaulting `ch-main` to all
-/// registered bots when `channels_meta.json` has no entry for `ch-main` and
+/// registered bots when no members were chosen for `ch-main` and
 /// at least two bots are registered.
 pub(crate) fn list_channel_infos_for_registry(
     config_root: &Path,
@@ -651,26 +709,24 @@ pub(crate) fn list_channel_infos_for_registry(
     let _reader = CHANNELS_META_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let file = load_channels_meta_file_strict(config_root).unwrap_or_default();
+    let Ok(mut file) = load_channels_meta_file_strict(config_root) else {
+        // A damaged file is not evidence the person invited every bot,
+        // but rooms with transcript files on disk still stay visible.
+        let empty_meta = BTreeMap::new();
+        let empty_retired = BTreeSet::new();
+        return list_channels_locked(config_root, &empty_meta, &empty_retired)
+            .into_iter()
+            .map(|id| BotChannelInfo::of(id, ChannelMeta::default()))
+            .collect();
+    };
     list_channels_locked(config_root, &file.channels, &file.retired_ids)
         .into_iter()
         .map(|id| {
-            let (topic, member_bot_ids) =
-                resolve_effective_channel_members(&file.channels, &id, &ids);
-            let meta = file.channels.get(&id);
-            BotChannelInfo::of(
-                id,
-                Some(ChannelMeta {
-                    display_name: meta.and_then(|kept| kept.display_name.clone()),
-                    topic,
-                    member_bot_ids,
-                    created_ms: meta.and_then(|kept| kept.created_ms),
-                    forked_from: meta.and_then(|kept| kept.forked_from.clone()),
-                    saved_memory_seqs: meta
-                        .map(|kept| kept.saved_memory_seqs.clone())
-                        .unwrap_or_default(),
-                }),
-            )
+            let meta = file
+                .channels
+                .remove(&id)
+                .unwrap_or_else(|| ChannelMeta::initial(&id));
+            BotChannelInfo::of(id, meta.resolved(&ids))
         })
         .collect()
 }
@@ -739,16 +795,7 @@ pub(crate) fn create_room(
     }
     let name = clean_channel_name(raw_name)?;
     let topic = clean_topic(topic)?;
-    if member_bot_ids.len() > MAX_ROOM_MEMBERS {
-        return Err(format!(
-            "invalid room members: at most {MAX_ROOM_MEMBERS} bots may talk in one room"
-        ));
-    }
-    let mut members = clean_members(member_bot_ids.to_vec());
-    if members.len() != member_bot_ids.len() {
-        return Err("invalid room members: a bot id is malformed or listed twice".to_string());
-    }
-    members.retain(|id| known_bot_ids.contains(id));
+    let members = selected_members(member_bot_ids, known_bot_ids)?;
 
     let _writer = CHANNELS_META_LOCK
         .lock()
@@ -779,6 +826,7 @@ pub(crate) fn create_room(
     let made = ChannelMeta {
         display_name: Some(name),
         created_ms: Some(now_ms),
+        registry_members: false,
         member_bot_ids: members,
         topic,
         forked_from: None,
@@ -786,7 +834,7 @@ pub(crate) fn create_room(
     };
     file.channels.insert(id.clone(), made.clone());
     save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
-    Ok(BotChannelInfo::of(id, Some(made)))
+    Ok(BotChannelInfo::of(id, made))
 }
 
 /// The person changes what a room carries: its name when they give one, its
@@ -806,7 +854,7 @@ pub(crate) fn update_channel_meta(
     channel_id: &str,
     display_name: Option<&str>,
     topic: &str,
-    member_bot_ids: &[String],
+    member_bot_ids: Option<&[String]>,
     known_bot_ids: &[String],
 ) -> Result<BotChannelInfo, String> {
     if hand != TurnHand::Person {
@@ -815,16 +863,9 @@ pub(crate) fn update_channel_meta(
     validate_bot_id(channel_id).map_err(|err| err.to_string())?;
     let name = display_name.map(clean_channel_name).transpose()?;
     let topic = clean_topic(topic)?;
-    if member_bot_ids.len() > MAX_ROOM_MEMBERS {
-        return Err(format!(
-            "invalid room members: at most {MAX_ROOM_MEMBERS} bots may talk in one room"
-        ));
-    }
-    let mut members = clean_members(member_bot_ids.to_vec());
-    if members.len() != member_bot_ids.len() {
-        return Err("invalid room members: a bot id is malformed or listed twice".to_string());
-    }
-    members.retain(|id| known_bot_ids.contains(id));
+    let members = member_bot_ids
+        .map(|ids| selected_members(ids, known_bot_ids))
+        .transpose()?;
     let _writer = CHANNELS_META_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -835,13 +876,19 @@ pub(crate) fn update_channel_meta(
     {
         return Err(format!("channel `{channel_id}` not found"));
     }
-    let kept = file.channels.entry(channel_id.to_string()).or_default();
+    let kept = file
+        .channels
+        .entry(channel_id.to_string())
+        .or_insert_with(|| ChannelMeta::initial(channel_id));
     if name.is_some() {
         kept.display_name = name;
     }
     kept.topic = topic;
-    kept.member_bot_ids = members;
-    let info = BotChannelInfo::of(channel_id.to_string(), Some(kept.clone()));
+    if let Some(members) = members {
+        kept.registry_members = false;
+        kept.member_bot_ids = members;
+    }
+    let info = BotChannelInfo::of(channel_id.to_string(), kept.clone().resolved(known_bot_ids));
     save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
     Ok(info)
 }
@@ -954,7 +1001,10 @@ pub(crate) fn record_saved_memory_seq(
     {
         return Err("channel_not_found".to_string());
     }
-    let entry = file.channels.entry(channel_id.to_string()).or_default();
+    let entry = file
+        .channels
+        .entry(channel_id.to_string())
+        .or_insert_with(|| ChannelMeta::initial(channel_id));
     if !entry.saved_memory_seqs.insert(source_seq) {
         return Ok(false);
     }
@@ -994,6 +1044,8 @@ pub(crate) fn fork_channel(
     source_channel_id: &str,
     up_to_seq: u64,
     name: Option<&str>,
+    edited_seq: Option<u64>,
+    can_proceed: impl FnOnce() -> Result<(), String>,
 ) -> Result<BotChannelInfo, String> {
     if hand != TurnHand::Person {
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
@@ -1012,6 +1064,15 @@ pub(crate) fn fork_channel(
     let existing = list_channels_locked(config_root, &file.channels, &file.retired_ids);
     if !existing.iter().any(|id| id == source_channel_id) {
         return Err("channel_not_found".to_string());
+    }
+    can_proceed()?;
+    let mut source = file
+        .channels
+        .get(source_channel_id)
+        .cloned()
+        .unwrap_or_else(|| ChannelMeta::initial(source_channel_id));
+    if source.registry_members {
+        source = source.resolved(&registry_bot_ids(&load_registry(config_root)?));
     }
     let mut taken: BTreeSet<String> = existing.into_iter().collect();
     taken.extend(file.retired_ids.iter().cloned());
@@ -1033,17 +1094,19 @@ pub(crate) fn fork_channel(
                 let Ok(mut msg) = serde_json::from_str::<ChannelMessage>(trimmed) else {
                     continue;
                 };
-                if msg.seq <= up_to_seq {
+                // Keep the edited question's images, but not its superseded text.
+                if msg.seq <= up_to_seq || Some(msg.seq) == edited_seq {
                     for att in msg.attachments.iter().flatten() {
                         if let Some(rel) = att.stored_rel_path.as_deref()
-                            && !rel.is_empty()
+                            && crate::bots_attachments::is_relative_normal_path(rel)
                             && !rel.contains('/')
                             && !rel.contains('\\')
-                            && !rel.contains("..")
                         {
                             attachment_files_to_copy.insert(rel.to_string());
                         }
                     }
+                }
+                if msg.seq <= up_to_seq {
                     msg.channel_id = new_id.clone();
                     let encoded = serde_json::to_string(&msg)
                         .map_err(|err| format!("serialize forked message: {err}"))?;
@@ -1056,26 +1119,31 @@ pub(crate) fn fork_channel(
         Err(err) => return Err(format!("failed reading {}: {err}", source_path.display())),
     }
 
-    if !attachment_files_to_copy.is_empty()
-        && let (Ok(src_dir), Ok(dst_dir)) = (
-            crate::bots_attachments::channel_attachments_dir(config_root, source_channel_id),
-            crate::bots_attachments::channel_attachments_dir(config_root, &new_id),
-        )
-        && src_dir.is_dir()
-    {
+    if !attachment_files_to_copy.is_empty() {
+        let dst_dir = crate::bots_attachments::channel_attachments_dir(config_root, &new_id)?;
         ensure_dir(&dst_dir)?;
-        for rel in &attachment_files_to_copy {
-            let src_file = src_dir.join(rel);
-            let dst_file = dst_dir.join(rel);
-            if src_file.is_file()
-                && let Err(err) = fs::copy(&src_file, &dst_file)
-            {
-                let _ = fs::remove_dir_all(&dst_dir);
-                return Err(format!(
-                    "failed copying forked attachment {}: {err}",
-                    src_file.display()
-                ));
+        let copy_result: Result<(), String> = (|| {
+            for rel in &attachment_files_to_copy {
+                let src_file = match crate::bots_attachments::resolve_channel_attachment_path(
+                    config_root,
+                    source_channel_id,
+                    rel,
+                ) {
+                    Ok(path) => path,
+                    Err(err) if err == "attachment_not_found" && edited_seq.is_none() => continue,
+                    Err(err) => return Err(err),
+                };
+                let dst_file = dst_dir.join(rel);
+                if src_file.is_file() {
+                    fs::copy(&src_file, &dst_file)
+                        .map_err(|err| format!("failed copying forked attachment: {err}"))?;
+                }
             }
+            Ok(())
+        })();
+        if let Err(err) = copy_result {
+            let _ = fs::remove_dir_all(&dst_dir);
+            return Err(err);
         }
     }
 
@@ -1085,24 +1153,14 @@ pub(crate) fn fork_channel(
     }
     write_private_file(&dest_path, forked_jsonl.as_bytes())?;
 
-    let source_meta = file.channels.get(source_channel_id).cloned();
+    source.saved_memory_seqs.retain(|seq| *seq <= up_to_seq);
     let made = ChannelMeta {
         display_name: clean_name,
         created_ms: Some(now_ms),
-        member_bot_ids: source_meta
-            .as_ref()
-            .map_or_else(Vec::new, |m| m.member_bot_ids.clone()),
-        topic: source_meta.as_ref().and_then(|m| m.topic.clone()),
-        saved_memory_seqs: source_meta
-            .as_ref()
-            .map(|m| {
-                m.saved_memory_seqs
-                    .iter()
-                    .copied()
-                    .filter(|seq| *seq <= up_to_seq)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        registry_members: false,
+        member_bot_ids: source.member_bot_ids,
+        topic: source.topic,
+        saved_memory_seqs: source.saved_memory_seqs,
         forked_from: Some(ChannelForkOrigin {
             channel_id: source_channel_id.to_string(),
             seq: up_to_seq,
@@ -1110,7 +1168,7 @@ pub(crate) fn fork_channel(
     };
     file.channels.insert(new_id.clone(), made.clone());
     save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
-    Ok(BotChannelInfo::of(new_id, Some(made)))
+    Ok(BotChannelInfo::of(new_id, made))
 }
 
 /// Rewinds `channel_id` to `up_to_seq`, writing the prior raw `.jsonl` bytes
@@ -1335,7 +1393,7 @@ pub(crate) fn clear_channel(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     can_proceed()?;
-    let file = load_channels_meta_file_strict(config_root)?;
+    let mut file = load_channels_meta_file_strict(config_root)?;
     if !list_channels_locked(config_root, &file.channels, &file.retired_ids)
         .iter()
         .any(|id| id == channel_id)
@@ -1349,35 +1407,40 @@ pub(crate) fn clear_channel(
         Err(err) => return Err(format!("failed clearing {}: {err}", path.display())),
     }
     remove_rewind_backup_files(config_root, channel_id)?;
+    if let Some(meta) = file.channels.get_mut(channel_id)
+        && !meta.saved_memory_seqs.is_empty()
+    {
+        meta.saved_memory_seqs.clear();
+        save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
+    }
     Ok(())
 }
 
-fn resolve_effective_channel_members(
-    channels: &BTreeMap<String, ChannelMeta>,
-    channel_id: &str,
-    registry_bot_ids: &[String],
-) -> (Option<String>, Vec<String>) {
-    if let Some(meta) = channels.get(channel_id) {
-        return (meta.topic.clone(), meta.member_bot_ids.clone());
-    }
-    if channel_id == MAIN_CHANNEL && registry_bot_ids.len() >= 2 {
-        return (None, registry_bot_ids.to_vec());
-    }
-    (None, Vec::new())
+fn effective_meta(config_root: &Path, channel_id: &str, registry: &BotRegistry) -> ChannelMeta {
+    let Ok(mut channels) = load_channels_meta_strict(config_root) else {
+        return ChannelMeta::default();
+    };
+    channels
+        .remove(channel_id)
+        .unwrap_or_else(|| ChannelMeta::initial(channel_id))
+        .resolved(&registry_bot_ids(registry))
 }
 
-/// Effective topic and member bots for `channel_id`: returns any explicit
-/// `channels_meta.json` entry (even if the user cleared its members), and
-/// otherwise defaults `ch-main` to all bots in `registry` when at least two
-/// bots are registered.
+pub(crate) fn main_channel_info(config_root: &Path, registry: &BotRegistry) -> BotChannelInfo {
+    BotChannelInfo::of(
+        MAIN_CHANNEL.to_string(),
+        effective_meta(config_root, MAIN_CHANNEL, registry),
+    )
+}
+
+/// An explicit choice, including an empty list, takes precedence over the default.
 pub(crate) fn effective_channel_members(
     config_root: &Path,
     channel_id: &str,
     registry: &BotRegistry,
 ) -> (Option<String>, Vec<String>) {
-    let ids = registry_bot_ids(registry);
-    let channels = load_channels_meta_strict(config_root).unwrap_or_default();
-    resolve_effective_channel_members(&channels, channel_id, &ids)
+    let meta = effective_meta(config_root, channel_id, registry);
+    (meta.topic, meta.member_bot_ids)
 }
 
 /// What a room carries beyond its id, as the discussion reads it: its topic and
@@ -1680,25 +1743,20 @@ pub(crate) fn read_channel_messages_since_seq(
     Ok((chronological, 0))
 }
 
-/// Scans recent channel pages (up to 500 messages) to locate a specific message by `seq`.
-#[cfg(test)]
+/// Scans channel pages backwards to locate a specific message by `seq`.
 pub(crate) fn find_channel_message_by_seq(
     config_root: &Path,
     channel_id: &str,
     target_seq: u64,
 ) -> Result<Option<ChannelMessage>, String> {
     const PAGE_SIZE: usize = 100;
-    const MAX_SCAN: usize = 500;
     let mut cursor: Option<u64> = None;
-    let mut scanned = 0_usize;
 
-    while scanned < MAX_SCAN {
-        let take = PAGE_SIZE.min(MAX_SCAN - scanned);
-        let page = read_channel_page(config_root, channel_id, cursor, take)?;
+    loop {
+        let page = read_channel_page(config_root, channel_id, cursor, PAGE_SIZE)?;
         if page.messages.is_empty() {
             break;
         }
-        scanned = scanned.saturating_add(page.messages.len());
         if let Some(found) = page
             .messages
             .into_iter()
@@ -2267,7 +2325,7 @@ mod tests {
             &room.id,
             None,
             "  신제품   출시 순서 ",
-            &members,
+            Some(&members),
             &known,
         )
         .expect("update");
@@ -2313,7 +2371,7 @@ mod tests {
             &room.id,
             Some(" 출시   회의 "),
             "신제품 출시 순서",
-            &promoted,
+            Some(&promoted),
             &known,
         )
         .expect("promote");
@@ -2327,7 +2385,7 @@ mod tests {
             "ch-main",
             None,
             "",
-            &ids(&["planner", "critic"]),
+            Some(&ids(&["planner", "critic"])),
             &known,
         )
         .expect("main");
@@ -2347,7 +2405,7 @@ mod tests {
             &room.id,
             None,
             "launch order",
-            &three,
+            Some(&three),
             &three,
         )
         .expect("a room of three");
@@ -2360,7 +2418,7 @@ mod tests {
             &room.id,
             None,
             "launch order, second try",
-            &three,
+            Some(&three),
             &alive,
         )
         .expect("a deleted member must not wedge the room's settings");
@@ -2382,7 +2440,7 @@ mod tests {
             &room.id,
             None,
             "",
-            &three,
+            Some(&three),
             &[],
         )
         .expect("no member left");
@@ -2394,7 +2452,7 @@ mod tests {
                 &room.id,
                 None,
                 "",
-                &ids(&["planner", "planner"]),
+                Some(&ids(&["planner", "planner"])),
                 &alive
             )
             .is_err()
@@ -2410,7 +2468,15 @@ mod tests {
         let good = ids(&["planner", "critic"]);
         for hand in [TurnHand::Bot, TurnHand::Routine] {
             assert_eq!(
-                update_channel_meta(dir.path(), hand, &room.id, None, "topic", &good, &known),
+                update_channel_meta(
+                    dir.path(),
+                    hand,
+                    &room.id,
+                    None,
+                    "topic",
+                    Some(&good),
+                    &known
+                ),
                 Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string())
             );
         }
@@ -2483,7 +2549,7 @@ mod tests {
                     room_id,
                     name,
                     topic,
-                    &members,
+                    Some(&members),
                     &known_ids
                 )
                 .is_err(),
@@ -2624,6 +2690,125 @@ mod tests {
     }
 
     #[test]
+    fn a_memory_receipt_never_chooses_the_rooms_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut registry = BotRegistry::default();
+        for id in ["bot-a", "bot-b"] {
+            registry.add_bot(sample_spec(id)).unwrap();
+        }
+        record_saved_memory_seq(root, TurnHand::Person, MAIN_CHANNEL, 1).unwrap();
+        registry.add_bot(sample_spec("bot-c")).unwrap();
+        let ids = registry_bot_ids(&registry);
+        let room = || list_channel_infos_for_registry(root, &registry).remove(0);
+        assert_eq!(room().member_bot_ids, ids);
+        assert_eq!(room().saved_memory_seqs, [1]);
+        save_registry(root, &registry).unwrap();
+        let fork = fork_channel(root, TurnHand::Person, MAIN_CHANNEL, 1, None, None, || {
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            fork.member_bot_ids, ids,
+            "an inherited chair follows the fork"
+        );
+        clear_channel(root, TurnHand::Person, MAIN_CHANNEL, || Ok(())).unwrap();
+        assert!(room().saved_memory_seqs.is_empty());
+        assert_eq!(room().member_bot_ids, ids);
+        for (seq, chosen) in [(2, vec![ids[1].clone(), ids[0].clone()]), (3, vec![])] {
+            update_channel_meta(
+                root,
+                TurnHand::Person,
+                MAIN_CHANNEL,
+                None,
+                "",
+                Some(&chosen),
+                &ids,
+            )
+            .unwrap();
+            record_saved_memory_seq(root, TurnHand::Person, MAIN_CHANNEL, seq).unwrap();
+            assert_eq!(room().member_bot_ids, chosen);
+            assert_eq!(
+                effective_channel_members(root, MAIN_CHANNEL, &registry).1,
+                chosen
+            );
+        }
+    }
+
+    #[test]
+    fn editing_a_topic_preserves_the_default_but_never_bypasses_a_member_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut registry = BotRegistry::default();
+        for n in 0..=MAX_ROOM_MEMBERS {
+            registry.add_bot(sample_spec(&format!("bot-{n}"))).unwrap();
+        }
+        let ids = registry_bot_ids(&registry);
+        let save = |members| {
+            update_channel_meta(
+                root,
+                TurnHand::Person,
+                MAIN_CHANNEL,
+                None,
+                "review",
+                members,
+                &ids,
+            )
+        };
+        let saved = save(None).unwrap();
+        assert_eq!(saved.member_bot_ids, ids);
+        assert!(save(Some(&ids)).is_err());
+        assert_eq!(main_channel_info(root, &registry), saved);
+        let explicit: Vec<_> = ids.iter().rev().cloned().collect();
+        let raw = serde_json::json!({"channels":{"ch-main":{"member_bot_ids": explicit}}});
+        fs::write(channels_meta_path(root), raw.to_string()).unwrap();
+        assert_eq!(save(None).unwrap().member_bot_ids, explicit);
+        record_saved_memory_seq(root, TurnHand::Person, MAIN_CHANNEL, 7).unwrap();
+        assert_eq!(
+            main_channel_info(root, &registry).member_bot_ids.len(),
+            ids.len()
+        );
+        // The legacy writer omitted an empty member list, even when deliberately cleared.
+        fs::write(
+            channels_meta_path(root),
+            r#"{"channels":{"ch-main":{"saved_memory_seqs":[7]}}}"#,
+        )
+        .unwrap();
+        assert!(save(None).unwrap().member_bot_ids.is_empty());
+        assert!(
+            effective_channel_members(root, MAIN_CHANNEL, &registry)
+                .1
+                .is_empty()
+        );
+        fs::write(channels_meta_path(root), b"unreadable").unwrap();
+        assert!(save(None).is_err());
+        assert!(main_channel_info(root, &registry).member_bot_ids.is_empty());
+        assert!(
+            list_channel_infos_for_registry(root, &registry)[0]
+                .member_bot_ids
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_rejected_memory_edit_keeps_both_original_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = |role, memory| save_bot_docs(dir.path(), "bot-a", role, Some(memory));
+        let original = save("role", "## Active Decisions\n- stay").unwrap();
+        for edit in [
+            "a line without a heading",
+            "## 확인한 사실\n- 보존",
+            "do not lose me\n## Active Decisions\n- stay",
+            &format!("## Open Threads\n- {}", "x".repeat(MAX_MEMORY_BYTES)),
+        ] {
+            assert!(save("changed", edit).is_err());
+            let kept = read_bot_docs(dir.path(), "bot-a").unwrap();
+            assert_eq!(kept.role_md, original.role_md);
+            assert_eq!(kept.memory_md, original.memory_md);
+        }
+    }
+
+    #[test]
     fn saved_memory_seqs_persist_idempotently_and_isolate_by_room() {
         let dir = tempfile::tempdir().expect("tempdir");
         let design = create_room(
@@ -2709,6 +2894,8 @@ mod tests {
             &source.id,
             4,
             Some("Forked Room"),
+            None,
+            || Ok(()),
         )
         .expect("fork");
         assert_eq!(forked.topic.as_deref(), Some("Ship v3 cleanly"));
@@ -2866,6 +3053,8 @@ mod tests {
             &source.id,
             1,
             Some("Img Fork"),
+            None,
+            || Ok(()),
         )
         .expect("fork");
         let dst_file = crate::bots_attachments::channel_attachments_dir(dir.path(), &forked.id)
@@ -2876,5 +3065,193 @@ mod tests {
             "forked room must keep its own copy of attachments"
         );
         assert_eq!(fs::read(&dst_file).unwrap(), b"png-bytes");
+        let edited = fork_channel(
+            dir.path(),
+            TurnHand::Person,
+            &source.id,
+            0,
+            None,
+            Some(1),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(
+            read_channel_page(dir.path(), &edited.id, None, 1)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        let copied = crate::bots_attachments::resolve_channel_attachment_path(
+            dir.path(),
+            &edited.id,
+            "shot-1.png",
+        )
+        .unwrap();
+        assert_eq!(fs::read(copied).unwrap(), b"png-bytes");
+        let busy = fork_channel(
+            dir.path(),
+            TurnHand::Person,
+            &source.id,
+            0,
+            None,
+            None,
+            || Err("channel_busy".into()),
+        );
+        assert_eq!(busy.unwrap_err(), "channel_busy");
+    }
+
+    #[test]
+    fn corrupt_channels_meta_keeps_all_rooms_with_transcripts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let mut registry = BotRegistry::default();
+        for id in ["bot-a", "bot-b"] {
+            registry.add_bot(sample_spec(id)).unwrap();
+        }
+        let alpha = create_room(
+            root,
+            TurnHand::Person,
+            "Alpha",
+            "",
+            &[],
+            &[],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        append_channel_message(
+            root,
+            &ChannelMessage {
+                seq: 1,
+                channel_id: alpha.id.clone(),
+                sender_id: "person".into(),
+                kind: ChannelMessageKind::Human,
+                text: "hello alpha".into(),
+                reply_to_seq: None,
+                created_at_ms: 1_700_000_000_000,
+                metrics: None,
+                attachments: None,
+            },
+        )
+        .unwrap();
+        fs::write(channels_meta_path(root), b"{not valid json").unwrap();
+
+        let infos = list_channel_infos_for_registry(root, &registry);
+        let ids: Vec<&str> = infos.iter().map(|info| info.id.as_str()).collect();
+        assert_eq!(ids, vec![MAIN_CHANNEL, alpha.id.as_str()]);
+        assert!(infos[0].member_bot_ids.is_empty());
+        assert!(infos[1].member_bot_ids.is_empty());
+    }
+
+    #[test]
+    fn fork_channel_cleans_up_attachment_dir_when_copy_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "Source Fail",
+            "",
+            &[],
+            &[],
+            1_700_000_000_000,
+        )
+        .expect("create source room");
+        let src_attach =
+            crate::bots_attachments::channel_attachments_dir(dir.path(), &source.id).unwrap();
+        fs::create_dir_all(&src_attach).unwrap();
+        fs::write(src_attach.join("present.png"), b"png-bytes").unwrap();
+        append_channel_message(
+            dir.path(),
+            &ChannelMessage {
+                seq: 1,
+                channel_id: source.id.clone(),
+                sender_id: "person".into(),
+                kind: ChannelMessageKind::Human,
+                text: "two images".into(),
+                reply_to_seq: None,
+                created_at_ms: 1_700_000_000_100,
+                metrics: None,
+                attachments: Some(vec![
+                    zerocode_core::bots::BotMessageAttachmentMeta {
+                        display_path: "present.png".into(),
+                        line_start: None,
+                        line_end: None,
+                        byte_len: 9,
+                        truncated: false,
+                        stored_rel_path: Some("present.png".into()),
+                        mime_type: Some("image/png".into()),
+                        is_image: true,
+                        width: Some(10),
+                        height: Some(10),
+                        retry_fingerprint: None,
+                    },
+                    zerocode_core::bots::BotMessageAttachmentMeta {
+                        display_path: "missing.png".into(),
+                        line_start: None,
+                        line_end: None,
+                        byte_len: 9,
+                        truncated: false,
+                        stored_rel_path: Some("missing.png".into()),
+                        mime_type: Some("image/png".into()),
+                        is_image: true,
+                        width: Some(10),
+                        height: Some(10),
+                        retry_fingerprint: None,
+                    },
+                ]),
+            },
+        )
+        .unwrap();
+
+        let err = fork_channel(
+            dir.path(),
+            TurnHand::Person,
+            &source.id,
+            0,
+            Some("Half Fork"),
+            Some(1),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err, "attachment_not_found");
+
+        let attachments_root = bots_root(dir.path()).join("attachments");
+        let leaked_dirs: Vec<_> = fs::read_dir(&attachments_root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir() && path != &src_attach)
+            .collect();
+        assert!(
+            leaked_dirs.is_empty(),
+            "failed fork left partial attachment dir(s): {leaked_dirs:?}"
+        );
+    }
+
+    #[test]
+    fn find_channel_message_by_seq_finds_messages_older_than_500() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for seq in 1..=550_u64 {
+            append_channel_message(
+                dir.path(),
+                &ChannelMessage {
+                    seq,
+                    channel_id: MAIN_CHANNEL.into(),
+                    sender_id: "person".into(),
+                    kind: ChannelMessageKind::Human,
+                    text: format!("msg {seq}"),
+                    reply_to_seq: None,
+                    created_at_ms: 1_700_000_000_000 + seq as i64,
+                    metrics: None,
+                    attachments: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let oldest = find_channel_message_by_seq(dir.path(), MAIN_CHANNEL, 1)
+            .expect("scan channel")
+            .expect("seq 1 must be found past 500 messages");
+        assert_eq!(oldest.seq, 1);
+        assert_eq!(oldest.text, "msg 1");
     }
 }
