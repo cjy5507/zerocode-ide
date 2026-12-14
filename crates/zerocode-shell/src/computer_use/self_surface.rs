@@ -263,7 +263,6 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "bots_routine_delete",
     // A turn a relay starts, and a routine stood up or switched on to run with
     // nobody watching (review 1.1.200, item 5).
-    "bots_peer_reply",
     "bots_continue_relay",
     "bots_stop_relay",
     "bots_queue_enqueue",

@@ -18,12 +18,11 @@ use zerocode_core::bots::{
     BotWorkspaceBrief, ChairTriageOutcome, ChannelMessage, ChannelMessageKind, ChannelUsageRollup,
     ComposerAttachmentInput, DiscussionPhase, DiscussionRole, MAX_BOT_ID_LEN, MAX_BOT_NAME_LEN,
     MAX_MEMORY_BYTES, MAX_REBUTTAL_SPEAKERS, MAX_ROLE_BYTES, MemoryDocument, QueuedHumanMessage,
-    QueuedMessageStatus, RelayDecision, RoleDocument, RosterMember, RoutineRecord, RoutineSpec,
-    TurnFailure, TurnHand, build_compact_member_roster, chair_triage_input,
-    classify_chair_triage_reply, compile_turn_context_for_session, delegation_input,
-    delegation_ledger, delegation_member_kind, delegation_outcomes, discussion_input,
-    discussion_reply, fnv1a_bytes, is_pass_reply, parallel_opening_input, parse_delegation_plan,
-    rebuttal_input, select_rebuttal_speakers,
+    QueuedMessageStatus, RoleDocument, RosterMember, RoutineRecord, RoutineSpec, TurnFailure,
+    TurnHand, build_compact_member_roster, chair_triage_input, classify_chair_triage_reply,
+    compile_turn_context_for_session, delegation_input, delegation_ledger, delegation_member_kind,
+    delegation_outcomes, discussion_input, discussion_reply, fnv1a_bytes, is_pass_reply,
+    parallel_opening_input, parse_delegation_plan, rebuttal_input, select_rebuttal_speakers,
 };
 use zerocode_core::capabilities::OneShotRoad;
 use zerocode_core::explain::{self, OneShotPrompt};
@@ -399,18 +398,6 @@ pub(crate) struct SendTurnOutcome {
     pub(crate) discarded_relay_peers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) relay_discard_reason: Option<RelayDiscardReason>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub(crate) struct PeerReplyOutcome {
-    pub(crate) allowed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) reply_index: Option<u8>,
-    pub(crate) is_winding_down: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) message: Option<ChannelMessage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) deny_reason: Option<String>,
 }
 
 /// Tells the Bots window of a change. `false` when the 33 ms gate held it back
@@ -2435,22 +2422,6 @@ impl Drop for TurnFinishGuard<'_> {
         {
             finish_relay_and_wake_queue(self.app, self.state, self.channel_id, generation);
         }
-    }
-}
-
-/// Closes the relay slot an endpoint bot's manual reply took before its call,
-/// when the reply ends — whatever it came to.
-struct ReservedSlotGuard<'a> {
-    state: &'a AppState,
-    channel_id: &'a str,
-    bot_id: &'a str,
-}
-
-impl Drop for ReservedSlotGuard<'_> {
-    fn drop(&mut self) {
-        self.state
-            .bots()
-            .finish_reserved_peer_reply(self.channel_id, self.bot_id);
     }
 }
 
@@ -4697,28 +4668,6 @@ pub(crate) fn compile_prompt_for_turn(
         compiled.reanchored,
         compiled.dynamic_memory_delta.is_some(),
     ))
-}
-
-#[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests"))]
-pub(crate) fn compile_prompt_for_bot(
-    config_root: &Path,
-    channel_id: &str,
-    bots: &[BotSpec],
-    bot_id: &str,
-    input_text: &str,
-    force_reanchor: bool,
-    exclude_seq: Option<u64>,
-) -> Result<(String, bool, bool), String> {
-    compile_prompt_for_turn(
-        config_root,
-        channel_id,
-        bots,
-        bot_id,
-        input_text,
-        force_reanchor,
-        exclude_seq,
-        false,
-    )
 }
 
 /// Spawns the lightweight 30s background sweep thread driving persisted Bot routines.
@@ -7023,169 +6972,6 @@ pub(crate) async fn bots_stop_relay(
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-/// A relay turn starts a CLI on the person's accounts: the person's hand
-/// presses it (review 1.1.200, item 5), and it runs on the blocking pool as
-/// `bots_send_message` does (item 4).
-#[tauri::command(rename_all = "snake_case")]
-pub(crate) async fn bots_peer_reply(
-    app: AppHandle,
-    hand: Hand<'_>,
-    channel_id: String,
-    speaker_bot_id: String,
-    text: String,
-) -> Result<PeerReplyOutcome, String> {
-    if turn_hand_of(hand) != TurnHand::Person {
-        return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
-    }
-    tauri::async_runtime::spawn_blocking(move || {
-        peer_reply_turn(
-            app.clone(),
-            app.state::<AppState>(),
-            channel_id,
-            speaker_bot_id,
-            text,
-        )
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-fn peer_reply_turn(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    channel_id: String,
-    speaker_bot_id: String,
-    text: String,
-) -> Result<PeerReplyOutcome, String> {
-    let trimmed = text.trim();
-    let registry = trimmed
-        .is_empty()
-        .then(|| load_registry(state.config_root()))
-        .transpose()?;
-    let peer = registry
-        .as_ref()
-        .map(|registry| {
-            registry
-                .get(&speaker_bot_id)
-                .ok_or_else(|| format!("bot `{speaker_bot_id}` not found"))
-        })
-        .transpose()?;
-    let probe_text = if trimmed.is_empty() {
-        "Peer collaboration reply"
-    } else {
-        trimmed
-    };
-    let (reply_index, is_winding_down, system_hint, deadline_ms) =
-        match state.bots().request_peer_reply(
-            &channel_id,
-            &speaker_bot_id,
-            probe_text,
-            epoch_ms_now(),
-            peer,
-        )? {
-            RelayDecision::Allow {
-                reply_index,
-                is_winding_down,
-                system_hint,
-                deadline_ms,
-            } => (reply_index, is_winding_down, system_hint, deadline_ms),
-            RelayDecision::Deny(reason) => {
-                return Ok(PeerReplyOutcome {
-                    allowed: false,
-                    reply_index: None,
-                    is_winding_down: false,
-                    message: None,
-                    deny_reason: Some(format!("{reason:?}")),
-                });
-            }
-        };
-    let (final_text, final_metrics, mut finish_guard) = if let Some((registry, peer_bot)) =
-        registry.as_ref().zip(peer)
-    {
-        let mut finish_guard = TurnFinishGuard {
-            app: &app,
-            state: &state,
-            channel_id: &channel_id,
-            bot_id: peer_bot.id.clone(),
-            final_mood: BotMood::Failed,
-            primary_relay_generation: None,
-        };
-        let _slot = ReservedSlotGuard {
-            state: &state,
-            channel_id: &channel_id,
-            bot_id: &peer_bot.id,
-        };
-        let mut ask_text =
-            "Respond naturally in the ongoing shared session above, building concisely on what the user and peer bots just said."
-                .to_string();
-        if let Some(hint) = system_hint {
-            ask_text.push_str("\n\n[RELAY LIMIT]\n");
-            ask_text.push_str(hint);
-        }
-        let prompt_input = TurnPromptSpec {
-            bots: &registry.bots,
-            input_text: &ask_text,
-            attachments_block: None,
-            image_paths: &[],
-            force_reanchor: false,
-            exclude_seq: None,
-            is_discussion: false,
-        };
-        let result = execute_bot_turn_for_spec(
-            &app,
-            &state,
-            peer_bot,
-            &channel_id,
-            &prompt_input,
-            Some(deadline_ms),
-        )
-        .inspect_err(|error| {
-            if error.is_cancelled() {
-                finish_guard.final_mood = BotMood::Idle;
-            }
-        })
-        .map_err(|error| error.detail)?;
-        (result.text, Some(result.metrics), Some(finish_guard))
-    } else {
-        (trimmed.to_string(), None, None)
-    };
-    let msg = append_peer_reply_with_metrics(
-        state.config_root(),
-        &channel_id,
-        &speaker_bot_id,
-        reply_kind(&final_text, ChannelMessageKind::PeerRelay),
-        final_text,
-        None,
-        final_metrics,
-    )?;
-    if let Some(guard) = &mut finish_guard {
-        guard.final_mood = BotMood::Responded;
-    }
-    drop(finish_guard);
-    emit_bots_delta(
-        &app,
-        &state,
-        BotDeltaEvent {
-            bot_id: Some(speaker_bot_id.clone()),
-            channel_id: Some(channel_id),
-            mood: Some(BotMood::Responded),
-            message: Some(msg.clone()),
-            ..BotDeltaEvent::new("peer_reply", state.bots().budget_snapshot())
-        },
-        true,
-    );
-    if peer.is_some() {
-        schedule_human_queue_drain(&app, &state, &speaker_bot_id);
-    }
-    Ok(PeerReplyOutcome {
-        allowed: true,
-        reply_index: Some(reply_index),
-        is_winding_down,
-        message: Some(msg),
-        deny_reason: None,
-    })
 }
 
 fn emit_queue_updated(app: &AppHandle, state: &AppState, bot_id: Option<&str>) {

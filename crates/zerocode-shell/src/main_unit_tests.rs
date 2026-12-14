@@ -38554,6 +38554,29 @@ mod bot_turns {
         ChannelMessageKind,
     };
 
+    /// A turn's prompt as `compile_prompt_for_turn` makes it outside a
+    /// discussion. Only these tests ask for it, so it lives beside them.
+    fn compile_prompt_for_bot(
+        config_root: &Path,
+        channel_id: &str,
+        bots: &[BotSpec],
+        bot_id: &str,
+        input_text: &str,
+        force_reanchor: bool,
+        exclude_seq: Option<u64>,
+    ) -> Result<(String, bool, bool), String> {
+        crate::cmd::bots::compile_prompt_for_turn(
+            config_root,
+            channel_id,
+            bots,
+            bot_id,
+            input_text,
+            force_reanchor,
+            exclude_seq,
+            false,
+        )
+    }
+
     fn bot(
         id: &str,
         provider: BotProvider,
@@ -38628,7 +38651,7 @@ mod bot_turns {
     #[test]
     fn bots_room_peers_leave_role_and_memory_bytes_untouched() {
         use crate::bots_store::save_bot_docs;
-        use crate::cmd::bots::{CHAT_TONE, compile_prompt_for_bot};
+        use crate::cmd::bots::CHAT_TONE;
 
         let mut bots = vec![bot("bot-lead", BotProvider::Codex, None, None)];
         for i in 1..=10 {
@@ -38676,7 +38699,6 @@ mod bot_turns {
 
     #[test]
     fn bots_room_peers_stop_at_the_byte_budget_without_splitting_utf8() {
-        use crate::cmd::bots::compile_prompt_for_bot;
 
         let root = tempfile::tempdir().expect("temp config");
         let mut bots = vec![bot("bot-lead", BotProvider::Codex, None, None)];
@@ -38704,7 +38726,7 @@ mod bot_turns {
     #[test]
     fn the_chat_tone_is_room_framing_and_the_role_bytes_stay_the_persons() {
         use crate::bots_store::{read_bot_docs, save_bot_docs};
-        use crate::cmd::bots::{CHAT_TONE, compile_prompt_for_bot};
+        use crate::cmd::bots::CHAT_TONE;
 
         let root = tempfile::tempdir().expect("temp config");
         let bots = vec![bot("bot-lead", BotProvider::Codex, None, None)];
@@ -38761,7 +38783,6 @@ mod bot_turns {
     #[test]
     fn a_discussion_turn_puts_its_topic_in_the_user_part_and_leaves_every_role_untouched() {
         use crate::bots_store::{read_bot_docs, save_bot_docs};
-        use crate::cmd::bots::compile_prompt_for_bot;
         use zerocode_core::bots::{DiscussionRole, discussion_input};
 
         let root = tempfile::tempdir().expect("temp config");
@@ -38862,7 +38883,6 @@ mod bot_turns {
     fn a_delegated_turn_puts_the_roster_and_its_share_in_the_user_part_and_leaves_every_role_untouched()
      {
         use crate::bots_store::{member_roster, read_bot_docs, save_bot_docs};
-        use crate::cmd::bots::compile_prompt_for_bot;
         use zerocode_core::bots::{
             BotRegistry, DiscussionRole, MAX_ROSTER_TOTAL_BYTES, delegation_input,
             delegation_split_input,
