@@ -28,6 +28,25 @@ pub struct RoutineSpec {
     pub enabled: bool,
 }
 
+impl RoutineSpec {
+    /// Checks new and persisted schedules before the sweep uses their cadence.
+    ///
+    /// # Errors
+    /// Returns [`BotsError`] for a blank ID or an interval below [`MIN_INTERVAL_MS`].
+    pub fn validate(&self) -> Result<(), BotsError> {
+        if self.id.trim().is_empty() {
+            return Err(BotsError::InvalidRoutineId(self.id.clone()));
+        }
+        if self.interval_ms < MIN_INTERVAL_MS {
+            return Err(BotsError::RoutineIntervalTooShort {
+                actual_ms: self.interval_ms,
+                min_ms: MIN_INTERVAL_MS,
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Live scheduler state tracked per registered routine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutineRecord {
@@ -58,7 +77,6 @@ pub struct RoutineTickAction {
 /// In-memory routine registry & deterministic tick scheduler.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutineScheduler {
-    #[serde(default)]
     routines: Vec<RoutineRecord>,
 }
 
@@ -81,15 +99,7 @@ impl RoutineScheduler {
     /// # Errors
     /// Returns [`BotsError`] if validation fails or capacities are exceeded.
     pub fn register(&mut self, spec: RoutineSpec, now_ms: i64) -> Result<(), BotsError> {
-        if spec.id.trim().is_empty() {
-            return Err(BotsError::InvalidRoutineId(spec.id));
-        }
-        if spec.interval_ms < MIN_INTERVAL_MS {
-            return Err(BotsError::RoutineIntervalTooShort {
-                actual_ms: spec.interval_ms,
-                min_ms: MIN_INTERVAL_MS,
-            });
-        }
+        spec.validate()?;
         if self.routines.len() >= MAX_ROUTINES_TOTAL {
             return Err(BotsError::TotalRoutineCapExceeded {
                 max: MAX_ROUTINES_TOTAL,

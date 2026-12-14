@@ -21,11 +21,14 @@ use zerocode_core::bots::{
     ChannelUsageRollup, DelegationPlan, DiscussionPhase, DiscussionRole, MAX_PEER_REPLIES,
     MAX_PEER_REPLY_CHARS, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT, QueuedHumanMessage,
     QueuedMessageStatus, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
-    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineSpec, RoutineTickAction,
-    TurnFailure, TurnHand, discussion_turns,
+    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineTickAction, TurnFailure, TurnHand,
+    discussion_turns,
 };
 
-use crate::bots_store::{QueueLoadWarning, load_pending_human_queue, save_pending_human_queue};
+use crate::bots_store::{
+    QueueLoadWarning, load_pending_human_queue, load_routines, save_pending_human_queue,
+    save_routines,
+};
 
 pub(crate) const MAX_PENDING_APPROVALS: usize = 64;
 pub(crate) const LIVE_NOTIFY_GAP_MS: i64 = 33;
@@ -467,6 +470,9 @@ pub(crate) struct BotApproval {
     pub(crate) id: String,
     pub(crate) bot_id: String,
     pub(crate) channel_id: String,
+    /// The message that started this turn, not the latest message in the room.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) trigger_seq: Option<u64>,
     pub(crate) tool: String,
     pub(crate) summary: String,
     pub(crate) created_at_ms: i64,
@@ -613,6 +619,13 @@ pub(crate) struct QueuedHumanTurn {
     pub(crate) relay: HumanRelayAdmission,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct RoutineSnapshot {
+    pub(crate) routines: Vec<RoutineRecord>,
+    routines_revision: u64,
+    routines_unavailable: bool,
+}
+
 #[derive(Default)]
 struct BotsRuntimeState {
     moods: HashMap<String, BotMood>,
@@ -626,7 +639,13 @@ struct BotsRuntimeState {
     queue_takeovers: HashSet<String>,
     locks: ResourceLockTable,
     routines: RoutineScheduler,
+    // A repaired file wins over stale work. An unchanged file may still be
+    // missing the outcome of a turn that already ran, including a pause.
+    saved_routines: RoutineScheduler,
+    routines_revision: u64,
     routines_unavailable: bool,
+    // A preview or refused edit may detect a change before the sweep can publish it.
+    routine_update_pending: bool,
     deferred_routines: VecDeque<RoutineTickAction>,
     approvals: Vec<BotApproval>,
     approval_waiters: HashMap<String, mpsc::Sender<ApprovalReply>>,
@@ -648,6 +667,36 @@ struct BotsRuntimeState {
 }
 
 impl BotsRuntimeState {
+    fn sync_routines(&mut self, root: &Path, flush_progress: bool) -> Result<(), String> {
+        let updated = load_routines(root).and_then(|stored| {
+            if stored != self.saved_routines {
+                self.deferred_routines.clear();
+                self.routines.clone_from(&stored);
+                self.saved_routines = stored;
+            } else if flush_progress && stored != self.routines {
+                save_routines(root, &self.routines).map_err(|_| "routine_save_failed")?;
+                self.saved_routines.clone_from(&self.routines);
+            } else {
+                return Ok(false);
+            }
+            Ok(true)
+        });
+        if matches!(updated, Ok(true)) || self.routines_unavailable != updated.is_err() {
+            self.routines_revision += 1;
+            self.routine_update_pending = true;
+        }
+        self.routines_unavailable = updated.is_err();
+        updated.map(|_| ())
+    }
+
+    fn routine_snapshot(&self) -> RoutineSnapshot {
+        RoutineSnapshot {
+            routines: self.routines.list().to_vec(),
+            routines_revision: self.routines_revision,
+            routines_unavailable: self.routines_unavailable,
+        }
+    }
+
     fn has_queued_human_messages(&self, bot_id: &str) -> bool {
         self.human_queue
             .as_ref()
@@ -2358,18 +2407,18 @@ impl BotsRuntime {
         Some(card.clone())
     }
 
-    /// Whether a turn `bot_id` took in `channel_id` since `since_ms` raised a card
-    /// the person has not allowed — still open, refused, run out of time or taken
-    /// over — so the work it asked leave for is waiting on the person.
+    /// A card must belong to this share. The time also excludes earlier attempts.
     pub(crate) fn turn_waits_on_person(
         &self,
         channel_id: &str,
         bot_id: &str,
+        plan_seq: u64,
         since_ms: i64,
     ) -> bool {
         self.lock_state().approvals.iter().any(|card| {
             card.bot_id == bot_id
                 && card.channel_id == channel_id
+                && card.trigger_seq == Some(plan_seq)
                 && card.created_at_ms >= since_ms
                 && matches!(
                     card.status.as_str(),
@@ -2436,44 +2485,65 @@ impl BotsRuntime {
         Ok(updated)
     }
 
-    pub(crate) fn hydrate_routines_if_empty(&self, scheduler: RoutineScheduler) {
-        let mut state = self.lock_state();
-        if state.routines.list().is_empty() && !scheduler.list().is_empty() {
-            state.routines = scheduler;
-        }
+    pub(crate) fn hydrate_routines(&self, root: &Path) -> bool {
+        self.lock_state().sync_routines(root, false).is_ok()
     }
 
-    pub(crate) fn routines_scheduler_snapshot(&self) -> RoutineScheduler {
-        self.lock_state().routines.clone()
-    }
-
-    pub(crate) fn register_routine(
+    /// The sweep and the person's edits share one writer. A rejected edit
+    /// changes neither the live schedule nor work already deferred.
+    pub(crate) fn edit_routines(
         &self,
-        spec: RoutineSpec,
-        now_ms: i64,
-    ) -> Result<Vec<RoutineRecord>, BotsError> {
-        let mut state = self.lock_state();
-        state.routines.register(spec, now_ms)?;
-        Ok(state.routines.list().to_vec())
-    }
-
-    pub(crate) fn routines_snapshot(&self) -> Vec<RoutineRecord> {
-        self.lock_state().routines.list().to_vec()
-    }
-
-    pub(crate) fn resume_routine_from_fatigue(
-        &self,
-        id: &str,
+        root: &Path,
         hand: TurnHand,
-        now_ms: i64,
-    ) -> Result<Vec<RoutineRecord>, BotsError> {
+        edit: impl FnOnce(&mut RoutineScheduler) -> Result<(), BotsError>,
+    ) -> Result<RoutineSnapshot, String> {
+        if hand != TurnHand::Person {
+            return Err(BotsError::HumanHandRequired.to_string());
+        }
         let mut state = self.lock_state();
-        state.routines.resume_from_fatigue(id, hand, now_ms)?;
-        Ok(state.routines.list().to_vec())
+        state.sync_routines(root, false)?;
+        let mut next = state.routines.clone();
+        edit(&mut next).map_err(|err| err.to_string())?;
+        save_routines(root, &next).map_err(|_| "routine_save_failed")?;
+        state.deferred_routines.retain(|action| {
+            next.list()
+                .iter()
+                .any(|r| r.spec.id == action.routine_id && r.spec.enabled && !r.paused_for_fatigue)
+        });
+        state.routines.clone_from(&next);
+        state.saved_routines = next;
+        state.routines_revision += 1;
+        state.routine_update_pending = false;
+        Ok(state.routine_snapshot())
+    }
+
+    /// The sweep needs a readable schedule even on ticks with no update to publish.
+    pub(crate) fn persist_routine_progress(&self, root: &Path) -> (bool, Option<RoutineSnapshot>) {
+        let mut state = self.lock_state();
+        let ready = state.sync_routines(root, true).is_ok();
+        let update =
+            std::mem::take(&mut state.routine_update_pending).then(|| state.routine_snapshot());
+        (ready, update)
+    }
+
+    pub(crate) fn routines_snapshot(&self) -> RoutineSnapshot {
+        self.lock_state().routine_snapshot()
     }
 
     pub(crate) fn sweep_routines(&self, now_ms: i64) -> Vec<RoutineTickAction> {
-        self.lock_state().routines.sweep(now_ms)
+        self.sweep_available_routines(now_ms, |_| false)
+    }
+
+    fn sweep_available_routines(
+        &self,
+        now_ms: i64,
+        skip: impl Fn(&str) -> bool,
+    ) -> Vec<RoutineTickAction> {
+        let mut state = self.lock_state();
+        if state.routines_unavailable {
+            return Vec::new();
+        }
+        state.routines.sweep_skipping(now_ms, skip)
     }
 
     /// The first look at the routines after the window starts. A routine that
@@ -2485,7 +2555,7 @@ impl BotsRuntime {
         now_ms: i64,
         registry: &BotRegistry,
     ) -> Vec<RoutineTickAction> {
-        self.lock_state().routines.sweep_skipping(now_ms, |bot_id| {
+        self.sweep_available_routines(now_ms, |bot_id| {
             registry
                 .get(bot_id)
                 .is_some_and(|bot| bot.binding.provider.uses_custom_endpoint())
@@ -2496,6 +2566,9 @@ impl BotsRuntime {
     /// Admission still checks the process budget and workspace lease on retry.
     pub(crate) fn take_ready_deferred_routines(&self) -> VecDeque<RoutineTickAction> {
         let mut state = self.lock_state();
+        if state.routines_unavailable {
+            return VecDeque::new();
+        }
         let (blocked, ready) = std::mem::take(&mut state.deferred_routines)
             .into_iter()
             .partition(|action| {
@@ -2514,6 +2587,9 @@ impl BotsRuntime {
         now_ms: i64,
     ) -> Option<String> {
         let mut state = self.lock_state();
+        if state.routines_unavailable {
+            return None;
+        }
         let index = state.routines.list().iter().position(|record| {
             record.spec.id == action.routine_id
                 && record.spec.bot_id == bot.id
@@ -2545,39 +2621,8 @@ impl BotsRuntime {
         &self,
         id: &str,
         outcome: Result<(), TurnFailure>,
-    ) -> Result<Vec<RoutineRecord>, BotsError> {
-        let mut state = self.lock_state();
-        let _ = state.routines.record_outcome(id, outcome)?;
-        Ok(state.routines.list().to_vec())
-    }
-
-    pub(crate) fn set_routine_enabled(
-        &self,
-        id: &str,
-        enabled: bool,
-        now_ms: i64,
-    ) -> Result<Vec<RoutineRecord>, BotsError> {
-        let mut state = self.lock_state();
-        state.routines.set_enabled(id, enabled, now_ms)?;
-        if !enabled {
-            state
-                .deferred_routines
-                .retain(|action| action.routine_id != id);
-        }
-        Ok(state.routines.list().to_vec())
-    }
-
-    pub(crate) fn remove_routine(&self, id: &str) -> Result<Vec<RoutineRecord>, BotsError> {
-        let mut state = self.lock_state();
-        state.routines.remove(id)?;
-        state
-            .deferred_routines
-            .retain(|action| action.routine_id != id);
-        Ok(state.routines.list().to_vec())
-    }
-
-    pub(crate) fn set_routines_unavailable(&self, unavailable: bool) {
-        self.lock_state().routines_unavailable = unavailable;
+    ) -> Result<bool, BotsError> {
+        self.lock_state().routines.record_outcome(id, outcome)
     }
 
     pub(crate) fn channel_activity(&self, channel_id: &str) -> ChannelRuntimeActivity {
@@ -2951,38 +2996,44 @@ pub(crate) fn format_channel_history(
     out
 }
 
-pub(crate) fn relay_hops_from_mentions(
-    text: &str,
-    bots: &[BotSpec],
-    speaker_id: &str,
-    reply_to_seq: u64,
-) -> VecDeque<PendingRelayHop> {
-    parse_mentioned_bot_ids(text, bots, speaker_id)
-        .into_iter()
-        .map(|bot_id| PendingRelayHop {
-            bot_id,
-            triggered_by_bot_id: speaker_id.to_string(),
-            source_text: text.to_string(),
-            reply_to_seq,
-            role: None,
-            share: None,
-            source_is_person: true,
-        })
-        .collect()
+/// The same ordered matches decide the first turn and any later hops.
+/// Neither a reply nor a roster change during that turn can add recipients.
+pub(crate) struct PersonMessage<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) mentions: Vec<String>,
 }
 
-/// The bots the person's message names, to be asked in turn.
-/// Never scans the bot's own reply text so a bot mentioning another bot
-/// never spawns unsolicited peer turns.
-pub(crate) fn peer_hops_after_reply(
-    _room_discusses: bool,
-    person_text: &str,
-    _reply: &str,
-    bots: &[BotSpec],
-    speaker_id: &str,
-    reply_to_seq: u64,
-) -> VecDeque<PendingRelayHop> {
-    relay_hops_from_mentions(person_text, bots, speaker_id, reply_to_seq)
+impl<'a> PersonMessage<'a> {
+    pub(crate) fn resolve(text: &'a str, bots: &[BotSpec]) -> Self {
+        Self {
+            text,
+            mentions: parse_mentioned_bot_ids(text, bots, ""),
+        }
+    }
+
+    pub(crate) fn opens_discussion(&self, members: &[String]) -> bool {
+        members.len() >= 2 && self.mentions.is_empty()
+    }
+
+    pub(crate) fn peer_hops_after_reply(
+        self,
+        speaker_id: &str,
+        reply_to_seq: u64,
+    ) -> VecDeque<PendingRelayHop> {
+        self.mentions
+            .into_iter()
+            .filter(|id| !id.eq_ignore_ascii_case(speaker_id))
+            .map(|bot_id| PendingRelayHop {
+                bot_id,
+                triggered_by_bot_id: speaker_id.to_string(),
+                source_text: self.text.to_string(),
+                reply_to_seq,
+                role: None,
+                share: None,
+                source_is_person: true,
+            })
+            .collect()
+    }
 }
 
 /// The bots of a room's member list that still exist, in the room's order.
@@ -2992,12 +3043,6 @@ pub(crate) fn room_members(registry: &BotRegistry, member_ids: &[String]) -> Vec
         .filter(|id| registry.get(id).is_some())
         .cloned()
         .collect()
-}
-
-/// Whether the person's message opens the room's discussion: two member bots at
-/// least, and nobody tagged. A tag keeps its own road — that bot answers alone.
-pub(crate) fn opens_discussion(registry: &BotRegistry, members: &[String], text: &str) -> bool {
-    members.len() >= 2 && parse_mentioned_bot_ids(text, &registry.bots, "").is_empty()
 }
 
 /// The turns that follow a room's first turn, in order. The first round is each
@@ -3144,7 +3189,7 @@ pub(crate) async fn pick_context_file_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zerocode_core::bots::{BotAppearance, DelegationPlan};
+    use zerocode_core::bots::{BotAppearance, DelegationPlan, RoutineSpec};
 
     fn make_bot(id: &str, provider: BotProvider, account: &str) -> BotSpec {
         BotSpec {
@@ -3184,6 +3229,7 @@ mod tests {
             id: id.to_string(),
             bot_id: bot_id.to_string(),
             channel_id: channel_id.to_string(),
+            trigger_seq: None,
             tool: tool.to_string(),
             summary: format!("Run {tool}"),
             created_at_ms: at_ms,
@@ -3554,7 +3600,7 @@ mod tests {
             .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, bot, 1_000)
             .unwrap();
         rt.finish_turn(&bot.id, BotMood::Responded);
-        let hops = relay_hops_from_mentions(seed, &registry.bots, &bot.id, 1);
+        let hops = PersonMessage::resolve(seed, &registry.bots).peer_hops_after_reply(&bot.id, 1);
         rt.start_relay_after_turn(RELAY_CHANNEL, relay.generation, 151_000, hops)
             .unwrap()
     }
@@ -3720,18 +3766,7 @@ mod tests {
     }
 
     fn register_scheduled_check(rt: &BotsRuntime, bot: &BotSpec) {
-        rt.register_routine(
-            RoutineSpec {
-                id: "r-daily".to_string(),
-                bot_id: bot.id.clone(),
-                channel_id: "ch-main".to_string(),
-                prompt: "Check the build".to_string(),
-                interval_ms: zerocode_core::bots::MIN_INTERVAL_MS,
-                enabled: true,
-            },
-            0,
-        )
-        .expect("register routine");
+        register_check(rt, "r-daily", bot);
     }
 
     fn queued_message(bot_id: &str, id: &str) -> QueuedHumanMessage {
@@ -4253,18 +4288,20 @@ mod tests {
     }
 
     fn register_check(rt: &BotsRuntime, id: &str, bot: &BotSpec) {
-        rt.register_routine(
-            RoutineSpec {
-                id: id.to_string(),
-                bot_id: bot.id.clone(),
-                channel_id: "ch-main".to_string(),
-                prompt: "Check the build".to_string(),
-                interval_ms: zerocode_core::bots::MIN_INTERVAL_MS,
-                enabled: true,
-            },
-            0,
-        )
-        .expect("register routine");
+        rt.lock_state()
+            .routines
+            .register(
+                RoutineSpec {
+                    id: id.to_string(),
+                    bot_id: bot.id.clone(),
+                    channel_id: "ch-main".to_string(),
+                    prompt: "Check the build".to_string(),
+                    interval_ms: zerocode_core::bots::MIN_INTERVAL_MS,
+                    enabled: true,
+                },
+                0,
+            )
+            .expect("register routine");
     }
 
     #[test]
@@ -4294,6 +4331,7 @@ mod tests {
         );
         let record = |id: &str| {
             rt.routines_snapshot()
+                .routines
                 .into_iter()
                 .find(|record| record.spec.id == id)
                 .expect("the routine is still registered")
@@ -4326,7 +4364,7 @@ mod tests {
             interval_ms: MIN_INTERVAL_MS - 1,
             enabled: true,
         };
-        assert!(rt.register_routine(too_often, 0).is_err());
+        assert!(rt.lock_state().routines.register(too_often, 0).is_err());
         register_check(&rt, "r-local", &endpoint);
 
         for tick in 1..=i64::from(FATIGUE_FAILURE_LIMIT) {
@@ -4337,7 +4375,7 @@ mod tests {
             rt.record_routine_outcome(&action.routine_id, Err(TurnFailure::Run))
                 .unwrap();
         }
-        let paused = rt.routines_snapshot().remove(0);
+        let paused = rt.routines_snapshot().routines.remove(0);
         assert!(paused.paused_for_fatigue, "ten failures in a row pause it");
         assert_eq!(paused.consecutive_failures, FATIGUE_FAILURE_LIMIT);
         let later = (i64::from(FATIGUE_FAILURE_LIMIT) + 1) * MIN_INTERVAL_MS;
@@ -4363,7 +4401,8 @@ mod tests {
             !rt.queued_human_message_is_ready(&primary.id),
             "the queue must not start a new generation before the relay starts"
         );
-        let hops = relay_hops_from_mentions("@bot-b @bot-c @bot-d", &registry.bots, &primary.id, 1);
+        let hops = PersonMessage::resolve("@bot-b @bot-c @bot-d", &registry.bots)
+            .peer_hops_after_reply(&primary.id, 1);
         let window = rt
             .start_relay_after_turn(RELAY_CHANNEL, admission.generation, 2_000, hops)
             .unwrap();
@@ -4765,7 +4804,7 @@ mod tests {
             assert!(rt.try_begin_routine_turn(&action, &bot, now).is_none());
         }
 
-        let records = rt.routines_snapshot();
+        let records = rt.routines_snapshot().routines;
         assert_eq!(records[0].consecutive_failures, 0);
         assert!(records[0].spec.enabled && !records[0].paused_for_fatigue);
         assert!(records[0].last_failure.is_none());
@@ -4796,7 +4835,7 @@ mod tests {
         let now = zerocode_core::bots::MIN_INTERVAL_MS;
         let [action] = rt.sweep_routines(now).try_into().expect("one due action");
         assert!(rt.try_begin_routine_turn(&action, bot, now).is_none());
-        assert_eq!(rt.routines_snapshot()[0].consecutive_failures, 0);
+        assert_eq!(rt.routines_snapshot().routines[0].consecutive_failures, 0);
 
         rt.finish_turn(blocker_id, BotMood::Responded);
         let action = rt
@@ -4869,32 +4908,155 @@ mod tests {
     }
 
     #[test]
-    fn runtime_routine_toggle_and_remove_update_list() {
+    fn unreadable_routines_are_not_a_new_schedule() {
+        let config = tempfile::tempdir().unwrap();
+        let root = config.path();
+        let file = root.join("bots/routines.json");
+        std::fs::create_dir(root.join("bots")).unwrap();
         let rt = BotsRuntime::default();
-        let spec = RoutineSpec {
+        let add = || rt.edit_routines(root, TurnHand::Person, |r| r.register(daily_check(), 0));
+        let mut invalid = daily_check();
+        invalid.interval_ms = 0;
+        let invalid = serde_json::json!({"routines": [{"spec": invalid, "next_run_ms": 1}]});
+        for bytes in [
+            b"{ broken".to_vec(),
+            b"{}".to_vec(),
+            serde_json::to_vec(&invalid).unwrap(),
+        ] {
+            std::fs::write(&file, &bytes).unwrap();
+            assert_eq!(add().unwrap_err(), "routines_unavailable");
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+            assert!(rt.sweep_routines(i64::MAX).is_empty());
+        }
+        save_routines(root, &RoutineScheduler::default()).unwrap();
+        add().unwrap();
+        let saved = load_routines(root).unwrap();
+        assert_eq!(saved.list().len(), 1);
+        assert!(matches!(rt.persist_routine_progress(root), (true, None)));
+        std::fs::write(&file, b"{}").unwrap();
+        assert_eq!(add().unwrap_err(), "routines_unavailable");
+        let (ready, update) = rt.persist_routine_progress(root);
+        assert!(!ready);
+        let unavailable = update.expect("a refused edit must not consume the window's warning");
+        assert!(unavailable.routines_unavailable);
+        assert!(matches!(rt.persist_routine_progress(root), (false, None)));
+        let due = daily_check().interval_ms;
+        assert!(rt.sweep_routines(due).is_empty());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{}");
+        save_routines(root, &RoutineScheduler::default()).unwrap();
+        assert!(
+            rt.hydrate_routines(root),
+            "the room preview reads the repair"
+        );
+        let (ready, update) = rt.persist_routine_progress(root);
+        assert!(ready);
+        assert!(
+            rt.sweep_routines(due).is_empty(),
+            "the repaired schedule is empty"
+        );
+        let repaired = update.expect("a room preview must not consume the repaired schedule");
+        assert!(!repaired.routines_unavailable && repaired.routines.is_empty());
+        assert!(repaired.routines_revision > unavailable.routines_revision);
+        assert!(matches!(rt.persist_routine_progress(root), (true, None)));
+        save_routines(root, &saved).unwrap();
+        rt.hydrate_routines(root);
+        assert_eq!(rt.sweep_routines(due).len(), 1);
+    }
+
+    #[test]
+    fn refused_routine_write_never_schedules_the_rejected_work() {
+        let config = tempfile::tempdir().unwrap();
+        let root = config.path();
+        let rt = BotsRuntime::default();
+        let result = rt.edit_routines(root, TurnHand::Person, |r| {
+            // Let reading succeed, but refuse the atomic rename at commit.
+            std::fs::create_dir_all(root.join("bots/routines.json")).unwrap();
+            r.register(daily_check(), 0)
+        });
+        assert!(result.is_err());
+        assert!(
+            rt.sweep_routines(zerocode_core::bots::MIN_INTERVAL_MS)
+                .is_empty()
+        );
+    }
+
+    fn daily_check() -> RoutineSpec {
+        RoutineSpec {
             id: "r-daily".to_string(),
             bot_id: "bot-a".to_string(),
             channel_id: "ch-main".to_string(),
             prompt: "Audit build".to_string(),
-            interval_ms: 15 * 60 * 1_000,
+            interval_ms: zerocode_core::bots::MIN_INTERVAL_MS,
             enabled: true,
-        };
-        let list = rt.register_routine(spec, 1_000).expect("register");
-        assert_eq!(list.len(), 1);
-        assert!(list[0].spec.enabled);
+        }
+    }
 
-        let disabled = rt
-            .set_routine_enabled("r-daily", false, 2_000)
-            .expect("disable");
-        assert!(!disabled[0].spec.enabled);
+    #[test]
+    fn a_fatigue_pause_reaches_the_window_and_only_a_person_can_resume_it() {
+        use zerocode_core::bots::FATIGUE_FAILURE_LIMIT;
 
-        let enabled = rt
-            .set_routine_enabled("r-daily", true, 3_000)
-            .expect("enable");
-        assert!(enabled[0].spec.enabled);
+        let config = tempfile::tempdir().unwrap();
+        let root = config.path();
+        let rt = BotsRuntime::default();
+        let saved = rt
+            .edit_routines(root, TurnHand::Person, |r| r.register(daily_check(), 0))
+            .unwrap();
+        for _ in 0..FATIGUE_FAILURE_LIMIT {
+            rt.record_routine_outcome("r-daily", Err(TurnFailure::Account))
+                .unwrap();
+        }
+        let file = root.join("bots/routines.json");
+        let before = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"{").unwrap();
+        assert!(!rt.persist_routine_progress(root).0);
+        std::fs::write(&file, before).unwrap();
+        let (ready, update) = rt.persist_routine_progress(root);
+        assert!(ready);
+        let paused = update.unwrap();
+        assert!(paused.routines_revision > saved.routines_revision);
+        assert!(paused.routines[0].paused_for_fatigue);
+        assert_eq!(paused.routines[0].last_failure, Some(TurnFailure::Account));
+        assert!(matches!(rt.persist_routine_progress(root), (true, None)));
+        let restarted = BotsRuntime::default();
+        assert!(restarted.hydrate_routines(root));
+        assert!(restarted.sweep_routines(i64::MAX).is_empty());
+        let resume =
+            |hand| rt.edit_routines(root, hand, |r| r.resume_from_fatigue("r-daily", hand, 10));
+        assert!(resume(TurnHand::Bot).is_err());
+        assert!(load_routines(root).unwrap().list()[0].paused_for_fatigue);
+        let resumed = resume(TurnHand::Person).unwrap();
+        assert!(resumed.routines_revision > paused.routines_revision);
+        assert!(!resumed.routines[0].paused_for_fatigue);
+        rt.record_routine_outcome("r-daily", Ok(())).unwrap();
+        assert_eq!(
+            rt.persist_routine_progress(root).1.unwrap().routines[0].last_failure,
+            None
+        );
+    }
 
-        let after_remove = rt.remove_routine("r-daily").expect("remove");
-        assert!(after_remove.is_empty());
+    #[test]
+    fn runtime_routine_toggle_and_remove_update_list() {
+        let rt = BotsRuntime::default();
+        let config = tempfile::tempdir().unwrap();
+        let root = config.path();
+        let list = rt
+            .edit_routines(root, TurnHand::Person, |r| r.register(daily_check(), 1_000))
+            .unwrap();
+        assert_eq!(list.routines.len(), 1);
+        assert!(list.routines[0].spec.enabled);
+        for (enabled, now) in [(false, 2_000), (true, 3_000)] {
+            let saved = rt
+                .edit_routines(root, TurnHand::Person, |r| {
+                    r.set_enabled("r-daily", enabled, now)
+                })
+                .unwrap();
+            assert_eq!(saved.routines[0].spec.enabled, enabled);
+            assert_eq!(saved.routines, load_routines(root).unwrap().list());
+        }
+        let removed = rt
+            .edit_routines(root, TurnHand::Person, |r| r.remove("r-daily"))
+            .unwrap();
+        assert!(removed.routines.is_empty() && load_routines(root).unwrap().list().is_empty());
     }
 
     /// The person's Stop ends one turn and only that turn: its waiter wakes
@@ -4991,7 +5153,8 @@ mod tests {
                 RELAY_CHANNEL,
                 admission.generation,
                 2_000,
-                relay_hops_from_mentions("@bot-c go", &registry.bots, "bot-a", 1),
+                PersonMessage::resolve("@bot-c go", &registry.bots)
+                    .peer_hops_after_reply("bot-a", 1),
             )
             .is_none(),
             "no peer is asked to carry on after a stop"
@@ -5297,7 +5460,7 @@ mod tests {
         let registry = mixed_registry(&[]);
         let members = names(&["bot-a", "bot-b", "bot-c"]);
         let text = "Which one ships first?";
-        assert!(opens_discussion(&registry, &members, text));
+        assert!(PersonMessage::resolve(text, &registry.bots).opens_discussion(&members));
 
         let window = open_discussion(&rt, &registry, &members, text);
         let clock = std::cell::Cell::new(2_000);
@@ -5370,18 +5533,17 @@ mod tests {
         let registry = mixed_registry(&[]);
         let members = names(&["bot-a", "bot-b", "bot-c"]);
         let text = "@bot-c one word please";
-        assert!(!opens_discussion(&registry, &members, text));
+        let person = PersonMessage::resolve(text, &registry.bots);
+        assert!(!person.opens_discussion(&members));
         assert!(
-            !opens_discussion(&registry, &members, "@bot-d is not a member but is tagged"),
+            !PersonMessage::resolve("@bot-d is not a member but is tagged", &registry.bots)
+                .opens_discussion(&members),
             "any tag keeps the direct road"
         );
-        assert!(opens_discussion(&registry, &members, "bot-b without a tag"));
-        assert!(!opens_discussion(&registry, &members[..1], "no tag"));
-        assert!(!opens_discussion(
-            &registry,
-            &[],
-            "a room from before members"
-        ));
+        let untagged = PersonMessage::resolve("bot-b without a tag", &registry.bots);
+        assert!(untagged.opens_discussion(&members));
+        assert!(!untagged.opens_discussion(&members[..1]));
+        assert!(!untagged.opens_discussion(&[]));
         assert_eq!(
             room_members(&registry, &names(&["bot-a", "ghost", "bot-b"])),
             ["bot-a", "bot-b"],
@@ -5394,12 +5556,7 @@ mod tests {
             .begin_human_turn(TurnHand::Person, RELAY_CHANNEL, tagged, 1_000)
             .unwrap();
         rt.finish_turn("bot-c", BotMood::Responded);
-        let hops = relay_hops_from_mentions(
-            &format!("{text}\nA plain reply."),
-            &registry.bots,
-            "bot-c",
-            1,
-        );
+        let hops = person.peer_hops_after_reply("bot-c", 1);
         assert!(hops.is_empty());
         let window = rt
             .start_relay_after_turn(RELAY_CHANNEL, admission.generation, 1_500, hops)
@@ -5466,16 +5623,8 @@ mod tests {
     fn a_tag_in_a_room_that_discusses_asks_no_peer_whatever_the_reply_names() {
         let rt = BotsRuntime::default();
         let registry = mixed_registry(&[]);
-        let reply = "Done. Ask @bot-b and @bot-d to check it too.";
-        // A single tag in a discussing room asks no peer even when the bot's reply mentions others.
-        let one_tag_hops = peer_hops_after_reply(
-            true,
-            "@bot-c one word please",
-            reply,
-            &registry.bots,
-            "bot-c",
-            1,
-        );
+        let one_tag_hops = PersonMessage::resolve("@bot-c one word please", &registry.bots)
+            .peer_hops_after_reply("bot-c", 1);
         assert!(one_tag_hops.is_empty(), "one tag: answered alone");
         let tagged = registry.get("bot-c").unwrap();
         let admission = rt
@@ -5503,16 +5652,10 @@ mod tests {
         assert!(response.peer_replies.is_empty() && response.pending_relay.is_none());
         assert_eq!(guard_of(&rt).replies_used, 0, "one tag");
 
-        // Explicit two-bot person mentions (`@bot-c @bot-a ...`) relay only to the person-tagged peer
-        // (`bot-a`) and still ignore `@bot-b` and `@bot-d` mentioned inside the bot's reply.
-        let two_tag_hops = peer_hops_after_reply(
-            true,
-            "@bot-c @bot-a both of you, one word",
-            reply,
-            &registry.bots,
-            "bot-c",
-            1,
-        );
+        let person =
+            PersonMessage::resolve("@bot-c @bot-a @bot-c both of you, one word", &registry.bots);
+        assert_eq!(person.mentions, ["bot-c", "bot-a"]);
+        let two_tag_hops = person.peer_hops_after_reply("bot-c", 1);
         assert_eq!(
             two_tag_hops
                 .iter()
@@ -5522,26 +5665,8 @@ mod tests {
             "two tags: honors explicit person mention only and ignores bot reply mentions"
         );
 
-        // Even when a room does not discuss, bot replies mentioning @other_bot
-        // never spawn peer hops; only explicit mentions in the person's text do.
-        let hops = peer_hops_after_reply(
-            false,
-            "@bot-c one word please",
-            reply,
-            &registry.bots,
-            "bot-c",
-            1,
-        );
-        assert!(hops.is_empty());
-
-        let hops = peer_hops_after_reply(
-            false,
-            "@bot-c @bot-b please check",
-            reply,
-            &registry.bots,
-            "bot-c",
-            1,
-        );
+        let hops = PersonMessage::resolve("@bot-c @bot-b please check", &registry.bots)
+            .peer_hops_after_reply("bot-c", 1);
         assert_eq!(
             hops.iter()
                 .map(|hop| hop.bot_id.as_str())
@@ -6139,7 +6264,12 @@ mod tests {
                         rt.finish_turn(&bot.id, BotMood::Responded);
                         let (kind, text) = zerocode_core::bots::discussion_reply(role, words);
                         let waits = matches!(role, DiscussionRole::Assigned { .. })
-                            && rt.turn_waits_on_person(RELAY_CHANNEL, &bot.id, began_ms);
+                            && rt.turn_waits_on_person(
+                                RELAY_CHANNEL,
+                                &bot.id,
+                                hop.reply_to_seq,
+                                began_ms,
+                            );
                         keep(delegation_member_kind(kind, waits), text)
                     }
                 }
@@ -6422,7 +6552,7 @@ mod tests {
         let rt = BotsRuntime::default();
         let registry = mixed_registry(&[]);
         let members = names(&["bot-a", "bot-b", "bot-c", "bot-d"]);
-        assert!(opens_discussion(&registry, &members, WORK));
+        assert!(PersonMessage::resolve(WORK, &registry.bots).opens_discussion(&members));
 
         let (window, plan) = open_delegation(&rt, &registry, &members, PLAN_BC);
         let plan = plan.expect("a clean plan");
@@ -6647,17 +6777,19 @@ mod tests {
     fn a_tag_in_a_room_is_one_bot_and_asks_no_delegation_discussion_or_peer() {
         let registry = mixed_registry(&[]);
         let members = names(&["bot-a", "bot-b", "bot-c"]);
-        let tagged = "@bot-b ship the beta build";
+        let tagged = PersonMessage::resolve("@bot-b ship the beta build", &registry.bots);
         assert!(
-            !opens_discussion(&registry, &members, tagged),
+            !tagged.opens_discussion(&members),
             "a tag opens no room turn"
         );
-        let said = "On it.\nDELEGATE:\nbot-c: Review it\n@bot-c please look";
         assert!(
-            peer_hops_after_reply(true, tagged, said, &registry.bots, "bot-b", 3).is_empty(),
+            tagged.peer_hops_after_reply("bot-b", 3).is_empty(),
             "what a tagged bot says in a room that discusses asks no one, a plan or a mention"
         );
-        assert!(opens_discussion(&registry, &members, "ship the beta build"));
+        assert!(
+            PersonMessage::resolve("ship the beta build", &registry.bots)
+                .opens_discussion(&members)
+        );
     }
 
     #[test]
@@ -6893,13 +7025,10 @@ mod tests {
                 ("bot-b", _) => Said::Fails,
                 // bot-c's turn raised a card, and ended with it unanswered.
                 ("bot-c", _) => {
-                    rt.register_approval_waiter(approval_card(
-                        "appr-c",
-                        "bot-c",
-                        RELAY_CHANNEL,
-                        "shell",
-                        clock.get() + 10,
-                    ));
+                    rt.register_approval_waiter(BotApproval {
+                        trigger_seq: Some(PLAN_SEQ),
+                        ..approval_card("appr-c", "bot-c", RELAY_CHANNEL, "shell", clock.get() + 10)
+                    });
                     assert!(rt.clear_approval_waiter("appr-c").is_some());
                     Said::Words("I need to run the tests but cannot.".to_string())
                 }
@@ -6996,31 +7125,28 @@ mod tests {
         let bot = make_bot("bot-a", BotProvider::Codex, "profile-a");
         rt.begin_human_turn(TurnHand::Person, "ch-main", &bot, 1_000)
             .unwrap();
-        assert!(
-            !rt.turn_waits_on_person("ch-main", "bot-a", 1_000),
-            "no card"
-        );
-        let raise = |id: &str, channel: &str, bot_id: &str, at_ms: i64| {
-            rt.register_approval_waiter(approval_card(id, bot_id, channel, "shell", at_ms))
+        let waits = |rt: &BotsRuntime| rt.turn_waits_on_person("ch-main", "bot-a", PLAN_SEQ, 1_000);
+        let card = |id, room, bot, at| BotApproval {
+            trigger_seq: Some(PLAN_SEQ),
+            ..approval_card(id, bot, room, "shell", at)
         };
-        raise("allowed", "ch-main", "bot-a", 2_000);
+        assert!(!waits(&rt), "no card");
+        rt.register_approval_waiter(card("allowed", "ch-main", "bot-a", 2_000));
         rt.resolve_approval(TurnHand::Person, "allowed", "allow", None)
             .unwrap();
-        assert!(
-            !rt.turn_waits_on_person("ch-main", "bot-a", 1_000),
-            "an allowed card is answered"
-        );
-        raise("before-the-turn", "ch-main", "bot-a", 500);
-        assert!(
-            !rt.turn_waits_on_person("ch-main", "bot-a", 1_000),
-            "a card of an earlier turn"
-        );
-        raise("elsewhere", "ch-other", "bot-a", 2_000);
-        raise("another-bot", "ch-main", "bot-b", 2_000);
-        assert!(
-            !rt.turn_waits_on_person("ch-main", "bot-a", 1_000),
-            "another room's and another bot's cards"
-        );
+        assert!(!waits(&rt), "an allowed card is answered");
+        rt.register_approval_waiter(card("before-the-turn", "ch-main", "bot-a", 500));
+        assert!(!waits(&rt), "a card of an earlier turn");
+        rt.register_approval_waiter(card("elsewhere", "ch-other", "bot-a", 2_000));
+        rt.register_approval_waiter(card("another-bot", "ch-main", "bot-b", 2_000));
+        assert!(!waits(&rt), "another room's and another bot's cards");
+        for (id, trigger_seq) in [("another-plan", Some(PLAN_SEQ + 1)), ("direct", None)] {
+            rt.register_approval_waiter(BotApproval {
+                trigger_seq,
+                ..approval_card(id, "bot-a", "ch-main", "shell", 2_000)
+            });
+            assert!(!waits(&rt), "{id} cannot put this share on hold");
+        }
         for (id, decision) in [
             ("open", None),
             ("refused", Some("deny")),
@@ -7029,7 +7155,7 @@ mod tests {
             let rt = BotsRuntime::default();
             rt.begin_human_turn(TurnHand::Person, "ch-main", &bot, 1_000)
                 .unwrap();
-            rt.register_approval_waiter(approval_card(id, "bot-a", "ch-main", "shell", 2_000));
+            rt.register_approval_waiter(card(id, "ch-main", "bot-a", 2_000));
             match decision {
                 Some("deny") => {
                     rt.resolve_approval(TurnHand::Person, id, "deny", None)
@@ -7040,21 +7166,15 @@ mod tests {
                 }
                 None => {}
             }
-            assert!(
-                rt.turn_waits_on_person("ch-main", "bot-a", 1_000),
-                "a card that is {id}"
-            );
+            assert!(waits(&rt), "a card that is {id}");
         }
         let rt = BotsRuntime::default();
         rt.begin_human_turn(TurnHand::Person, "ch-main", &bot, 1_000)
             .unwrap();
-        rt.register_approval_waiter(approval_card("stopped", "bot-a", "ch-main", "shell", 2_000));
+        rt.register_approval_waiter(card("stopped", "ch-main", "bot-a", 2_000));
         rt.cancel_turn(TurnHand::Person, "ch-main", "bot-a")
             .unwrap();
-        assert!(
-            !rt.turn_waits_on_person("ch-main", "bot-a", 1_000),
-            "a stopped turn is the person's own stop"
-        );
+        assert!(!waits(&rt), "a stopped turn is the person's own stop");
     }
 
     #[test]

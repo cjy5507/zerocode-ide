@@ -2003,9 +2003,10 @@ fn a_rooms_discussion_widens_the_one_relay_guard_and_starts_nothing_on_its_own()
         send.contains("room_discussion_for(") && !send.contains("discuss.unwrap_or(false)"),
         "a message sent to a room passes `discuss: Option<bool>` straight to room_discussion_for"
     );
-    let room_for = block_after(&code, "fn room_discussion_for(");
+    let room_for = block_after(&code, "fn room_discussion_for");
     assert!(
-        room_for.contains("opens_discussion(registry, &members, text)")
+        room_for.contains("PersonMessage::resolve(text, &registry.bots)")
+            && room_for.contains("person.opens_discussion(&members)")
             && room_for.contains("force_discuss"),
         "an untagged message in a >=2 member room opens chair triage or forced discussion; a tagged one does not"
     );
@@ -2036,15 +2037,17 @@ fn a_rooms_discussion_widens_the_one_relay_guard_and_starts_nothing_on_its_own()
         "parallel discussion must arm and reserve turns through the one relay guard"
     );
     assert!(
-        human.contains("peer_hops_after_reply(") && !human.contains("relay_hops_from_mentions("),
-        "a tag in a room that discusses asks no peer: the relay's hops come through the one helper that knows it"
+        human.contains("person.peer_hops_after_reply(&bot.id, bot_msg.seq)")
+            && !human.contains("parse_mentioned_bot_ids(")
+            && !human.contains("PersonMessage::resolve("),
+        "the original person's mentions, not the reply, supply the relay candidates"
     );
     let peer_hops = block_after(&runtime, "pub(crate) fn peer_hops_after_reply(");
     assert!(
-        !peer_hops.contains("if room_discusses {")
-            && peer_hops.contains("relay_hops_from_mentions(person_text,")
-            && !peer_hops.contains("relay_hops_from_mentions(_reply"),
-        "peer_hops_after_reply must scan person_text and never scan the bot's reply text for unsolicited peer hops"
+        peer_hops.contains("self.mentions")
+            && peer_hops.contains("!id.eq_ignore_ascii_case(speaker_id)")
+            && !peer_hops.contains("parse_mentioned_bot_ids"),
+        "remove the bot that answered without resolving the names again"
     );
 
     let store = shipped_source(BOTS_STORE);

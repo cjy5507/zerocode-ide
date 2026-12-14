@@ -681,13 +681,15 @@ pub fn parse_mentioned_bot_ids(text: &str, bots: &[BotSpec], exclude_bot_id: &st
         return Vec::new();
     }
 
-    let eligible = bots
+    // Resolve against the same roster as the first recipient. Removing the
+    // speaker first would redirect a shared name to a different bot.
+    let mut candidates: Vec<_> = bots
         .iter()
-        .filter(|bot| !bot.id.eq_ignore_ascii_case(exclude_bot_id));
-    let mut candidates: Vec<_> = eligible
-        .clone()
         .map(|bot| (bot.id.as_str(), bot.id.as_str(), true))
-        .chain(eligible.map(|bot| (bot.id.as_str(), bot.name.trim(), false)))
+        .chain(
+            bots.iter()
+                .map(|bot| (bot.id.as_str(), bot.name.trim(), false)),
+        )
         .filter(|(_, alias, _)| !alias.is_empty())
         .collect();
     candidates.sort_by_cached_key(|(_, alias, _)| std::cmp::Reverse(alias.chars().count()));
@@ -713,6 +715,7 @@ pub fn parse_mentioned_bot_ids(text: &str, bots: &[BotSpec], exclude_bot_id: &st
             .iter()
             .next()
             .map(|i| candidates[i].0)
+            && !id.eq_ignore_ascii_case(exclude_bot_id)
             && seen.insert(id)
         {
             out.push(id.to_owned());
@@ -3093,6 +3096,15 @@ mod tests {
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         }
+    }
+
+    #[test]
+    fn a_shared_name_is_resolved_before_removing_the_speaker() {
+        let bots = [make_bot("bot-a", "기획"), make_bot("bot-b", "기획")];
+        let hits = |text, speaker| parse_mentioned_bot_ids(text, &bots, speaker);
+        assert_eq!(hits("@기획에게 @기획", ""), ["bot-a"]);
+        assert!(hits("@기획에게 @기획", "bot-a").is_empty());
+        assert_eq!(hits("@bot-a @bot-b", "bot-a"), ["bot-b"]);
     }
 
     #[test]

@@ -636,7 +636,7 @@ async function checkAuditChat(page, baseUrl) {
     await popup.getByRole("option").nth(1).click();
     expect(await composer.inputValue() === "@twin ", "audit item 7: choosing the second of two shared names must insert its own ID");
     await chips.first().click();
-    expect(await page.locator("#discussion-cost").innerText() === "@디자이너 (twin)에게 먼저 전송", "a second chip must not replace the first matched recipient in a relay");
+    expect(await page.locator("#discussion-cost").innerText() === "@디자이너 (twin)에게 먼저 전송 · 다음 후보: @기획봇", "a second chip must not replace the first matched recipient in a relay");
   }, "&audit");
 
   await stageB2Case(page, baseUrl, "the composer has one button, and the queue's cost is said once (audit item 8)", async () => {
@@ -788,6 +788,17 @@ async function checkConversationLayout(page, baseUrl) {
         }, theme);
         await page.locator(`html[data-theme="${theme}"]`).waitFor();
         await card.scrollIntoViewIfNeeded();
+        const approve = page.locator("#approvals-strip button").first();
+        await approve.press("Tab");
+        const approvalFits = await page.locator("#approvals-strip").evaluate((strip) => {
+          const stage = strip.closest(".bots-stage").getBoundingClientRect();
+          const box = strip.getBoundingClientRect();
+          const card = strip.querySelector(".bots-approval-card").getBoundingClientRect();
+          const active = document.activeElement;
+          return active.matches(".bots-approval-actions button:focus-visible") && getComputedStyle(active).outlineWidth === "2px"
+            && card.top >= Math.max(stage.top, box.top) && card.bottom <= Math.min(stage.bottom, box.bottom);
+        });
+        expect(approvalFits, `${width}x${height}: keyboard focus must show the bot, assignment and decisions together`);
         if (height === 580) {
           const end = await stop.evaluate((btn) => btn.getBoundingClientRect().bottom);
           expect(end <= height, `320x580: Stop must be in view below the pending approval (bottom ${end}px)`);
@@ -796,8 +807,6 @@ async function checkConversationLayout(page, baseUrl) {
           .filter((node) => node.scrollWidth > node.clientWidth + 1).map((node) => node.className));
         expect(!overflow.length && (await page.locator(".bots-transcript-wrap").boundingBox()).height >= 90, `${width}x${height} chat and status lines must fit: ${overflow}`);
         await page.screenshot({ path: join(SCREENSHOT_DIR, `bots-work-${width}-${height}.png`), animations: "disabled" });
-        const approve = page.locator("#approvals-strip button").first();
-        await approve.focus();
         await approve.click({ trial: true });
         await page.focus("#composer-input");
         await page.keyboard.press("Tab");
@@ -1089,6 +1098,105 @@ async function checkStageB2QueueAndRoutines(page, baseUrl) {
     await enqueue.waitFor();
     assert(await send.getAttribute("data-mode") === "queue" && await enqueue.isEnabled(), "a busy bot in another room must offer queueing without a local send lock");
     assert((await queueCommands()).every(({ hand }) => hand === "person"), "every queue command must carry the person header");
+  });
+
+  await stageB2Case(page, baseUrl, "one routine per submission, without clearing the next draft", async () => {
+    await page.click("#routine-create > summary");
+    const prompt = page.locator("#routine-prompt");
+    const add = page.locator("#routine-form button");
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.routineGate = new Promise((resolve) => { state.releaseRoutine = resolve; });
+    });
+    await prompt.fill("Review changes");
+    await prompt.press("Enter");
+    await prompt.press("Enter");
+    expect(await add.isDisabled() && await page.evaluate(() => window.__TEST_STATE__.counts.bots_routine_save === 1),
+      "a held submission must not register a duplicate");
+    await prompt.fill("Check the next build");
+    await page.evaluate(() => window.__TEST_STATE__.releaseRoutine());
+    await page.locator("#routines-list").getByText("Review changes", { exact: false }).first().waitFor();
+    expect(await prompt.inputValue() === "Check the next build", "an old receipt must leave the next draft in place");
+    await page.evaluate(() => { window.__TEST_STATE__.nextRoutineError = "routines_unavailable"; });
+    await prompt.press("Enter");
+    await page.locator("#routine-feedback").waitFor();
+    expect(await prompt.inputValue() === "Check the next build" && await add.isEnabled()
+      && !/삭제/.test(await page.innerText("#routine-feedback")), "unreadable storage keeps a retryable draft, not a deletion notice");
+    expect(!(await page.innerText("#routines-list")).includes("다음 실행:"), "a rejected read also stops promising a next run");
+    await prompt.press("Enter");
+    await page.locator("#routines-list").getByText("Check the next build", { exact: false }).waitFor();
+    expect(await prompt.inputValue() === "" && (await page.innerText("#routines-list")).includes("다음 실행:"),
+      "a confirmed retry clears just its own draft and shows the saved schedule");
+    await page.evaluate(() => {
+      const s = window.__TEST_STATE__;
+      s.routineGate = new Promise((done) => { s.releaseRoutine = done; });
+      s.nextRoutineError = "routines_unavailable";
+    });
+    await prompt.fill("Leave this draft");
+    await prompt.press("Enter");
+    await page.evaluate(() => {
+      const s = window.__TEST_STATE__;
+      s.deltaListener({ kind: "routines_updated", routines_revision: ++s.bootstrap.routines_revision, routines: s.bootstrap.routines });
+      s.releaseRoutine();
+    });
+    await page.locator('#routine-form[aria-busy="false"]').waitFor();
+    expect((await page.innerText("#routines-list")).includes("다음 실행:") && await prompt.inputValue() === "Leave this draft",
+      "a late refusal does not cancel the newer schedule or discard the draft");
+  });
+
+  await stageB2Case(page, baseUrl, "a live fatigue pause names the cause and survives an older receipt", async () => {
+    const list = page.locator("#routines-list");
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      const record = state.bootstrap.routines[0];
+      state.bootstrap.routines_revision = 3;
+      const tell = (revision, paused) => state.deltaListener({
+        kind: "routines_updated", routines_revision: revision,
+        routines: [{ ...record, consecutive_failures: paused ? 10 : 0, last_failure: paused ? "account" : null, paused_for_fatigue: paused }],
+      });
+      tell(3, true);
+      tell(2, false);
+    });
+    await list.getByText(/계정/).waitFor();
+    expect(await list.locator(".is-fatigued").count() === 1 && !(await list.innerText()).includes("다음 실행:"),
+      "the paused routine has no upcoming run, even after an old response");
+    await list.locator(".bots-routine-actions button").first().press("Enter");
+    await list.getByText(/다음 실행:/).waitFor();
+    expect(await list.locator(".is-fatigued").count() === 0
+      && await page.evaluate(() => window.__TEST_STATE__.personHeadersSeen.some(({ cmd, hand }) => cmd === "bots_routine_resume" && hand === "person")),
+    "only a person's resume restarts a paused routine");
+    const storageChange = (unavailable) => page.evaluate((unavailable) => {
+      const { bootstrap, deltaListener } = window.__TEST_STATE__;
+      deltaListener({
+        kind: "routines_updated", routines_revision: ++bootstrap.routines_revision,
+        routines_unavailable: unavailable, routines: unavailable ? bootstrap.routines : [],
+      });
+    }, unavailable);
+    await storageChange(true);
+    expect(await page.isVisible("#routine-feedback") && !(await list.innerText()).includes("다음 실행:"),
+      "a schedule the runner cannot read must not promise a next run");
+    await storageChange(false);
+    expect(await page.isHidden("#routine-feedback") && await list.locator("li").count() === 0,
+      "an empty repaired schedule replaces the old one without restarting the window");
+  });
+
+  await stageB2Case(page, baseUrl, "a deleted bot's routine keeps its identity", async () => {
+    await page.click("#btn-toggle-inspector");
+    await page.click("#btn-edit-bot");
+    await page.click("#btn-modal-delete-bot");
+    expect((await page.innerText("#bot-delete-desc")).includes("루틴 1개"), "say what stays before deleting the bot");
+    await page.click("#btn-modal-confirm-delete-bot");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    expect((await page.innerText("#routines-list")).includes("bot-research"), "identify a routine whose bot is gone");
+    await page.click("#btn-new-bot");
+    await page.fill("#form-bot-name", "Replacement");
+    await page.fill("#form-bot-id", "bot-research");
+    await page.fill("#form-bot-summary", "Check changes");
+    await page.evaluate(() => { window.__TEST_STATE__.nextCreateError = "bot_id_reserved"; });
+    await page.click("#btn-submit-bot");
+    await page.locator("#modal-error").waitFor();
+    expect((await page.innerText("#modal-error")).includes("루틴") && await page.inputValue("#form-bot-id") === "bot-research",
+      "a manual ID collision explains the reservation without losing the form");
   });
 
   await stageB2Case(page, baseUrl, "the routine subscription notice and locale changes", async () => {
@@ -3161,7 +3269,8 @@ async function checkDiscussion(page, baseUrl) {
     await page.locator("#room-modal").waitFor({ state: "hidden" });
     await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
     await frames();
-    expect(await cost.isHidden() && await more.isHidden() && await page.locator("#btn-discuss").isHidden() && await page.locator("#room-members .bots-room-chip").count() === 1, "discussion: a room of one bot never discusses");
+    expect(await more.isHidden() && await page.locator("#btn-discuss").isHidden() && await chips.count() === 1, "discussion: a room of one bot never discusses");
+    expect(await chips.innerText() === "디자이너" && await cost.innerText() === "문서봇에게 전송", "the sole participant is not a chair; the selection receives the message");
     await page.locator('.bots-channel-btn[data-channel-id="ch-3f9a7c10"]').click();
     await frames();
     expect(await cost.isHidden() && await page.locator("#btn-discuss").isHidden() && await chips.count() === 0 && await page.getByRole("heading", { name: "#기획 회의방", exact: true }).isVisible(), "discussion: a room from before topics shows none and discusses nothing");
@@ -3177,20 +3286,21 @@ async function checkDiscussion(page, baseUrl) {
     expect(refused.bots_update_channel_meta === "human_hand_required" && refused.bots_discussion_round === "human_hand_required", `discussion: both room commands are person-only: ${JSON.stringify(refused)}`);
   }, scene);
 
-  /* A tag in a room that discusses is one bot's to answer: what the line says is what runs, however many are tagged. */
-  await stageB2Case(page, baseUrl, "discussion: a tag runs one bot alone and the cost line says so", async () => {
+  await stageB2Case(page, baseUrl, "discussion: one request, first recipient and possible relay", async () => {
     await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
-    await enter(composer, "@unknown dev@example.com @문서봇에게 @디자이너 한마디씩 해 주세요");
+    await enter(composer, "@문서봇 @기획봇");
+    await enter(composer, "@unknown dev@example.com @문서봇에게 @디자이너 @문서봇 한마디씩 해 주세요");
     await composer.press("Escape");
     const said = (await cost.textContent()).trim();
-    expect(said === "첫 멘션 @문서봇만 응답 · 1턴" && !said.includes("디자이너") && !said.includes("최대"), `discussion: two tags run the first alone, and the line says it: ${said}`);
+    expect(said === "@문서봇에게 먼저 전송 · 다음 후보: @디자이너", `discussion: relay order shown once per bot: ${said}`);
     await page.press("#room-details > summary", "Enter");
-    expect((await page.locator("#room-cost-details").innerText()).includes("@문서봇 · 예제 API 계정"), "the matched recipient's account is available before sending");
+    const accounts = await page.locator("#room-cost-details").innerText();
+    expect(accounts.includes("@문서봇 · 예제 API 계정") && accounts.includes("@디자이너 ·"), "both recipients' accounts are available before sending");
     await page.locator("#btn-send").click();
     await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_send_message === 1);
     const sent = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs);
-    expect(sent.bot_id === "bot-writer" && sent.channel_id === "ch-main", `discussion: two tags send to the first tagged bot only: ${JSON.stringify(sent)}`);
-    expect(await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message) === 1, "discussion: one send, one turn");
+    expect(sent.bot_id === "bot-writer" && sent.channel_id === "ch-main", `discussion: initial recipient: ${JSON.stringify(sent)}`);
+    expect(await page.evaluate(() => window.__TEST_STATE__.counts.bots_send_message) === 1, "the window must not submit the relay itself");
   }, scene);
 
   /* A member bot deleted from the room must not wedge the room's settings: the form shows the bots that exist, and what
@@ -3501,6 +3611,56 @@ async function checkDelegation(page, baseUrl) {
       const bubble = page.locator(`#transcript-items .bots-msg[data-seq="${message.seq}"] .bots-bubble`);
       expect(await card(message.seq) === null && (await bubble.textContent()).includes("bot-writer: plain words"), `delegation: no valid projection, keep the original message ${message.seq}`);
     }
+    await send(bot(15, "bot-research", "delegation_result", "RESULT: not confirmed", 14));
+    const unconfirmed = page.locator('#transcript-items .bots-msg[data-seq="15"] .bots-bubble');
+    expect(!await unconfirmed.locator(".bots-result-cells").count() && (await unconfirmed.innerText()).includes("RESULT: not confirmed"),
+      "an invalid plan cannot lend a result card or actions to a reply");
+  }, past);
+
+  await stageB2Case(page, baseUrl, "delegation: permission belongs to one share, not every plan in a room", async () => {
+    const request = page.locator('[data-approval-id="appr-delegation"]');
+    const assignment = "시안 두 가지를 비교한다";
+    expect((await request.innerText()).includes(assignment), "the approval names the actual work, even when the plan is off screen");
+    const question = {
+      id: "design", bot_id: "bot-reviewer", channel_id: "ch-main", trigger_seq: 7, kind: "question", status: "pending",
+      questions: [{ id: "page", question: "Which page?", options: [] }],
+    };
+    await tell({ kind: "approval_requested", channel_id: question.channel_id, bot_id: question.bot_id, approval: question });
+    const design = page.locator('[data-approval-id="design"]');
+    expect((await design.innerText()).includes("첫 화면 시안을 고친다") && !(await design.innerText()).includes(assignment),
+      "two requests for the same plan must each name their own bot's share");
+    await design.locator("input").fill("First page");
+    const allow = request.getByRole("button", { name: "허용", exact: true });
+    await allow.press("Enter");
+    await request.waitFor({ state: "hidden" });
+    await frames();
+    const permitted = await card(7);
+    expect(permitted.now === "1" && permitted.rows[2].state !== "waiting_person",
+      "allowing one tool neither answers the request nor leaves it waiting for permission");
+    expect(permitted.rows[1].state === "waiting_person" && await design.locator("input").inputValue() === "First page",
+      "allowing a different bot's tool leaves the pending answer intact");
+    const unrelated = { id: "another", bot_id: "studio", channel_id: "ch-main", tool: "file", summary: "Open file", status: "pending" };
+    for (const fields of [{ trigger_seq: 2 }, { trigger_seq: 7, channel_id: "ch-design" }, { trigger_seq: 7, bot_id: "bot-qa" }, {}]) {
+      const approval = { ...unrelated, ...fields };
+      await tell({ kind: "approval_requested", channel_id: approval.channel_id, bot_id: approval.bot_id, approval });
+      expect(!await page.locator('[data-approval-id="another"] .bots-request-share').count()
+        && (await card(7)).rows[2].state !== "waiting_person", "a different room, plan, skipped bot or direct turn cannot claim this share");
+      await tell({ kind: "approval_resolved", channel_id: approval.channel_id, bot_id: approval.bot_id, approval: { ...approval, status: "allowed" } });
+    }
+    await tell({ kind: "peer_reply", bot_id: "studio", channel_id: "ch-main", mood: "responded",
+      message: bot(9, "studio", "bot", "Compared the two drafts", 7) });
+    expect((await card(7)).now === "2", "only the reply to this plan advances the count");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "delegation: a next step can join a draft without sending or replacing it", async () => {
+    const row = page.locator('#transcript-items .bots-msg[data-seq="5"]');
+    await composer.fill("Draft");
+    await row.locator(".bots-next-steps > summary").press("Enter");
+    await row.getByRole("button", { name: "검수봇에게 품질 기준 검사 맡기기" }).press("Enter");
+    expect(await composer.inputValue() === "Draft\n검수봇에게 품질 기준 검사 맡기기"
+      && await composer.evaluate((el) => document.activeElement === el), "keep the draft, insert just the chosen step and focus the input");
+    expect(await page.evaluate(() => !window.__TEST_STATE__.counts.bots_send_message && !window.__TEST_STATE__.handoffCalls?.length),
+      "choosing a next step does not execute it");
   }, past);
 
   await stageB2Case(page, baseUrl, "delegation: the plan as a card, each member's standing, the result as four cells", async () => {
@@ -3645,7 +3805,7 @@ async function checkDelegation(page, baseUrl) {
     await tell({ kind: "peer_reply", bot_id: "bot-reviewer", channel_id: "ch-main", mood: "responded", message: bot(9, "bot-reviewer", "bot", "시안을 고쳤어요.", 7) });
     await tell({ kind: "turn_streaming", bot_id: "studio", channel_id: "ch-main", mood: "working", live_text: "" });
     // The third member's turn raises a card, and the turn waits at it: the member waits on the person.
-    await tell({ kind: "turn_streaming", bot_id: "studio", channel_id: "ch-main", mood: "waiting", approval: { id: "appr-live", bot_id: "studio", channel_id: "ch-main", tool: "browser", summary: "예제 화면을 열어도 되는지 확인이 필요합니다.", created_at_ms: Date.now(), status: "pending", kind: "approval", questions: [] } });
+    await tell({ kind: "approval_requested", bot_id: "studio", channel_id: "ch-main", mood: "waiting", approval: { id: "appr-live", bot_id: "studio", channel_id: "ch-main", trigger_seq: 7, tool: "browser", summary: "예제 화면을 열어도 되는지 확인이 필요합니다.", created_at_ms: Date.now(), status: "pending", kind: "approval", questions: [] } });
     expect(await states() === "done,done,waiting_person,skipped" && (await card(7)).caption === "2/3 응답 · 진행 중", `delegation: a member that waits at a card of the person's reads as waiting for them: ${JSON.stringify(await card(7))}`);
     expect(await page.evaluate(() => document.activeElement?.id) === "btn-stop-turn", "delegation: the keyboard stays on Stop while the card is redrawn");
     // A member whose turn ended at that card is kept as waiting, its words as they were.
@@ -4665,6 +4825,24 @@ async function shootCreateBot(page, baseUrl, name, view) {
 }
 
 async function checkCrudModals(page, baseUrl) {
+  await stageB2Case(page, baseUrl, "first bot: only the name and job are needed", async () => {
+    await page.press("#btn-first-bot", "Enter");
+    const visible = await page.locator("#bot-form :is(input,select,textarea):visible").evaluateAll((nodes) => nodes.map((n) => n.id));
+    expect(visible.join() === "form-bot-name,form-bot-summary", `first questions: ${visible}`);
+    expect(await page.evaluate(() => document.activeElement?.id === "form-bot-name"), "start with the name");
+    await page.keyboard.type("Reader");
+    await page.keyboard.press("Tab");
+    expect(await page.evaluate(() => document.activeElement?.id === "form-bot-summary"), "Tab reaches the job, not an internal ID");
+    await page.fill("#form-bot-summary", "Summarize notes");
+    await page.press("#form-bot-summary", "Enter");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    const drafts = await page.evaluate(() => window.__TEST_STATE__.createdPayloads);
+    expect(drafts.length === 1 && drafts[0].binding.account_id === null && !drafts[0].binding.yolo
+      && drafts[0].role_md.includes("Summarize notes"), "a simple creation uses the regular role, account and permission defaults");
+    expect(await page.evaluate(() => document.activeElement?.id === "composer-input" && !window.__TEST_STATE__.counts.bots_send_message),
+      "creating a bot puts the person at the first question without sending it");
+  }, "&empty");
+
   const scene = "&discussion&no-mailbox";
   const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const wear = async (theme) => {
@@ -4675,6 +4853,51 @@ async function checkCrudModals(page, baseUrl) {
     await page.waitForFunction((theme) => document.documentElement.dataset.theme === theme && document.documentElement.lang === "ko", theme);
     await pause(page, 200);
   };
+
+  for (const create of [true, false]) {
+    await stageB2Case(page, baseUrl, `a late room ${create ? "creation" : "edit"} only updates the list`, async () => {
+      const command = create ? "bots_create_room" : "bots_update_channel_meta";
+      await page.evaluate(() => {
+        const s = window.__TEST_STATE__;
+        s.roomGate = new Promise((done) => { s.finishRoom = done; });
+      });
+      await page.click(create ? "#btn-new-room" : "#btn-room-settings");
+      await page.fill("#room-modal-name", "Prior room");
+      const submit = page.locator("#btn-room-modal-save");
+      await submit.click();
+      await page.locator("#room-modal-form").evaluate((form) => form.requestSubmit());
+      expect(await submit.isDisabled() && await page.evaluate((cmd) => window.__TEST_STATE__.counts[cmd] === 1, command),
+        `${command}: a pending form submits once`);
+      await page.keyboard.press("Escape");
+      await page.click("#btn-room-discard-close");
+      await page.click(create ? "#btn-room-settings" : "#btn-new-room");
+      await page.fill("#room-modal-topic", "Next topic");
+      await page.evaluate(() => window.__TEST_STATE__.finishRoom());
+      await page.locator(".bots-channel-btn").filter({ hasText: "Prior room" }).waitFor();
+      expect(await page.isVisible("#room-modal") && await page.inputValue("#room-modal-topic") === "Next topic"
+        && await submit.isEnabled() && await page.isVisible('[data-channel-id="ch-main"][aria-current="true"]'),
+      `${command}: a late success cannot close the next form or switch rooms`);
+    }, "&discussion");
+  }
+
+  await stageB2Case(page, baseUrl, "the explicit selection limit does not trim an inherited roster", async () => {
+    await page.click("#btn-room-settings");
+    const members = page.locator("#room-modal-picks .is-picked");
+    const label = await page.innerText("#room-modal-picks-label");
+    expect(await members.count() === 3 && label.includes("3") && label.includes("2"), `current roster and selection limit: ${label}`);
+    await page.fill("#room-modal-topic", "New topic");
+    await page.click("#btn-room-modal-save");
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+    expect(await page.locator("#room-members .bots-room-chip").count() === 3, "keep every member on a topic-only change");
+    await page.click("#btn-room-settings");
+    const pick = page.locator("#room-modal-picks button").first();
+    await pick.click();
+    await pick.click();
+    await page.click("#btn-room-modal-save");
+    await page.locator("#room-modal-hint").waitFor();
+    expect((await page.innerText("#room-modal-hint")).includes("2") && await members.count() === 3,
+      "changing the order is a membership change; show the actual limit and keep the selection");
+  }, "&discussion&small-roster");
 
   await stageB2Case(page, baseUrl, "crud modals: room create, duplicate jump, edit, delete preview, and channel_deleted delta", async () => {
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -4925,6 +5148,7 @@ async function checkCrudModals(page, baseUrl) {
     await page.waitForFunction(() => document.getElementById("doc-role-md").value.includes("Research Bot"));
     await page.click("#btn-toggle-inspector");
     await page.locator("#doc-role-md").fill("# Unsaved inspector role");
+    await page.click("#memory-source > summary");
     await page.locator("#doc-memory-md").fill("## Unsaved inspector memory");
     await page.locator("#btn-edit-bot").click();
     await page.locator("#bot-modal").waitFor();
@@ -5034,6 +5258,12 @@ async function checkCrudModals(page, baseUrl) {
   }, scene);
 }
 
+async function openClearRoom(page) {
+  await page.click("#btn-room-settings");
+  await page.click("#btn-clear-room");
+  await page.locator("#room-clear-panel").waitFor();
+}
+
 async function checkBotsEfficiencySlice2(page, baseUrl) {
   const frames = (count = 2) => page.evaluate((count) => new Promise((resolve) => {
     const next = (left) => (left === 0 ? resolve() : requestAnimationFrame(() => next(left - 1)));
@@ -5097,18 +5327,18 @@ async function checkBotsEfficiencySlice2(page, baseUrl) {
     await page.waitForFunction((id) => !document.querySelector(`.bots-channel-btn[data-channel-id="${id}"]`), blockedId);
     expect((await page.evaluate(() => window.__TEST_STATE__.deleteChannelCalls?.at(-1)))?.hand === "person", "direct delete must send person hand");
 
-    // Clear conversation on #ch-main via #btn-clear-room
+    // Clearing the conversation is available once, inside the room's settings.
     await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').click();
     await page.fill("#composer-input", "비우기 전 메시지");
     await page.click("#btn-send");
     await page.locator("#transcript-items .bots-msg").first().waitFor();
-    await page.click("#btn-clear-room");
-    await page.locator("#room-clear-panel").waitFor();
+    expect(await page.locator('[data-i18n="bots.clearRoom"]').count() === 1 && await page.locator("#btn-clear-room").isHidden(),
+      "the room header has no second clear command");
+    await openClearRoom(page);
     await page.click("#btn-cancel-clear-room");
     await page.locator("#room-clear-panel").waitFor({ state: "hidden" });
-    expect(await page.evaluate(() => document.activeElement?.id) === "btn-clear-room", "canceling clear strip restores focus to #btn-clear-room");
-    await page.click("#btn-clear-room");
-    await page.locator("#room-clear-panel").waitFor();
+    expect(await page.evaluate(() => document.activeElement?.id) === "btn-room-settings", "canceling clear returns to room settings");
+    await openClearRoom(page);
     await page.click("#btn-confirm-clear-room");
     await page.locator("#room-clear-panel").waitFor({ state: "hidden" });
     await page.waitForFunction(() => window.__BOTS_DEBUG__.getMessageCount() === 0);
@@ -5116,14 +5346,11 @@ async function checkBotsEfficiencySlice2(page, baseUrl) {
     expect(await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').isVisible(), "clearing #ch-main must preserve the room");
     expect((await page.evaluate(() => window.__TEST_STATE__.clearChannelCalls?.at(-1)))?.hand === "person", "bots_clear_channel must carry person hand");
 
-    // Clear conversation on custom room via #btn-room-modal-clear + background channel_cleared delta
+    // Clear a custom room, then receive a background channel_cleared delta.
     await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
     await page.locator("#transcript-items .bots-msg").first().waitFor();
-    await page.click("#btn-room-settings");
-    await page.locator("#room-modal").waitFor();
-    await page.click("#btn-room-modal-clear");
+    await openClearRoom(page);
     await page.locator("#room-modal").waitFor({ state: "hidden" });
-    await page.locator("#room-clear-panel").waitFor();
     await page.click("#btn-confirm-clear-room");
     await page.waitForFunction(() => window.__BOTS_DEBUG__.getMessageCount() === 0);
     expect(await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').isVisible(), "clearing custom room preserves room");
@@ -5145,8 +5372,7 @@ async function checkBotsEfficiencySlice2(page, baseUrl) {
 
     // Clearing a busy room shows clear-specific notice instead of room-delete wording
     await page.evaluate(() => { window.__TEST_STATE__.clearChannelError = "channel_busy"; });
-    await page.click("#btn-clear-room");
-    await page.locator("#room-clear-panel").waitFor();
+    await openClearRoom(page);
     await page.click("#btn-confirm-clear-room");
     await page.locator("#last-compile-info").filter({ hasText: "대화를 비울 수 있습니다" }).waitFor();
     const busyMsg = (await page.locator("#last-compile-info").textContent()).trim();
@@ -5648,7 +5874,7 @@ async function checkBotsV2Slice3(page, baseUrl) {
   await stageB2Case(page, baseUrl, "slice 3 conclusion 1-click memory save", async () => {
     const saveBtn = page.locator(".bots-btn-memory-save").first();
     await saveBtn.waitFor();
-    expect((await saveBtn.textContent()).trim() === "기억에 추가", "conclusion card must show 기억에 추가 button");
+    expect((await saveBtn.textContent()).trim() === "기획봇 기억에 추가", "conclusion card must name the memory owner");
     await saveBtn.click();
     await page.waitForFunction(() => (window.__TEST_STATE__.appendMemoryCalls?.length || 0) === 1);
     await page.waitForFunction(() => document.querySelector(".bots-btn-memory-save")?.dataset.saved === "true");
@@ -5658,7 +5884,7 @@ async function checkBotsV2Slice3(page, baseUrl) {
       `bots_append_memory args mismatch: ${JSON.stringify(call)}`,
     );
     expect(
-      (await page.locator(".bots-btn-memory-save").first().textContent()).trim() === "기억에 저장됨" &&
+      (await page.locator(".bots-btn-memory-save").first().textContent()).trim() === "기획봇 기억에 저장됨" &&
         (await page.locator(".bots-btn-memory-save").first().isDisabled()),
       "saved memory button must show 기억에 저장됨 and be disabled",
     );
@@ -5677,7 +5903,7 @@ async function checkBotsV2Slice3(page, baseUrl) {
     }));
     expect(titles.discuss.length > 0 && titles.clearRoom.length > 0 && titles.attach.length > 0, `Korean titles must be populated on boot: ${JSON.stringify(titles)}`);
 
-    // Hold Room B (ch-design) page load, trigger #btn-room-modal-clear, switch to Room C (ch-3f9a7c10), then release Room B.
+    // Start clearing Room B, hold its page load, switch to Room C, then release Room B.
     await page.evaluate(() => {
       window.__TEST_STATE__.channelPageGate ??= {};
       window.__TEST_STATE__.channelPageGate["ch-design"] = () => new Promise((resolve) => {
@@ -5686,7 +5912,7 @@ async function checkBotsV2Slice3(page, baseUrl) {
     });
     await page.locator('[data-channel-edit="ch-design"]').click();
     await page.locator("#room-modal").waitFor();
-    await page.locator("#btn-room-modal-clear").click();
+    await page.locator("#btn-clear-room").click();
     await page.locator('.bots-channel-btn[data-channel-id="ch-3f9a7c10"]').click();
     await page.evaluate(() => window.__TEST_STATE__.releaseDesignPage?.());
     await frames();
@@ -5694,8 +5920,7 @@ async function checkBotsV2Slice3(page, baseUrl) {
     expect(await page.evaluate(() => (window.__TEST_STATE__.clearChannelCalls || []).length) === 0, "Fix #1: zero bots_clear_channel calls may fire for Room C");
 
     // Opening clear confirm directly shows the pinned room name and closes if the person switches rooms.
-    await page.locator("#btn-clear-room").click();
-    await page.locator("#room-clear-panel").waitFor();
+    await openClearRoom(page);
     const clearTitle = (await page.locator("#room-clear-title").textContent()).trim();
     expect(clearTitle.includes("#기획 회의방"), `Fix #1: clear-room title must name target room: ${clearTitle}`);
     await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').click();
@@ -5880,8 +6105,7 @@ async function checkBots208Fixes(page, baseUrl) {
 
   // (a) Bug #4: Busy room Clear Room failure keeps #room-clear-panel open and renders error inline in #room-clear-error (role="alert")
   await stageB2Case(page, baseUrl, "bots-208 #4: clear room failure stays open with inline role=alert error", async () => {
-    await page.locator("#btn-clear-room").click();
-    await page.locator("#room-clear-panel").waitFor();
+    await openClearRoom(page);
     await page.evaluate(() => { window.__TEST_STATE__.clearChannelError = "channel_busy"; });
     await page.locator("#btn-confirm-clear-room").click();
     const inlineErr = page.locator("#room-clear-error");
@@ -5894,8 +6118,7 @@ async function checkBots208Fixes(page, baseUrl) {
     // Canceling closes panel and resets inline error for the next open
     await page.locator("#btn-cancel-clear-room").click();
     await page.locator("#room-clear-panel").waitFor({ state: "hidden" });
-    await page.locator("#btn-clear-room").click();
-    await page.locator("#room-clear-panel").waitFor();
+    await openClearRoom(page);
     expect(await inlineErr.isHidden() && (await inlineErr.textContent()) === "", "bots-208 #4: reopening #room-clear-panel must clear stale inline error");
   });
 
@@ -6163,13 +6386,13 @@ async function checkBotsV3Phase1(page, baseUrl) {
     await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').click();
     const mainSaveBtn = page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-memory-save');
     await mainSaveBtn.waitFor({ state: "visible" });
-    assert((await mainSaveBtn.textContent()).trim() === "기억에 추가", "ch-main seq 5 must start unsaved");
+    assert((await mainSaveBtn.textContent()).trim() === "기획봇 기억에 추가", "ch-main seq 5 must start unsaved");
     await mainSaveBtn.click();
     await page.waitForFunction(() => {
       const btn = document.querySelector('#transcript-items .bots-msg[data-seq="5"] .bots-btn-memory-save');
       return btn?.dataset.saved === "true" && btn.disabled === true;
     });
-    assert((await mainSaveBtn.textContent()).trim() === "기억에 저장됨", "ch-main seq 5 must transition to 기억에 저장됨");
+    assert((await mainSaveBtn.textContent()).trim() === "기획봇 기억에 저장됨", "ch-main seq 5 must transition to 기억에 저장됨");
     const lastMemCall = await page.evaluate(() => window.__TEST_STATE__.appendMemoryCalls.at(-1));
     assert(lastMemCall?.channel_id === "ch-main" && lastMemCall?.source_seq === 5, `bots_append_memory must pass channel_id: ${JSON.stringify(lastMemCall)}`);
 
@@ -6177,17 +6400,17 @@ async function checkBotsV3Phase1(page, baseUrl) {
     await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
     const designSaveBtn = page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-memory-save');
     await designSaveBtn.waitFor({ state: "visible" });
-    assert((await designSaveBtn.textContent()).trim() === "기억에 추가" && await designSaveBtn.isEnabled(), "ch-design seq 5 must NOT collide with ch-main seq 5");
+    assert((await designSaveBtn.textContent()).trim() === "디자이너 기억에 추가" && await designSaveBtn.isEnabled(), "ch-design seq 5 must NOT collide with ch-main seq 5");
 
     // Reload window -> ch-main seq 5 must STILL be saved while ch-design seq 5 remains unsaved
     await page.reload({ waitUntil: "networkidle" });
     await page.waitForFunction(() => window.__BOTS_DEBUG__, null, { timeout: slow(3000) });
     const reloadedMainBtn = page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-memory-save');
     await reloadedMainBtn.waitFor({ state: "visible" });
-    assert((await reloadedMainBtn.textContent()).trim() === "기억에 저장됨" && await reloadedMainBtn.isDisabled(), "#6D saved_memory_seqs must survive window reload");
+    assert((await reloadedMainBtn.textContent()).trim() === "기획봇 기억에 저장됨" && await reloadedMainBtn.isDisabled(), "#6D saved_memory_seqs must survive window reload");
     await page.locator('.bots-channel-btn[data-channel-id="ch-design"]').click();
     await designSaveBtn.waitFor({ state: "visible" });
-    assert((await designSaveBtn.textContent()).trim() === "기억에 추가", "after reload, ch-design seq 5 must still remain unsaved");
+    assert((await designSaveBtn.textContent()).trim() === "디자이너 기억에 추가", "after reload, ch-design seq 5 must still remain unsaved");
 
     // 3. Pillar #3: 1-click Fork -> #room-fork-badge -> source room stays intact
     await page.locator('.bots-channel-btn[data-channel-id="ch-main"]').click();
@@ -6471,7 +6694,7 @@ async function checkBotsV3Phase2(page, baseUrl) {
     // 1-click IDE handoff on seq 5 conclusion card (explicit resend allowed for ide_draft, guarded while in-flight)
     const handoffBtn = page.locator('#transcript-items .bots-msg[data-seq="5"] .bots-btn-ide-handoff');
     await handoffBtn.waitFor({ state: "visible" });
-    assert((await handoffBtn.textContent()).trim() === "IDE 작업으로 보내기", "IDE handoff button label mismatch");
+    assert((await handoffBtn.textContent()).trim() === "IDE에 초안 보내기", "the handoff requests a draft, not task execution");
     assert((await handoffBtn.getAttribute("type")) === "button", "IDE handoff button must have type=button");
     await handoffBtn.click();
     await page.waitForFunction(() => {
@@ -7935,6 +8158,313 @@ async function checkBots210Fixes(page, baseUrl) {
   }, "&v3-phase1");
 }
 
+async function checkBotDraftRecovery(page, baseUrl) {
+  const composer = page.locator("#composer-input");
+  const send = page.locator("#btn-send");
+  const design = page.locator('.bots-channel-btn[data-channel-id="ch-design"]');
+  const main = page.locator('.bots-channel-btn[data-channel-id="ch-main"]');
+  const rows = page.locator("#transcript-items .bots-msg");
+  const frames = () => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const question = page.locator('.bots-msg[data-seq="3"]');
+  const edit = question.locator(".bots-msg-edit-input");
+  await stageB2Case(page, baseUrl, "clearing history leaves the unsent draft alone", async () => {
+    await composer.fill("not part of the history");
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.pickedFiles = [{ path: "src/draft.txt", display_path: "draft.txt" }];
+    });
+    await page.click("#btn-attach-files");
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({ kind: "channel_cleared", channel_id: "ch-main" }));
+    await frames();
+    expect(!await rows.count() && await composer.inputValue() === "not part of the history"
+      && (await page.innerText("#composer-attachments")).includes("draft.txt"), "clearing messages is not an instruction to discard an unsent draft");
+  }, "&v3-phase1");
+  await stageB2Case(page, baseUrl, "an unrelated busy bot cannot queue a free recipient's question", async () => {
+    await page.evaluate(() => window.__TEST_STATE__.deltaListener({
+      kind: "turn_streaming", bot_id: "bot-research", channel_id: "ch-design", mood: "working",
+    }));
+    await frames();
+    await composer.fill("@bot-reviewer check");
+    expect(await send.getAttribute("data-mode") === "send", "the tagged bot is free despite the selected bot being busy elsewhere");
+    await composer.press("Enter");
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs?.bot_id === "bot-reviewer"), "send to the tagged bot without enqueuing");
+  }, "&v3-phase1");
+  await stageB2Case(page, baseUrl, "a failed room read leaves no actions from the previous room", async () => {
+    await page.evaluate(() => {
+      const s = window.__TEST_STATE__;
+      s.channelPageGate = { "ch-design": new Promise((_, fail) => { s.failRead = fail; }) };
+    });
+    await design.click();
+    await composer.fill("design draft");
+    expect(await rows.count() === 0 && await send.isDisabled(), "previous transcript and actions disappear before the new read finishes");
+    await page.evaluate(() => window.__TEST_STATE__.failRead("page failed"));
+    await frames();
+    await composer.press("Enter");
+    expect(!await page.evaluate(() => window.__TEST_STATE__.lastSendArgs) && !await rows.count(), "failed room never submits or offers an old reply");
+    await page.click("#btn-reload-transcript");
+    await rows.first().waitFor();
+    expect((await rows.first().innerText()).includes("ch-design") && await composer.inputValue() === "design draft" && await send.isEnabled(), "reloading reads only the destination and preserves typing");
+  }, "&v3-phase1");
+  await stageB2Case(page, baseUrl, "slow attachments belong to the question being composed", async () => {
+    await composer.fill("with files");
+    await page.evaluate(() => {
+      const s = window.__TEST_STATE__;
+      s.pickedFiles = [{ path: "src/first.txt", display_path: "first.txt" }];
+      s.pickFilesGate = new Promise((done) => { s.releasePick = done; });
+      s.dropFilesGate = new Promise((done) => { s.releaseDrop = done; });
+      s.dragDropListener({ payload: { paths: ["/Users/dev/acme/second.txt"] } });
+    });
+    await page.click("#btn-attach-files");
+    await composer.press("Enter");
+    await composer.press("Control+Shift+Enter");
+    expect(await send.isDisabled() && await page.locator("#btn-discuss").isDisabled() && !await page.evaluate(() => window.__TEST_STATE__.lastSendArgs), "keyboard and buttons must wait for all files");
+    await page.evaluate(() => window.__TEST_STATE__.releasePick());
+    await frames();
+    expect(await send.isDisabled(), "finishing one of two preparations does not unblock send");
+    await design.click();
+    expect(await send.isEnabled(), "another room can send");
+    await main.click();
+    await page.evaluate(() => window.__TEST_STATE__.releaseDrop());
+    await send.click();
+    const sent = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs);
+    expect(sent?.text === "with files" && sent.attachments?.length === 2 && sent.attachments.some((a) => a.path.endsWith("first.txt")), "both files must accompany their original question");
+    await composer.fill("@bot-reviewer no files");
+    await send.click();
+    expect(!await page.evaluate(() => window.__TEST_STATE__.lastSendArgs?.attachments), "no prepared file leaks to a later recipient");
+  }, "&v3-phase1");
+  await stageB2Case(page, baseUrl, "the newest usage request wins even when the total fell", async () => {
+    await page.press("#room-details > summary", "Enter");
+    await page.evaluate(() => {
+      const s = window.__TEST_STATE__;
+      const bridge = window.__BOTS_BRIDGE__;
+      const invoke = bridge.invoke;
+      s.usageReads = [];
+      bridge.invoke = (cmd, ...args) => cmd === "bots_channel_usage_rollup"
+        ? new Promise((done) => s.usageReads.push((n) => done({ channel_id: "ch-main", total_turns: 1, total_input_tokens: n })))
+        : invoke(cmd, ...args);
+    });
+    for (const seq of [6, 7]) {
+      await page.evaluate((seq) => window.__TEST_STATE__.deltaListener({
+        kind: "turn_completed", channel_id: "ch-main", bot_id: "bot-research",
+        message: { seq, channel_id: "ch-main", sender_id: "bot-research", kind: "bot", text: "response", created_at_ms: Date.now() },
+      }), seq);
+      await frames();
+    }
+    await page.evaluate(() => {
+      const reads = window.__TEST_STATE__.usageReads;
+      reads[1](117);
+      reads[0](338);
+    });
+    await frames();
+    expect((await page.innerText("#room-usage-rollup")).includes("117"), "old rollups cannot overwrite a newer one");
+  }, "&v3-phase1");
+  for (const mode of ["rewind", "fork"]) {
+    await stageB2Case(page, baseUrl, `edited ${mode}: keep verified files apart from an occupied composer`, async () => {
+      await composer.fill("unrelated draft");
+      await page.evaluate(() => {
+        const s = window.__TEST_STATE__;
+        s.pickedFiles = [{ path: "src/other.txt", display_path: "other.txt" }];
+        s.nextSendError = "runtime_budget";
+      });
+      await page.click("#btn-attach-files");
+      await question.locator(".bots-msg-edit-btn").click();
+      await edit.fill("amended");
+      expect((await question.innerText()).includes("original.txt"), "the original file stays visible during edit");
+      await question.locator(`.bots-msg-edit-${mode}-send`).click();
+      await page.waitForFunction(() => window.__TEST_STATE__.lastSendArgs?.text === "amended");
+      await frames();
+      const { call, sent } = await page.evaluate((mode) => {
+        const s = window.__TEST_STATE__;
+        return { call: (mode === "fork" ? s.forkCalls : s.rewindCalls).at(-1), sent: s.lastSendArgs };
+      }, mode);
+      expect(call.edit_attachments?.seq === 3 && call.edit_attachments.bot_id === sent.bot_id && sent.attachments?.length === 1
+        && sent.attachments[0].retry_fingerprint === "saved-range" && sent.attachments[0].line_start === 2, "check the original question before changing rooms and again at send");
+      if (mode === "rewind") {
+        expect(await composer.inputValue() === "unrelated draft" && (await page.innerText("#composer-attachments")).includes("other.txt"), "do not replace the open draft");
+        await page.click("#btn-undo-rewind");
+        await page.locator('.bots-msg[data-seq="5"]').waitFor();
+        expect(await rows.count() === 5, "a refusal before persistence keeps the real undo backup available");
+        await composer.fill("");
+        await page.click(".bots-attachment-remove");
+        await page.click(".bots-failed-edit-restore");
+      }
+      expect(await composer.inputValue() === "amended" && (await page.innerText("#composer-attachments")).includes("original.txt"), "failed edit restores the original file with the new text");
+      await send.click();
+      await page.locator("#btn-send:not([disabled])").waitFor();
+      expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.attachments?.[0].retry_fingerprint === "saved-range"), "recovered file must still use verification");
+      if (mode === "fork") {
+        await main.click();
+        expect(await composer.inputValue() === "unrelated draft" && (await page.innerText("#composer-attachments")).includes("other.txt"), "fork leaves draft and file in the source room");
+      }
+    }, "&v3-phase1&edit-files");
+  }
+  await stageB2Case(page, baseUrl, "a changed attachment needs a new selection before rewinding", async () => {
+    await page.evaluate(() => {
+      const s = window.__TEST_STATE__;
+      s.rewindGate = () => { throw "attachment_retry_reselect"; };
+      s.pickedFiles = [{ path: "src/replacement.txt", display_path: "replacement.txt" }];
+    });
+    await question.locator(".bots-msg-edit-btn").click();
+    await edit.fill("keep this edit");
+    await question.locator(".bots-msg-edit-rewind-send").click();
+    expect(await rows.count() === 5 && await edit.inputValue() === "keep this edit" && !await page.evaluate(() => window.__TEST_STATE__.lastSendArgs), "keep the discussion and edit on refusal");
+    await question.getByRole("button", { name: "파일 다시 첨부" }).click();
+    await question.locator(".bots-msg-edit-rewind-send").click();
+    await page.waitForFunction(() => window.__TEST_STATE__.lastSendArgs?.text === "keep this edit");
+    expect(await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.attachments?.[0].path === "src/replacement.txt"), "explicit reselection replaces the original file");
+  }, "&v3-phase1&edit-files");
+}
+
+async function checkBotOwnership(page, baseUrl) {
+  const pick = (id) => page.click(`.bots-item[data-bot-id="${id}"]`);
+  const save = page.locator("#btn-save-docs");
+  const role = page.locator("#doc-role-md");
+  const memory = page.locator("#doc-memory-md");
+  const reviewer = "bot-reviewer";
+  const research = "bot-research";
+  await stageB2Case(page, baseUrl, "documents: a failed or outstanding read cannot save the previous bot", async () => {
+    await page.click("#btn-toggle-inspector");
+    await role.fill("unfinished role");
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.readDocsGate = { "bot-reviewer": new Promise((done) => { state.resumeRead = done; }) };
+      state.readDocsError = { "bot-reviewer": "read failed" };
+    });
+    await pick(reviewer);
+    expect(await role.isDisabled() && await memory.isDisabled() && await save.isDisabled(), "lock documents before the read");
+    expect(!await role.inputValue() && !await memory.inputValue(), "never show the previous owner's text");
+    await page.evaluate(() => window.__TEST_STATE__.resumeRead());
+    await page.waitForFunction(() => document.querySelector("#inspector-feedback").textContent);
+    await save.dispatchEvent("click");
+    expect(await save.isDisabled() && !await page.evaluate(() => window.__TEST_STATE__.saveDocsCalls?.length), "a rejected read is not an empty document");
+    await page.evaluate(() => { window.__TEST_STATE__.readDocsError = null; });
+    await page.click("#btn-reload-docs");
+    await page.waitForFunction(() => document.querySelector("#doc-role-md").value.includes("Check security"));
+    expect(await save.isEnabled(), "retry enables editing the selected bot");
+    await pick(research);
+    await page.waitForFunction(() => !document.querySelector("#btn-save-docs").disabled);
+    expect(await role.inputValue() === "unfinished role", "a manual switch keeps the original bot's draft");
+  });
+  await stageB2Case(page, baseUrl, "documents: a save cannot repaint a different inspector", async () => {
+    await page.click("#btn-toggle-inspector");
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.saveDocsGate = new Promise((done) => { state.finishSave = done; });
+    });
+    await role.fill("pending save");
+    await save.click();
+    await pick(reviewer);
+    await page.waitForFunction(() => document.querySelector("#doc-role-md").value.includes("Check security"));
+    await page.evaluate(() => window.__TEST_STATE__.finishSave());
+    await page.waitForFunction(() => window.__TEST_STATE__.docs["bot-research"].role_md === "pending save");
+    expect((await role.inputValue()).includes("Check security"), "the other bot's save response must not supply this role");
+    await save.click();
+    const sent = await page.evaluate(() => window.__TEST_STATE__.saveDocsCalls.at(-1));
+    expect(sent.bot_id === reviewer && sent.role_md.includes("Check security"), "save uses the visible document owner");
+  });
+  await stageB2Case(page, baseUrl, "a pending bot edit owns its role even after another form opens", async () => {
+    await page.evaluate(() => {
+      const s = window.__TEST_STATE__;
+      s.docs["bot-reviewer"].role_md = s.docs["bot-research"].role_md;
+      s.updateGate = new Promise((done) => { s.finishUpdate = done; });
+    });
+    const edit = async (id, text) => {
+      await page.click(`[data-bot-edit="${id}"]`);
+      await page.fill("#form-role-md", text);
+    };
+    await edit(research, "First role");
+    await page.click("#btn-submit-bot");
+    await page.waitForFunction(() => window.__TEST_STATE__.counts.bots_update);
+    expect(await page.isDisabled("#btn-submit-bot"), "the person cannot submit a pending bot edit twice");
+    await page.keyboard.press("Escape");
+    await page.click("#btn-bot-discard-close");
+    await edit(reviewer, "Second role");
+    await page.evaluate(() => window.__TEST_STATE__.finishUpdate());
+    await page.waitForFunction(() => window.__TEST_STATE__.saveDocsCalls?.length);
+    const stored = await page.evaluate(() => window.__TEST_STATE__.docs["bot-research"].role_md);
+    expect(stored === "First role" && await page.isVisible("#bot-modal") && await page.inputValue("#form-role-md") === "Second role",
+      "the receipt must neither read nor close the next editor, even with identical original roles");
+  });
+  await stageB2Case(page, baseUrl, "a bot deletion cannot close another bot's editor", async () => {
+    await page.evaluate(() => {
+      const s = window.__TEST_STATE__;
+      s.deleteGate = new Promise((done) => { s.finishDelete = done; });
+      s.mainRoom = { id: "ch-main", member_bot_ids: ["bot-reviewer", "studio"] };
+    });
+    await page.click(`[data-bot-edit="${research}"]`);
+    await page.click("#btn-modal-delete-bot");
+    await page.click("#btn-modal-confirm-delete-bot");
+    expect(await page.isDisabled("#btn-modal-confirm-delete-bot"), "do not offer to delete the same bot twice");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await page.click(`[data-bot-edit="${reviewer}"]`);
+    await page.fill("#form-role-md", "New role");
+    await page.evaluate(() => window.__TEST_STATE__.finishDelete());
+    await page.locator(`[data-bot-edit="${research}"]`).waitFor({ state: "detached" });
+    expect(await page.isVisible("#bot-modal") && await page.inputValue("#form-role-md") === "New role"
+      && await page.locator("#room-members .bots-room-chip").count() === 2, "update the deleted bot's room, not the next editor");
+  });
+  await stageB2Case(page, baseUrl, "documents: the version seen is the only version a save may replace", async () => {
+    await page.click("#btn-toggle-inspector");
+    await page.fill("#memory-threads", "draft");
+    await page.evaluate(() => {
+      window.__TEST_STATE__.docs["bot-research"].memory_md += "- elsewhere\n";
+    });
+    await save.click();
+    const stored = () => page.evaluate(() => window.__TEST_STATE__.docs["bot-research"].memory_md);
+    await page.locator("#memory-conflict").waitFor();
+    expect((await stored()).includes("elsewhere") && (await memory.inputValue()).includes("draft"), "the disk edit and the draft both survive");
+    await save.click();
+    expect((await stored()).includes("elsewhere") && (await page.innerText("#memory-conflict")).includes("elsewhere"), "show the other version before a deliberate replacement");
+    await page.fill("#memory-threads", "draft\nelsewhere");
+    await save.click();
+    expect((await stored()).endsWith("- draft\n- elsewhere\n"), "save the person's resolution");
+  });
+  await stageB2Case(page, baseUrl, "documents: sending elsewhere keeps the draft and a conclusion cannot overwrite it", async () => {
+    await page.click("#btn-toggle-inspector");
+    await role.fill("unsaved role");
+    await page.fill("#memory-facts", "unsaved decision");
+    expect((await memory.inputValue()).startsWith("## Confirmed Facts\n- unsaved decision\n"), "plain text belongs under the selected heading");
+    await page.fill("#composer-input", "@디자이너 확인");
+    await page.click("#btn-send");
+    await page.waitForFunction(() => window.__TEST_STATE__.lastSendArgs?.bot_id === "bot-reviewer");
+    await pick(research);
+    expect(await role.inputValue() === "unsaved role" && (await memory.inputValue()).includes("unsaved decision"), "mention preserves both unsaved fields");
+    const append = page.locator(".bots-btn-memory-save").first();
+    await append.click();
+    expect(!await page.evaluate(() => window.__TEST_STATE__.appendMemoryCalls?.length), "the saved marker cannot outrun a conflicting memory edit");
+    expect(await append.isEnabled(), "the proposal remains available after a conflict");
+    await save.click();
+    await append.click();
+    await page.waitForFunction(() => document.querySelector(".bots-btn-memory-save")?.dataset.saved === "true");
+    expect((await memory.inputValue()).includes("품질 기준") && (await memory.inputValue()).includes("unsaved decision"), "both changes survive in order");
+  }, "&discussion");
+  for (const members of [[], ["bot-first", "bot-second"]]) {
+    await stageB2Case(page, baseUrl, `new bot: use returned room with ${members.length} members`, async () => {
+      for (const name of ["First", "Second"]) {
+        await page.click("#btn-new-bot");
+        await page.fill("#form-bot-name", name);
+        await page.fill("#form-bot-summary", "Review");
+        await page.evaluate((ids) => {
+          window.__TEST_STATE__.mainRoom = { id: "ch-main", member_bot_ids: ids };
+        }, name === "Second" ? members : []);
+        await page.click("#btn-submit-bot");
+        await page.locator("#bot-modal").waitFor({ state: "hidden" });
+      }
+      expect(await page.locator("#room-members .bots-room-chip").count() === members.length, "member count follows the returned roster, not the registry");
+      await page.click("#btn-room-settings");
+      await page.fill("#room-modal-topic", "Review");
+      await page.click("#btn-room-modal-save");
+      await page.locator("#room-modal").waitFor({ state: "hidden" });
+      expect(await page.evaluate(() => window.__TEST_STATE__.metaCalls.at(-1).member_bot_ids === null), "a topic edit makes no membership choice");
+      await page.fill("#composer-input", "Review this");
+      await page.click("#btn-send");
+      const target = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs?.bot_id);
+      expect(target === (members[0] || "bot-second"), `unexpected first recipient after creation: ${target}`);
+    }, "&empty");
+  }
+}
+
 async function main() {
   if (!process.env.BOTS_SHOTS_ONLY) await checkBotsCatalogs();
   await mkdir(SCREENSHOT_DIR, { recursive: true });
@@ -7970,6 +8500,7 @@ async function main() {
   page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
 
   await page.addInitScript(() => {
+    const query = new URLSearchParams(window.location.search);
     window.__ALLOW_SYNTHETIC_TESTS__ = true;
     const state = {
       counts: {},
@@ -8074,6 +8605,10 @@ async function main() {
             status: "pending",
           },
         ],
+        max_room_members: query.has("small-roster") ? 2 : 6,
+        min_routine_interval_ms: 900000,
+        max_active_routines: 20,
+        routines_revision: 0,
         routines: [
           {
             spec: {
@@ -8092,6 +8627,8 @@ async function main() {
         ],
         runtime_budget: { active_processes: 0, max_processes: 3, idle_processes: 0, active_turns: 0 },
         max_composer_attachments: 3,
+        memory_headings: ["## Confirmed Facts", "## Active Decisions", "## Open Threads"],
+        max_memory_bytes: 8192,
         max_backup_accounts: 3,
       },
       holdSendForBot: null,
@@ -8100,7 +8637,6 @@ async function main() {
       settings: { theme: "dark", locale: "ko", system_locale: "ko" },
     };
 
-    const query = new URLSearchParams(window.location.search);
     const stageB2 = query.has("stage-b2");
     if (stageB2) {
       const [research, designer] = state.bootstrap.registry.bots;
@@ -8251,7 +8787,7 @@ async function main() {
         },
         say(8, "bot-writer", "bot", "공개 안내 글을 올렸어요. 날짜만 정해지면 바로 쓸 수 있어요.", at + 350_000, 7),
       ];
-      state.bootstrap.approvals = [{ id: "appr-delegation", bot_id: "studio", channel_id: "ch-main", tool: "browser", summary: "예제 로그인 화면을 열어도 되는지 확인이 필요합니다.", created_at_ms: at + 400_000, status: "pending" }];
+      state.bootstrap.approvals = [{ id: "appr-delegation", bot_id: "studio", channel_id: "ch-main", trigger_seq: 7, tool: "browser", summary: "예제 로그인 화면을 열어도 되는지 확인이 필요합니다.", created_at_ms: at + 400_000, status: "pending" }];
       if (query.has("past")) {
         state.bootstrap.recent_page.messages = state.bootstrap.recent_page.messages.slice(0, 5);
         state.bootstrap.approvals = [];
@@ -8347,6 +8883,11 @@ async function main() {
         },
       ];
       const persistedChannels = JSON.parse(sessionStorage.getItem("bots_v3_channel_messages") || "null");
+      if (query.has("edit-files")) {
+        state.bootstrap.recent_page.messages[2].attachments = [{
+          display_path: "src/original.txt", byte_len: 12, truncated: false, line_start: 2, line_end: 3, retry_fingerprint: "saved-range",
+        }];
+      }
       if (persistedChannels?.["ch-main"]) {
         state.bootstrap.recent_page.messages = persistedChannels["ch-main"];
       }
@@ -8446,6 +8987,10 @@ async function main() {
       state.bootstrap.turn_channels = { "bot-reviewer": "ch-design" };
     }
     window.__TEST_STATE__ = state;
+    const savedSchedule = () => ({
+      routines_revision: ++state.bootstrap.routines_revision,
+      routines: structuredClone(state.bootstrap.routines),
+    });
     const reservedBotIds = () => [...new Set([
       ...state.bootstrap.registry.bots.map((bot) => bot.id),
       ...state.bootstrap.routines.map((routine) => routine.spec.bot_id),
@@ -8469,6 +9014,12 @@ async function main() {
         extra_round_max_turns: null,
         delegation_max_turns: null,
       };
+    };
+    const selectedMembers = (ids) => {
+      if (ids.length > state.bootstrap.max_room_members || new Set(ids).size !== ids.length) {
+        throw "invalid room members: a bot is listed twice or there are too many";
+      }
+      return ids.filter((id) => state.bootstrap.registry.bots.some((bot) => bot.id === id));
     };
     const makeChannelInfo = (info) => ({
       display_name: null,
@@ -8529,7 +9080,7 @@ async function main() {
           case "bots_read_docs":
             if (state.readDocsGate?.[args.bot_id]) await state.readDocsGate[args.bot_id];
             if (state.readDocsError?.[args.bot_id]) throw state.readDocsError[args.bot_id];
-            return state.docs[args.bot_id] || {
+            return structuredClone(state.docs[args.bot_id]) || {
               bot_id: args.bot_id,
               role_md: `# ${args.bot_id}\nRole anchor`,
               memory_md: "## Confirmed Facts\n\n## Active Decisions\n\n## Open Threads\n",
@@ -8539,11 +9090,14 @@ async function main() {
             };
           case "bots_save_docs": {
             (state.saveDocsCalls ??= []).push({ ...args });
+            if (state.saveDocsGate) await state.saveDocsGate;
             const existing = state.docs[args.bot_id] || {
               bot_id: args.bot_id,
               role_md: `# ${args.bot_id}\nRole anchor`,
               memory_md: "## Confirmed Facts\n\n## Active Decisions\n\n## Open Threads\n",
             };
+            if (args.expected_role_md !== existing.role_md
+              || (args.memory_md != null && args.expected_memory_md !== existing.memory_md)) throw "docs_changed";
             const memory_md = args.memory_md == null ? existing.memory_md : args.memory_md;
             const payload = {
               bot_id: args.bot_id,
@@ -8609,9 +9163,11 @@ async function main() {
               memory_bytes: 55,
               cursor: { last_role_hash: null, last_memory_hash: null, compaction_epoch: 0 },
             };
-            return created;
+            if (state.mainRoom) state.bootstrap.channel_infos = [state.mainRoom];
+            return { ...created, main_room: structuredClone(state.mainRoom) };
           }
           case "bots_update": {
+            if (state.updateGate) await state.updateGate;
             const registered = state.bootstrap.registry.bots.find((bot) => bot.id === args.draft.id);
             if (hand !== "person") throw "human_hand_required";
             // A bot that keeps a key may only be pointed at an address a key may go to.
@@ -8834,7 +9390,8 @@ async function main() {
               text: args.text,
               ...(Array.isArray(args.attachments) && args.attachments.length ? {
                 attachments: args.attachments.map((att) => ({
-                  display_path: att.path.split("/").slice(-2).join("/"),
+                  display_path: att.display_path ?? att.path.split("/").slice(-2).join("/"),
+                  retry_fingerprint: att.retry_fingerprint,
                   line_start: att.line_start ?? null,
                   line_end: att.line_end ?? null,
                   stored_rel_path: att.stored_rel_path ?? null,
@@ -8922,10 +9479,12 @@ async function main() {
             state.emitQueueUpdate(args.bot_id);
             return true;
           case "bots_delete":
+            if (state.deleteGate) await state.deleteGate;
             state.bootstrap.registry.bots = state.bootstrap.registry.bots.filter((bot) => bot.id !== args.bot_id);
-            return null;
+            return structuredClone(state.mainRoom);
           case "bots_create_room": {
             (state.createRoomCalls ??= []).push({ ...args, hand });
+            if (state.roomGate) await state.roomGate;
             if (hand !== "person") throw "human_hand_required";
             if (!args.name || !args.name.trim() || /[\u0000-\u001f\u007f]/.test(args.name) || args.name.trim().length > 40) {
               throw "invalid channel name: it holds a control character";
@@ -8935,11 +9494,7 @@ async function main() {
             }
             const name = args.name.trim().replace(/\s+/g, " ");
             const topic = (args.topic || "").trim().replace(/\s+/g, " ") || null;
-            const known = state.bootstrap.registry.bots.map((bot) => bot.id);
-            const members = (args.member_bot_ids || []).filter((id) => known.includes(id));
-            if (members.length > 6 || new Set(members).size !== members.length) {
-              throw "invalid room members: a bot is listed twice or there are too many";
-            }
+            const members = selectedMembers(args.member_bot_ids || []);
             const names = (state.roomNames ??= new Map());
             const infos = (state.bootstrap.channel_infos ??= []);
             const channels = (state.bootstrap.channels ??= ["ch-main"]);
@@ -9026,14 +9581,13 @@ async function main() {
           // What a room carries: its name when one is given, its topic and the bots that talk in it, the chair first.
           case "bots_update_channel_meta": {
             (state.metaCalls ??= []).push({ ...args, hand });
+            if (state.roomGate) await state.roomGate;
             if (/[\u0000-\u001f\u007f]/.test(args.topic) || args.topic.length > 120) throw "invalid room topic: it must be one line of at most 120 characters";
-            const known = state.bootstrap.registry.bots.map((bot) => bot.id);
             // A member that was deleted drops out of the room; the rest is kept in its order.
-            const ids = args.member_bot_ids.filter((id) => known.includes(id));
-            if (ids.length > 6 || new Set(ids).size !== ids.length) throw "invalid room members: a bot is listed twice or there are too many";
             const rooms = (state.bootstrap.channel_infos ??= []);
             let room = rooms.find((kept) => kept.id === args.channel_id);
             if (!room) rooms.push((room = { id: args.channel_id, display_name: null, topic: null, member_bot_ids: [] }));
+            const ids = args.member_bot_ids == null ? room.member_bot_ids ?? [] : selectedMembers(args.member_bot_ids);
             if (args.display_name) room.display_name = args.display_name.trim().replace(/\s+/g, " ");
             room.topic = args.topic.trim().replace(/\s+/g, " ") || null;
             room.member_bot_ids = ids;
@@ -9154,6 +9708,12 @@ async function main() {
             return true;
           }
           case "bots_routine_save": {
+            if (state.routineGate) await state.routineGate;
+            if (state.nextRoutineError) {
+              const err = state.nextRoutineError;
+              state.nextRoutineError = null;
+              throw err;
+            }
             const rec = {
               spec: args.spec,
               next_run_ms: Date.now() + args.spec.interval_ms,
@@ -9162,7 +9722,7 @@ async function main() {
               paused_for_fatigue: false,
             };
             state.bootstrap.routines.push(rec);
-            return structuredClone(state.bootstrap.routines);
+            return savedSchedule();
           }
           case "bots_routine_toggle": {
             state.bootstrap.routines = state.bootstrap.routines.map((r) =>
@@ -9170,7 +9730,7 @@ async function main() {
                 ? { ...r, spec: { ...r.spec, enabled: args.enabled } }
                 : r,
             );
-            return structuredClone(state.bootstrap.routines);
+            return savedSchedule();
           }
           case "bots_routine_resume": {
             state.bootstrap.routines = state.bootstrap.routines.map((r) =>
@@ -9178,13 +9738,13 @@ async function main() {
                 ? { ...r, paused_for_fatigue: false, consecutive_failures: 0 }
                 : r,
             );
-            return structuredClone(state.bootstrap.routines);
+            return savedSchedule();
           }
           case "bots_routine_delete": {
             state.bootstrap.routines = state.bootstrap.routines.filter(
               (r) => r.spec.id !== args.routine_id,
             );
-            return structuredClone(state.bootstrap.routines);
+            return savedSchedule();
           }
           case "choose_project": {
             state.chooseProjectStarts = state.chooseProjectStarts || [];
@@ -9324,9 +9884,7 @@ async function main() {
             state.deltaListener?.({
               kind: "channel_rewound",
               channel_id: ch,
-              up_to_seq: upToSeq,
-              removed_count: removedCount,
-              has_undo_backup: true,
+              source_seq: upToSeq,
             });
             return {
               channel_id: ch,
@@ -9347,7 +9905,6 @@ async function main() {
             state.deltaListener?.({
               kind: "channel_rewound",
               channel_id: ch,
-              has_undo_backup: false,
             });
             return backup.length;
           }
@@ -11013,6 +11570,8 @@ async function main() {
   await checkBotsV3Phase1(page, baseUrl);
   await checkBotsV3Phase2(page, baseUrl);
   await checkBots210Fixes(page, baseUrl);
+  await checkBotOwnership(page, baseUrl);
+  await checkBotDraftRecovery(page, baseUrl);
   await checkRoomReturns(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
