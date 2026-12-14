@@ -1743,24 +1743,20 @@ pub(crate) fn read_channel_messages_since_seq(
     Ok((chronological, 0))
 }
 
-/// Scans recent channel pages (up to 500 messages) to locate a specific message by `seq`.
+/// Scans channel pages backwards to locate a specific message by `seq`.
 pub(crate) fn find_channel_message_by_seq(
     config_root: &Path,
     channel_id: &str,
     target_seq: u64,
 ) -> Result<Option<ChannelMessage>, String> {
     const PAGE_SIZE: usize = 100;
-    const MAX_SCAN: usize = 500;
     let mut cursor: Option<u64> = None;
-    let mut scanned = 0_usize;
 
-    while scanned < MAX_SCAN {
-        let take = PAGE_SIZE.min(MAX_SCAN - scanned);
-        let page = read_channel_page(config_root, channel_id, cursor, take)?;
+    loop {
+        let page = read_channel_page(config_root, channel_id, cursor, PAGE_SIZE)?;
         if page.messages.is_empty() {
             break;
         }
-        scanned = scanned.saturating_add(page.messages.len());
         if let Some(found) = page
             .messages
             .into_iter()
@@ -3229,5 +3225,33 @@ mod tests {
             leaked_dirs.is_empty(),
             "failed fork left partial attachment dir(s): {leaked_dirs:?}"
         );
+    }
+
+    #[test]
+    fn find_channel_message_by_seq_finds_messages_older_than_500() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for seq in 1..=550_u64 {
+            append_channel_message(
+                dir.path(),
+                &ChannelMessage {
+                    seq,
+                    channel_id: MAIN_CHANNEL.into(),
+                    sender_id: "person".into(),
+                    kind: ChannelMessageKind::Human,
+                    text: format!("msg {seq}"),
+                    reply_to_seq: None,
+                    created_at_ms: 1_700_000_000_000 + seq as i64,
+                    metrics: None,
+                    attachments: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let oldest = find_channel_message_by_seq(dir.path(), MAIN_CHANNEL, 1)
+            .expect("scan channel")
+            .expect("seq 1 must be found past 500 messages");
+        assert_eq!(oldest.seq, 1);
+        assert_eq!(oldest.text, "msg 1");
     }
 }
