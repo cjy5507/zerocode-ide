@@ -1,8 +1,18 @@
-The two marks in this folder are drawn by LobeHub's icon set, lobe-icons
+Three marks in this folder are drawn from LobeHub's icon set, lobe-icons
 (https://github.com/lobehub/lobe-icons, npm @lobehub/icons-static-svg 1.102.0):
-claude.svg from claude-color.svg, codex.svg from codex.svg with the three-stop
-band of codex-color.svg. The marks themselves are trademarks of Anthropic
-(Claude) and OpenAI (Codex); they name those agents and nothing else.
+- claude.svg from packages/static-svg/icons/claude-color.svg (Anthropic)
+- codex.svg from packages/static-svg/icons/codex.svg with the three-stop band
+  of codex-color.svg (OpenAI)
+- antigravity.svg from packages/static-svg/icons/antigravity-color.svg
+  (Google / Antigravity), simplified by removing its eleven feGaussianBlur
+  filter passes and replacing them with pure SVG radial gradients over the
+  upstream hues (#3186FF, #00B95C, #FBBC04, #FC413D).
+
+The marks themselves are trademarks of Anthropic (Claude), OpenAI (Codex),
+and Google (Antigravity); they name those agents and nothing else.
+
+Note: zo.svg in this folder is original first-party ZeroCode artwork and is
+not derived from lobe-icons.
 
 MIT License
 

@@ -9,13 +9,15 @@
 //! with a favicon and the only version guaranteed to be the vendor's current
 //! one.
 //!
-//! Two marks are the exception, by the person's choice on 2026-11-05: Claude's
-//! and Codex's travel with the window under `ui/marks/` (LobeHub's MIT
-//! drawings, licence beside them). Their sites' favicons are not the agents'
-//! own marks — claude.ai answers with the old tile and every OpenAI host with
-//! the company knot, never Codex's cloud — so no fetch here could show them.
-//! The page draws those two itself (`CARRIED_AGENT_MARKS`) and never asks this
-//! module for them.
+//! Carried marks are the exception, by the person's choice (Claude and Codex
+//! on 2026-11-05; Antigravity and ZO on 2026-12-14): Claude, Codex, and
+//! Antigravity travel with the window under `ui/marks/` (LobeHub's MIT
+//! drawings, licence beside them), along with ZeroCode's own `zo.svg`. Their
+//! sites' favicons are not the agents' own crisp marks — claude.ai answers
+//! with the old tile, every OpenAI host with the company knot rather than
+//! Codex's cloud, Antigravity's remote favicon blurs at 14-16px, and ZO has
+//! no external site — so the page draws those four itself
+//! (`CARRIED_AGENT_MARKS`) and never asks this module for them.
 //!
 //! The window used to fetch it directly and that is why every agent wore a
 //! letter tile: `https://www.google.com/s2/favicons?domain=…` answers **301 to
@@ -85,10 +87,16 @@ fn cache_file(cache_root: &Path, domain: &str) -> PathBuf {
 }
 
 /// The bytes as a `data:` URL, which is what the CSP already admits for the
-/// image viewer.
+/// image viewer. Encodes directly into one pre-sized buffer to avoid a second
+/// heap allocation for large icons.
 fn as_data_uri(bytes: &[u8], mime: &str) -> String {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    format!("data:{mime};base64,{encoded}")
+    let encoded_len = bytes.len().div_ceil(3).saturating_mul(4);
+    let mut uri = String::with_capacity(5 + mime.len() + 8 + encoded_len);
+    uri.push_str("data:");
+    uri.push_str(mime);
+    uri.push_str(";base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut uri);
+    uri
 }
 
 /// An ICO directory header: reserved 0, then type 1 (type 2 is a cursor).
@@ -211,7 +219,13 @@ impl IconCache {
         let domain = tidy_domain(domain)?;
         let slot = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(inner.entries.entry(domain.clone()).or_default())
+            if let Some(existing) = inner.entries.get(&domain) {
+                Arc::clone(existing)
+            } else {
+                let fresh = Arc::new(OnceLock::new());
+                inner.entries.insert(domain.clone(), Arc::clone(&fresh));
+                fresh
+            }
         };
         // Wait only for this domain, never with the table locked. Evict only
         // finished loads; another window asking mid-fetch must join this one.

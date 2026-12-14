@@ -7228,9 +7228,10 @@ await test("provider marks share requests, keep offline initials, and leave unch
       await title.scrollIntoViewIfNeeded();
       await title.locator("img").evaluate(image => image.decode());
       const src = await title.locator("img").getAttribute("src");
-      assertEqual(src, i >= 2 ? png : `marks/${provider.toLowerCase()}.svg`, `${provider} got the wrong mark`);
+      assertEqual(src, `marks/${provider.toLowerCase()}.svg`, `${provider} got the wrong mark`);
       assertEqual(await title.locator(".agent-ico").getAttribute("aria-hidden"), "true", "decorative mark repeats the heading");
     }
+    assertEqual(iconCalls("antigravity.google"), 0, "carried Antigravity mark must not call backend agent_icon");
     await list.first().scrollIntoViewIfNeeded();
     for (const i of [0, 1]) await list.nth(i).locator("img").evaluate(image => image.decode());
     assertEqual(iconCalls("shared.test"), 1, "two rows asked for the same icon twice");
