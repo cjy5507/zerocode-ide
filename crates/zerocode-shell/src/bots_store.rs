@@ -1122,21 +1122,28 @@ pub(crate) fn fork_channel(
     if !attachment_files_to_copy.is_empty() {
         let dst_dir = crate::bots_attachments::channel_attachments_dir(config_root, &new_id)?;
         ensure_dir(&dst_dir)?;
-        for rel in &attachment_files_to_copy {
-            let src_file = match crate::bots_attachments::resolve_channel_attachment_path(
-                config_root,
-                source_channel_id,
-                rel,
-            ) {
-                Ok(path) => path,
-                Err(err) if err == "attachment_not_found" && edited_seq.is_none() => continue,
-                Err(err) => return Err(err),
-            };
-            let dst_file = dst_dir.join(rel);
-            if src_file.is_file() {
-                fs::copy(&src_file, &dst_file)
-                    .map_err(|err| format!("failed copying forked attachment: {err}"))?;
+        let copy_result: Result<(), String> = (|| {
+            for rel in &attachment_files_to_copy {
+                let src_file = match crate::bots_attachments::resolve_channel_attachment_path(
+                    config_root,
+                    source_channel_id,
+                    rel,
+                ) {
+                    Ok(path) => path,
+                    Err(err) if err == "attachment_not_found" && edited_seq.is_none() => continue,
+                    Err(err) => return Err(err),
+                };
+                let dst_file = dst_dir.join(rel);
+                if src_file.is_file() {
+                    fs::copy(&src_file, &dst_file)
+                        .map_err(|err| format!("failed copying forked attachment: {err}"))?;
+                }
             }
+            Ok(())
+        })();
+        if let Err(err) = copy_result {
+            let _ = fs::remove_dir_all(&dst_dir);
+            return Err(err);
         }
     }
 
@@ -3137,5 +3144,90 @@ mod tests {
         assert_eq!(ids, vec![MAIN_CHANNEL, alpha.id.as_str()]);
         assert!(infos[0].member_bot_ids.is_empty());
         assert!(infos[1].member_bot_ids.is_empty());
+    }
+
+    #[test]
+    fn fork_channel_cleans_up_attachment_dir_when_copy_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = create_room(
+            dir.path(),
+            TurnHand::Person,
+            "Source Fail",
+            "",
+            &[],
+            &[],
+            1_700_000_000_000,
+        )
+        .expect("create source room");
+        let src_attach =
+            crate::bots_attachments::channel_attachments_dir(dir.path(), &source.id).unwrap();
+        fs::create_dir_all(&src_attach).unwrap();
+        fs::write(src_attach.join("present.png"), b"png-bytes").unwrap();
+        append_channel_message(
+            dir.path(),
+            &ChannelMessage {
+                seq: 1,
+                channel_id: source.id.clone(),
+                sender_id: "person".into(),
+                kind: ChannelMessageKind::Human,
+                text: "two images".into(),
+                reply_to_seq: None,
+                created_at_ms: 1_700_000_000_100,
+                metrics: None,
+                attachments: Some(vec![
+                    zerocode_core::bots::BotMessageAttachmentMeta {
+                        display_path: "present.png".into(),
+                        line_start: None,
+                        line_end: None,
+                        byte_len: 9,
+                        truncated: false,
+                        stored_rel_path: Some("present.png".into()),
+                        mime_type: Some("image/png".into()),
+                        is_image: true,
+                        width: Some(10),
+                        height: Some(10),
+                        retry_fingerprint: None,
+                    },
+                    zerocode_core::bots::BotMessageAttachmentMeta {
+                        display_path: "missing.png".into(),
+                        line_start: None,
+                        line_end: None,
+                        byte_len: 9,
+                        truncated: false,
+                        stored_rel_path: Some("missing.png".into()),
+                        mime_type: Some("image/png".into()),
+                        is_image: true,
+                        width: Some(10),
+                        height: Some(10),
+                        retry_fingerprint: None,
+                    },
+                ]),
+            },
+        )
+        .unwrap();
+
+        let err = fork_channel(
+            dir.path(),
+            TurnHand::Person,
+            &source.id,
+            0,
+            Some("Half Fork"),
+            Some(1),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err, "attachment_not_found");
+
+        let attachments_root = bots_root(dir.path()).join("attachments");
+        let leaked_dirs: Vec<_> = fs::read_dir(&attachments_root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir() && path != &src_attach)
+            .collect();
+        assert!(
+            leaked_dirs.is_empty(),
+            "failed fork left partial attachment dir(s): {leaked_dirs:?}"
+        );
     }
 }
