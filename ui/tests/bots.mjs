@@ -7976,7 +7976,6 @@ async function main() {
       createdPayloads: [],
       autogenRequests: [],
       personHeadersSeen: [],
-      relayCount: 0,
       docs: {
         "bot-research": {
           bot_id: "bot-research",
@@ -8724,7 +8723,6 @@ async function main() {
               }
             };
             if (holdSend && !relayToReviewer) await waitForRelease();
-            state.relayCount = 0;
             const seqBase = (state.nextSeqCounter = Math.max(Date.now(), (state.nextSeqCounter ?? 0) + 10));
             const now = seqBase;
             const botMsg = {
@@ -9091,41 +9089,6 @@ async function main() {
                   ]
                 : [];
             return { messages, next_before_offset: null, has_more: false };
-          }
-          case "bots_peer_reply": {
-            state.lastPeerArgs = args;
-            if (state.peerReplyGate) await state.peerReplyGate;
-            // A relay turn that is still being written until the person's Stop ends it (`turn_cancelled`).
-            if (state.holdPeerReply) {
-              state.holdPeerReply = false;
-              try {
-                await new Promise((resolve, reject) => { state.pendingPeer = { resolve, reject }; });
-              } finally {
-                state.pendingPeer = null;
-              }
-            }
-            if (state.peerReplyFailure) throw state.peerReplyFailure;
-            if (state.peerDeny) return { allowed: false, reply_index: null, is_winding_down: false, message: null, deny_reason: state.peerDeny };
-            if (state.relayCount >= 2) {
-              return { allowed: false, reply_index: null, is_winding_down: false, message: null, deny_reason: "BudgetExhausted" };
-            }
-            state.relayCount += 1;
-            const now = Date.now() + state.relayCount;
-            return {
-              allowed: true,
-              reply_index: state.relayCount,
-              is_winding_down: state.relayCount === 2,
-              message: {
-                seq: now,
-                channel_id: args.channel_id,
-                sender_id: args.speaker_bot_id,
-                kind: "peer_relay",
-                text: args.text || `@${args.speaker_bot_id} reviewed the shared session context concisely.`,
-                reply_to_seq: null,
-                created_at_ms: now,
-              },
-              deny_reason: null,
-            };
           }
           case "bots_take_control":
             return args.active ? "waiting" : "idle";

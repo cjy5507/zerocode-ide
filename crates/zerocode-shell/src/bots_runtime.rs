@@ -333,7 +333,8 @@ pub(crate) struct PendingRelayHop {
 /// How a turn of a room's chain asks the guard for its slot.
 #[derive(Clone, Copy)]
 enum Slot {
-    /// The person's manual relay (`bots_peer_reply`): no window, so no generation to hold.
+    /// A manual relay turn, asked by the unit tests alone: no window, so no generation to hold.
+    #[cfg_attr(not(test), expect(dead_code, reason = "built only by the unit tests"))]
     Manual,
     /// A turn of the window opened at `generation`. `closing` is the chair's conclusion or result — the one turn
     /// that may follow a turn of its own, since it closes what the chair spoke in. `unbounded_source` is a
@@ -925,15 +926,6 @@ impl BotsRuntime {
         self.warm_reaper_running.store(false, Ordering::Release);
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests"))]
-    pub(crate) fn begin_discussion(&self, channel_id: &str) -> TurnCancel {
-        let cancel = TurnCancel::default();
-        self.lock_state()
-            .active_discussions
-            .insert(channel_id.to_string(), cancel.clone());
-        cancel
-    }
-
     pub(crate) fn begin_discussion_if_generation(
         &self,
         channel_id: &str,
@@ -1175,13 +1167,6 @@ impl BotsRuntime {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests"))]
-    pub(crate) fn has_active_discussion(&self, channel_id: &str) -> bool {
-        self.lock_state()
-            .active_discussions
-            .contains_key(channel_id)
-    }
-
     pub(crate) fn start_parallel_discussion_guard(
         &self,
         channel_id: &str,
@@ -1402,30 +1387,6 @@ impl BotsRuntime {
                 DEFAULT_CHAIN_BUDGET_MS,
                 MAX_PEER_REPLIES,
                 ChainClock::WholeChain,
-            )
-        })
-    }
-
-    /// Starts the room's discussion once the chair's first turn has ended: every
-    /// other member, then the chair's conclusion, is `members` replies after it
-    /// (`members - 1` and the conclusion), each on a clock of its own.
-    #[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests"))]
-    pub(crate) fn start_discussion_after_turn(
-        &self,
-        channel_id: &str,
-        generation: u64,
-        now_ms: i64,
-        hops: VecDeque<PendingRelayHop>,
-        members: usize,
-    ) -> Option<RelayWindow> {
-        self.start_window(channel_id, generation, hops, |relay| {
-            relay.start_chain(
-                now_ms,
-                DEFAULT_CHAIN_BUDGET_MS,
-                discussion_turns(members).saturating_sub(1),
-                ChainClock::PerTurn {
-                    turn_ms: DEFAULT_CHAIN_BUDGET_MS,
-                },
             )
         })
     }
@@ -1867,17 +1828,6 @@ impl BotsRuntime {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "exercised by unit tests"))]
-    pub(crate) fn has_active_delegation(&self, channel_id: &str) -> bool {
-        let state = self.lock_state();
-        state.running_relays.get(channel_id).is_some_and(|open| {
-            state
-                .relays
-                .get(channel_id)
-                .is_some_and(|relay| relay.generation == *open && relay.delegation_cap > 0)
-        })
-    }
-
     /// Frees the turn's resources and pauses its queue on failure before anything else can start.
     pub(crate) fn finish_turn(&self, bot_id: &str, final_mood: BotMood) -> bool {
         let mut state = self.lock_state();
@@ -2205,19 +2155,6 @@ impl BotsRuntime {
         record_active_turn_locked(&mut state, &item.channel_id, bot, mux_key, now_ms);
         let relay = reserve_human_relay(&mut state, &item.channel_id, &bot.id);
         Ok(Some(QueuedHumanTurn { item, relay }))
-    }
-
-    /// Evaluates a peer-to-peer reply turn inside `channel_id`.
-    pub(crate) fn request_peer_reply(
-        &self,
-        channel_id: &str,
-        speaker_bot_id: &str,
-        text: &str,
-        now_ms: i64,
-        bot: Option<&BotSpec>,
-    ) -> Result<RelayDecision, String> {
-        self.try_relay_reply(channel_id, speaker_bot_id, text, now_ms, bot, Slot::Manual)
-            .map_err(TurnAdmissionError::into_message)
     }
 
     fn try_relay_reply(
@@ -3145,6 +3082,70 @@ pub(crate) async fn pick_context_file_paths(
 mod tests {
     use super::*;
     use zerocode_core::bots::{BotAppearance, DelegationPlan};
+
+    // What only these tests ask of the runtime: the shipped window never does,
+    // so it is kept out of the shipped build.
+    impl BotsRuntime {
+        pub(crate) fn begin_discussion(&self, channel_id: &str) -> TurnCancel {
+            let cancel = TurnCancel::default();
+            self.lock_state()
+                .active_discussions
+                .insert(channel_id.to_string(), cancel.clone());
+            cancel
+        }
+
+        pub(crate) fn has_active_discussion(&self, channel_id: &str) -> bool {
+            self.lock_state()
+                .active_discussions
+                .contains_key(channel_id)
+        }
+
+        /// Starts the room's discussion once the chair's first turn has ended: every
+        /// other member, then the chair's conclusion, is `members` replies after it
+        /// (`members - 1` and the conclusion), each on a clock of its own.
+        pub(crate) fn start_discussion_after_turn(
+            &self,
+            channel_id: &str,
+            generation: u64,
+            now_ms: i64,
+            hops: VecDeque<PendingRelayHop>,
+            members: usize,
+        ) -> Option<RelayWindow> {
+            self.start_window(channel_id, generation, hops, |relay| {
+                relay.start_chain(
+                    now_ms,
+                    DEFAULT_CHAIN_BUDGET_MS,
+                    discussion_turns(members).saturating_sub(1),
+                    ChainClock::PerTurn {
+                        turn_ms: DEFAULT_CHAIN_BUDGET_MS,
+                    },
+                )
+            })
+        }
+
+        /// Evaluates a peer-to-peer reply turn inside `channel_id`.
+        pub(crate) fn request_peer_reply(
+            &self,
+            channel_id: &str,
+            speaker_bot_id: &str,
+            text: &str,
+            now_ms: i64,
+            bot: Option<&BotSpec>,
+        ) -> Result<RelayDecision, String> {
+            self.try_relay_reply(channel_id, speaker_bot_id, text, now_ms, bot, Slot::Manual)
+                .map_err(TurnAdmissionError::into_message)
+        }
+
+        pub(crate) fn has_active_delegation(&self, channel_id: &str) -> bool {
+            let state = self.lock_state();
+            state.running_relays.get(channel_id).is_some_and(|open| {
+                state
+                    .relays
+                    .get(channel_id)
+                    .is_some_and(|relay| relay.generation == *open && relay.delegation_cap > 0)
+            })
+        }
+    }
 
     fn make_bot(id: &str, provider: BotProvider, account: &str) -> BotSpec {
         BotSpec {

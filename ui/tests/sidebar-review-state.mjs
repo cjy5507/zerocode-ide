@@ -1102,6 +1102,167 @@ export async function testSidebarReviewState({ browser, origin, ok, faults }) {
       JSON.stringify(ordered),
     );
 
+    /* ---- 12. closed work is not a red clash (t-186151) --------------------
+     * A first attempt the coordinator folded into another task (`closed: folded`) stays in a checkout that
+     * drifted behind main, so git still says 미반영 with a clash. The chip names the closure and keeps git's
+     * count, without the clash's red; the tooltip keeps every git line. A checkout where an open attempt stands
+     * beside the closed one, work no ledger closed, and closed work git has in, say what they said before. */
+    const LANDING_SCENE = {
+      "/r/x-folded": { closed: { kind: "folded", into: "t-902" } },
+      "/r/x-clash": {},
+      "/r/x-mixrev": { closed: { kind: "folded", into: "t-902" }, term: 8121, hook: "done", stage: "report_only" },
+      "/r/x-mixwork": { closed: { kind: "folded", into: "t-902" }, term: 8122, hook: "working", stage: "working" },
+      "/r/x-landed": { closed: { kind: "folded", into: "t-902" }, landed: true },
+      "/r/x-folded-live": { closed: { kind: "folded", into: "t-902" }, term: 8123, hook: "working", unseated: true },
+    };
+    const closedLanding = await page.evaluate(async (scene) => {
+      setLocale("ko", { persist: false });
+      const tell = (name, payload) => {
+        for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
+      };
+      const LAND = { compare_ref: "origin/main", behind: 4, far_behind: true, detached: false, ignored: false, overlap: null };
+      const UNLANDED = { ...LAND, state: "unlanded", ahead: 2, dirty: false, conflict: { total: 3, files: ["a.js", "b.js", "c.js"] } };
+      const LANDED = { ...LAND, state: "landed", ahead: 0, behind: 0, far_behind: false, dirty: false, conflict: null };
+      const said = (one) => one && { word: one.word, head: one.head, tone: one.tone, tip: one.tip, cleanable: one.cleanable };
+      const direct = {
+        folded: said(worktreeLandingSay(UNLANDED, { phase: "closed", closed: { kind: "folded", into: "t-902" } })),
+        outdated: said(worktreeLandingSay({ ...UNLANDED, dirty: true }, { phase: "closed", closed: { kind: "outdated", why: "superseded" }, idle: true })),
+        plain: said(worktreeLandingSay(UNLANDED, { phase: "" })),
+        vouched: said(worktreeLandingSay(UNLANDED, { phase: "vouched" })),
+        landed: said(worktreeLandingSay(LANDED, { phase: "closed", closed: { kind: "folded", into: "t-902" } })),
+      };
+      // The same cases through the window's own roads: the catalog's landing, the ledger's rows, a seated pane.
+      const heldCatalog = window.__ANSWER__.project_catalog;
+      const heldLedger = window.__LEDGER__;
+      const paths = Object.keys(scene);
+      window.__ANSWER__.project_catalog = () => heldCatalog().map((repo) => ({
+        ...repo,
+        worktrees: [...repo.worktrees, ...paths.map((path, at) => ({
+          path, branch: path.slice(3), is_main: false, active: false, is_folder: false,
+          ownership: "zerocode-managed", external_hidden: false, last_activity_ms: 100 + at,
+          landing: scene[path].landed ? { ...LANDED } : { ...UNLANDED, conflict: { ...UNLANDED.conflict } },
+        }))],
+      }));
+      const row = (over) => ({
+        run: "run-1", agent: "claude", state: "working", ledger: "active", hearing: "pending", hearing_at: 1,
+        reported: true, failed: false, settled: false, session: null, at: 1,
+        review: { verified: false, merged: false, deployed: false, written: false }, ...over,
+      });
+      const added = [];
+      for (const path of paths) {
+        const one = scene[path];
+        if (one.closed) {
+          added.push(row({ worker: `w-${path.slice(3)}-1`, checkout: path, task: "first attempt", task_id: "t-901",
+            settled: true, progress: { stage: "closed" }, closed: one.closed }));
+        }
+        if (one.term) {
+          tabs.push({ kind: "term", worktree: path, id: `tab-${one.term}`, layout: { type: "leaf", term: one.term } });
+          paneAgents.set(one.term, "claude");
+          tell("hook:agent", { term: one.term, state: one.hook, agent: "claude", session: `s-${one.term}` });
+          if (!one.unseated) {
+            added.push(row({ worker: `w-${path.slice(3)}-2`, checkout: path, term: one.term, task: "second attempt",
+              task_id: "t-902", reported: one.stage === "report_only", progress: { stage: one.stage } }));
+          }
+        }
+      }
+      const settle = async (payload, done) => {
+        for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload });
+        for (let tries = 0; tries < 80 && !done(); tries += 1) await new Promise((wait) => setTimeout(wait, 25));
+        await refreshWorktrees();
+        freezeWorkspaceActivity();
+        await refreshWorktrees();
+        await window.__PAINTED__();
+      };
+      window.__LEDGER__ = [...heldLedger, ...added];
+      await settle(50, () => checkoutLedger.has("/r/x-folded") && paneLedger.has(8121) && paneLedger.has(8122));
+      const chips = Object.fromEntries(paths.map((path) => {
+        const chip = window.__READ__.row(path)?.querySelector(".wt-landing") ?? null;
+        return [path, {
+          phase: worktreeReviewPhase(path),
+          word: chip?.textContent ?? null,
+          tone: chip?.dataset.landing ?? null,
+          tip: chip?.dataset.tip ?? null,
+          cleanable: chip?.dataset.cleanable ?? null,
+          panel: said(worktreeLandingSayFor(path)),
+        }];
+      }));
+      // Taken down again after the pictures (below): the scene the earlier steps read stays what it was.
+      window.__UNDO_LANDING__ = async () => {
+        window.__ANSWER__.project_catalog = heldCatalog;
+        window.__LEDGER__ = heldLedger;
+        for (const path of paths) {
+          const term = scene[path].term;
+          if (!term) continue;
+          tabs.splice(tabs.findIndex((tab) => tab.id === `tab-${term}`), 1);
+          paneAgents.delete(term);
+        }
+        await settle(51, () => !checkoutLedger.has("/r/x-folded") && !paneLedger.has(8121) && !paneLedger.has(8122));
+      };
+      return { direct, chips };
+    }, LANDING_SCENE);
+    const { direct: landSaid, chips: landChips } = closedLanding;
+    const gitLines = (tip) => typeof tip === "string" && tip.includes("origin/main에 없는 커밋이 2개") &&
+      tip.includes("3개 파일이 충돌합니다: a.js, b.js, c.js") && tip.includes("4커밋 뒤처져");
+    const folded = landChips["/r/x-folded"];
+    ok(
+      "a task the ledger closed as folded into another, in a checkout git still calls 미반영 with a clash, wears the closure and git's count without the clash's red — 접힘 → t-902 · 미반영 2, no 충돌, never 정리 가능 — and its tooltip names the closure and keeps every git line, on the chip the sidebar paints and through the panel's road alike",
+      landSaid.folded.tone === "none" && landSaid.folded.head === "접힘 → t-902" &&
+        landSaid.folded.word === "접힘 → t-902 · 미반영 2" && !landSaid.folded.word.includes("충돌") &&
+        landSaid.folded.cleanable === false && landSaid.folded.tip.includes("접힘 → t-902") && gitLines(landSaid.folded.tip) &&
+        folded.phase === "closed" && folded.tone === "none" && folded.word === "접힘 → t-902 · 미반영 2" &&
+        folded.cleanable === null && folded.tip.includes("접힘 → t-902") && gitLines(folded.tip) &&
+        folded.panel?.tone === "none" && folded.panel?.word === "접힘 → t-902 · 미반영 2",
+      JSON.stringify({ direct: landSaid.folded, chip: folded }),
+    );
+    ok(
+      "work closed as outdated with unsaved changes says 낡음 and keeps 저장 안 한 변경 on the chip, without the clash's red and never offered for clean-up; its tooltip carries the closure's reason",
+      landSaid.outdated.tone === "none" && landSaid.outdated.word.includes("낡음") &&
+        landSaid.outdated.word.includes("저장 안 한 변경") && !landSaid.outdated.word.includes("충돌") &&
+        landSaid.outdated.cleanable === false && landSaid.outdated.tip.includes("superseded"),
+      JSON.stringify(landSaid.outdated),
+    );
+    const mixed = [landChips["/r/x-mixrev"], landChips["/r/x-mixwork"]];
+    ok(
+      "a checkout where an open attempt — one waiting for review, one still unsettled — stands beside the folded one reads the open attempt: the chip stays the red clash, 미반영 2 · 충돌 3",
+      mixed[0].phase === "review" && mixed[1].phase === "unsettled" &&
+        mixed.every((one) => one.tone === "conflict" && one.word?.startsWith("미반영 2 · 충돌 3") &&
+          one.panel?.tone === "conflict" && one.panel?.word.startsWith("미반영 2 · 충돌 3")),
+      JSON.stringify(mixed),
+    );
+    const clash = landChips["/r/x-clash"];
+    ok(
+      "work no ledger closed keeps the red clash it always had — with no phase, with a vouched one, and on the sidebar's chip",
+      [landSaid.plain, landSaid.vouched, clash].every((one) => one.tone === "conflict" && one.word.startsWith("미반영 2 · 충돌 3")),
+      JSON.stringify({ plain: landSaid.plain, vouched: landSaid.vouched, clash }),
+    );
+    const live = landChips["/r/x-folded-live"];
+    ok(
+      "a checkout with a folded ledger record but a live unseated session streaming in it keeps the red clash, 미반영 2 · 충돌 3 — a ledger verdict never speaks over live work",
+      live.tone === "conflict" && live.word?.startsWith("미반영 2 · 충돌 3"),
+      JSON.stringify(live),
+    );
+    const landedClosed = landChips["/r/x-landed"];
+    ok(
+      "closed work git has in the compare ref still says 반영됨, not 확인 필요",
+      landSaid.landed.tone === "landed" && landSaid.landed.word === "반영됨" &&
+        landedClosed.tone === "landed" && landedClosed.word?.startsWith("반영됨"),
+      JSON.stringify({ direct: landSaid.landed, chip: landedClosed }),
+    );
+    if (capture) {
+      for (const theme of ["dark", "light"]) {
+        const clip = await page.evaluate(async (which) => {
+          document.documentElement.dataset.theme = which;
+          await window.__PAINTED__();
+          const boxes = ["/r/x-folded", "/r/x-clash"].map((path) => window.__READ__.row(path).getBoundingClientRect());
+          const side = document.querySelector(".threads").getBoundingClientRect();
+          const top = Math.min(...boxes.map((box) => box.top)) - 6;
+          return { x: side.left, y: top, width: side.width, height: Math.max(...boxes.map((box) => box.bottom)) + 6 - top };
+        }, theme);
+        await page.screenshot({ path: resolve(capture, `closed-landing-${theme}.png`), clip, animations: "disabled" });
+      }
+    }
+    await page.evaluate(() => window.__UNDO_LANDING__());
+
     /* ---- the pair of pictures --------------------------------------------- */
     if (capture) {
       const shoot = async (name) => {

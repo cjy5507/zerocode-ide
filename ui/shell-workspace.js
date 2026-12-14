@@ -4553,6 +4553,21 @@ function worktreeLedgerMerged(path) {
   return ledgerLandingStage(checkoutLedger.get(checkoutKey(path))) === "landed";
 }
 
+/* What the ledger wrote of closing the work standing in one checkout (t-186151) — the same walk, asked for
+ * the `closed` record: the one a closed or superseded seat holds, else any seat's; null where none was
+ * written. Whether the checkout reads as closed at all is `worktreeReviewPhase`'s to say. */
+function worktreeLedgerClosed(path) {
+  const seats = [];
+  for (const tab of tabs) {
+    if (tab.kind !== "term" || tab.worktree !== path) continue;
+    for (const term of paneLeaves(tab.layout)) seats.push(paneLedger.get(term));
+  }
+  seats.push(checkoutLedger.get(checkoutKey(path)));
+  const written = seats.filter((facts) => facts?.closed);
+  const atRest = written.find((facts) => ["closed", "superseded"].includes(ledgerReviewPhaseOf(facts)));
+  return (atRest ?? written[0])?.closed ?? null;
+}
+
 /* The part of a landing a chip says: two landings with one shape wear one chip.
  * The artifact cards and the commit landings compare by it, to dress again only
  * when it moved. It is NOT part of the sidebar's shape (`worktreeListShape`):
@@ -4682,7 +4697,7 @@ function worktreeReclaimWord(reason) {
  * `idle` is a checkout no session stands in; only that one, with its work in
  * the compare ref and nothing unsaved, is offered for clean-up, through the
  * clean-up review that already exists. Nothing is removed from here. */
-function worktreeLandingSay(landing, { phase = "", merged = false, idle = false, current = false } = {}) {
+function worktreeLandingSay(landing, { phase = "", merged = false, closed = null, idle = false, current = false } = {}) {
   if (!landing) return null;
   const ref = landing.compare_ref ?? "";
   const state = landing.state;
@@ -4725,6 +4740,11 @@ function worktreeLandingSay(landing, { phase = "", merged = false, idle = false,
   const check = ledgerLine !== "" || state === "unknown";
   const reclaim = landing.reclaim ?? null;
   const cleanable = gitIn && !landing.dirty && !check && idle && !current && !reclaim;
+  // Work the ledger closed — folded into another task, handed over, outdated — or a newer attempt superseded
+  // waits on nobody (t-186151): git's count stays on the chip, but an old attempt's drift is not a clash to
+  // resolve, so it wears the closure instead of the clash's red. The tooltip keeps every git line.
+  const ledgerClosed = phase === "closed" || phase === "superseded";
+  const closedLabel = ledgerClosed && gitOut && !check ? ledgerClosedReason(closed) || t("board.closed", "닫힘") : "";
   let word;
   let tone;
   // The state's own word, before anything is added to it: what a place with room for one word says
@@ -4736,6 +4756,12 @@ function worktreeLandingSay(landing, { phase = "", merged = false, idle = false,
   } else if (gitIn) {
     word = t("worktree.landLanded", "반영됨");
     tone = "landed";
+  } else if (closedLabel) {
+    word = `${closedLabel} · ${state === "unlanded"
+      ? t("worktree.landAhead", "미반영 {{count}}", { count: landing.ahead })
+      : t("worktree.landNoCommits", "커밋 없음")}`;
+    tone = "none";
+    head = closedLabel;
   } else if (state === "unlanded") {
     word = t("worktree.landAhead", "미반영 {{count}}", { count: landing.ahead });
     tone = "ahead";
@@ -4790,6 +4816,10 @@ function worktreeLandingSay(landing, { phase = "", merged = false, idle = false,
     time: new Date(reclaim.checked_ms).toLocaleTimeString(),
   }));
   if (ledgerLine) lines.push(ledgerLine);
+  if (closedLabel) {
+    const closedWord = t("board.closed", "닫힘");
+    lines.push(`${closedLabel === closedWord ? closedLabel : `${closedWord}: ${closedLabel}`}${closed?.why ? ` — ${closed.why}` : ""}`);
+  }
   if (state === "landed") {
     lines.push(t("worktree.landTipLanded", "이 작업의 커밋이 모두 {{ref}}에 들어 있습니다 (git 기준)", { ref }));
   } else if (state === "unlanded") {
@@ -4844,6 +4874,7 @@ function worktreeLandingSayFor(path, options = {}) {
   return worktreeLandingSay(landing, {
     phase: worktreeReviewPhase(path),
     merged: worktreeLedgerMerged(path),
+    closed: worktreeLedgerClosed(path),
     ...options,
   });
 }
@@ -4855,10 +4886,16 @@ function dressWorktreeLanding(row, state, phase) {
   if (!chip) return;
   const path = row.dataset.worktreePath;
   const landing = worktreeLandings.get(path);
+  // The mark folds closed and superseded work into no phase (`worktreeMark`); the chip reads the ledger's
+  // ranked phase for those two itself, so a closed attempt's old drift is not painted as a clash (t-186151).
+  const ranked = landing && phase === "" && WORKTREE_LEDGER_REFINES.has(WORKTREE_INDICATOR[state] ?? "inactive")
+    ? worktreeReviewPhase(path)
+    : "";
   const say = landing
     ? worktreeLandingSay(landing, {
-      phase,
+      phase: ranked === "closed" || ranked === "superseded" ? ranked : phase,
       merged: worktreeLedgerMerged(path),
+      closed: worktreeLedgerClosed(path),
       idle: state === "empty",
       current: row.closest(".wt-node")?.getAttribute("aria-current") === "location",
     })
