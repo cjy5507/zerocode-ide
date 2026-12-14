@@ -8,6 +8,7 @@
 //! 확정 영역은 애니메이션 큐를 타고 스크롤백으로, 미확정 꼬리는 뷰포트의
 //! 활성 셀 칸으로.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use runtime::message_stream::{SystemLevel, TodoResultItem, TodoResultStatus};
@@ -158,7 +159,7 @@ fn prefixed_marking(
         // it, so a screen rebuilt at another width re-wraps the line.
         let mut origin: Option<std::sync::Arc<Line>> = None;
         for wrapped in wrap_line(line, content, &hanging) {
-            if wrapped.plain().is_empty() {
+            if wrapped.spans.iter().all(|span| span.text.is_empty()) {
                 // A blank row inside a code block stays on the block's band.
                 out.push(if line.code { Line::empty().styled(line.style) } else { Line::empty() });
                 continue;
@@ -868,6 +869,8 @@ pub struct MarkdownStream {
     committed: String,
     /// 마지막 개행 뒤의 원문. 아직 확정되지 않았다.
     pending: String,
+    /// Only a line too long for a single preview needs a rolling window.
+    overflow: Option<Box<ProsePreview>>,
     /// 확정 원문을 지금 폭으로 렌더한 표시 행 — codex `StreamingRender::lines`.
     rendered: Vec<Line>,
     /// Rows already in the scrollback, let go from the front of `rendered`:
@@ -920,19 +923,17 @@ pub struct MarkdownStream {
     unfinished: Option<UnfinishedRows>,
 }
 
-/// The rows of a line still being written ([`MarkdownStream::refresh_unfinished`]),
-/// kept with the lengths and the width they were rendered at.
+/// A newline or width change discards this preview. Between the two,
+/// only the length of the growing line can change.
 #[derive(Debug)]
 struct UnfinishedRows {
-    committed: usize,
     pending: usize,
-    width: usize,
     rows: Vec<Line>,
 }
 
 /// The most source — the block being written and its unfinished line — that
 /// is rendered again as the line grows (matching Codex's 8 KiB `ProsePreview`
-/// bound). A block past this shows its line when its newline lands.
+/// bound). Beyond it, preview only the newest prose, never a partial URL.
 const UNFINISHED_MAX_SOURCE: usize = 8 * 1024;
 const PENDING_SHRINK_THRESHOLD: usize = 4096;
 
@@ -943,6 +944,7 @@ impl MarkdownStream {
         Self {
             committed: String::new(),
             pending: String::new(),
+            overflow: None,
             rendered: Vec::new(),
             dropped: 0,
             dropped_logical: 0,
@@ -1012,6 +1014,8 @@ impl MarkdownStream {
         let start = self.committed.len();
         self.committed.push_str(&self.pending[..cut_end]);
         self.pending.drain(..cut_end);
+        self.unfinished = None;
+        self.overflow = None;
         if self.pending.is_empty() && self.pending.capacity() > PENDING_SHRINK_THRESHOLD {
             self.pending.shrink_to(0);
         }
@@ -1040,6 +1044,8 @@ impl MarkdownStream {
             return;
         }
         self.width = width;
+        self.overflow = None;
+        self.unfinished = None;
         if self.committed.is_empty() {
             return;
         }
@@ -1130,6 +1136,8 @@ impl MarkdownStream {
     /// 남은 원문까지 확정하고 큐를 비운다 — codex `finalize_remaining` 은
     /// "re-renders from the full raw source" 하고 아직 안 나간 부분을 준다.
     pub fn finish(&mut self) -> Vec<Line> {
+        self.unfinished = None;
+        self.overflow = None;
         if self.kind == MarkdownStreamKind::Reasoning {
             let mut source = std::mem::take(&mut self.committed);
             source.push_str(&std::mem::take(&mut self.pending));
@@ -1202,13 +1210,17 @@ impl MarkdownStream {
     /// render.lines.len()` 인 것과 같은 경계다(`emitted` 에서 시작하면 큐에
     /// 있는 행이 꼬리에도 나와 두 번 보인다).
     ///
-    /// `Self::pending` 은 여기 들어오지 않는다 — 위 머리말의 두 인용이 그
-    /// 규칙이다. 큐 정책이 확정 행을 전부 흘려보내면 꼬리는 비고, 다음 개행이
-    /// 올 때까지 화면은 `Working` 만 보여 준다.
+    /// An unfinished line lives only here, never in the scrollback queue.
     #[must_use]
     pub fn tail(&self) -> Vec<Line> {
+        self.live_tail().0.into_owned()
+    }
+
+    /// Borrow the rows until the view knows how many actually fit. Only
+    /// a frame spanning both buffers needs to join them.
+    pub(super) fn live_tail(&self) -> (Cow<'_, [Line]>, usize) {
         if self.kind != MarkdownStreamKind::Answer {
-            return Vec::new();
+            return (Cow::Borrowed(&[]), 0);
         }
         let from = self.at(self.emitted);
         let to = if self.is_pending_pipe_header() {
@@ -1216,9 +1228,11 @@ impl MarkdownStream {
         } else {
             self.rendered.len()
         };
-        let mut tail = self.rendered[from..to].to_vec();
-        tail.extend(self.unfinished_rows().iter().cloned());
-        tail
+        let rows = match (&self.rendered[from..to], self.unfinished_rows()) {
+            ([], tail) | (tail, []) => Cow::Borrowed(tail),
+            (head, tail) => Cow::Owned([head, tail].concat()),
+        };
+        (rows, self.overflow.as_ref().map_or(0, |preview| preview.skipped))
     }
 
     fn is_pending_pipe_header(&self) -> bool {
@@ -1234,10 +1248,7 @@ impl MarkdownStream {
     /// last rendered them — none once the text they were rendered beside has
     /// been committed, since they stand among the committed rows then.
     fn unfinished_rows(&self) -> &[Line] {
-        match &self.unfinished {
-            Some(drawn) if drawn.committed == self.committed.len() && drawn.width == self.width => drawn.rows.as_slice(),
-            _ => &[],
-        }
+        self.unfinished.as_ref().map_or(&[], |drawn| &drawn.rows)
     }
 
     /// How far into its source the answer stands on screen, to its last
@@ -1248,7 +1259,7 @@ impl MarkdownStream {
     #[must_use]
     pub fn drawn(&self) -> usize {
         let unfinished_shows = self.unfinished.as_ref().is_some_and(|drawn| {
-            drawn.committed == self.committed.len() && drawn.pending == self.pending.len() && !drawn.rows.is_empty()
+            drawn.pending == self.pending.len() && !drawn.rows.is_empty()
         });
         if unfinished_shows {
             self.written()
@@ -1298,28 +1309,28 @@ impl MarkdownStream {
     ///
     /// No rows for a line whose shape is not settled until it ends — a table
     /// row (a row re-lays every row above it), a line that opens a code
-    /// fence, a line inside one (its colour is its block's) — nor for a block
-    /// past `UNFINISHED_MAX_SOURCE`.
+    /// fence, a line inside one (its colour is its block's).
     pub fn refresh_unfinished(&mut self) {
+        // Without a viewport, allow at most one row per preview byte.
+        self.refresh_unfinished_in(UNFINISHED_MAX_SOURCE);
+    }
+
+    pub(super) fn refresh_unfinished_in(&mut self, height: usize) {
         if self.kind != MarkdownStreamKind::Answer {
             return;
         }
-        let fresh = self.unfinished.as_ref().is_some_and(|drawn| {
-            drawn.committed == self.committed.len() && drawn.pending == self.pending.len() && drawn.width == self.width
-        });
-        if fresh {
+        if self.overflow.as_ref().is_some_and(|preview| preview.skipped > 0) && self.unfinished_rows().len() < height {
+            // A taller viewport can show rows the old one let go.
+            self.unfinished = None;
+            self.overflow = None;
+        } else if self.unfinished.as_ref().is_some_and(|drawn| drawn.pending == self.pending.len()) {
             return;
         }
-        let rows = self.render_unfinished();
-        self.unfinished = Some(UnfinishedRows {
-            committed: self.committed.len(),
-            pending: self.pending.len(),
-            width: self.width,
-            rows,
-        });
+        let rows = self.render_unfinished(height);
+        self.unfinished = Some(UnfinishedRows { pending: self.pending.len(), rows });
     }
 
-    fn render_unfinished(&self) -> Vec<Line> {
+    fn render_unfinished(&mut self, height: usize) -> Vec<Line> {
         if self.pending.trim().is_empty() {
             return Vec::new();
         }
@@ -1335,26 +1346,28 @@ impl MarkdownStream {
         {
             return Vec::new();
         }
-        let block = &self.committed[self.stable_cut..];
-        if block.len() + self.pending.len() > UNFINISHED_MAX_SOURCE {
-            return Vec::new();
+        if self.pending.len() > UNFINISHED_MAX_SOURCE {
+            return self.render_overflow(height);
         }
         let pending = trim_unfinished_markdown_link(&self.pending);
         if pending.trim().is_empty() {
             return Vec::new();
         }
         let pending = close_unfinished_inline_spans(pending);
-        if block.len() + pending.len() > UNFINISHED_MAX_SOURCE {
-            return Vec::new();
+        let block = &self.committed[self.stable_cut..];
+        if block.len() + pending.len() >= UNFINISHED_MAX_SOURCE {
+            // The committed rows are already on screen. Replaying them here
+            // would spend the preview budget before reaching the new words.
+            return self.segment(&pending, self.total_rows() == 0).lines;
         }
         let mut source = String::with_capacity(block.len() + pending.len() + 1);
         source.push_str(block);
         source.push_str(&pending);
         source.push('\n');
         let written = self.segment(&source, !self.stable_marker);
+        let mut rows = Vec::new();
         // The rows from the stable prefix on, built as `render_mutable_tail`
         // builds them, so the count that stands lines up with these.
-        let mut rows = Vec::new();
         if !written.lines.is_empty() {
             if self.stable_cut > 0 {
                 rows.extend(self.stable_pad.iter().cloned());
@@ -1367,6 +1380,35 @@ impl MarkdownStream {
             rows.split_off(standing)
         } else {
             Vec::new()
+        }
+    }
+
+    /// A first delta or a resize may cover several windows. Feed those
+    /// bytes in bounded pieces, leaving room for the row that crosses a
+    /// window. Ordinary frames advance only by the newly arrived bytes.
+    fn render_overflow(&mut self, height: usize) -> Vec<Line> {
+        let mut preview = self.overflow.take().unwrap_or_default();
+        let mut previous = self.unfinished.take();
+        let mut end = previous.as_ref().map_or(0, |last| last.pending);
+        loop {
+            let step = if end == 0 { UNFINISHED_MAX_SOURCE } else { UNFINISHED_MAX_SOURCE / 2 };
+            end = self.pending.floor_char_boundary((end + step).min(self.pending.len()));
+            let mut rows = preview.advance(&self.pending[..end], previous, height);
+            let pending = preview.visible(&preview.text);
+            if !pending.trim().is_empty() {
+                let first = rows.is_empty() && self.total_rows() == 0;
+                let mut prefix = self.prefix();
+                if let Some(indent) = rows.last().and_then(continuation) {
+                    prefix.subsequent.clone_from(indent);
+                }
+                let closed = close_unfinished_inline_spans(pending);
+                rows.extend(self.segment_with_prefix(&closed, first, &prefix).lines);
+            }
+            if end == self.pending.len() {
+                self.overflow = Some(preview);
+                return rows;
+            }
+            previous = Some(UnfinishedRows { pending: end, rows });
         }
     }
 
@@ -1457,14 +1499,6 @@ impl MarkdownStream {
         with_gap
     }
 
-    /// 마크다운에 줄 예산으로 주는 **내용 폭** — 접두어를 뺀 나머지다.
-    /// [`prefixed`] 가 접을 때 쓰는 것과 같은 값이라, 표가 그 폭에 맞춰 나오면
-    /// 뒤의 접기를 그대로 통과한다. codex 도 답변 스트림에
-    /// `current_stream_width(/*reserved_cols*/ 2)` 를 준다.
-    fn content_width(&self) -> usize {
-        self.width.saturating_sub(self.prefix().width()).max(1)
-    }
-
     /// Reasoning keeps its bullet — its dim style marks it even once `finish`
     /// hands its body on as an answer; an answer hangs two columns in without
     /// one.
@@ -1482,9 +1516,14 @@ impl MarkdownStream {
     /// 원문 **조각** 하나를 표시 행으로. `first` 는 `• ` 마커가 아직 안 나갔다는
     /// 뜻이다.
     fn segment(&self, source: &str, first: bool) -> Segment {
+        self.segment_with_prefix(source, first, &self.prefix())
+    }
+
+    fn segment_with_prefix(&self, source: &str, first: bool, prefix: &Prefix) -> Segment {
         let measure = super::style::current().prose_width;
-        let prose = prose_columns(self.width, measure, &self.prefix());
-        let mut md = markdown::render_segment(source, Some(self.content_width()), Some(prose));
+        let prose = prose_columns(self.width, measure, prefix);
+        let content = self.width.saturating_sub(prefix.width()).max(1);
+        let mut md = markdown::render_segment(source, Some(content), Some(prose));
         if let Some(style) = self.style {
             md = md.into_iter().map(|line| line.patched(style)).collect();
         }
@@ -1493,12 +1532,11 @@ impl MarkdownStream {
         // 마지막 조각 하나가 어긋날 수 있다.
         let keep = md
             .iter()
-            .rposition(|line| !line.plain().trim().is_empty())
+            .rposition(|line| line.spans.iter().any(|span| !span.text.trim().is_empty()))
             .map_or(0, |at| at + 1);
         let trailing = md.split_off(keep);
-        let (lines, marker) = prefixed_marking(&md, self.width, measure, &self.prefix(), first);
-        let (pad, _) =
-            prefixed_marking(&trailing, self.width, measure, &self.prefix(), first && !marker);
+        let (lines, marker) = prefixed_marking(&md, self.width, measure, prefix, first);
+        let (pad, _) = prefixed_marking(&trailing, self.width, measure, prefix, first && !marker);
         Segment { lines, pad, marker }
     }
 
@@ -1558,7 +1596,7 @@ impl MarkdownStream {
         visible.append(&mut lines);
         let keep = visible
             .iter()
-            .rposition(|line| !line.plain().trim().is_empty())
+            .rposition(|line| line.spans.iter().any(|span| !span.text.trim().is_empty()))
             .map_or(0, |at| at + 1);
         self.open_fence_pad = visible.split_off(keep);
         if !visible.is_empty() {
@@ -1698,73 +1736,205 @@ fn trim_unfinished_markdown_link(pending: &str) -> &str {
     if !pending.contains("](") {
         return pending;
     }
+    let mut preview = ProsePreview::default();
+    preview.scan(pending, false);
+    preview.visible(pending)
+}
 
-    let mut bytes = pending.bytes().enumerate().peekable();
-    let mut label: Option<(usize, usize)> = None;
-    let mut destination: Option<(usize, usize)> = None;
-    let mut destination_delimiter = None;
-    let mut previous = b'(';
-    let mut code_ticks = 0;
-    while let Some((at, byte)) = bytes.next() {
-        if code_ticks == 0 && byte == b'\\' && bytes.peek().is_some_and(|(_, next)| next.is_ascii_punctuation()) {
-            bytes.next();
-            previous = byte;
-            continue;
+fn continuation(row: &Line) -> Option<&Span> {
+    row.origin.as_ref()?.continuation.as_ref()
+}
+
+/// Scan a growing line once. Only oversized lines need a bounded copy.
+/// An open destination stays out of that copy until the closing `)`.
+#[derive(Debug, Default)]
+struct ProsePreview {
+    text: String,
+    /// Rows of the previous frame that precede `text` at this width.
+    kept: usize,
+    /// Already outside the viewport, but still counted in "more lines".
+    skipped: usize,
+    scanned: usize,
+    labels: VecDeque<usize>,
+    closed_label: Option<usize>,
+    destination: Option<LinkDestination>,
+    /// A fallback cut must not land inside an earlier link target.
+    last_link_end: usize,
+    escaped: bool,
+    code_ticks: usize,
+    tick_run: usize,
+}
+
+#[derive(Debug)]
+struct LinkDestination {
+    label: usize,
+    open: usize,
+    depth: usize,
+    delimiter: Option<u8>,
+}
+
+impl ProsePreview {
+    fn visible<'a>(&self, text: &'a str) -> &'a str {
+        self.destination.as_ref().map_or(text, |link| &text[..link.label])
+    }
+
+    /// Only the last row can still grow. Match it from the end: markup
+    /// anywhere above it need not look like the source, and a column count
+    /// isn't a byte offset.
+    fn last_row_start(&self, row: &Line) -> Option<(usize, String)> {
+        let plain = row.plain();
+        let words = plain.strip_prefix(&continuation(row)?.text)?.trim_end();
+        if words.is_empty() {
+            return None;
         }
-        if let Some((_, depth)) = &mut destination {
-            match (destination_delimiter, byte) {
-                (Some(end), byte) if end == byte => destination_delimiter = None,
-                (None, b'<') if *depth == 1 && (previous == b'(' || previous.is_ascii_whitespace()) => {
-                    destination_delimiter = Some(b'>');
+        let source = self.visible(&self.text).trim_end();
+        if row.spans.last()?.style == Style::new() {
+            if let Some(before) = source.strip_suffix(words) {
+                return Some((before.len(), String::new()));
+            }
+        }
+        markdown::prose_restart(&close_unfinished_inline_spans(source), words)
+            .filter(|(cut, reopen)| source.is_char_boundary(*cut) && *cut >= reopen.len())
+    }
+
+    fn advance(&mut self, line: &str, previous: Option<UnfinishedRows>, height: usize) -> Vec<Line> {
+        let mut rows = Vec::new();
+        if let Some(last) = previous {
+            rows = last.rows;
+            if self.scanned == 0 {
+                self.scan(&line[..last.pending], true);
+            }
+            // Closing a link also appends the part of its target that
+            // earlier frames scanned but deliberately kept out of `text`.
+            let from = self.destination.as_ref().map_or(self.scanned, |link| link.open);
+            if self.text.len() + (line.len() - from) > UNFINISHED_MAX_SOURCE {
+                if let Some((cut, reopen)) = rows.last().and_then(|row| self.last_row_start(row)) {
+                    self.text.replace_range(..cut, &reopen);
+                    let removed = cut - reopen.len();
+                    self.last_link_end = self.last_link_end.saturating_sub(removed);
+                    if let Some(link) = &mut self.destination {
+                        link.label -= removed;
+                    }
+                    self.kept = rows.len() - 1;
                 }
-                (None, b'\'' | b'"') if *depth == 1 && previous.is_ascii_whitespace() => {
-                    destination_delimiter = Some(byte);
+            }
+        }
+        self.scan(line, true);
+        rows.truncate(self.kept);
+        let drop = rows.len().saturating_sub(height);
+        rows.drain(..drop);
+        self.skipped += drop;
+        self.kept = rows.len();
+        rows
+    }
+
+    fn append(&mut self, chunk: &str) {
+        let len = self.text.len() + chunk.len();
+        if len <= UNFINISHED_MAX_SOURCE {
+            self.text.push_str(chunk);
+            return;
+        }
+        // A large first delta or markup with no literal row to match:
+        // leave space for the next deltas rather than reflowing every frame.
+        let cut = (len - UNFINISHED_MAX_SOURCE / 2).max(self.last_link_end);
+        self.last_link_end = 0;
+        self.skipped += self.kept;
+        self.kept = 0;
+        if cut < self.text.len() {
+            self.text.drain(..self.text.ceil_char_boundary(cut));
+            self.text.push_str(chunk);
+        } else {
+            let start = chunk.ceil_char_boundary(cut - self.text.len());
+            self.text.clear();
+            self.text.push_str(&chunk[start..]);
+        }
+    }
+
+    fn scan(&mut self, line: &str, rolling: bool) {
+        let mut from = self.scanned;
+        for (at, byte) in line.bytes().enumerate().skip(self.scanned) {
+            let closed = self.closed_label.take();
+            if std::mem::take(&mut self.escaped) && byte.is_ascii_punctuation() {
+                continue;
+            }
+            if self.destination.is_none() && byte == b'`' {
+                self.tick_run += 1;
+                continue;
+            }
+            let run = std::mem::take(&mut self.tick_run);
+            if self.code_ticks == 0 {
+                self.code_ticks = run;
+            } else if self.code_ticks == run {
+                self.code_ticks = 0;
+            }
+            if self.code_ticks != 0 {
+                continue;
+            }
+            if byte == b'\\' {
+                self.escaped = true;
+                continue;
+            }
+            if let Some(link) = &mut self.destination {
+                let preceding = line.as_bytes()[at - 1];
+                match (link.delimiter, byte) {
+                    (Some(end), byte) if end == byte => link.delimiter = None,
+                    (None, b'<') if link.depth == 1 && (preceding == b'(' || preceding.is_ascii_whitespace()) => {
+                        link.delimiter = Some(b'>');
+                    }
+                    (None, b'\'' | b'"') if link.depth == 1 && preceding.is_ascii_whitespace() => {
+                        link.delimiter = Some(byte);
+                    }
+                    (None, b'(') => link.depth += 1,
+                    (None, b')') => {
+                        link.depth -= 1;
+                        if link.depth == 0 {
+                            let target = &line[link.open..=at];
+                            let has_label = self.text.as_bytes().get(link.label) == Some(&b'[');
+                            self.destination = None;
+                            if rolling {
+                                // A target bigger than the preview gets its
+                                // label now and its real link at commit.
+                                if has_label && self.text.len() + target.len() <= UNFINISHED_MAX_SOURCE {
+                                    self.text.push_str(target);
+                                } else {
+                                    self.append("()");
+                                }
+                                self.last_link_end = self.text.len();
+                                from = at + 1;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                (None, b'(') => *depth += 1,
-                (None, b')') => {
-                    *depth -= 1;
-                    if *depth == 0 {
-                        destination = None;
+                continue;
+            }
+            match byte {
+                b'[' => {
+                    // A stray `[` before a real link must not hide the
+                    // matching opener. Bound the stack even on malformed input.
+                    if self.labels.len() == UNFINISHED_MAX_SOURCE {
+                        self.labels.pop_front();
+                    }
+                    self.labels.push_back(at);
+                }
+                b']' => self.closed_label = self.labels.pop_back(),
+                b'(' => {
+                    if let Some(mut start) = closed {
+                        if rolling {
+                            self.append(&line[from..at]);
+                            start = self.text.len().saturating_sub(at - start);
+                        }
+                        self.destination = Some(LinkDestination { label: start, open: at, depth: 1, delimiter: None });
                     }
                 }
                 _ => {}
             }
-            previous = byte;
-            continue;
         }
-        if byte == b'`' {
-            let mut run = 1;
-            while bytes.next_if(|&(_, next)| next == b'`').is_some() {
-                run += 1;
-            }
-            if code_ticks == 0 {
-                code_ticks = run;
-            } else if code_ticks == run {
-                code_ticks = 0;
-            }
-            continue;
+        if rolling && self.destination.is_none() {
+            self.append(&line[from..]);
         }
-        if code_ticks != 0 {
-            continue;
-        }
-        match byte {
-            b'[' => label.get_or_insert((at, 0)).1 += 1,
-            b']' => {
-                if let Some((start, depth)) = &mut label {
-                    *depth -= 1;
-                    if *depth == 0 {
-                        if bytes.next_if(|&(_, next)| next == b'(').is_some() {
-                            destination = Some((*start, 1));
-                            previous = b'(';
-                        }
-                        label = None;
-                    }
-                }
-            }
-            _ => {}
-        }
+        self.scanned = line.len();
     }
-    destination.map_or(pending, |(start, _)| &pending[..start])
 }
 
 fn update_inline_delimiter_stack(
@@ -1790,7 +1960,7 @@ fn update_inline_delimiter_stack(
 /// Closes unclosed inline code and emphasis/strong/strikethrough spans on the
 /// still-unfinished line so `pulldown-cmark` styles streaming spans immediately
 /// without raw delimiter flicker.
-fn close_unfinished_inline_spans(pending: &str) -> std::borrow::Cow<'_, str> {
+fn close_unfinished_inline_spans(pending: &str) -> Cow<'_, str> {
     let mut stack: Vec<&'static str> = Vec::new();
     let mut open_code: Option<usize> = None;
     let mut code_has_non_backtick = false;
@@ -1861,7 +2031,7 @@ fn close_unfinished_inline_spans(pending: &str) -> std::borrow::Cow<'_, str> {
     let close_code = open_code
         .filter(|&n| (1..=2).contains(&n) && code_has_non_backtick && !pending.ends_with('`'));
     if close_code.is_none() && stack.is_empty() {
-        return std::borrow::Cow::Borrowed(pending);
+        return Cow::Borrowed(pending);
     }
 
     let mut out = String::with_capacity(pending.len() + close_code.unwrap_or(0) + stack.len() * 2);
@@ -1878,7 +2048,9 @@ fn close_unfinished_inline_spans(pending: &str) -> std::borrow::Cow<'_, str> {
             out.push_str(delim);
         }
     }
-    std::borrow::Cow::Owned(out)
+    // The window bounds source bytes, not these temporary closing marks.
+    // Losing them at exactly that boundary changes which words fit a row.
+    Cow::Owned(out)
 }
 
 /// Whether `text` (after trimming outer whitespace) consists solely of raw
@@ -1928,7 +2100,7 @@ mod tests {
         split_reasoning_summary_parts, user_cell, user_cell_for_palette,
         MarkdownStream, Prefix,
     };
-    use crate::tui::ansi::Line;
+    use crate::tui::ansi::{Hyperlink, Line};
 
     /// The 2026-09-03 screenshot, pinned at the stream: a bullet whose inline
     /// code token is wider than a narrow split pane stood as one row, twenty
@@ -2640,11 +2812,204 @@ mod tests {
             assert_eq!(super::trim_unfinished_markdown_link(intact), intact);
         }
         assert_eq!(super::trim_unfinished_markdown_link("문서 [see `x`](https://example.com/a(b)"), "문서 ");
+        assert_eq!(super::trim_unfinished_markdown_link("See [one [two] three](path"), "See ");
+        assert_eq!(super::trim_unfinished_markdown_link("[note [guide](path"), "[note ");
         let mut stream = MarkdownStream::answer(60);
         stream.push("`[a](b`");
         stream.refresh_unfinished();
         let preview = plain_tail(&stream).join("\n");
         assert!(preview.trim_end().ends_with(" [a](b"), "{preview:?}");
+    }
+
+    #[test]
+    fn overlong_prose_keeps_the_latest_words_visible_and_commits_the_original_once() {
+        let mut stream = MarkdownStream::answer(80);
+        let mut source = "내용을 이어 씁니다. ".repeat(300);
+        source.truncate(source.floor_char_boundary(super::UNFINISHED_MAX_SOURCE - 1));
+        stream.push(&source);
+        stream.refresh_unfinished();
+        assert!(!stream.tail().is_empty());
+        for (width, chunk) in [(80, " 다음"), (40, " 글입니다."), (120, " 마지막")] {
+            stream.set_width(width);
+            stream.push(chunk);
+            source.push_str(chunk);
+            stream.refresh_unfinished();
+            assert!(plain_tail(&stream).join("").ends_with(chunk.trim_start()), "lost the new words at {width}");
+            assert_eq!(stream.drawn(), source.len());
+            assert!(stream.tick().is_empty(), "a preview is not scrollback");
+        }
+        let mut full = MarkdownStream::answer(120);
+        full.push(&source);
+        assert_eq!(stream.finish(), full.finish());
+    }
+
+    #[test]
+    fn crossing_the_preview_limit_keeps_the_rows_being_read_in_place() {
+        for opening in ["", "**Summary** ", "A `word` about ", "- First ", "> First "] {
+            let mut words = opening.to_string();
+            for n in 0..1364 {
+                write!(words, "w{n:04} ").expect("write to a string");
+            }
+            words.truncate(super::UNFINISHED_MAX_SOURCE - 8);
+            for (width, height) in [(40, 24), (80, 24), (120, 40), (200, 60)] {
+                let mut stream = MarkdownStream::answer(width);
+                stream.push(&words);
+                stream.refresh_unfinished_in(height);
+                let before = plain_tail(&stream);
+                crate::tui::markdown::probe::reset();
+                stream.push("다음글 ");
+                stream.refresh_unfinished_in(height);
+                let after = plain_tail(&stream);
+                assert!(crate::tui::markdown::probe::read().1 <= super::UNFINISHED_MAX_SOURCE);
+                // At 200x60 even the first row is still on screen.
+                let reading = &before[before.len().saturating_sub(height)..before.len() - 1];
+                assert!(after.windows(reading.len()).any(|rows| rows == reading), "reflow: {opening:?} at {width}");
+                assert!(after.last().is_some_and(|line| line.trim_end().ends_with("다음글")));
+                stream.push(&"and more words ".repeat(20));
+                stream.refresh_unfinished_in(height);
+                let preview = plain_tail(&stream);
+                let (_, skipped) = stream.live_tail();
+                let final_rows: Vec<_> = stream.finish().iter().map(Line::plain).collect();
+                assert_eq!(skipped + preview.len(), final_rows.len() - 1, "hidden rows at {width}");
+                assert!(final_rows.ends_with(&preview), "changed on commit: {opening:?} at {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_first_delta_and_a_wider_pane_show_the_same_rows_as_commit() {
+        let mut words = "- First ".to_string();
+        for n in 0..1380 {
+            write!(words, "w{n:04} ").expect("write to a string");
+        }
+        let mut stream = MarkdownStream::answer(80);
+        stream.push(&words);
+        for (width, height) in [(80, 24), (80, 144), (200, 60), (40, 24)] {
+            stream.set_width(width);
+            stream.refresh_unfinished_in(height);
+            let (rows, skipped) = stream.live_tail();
+            let mut full = MarkdownStream::answer(width);
+            full.push(&words);
+            let expected: Vec<_> = full.finish().into_iter().skip(1).map(|row| row.plain()).collect();
+            assert_eq!(rows.len() + skipped, expected.len(), "lost rows at {width}");
+            assert!(rows.len() >= height.min(expected.len()), "unused space at {width}x{height}");
+            assert_eq!(plain_tail(&stream), expected[skipped..]);
+            assert!(stream.tick().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_formatted_last_row_survives_the_preview_limit() {
+        for closing in ["**highlight**", "`token`", "다시 **읽는** 글입니다."] {
+            let mut words = "words ".repeat(1400);
+            words.truncate(super::UNFINISHED_MAX_SOURCE - closing.len() - 8);
+            words.push_str(closing);
+            let mut stream = MarkdownStream::answer(200);
+            stream.push(&words);
+            stream.refresh_unfinished_in(60);
+            stream.push(" 다음글");
+            stream.refresh_unfinished_in(60);
+            let preview = plain_tail(&stream);
+            let final_rows: Vec<_> = stream.finish().iter().map(Line::plain).collect();
+            assert_eq!(preview, final_rows[1..], "{closing}");
+        }
+    }
+
+    #[test]
+    fn a_preview_can_roll_inside_styled_text_without_rewrapping_or_losing_links() {
+        for (start, phrase) in [
+            ("", "a [link](https://example.com/x \"go\") here "),
+            ("", "a `hi there` **em** "),
+            ("## ", "words "),
+        ] {
+            let text = format!("{start}{}", phrase.repeat((super::UNFINISHED_MAX_SOURCE - start.len()) / phrase.len()));
+            for width in [80, 120, 200] {
+                let mut stream = MarkdownStream::answer(width);
+                stream.push(&text);
+                stream.refresh_unfinished_in(40);
+                stream.push(phrase);
+                stream.refresh_unfinished_in(40);
+                let (rows, skipped) = stream.live_tail();
+                let preview = rows.into_owned();
+                let settled = stream.finish();
+                assert_eq!(skipped + preview.len(), settled.len() - 1, "{phrase} at {width}");
+                for (shown, done) in preview.iter().zip(&settled[1 + skipped..]) {
+                    assert_eq!(shown.spans, done.spans, "{start}{phrase} at {width}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_window_can_still_close_inline_marks_for_display() {
+        for mark in ["**", "`", "~~"] {
+            let text = format!("{mark}{}next{mark}", "words ".repeat(2800));
+            let mut stream = MarkdownStream::answer(80);
+            stream.push(&text);
+            stream.refresh_unfinished_in(24);
+            let (rows, skipped) = stream.live_tail();
+            let preview = rows.into_owned();
+            let settled = stream.finish();
+            assert_eq!(skipped + preview.len(), settled.len() - 1, "{mark}");
+            for (shown, done) in preview.iter().zip(&settled[1 + skipped..]) {
+                assert_eq!(shown.spans, done.spans, "{mark}");
+            }
+        }
+    }
+
+    #[test]
+    fn closing_a_link_counts_the_bytes_held_back_in_the_previous_frame() {
+        let mut stream = MarkdownStream::answer(80);
+        stream.push(&"words ".repeat(1359));
+        stream.push("[guide](https://example.com/");
+        stream.refresh_unfinished_in(24);
+        stream.push("path(a)) done");
+        stream.refresh_unfinished_in(24);
+        let (rows, skipped) = stream.live_tail();
+        let preview = rows.into_owned();
+        let settled = stream.finish();
+        assert_eq!(skipped + preview.len(), settled.len() - 1);
+        assert_eq!(preview.last().expect("preview").spans, settled.last().expect("answer").spans);
+    }
+
+    #[test]
+    fn a_link_that_closes_in_the_rolling_preview_keeps_its_target() {
+        let mut stream = MarkdownStream::answer(80);
+        stream.push(&"words ".repeat(1364));
+        stream.push("[note ");
+        stream.refresh_unfinished_in(24);
+        for chunk in ["[guide](https://example.com/", "path(a)", " \"title )\""] {
+            stream.push(chunk);
+            stream.refresh_unfinished_in(24);
+            let rows = plain_tail(&stream).join("");
+            assert!(!rows.contains("guide") && !rows.contains("example.com"));
+        }
+        stream.push(") done");
+        stream.refresh_unfinished_in(24);
+        let rows = stream.tail();
+        let target = rows.iter().flat_map(|line| &line.spans)
+            .find(|span| span.text == "guide")
+            .and_then(|span| span.link.as_ref());
+        assert_eq!(target.map(Hyperlink::as_str), Some("https://example.com/path(a)"));
+    }
+
+    #[test]
+    fn preview_overflow_does_not_expose_a_partial_link_destination() {
+        let mut stream = MarkdownStream::answer(80);
+        stream.push("Read this [guide](https://example.com/");
+        stream.refresh_unfinished();
+        stream.push(&"hidden/".repeat(2000));
+        stream.refresh_unfinished();
+        let preview = plain_tail(&stream).join("");
+        assert!(preview.contains("Read this") && !preview.contains("hidden"), "{preview:?}");
+        for chunk in ["(section", r")\", ")hidden", " \"title ", ")\""] {
+            stream.push(chunk);
+            stream.refresh_unfinished();
+            assert_eq!(plain_tail(&stream).join(""), preview);
+        }
+        stream.push(") done");
+        stream.refresh_unfinished();
+        assert!(plain_tail(&stream).join("").ends_with("guide done"));
     }
 
     #[test]

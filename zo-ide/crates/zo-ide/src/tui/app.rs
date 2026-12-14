@@ -12,6 +12,7 @@
 //! 유휴에서 컴포저가 비어 있으면 Ctrl-C 두 번이 종료, 비어 있지 않으면
 //! 한 번은 지우기다.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -2089,7 +2090,7 @@ impl Ui {
         let is_text = matches!(self.segment, Segment::Text(..));
         let (now_drawn, out) = match &mut self.segment {
             Segment::Text(_, stream) | Segment::Reasoning(_, stream) => {
-                stream.refresh_unfinished();
+                stream.refresh_unfinished_in(usize::from(self.painter.rows()));
                 let now_drawn = stream.drawn();
                 let out = if stream.is_draining() {
                     stream.tick()
@@ -2629,41 +2630,30 @@ impl Ui {
     /// 미확정 꼬리가 앉는다. 끝났지만 아직 안 접힌 도구 셀도 이 칸에 남는다
     /// (`should_flush` 가 거짓인 동안).
     ///
-    /// 두 번째 값은 "꼬리가 칸을 쥐었는가" — 그때 codex 는 Working 줄을
-    /// 감춘다(`sync_active_stream_tail` → `hide_status_indicator`).
-    fn active_cell(&self, width: usize) -> (Vec<Line>, bool) {
+    /// Only a stream tail returns `Some`: the number of earlier rows it
+    /// already let go, before the view clips it to the remaining height.
+    fn active_cell(&self, width: usize) -> (Cow<'_, [Line]>, Option<usize>) {
+        let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
         if self.compact_turns() {
             if let Some(cell) = self.tool_cell.as_ref().filter(|cell| cell.uses_turns_live_rows()) {
-                let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
-                return (cell.turns_live_rows(width, elapsed, self.history_tail == HistoryTail::ToolCell), false);
+                let rows = cell.turns_live_rows(width, elapsed, self.history_tail == HistoryTail::ToolCell);
+                return (Cow::Owned(rows), None);
             }
         }
-        self.live_cell(width)
-    }
-
-    /// The one live cell: the running tool cell, the stream's unsettled tail,
-    /// a finished cell still open for its next call, or a quiet loop's row.
-    fn live_cell(&self, width: usize) -> (Vec<Line>, bool) {
-        let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
         if let Some(cell) = self.tool_cell.as_ref().filter(|cell| cell.is_active()) {
-            return (cell.lines(width, elapsed), false);
+            return (Cow::Owned(cell.lines(width, elapsed)), None);
         }
-        let tail = match &self.segment {
-            Segment::None => Vec::new(),
-            Segment::Text(_, stream) | Segment::Reasoning(_, stream) => stream.tail(),
-        };
-        if !tail.is_empty() {
-            return (tail, true);
+        if let Segment::Text(_, stream) | Segment::Reasoning(_, stream) = &self.segment {
+            let (tail, skipped) = stream.live_tail();
+            if !tail.is_empty() {
+                return (tail, Some(skipped));
+            }
         }
-        match self.tool_cell.as_ref() {
-            Some(cell) => (cell.lines(width, elapsed), false),
-            None => (
-                self.quiet_loop_cell
-                    .as_ref()
-                    .map_or_else(Vec::new, |cell| cell.lines.clone()),
-                false,
-            ),
+        if let Some(cell) = &self.tool_cell {
+            return (Cow::Owned(cell.lines(width, elapsed)), None);
         }
+        let quiet = self.quiet_loop_cell.as_ref().map_or(&[][..], |cell| cell.lines.as_slice());
+        (Cow::Borrowed(quiet), None)
     }
 
     fn picker(&self) -> Option<&ModelMenu> {
@@ -2924,7 +2914,8 @@ impl Ui {
                 .unwrap_or(&self.composer)
         };
         let popup = self.popup();
-        let (active, tail_owns_slot) = self.active_cell(self.painter.cols() as usize);
+        let (active, skipped) = self.active_cell(self.painter.cols() as usize);
+        let tail_owns_slot = skipped.is_some();
         let pending_input = self.pending_input.lines(self.painter.cols() as usize);
         let display_effort = self.footer_effort();
         let context_used_tokens = self
@@ -2977,7 +2968,7 @@ impl Ui {
             now,
             status: self.status.as_ref(),
             pending_input: (!pending_input.is_empty()).then_some(pending_input.as_slice()),
-            active: (!active.is_empty()).then_some(active.as_slice()),
+            active: (!active.is_empty()).then_some(active.as_ref()),
             // Where an answer shows as it is written, the working row stands
             // aside while the answer's words come ([`Self::words_come`]).
             tail_owns_slot: self.words_come(),
@@ -3013,7 +3004,7 @@ impl Ui {
         let model_band = (!parked_active)
             .then(|| self.picker().map(|menu| menu.focus_style))
             .flatten();
-        let built = view::build_with_model_band(&frame, model_band);
+        let built = view::build_with_model_band(&frame, model_band, skipped.unwrap_or(0));
         let dense = self.work_opens_dense(tail_owns_slot) || self.tail_continues_its_answer(tail_owns_slot);
         self.place(built, whole, dense)
     }
@@ -9811,7 +9802,7 @@ impl Ui {
         let Segment::Text(_, stream) = &mut self.segment else {
             return false;
         };
-        stream.refresh_unfinished();
+        stream.refresh_unfinished_in(usize::from(self.painter.rows()));
         stream.drawn() > 0
     }
 
@@ -12303,7 +12294,8 @@ mod tests {
     /// stands right under the transcript's last row ([`super::Ui::place`]),
     /// and the live rows.
     fn work_screen(ui: &super::Ui, width: usize) -> Vec<String> {
-        let (active, tail_owns_slot) = ui.active_cell(width);
+        let (active, skipped) = ui.active_cell(width);
+        let tail_owns_slot = skipped.is_some();
         let mut rows = history(ui);
         let dense = ui.work_opens_dense(tail_owns_slot) || ui.tail_continues_its_answer(tail_owns_slot);
         if !active.is_empty() && !dense {
