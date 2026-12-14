@@ -2970,10 +2970,12 @@ kbd {
   align-items: center;
   gap: var(--space-1);
   height: 24px;
-  /* Cap visual indent to two nested generations so Hangul titles stay readable
-   * on narrow sidebars (Apple HIG 2-level sidebar guideline); deeper rows keep
-   * their lineage guide and elbow below. */
-  --wt-agent-depth-cap: 2;
+  /* The lineage indent, from the same variable the board's cards use, so the
+   * two trees in this window step by the same amount (1-ee). The row keeps its
+   * actual depth, but four visible generations are enough for this narrow
+   * column; nested rows still carry a guide and elbow below when the margin
+   * reaches the cap. */
+  --wt-agent-depth-cap: 4;
   margin-left: calc(
     var(--nav-indent) +
     min(var(--card-depth, 0), var(--wt-agent-depth-cap)) * var(--nav-indent)
@@ -3020,11 +3022,8 @@ kbd {
   box-shadow: 0 0 0 var(--rule-width) var(--signal-ready-ink);
 }
 
-/* Who an agent row is (t-45938): 코디, 워커 or 사람, between the state dot and
- * the face. A word in a hairline box, not a colour alone — the three read
- * apart in either treatment and to a reader who sees no colour — and a box
- * no taller than the row's line, so a row with a chip is as tall as one
- * without. */
+/* Role chip (t-45938): 코디, 워커 or 사람 on a borderless tinted background,
+ * keeping row height unchanged and readable without colour alone. */
 .wt-agent-role {
   flex: none;
   padding: 0 var(--space-1);
@@ -3880,17 +3879,9 @@ svg.wt-agent-dot {
   display: none;
 }
 
-/* The word a 검증 대기 or 완료 row wears beside its name — the lane's own name
- * (`workspaceStateWord`), so a lane and the rows under it cannot say two
- * things once the reading has settled. It is the `.wt-default` chip's grammar
- * (a pixel shorter, the type scale's smallest, a 4px corner) in the two inks
- * the two states already have; the mark says it in shape, this says it in
- * words, and a row in the repository view has no lane header over it to say
- * it a third time.
- *
- * What does not fit is cut with an ellipsis (the full word is on the dot's
- * tooltip). Empty, it is not there — a row at work, or asking, or bare, has
- * nothing to add. */
+/* Status/landing chip beside a worktree name (15px tall, 4px corner):
+ * borderless soft tint at rest, unlike bordered `.wt-default`; stop states
+ * restore a border below. Ellipsises when narrow; hidden when empty. */
 .wt-landing,
 .wt-wall,
 .wt-phase {
@@ -3944,11 +3935,8 @@ svg.wt-agent-dot {
   color: var(--signal-ready-ink);
 }
 
-/* 2차 A (t-78107, 시안 6): unlanded is a quiet number, not a lit badge. The
- * amber stood on every branch with work in it — eight at once in the person's
- * 10-27 photo — and a colour that is always on says nothing. The count keeps
- * the plane's quiet ink (below) and loses its box. A clash keeps the halt
- * ink: that one stops a landing. */
+/* Quiet landing states (ahead, none, pending) drop both border and background;
+ * check and conflict restore a stop border below. */
 .wt-landing[data-landing="ahead"],
 .wt-landing[data-landing="none"],
 .wt-landing[data-landing="pending"] {
