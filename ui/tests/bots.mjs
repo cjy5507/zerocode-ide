@@ -1438,6 +1438,48 @@ async function checkBots213bFixes(page, baseUrl) {
     expect(await saveBtn.isEnabled() && (await saveBtn.getAttribute("data-saved")) !== "true", "213b #1b: refused append must leave button retryable");
   }, "&discussion");
 
+  // #8: editing a human message keeps textarea node and focus when room lock state changes
+  await stageB2Case(page, baseUrl, "213b #8: editing a human message keeps textarea and focus across room lock changes", async () => {
+    await page.evaluate(() => {
+      window.__TEST_STATE__.deltaListener({
+        kind: "turn_completed",
+        channel_id: "ch-main",
+        bot_id: "bot-research",
+        mood: "failed",
+        message: { seq: 6, channel_id: "ch-main", sender_id: "bot-research", kind: "turn_failed", text: "run", created_at_ms: Date.now() },
+      });
+    });
+    await frames();
+    const question = page.locator('#transcript-items .bots-msg[data-seq="3"]');
+    await question.locator(".bots-msg-edit-btn").click();
+    const edit = question.locator(".bots-msg-edit-input");
+    await edit.waitFor();
+    await edit.focus();
+    await edit.fill("한글 조합 중");
+    await page.evaluate(() => {
+      const s = window.__TEST_STATE__;
+      window.__TEST_EDIT_TEXTAREA__ = document.querySelector('#transcript-items .bots-msg[data-seq="3"] .bots-msg-edit-input');
+      s.rewindGate = new Promise((_, reject) => { s.rejectRewind = () => reject("channel_busy"); });
+    });
+    await question.locator(".bots-msg-edit-rewind-send").click();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.deltaListener({ kind: "bot_mood", channel_id: "ch-main", bot_id: "bot-research", mood: "working" });
+    });
+    await frames();
+    const lockedSame = await page.evaluate(() => {
+      const cur = document.querySelector('#transcript-items .bots-msg[data-seq="3"] .bots-msg-edit-input');
+      return cur === window.__TEST_EDIT_TEXTAREA__ && cur?.value === "한글 조합 중";
+    });
+    expect(lockedSame, "213b #8: locking room while editing must not remount textarea");
+    await page.evaluate(() => window.__TEST_STATE__.rejectRewind());
+    await frames();
+    const unlockedSame = await page.evaluate(() => {
+      const cur = document.querySelector('#transcript-items .bots-msg[data-seq="3"] .bots-msg-edit-input');
+      return cur === window.__TEST_EDIT_TEXTAREA__ && cur?.value === "한글 조합 중";
+    });
+    expect(unlockedSame, "213b #8: unlocking room while editing must not remount textarea");
+  }, "&v3-phase1&edit-files");
+
 }
 
 async function checkRoomReturns(page, baseUrl) {

@@ -975,6 +975,9 @@
     const shape = [ch, msg.seq, msg.kind, facts.first ? 1 : 0, facts.last ? 1 : 0, facts.divider ? 1 : 0, facts.replyTo];
     if (msg.kind === "human") {
       const editingSig = !msg._live && !msg._optimistic && isEditingHumanMsg(ch, msg.seq) ? 1 : 0;
+      if (editingSig) {
+        return [ch, msg.seq, msg.kind, facts.first ? 1 : 0, facts.divider ? 1 : 0, facts.replyTo, "editing"].join("|");
+      }
       const attSig = (msg.attachments || []).map((a) => `${a.stored_rel_path || a.display_path || a.path}:${a.is_image ? 1 : 0}`).join(",");
       return [...shape, msg.text?.length || 0, msg.attachments?.length || 0, attSig, editingSig, afterSig, lockedSig].join("|");
     }
