@@ -8708,7 +8708,7 @@ registerI18nCatalog("zh", {
     "bots.memorySource": "用 Markdown 编辑记忆",
     "bots.memoryCurrent": "与已保存的角色和记忆比较",
     "bots.memoryHeading": "请先输入记忆标题，例如 {{heading}}。",
-    "bots.memoryFull": "记忆超出上限。请缩短内容后重新保存。",
+    "bots.memoryFull": "{{bot}} 的记忆超出上限。请在 {{bot}} 的「角色 · 记忆」编辑中缩短内容后再保存。",
     "bots.memoryChanged": "已保存的角色或记忆发生了变化。请与草稿比较后再保存。",
     "bots.saveMemoryFirst": "请先保存对 {{bot}} 记忆的修改。",
     "bots.wireHintCodex": "Codex app-server：按账号与工作区共享单进程 + 支持 turn/steer",

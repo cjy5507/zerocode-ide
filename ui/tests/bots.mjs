@@ -1414,6 +1414,32 @@ async function checkRoomNamesAndUnread(page, baseUrl) {
 
 /* 1.1.202: the person's Stop ends a running turn and keeps nothing of the bot's; a question a bot asks is a card of its
  * own, with its choices and a line for the person's own words, and is never an allow or a refusal. */
+async function checkBots213bFixes(page, baseUrl) {
+  const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  // #1b: memory_too_large message names the bot and where to shorten it (역할·기억 편집)
+  await stageB2Case(page, baseUrl, "213b #1b: full memory refusal names the bot and its Role · Memory editor", async () => {
+    await page.evaluate(() => {
+      const bridge = window.__BOTS_BRIDGE__;
+      const orig = bridge.invoke;
+      bridge.invoke = (cmd, ...args) => cmd === "bots_append_memory"
+        ? Promise.reject("memory_too_large")
+        : orig(cmd, ...args);
+    });
+    const saveBtn = page.locator(".bots-btn-memory-save").first();
+    await saveBtn.waitFor();
+    await saveBtn.click();
+    await page.waitForFunction(() => document.querySelector("#last-compile-info")?.textContent?.trim());
+    const note = (await page.locator("#last-compile-info").textContent()).trim();
+    expect(
+      note.includes("기획봇") && note.includes("역할") && note.includes("기억"),
+      `213b #1b: memory_too_large must name the bot and Role · Memory editor, got: ${note}`,
+    );
+    expect(await saveBtn.isEnabled() && (await saveBtn.getAttribute("data-saved")) !== "true", "213b #1b: refused append must leave button retryable");
+  }, "&discussion");
+
+}
+
 async function checkRoomReturns(page, baseUrl) {
   const main = page.locator('.bots-channel-btn[data-channel-id="ch-main"]');
   const design = page.locator('.bots-channel-btn[data-channel-id="ch-design"]');
@@ -11573,6 +11599,7 @@ async function main() {
   await checkBotOwnership(page, baseUrl);
   await checkBotDraftRecovery(page, baseUrl);
   await checkRoomReturns(page, baseUrl);
+  await checkBots213bFixes(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();

@@ -8709,7 +8709,7 @@ registerI18nCatalog("en", {
     "bots.memorySource": "Edit memory as Markdown",
     "bots.memoryCurrent": "Compare with saved role and memory",
     "bots.memoryHeading": "Start with a memory heading such as {{heading}}.",
-    "bots.memoryFull": "Memory is over the limit. Shorten it and save again.",
+    "bots.memoryFull": "{{bot}}'s memory is over the limit. Shorten it in {{bot}}'s Role · Memory editor and save again.",
     "bots.memoryChanged": "The role or memory changed. Compare it with your draft before saving again.",
     "bots.saveMemoryFirst": "Save your edits to {{bot}}'s memory first.",
     "bots.wireHintCodex": "Codex app-server: 1 shared process per account/workspace + mid-turn steer",

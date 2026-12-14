@@ -8709,7 +8709,7 @@ registerI18nCatalog("ja", {
     "bots.memorySource": "記憶を Markdown で編集",
     "bots.memoryCurrent": "保存済みの役割・記憶と比較",
     "bots.memoryHeading": "先頭に {{heading}} などの記憶の見出しを入れてください。",
-    "bots.memoryFull": "記憶が上限を超えています。内容を短くしてから保存してください。",
+    "bots.memoryFull": "{{bot}} の記憶が上限を超えています。{{bot}} の「役割 · 記憶」編集で内容を短くしてから保存してください。",
     "bots.memoryChanged": "保存済みの役割または記憶が変わりました。下書きと比較してから保存してください。",
     "bots.saveMemoryFirst": "先に {{bot}} の記憶の編集を保存してください。",
     "bots.wireHintCodex": "Codex app-server: アカウント/作業領域ごとに1プロセス共有 + turn/steer対応",

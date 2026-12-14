@@ -1540,7 +1540,7 @@
           if (docs?.bot_id === targetBotId) syncInspectorDocs(docs);
           if (state.activeChannelId === channelId) dom.compileInfo.textContent = "";
         } catch (err) {
-          if (state.activeChannelId === channelId) dom.compileInfo.textContent = plainError(err);
+          if (state.activeChannelId === channelId) dom.compileInfo.textContent = plainError(err, { bot });
         } finally {
           state.savingMemoryKeys.delete(key);
           savingDocs.delete(targetBotId);
@@ -1971,7 +1971,7 @@
   /* What a failed call says to the person: one sentence in their language, never the words the backend failed with —
    * a Rust error's text, an enum's name or `Error: …`. A refusal the window knows has its own sentence; any other
    * failure is told as one that did not go through (audit item 2). */
-  function plainError(err) {
+  function plainError(err, ctx = {}) {
     const words = errorWords(err);
     const known = [
       // The draft's wall was reached (`timed_out`, the backend's own word for it).
@@ -1986,7 +1986,9 @@
       [/ROLE\.md cannot be empty/i, () => t("bots.errRoleEmpty", "역할을 비워 둘 수 없습니다.")],
       [/ROLE\.md size .* exceeds limit/i, () => t("bots.errRoleLong", "역할이 너무 깁니다. 줄인 뒤 저장하세요.")],
       [/^memory_heading_required$/, () => t("bots.memoryHeading", "첫 줄에 {{heading}} 같은 기억 제목을 넣어 주세요.", { heading: state.memoryHeadings[0] })],
-      [/^memory_too_large$/, () => t("bots.memoryFull", "기억이 한도를 넘었습니다. 내용을 줄이고 다시 저장하세요.")],
+      [/^memory_too_large$/, () => t("bots.memoryFull", "{{bot}}의 기억이 한도를 넘었습니다. {{bot}}의 역할·기억 편집에서 내용을 줄인 뒤 다시 저장하세요.", {
+        bot: ctx?.bot || activeBot()?.name || state.activeBotId || "bot",
+      })],
       [/^docs_changed$/, () => t("bots.memoryChanged", "저장된 역할이나 기억이 바뀌었습니다. 원문과 비교한 뒤 다시 저장하세요.")],
       [/routine interval .* below minimum/i, () => t("bots.errRoutineShort", "반복 간격은 {{min}}분 이상이어야 합니다.", { min: dom.routineMinutes.min })],
       [/^bot_id_reserved$/, () => t("bots.botIdReserved", "기존 루틴이 쓰는 ID입니다. 다른 ID를 쓰거나 그 루틴을 먼저 삭제하세요.")],
@@ -7870,7 +7872,7 @@
       } catch (err) {
         if (state.activeBotId !== botId) return;
         if (errorWords(err) === "docs_changed") await loadInspectorDocs(botId);
-        else dom.inspectorFeedback.textContent = plainError(err);
+        else dom.inspectorFeedback.textContent = plainError(err, { bot: botName(botId) });
       } finally {
         savingDocs.delete(botId);
         syncDocControls();

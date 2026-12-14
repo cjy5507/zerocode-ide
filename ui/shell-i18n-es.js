@@ -8715,7 +8715,7 @@ registerI18nCatalog("es", {
     "bots.memorySource": "Editar la memoria en Markdown",
     "bots.memoryCurrent": "Comparar con el rol y la memoria guardados",
     "bots.memoryHeading": "Empieza con un encabezado de memoria como {{heading}}.",
-    "bots.memoryFull": "La memoria supera el límite. Acorta el texto y vuelve a guardarlo.",
+    "bots.memoryFull": "La memoria de {{bot}} supera el límite. Acórtala en el editor Rol · Memoria de {{bot}} y vuelve a guardarla.",
     "bots.memoryChanged": "El rol o la memoria ha cambiado. Compara la versión guardada con tu borrador antes de guardar.",
     "bots.saveMemoryFirst": "Guarda primero los cambios en la memoria de {{bot}}.",
     "bots.wireHintCodex": "Codex app-server: 1 proceso compartido + turn/steer",

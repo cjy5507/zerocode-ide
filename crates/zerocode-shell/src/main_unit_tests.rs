@@ -43673,6 +43673,49 @@ mod bots_providers {
         assert_eq!(save(&kept.memory_md).unwrap().memory_md, initial.memory_md);
         assert_eq!(save(&initial.memory_md).unwrap_err(), "docs_changed");
 
+        // 1.1.212-shaped full MEMORY.md (~8,192 B): append must refuse with memory_too_large
+        // and leave both MEMORY.md bytes and saved_memory_seqs untouched.
+        let mut legacy = zerocode_core::bots::MemoryDocument::default();
+        let legacy_items: Vec<String> = (0..120)
+            .map(|i| format!("Legacy fact #{i:03}: {}", "a".repeat(60)))
+            .collect();
+        legacy.append_proposal_dedup(
+            "Confirmed Facts",
+            &legacy_items,
+            zerocode_core::bots::MAX_MEMORY_BYTES,
+        );
+        let legacy_rendered = legacy.render();
+        assert!(legacy_rendered.len() <= zerocode_core::bots::MAX_MEMORY_BYTES);
+        assert!(legacy_rendered.len() > zerocode_core::bots::MAX_MEMORY_BYTES - 256);
+        let mem_path = dir.path().join("bots/bots/bot-mem/MEMORY.md");
+        std::fs::write(&mem_path, &legacy_rendered).unwrap();
+        assert_eq!(
+            append_memory_to_bot_docs(
+                dir.path(),
+                "bot-mem",
+                "Decisions",
+                &[format!("Overflow decision: {}", "b".repeat(256))],
+            )
+            .unwrap_err(),
+            "memory_too_large"
+        );
+        assert_eq!(
+            std::fs::read(&mem_path).unwrap(),
+            legacy_rendered.as_bytes()
+        );
+        assert!(!crate::bots_store::is_memory_seq_saved(dir.path(), "ch-main", 42).unwrap());
+
+        // Preamble before the first heading must refuse with memory_heading_required
+        // and keep MEMORY.md bytes untouched.
+        let preamble = "Loose preamble note\n## Confirmed Facts\n- keep\n";
+        std::fs::write(&mem_path, preamble).unwrap();
+        assert_eq!(
+            append_memory_to_bot_docs(dir.path(), "bot-mem", "Decisions", &["New item".into()])
+                .unwrap_err(),
+            "memory_heading_required"
+        );
+        assert_eq!(std::fs::read(&mem_path).unwrap(), preamble.as_bytes());
+
         assert_eq!(
             BotTurnErrorKind::classify("rate limit exceeded (429)", false),
             BotTurnErrorKind::RateLimited
