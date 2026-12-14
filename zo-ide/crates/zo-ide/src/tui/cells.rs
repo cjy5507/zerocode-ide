@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use runtime::message_stream::{SystemLevel, TodoResultItem, TodoResultStatus};
 
@@ -1755,11 +1756,14 @@ struct ProsePreview {
     /// Already outside the viewport, but still counted in "more lines".
     skipped: usize,
     scanned: usize,
+    /// Position of `text` in the preview, not the source: an image inside
+    /// a link may have its target shortened to `()` before the outer `]`.
+    offset: usize,
     labels: VecDeque<usize>,
     closed_label: Option<usize>,
     destination: Option<LinkDestination>,
-    /// A fallback cut must not land inside an earlier link target.
-    last_link_end: usize,
+    /// Completed links still in the window, in order of closing.
+    links: VecDeque<Range<usize>>,
     escaped: bool,
     code_ticks: usize,
     tick_run: usize,
@@ -1775,7 +1779,9 @@ struct LinkDestination {
 
 impl ProsePreview {
     fn visible<'a>(&self, text: &'a str) -> &'a str {
-        self.destination.as_ref().map_or(text, |link| &text[..link.label])
+        self.destination.as_ref().map_or(text, |link| {
+            text.get(..link.label.saturating_sub(self.offset)).unwrap_or_default()
+        })
     }
 
     /// Only the last row can still grow. Match it from the end: markup
@@ -1810,11 +1816,7 @@ impl ProsePreview {
             if self.text.len() + (line.len() - from) > UNFINISHED_MAX_SOURCE {
                 if let Some((cut, reopen)) = rows.last().and_then(|row| self.last_row_start(row)) {
                     self.text.replace_range(..cut, &reopen);
-                    let removed = cut - reopen.len();
-                    self.last_link_end = self.last_link_end.saturating_sub(removed);
-                    if let Some(link) = &mut self.destination {
-                        link.label -= removed;
-                    }
+                    self.shift(cut - reopen.len());
                     self.kept = rows.len() - 1;
                 }
             }
@@ -1828,6 +1830,13 @@ impl ProsePreview {
         rows
     }
 
+    fn shift(&mut self, removed: usize) {
+        self.offset += removed;
+        while self.links.front().is_some_and(|link| link.end <= self.offset) {
+            self.links.pop_front();
+        }
+    }
+
     fn append(&mut self, chunk: &str) {
         let len = self.text.len() + chunk.len();
         if len <= UNFINISHED_MAX_SOURCE {
@@ -1836,8 +1845,10 @@ impl ProsePreview {
         }
         // A large first delta or markup with no literal row to match:
         // leave space for the next deltas rather than reflowing every frame.
-        let cut = (len - UNFINISHED_MAX_SOURCE / 2).max(self.last_link_end);
-        self.last_link_end = 0;
+        // Skip the link the cut would split, not every newer link after it.
+        let middle = self.offset + len - UNFINISHED_MAX_SOURCE / 2;
+        let split = self.links.iter().rev().find(|link| link.start < middle && middle < link.end);
+        let cut = split.map_or(middle, |link| link.end) - self.offset;
         self.skipped += self.kept;
         self.kept = 0;
         if cut < self.text.len() {
@@ -1847,6 +1858,22 @@ impl ProsePreview {
             let start = chunk.ceil_char_boundary(cut - self.text.len());
             self.text.clear();
             self.text.push_str(&chunk[start..]);
+        }
+        self.shift(len - self.text.len());
+    }
+
+    fn append_target(&mut self, label: usize, target: &str) {
+        let end = self.offset + self.text.len() + target.len();
+        let fits = self.text.len() + target.len() <= UNFINISHED_MAX_SOURCE;
+        let has_label = label >= self.offset && self.text.as_bytes().get(label - self.offset) == Some(&b'[');
+        // A short completed link can survive a fallback cut. Don't evict
+        // an enclosing label for the sake of an image's hidden address.
+        let survives_cut = self.labels.is_empty() && end - label <= UNFINISHED_MAX_SOURCE / 2;
+        if has_label && (fits || survives_cut) {
+            self.append(target);
+            self.links.push_back(label..end);
+        } else {
+            self.append("()");
         }
     }
 
@@ -1888,18 +1915,11 @@ impl ProsePreview {
                     (None, b')') => {
                         link.depth -= 1;
                         if link.depth == 0 {
+                            let label = link.label;
                             let target = &line[link.open..=at];
-                            let has_label = self.text.as_bytes().get(link.label) == Some(&b'[');
                             self.destination = None;
                             if rolling {
-                                // A target bigger than the preview gets its
-                                // label now and its real link at commit.
-                                if has_label && self.text.len() + target.len() <= UNFINISHED_MAX_SOURCE {
-                                    self.text.push_str(target);
-                                } else {
-                                    self.append("()");
-                                }
-                                self.last_link_end = self.text.len();
+                                self.append_target(label, target);
                                 from = at + 1;
                             }
                         }
@@ -1915,16 +1935,15 @@ impl ProsePreview {
                     if self.labels.len() == UNFINISHED_MAX_SOURCE {
                         self.labels.pop_front();
                     }
-                    self.labels.push_back(at);
+                    self.labels.push_back(self.offset + self.text.len() + (at - from));
                 }
                 b']' => self.closed_label = self.labels.pop_back(),
                 b'(' => {
-                    if let Some(mut start) = closed {
+                    if let Some(label) = closed {
                         if rolling {
                             self.append(&line[from..at]);
-                            start = self.text.len().saturating_sub(at - start);
                         }
-                        self.destination = Some(LinkDestination { label: start, open: at, depth: 1, delimiter: None });
+                        self.destination = Some(LinkDestination { label, open: at, depth: 1, delimiter: None });
                     }
                 }
                 _ => {}
@@ -2991,6 +3010,27 @@ mod tests {
             .find(|span| span.text == "guide")
             .and_then(|span| span.link.as_ref());
         assert_eq!(target.map(Hyperlink::as_str), Some("https://example.com/path(a)"));
+    }
+
+    #[test]
+    fn shortening_an_image_target_keeps_the_outer_link_at_its_opening_bracket() {
+        // A long URL fills the source window without wrapping the displayed row.
+        for remaining in [128, 156] {
+            let mut stream = MarkdownStream::answer(80);
+            let path = "a".repeat(super::UNFINISHED_MAX_SOURCE - remaining);
+            stream.push(&format!("[top](https://example.com/{path}){}", "가".repeat(16)));
+            stream.refresh_unfinished_in(24);
+            let before = plain_tail(&stream);
+            stream.push("[![빌드](https://example.com/badge/build-passing.svg)](https://example.com/ci");
+            stream.refresh_unfinished_in(24);
+            assert_eq!(plain_tail(&stream), before);
+            stream.push(") done");
+            stream.refresh_unfinished_in(24);
+            assert!(plain_tail(&stream).join("").ends_with("빌드 done"));
+            assert!(stream.tail().iter().flat_map(|line| &line.spans).any(|span| {
+                span.text == "빌드" && span.link.as_ref().map(Hyperlink::as_str) == Some("https://example.com/ci")
+            }));
+        }
     }
 
     #[test]
