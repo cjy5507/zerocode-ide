@@ -7584,6 +7584,7 @@
         const idx = state.registry.bots.findIndex((b) => b.id === saved.id);
         if (idx >= 0) state.registry.bots[idx] = saved;
         else state.registry.bots.push(saved);
+        renderRoutines();
         rememberChannel(main_room);
         if (roleChangedInEdit) {
           const docsSaved = await invokePerson("bots_save_docs", {

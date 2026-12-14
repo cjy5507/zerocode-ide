@@ -1497,6 +1497,25 @@ async function checkBots213bFixes(page, baseUrl) {
     );
   }, "&v3-phase1&edit-files");
 
+  // #10 (R5): renaming a bot updates routine cards immediately while keeping bot_id
+  await stageB2Case(page, baseUrl, "213b #10 R5: renaming a bot updates routine card display name while keeping bot_id", async () => {
+    await page.click("#btn-toggle-inspector");
+    const meta = page.locator('#routines-list .bots-routine-card[data-routine-id="r-init-1"] .bots-routine-meta');
+    await meta.waitFor();
+    expect((await meta.textContent()).includes("기획봇"), `213b #10 R5: expected initial bot name in routine meta, got: ${await meta.textContent()}`);
+    await page.click("#btn-edit-bot");
+    await page.locator("#bot-modal").waitFor({ state: "visible" });
+    await page.fill("#form-bot-name", "전략봇");
+    await page.click("#btn-submit-bot");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    await frames();
+    const afterMeta = (await meta.textContent()).trim();
+    const keptBotId = await page.evaluate(() => window.__TEST_STATE__.bootstrap.routines.find((r) => r.spec.id === "r-init-1")?.spec?.bot_id);
+    expect(
+      afterMeta.includes("전략봇") && !afterMeta.includes("기획봇") && keptBotId === "bot-research",
+      `213b #10 R5: routine meta must reflect renamed bot while keeping bot_id (meta=${afterMeta}, bot_id=${keptBotId})`,
+    );
+  });
 }
 
 async function checkRoomReturns(page, baseUrl) {
