@@ -644,6 +644,9 @@ struct BotsRuntimeState {
     saved_routines: RoutineScheduler,
     routines_revision: u64,
     routines_unavailable: bool,
+    // Set after the first sync so a runtime file replacement does not fire past-due routines immediately.
+    routines_synced: bool,
+    routines_reloaded: bool,
     // A preview or refused edit may detect a change before the sweep can publish it.
     routine_update_pending: bool,
     deferred_routines: VecDeque<RoutineTickAction>,
@@ -668,11 +671,15 @@ struct BotsRuntimeState {
 
 impl BotsRuntimeState {
     fn sync_routines(&mut self, root: &Path, flush_progress: bool) -> Result<(), String> {
+        let was_unavailable = self.routines_unavailable;
         let updated = load_routines(root).and_then(|stored| {
             if stored != self.saved_routines {
                 self.deferred_routines.clear();
                 self.routines.clone_from(&stored);
                 self.saved_routines = stored;
+                if self.routines_synced {
+                    self.routines_reloaded = true;
+                }
             } else if flush_progress && stored != self.routines {
                 save_routines(root, &self.routines).map_err(|_| "routine_save_failed")?;
                 self.saved_routines.clone_from(&self.routines);
@@ -681,6 +688,10 @@ impl BotsRuntimeState {
             }
             Ok(true)
         });
+        if updated.is_ok() && was_unavailable {
+            self.routines_reloaded = true;
+        }
+        self.routines_synced = true;
         if matches!(updated, Ok(true)) || self.routines_unavailable != updated.is_err() {
             self.routines_revision += 1;
             self.routine_update_pending = true;
@@ -2542,6 +2553,9 @@ impl BotsRuntime {
         let mut state = self.lock_state();
         if state.routines_unavailable {
             return Vec::new();
+        }
+        if std::mem::take(&mut state.routines_reloaded) {
+            return state.routines.sweep_skipping(now_ms, |_| true);
         }
         state.routines.sweep_skipping(now_ms, skip)
     }
@@ -4960,7 +4974,11 @@ mod tests {
         assert!(matches!(rt.persist_routine_progress(root), (true, None)));
         save_routines(root, &saved).unwrap();
         rt.hydrate_routines(root);
-        assert_eq!(rt.sweep_routines(due).len(), 1);
+        assert!(
+            rt.sweep_routines(due).is_empty(),
+            "restored past-due schedule waits for its next window"
+        );
+        assert_eq!(rt.sweep_routines(due * 2).len(), 1);
     }
 
     #[test]
@@ -5057,6 +5075,42 @@ mod tests {
             .edit_routines(root, TurnHand::Person, |r| r.remove("r-daily"))
             .unwrap();
         assert!(removed.routines.is_empty() && load_routines(root).unwrap().list().is_empty());
+    }
+
+    #[test]
+    fn recovered_routines_with_past_due_time_wait_for_next_window() {
+        use zerocode_core::bots::MIN_INTERVAL_MS;
+
+        let config = tempfile::tempdir().unwrap();
+        let root = config.path();
+        let rt = BotsRuntime::default();
+        rt.edit_routines(root, TurnHand::Person, |r| r.register(daily_check(), 0))
+            .unwrap();
+        let backup = load_routines(root).unwrap();
+        let file = root.join("bots/routines.json");
+
+        // Corrupt the live schedule while running, then restore an older backup
+        // whose `next_run_ms` is already in the past.
+        std::fs::write(&file, b"{ broken").unwrap();
+        assert!(!rt.persist_routine_progress(root).0);
+        save_routines(root, &backup).unwrap();
+
+        let now_ms = 10 * MIN_INTERVAL_MS;
+        let (ready, update) = rt.persist_routine_progress(root);
+        assert!(ready);
+        assert!(update.is_some());
+
+        assert!(
+            rt.sweep_routines(now_ms).is_empty(),
+            "restoring a past-due routines file while running must not fire immediately"
+        );
+        let recovered = rt.routines_snapshot().routines.remove(0);
+        assert_eq!(recovered.last_run_ms, None);
+        assert!(recovered.next_run_ms > now_ms);
+
+        let actions = rt.sweep_routines(recovered.next_run_ms);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].routine_id, "r-daily");
     }
 
     /// The person's Stop ends one turn and only that turn: its waiter wakes
