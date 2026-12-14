@@ -25,6 +25,8 @@ use super::ansi::{Line, Span, Style};
 use super::cells::{prefixed, Prefix};
 use super::markdown;
 use super::palette;
+use super::strings::TOOL_CALL_INTERRUPTED;
+use super::tools::ToolOutcomeKind;
 use super::wrap::wrap_line;
 use crate::session::plain_session::ReplayItem;
 
@@ -550,29 +552,21 @@ fn render_item(item: &Entry, width: usize, out: &mut Vec<Line>) {
             out.extend(wrap_line(&head, width, &Span::raw("  ")));
             // The reason this overlay exists: the committed cell folds this
             // body away, so print it whole.
-            let result_prefix = glyphs.result_first;
-            match output {
-                Some(body) => {
-                    use super::tools::ToolOutcomeKind;
-                    let kind = outcome.unwrap_or_else(|| ToolOutcomeKind::from_stored(name, body, *is_error, false));
-                    let (marker, marker_style) = match kind {
-                        ToolOutcomeKind::NotRun => (format!("{result_prefix}not run "), Style::new().fg(palette::NOTICE_WARN)),
-                        ToolOutcomeKind::Interrupted => (format!("{result_prefix}interrupted "), Style::new().fg(palette::NOTICE_WARN)),
-                        ToolOutcomeKind::Failed => (format!("{result_prefix}error "), Style::new().fg(palette::TOOL_FAIL)),
-                        ToolOutcomeKind::Succeeded => (result_prefix.to_string(), Style::new().dim()),
-                    };
-                    push_body(out, Span::new(marker, marker_style), body, width, Style::new().dim());
-                }
-                None => {
-                    push_body(
-                        out,
-                        Span::new(format!("{result_prefix}interrupted "), Style::new().fg(palette::NOTICE_WARN)),
-                        super::strings::TOOL_CALL_INTERRUPTED,
-                        width,
-                        Style::new().dim(),
-                    );
-                }
-            }
+            let (kind, body) = match output {
+                Some(body) => (outcome.unwrap_or_else(|| ToolOutcomeKind::from_stored(name, body, *is_error, false)), body.as_str()),
+                None => (ToolOutcomeKind::Interrupted, TOOL_CALL_INTERRUPTED),
+            };
+            let warn = Style::new().fg(palette::NOTICE_WARN);
+            let (label, style) = match kind {
+                ToolOutcomeKind::NotRun => ("not run ", warn),
+                // The fallback message already names the outcome.
+                ToolOutcomeKind::Interrupted if body == TOOL_CALL_INTERRUPTED => ("", warn),
+                ToolOutcomeKind::Interrupted => ("interrupted ", warn),
+                ToolOutcomeKind::Failed => ("error ", Style::new().fg(palette::TOOL_FAIL)),
+                ToolOutcomeKind::Succeeded => ("", Style::new().dim()),
+            };
+            let marker = Span::new(format!("{}{label}", glyphs.result_first), style);
+            push_body(out, marker, body, width, Style::new().dim());
         }
     }
     out.push(Line::empty());
@@ -944,6 +938,12 @@ mod tests {
                 output: None,
                 is_error: true, outcome: None,
             },
+            ReplayItem::ToolCall {
+                name: "bash".into(),
+                input: "cargo check".into(),
+                output: Some(super::super::strings::TOOL_CALL_INTERRUPTED.into()),
+                is_error: true, outcome: Some(super::super::tools::ToolOutcomeKind::Interrupted),
+            },
         ];
         let mut transcript = Transcript::new(&items, 100);
         transcript.key(key(KeyCode::Home));
@@ -951,6 +951,7 @@ mod tests {
         let result_prefix = crate::tui::style::glyphs().result_first;
         assert!(shown.contains(&format!("{result_prefix}error test failed")), "{shown}");
         assert!(shown.contains(&format!("{result_prefix}not run Permission audit:")), "{shown}");
-        assert!(shown.contains(&format!("{result_prefix}interrupted interrupted before its result")), "{shown}");
+        assert_eq!(shown.matches(&format!("{result_prefix}interrupted before its result")).count(), 2, "{shown}");
+        assert!(!shown.contains("interrupted interrupted"), "{shown}");
     }
 }

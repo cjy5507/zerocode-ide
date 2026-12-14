@@ -32,8 +32,12 @@
 //! 그대로 온다 — 파이프 로드가 이미 번호로 답을 받기 때문이다
 //! (`ide::prompt::parse_question_answer`).
 
-use runtime::message_stream::{QuestionOption, QuestionStep, UserQuestionPrompt};
+use runtime::message_stream::questions::{parse_questions, DISMISSED_WITHOUT_ANSWER};
+use runtime::message_stream::{QuestionOption, QuestionStep, SystemLevel, UserQuestionPrompt};
+use serde_json::Value;
 
+use super::ansi::Line;
+use super::cells;
 use super::strings;
 use super::view::{PickerRow, Question, QuestionCall, QuestionTab, Tip};
 
@@ -66,6 +70,39 @@ pub fn progress_at(index: usize, total: usize, chip: Option<&str>) -> String {
 pub fn label(header: Option<&str>, question: &str) -> String {
     let chip = header.map(str::trim).filter(|chip| !chip.is_empty());
     crate::util::ansi::sanitize_inline(chip.unwrap_or_else(|| question.lines().next().unwrap_or_default().trim()))
+}
+
+/// Replay has the submitted answers, never the drafts on the live tabs.
+pub(super) fn saved_cell(input: &Value, output: &str, is_error: bool, width: usize) -> Option<Vec<Line>> {
+    let mut answers = if is_error {
+        if output != DISMISSED_WITHOUT_ANSWER { return None; }
+        serde_json::Map::new()
+    } else {
+        let mut result: Value = serde_json::from_str(output).ok()?;
+        if result["status"] != "answered" { return None; }
+        let Value::Object(answers) = result.get_mut("answers")?.take() else { return None };
+        answers
+    };
+    let questions = parse_questions(input).ok()?;
+    let mut rows = Vec::with_capacity(questions.len());
+    for question in questions {
+        let label = label(question.header.as_deref(), &question.question);
+        let picks = match answers.remove(&question.question) {
+            Some(Value::String(answer)) => Some(vec![answer]),
+            Some(Value::Array(choices)) => Some(choices.into_iter().map(|choice| {
+                if let Value::String(text) = choice { Some(text) } else { None }
+            }).collect::<Option<Vec<_>>>()?),
+            None => None,
+            _ => return None,
+        };
+        rows.push((label, picks));
+    }
+    if is_error && rows.len() > 1 {
+        // The receipt cannot tell which tabs were filled before dismissal.
+        let labels = rows.into_iter().map(|(label, _)| label).collect::<Vec<_>>().join(" · ");
+        return Some(cells::system_cell(SystemLevel::Info, &format!("Questions (interrupted) · {labels}"), width));
+    }
+    Some(cells::question_cell(&rows, is_error, width))
 }
 
 /// Every question of `step` with its label and its answer as it stands.

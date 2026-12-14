@@ -42,6 +42,7 @@ use std::cell::{OnceCell, RefCell};
 use std::time::{Duration, Instant};
 
 use core_types::helper_run::FACT_SEPARATOR;
+use runtime::message_stream::questions::DISMISSED_WITHOUT_ANSWER;
 use runtime::message_stream::{
     AgentResultStatus, BashResult, DiffLineKind, DiffView, TodoResultItem, ToolPreview,
     ToolResultBody,
@@ -54,6 +55,7 @@ use super::wrap::wrap_line;
 
 /// 한 셀에 묶는 도구 호출 수 상한 — codex `exec_cell/model.rs::MAX_GROUPED_COMMANDS`.
 pub(super) const MAX_GROUPED_CALLS: usize = 32;
+pub(super) const ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
 /// 도구 출력 미리보기가 차지할 수 있는 화면 행 수.
 ///
 /// codex 는 두 단으로 자른다: `output_lines` 가 논리 줄을
@@ -456,7 +458,8 @@ fn pick_error_line(text: &str) -> Option<&str> {
 }
 
 fn first_failure_reason(done: &Outcome, kind: &ToolKind) -> Option<String> {
-    if done.ok || done.declined {
+    // An interrupted call has a status but no error output of its own.
+    if done.ok || done.declined || done.kind() == ToolOutcomeKind::Interrupted {
         return None;
     }
     let line = pick_error_line(&done.stderr).or_else(|| pick_error_line(&done.output))?;
@@ -1009,14 +1012,16 @@ pub struct Outcome {
 }
 
 impl ToolOutcomeKind {
-    /// Read the runtime's own marks — a call it refused before running
-    /// (`not_run`: a policy verdict or a refusal), an exit code — never the
-    /// words a result holds, which a command can print too.
+    /// A refusal or an actual process exit takes precedence over the exact
+    /// interruption receipts: a process can print those words too.
     pub(crate) fn from_evidence(is_error: bool, not_run: bool, output: &str, exit: Option<i32>) -> Self {
         if not_run { return Self::NotRun; }
         if !is_error && exit.unwrap_or(0) == 0 { return Self::Succeeded; }
         if exit.is_some() { return Self::Failed; }
-        if output == super::strings::TOOL_CALL_INTERRUPTED { Self::Interrupted } else { Self::Failed }
+        match output {
+            super::strings::TOOL_CALL_INTERRUPTED | runtime::CANCELLED_TOOL_RESULT => Self::Interrupted,
+            _ => Self::Failed,
+        }
     }
 
     pub(crate) fn from_body(is_error: bool, body: &ToolResultBody, output: &str) -> Self {
@@ -1028,6 +1033,9 @@ impl ToolOutcomeKind {
     /// A saved result's class. `not_run` is the record's own mark
     /// ([`core_types::session::DeclineKind::is_tool_verdict`]).
     pub(crate) fn from_stored(name: &str, raw: &str, is_error: bool, not_run: bool) -> Self {
+        if !not_run && is_error && name == ASK_USER_QUESTION_TOOL && raw == DISMISSED_WITHOUT_ANSWER {
+            return Self::Interrupted;
+        }
         if !not_run && name.eq_ignore_ascii_case("bash") && raw.trim_start().starts_with('{') {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
                 if let Some(code) = runtime::message_stream::anthropic::tools::stored_bash_exit_code(&value) {

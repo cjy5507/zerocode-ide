@@ -302,6 +302,32 @@ async fn e2e_a_question_passed_over_is_left_out_of_the_answers() {
     assert!(!rows.iter().any(|row| row.contains("interrupted")), "{rows:#?}");
 }
 
+/// A view change rebuilds the conversation from receipts, not from the
+/// prompts that drew the live cards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_question_cards_survive_a_view_change_without_repeating_the_calls() {
+    let lone = json!({ "questions": [three_questions()["questions"][0]] });
+    let (_layout, _service, mut run) = asked(&[
+        ("AskUserQuestion", three_questions()), ("AskUserQuestion", lone),
+    ]).await;
+    press(&mut run, b"\t", "the second question", |rows| on_question(rows, CHECKS));
+    press(&mut run, b"1", "the third question", |rows| on_question(rows, TARGETS));
+    press(&mut run, b"\t", "the Submit tab", on_submit_tab);
+    press(&mut run, b"\r", "the next call", |rows| on_question(rows, CACHE));
+    run.send(b"\x1b").expect("dismiss the second call");
+    run.wait_for_history_row("1 interrupted", TEST_TIMEOUT);
+    for view in ["full view", "turns view"] {
+        let rows = press(&mut run, b"\x0f", view, |rows| shows(rows, view) && shows(rows, "Answers received."));
+        let text = rows.join("\n");
+        assert_eq!(text.matches("Questions ").count(), 2, "{text}");
+        assert!(text.contains("Questions 1/3 answered") && text.contains("Checks → Unit only"), "{text}");
+        assert!(text.contains("Targets (unanswered)") && text.contains("Questions 0/1 answered (interrupted)"), "{text}");
+        assert!(text.contains("1 interrupted") && !text.contains("failed"), "{text}");
+        assert!(!text.contains("AskUserQuestion") && !text.contains("interrupted before its result"), "{text}");
+    }
+    let _ = run.finish();
+}
+
 /// 명세 K3 · K4 · K5 · K7 · K16 · K6(자유 답 행 번호): ↓ stops at the last
 /// row; ↑ on the first goes to the last, the own-answer row; an answer
 /// erased leaves the input open on its placeholder; `k` and `j` pressed on

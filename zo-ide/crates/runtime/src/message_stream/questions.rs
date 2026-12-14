@@ -14,6 +14,9 @@ use serde_json::{json, Map, Value};
 
 use super::types::QuestionOption;
 
+/// The result recorded when the prompt closes without an answer or a move.
+pub const DISMISSED_WITHOUT_ANSWER: &str = "User question dismissed without answer";
+
 /// At most this many questions in one call.
 pub const MAX_QUESTIONS: usize = 4;
 /// A question of the `questions` array offers at least this many choices…

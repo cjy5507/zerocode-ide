@@ -67,7 +67,7 @@ use super::slash;
 use super::start;
 use super::summary::{self, SessionSummary};
 use super::thinking;
-use super::tools::{Outcome, RetryKey, ToolCall, ToolGroup, ToolKind, ToolOutcomeKind};
+use super::tools::{Outcome, RetryKey, ToolCall, ToolGroup, ToolKind, ToolOutcomeKind, ASK_USER_QUESTION_TOOL};
 use super::view::{
     self, Dialog, Frame, Picker, PickerRow, Popup, PopupRow, Status, StatusDetailsCapitalization,
     STATUS_DETAILS_DEFAULT_MAX_LINES,
@@ -1871,10 +1871,6 @@ fn write_permission_cell(
     true
 }
 
-/// The question tool: its rows in the scrollback are the record of the call,
-/// so its call cell — the input again, as JSON — is not drawn.
-const ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
-
 /// The scrollback rows a question leaves once it ends its call: every
 /// question of the call as `(label, answers)`, `None` for one without an
 /// answer. A lone question is its one row, `answers` its answer — `None`
@@ -3405,6 +3401,11 @@ impl Ui {
                         status: ToolCallStatus::Running,
                     });
                     if let Some(output) = output {
+                        if name == ASK_USER_QUESTION_TOOL && outcome != Some(ToolOutcomeKind::NotRun) {
+                            if let Some(cell) = question::saved_cell(&parsed, &output, is_error, self.width()) {
+                                self.history(&cell);
+                            }
+                        }
                         let body = if outcome == Some(ToolOutcomeKind::NotRun) {
                             ToolResultBody::NotRun { reason: output }
                         } else { format_tool_result_from_raw(&name, &output, is_error) };
@@ -6563,7 +6564,14 @@ impl Ui {
                 // The model's result keeps its 1.
                 let found_nothing = matches!(announced.as_ref().map(|pending| &pending.kind),
                     Some(ToolKind::Command { command, .. }) if super::tools::shell_found_nothing(command, &body));
-                let verdict = if found_nothing { ToolOutcomeKind::Succeeded } else { ToolOutcomeKind::from_body(is_error, &body, &raw) };
+                let question = announced.as_ref().filter(|pending| pending.result_name == ASK_USER_QUESTION_TOOL);
+                let verdict = if found_nothing {
+                    ToolOutcomeKind::Succeeded
+                } else if question.is_some() && matches!(body, ToolResultBody::Generic { .. } | ToolResultBody::Text { .. }) {
+                    ToolOutcomeKind::from_stored(ASK_USER_QUESTION_TOOL, &raw, is_error, false)
+                } else {
+                    ToolOutcomeKind::from_body(is_error, &body, &raw)
+                };
                 self.record_transcript(ReplayItem::ToolCall {
                     name: announced
                         .as_ref()
@@ -6583,15 +6591,16 @@ impl Ui {
                     self.discard_transient_tool(&tool_call_id.0);
                     return;
                 }
-                // A question's rows are its record: the call cell would show
-                // the same words again, as the input's JSON.
-                if !is_error
-                    && announced
-                        .as_ref()
-                        .is_some_and(|pending| pending.result_name == ASK_USER_QUESTION_TOOL)
-                {
-                    self.discard_transient_tool(&tool_call_id.0);
-                    return;
+                // The prompt (or replay) owns the card. A concurrent notice
+                // can follow it before this receipt reaches the screen.
+                if let Some(question) = question {
+                    if verdict == ToolOutcomeKind::Interrupted {
+                        self.turn_tally.note_interrupted(&RetryKey::keys_for_tool_kind(&question.kind));
+                    }
+                    if matches!(verdict, ToolOutcomeKind::Interrupted | ToolOutcomeKind::Succeeded) {
+                        self.discard_transient_tool(&tool_call_id.0);
+                        return;
+                    }
                 }
                 // 제출된 플랜은 도구 묶음에 끼지 않는다. 승인해야 할 사람이
                 // 승인할 대상을 봐야 하는데, 평범한 도구 결과 셀은 JSON 의
@@ -12720,6 +12729,44 @@ mod tests {
         assert_eq!(before.len(), after.len());
         assert_eq!(before[cmd+1..], after[cmd+1..]);
         assert!(after[cmd].contains("cargo test"));
+    }
+
+    #[test]
+    fn an_interrupted_command_says_so_once_without_losing_its_name() {
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        ui.painter = super::super::painter::Painter::new(std::io::stdout(), 46, 24, 1, false);
+        let ids = BlockIdGen::default();
+        ui.block(tool_call(&ids, "cancel", "bash", &json!({"command": "python3 check.py"})));
+        ui.retire_tool_cell();
+        let row = history_row(&ui, "Run(").plain();
+        assert!(row.contains("Run(python3 check.py)") && row.matches("interrupted").count() == 1, "{row}");
+        assert!(ui.transcript_items.iter().any(|item| matches!(item,
+            transcript::Entry::Replay(ReplayItem::ToolCall { output: Some(raw), .. })
+                if raw == super::super::strings::TOOL_CALL_INTERRUPTED)));
+    }
+
+    #[test]
+    fn a_runtime_cancellation_is_an_interruption_but_a_command_echoing_it_can_fail() {
+        let ids = BlockIdGen::default();
+        let receipt = runtime::CANCELLED_TOOL_RESULT;
+        let mut ui = marks_turn();
+        ui.view = crate::tui::style::ConversationView::Turns;
+        ui.block(tool_call(&ids, "stop", "bash", &json!({"command":"cargo test"})));
+        ui.block(review_result(&ids, "stop", true, receipt));
+        ui.flush_tool_cell();
+        let row = history_row(&ui, "Run(").plain();
+        assert!(row.contains("cargo test") && row.matches("interrupted").count() == 1, "{row}");
+        assert_eq!(ui.turn_tally.unresolved_interrupted(), 1);
+        assert!(matches!(ui.transcript_items.last(), Some(transcript::Entry::Replay(ReplayItem::ToolCall {
+            output: Some(raw), outcome: Some(super::ToolOutcomeKind::Interrupted), ..
+        })) if raw == receipt));
+        let echoed = json!({"stdout": receipt, "stderr": "check failed", "exitCode": 7});
+        shell_step(&mut ui, &ids, "echo", "cargo check", &echoed);
+        assert_eq!(ui.turn_tally.unresolved_failed(), 1);
+        assert_eq!(super::ToolOutcomeKind::from_stored("bash", receipt, true, false), super::ToolOutcomeKind::Interrupted);
+        assert_eq!(super::ToolOutcomeKind::from_stored("bash", &echoed.to_string(), true, false), super::ToolOutcomeKind::Failed);
+        assert_eq!(super::ToolOutcomeKind::from_stored("bash", receipt, true, true), super::ToolOutcomeKind::NotRun);
     }
 
     #[test]
@@ -19692,6 +19739,84 @@ mod tests {
         assert!(rows.iter().any(|row| row == "• Questions 1/2 answered (interrupted)"), "{rows:#?}");
         assert!(rows.iter().any(|row| row == "  · Cache → a file on disk"), "{rows:#?}");
         assert!(rows.iter().any(|row| row == "  · Checks (unanswered)"), "{rows:#?}");
+    }
+
+    #[test]
+    fn dismissing_a_question_keeps_one_card_and_one_interrupted_step() {
+        let ids = BlockIdGen::default();
+        let name = super::ASK_USER_QUESTION_TOOL;
+        let reason = runtime::message_stream::questions::DISMISSED_WITHOUT_ANSWER;
+        let input = json!({ "question": "Which checks?" });
+        for view in [crate::tui::style::ConversationView::Turns, crate::tui::style::ConversationView::Full] {
+            let mut ui = test_ui();
+            ui.view = view;
+            ui.block(tool_call(&ids, "ask", name, &input));
+            let (prompt, _answer) = freeform_question_prompt(&ids, "Which checks?");
+            ui.block(prompt);
+            key(&mut ui, crossterm::event::KeyCode::Esc);
+            let card = history(&ui);
+            ui.note(runtime::message_stream::SystemLevel::Info, "A concurrent notice");
+            ui.block(RenderBlock::ToolResult {
+                id: ids.next(), tool_call_id: ToolCallId("ask".into()), is_error: true,
+                body: super::format_tool_result_from_raw(name, reason, true),
+            });
+            ui.flush_tool_cell();
+            let summary = ui.turn_summary(1, super::TurnEndKind::Completed, &[]).plain();
+            assert!(summary.contains("1 interrupted") && !summary.contains("failed"), "{summary}");
+            let rows = history(&ui);
+            assert!(rows.iter().any(|row| row.contains("unanswered")) && !rows.iter().any(|row| row.contains(name)), "{rows:?}");
+            assert!(matches!(ui.transcript_items.last(), Some(transcript::Entry::Replay(ReplayItem::ToolCall {
+                output: Some(raw), outcome: Some(super::ToolOutcomeKind::Interrupted), is_error: true, ..
+            })) if raw == reason));
+
+            let mut replay = test_ui();
+            replay.view = view;
+            replay.replay(crate::session::plain_session::replay_items_from(&[
+                core_types::ConversationMessage::assistant(vec![core_types::ContentBlock::ToolUse {
+                    id: "ask".into(), name: name.into(), input: input.to_string(),
+                }]),
+                core_types::ConversationMessage::tool_result("ask", name, reason, true),
+            ]));
+            assert_eq!(history(&replay), card);
+            assert_eq!(replay.turn_tally.unresolved_interrupted(), 1);
+        }
+    }
+
+    #[test]
+    fn replay_keeps_submitted_answers_and_skipped_questions_in_one_card() {
+        let mut ui = test_ui();
+        let options = json!([{"label":"Unit"}, {"label":"Integration"}]);
+        let input = json!({"questions":[
+            {"header":"Checks", "question":"Which checks?", "multiSelect":true, "options":options},
+            {"header":"Later", "question":"What next?", "options":options}
+        ]});
+        let output = json!({"status":"answered", "answers":{"Which checks?":["Unit","Integration"]}});
+        ui.replay(vec![ReplayItem::ToolCall {
+            name: super::ASK_USER_QUESTION_TOOL.into(), input: input.to_string(), output: Some(output.to_string()),
+            is_error: false, outcome: None,
+        }]);
+        let rows = history(&ui).join("\n");
+        assert_eq!(rows.matches("Questions 1/2 answered").count(), 1, "{rows}");
+        assert!(rows.contains("Checks → Unit, Integration") && rows.contains("Later (unanswered)"), "{rows}");
+        assert!(!rows.contains("interrupted") && !rows.contains("AskUserQuestion"), "{rows}");
+    }
+
+    #[test]
+    fn a_question_error_and_another_tools_text_are_not_a_dismissal() {
+        let ids = BlockIdGen::default();
+        for (name, reason) in [
+            (super::ASK_USER_QUESTION_TOOL, "TUI question channel closed"),
+            ("OtherTool", "User question dismissed without answer"),
+        ] {
+            let mut ui = test_ui();
+            ui.block(tool_call(&ids, "bad", name, &json!({})));
+            ui.block(RenderBlock::ToolResult {
+                id: ids.next(), tool_call_id: ToolCallId("bad".into()), is_error: true,
+                body: super::format_tool_result_from_raw(name, reason, true),
+            });
+            assert_eq!(ui.turn_tally.unresolved_failed(), 1, "{name}");
+            assert_eq!(super::ToolOutcomeKind::from_stored(name, reason, true, false), super::ToolOutcomeKind::Failed);
+        }
     }
 
     /// The `Submit` tab's rows answer to their numbers as to Enter on them
