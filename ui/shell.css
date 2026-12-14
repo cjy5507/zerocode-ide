@@ -3865,7 +3865,9 @@ svg.wt-agent-dot {
   height: 16px;
   padding: 0 6px;
   border: var(--rule-width) solid color-mix(in srgb, var(--nav-plane-ink) 20%, transparent);
-  border-radius: var(--radius-xs);
+  /* Tailwind's bare `rounded`, which is 4px — a chip, not the pill this used
+   * to be. Same corner as the repo identity chip beside it. */
+  border-radius: 4px;
   background: color-mix(in srgb, var(--nav-plane-ink) 6%, transparent);
   color: color-mix(in srgb, var(--nav-plane-ink) 70%, transparent);
   font-family: var(--font-ui);
@@ -3911,7 +3913,7 @@ svg.wt-agent-dot {
   align-self: center;
   overflow: hidden;
   border: var(--rule-width) solid transparent;
-  border-radius: var(--radius-xs);
+  border-radius: 4px;
   background: color-mix(in srgb, currentColor 8%, transparent);
   font-family: var(--font-ui);
   font-size: var(--text-3xs);
