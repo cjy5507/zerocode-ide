@@ -1480,6 +1480,23 @@ async function checkBots213bFixes(page, baseUrl) {
     expect(unlockedSame, "213b #8: unlocking room while editing must not remount textarea");
   }, "&v3-phase1&edit-files");
 
+  // #9 (D5): edit-and-rewind refused with channel_busy shows rewind message, not delete-room message
+  await stageB2Case(page, baseUrl, "213b #9 D5: edit-and-rewind busy refusal uses rewind message, not delete-room message", async () => {
+    await page.evaluate(() => {
+      window.__TEST_STATE__.rewindGate = () => { throw "channel_busy"; };
+    });
+    const question = page.locator('#transcript-items .bots-msg[data-seq="3"]');
+    await question.locator(".bots-msg-edit-btn").click();
+    await question.locator(".bots-msg-edit-input").fill("다시 묻기");
+    await question.locator(".bots-msg-edit-rewind-send").click();
+    await page.waitForFunction(() => document.querySelector("#last-compile-info")?.textContent?.trim());
+    const note = (await page.locator("#last-compile-info").textContent()).trim();
+    expect(
+      note.includes("되감을 수 있습니다") && !note.includes("방을 삭제"),
+      `213b #9 D5: edit-and-rewind busy refusal must say rewind busy, not room delete: ${note}`,
+    );
+  }, "&v3-phase1&edit-files");
+
 }
 
 async function checkRoomReturns(page, baseUrl) {

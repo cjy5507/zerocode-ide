@@ -2032,6 +2032,10 @@
     return /^channel_busy$/i.test(errorWords(err).trim()) ? busyMessage : plainError(err);
   }
 
+  function plainRewindError(err) {
+    return plainRoomError(err, t("bots.rewindBusy", "진행 중인 대화나 승인 대기가 끝나야 되감을 수 있습니다."));
+  }
+
   function providerMeta(provider) {
     return state.providers?.find((meta) => meta.provider === provider);
   }
@@ -3627,7 +3631,7 @@
     } catch (err) {
       if (pendingRewind !== target) return;
       closeRewindPanel();
-      dom.compileInfo.textContent = plainRoomError(err, t("bots.rewindBusy", "진행 중인 대화나 승인 대기가 끝나야 되감을 수 있습니다."));
+      dom.compileInfo.textContent = plainRewindError(err);
     } finally {
       if (dom.btnConfirmRewind) {
         dom.btnConfirmRewind.disabled = false;
@@ -3647,7 +3651,7 @@
     try {
       await changeRewind(channelId, ev);
     } catch (err) {
-      if (current()) dom.compileInfo.textContent = plainError(err);
+      if (current()) dom.compileInfo.textContent = plainRewindError(err);
     } finally {
       if (dom.btnUndoRewind) {
         dom.btnUndoRewind.disabled = false;
@@ -3696,7 +3700,7 @@
       });
     } catch (err) {
       if (state.editingHumanMsg === edit) {
-        dom.compileInfo.textContent = plainError(err);
+        dom.compileInfo.textContent = fork ? plainError(err) : plainRewindError(err);
       }
     }
   }
