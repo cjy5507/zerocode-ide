@@ -18653,11 +18653,10 @@ const ourAgent = await page.evaluate(async () => {
   seen.label = pillOf("zo")?.querySelector(".agent-pill-label").textContent;
   seen.listed = [...document.querySelectorAll("#agent-installed .agent-row-name")]
     .map((one) => one.textContent);
-  // An empty domain is not a domain: the tile stays and the backend is never
-  // asked about nothing.
+  // ZO carries ZeroCode's own mark (`ui/marks/zo.svg`) from the first paint
+  // and never asks the backend for an empty domain.
   const face = pillOf("zo").querySelector(".agent-ico");
-  seen.lettered = face.classList.contains("is-lettered") && !face.querySelector("img");
-  seen.letter = face.querySelector(".agent-ico-letter")?.textContent;
+  seen.carried = face.classList.contains("is-carried") && face.querySelector("img")?.getAttribute("src") === "marks/zo.svg";
   seen.askedAboutNothing = window.__ICON_ASKED__.includes("");
   // No vendor page either, so ZO's row offers no external door — a link that
   // leads nowhere is worse than none. Its neighbours keep theirs.
@@ -18765,7 +18764,7 @@ ok(
   ourAgent.order[0] === "auto" && ourAgent.order[1] === "blank" &&
     ourAgent.order[2] === "zo" && ourAgent.label === "ZO" &&
     ourAgent.listed[0] === "ZO" &&
-    ourAgent.lettered && ourAgent.letter === "Z" && !ourAgent.askedAboutNothing &&
+    ourAgent.carried && !ourAgent.askedAboutNothing &&
     ourAgent.zoKeepsNoDoor &&
     ourAgent.saved === "zo" && ourAgent.pressed === "true" &&
     ourAgent.launched === "zo" && ourAgent.emptyPrompt &&

@@ -9,13 +9,11 @@
 //! with a favicon and the only version guaranteed to be the vendor's current
 //! one.
 //!
-//! Two marks are the exception, by the person's choice on 2026-11-05: Claude's
-//! and Codex's travel with the window under `ui/marks/` (LobeHub's MIT
-//! drawings, licence beside them). Their sites' favicons are not the agents'
-//! own marks — claude.ai answers with the old tile and every OpenAI host with
-//! the company knot, never Codex's cloud — so no fetch here could show them.
-//! The page draws those two itself (`CARRIED_AGENT_MARKS`) and never asks this
-//! module for them.
+//! Carried marks are the exception, by the person's choice: Claude, Codex,
+//! and Antigravity travel with the window under `ui/marks/` (LobeHub's MIT
+//! drawings, licence beside them), along with ZeroCode's own `zo.svg`. The
+//! page draws those itself (`CARRIED_AGENT_MARKS`) and never asks this module
+//! for them.
 //!
 //! The window used to fetch it directly and that is why every agent wore a
 //! letter tile: `https://www.google.com/s2/favicons?domain=…` answers **301 to
@@ -187,7 +185,7 @@ pub fn agent_icon(cache_root: &Path, domain: &str) -> Option<String> {
 
 #[derive(Default)]
 struct IconCacheInner {
-    entries: HashMap<String, Arc<OnceLock<Option<Arc<str>>>>>,
+    entries: HashMap<String, Arc<OnceLock<Option<String>>>>,
     ready: VecDeque<String>,
 }
 
@@ -206,7 +204,7 @@ impl IconCache {
             .entries
             .get(&domain)?
             .clone();
-        slot.get()?.as_deref().map(str::to_owned)
+        slot.get()?.clone()
     }
 
     pub(crate) fn get_or_load(
@@ -228,7 +226,7 @@ impl IconCache {
         // Wait only for this domain, never with the table locked. Evict only
         // finished loads; another window asking mid-fetch must join this one.
         slot.get_or_init(|| {
-            let uri = load(&domain).map(Arc::<str>::from);
+            let uri = load(&domain);
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if uri.is_some() {
                 if inner.ready.len() == MAX_MEMORY_ENTRIES
@@ -242,8 +240,7 @@ impl IconCache {
             }
             uri
         })
-        .as_deref()
-        .map(str::to_owned)
+        .clone()
     }
 }
 
