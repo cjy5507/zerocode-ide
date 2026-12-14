@@ -85,10 +85,16 @@ fn cache_file(cache_root: &Path, domain: &str) -> PathBuf {
 }
 
 /// The bytes as a `data:` URL, which is what the CSP already admits for the
-/// image viewer.
+/// image viewer. Encodes directly into one pre-sized buffer to avoid a second
+/// heap allocation for large icons.
 fn as_data_uri(bytes: &[u8], mime: &str) -> String {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    format!("data:{mime};base64,{encoded}")
+    let encoded_len = bytes.len().div_ceil(3).saturating_mul(4);
+    let mut uri = String::with_capacity(5 + mime.len() + 8 + encoded_len);
+    uri.push_str("data:");
+    uri.push_str(mime);
+    uri.push_str(";base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut uri);
+    uri
 }
 
 /// An ICO directory header: reserved 0, then type 1 (type 2 is a cursor).
@@ -181,7 +187,7 @@ pub fn agent_icon(cache_root: &Path, domain: &str) -> Option<String> {
 
 #[derive(Default)]
 struct IconCacheInner {
-    entries: HashMap<String, Arc<OnceLock<Option<String>>>>,
+    entries: HashMap<String, Arc<OnceLock<Option<Arc<str>>>>>,
     ready: VecDeque<String>,
 }
 
@@ -200,7 +206,7 @@ impl IconCache {
             .entries
             .get(&domain)?
             .clone();
-        slot.get()?.clone()
+        slot.get()?.as_deref().map(str::to_owned)
     }
 
     pub(crate) fn get_or_load(
@@ -211,12 +217,18 @@ impl IconCache {
         let domain = tidy_domain(domain)?;
         let slot = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(inner.entries.entry(domain.clone()).or_default())
+            if let Some(existing) = inner.entries.get(&domain) {
+                Arc::clone(existing)
+            } else {
+                let fresh = Arc::new(OnceLock::new());
+                inner.entries.insert(domain.clone(), Arc::clone(&fresh));
+                fresh
+            }
         };
         // Wait only for this domain, never with the table locked. Evict only
         // finished loads; another window asking mid-fetch must join this one.
         slot.get_or_init(|| {
-            let uri = load(&domain);
+            let uri = load(&domain).map(Arc::<str>::from);
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             if uri.is_some() {
                 if inner.ready.len() == MAX_MEMORY_ENTRIES
@@ -230,7 +242,8 @@ impl IconCache {
             }
             uri
         })
-        .clone()
+        .as_deref()
+        .map(str::to_owned)
     }
 }
 

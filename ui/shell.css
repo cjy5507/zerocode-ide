@@ -1291,8 +1291,7 @@ kbd {
   width: var(--space-5);
   height: var(--space-5);
   border-radius: var(--radius-sm);
-  background: var(--surface-raised);
-  box-shadow: var(--shadow-border-small);
+  background: color-mix(in srgb, var(--surface-raised) 70%, transparent);
   color: var(--ink-mist);
   font: var(--type-label-12-mono);
   font-size: var(--text-2xs);
@@ -1314,6 +1313,10 @@ kbd {
   font: var(--type-label-13);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.chat-row[data-said="waiting"] .chat-row-title {
+  font-weight: 600;
 }
 
 .chat-row-sub {
@@ -2967,12 +2970,10 @@ kbd {
   align-items: center;
   gap: var(--space-1);
   height: 24px;
-  /* The lineage indent, from the same variable the board's cards use, so the
-   * two trees in this window step by the same amount (1-ee). The row keeps its
-   * actual depth, but four visible generations are enough for this narrow
-   * column; nested rows still carry a guide and elbow below when the margin
-   * reaches the cap. */
-  --wt-agent-depth-cap: 4;
+  /* Cap visual indent to two nested generations so Hangul titles stay readable
+   * on narrow sidebars (Apple HIG 2-level sidebar guideline); deeper rows keep
+   * their lineage guide and elbow below. */
+  --wt-agent-depth-cap: 2;
   margin-left: calc(
     var(--nav-indent) +
     min(var(--card-depth, 0), var(--wt-agent-depth-cap)) * var(--nav-indent)
@@ -2996,8 +2997,8 @@ kbd {
  * agent face, with the disclosure at the far edge. The sentence, model, clock
  * and +N are deliberately absent until expansion. */
 .wt-agent.is-folded-summary {
-  border: var(--rule-width) solid var(--nav-plane-rule);
-  background: color-mix(in srgb, var(--nav-plane-accent) 35%, transparent);
+  border: var(--rule-width) solid transparent;
+  background: color-mix(in srgb, var(--nav-plane-accent) 28%, transparent);
 }
 
 .wt-agent.is-folded-summary .wt-agent-fold {
@@ -3027,20 +3028,22 @@ kbd {
 .wt-agent-role {
   flex: none;
   padding: 0 var(--space-1);
-  border: var(--rule-width) solid currentColor;
+  border: var(--rule-width) solid transparent;
   border-radius: var(--radius-xs);
   font-size: var(--text-3xs);
+  font-weight: 500;
   line-height: 1;
   white-space: nowrap;
 }
 
 .wt-agent-role.is-coordinator {
   color: var(--signal-ready-ink);
-  background: color-mix(in srgb, var(--signal-ready) 14%, transparent);
+  background: color-mix(in srgb, var(--signal-ready) 12%, transparent);
 }
 
 .wt-agent-role.is-worker {
   color: var(--ink-mist);
+  background: color-mix(in srgb, var(--nav-plane-ink) 7%, transparent);
 }
 
 .wt-agent-role.is-taken { outline: 1px dashed currentColor; outline-offset: 1px; }
@@ -3860,13 +3863,11 @@ svg.wt-agent-dot {
   display: inline-flex;
   align-items: center;
   height: 16px;
-  padding: 0 6px;
-  border: var(--rule-width) solid color-mix(in srgb, var(--nav-plane-ink) 20%, transparent);
-  /* Tailwind's bare `rounded`, which is 4px — a chip, not the pill this used
-   * to be. Same corner as the repo identity chip beside it. */
-  border-radius: 4px;
+  padding: 0 var(--space-1);
+  border: var(--rule-width) solid transparent;
+  border-radius: var(--radius-xs);
   background: color-mix(in srgb, var(--nav-plane-ink) 6%, transparent);
-  color: color-mix(in srgb, var(--nav-plane-ink) 70%, transparent);
+  color: color-mix(in srgb, var(--nav-plane-ink) 68%, transparent);
   font-family: var(--font-ui);
   font-size: var(--text-3xs);
   font-weight: 500;
@@ -3909,9 +3910,9 @@ svg.wt-agent-dot {
    * grows the row. */
   align-self: center;
   overflow: hidden;
-  border: var(--rule-width) solid color-mix(in srgb, currentColor 40%, transparent);
-  border-radius: 4px;
-  background: color-mix(in srgb, currentColor 10%, transparent);
+  border: var(--rule-width) solid transparent;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, currentColor 8%, transparent);
   font-family: var(--font-ui);
   font-size: var(--text-3xs);
   font-weight: 500;
@@ -3946,18 +3947,22 @@ svg.wt-agent-dot {
  * 10-27 photo — and a colour that is always on says nothing. The count keeps
  * the plane's quiet ink (below) and loses its box. A clash keeps the halt
  * ink: that one stops a landing. */
-.wt-landing[data-landing="ahead"] {
+.wt-landing[data-landing="ahead"],
+.wt-landing[data-landing="none"],
+.wt-landing[data-landing="pending"] {
   border-color: transparent;
   background: none;
 }
 
 .wt-landing[data-landing="check"] {
+  border-color: color-mix(in srgb, currentColor 38%, transparent);
   color: var(--signal-halt-ink);
 }
 
 /* A merge that would clash (t-34501): the halt ink 확인 필요 uses, and heavier, so it is the one
  * chip in the list that reads as a stop. Far behind without a clash stays the quiet unlanded number. */
 .wt-landing[data-landing="conflict"] {
+  border-color: color-mix(in srgb, currentColor 42%, transparent);
   color: var(--signal-halt-ink);
   font-weight: 600;
 }
@@ -3976,6 +3981,7 @@ svg.wt-agent-dot {
  * in the wait ink, and a real button — it opens the task board, where the
  * worker's row carries the two buttons and the reasons they would refuse. */
 .wt-wall {
+  border-color: color-mix(in srgb, currentColor 38%, transparent);
   color: var(--signal-wait-ink);
   cursor: pointer;
 }

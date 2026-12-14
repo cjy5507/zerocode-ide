@@ -17888,6 +17888,9 @@ const chatListSeenDone = new Set();
 let chatListSeenBooted = false;
 const chatListScratchTokens = new Set();
 const chatListScratchKeys = new Set();
+const chatListStandingParts = [];
+const chatListDrawingParts = [];
+const chatListGroupParts = [];
 let chatListDayStart = 0;
 let chatListDayEnd = 0;
 let agentRowIndexSource = null;
@@ -18234,36 +18237,42 @@ function paintChatList() {
   }
   const groups = chatListGroups();
   const todayUnread = syncTodayUnread(groups.get("today"));
-  const standingParts = [locale, ...chatListOpen];
-  const drawingParts = [todayUnread ? "u1" : "u0", String(focusedTerm ?? ""), String(activeTabId ?? "")];
+  chatListStandingParts.length = 0;
+  chatListDrawingParts.length = 0;
+  chatListStandingParts.push(locale);
+  for (const name of chatListOpen) chatListStandingParts.push(name);
+  chatListDrawingParts.push(todayUnread ? "u1" : "u0", String(focusedTerm ?? ""), String(activeTabId ?? ""));
   let totalCount = 0;
   for (const [name, rows] of groups) {
-    standingParts.push(name, String(rows.length));
+    chatListStandingParts.push(name, String(rows.length));
     totalCount += rows.length;
     if (!chatListOpen.has(name)) continue;
     for (const row of rows) {
       row.shape = chatRowShape(row);
-      standingParts.push(row.shape);
-      drawingParts.push(row.word, row.title);
+      chatListStandingParts.push(row.shape);
+      chatListDrawingParts.push(row.word, row.title);
     }
   }
-  const standing = standingParts.join(CHAT_LIST_SEP);
-  const drawing = `${standing}${CHAT_LIST_SEP}${drawingParts.join(CHAT_LIST_SEP)}`;
+  const standing = chatListStandingParts.join(CHAT_LIST_SEP);
+  const drawing = `${standing}${CHAT_LIST_SEP}${chatListDrawingParts.join(CHAT_LIST_SEP)}`;
+  chatListStandingParts.length = 0;
+  chatListDrawingParts.length = 0;
   if (drawing === chatListDrawn) return;
   chatListDrawn = drawing;
   const moves = standing !== chatListStanding;
   chatListStanding = standing;
   const paint = () => {
-    const parts = [];
+    chatListGroupParts.length = 0;
     for (const group of CHAT_LIST_GROUPS) {
       const rows = groups.get(group.name);
       if (rows.length === 0) {
         chatListNodes.delete(group.name);
         continue;
       }
-      parts.push(standChatGroup(group, rows, group.name === "today" ? todayUnread : false));
+      chatListGroupParts.push(standChatGroup(group, rows, group.name === "today" ? todayUnread : false));
     }
-    reconcileElementOrder(el("chat-list-groups"), parts);
+    reconcileElementOrder(el("chat-list-groups"), chatListGroupParts);
+    chatListGroupParts.length = 0;
   };
   // A time word, title, unread dot, or focused pane moves no row: update in place without reading layout.
   if (!moves) {

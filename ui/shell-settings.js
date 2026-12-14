@@ -2767,15 +2767,17 @@ const deferredAgentMarks = typeof IntersectionObserver === "function"
     })
   : null;
 
-/* The two marks the window carries itself (2026-11-05, the person: 「다운받아서
- * 하는게 더 효율적」). Claude's site favicon is its old tile and Codex's is
- * OpenAI's knot, never Codex's own cloud — so these two travel with the window,
- * drawn by LobeHub's MIT icon set (ui/marks/LICENSE-lobe-icons.txt). They show
- * from the first paint and offline. Every other agent still wears the favicon
- * the backend fetches. */
+/* The marks the window carries itself (2026-11-05, the person: 「다운받아서
+ * 하는게 더 효율적」; Antigravity added 2026-12-14). Claude's site favicon is
+ * its old tile, Codex's is OpenAI's knot, and Antigravity's remote favicon is
+ * not crisp at 14-16px — so these travel with the window, drawn from LobeHub's
+ * MIT icon set (ui/marks/LICENSE-lobe-icons.txt) without blur filters. They
+ * show from the first paint and offline; every other agent still wears the
+ * favicon the backend fetches. */
 const CARRIED_AGENT_MARKS = Object.freeze({
   claude: "marks/claude.svg",
   codex: "marks/codex.svg",
+  antigravity: "marks/antigravity.svg",
 });
 
 /* An agent's face: the tile now, its real mark when there is one.
