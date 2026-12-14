@@ -14785,15 +14785,9 @@ async fn e2e_plain_pty_keeps_reading_after_exit_answers_question() {
         3,
         "expected question request, question-answer continuation, and follow-up turn: {bodies:?}"
     );
-    let answer_request = parse_body(&bodies[1]);
-    assert!(
-        e2e::scripted::body_text_contains(
-            &answer_request,
-            "\"Which command should be logged?\": \"/exit\"",
-        ),
-        "question answer must carry literal /exit: {}",
-        bodies[1]
-    );
+    let result = questions_e2e::sent_answers(&bodies, 1);
+    assert_eq!(result["answer"], "/exit");
+    assert_eq!(result["answers"]["Which command should be logged?"], "/exit");
     let followup_request = parse_body(&bodies[2]);
     assert!(
         user_text_contains(&followup_request, "Follow up after question"),

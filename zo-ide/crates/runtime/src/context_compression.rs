@@ -34,7 +34,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use core_types::tool_names::CoreTool;
+use core_types::tool_names::{CoreTool, ADVISOR, APPLY_PATCH};
 
 use crate::bash::BashCommandOutput;
 use crate::file_ops::{GlobSearchOutput, GrepSearchOutput, ReadFileOutput};
@@ -156,15 +156,12 @@ pub fn wire_tool_output(
     if is_error || !compression_enabled() {
         return output.to_string();
     }
-    // `convert_messages` re-derives the wire view of EVERY historical tool result
-    // on every turn — and again for each fan-out sub-agent's request — so without
-    // a memo this is O(history) pure CPU on the request-build seam, worst right
-    // after a fan-out injects several large agent outputs. The transform is
-    // deterministic in `(output, tool_name)` whenever compression is enabled, so
-    // a content-keyed memo returns byte-identical results: prompt-cache-safe and
-    // token-neutral, only the wall-clock build cost drops to O(new-results).
-    // `rewrite` is part of the key: the same result yields a different view as
-    // the newest entry than it does once history has moved past it.
+    // Every request revisits all older results. Only reads (including
+    // shell reads) can change when they move into history.
+    let rewrite = match rewrite {
+        WireRewrite::Lossless if !matches!(CoreTool::of(tool_name), Some(CoreTool::Read | CoreTool::Bash)) => WireRewrite::Full,
+        other => other,
+    };
     let key = wire_memo_key(tool_name, output, rewrite);
     if let Some(hit) = wire_memo_get(key) {
         return hit;
@@ -175,10 +172,14 @@ pub fn wire_tool_output(
 }
 
 /// The uncached wire transform: strip any recovery notice, compress the body,
-/// then re-append the notice. Deterministic in `(output, tool_name)`.
+/// then re-append the notice. Only the wire compacts named envelopes;
+/// doing so at dispatch would store a recovery artifact for mere indentation.
 fn compress_wire_view(output: &str, tool_name: &str, rewrite: WireRewrite) -> String {
     let (body, recovery_notice) = split_recovery_notice(output);
-    let mut content = compress_for_wire(body.as_ref(), tool_name, rewrite).content;
+    let mut content = match CoreTool::of(tool_name) {
+        Some(tool) => compress_core(&body, tool, None, rewrite),
+        None => compress_named_envelope(&body, tool_name),
+    }.content;
     if let Some(notice) = recovery_notice {
         content.push('\n');
         content.push_str(&notice);
@@ -200,10 +201,8 @@ fn compress_wire_view(output: &str, tool_name: &str, rewrite: WireRewrite) -> St
 ///
 /// Four mebibytes is three times the largest of those sets, which leaves room
 /// for the sub-agents of a fan-out. It is what a process that runs long ends
-/// up holding, not only a ceiling: a result a request saw among its newest is
-/// kept twice — the lossless view made then, not asked for again once
-/// history has moved past it, and the view history gets — and nothing but
-/// this budget lets a view go, not a compaction and not the end of a
+/// up holding, not only a ceiling: reads can have both a lossless and a
+/// historical view. Only this budget lets a view go, not a compaction or the end of a
 /// conversation. Once it is full the oldest views go first, in use or not,
 /// and one in use is made again by the next request: a few views a request
 /// while the views in use are well under the budget, every view again as
@@ -304,6 +303,11 @@ fn split_recovery_notice(output: &str) -> (Cow<'_, str>, Option<String>) {
         let (body, notice) = output.split_at(index);
         return (Cow::Borrowed(body), Some(notice.trim_start().to_string()));
     }
+    // Don't parse the entire result just to find out there is no notice.
+    // A JSON key can also spell any of its letters with a Unicode escape.
+    if !output.contains("\"recoveryNotice\"") && !output.contains("\\u") {
+        return (Cow::Borrowed(output), None);
+    }
 
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(output) else {
         return (Cow::Borrowed(output), None);
@@ -346,32 +350,23 @@ pub fn compress_tool_output_with(
     // name table (`core_types::tool_names`); a name outside it used to fall
     // through to `unchanged` and forfeit the compression.
     match CoreTool::of(tool_name) {
-        Some(CoreTool::Read) => compress_read_file(raw, rewrite, workspace_root),
-        Some(CoreTool::Bash) => compress_bash(raw, rewrite),
-        Some(CoreTool::Grep) => compress_grep(raw, workspace_root),
-        Some(CoreTool::Glob) => compress_glob(raw, workspace_root),
-        // `MultiEdit` returns the same envelope as `edit_file` (`filePath` +
-        // `structuredPatch`, plus `editsApplied`); left out it shipped its
-        // argument echo (r31 §4 proposal 1).
-        Some(CoreTool::Edit | CoreTool::MultiEdit) => compress_edit_file(raw),
-        Some(CoreTool::Write) => compress_write_file(raw),
+        Some(tool) => compress_core(raw, tool, workspace_root, rewrite),
         None => CompressionOutcome::unchanged(raw),
     }
 }
 
-/// The view one result takes on the wire: a core tool's own compressor, and
-/// for the rest the envelopes [`compress_named_envelope`] knows.
-///
-/// The second half is the wire's alone. `compress_tool_output` also runs at
-/// dispatch, where a rewrite that saved anything keeps the original as an
-/// artifact so it can be recovered; these envelopes lose nothing but their
-/// wrapping, so there is nothing to recover and no reason to write a file
-/// for every skill that is loaded.
-fn compress_for_wire(raw: &str, tool_name: &str, rewrite: WireRewrite) -> CompressionOutcome {
-    if CoreTool::of(tool_name).is_some() {
-        return compress_tool_output_with(raw, tool_name, None, rewrite);
+fn compress_core(raw: &str, tool: CoreTool, workspace_root: Option<&Path>, rewrite: WireRewrite) -> CompressionOutcome {
+    match tool {
+        CoreTool::Read => compress_read_file(raw, rewrite, workspace_root),
+        CoreTool::Bash => compress_bash(raw, rewrite),
+        CoreTool::Grep => compress_grep(raw, workspace_root),
+        CoreTool::Glob => compress_glob(raw, workspace_root),
+        // `MultiEdit` returns the same envelope as `edit_file` (`filePath` +
+        // `structuredPatch`, plus `editsApplied`); left out it shipped its
+        // argument echo (r31 §4 proposal 1).
+        CoreTool::Edit | CoreTool::MultiEdit => compress_edit_file(raw),
+        CoreTool::Write => compress_write_file(raw),
     }
-    compress_named_envelope(raw, tool_name)
 }
 
 // ---------------------------------------------------------------------------
@@ -379,15 +374,16 @@ fn compress_for_wire(raw: &str, tool_name: &str, rewrite: WireRewrite) -> Compre
 // ---------------------------------------------------------------------------
 
 /// The tools whose whole result is one JSON document zo itself printed with
-/// indentation, and whose every value the model may still need: the schemas
-/// `ToolSearch` found, and the two lists `TodoWrite` hands back. On the wire
+/// indentation, and whose every value the model may still need. On the wire
 /// such a result keeps every key and value where it was and loses the
 /// indentation alone ([`compress_json_whitespace`]).
 ///
 /// The table is names, not a test of the text, on purpose. A result that
 /// merely happens to be JSON — a file an MCP server read, a command's output —
 /// is content, and its whitespace is the content's.
-const INDENTED_ENVELOPES: &[&str] = &["ToolSearch", "TodoWrite"];
+const INDENTED_ENVELOPES: &[&str] = &[
+    "ToolSearch", "TodoWrite", "Agent", "AskUserQuestion", APPLY_PATCH, ADVISOR,
+];
 
 /// Envelopes outside the core table that reach the model as pretty JSON.
 ///
@@ -3256,8 +3252,7 @@ mod tests {
         );
     }
 
-    /// Any other tool's JSON — an MCP answer, an agent receipt — is not a
-    /// skill and is not touched, whatever it mentions.
+    /// A small receipt is not a skill, whatever it mentions.
     #[test]
     fn other_json_results_are_left_alone() {
         let agent = pretty(&serde_json::json!({
@@ -3272,6 +3267,37 @@ mod tests {
             cut,
             "an envelope the truncation cut mid-string does not parse and is passed through"
         );
+    }
+
+    #[test]
+    fn built_in_receipts_lose_only_indentation_on_both_sides_of_the_cache_marker() {
+        for (name, receipt) in [
+            ("apply_patch", serde_json::json!({
+                "summary": "Success.\nM src/lib.rs", "files": [{"kind": "update", "filePath": "src/lib.rs"}]
+            })),
+            ("Agent", serde_json::json!({
+                "agentId": "agent-1", "status": "completed", "structured": {"items": [1, 2]},
+                "result": "  code\n    \"answer\"  "
+            })),
+            ("AskUserQuestion", serde_json::json!({
+                "answers": [{"question": "Choose", "answer": ["  keep  ", "lines\nhere"]}]
+            })),
+            ("Advisor", serde_json::json!({
+                "advisor": {"model": "example", "effort": "high"},
+                "inputTokens": 100, "outputTokens": 5, "advice": "keep  this"
+            })),
+        ] {
+            let raw = pretty(&receipt);
+            let compact = receipt.to_string();
+            for rewrite in [WireRewrite::Lossless, WireRewrite::Full] {
+                assert_eq!(wire_tool_output(&raw, name, false, rewrite), compact, "{name}");
+                assert_eq!(wire_tool_output(&raw, name, true, rewrite), raw);
+                assert_eq!(wire_tool_output(&raw, "mcp__demo__read", false, rewrite), raw);
+                let cut = &raw[..raw.len() - 1];
+                assert_eq!(wire_tool_output(cut, name, false, rewrite), cut);
+            }
+            assert_eq!(compress_tool_output(&raw, name, None).content, raw);
+        }
     }
 
     /// `ToolSearch` loses its indentation and nothing else: the same value,

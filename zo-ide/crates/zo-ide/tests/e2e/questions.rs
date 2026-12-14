@@ -113,7 +113,7 @@ fn on_submit_tab(rows: &[String]) -> bool {
 }
 
 /// The answers the model read back from request `index`'s tool result.
-fn sent_answers(bodies: &[String], index: usize) -> Value {
+pub(super) fn sent_answers(bodies: &[String], index: usize) -> Value {
     let body: Value = serde_json::from_str(&bodies[index]).expect("request JSON");
     let messages = body["messages"].as_array().expect("messages");
     for message in messages.iter().rev() {
@@ -164,10 +164,9 @@ async fn e2e_two_questions_are_asked_in_turn_and_answered_together() {
 
     let bodies = service.request_bodies().await;
     assert_eq!(bodies.len(), 2, "the answers went back in one tool result");
-    let request: Value = serde_json::from_str(&bodies[1]).expect("request JSON");
-    let answer = &request;
-    assert!(body_text_contains(answer, "\"Which store keeps the session cache?\": \"Redis (Recommended)\""), "{}", bodies[1]);
-    assert!(body_text_contains(answer, "\"Which checks run before a release?\": \"Unit and e2e\""), "{}", bodies[1]);
+    let result = sent_answers(&bodies, 1);
+    assert_eq!(result["status"], "answered");
+    assert_eq!(result["answers"], json!({ CACHE: "Redis (Recommended)", CHECKS: "Unit and e2e" }));
     assert!(rows.iter().any(|row| row.trim_end() == "  · Cache → Redis (Recommended)"), "{rows:#?}");
     assert!(rows.iter().any(|row| row.trim_end() == "  · Checks → Unit and e2e"), "{rows:#?}");
     assert!(!rows.iter().any(|row| row.contains("Call AskUserQuestion")), "the input is not repeated: {rows:#?}");
