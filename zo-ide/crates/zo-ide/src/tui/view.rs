@@ -2369,7 +2369,7 @@ pub struct Built {
 /// ([`super::painter::Painter::set_lifted_height`]).
 #[must_use]
 pub fn build_parts(frame: &Frame<'_>) -> Built {
-    build_with_model_band(frame, None, 0)
+    build_with_model_band(frame, None, 0, None)
 }
 
 fn build_question(
@@ -2416,7 +2416,9 @@ fn build_question(
     (rows, Some((col, composer_row + row)))
 }
 
-pub(super) fn build_with_model_band(frame: &Frame<'_>, model_band: Option<Style>, skipped: usize) -> Built {
+pub(super) fn build_with_model_band(
+    frame: &Frame<'_>, model_band: Option<Style>, skipped: usize, command_room: Option<usize>,
+) -> Built {
     let focus = palette::COMMAND_TOKEN;
     // A surface that takes the viewport is one block: none of its rows is
     // the work in progress.
@@ -2442,7 +2444,7 @@ pub(super) fn build_with_model_band(frame: &Frame<'_>, model_band: Option<Style>
     if let Some(built) = frame.start.and_then(|page| build_start_page(frame, page, focus)) {
         return whole(keep_caret_in_view(built, frame.max_height));
     }
-    let (rows, cursor, work_rows) = build_bottom_pane(frame, focus, skipped);
+    let (rows, cursor, work_rows) = build_bottom_pane(frame, focus, skipped, command_room);
     let built = rows.len();
     let (rows, cursor) = keep_caret_in_view((rows, cursor), frame.max_height);
     // Rows cut to keep the caret in view come off the top, so the work loses
@@ -2532,7 +2534,9 @@ fn keep_caret_in_view(
 /// the two footer rows — with the active cell above it. The count is the
 /// rows, from the first, that are the work in progress: the active cell and
 /// the status rows ([`Built::work_rows`]).
-fn build_bottom_pane(frame: &Frame<'_>, focus: Color, skipped: usize) -> (Vec<Line>, Option<(u16, u16)>, usize) {
+fn build_bottom_pane(
+    frame: &Frame<'_>, focus: Color, skipped: usize, command_room: Option<usize>,
+) -> (Vec<Line>, Option<(u16, u16)>, usize) {
     // The bottom pane first — its height decides how many rows the active
     // cell above it may take (`clip_active`).
     let mut rows: Vec<Line> = Vec::new();
@@ -2603,9 +2607,17 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color, skipped: usize) -> (Vec<Li
         return (rows, Some((col, composer_row + row)), status_rows);
     }
     let budget = frame.max_rows.saturating_sub(rows.len() + 1);
-    let mut head: Vec<Line> = Vec::with_capacity(budget + 1);
+    let mut head: Vec<Line> = Vec::with_capacity(active.len().min(budget) + 1);
     head.push(Line::empty());
-    let clipped = if frame.active_keeps_newest { clip_newest(active, budget, skipped) } else { clip_active(active, budget) };
+    let clipped = if let Some(room) = command_room {
+        // Always keep the command. Only its live tail borrows spare rows.
+        let visible = room.saturating_sub(rows.len() + 1).max(1).min(budget);
+        active.iter().take(visible).cloned().collect()
+    } else if frame.active_keeps_newest {
+        clip_newest(active, budget, skipped)
+    } else {
+        clip_active(active, budget)
+    };
     head.extend(clipped.into_iter().map(|line| line.truncated(frame.width)));
     let composer_row = composer_row + u16::try_from(head.len()).unwrap_or(u16::MAX);
     let work_rows = head.len() + status_rows;

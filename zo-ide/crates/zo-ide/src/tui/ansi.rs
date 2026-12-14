@@ -638,6 +638,9 @@ pub struct Line {
     /// line instead of reprinting rows cut for the old one. `None` for a
     /// line that is its own row.
     pub origin: Option<std::sync::Arc<Line>>,
+    /// A completed turn refits its facts on resize instead of wrapping or
+    /// truncating the actions it happened to show at the previous width.
+    pub turn_end: Option<Arc<super::turns::EndLine>>,
     /// A row of a code block. With `codeBlocksFlush` a cell draws it from
     /// column 0, without the cell's prefix ([`super::cells::prefixed`]).
     pub code: bool,
@@ -666,6 +669,7 @@ impl Line {
             style: Style::new(),
             continuation: None,
             origin: None,
+            turn_end: None,
             code: false,
             wide: false,
             measure: None,
@@ -780,6 +784,7 @@ impl Line {
             style,
             continuation: self.continuation,
             origin: None,
+            turn_end: self.turn_end,
             code: self.code,
             wide: self.wide,
             measure: self.measure,

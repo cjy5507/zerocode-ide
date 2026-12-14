@@ -173,6 +173,7 @@ fn prefixed_marking(
             };
             let origin = origin.get_or_insert_with(|| {
                 let mut origin = origin_line(line, &marker, &prefix.subsequent, &hanging);
+                origin.code = line.code;
                 origin.fill = line.fill;
                 origin.keeps_lead = line.keeps_lead;
                 if !wraps_at_the_pane {
@@ -272,6 +273,7 @@ struct Segment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MarkdownStreamKind {
     Answer,
+    ToolSummary,
     Reasoning,
 }
 
@@ -352,6 +354,18 @@ fn user_cell_for_palette(
     terminal_palette: Option<palette::TerminalPalette>,
 ) -> Vec<Line> {
     let band = user_message_style_for_palette(terminal_palette);
+    // The full view centers the message on a tinted band. Without a
+    // measured palette only the leading gap separates it from history.
+    let mut out = vec![Line::empty().styled(band)];
+    out.extend(user_words(text, width, band));
+    if terminal_palette.is_some() {
+        out.push(Line::empty().styled(band));
+    }
+    out
+}
+
+/// Compact turns separate the question with its prompt mark, not padding.
+pub(super) fn user_words(text: &str, width: usize, band: Style) -> Vec<Line> {
     // What was said, without the blank lines before and after it: a message
     // handed over with a newline on either side — the window's pointer while
     // a turn works — is its words, not a band a row taller for each.
@@ -369,22 +383,8 @@ fn user_cell_for_palette(
     } else {
         body
     };
-    // The tinted band is one leading blank + body + one trailing blank
-    // (codex history_cell/messages.rs:265-270), so the text sits in the
-    // band's vertical center instead of hugging its top edge, and the band's
-    // own blank rows are the cell's gap (the app drops the one after it). A
-    // terminal that answered no palette query draws no tint, and there the
-    // band's blank rows are only more gap: the message stands under one
-    // untinted gap alone (t-51389).
-    if terminal_palette.is_none() {
-        let mut out = vec![Line::empty()];
-        out.extend(prefixed_prose(&body, width, &Prefix::user(), true));
-        return out;
-    }
-    let mut out = vec![Line::empty()];
-    out.extend(prefixed_prose(&body, width, &Prefix::user(), true));
-    out.push(Line::empty());
-    // The band's blank rows, and a blank line inside the message.
+    let mut out = prefixed_prose(&body, width, &Prefix::user(), true);
+    // A blank line inside the message carries the band's tint too.
     for line in &mut out {
         line.style = band;
     }
@@ -971,6 +971,16 @@ impl MarkdownStream {
         }
     }
 
+    /// Compact summaries spend the remaining rows on words, not Markdown
+    /// block padding. The source, code lines and full view are unchanged.
+    pub(super) fn tool_summary(width: usize) -> Self {
+        Self { kind: MarkdownStreamKind::ToolSummary, ..Self::answer(width) }
+    }
+
+    fn block_gap(&self) -> Option<Line> {
+        (self.kind != MarkdownStreamKind::ToolSummary).then(Line::empty)
+    }
+
     /// reasoning 셀 — 본문 전체에 dim+italic 을 덧입힌다.
     #[must_use]
     pub fn reasoning(width: usize) -> Self {
@@ -1126,7 +1136,7 @@ impl MarkdownStream {
             // 말고 그냥 렌더한다.
             return self.render(&self.committed[..cut]).len();
         }
-        self.stable_lines + self.stable_pad.len() + 1 + middle.lines.len()
+        self.stable_lines + self.stable_pad.len() + usize::from(self.block_gap().is_some()) + middle.lines.len()
     }
 
     /// 확정되어 큐에 대기 중인 행을 모두 꺼내 스크롤백으로 넘긴다.
@@ -1220,7 +1230,7 @@ impl MarkdownStream {
     /// Borrow the rows until the view knows how many actually fit. Only
     /// a frame spanning both buffers needs to join them.
     pub(super) fn live_tail(&self) -> (Cow<'_, [Line]>, usize) {
-        if self.kind != MarkdownStreamKind::Answer {
+        if self.kind == MarkdownStreamKind::Reasoning {
             return (Cow::Borrowed(&[]), 0);
         }
         let from = self.at(self.emitted);
@@ -1317,7 +1327,7 @@ impl MarkdownStream {
     }
 
     pub(super) fn refresh_unfinished_in(&mut self, height: usize) {
-        if self.kind != MarkdownStreamKind::Answer {
+        if self.kind == MarkdownStreamKind::Reasoning {
             return;
         }
         if self.overflow.as_ref().is_some_and(|preview| preview.skipped > 0) && self.unfinished_rows().len() < height {
@@ -1372,7 +1382,7 @@ impl MarkdownStream {
         if !written.lines.is_empty() {
             if self.stable_cut > 0 {
                 rows.extend(self.stable_pad.iter().cloned());
-                rows.push(Line::empty());
+                rows.extend(self.block_gap());
             }
             rows.extend(written.lines);
         }
@@ -1525,6 +1535,9 @@ impl MarkdownStream {
         let prose = prose_columns(self.width, measure, prefix);
         let content = self.width.saturating_sub(prefix.width()).max(1);
         let mut md = markdown::render_segment(source, Some(content), Some(prose));
+        if self.kind == MarkdownStreamKind::ToolSummary {
+            md.retain(|line| line.code || line.wide || !line.spans.is_empty());
+        }
         if let Some(style) = self.style {
             md = md.into_iter().map(|line| line.patched(style)).collect();
         }
@@ -1603,7 +1616,7 @@ impl MarkdownStream {
         if !visible.is_empty() {
             if self.total_rows() == self.stable_lines && self.stable_cut > 0 {
                 self.rendered.extend(self.stable_pad.iter().cloned());
-                self.rendered.push(Line::empty());
+                self.rendered.extend(self.block_gap());
             }
             let first = !self.stable_marker && self.total_rows() == 0;
             self.rendered
@@ -1651,7 +1664,7 @@ impl MarkdownStream {
         if self.stable_cut > 0 {
             let mut pad = std::mem::take(&mut self.stable_pad);
             self.rendered.append(&mut pad);
-            self.rendered.push(Line::empty());
+            self.rendered.extend(self.block_gap());
         }
         self.rendered.append(&mut fresh.lines);
         self.stable_lines = self.total_rows();
@@ -1674,7 +1687,7 @@ impl MarkdownStream {
         }
         if self.stable_cut > 0 {
             self.rendered.extend(self.stable_pad.iter().cloned());
-            self.rendered.push(Line::empty());
+            self.rendered.extend(self.block_gap());
         }
         self.rendered.extend(tail.lines);
     }
@@ -3542,8 +3555,10 @@ mod tests {
     #[test]
     fn the_incremental_render_matches_a_full_render_at_every_commit() {
         for source in equivalence_corpus() {
-            for width in [16, 40, 120] {
-                let mut stream = MarkdownStream::answer(width);
+            for (width, mut stream) in [16, 40, 120].into_iter().flat_map(|width| [
+                (width, MarkdownStream::answer(width)),
+                (width, MarkdownStream::tool_summary(width)),
+            ]) {
                 for line in source.split_inclusive('\n') {
                     stream.push(line);
                     assert_eq!(
@@ -3568,8 +3583,9 @@ mod tests {
     /// 한 번 다시 세운다(codex `set_width` 의 자리).
     #[test]
     fn a_resize_mid_stream_still_matches_a_full_render() {
-        for source in equivalence_corpus() {
-            let mut stream = MarkdownStream::answer(40);
+        for (source, mut stream) in equivalence_corpus().into_iter().flat_map(|source| [
+            (source, MarkdownStream::answer(40)), (source, MarkdownStream::tool_summary(40)),
+        ]) {
             let lines: Vec<&str> = source.split_inclusive('\n').collect();
             for (index, line) in lines.iter().enumerate() {
                 stream.push(line);

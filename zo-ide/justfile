@@ -55,8 +55,7 @@ test-twice:
 [env("ZO_DISABLE_KEYCHAIN", "1")]
 harness-check:
     cargo test --locked -q -p api -p runtime -p zo-ide --lib --no-fail-fast -- \
-        prompt_cache cache_policy:: idle_refresh restart context_compression:: convert_messages:: \
-        tui::cells:: tui::markdown:: tui::reveal:: tui::view::clip_tests:: active_cell
+        prompt_cache cache_policy:: idle_refresh restart context_compression:: convert_messages:: tui::
     cargo test --locked -q -p api -p runtime -p zo-ide --no-fail-fast \
         --test client_integration --test openai_compat_integration --test wire_prefix_stability_measure \
         --test harness_budget --test harness_profile_sets --test harness_provenance \

@@ -618,14 +618,14 @@ enum PublishedActivity {
     Value(Option<events::ActivityCard>),
 }
 
-/// What history took last — a tool cell's rows, or any other cell's
-/// ([`Ui::commit_group`]).
+/// The last history cell determines the space before the next one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HistoryTail {
     ToolCell,
     Answer,
-    /// The person's words on their band, whose last row is blank: the cell
-    /// that follows leaves off the gap row it opens with (the marks look).
+    /// A compact turn's end sits directly under its answer.
+    Summary,
+    /// The prompt mark or the full view's band already separates the question.
     UserBand,
     Other,
 }
@@ -1296,12 +1296,6 @@ struct TurnTally {
 }
 
 impl TurnTally {
-    /// The lines the turn changed, as its end line says them (`+9 -1`), when
-    /// it changed any.
-    fn changed_lines(&self) -> Option<String> {
-        (self.added + self.removed > 0).then(|| format!("+{} -{}", self.added, self.removed))
-    }
-
     fn record_open(
         &mut self,
         keys: &[RetryKey],
@@ -1435,23 +1429,55 @@ fn turn_separator(
     ended: TurnEnded,
     agent_count: usize,
     tally: &TurnTally,
-    actions: &[&str],
+    actions: &[&'static str],
     full_view_checks: Option<&[String]>,
 ) -> Line {
-    let mut parts = vec![
-        super::shimmer::fmt_elapsed_compact(ended.elapsed_seconds),
-        format!("{} {}", super::strings::TURN_DONE_AT, local_clock(ended.done_at)),
-    ];
-    parts.extend(still_running(ended.running));
-    if tally.calls > 0 {
-        parts.push(super::turns::steps_word(tally.calls));
-    }
-    parts.extend(tally.changed_lines());
-    if agent_count > 0 {
-        parts.push(format!("agents {agent_count}"));
-    }
-    let width = super::style::current().reading_width(width);
-    turn_outcome_line(width, ended.kind, tally, parts, actions, full_view_checks)
+    let failed = tally.unresolved_failed();
+    let not_run = tally.unresolved_not_run();
+    let interrupted = tally.unresolved_interrupted();
+    let incomplete = failed > 0 || not_run > 0 || interrupted > 0;
+    let glyphs = super::style::glyphs();
+    let fail = Style::new().fg(super::palette::TOOL_FAIL);
+    let warn = Style::new().fg(super::palette::NOTICE_WARN);
+    // A completed turn with a failed step is not a turn-level error.
+    let (mark, style, lead) = match ended.kind {
+        TurnEndKind::Error => (super::strings::TOOL_FAILED, fail.bold(), super::strings::TURN_ERROR_IN),
+        TurnEndKind::Cancelled => {
+            let style = if failed > 0 { fail.bold() } else if incomplete { warn.bold() } else { Style::new().dim() };
+            (glyphs.tool_failed, style, super::strings::TURN_STOPPED_IN)
+        }
+        TurnEndKind::Completed if incomplete => (glyphs.tool_failed, warn.bold(), super::strings::TURN_ENDED_IN),
+        TurnEndKind::Completed => (
+            super::strings::TOOL_DONE, Style::new().fg(super::palette::TOOL_OK).bold(), super::strings::TURN_DONE_IN,
+        ),
+    };
+    let outcomes = [
+        (failed, super::strings::TOOL_FAILED_RESULT, fail),
+        (not_run, super::strings::TOOL_NOT_RUN_RESULT, warn),
+        (interrupted, super::strings::TOOL_INTERRUPTED_RESULT, warn),
+        (tally.retried, super::strings::TOOL_RETRIED_RESULT, Style::new().dim()),
+    ].into_iter().filter(|(count, ..)| *count > 0)
+        .map(|(count, label, style)| super::ansi::Span::new(format!("{count} {label}"), style)).collect();
+    let end = super::turns::EndLine {
+        mark, style, lead,
+        stopped: ended.kind == TurnEndKind::Cancelled,
+        elapsed: super::shimmer::fmt_elapsed_compact(ended.elapsed_seconds),
+        clock: format!("{} {}", super::strings::TURN_DONE_AT, local_clock(ended.done_at)),
+        running: still_running(ended.running),
+        steps: (tally.calls > 0).then(|| super::turns::steps_word(tally.calls)),
+        changes: (tally.added != 0 || tally.removed != 0).then_some((tally.added, tally.removed)),
+        agents: (agent_count > 0).then(|| format!("agents {agent_count}")),
+        checks: full_view_checks.filter(|checks| !checks.is_empty())
+            .map(|checks| format!("{} {}", super::strings::VERIFIED_BY, checks.join(", "))),
+        outcomes,
+        roles: tally.roles.clone(),
+        // A refused turn has no work to find, diff or rewind.
+        actions: if not_run > 0 && not_run == tally.calls { Box::default() } else { actions.into() },
+        compact: full_view_checks.is_none(),
+    };
+    let mut row = end.render(width);
+    row.turn_end = Some(Arc::new(end));
+    row
 }
 
 /// What a turn leaves running, as the running list counts it: `3 shells
@@ -1497,187 +1523,6 @@ fn clock_at(unix_secs: u64, utc_offset: Option<i64>) -> String {
 /// test reads does not hang on its runner's `date`.
 fn local_clock(unix_secs: u64) -> String {
     clock_at(unix_secs, if cfg!(test) { Some(0) } else { core_types::date::local_utc_offset_if_known() })
-}
-
-fn turn_outcome_line(
-    width: usize,
-    end_kind: TurnEndKind,
-    tally: &TurnTally,
-    mut parts: Vec<String>,
-    actions: &[&str],
-    full_view_checks: Option<&[String]>,
-) -> Line {
-    use super::ansi::Span;
-    if let Some(checks) = full_view_checks.filter(|checks| !checks.is_empty()) {
-        parts.push(format!("{} {}", super::strings::VERIFIED_BY, checks.join(", ")));
-    }
-    let failed = tally.unresolved_failed();
-    let not_run = tally.unresolved_not_run();
-    let interrupted = tally.unresolved_interrupted();
-    let retried = tally.retried;
-    let glyphs = super::style::glyphs();
-    let (mark, mark_style, lead) = match end_kind {
-        TurnEndKind::Error => (
-            super::strings::TOOL_FAILED,
-            Style::new().fg(super::palette::TOOL_FAIL).bold(),
-            super::strings::TURN_ERROR_IN,
-        ),
-        TurnEndKind::Cancelled => {
-            let style = if failed > 0 {
-                Style::new().fg(super::palette::TOOL_FAIL).bold()
-            } else if not_run > 0 || interrupted > 0 {
-                Style::new().fg(super::palette::NOTICE_WARN).bold()
-            } else {
-                Style::new().dim()
-            };
-            (glyphs.tool_failed, style, super::strings::TURN_STOPPED_IN)
-        }
-        // A turn that ran to its end is not a failed turn: `✗` stays with
-        // the one that ended with an error, and a step left failed says so
-        // in its own red `· 1 failed` below (t-159215).
-        TurnEndKind::Completed if failed > 0 || not_run > 0 || interrupted > 0 => (
-            glyphs.tool_failed,
-            Style::new().fg(super::palette::NOTICE_WARN).bold(),
-            super::strings::TURN_ENDED_IN,
-        ),
-        TurnEndKind::Completed => (
-            super::strings::TOOL_DONE,
-            Style::new().fg(super::palette::TOOL_OK).bold(),
-            super::strings::TURN_DONE_IN,
-        ),
-    };
-    let mut spans = vec![Span::new(format!("{mark} "), mark_style)];
-    // The lines changed in the green and red they take on the rows above
-    // (안 2 「길잡이」); the rest of the words stay quiet.
-    let changed = tally.changed_lines();
-    let counts_at = parts.iter().position(|part| Some(part) == changed.as_ref());
-    let mut said = format!("{lead} ");
-    for (index, part) in parts.iter().enumerate() {
-        if index > 0 {
-            said.push_str(" · ");
-        }
-        if Some(index) == counts_at {
-            spans.push(super::ansi::Span::dim(std::mem::take(&mut said)));
-            spans.extend(super::tools::change_count_spans(tally.added, tally.removed));
-        } else {
-            said.push_str(part);
-        }
-    }
-    if !said.is_empty() {
-        spans.push(super::ansi::Span::dim(said));
-    }
-    let outcome_start = spans.len();
-    if failed > 0 {
-        spans.push(super::ansi::Span::new(
-            format!(" · {failed} {}", super::strings::TOOL_FAILED_RESULT),
-            Style::new().fg(super::palette::TOOL_FAIL),
-        ));
-    }
-    if not_run > 0 {
-        spans.push(super::ansi::Span::new(
-            format!(" · {not_run} {}", super::strings::TOOL_NOT_RUN_RESULT),
-            Style::new().fg(super::palette::NOTICE_WARN),
-        ));
-    }
-    if interrupted > 0 {
-        spans.push(super::ansi::Span::new(
-            format!(" · {interrupted} {}", super::strings::TOOL_INTERRUPTED_RESULT),
-            Style::new().fg(super::palette::NOTICE_WARN),
-        ));
-    }
-    if retried > 0 {
-        spans.push(super::ansi::Span::dim(format!(
-            " · {retried} {}",
-            super::strings::TOOL_RETRIED_RESULT
-        )));
-    }
-    let roles_start = spans.len();
-    for role in &tally.roles {
-        spans.push(super::ansi::Span::dim(format!(" · {role}")));
-    }
-    if full_view_checks.is_none() && spans.iter().map(Span::width).sum::<usize>() > width {
-        fit_outcome_and_roles(&mut spans, outcome_start, roles_start, width);
-    }
-    // If every call was refused, the transcript can explain why, but this
-    // turn has no work to find, diff or rewind.
-    let actions = if not_run > 0 && not_run == tally.calls { &[] } else { actions };
-    let mut row = fit_end_actions(spans, width, actions, full_view_checks.is_none(), tally.calls);
-    // Laid out for `width`: a narrower screen takes its padding, not a row,
-    // and then the actions' columns: the verdict stays (t-165470).
-    row.fill = true;
-    row.keeps_lead = true;
-    row
-}
-
-fn fit_outcome_and_roles(
-    spans: &mut Vec<super::ansi::Span>,
-    outcome_start: usize,
-    roles_start: usize,
-    width: usize,
-) {
-    use super::ansi::Span;
-    let roles = spans.split_off(roles_start);
-    let outcome = spans.split_off(outcome_start);
-    let outcome_width: usize = outcome.iter().map(Span::width).sum();
-    let prefix_width: usize = spans.iter().map(Span::width).sum();
-    if prefix_width + outcome_width > width {
-        let available = width.saturating_sub(outcome_width);
-        *spans = Line::new(std::mem::take(spans)).truncated(available).spans;
-        spans.extend(outcome);
-    } else {
-        spans.extend(outcome);
-        let remaining = width.saturating_sub(prefix_width + outcome_width);
-        if !roles.is_empty() && remaining > 0 {
-            spans.extend(Line::new(roles).truncated(remaining).spans);
-        }
-    }
-}
-
-/// Reserve the left-hand verdict before fitting the view hint and shortcuts.
-fn fit_end_actions(mut spans: Vec<super::ansi::Span>, width: usize, actions: &[&str], compact: bool, calls: usize) -> Line {
-    use super::ansi::Span;
-    use super::keymap::KEY_VIEW;
-    use super::strings::TO_EXPAND;
-    const LABEL_GAP: usize = 2;
-    const BETWEEN_ACTIONS: &str = " · ";
-    let left_width: usize = spans.iter().map(Span::width).sum();
-    let room = width.saturating_sub(left_width + LABEL_GAP);
-    let mut right = Vec::new();
-    let mut used = 0;
-    if compact && calls > 0 {
-        let key = Span::bold(KEY_VIEW);
-        if key.width() > room {
-            return Line::new(spans).truncated(width);
-        }
-        used = key.width();
-        right.push(key);
-        let description = Span::dim(TO_EXPAND);
-        if used + description.width() <= room {
-            used += description.width();
-            right.push(description);
-        }
-    }
-    for action in actions {
-        let gap = if right.is_empty() { "" } else { BETWEEN_ACTIONS };
-        let item = Span::bold(*action);
-        let needed = super::ansi::str_width(gap) + item.width();
-        if used + needed > room {
-            if !compact {
-                right.clear();
-            }
-            break;
-        }
-        if !gap.is_empty() {
-            right.push(Span::dim(gap));
-        }
-        right.push(item);
-        used += needed;
-    }
-    if !right.is_empty() {
-        spans.push(Span::raw(" ".repeat(width - left_width - used)));
-        spans.extend(right);
-    }
-    Line::new(spans).truncated(width)
 }
 
 // ============================================================================
@@ -2163,7 +2008,9 @@ impl Ui {
     fn say_stream(&mut self, rows: &[Line]) {
         if !rows.is_empty() {
             self.history(rows);
-            if self.compact_turns() && matches!(self.segment, Segment::Text(..)) {
+            if self.compact_turns() && matches!(self.segment, Segment::Text(..))
+                && !rows.last().is_some_and(|row| row.code || row.origin.as_ref().is_some_and(|origin| origin.code))
+            {
                 self.history_tail = HistoryTail::Answer;
             }
         }
@@ -3000,8 +2847,13 @@ impl Ui {
         let model_band = (!parked_active)
             .then(|| self.picker().map(|menu| menu.focus_style))
             .flatten();
-        let built = view::build_with_model_band(&frame, model_band, skipped.unwrap_or(0));
         let dense = self.work_opens_dense(tail_owns_slot) || self.tail_continues_its_answer(tail_owns_slot);
+        // Temporary output must not scroll history away: a clean exit folds
+        // it, and the terminal cannot pull those rows back from scrollback.
+        let command_room = (!whole && self.compact_turns() && self.tool_cell.as_ref().is_some_and(ToolGroup::running_command))
+            .then(|| (usize::from(self.painter.room_below_history()) + usize::from(dense))
+                .saturating_sub(self.pending_history.len()));
+        let built = view::build_with_model_band(&frame, model_band, skipped.unwrap_or(0), command_room);
         self.place(built, whole, dense)
     }
 
@@ -3026,15 +2878,15 @@ impl Ui {
 
     /// Whether the work in the viewport stands on the row right under the
     /// transcript's last, with no gap row above it — where the cell it
-    /// becomes is committed: any cell under the person's band, whose last row
-    /// is blank already ([`Self::push_history`]), and a tool cell under a
+    /// becomes is committed: any cell under the person's band
+    /// ([`Self::push_history`]), and a tool cell under a
     /// tool cell ([`Self::commit_group`]). With the gap it would stand a
     /// row lower than it lands, and jump when it is said.
     fn work_opens_dense(&self, tail_owns_slot: bool) -> bool {
         match self.history_tail {
             HistoryTail::UserBand => true,
             HistoryTail::ToolCell | HistoryTail::Answer => !tail_owns_slot && self.tool_cell.is_some(),
-            HistoryTail::Other => false,
+            HistoryTail::Other | HistoryTail::Summary => false,
         }
     }
 
@@ -3055,7 +2907,8 @@ impl Ui {
     /// the floor: a turn reads from the person's words down while it runs,
     /// the way it stands once it is said.
     fn place(&mut self, built: view::Built, whole: bool, dense: bool) -> Option<(u16, u16)> {
-        let view::Built { mut rows, mut cursor, work_rows } = built;
+        let view::Built { rows, mut cursor, work_rows } = built;
+        let mut rows = rows.as_slice();
         if whole {
             let height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
             // History goes under the popup first; then the popup goes back up
@@ -3064,9 +2917,13 @@ impl Ui {
             self.painter.set_popup_height(height);
         } else {
             let mut work = work_rows;
-            if work > 0 && dense && rows.first().is_some_and(|row| *row == Line::empty()) {
-                rows.remove(0);
-                work -= 1;
+            // A compact summary can use one of the idle composer's two
+            // margins. Keep the other, and never take a pending input row.
+            let share_gap = work == 0 && self.history_tail == HistoryTail::Summary
+                && rows.get(1) == Some(&Line::empty());
+            if (share_gap || (work > 0 && dense)) && rows.first() == Some(&Line::empty()) {
+                rows = &rows[1..];
+                work = work.saturating_sub(1);
                 cursor = cursor.map(|(col, row)| (col, row.saturating_sub(1)));
             }
             let height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
@@ -3089,7 +2946,7 @@ impl Ui {
                 self.painter.settle_on_the_floor();
             }
         }
-        self.painter.paint(&rows);
+        self.painter.paint(rows);
         cursor.map(|(col, row)| self.painter.absolute(col, row))
     }
 
@@ -3155,7 +3012,7 @@ impl Ui {
         };
         if lines.is_empty() { return; }
         if compact {
-            if self.history_tail == HistoryTail::Other {
+            if matches!(self.history_tail, HistoryTail::Other | HistoryTail::Summary) {
                 self.history(&[Line::empty()]);
             }
         } else if (self.history_tail == HistoryTail::ToolCell
@@ -3318,13 +3175,18 @@ impl Ui {
 
     fn user_cell(&mut self, text: &str) {
         let width = self.width();
+        let first = self.transcript_items.is_empty();
         self.record_transcript(ReplayItem::User(text.to_string()));
-        let cell = cells::user_cell(text, width);
-        // A band that closes on its own blank row is the gap before what
-        // follows it.
-        let banded = cell.last().is_some_and(|row| row.spans.is_empty() && row.style != Style::new());
+        let compact = self.compact_turns();
+        let cell = if compact {
+            // Separate turns, not the prompt from its own work.
+            if !first { self.history(&[Line::empty()]); }
+            cells::user_words(text, width, cells::user_message_style())
+        } else {
+            cells::user_cell(text, width)
+        };
         self.history(&cell);
-        if banded {
+        if compact || super::palette::terminal_palette().is_some() {
             self.history_tail = HistoryTail::UserBand;
         }
     }
@@ -5662,7 +5524,17 @@ impl Ui {
             &riding_actions(row.actions),
             (!self.compact_turns()).then_some(row.checks.as_slice()),
         );
-        self.history(&[Line::empty(), separator]);
+        self.finish_cell(separator, row.tally.calls);
+    }
+
+    fn finish_cell(&mut self, separator: Line, calls: usize) {
+        if calls > 0 && self.history_tail == HistoryTail::Answer && self.compact_turns() {
+            self.history(&[separator]);
+            self.history_tail = HistoryTail::Summary;
+        } else {
+            // Keep a distinct edge below code, tool diagnostics and standalone answers.
+            self.history(&[Line::empty(), separator]);
+        }
     }
 
     /// How this turn ended, now. What it leaves running is what the running
@@ -5678,7 +5550,7 @@ impl Ui {
 
     /// The line this turn ends on, carrying `actions` when the conversation
     /// actions ride in it.
-    fn end_line(&self, ended: TurnEnded, actions: &[&str]) -> Line {
+    fn end_line(&self, ended: TurnEnded, actions: &[&'static str]) -> Line {
         turn_separator(
             self.width(),
             ended,
@@ -5692,7 +5564,7 @@ impl Ui {
     /// The line a turn that ends now, after `elapsed_seconds`, ends on — with
     /// the clock at the epoch, so a test can say it ([`local_clock`]`(0)`).
     #[cfg(test)]
-    fn turn_summary(&self, elapsed_seconds: u64, end_kind: TurnEndKind, actions: &[&str]) -> Line {
+    fn turn_summary(&self, elapsed_seconds: u64, end_kind: TurnEndKind, actions: &[&'static str]) -> Line {
         self.end_line(TurnEnded { done_at: 0, ..self.turn_ended(elapsed_seconds, end_kind) }, actions)
     }
 
@@ -6626,13 +6498,15 @@ impl Ui {
                 let path = announced.as_ref().map_or("", |pending| pending.path.as_str());
                 // A shell read the runtime ran as its dedicated tool shows as
                 // that read; every other result as it came.
-                let redirected = ToolKind::redirected_read(&body);
-                let shown = redirected.as_ref().map_or(&body, |(_, shown)| shown);
-                let result_kind = redirected
-                    .as_ref()
-                    .map(|(kind, _)| kind.clone())
-                    .or_else(|| ToolKind::from_result(shown));
-                let mut outcome = Outcome::from_result(is_error, shown, path);
+                let (result_kind, shown) = match ToolKind::redirected_read(&body) {
+                    Some((kind, shown)) => (Some(kind), shown),
+                    None => (ToolKind::from_result(&body), body),
+                };
+                let mut outcome = match shown {
+                    ToolResultBody::Diff(view) if !is_error && announced.as_ref()
+                        .is_none_or(|pending| matches!(pending.kind, ToolKind::Edit { .. })) => Outcome::edited(view, path),
+                    _ => Outcome::from_result(is_error, &shown, path),
+                };
                 let mode_skip = announced.as_ref()
                     .filter(|_| self.compact_turns() && outcome.not_run)
                     .and_then(|pending| runtime::adjustable_mode_skip(&pending.result_name, &outcome.output));
@@ -6844,8 +6718,12 @@ impl Ui {
         // 이므로 답변 행이 그 앞을 지나가면 순서가 뒤집힌다. 아직 도는 셀은
         // 그대로 둔다(codex 도 활성 칸은 하나지만 도는 exec 을 버리지 않는다).
         self.flush_tool_cell();
-        self.segment =
-            Segment::Text(id, MarkdownStream::answer(self.width()));
+        let stream = if self.compact_turns() && self.turn_tally.calls > 0 {
+            MarkdownStream::tool_summary(self.width())
+        } else {
+            MarkdownStream::answer(self.width())
+        };
+        self.segment = Segment::Text(id, stream);
         self.segment_drawn = 0;
     }
 
@@ -9547,10 +9425,7 @@ impl App {
             let ended = ui.turn_ended(started.elapsed().as_secs(), end_kind);
             let separator = ui.end_line(ended, &riding_actions(actions_ride));
             ui.refresh_status_line();
-            // A cell of its own, so it carries the gap every cell carries:
-            // drawn flush under the answer's last line it read as part of
-            // the answer ("이거 붙는거") rather than as the turn's edge.
-            ui.history(&[Line::empty(), separator]);
+            ui.finish_cell(separator, ui.turn_tally.calls);
             ui.had_work_activity = false;
             if let Some(cut) = self.session.as_ref().and_then(PlainSession::replay_cut) {
                 let row = EndRow {
@@ -12408,21 +12283,13 @@ mod tests {
             return;
         }
         super::super::style::init(&crate::preferences::Preferences::default());
-        for (preamble, banded, width) in [(false, true, 80), (true, true, 201), (false, false, 201), (true, false, 80)] {
-            {
-                let mut ui = test_ui();
-                ui.view = super::super::style::ConversationView::Turns;
-                ui.user_cell("find where the parser is wired");
-                // A terminal that answers the colour query has the band
-                // close on a blank row of its own; this one does not answer
-                // (nor did the capture's), and the work keeps its gap row.
-                if banded {
-                    ui.history_tail = super::HistoryTail::UserBand;
-                }
-                ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
-                let frames = three_calls_frames(&mut ui, preamble, width);
-                assert_call_rows_stand_still(&frames, preamble);
-            }
+        for (preamble, width) in [(false, 80), (true, 201), (false, 201), (true, 80)] {
+            let mut ui = test_ui();
+            ui.view = super::super::style::ConversationView::Turns;
+            ui.user_cell("find where the parser is wired");
+            ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
+            let frames = three_calls_frames(&mut ui, preamble, width);
+            assert_call_rows_stand_still(&frames, preamble);
         }
     }
 
@@ -12593,7 +12460,7 @@ mod tests {
         });
 
         let live = work_screen(&ui, 98);
-        assert!(live.iter().any(|row| row == "  ⎿ Read 2 files"), "{live:#?}");
+        assert!(live.iter().any(|row| row == "  ✓ Read 2 files  controlled/types.go · server/controlled.go"), "{live:#?}");
         assert!(
             live.iter().any(|row| row.contains("Run(docker compose exec -T runner sh -c 'python3 -c \" …)  +2 lines") && row.starts_with("  ")),
             "{live:#?}"
@@ -12627,6 +12494,35 @@ mod tests {
             head.contains("0 of 2") && head.contains("missing.rs") && head.contains("No such file"),
             "head must show failure inside live tool_cell while sibling is running: {head:?}"
         );
+        for width in [24, 32, 40] {
+            let row = &ui.active_cell(width).0[0];
+            assert!(row.width() <= width && row.plain().contains("failed"), "{width}: {}", row.plain());
+        }
+    }
+
+    #[test]
+    fn compact_read_names_fit_in_one_row_with_distinct_file_links() {
+        let ids = BlockIdGen::default();
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        for (id, path) in [("src", "lib/a b.rs"), ("test", "tests/a#1.rs")] {
+            ui.block(tool_call(&ids, id, "read_file", &json!({ "path": path })));
+            ui.block(review_result(&ids, id, false, "contents"));
+        }
+        for width in [24, 46, 80, 200] {
+            let rows = ui.active_cell(width).0;
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].width() <= width && rows[0].plain().contains("Read 2 files"));
+            if width >= 46 {
+                let mut links = rows[0].spans.iter().filter_map(|span| span.link.as_ref());
+                for target in ["lib/a%20b.rs", "tests/a%231.rs"] {
+                    assert!(links.next().is_some_and(|link| link.as_str().ends_with(target)), "{rows:?}");
+                }
+            }
+        }
+        let live = work_screen(&ui, ui.width());
+        ui.retire_tool_cell();
+        assert_eq!(history(&ui), live);
     }
 
     #[test]
@@ -12646,6 +12542,9 @@ mod tests {
                 language: None, hunks: vec![DiffHunk { old_start: 1, old_lines: 0, new_start: 1, new_lines: 12, lines }] }) });
         let rows = history(&ui);
         let edit = rows.iter().position(|row| row.contains("dates.py")).expect("edit header");
+        let header = history_row(&ui, "dates.py");
+        let target = header.spans.iter().find(|span| span.text == "dates.py:1").expect("first change");
+        assert!(target.link.as_ref().is_some_and(|link| link.as_str().ends_with("/dates.py")));
         assert!(rows.get(edit + 1).is_some_and(|r| r.contains("+ calendar line 1")), "{rows:?}");
         assert_eq!(rows[edit + 1..].len(), 8);
         assert!(rows.last().unwrap().contains("ctrl+o"));
@@ -12729,6 +12628,43 @@ mod tests {
         assert_eq!(before.len(), after.len());
         assert_eq!(before[cmd+1..], after[cmd+1..]);
         assert!(after[cmd].contains("cargo test"));
+    }
+
+    #[test]
+    fn compact_command_folds_only_a_confirmed_success_and_keeps_the_transcript() {
+        use runtime::message_stream::{BashResult, ToolResultBody};
+
+        let ids = BlockIdGen::default();
+        for (id, exit_code, error) in [("fold-ok", 0, false), ("keep-failed", 2, false), ("keep-error", 0, true)] {
+            let mut ui = marks_turn();
+            ui.view = super::super::style::ConversationView::Turns;
+            let handle = runtime::live_output::register(Some(id));
+            ui.block(tool_call(&ids, id, "bash", &json!({ "command": "cargo test" })));
+            let stdout = "starting checks\nrunning suite\n";
+            handle.writer().append_stdout(stdout.as_bytes());
+            let before = work_screen(&ui, 80);
+            assert!(before.iter().any(|row| row.contains("running suite")));
+            drop(handle);
+            ui.block(RenderBlock::ToolResult {
+                id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: error,
+                body: ToolResultBody::Bash(BashResult {
+                    exit_code, stdout: stdout.into(), stderr: String::new(), truncated: false,
+                }),
+            });
+            let rows = history(&ui);
+            let at = before.iter().position(|row| row.contains("cargo test")).unwrap();
+            assert!(rows[at].contains("cargo test"), "{rows:?}");
+            if exit_code == 0 && !error {
+                assert_eq!(rows.len(), at + 1, "{rows:?}");
+                assert!(rows[at].contains('✓') && rows[at].contains("2 lines"), "{rows:?}");
+            } else {
+                assert!(!rows[at].contains('✓'), "{rows:?}");
+                assert_eq!(rows[at + 1..], before[at + 1..]);
+            }
+            assert!(ui.transcript_items.iter().any(|item| matches!(item,
+                transcript::Entry::Replay(ReplayItem::ToolCall { output: Some(raw), .. })
+                    if raw.contains(stdout.trim_end()))));
+        }
     }
 
     #[test]
@@ -12866,6 +12802,30 @@ mod tests {
         assert!(after.last().is_some_and(|r| r.contains("Fixed.")));
         assert!(ui.tool_cell.is_none());
 }
+
+    #[test]
+    fn compact_post_tool_prose_keeps_code_spacing_and_full_view_keeps_every_gap() {
+        let answer = "**Result**\n\nDetails.\n\n- first\n- second\n\n```\nline one\n\nline two\n```\n";
+        for view in [super::super::style::ConversationView::Turns, super::super::style::ConversationView::Full] {
+            let mut ui = test_ui();
+            ui.view = view;
+            let ids = BlockIdGen::default();
+            read_then_run(&mut ui, &ids);
+            let id = ids.next();
+            for text in answer.split_inclusive('\n') {
+                ui.block(RenderBlock::TextDelta { id, text: text.into(), done: false });
+                ui.commit_stream();
+            }
+            ui.block(RenderBlock::TextDelta { id, text: String::new(), done: true });
+            ui.close_segment();
+            let rows = history(&ui);
+            let at = |word: &str| rows.iter().position(|row| row.contains(word)).unwrap_or_else(|| panic!("{word}: {rows:?}"));
+            let gap = usize::from(!ui.compact_turns());
+            assert_eq!(at("Details.") - at("Result"), 1 + gap, "{view:?}: {rows:?}");
+            assert_eq!(at("first") - at("Details."), 1 + gap, "{view:?}: {rows:?}");
+            assert_eq!(at("line two") - at("line one"), 2, "{view:?}: {rows:?}");
+        }
+    }
 
     /// A text that outgrows the hold is an answer already: the work before it
     /// is said first, then the text, in the order they happened.
@@ -13619,23 +13579,17 @@ mod tests {
     }
 
     /// A turn on a pane `cols` × `rows` in the marks look: the person's
-    /// `words`, the `events`, and the turn's end — what the screen showed
-    /// after every event, and after every piece of words. `banded`: the
-    /// person's band closes on a blank row of its own, as where the terminal
-    /// answers the colour query.
-    fn turn_frames(cols: u16, rows: u16, banded: bool, words: &str, events: Vec<Event>) -> Vec<Vec<String>> {
+    /// `words`, the `events`, and the turn's end, with or without colour.
+    fn turn_frames(cols: u16, rows: u16, color: bool, words: &str, events: Vec<Event>) -> Vec<Vec<String>> {
         use crate::tui::test_screen::TestScreen;
         let mut ui = marks_turn();
         ui.view = super::super::style::ConversationView::Turns;
-        ui.painter = super::super::painter::Painter::new(std::io::stdout(), cols, rows, 1, false);
+        ui.painter = super::super::painter::Painter::new(std::io::stdout(), cols, rows, 1, color);
         ui.painter.set_height(1);
         ui.painter.take_frame();
         let mut screen = TestScreen::new(cols, rows);
         let ids = BlockIdGen::default();
         ui.user_cell(words);
-        if banded {
-            ui.history_tail = super::HistoryTail::UserBand;
-        }
         // Keep real scrollback with every frame so ordinary scrolling after
         // saturation cannot be mistaken for a call folding or disappearing.
         let frame = |ui: &mut super::Ui, screen: &mut TestScreen| {
@@ -13677,7 +13631,7 @@ mod tests {
         ui.flush_transcript_reasoning();
         ui.retire_tool_cell();
         ui.status = None;
-        ui.history(&[Line::empty(), Line::from_text("✓ Done in 3s")]);
+        ui.finish_cell(Line::from_text("✓ Done in 3s"), ui.turn_tally.calls);
         frames.push(frame(&mut ui, &mut screen));
         frames
     }
@@ -13694,7 +13648,7 @@ mod tests {
 
     /// The person's turn from the recording (t-135806, F6): a preamble, two
     /// reads, a preamble, an edit and a run, then `answer`.
-    fn leap_year_turn_frames(cols: u16, rows: u16, banded: bool, answer: &str) -> Vec<Vec<String>> {
+    fn leap_year_turn_frames(cols: u16, rows: u16, color: bool, answer: &str) -> Vec<Vec<String>> {
         use runtime::message_stream::types::ToolResultBody;
         let text = |content: &str| ToolResultBody::Text { content: content.to_string(), truncated: false };
         let edited = json!({
@@ -13713,7 +13667,7 @@ mod tests {
             Event::Step("toolu_run", "bash", json!({ "command": "python3 test_dates.py" }), run),
             Event::Says(answer.to_string()),
         ];
-        turn_frames(cols, rows, banded, "Make the month counts right for leap years and run the tests.", events)
+        turn_frames(cols, rows, color, "Make the month counts right for leap years and run the tests.", events)
     }
 
     /// Replays the two preambles, reads, edit and command in the position report.
@@ -19232,7 +19186,7 @@ mod tests {
         let ids = BlockIdGen::default();
         says(&mut ui, &ids, "Reading the outputs.");
         assert_eq!(geometry(&painted(&mut ui, &mut screen)), base);
-        for id in ["output-one", "output-two"] {
+        for (id, confirmed) in [("output-one", false), ("output-two", true)] {
             let handle = runtime::live_output::register(Some(id));
             ui.block(tool_call(&ids, id, "bash", &json!({ "command": "cargo test" })));
             assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "call start");
@@ -19241,9 +19195,17 @@ mod tests {
                 assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "live output {line}");
             }
             drop(handle);
-            ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: false,
-                body: ToolResultBody::Text { content: "a\nb\nc\nd\ne\n".into(), truncated: false } });
-            assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "command completed");
+            let content = "a\nb\nc\nd\ne\n".to_string();
+            let body = if confirmed {
+                ToolResultBody::Bash(runtime::message_stream::BashResult {
+                    exit_code: 0, stdout: content, stderr: String::new(), truncated: false,
+                })
+            } else {
+                ToolResultBody::Text { content, truncated: false }
+            };
+            ui.block(RenderBlock::ToolResult { id: ids.next(), tool_call_id: ToolCallId(id.into()), is_error: false, body });
+            let shown = painted(&mut ui, &mut screen);
+            assert_eq!(geometry(&shown), base, "command completed: {id}\n{}", shown.join("\n"));
         }
         let answer = ids.next();
         for (text, done) in [("All", false), (" checked.", false), ("", true)] {
@@ -19251,8 +19213,16 @@ mod tests {
             assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "answer fragment {text:?}");
         }
         ui.status = None;
-        ui.history(&[Line::empty(), ui.turn_summary(5, super::TurnEndKind::Completed, &[])]);
-        assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "turn ended");
+        let before = painted(&mut ui, &mut screen);
+        let sentence = |frame: &[String]| frame.iter().position(|row| row.contains("All checked.")).expect("answer");
+        let end = ui.turn_summary(5, super::TurnEndKind::Completed, &[]);
+        ui.finish_cell(end, ui.turn_tally.calls);
+        for _ in 0..2 {
+            let after = painted(&mut ui, &mut screen);
+            assert_eq!(sentence(&after), sentence(&before), "the end row should use a spare gap before scrolling");
+            assert!(after[sentence(&after) + 1].contains("Worked for"));
+            assert_eq!(geometry(&after), (base.0, base.1 - 1));
+        }
     }
 
     #[test]
@@ -19277,7 +19247,7 @@ mod tests {
     }
 
     /// An answer that fits in the pane keeps its first row from the first
-    /// streamed fragment through the final frame, both under a band and on a plain terminal.
+    /// streamed fragment through the final frame, with and without colour.
     #[test]
     fn the_answers_first_sentence_stands_where_it_is_first_drawn_until_the_turn_ends() {
         let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
@@ -19288,10 +19258,10 @@ mod tests {
         }
         super::super::style::init(&crate::preferences::Preferences::default());
         let answer = (1..=6).map(|n| format!("{n}. Case {n} holds at the month's end.\n")).collect::<Vec<_>>().concat();
-        for (cols, rows, banded) in [(100u16, 30u16, false), (100, 30, true), (80, 24, false), (80, 24, true), (120, 40, false), (120, 40, true)] {
-            let frames = leap_year_turn_frames(cols, rows, banded, &answer);
+        for (cols, rows, color) in [(100u16, 30u16, false), (100, 30, true), (80, 24, false), (80, 24, true), (120, 40, false), (120, 40, true)] {
+            let frames = leap_year_turn_frames(cols, rows, color, &answer);
             let last = frames.len() - 1;
-            let pane = format!("{cols}×{rows}{}", if banded { " under the band" } else { "" });
+            let pane = format!("{cols}×{rows} color={color}");
             let said = rows_of(&frames, "Make the month counts");
             assert!(
                 said.len() == frames.len() && said.iter().all(|(_, row)| *row == said[0].1),
@@ -19300,6 +19270,9 @@ mod tests {
             );
             let sentence = rows_of(&frames, "1. Case");
             let (first, row) = *sentence.first().unwrap_or_else(|| panic!("{pane}: the answer is drawn: {:#?}", frames[last]));
+            // Rows include scrollback. Stable absolute positions alone would
+            // miss an avoidable scroll on the last line of a plain terminal.
+            assert_eq!(frames[first].len(), frames[last].len(), "{pane}: {:#?}", frames[last]);
             let moved: Vec<(usize, usize)> = sentence.iter().copied().filter(|(_, at)| *at != row).collect();
             assert!(
                 moved.is_empty() && sentence.len() == last - first + 1,
@@ -21759,8 +21732,71 @@ mod tests {
             let shown = shrunk(std::slice::from_ref(&end), 214, narrow);
             let rows: Vec<&String> = shown.iter().filter(|row| !row.trim().is_empty()).collect();
             assert_eq!(rows.len(), 1, "{narrow} columns: {shown:#?}");
-            assert!(rows[0].starts_with(&format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1 ctrl+o")), "{narrow} columns: {shown:#?}");
+            assert!(rows[0].starts_with(&format!("✓ Worked for 5s · done {clock} · 3 steps · +1 -1 ")), "{narrow} columns: {shown:#?}");
+            assert!(rows[0].ends_with("ctrl+o"), "{narrow} columns: {shown:#?}");
             assert!(rows[0].chars().count() <= usize::from(narrow), "{narrow} columns: {shown:#?}");
+        }
+    }
+
+    #[test]
+    fn compact_end_keeps_the_counts_and_a_way_back_to_the_details() {
+        use super::{turn_separator, TurnEndKind, TurnTally};
+
+        let tally = TurnTally { calls: 4, added: 1, removed: 1, ..TurnTally::default() };
+        let actions = super::riding_actions(true);
+        let end = |width| turn_separator(width, ended_at_epoch(TurnEndKind::Completed, 13), 0, &tally, &actions, None);
+        for width in [24, 40, 46, 56, 60, 80, 120] {
+            let row = end(width);
+            let text = row.plain();
+            assert!(row.width() <= width && !text.contains('…'), "{text}");
+            for part in ["13s", "+1 -1", "ctrl+o"] {
+                assert!(text.contains(part), "{text}");
+            }
+            if width >= 46 {
+                assert!(text.contains("4 steps"), "{text}");
+            }
+            if width >= 80 {
+                assert!(text.contains("/diff") && text.contains("/find") && text.contains("done "), "{text}");
+            }
+        }
+        let partial = TurnTally { overflow_failed: 1, ..tally };
+        for width in [40, 46, 60] {
+            let row = turn_separator(width, ended_at_epoch(TurnEndKind::Completed, 13), 0, &partial, &actions, None);
+            let text = row.plain();
+            assert!(row.width() <= width && !text.contains('✓'), "{text}");
+            for part in ["1 failed", "+1 -1", "ctrl+o"] {
+                assert!(text.contains(part), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_end_fits_even_when_only_the_outcome_mark_fits() {
+        use super::{turn_separator, TurnEndKind, TurnTally};
+
+        let actions = super::riding_actions(true);
+        let tally = TurnTally { calls: 4, added: 143, removed: 11, ..TurnTally::default() };
+        for kind in [TurnEndKind::Completed, TurnEndKind::Cancelled, TurnEndKind::Error] {
+            let ended = ended_at_epoch(kind, 4210);
+            for width in 1..=80 {
+                let row = turn_separator(width, ended, 0, &tally, &actions, None);
+                assert!((1..=width).contains(&row.width()), "{width}: {}", row.plain());
+            }
+        }
+    }
+
+    #[test]
+    fn a_resized_end_keeps_the_same_facts_as_a_turn_finished_at_that_width() {
+        use super::{turn_separator, TurnEndKind, TurnTally};
+        let actions = super::riding_actions(true);
+        for failed in [0, 1] {
+            let tally = TurnTally { calls: 4, added: 1, removed: 1, overflow_failed: failed, ..TurnTally::default() };
+            let end = |width| turn_separator(width, ended_at_epoch(TurnEndKind::Completed, 13), 0, &tally, &actions, None);
+            for (from, to) in [(120, 46), (120, 40), (80, 24), (40, 80)] {
+                let shown = shrunk(&[end(from.into())], from, to);
+                let rows: Vec<_> = shown.iter().filter(|row| !row.is_empty()).collect();
+                assert_eq!(rows, [&end(to.into()).plain()], "{from} -> {to}");
+            }
         }
     }
 
@@ -22349,7 +22385,7 @@ mod tests {
         ui.retire_tool_cell();
         let rows = history(&ui);
         assert!(rows.iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("failed")));
-        assert!(rows.iter().any(|r| r.contains("Edit(src/a.rs)") && r.contains("+1 -1")));
+        assert!(rows.iter().any(|r| r.contains("Edit(src/a.rs:1)") && r.contains("+1 -1")), "{rows:?}");
         let end = ui.turn_summary(4, TurnEndKind::Completed, &[]);
         assert!(end.plain().starts_with(&format!("✓ Worked for 4s · done {clock} · 2 steps · +1 -1 · 1 retried")));
         assert_eq!(end.spans[0].style.fg, Some(palette::TOOL_OK));

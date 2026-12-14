@@ -624,6 +624,11 @@ impl<W: Write> Painter<W> {
         self.size(height.min(self.max_height()).max(1), None);
     }
 
+    /// Space from the last committed row to the floor, including the head.
+    pub(super) const fn room_below_history(&self) -> u16 {
+        self.rows - (self.top - self.gap)
+    }
+
     /// Size the head for `height` rows of which the first `upper` are said
     /// right under the transcript — a running step, the working row — while
     /// the rest stands on the floor: the composer and what is under it.
@@ -658,8 +663,7 @@ impl<W: Write> Painter<W> {
         let height = height.min(self.max_height()).max(1);
         // Everything under the transcript: the band, the head, and the rows
         // a shrink or a popup left under its footer.
-        let room = self.rows - (self.top - self.gap);
-        let apart = room.saturating_sub(height);
+        let apart = self.room_below_history().saturating_sub(height);
         self.size(height + apart, Some(Lift { upper: upper.min(height), apart }));
         // It stands on the floor now, whatever was under it before.
         self.slack = 0;
@@ -1231,6 +1235,10 @@ impl<W: Write> Painter<W> {
         for line in self.history_tail.iter().rev() {
             if newest_first.len() >= rows {
                 break;
+            }
+            if let Some(end) = &line.turn_end {
+                newest_first.push(self.render_row(&end.render(usize::from(self.cols))));
+                continue;
             }
             for row in self.wrap_for_screen(std::slice::from_ref(line)).iter().rev() {
                 newest_first.push(self.render_row(row));
@@ -1817,7 +1825,7 @@ mod tests {
         let step = |kind, verb: &str, target: &str, change| Step {
             kind,
             verb: verb.to_string(),
-            target: target.to_string(),
+            target: crate::tui::ansi::Span::raw(target),
             change,
             exit_code: None,
             ok: true,
