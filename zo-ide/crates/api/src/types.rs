@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use core_types::{OutputTokensDetails, TokenUsage, UsageCostEstimate};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -497,6 +499,15 @@ impl MessageRequest {
     pub fn with_streaming(mut self) -> Self {
         self.stream = true;
         self
+    }
+
+    /// Borrow the conversation when it already has the wire mode we need.
+    pub(crate) fn for_stream_mode(&self, stream: bool) -> Cow<'_, Self> {
+        if self.stream == stream {
+            Cow::Borrowed(self)
+        } else {
+            Cow::Owned(Self { stream, ..self.clone() })
+        }
     }
 }
 

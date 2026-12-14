@@ -35,7 +35,7 @@ sha2.workspace = true
 ring.workspace = true
 base64.workspace = true
 telemetry = { package = "zo-telemetry", path = "../telemetry" }
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 # The ChatGPT backend's Responses WebSocket transport; the same crate and
 # feature set `runtime` already carries for MCP over WebSockets.
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }

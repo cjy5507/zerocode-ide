@@ -753,10 +753,7 @@ impl OpenAiCompatClient {
         &self,
         request: &MessageRequest,
     ) -> Result<MessageResponse, ApiError> {
-        let request = MessageRequest {
-            stream: false,
-            ..request.clone()
-        };
+        let request = request.for_stream_mode(false);
         let (response, wire) = self.send_with_retry(&request).await?;
         let request_id = request_id_from_headers(response.headers());
         let config = request_config_for_base_url(self.config(), &self.base_url);
@@ -780,9 +777,8 @@ impl OpenAiCompatClient {
         &self,
         request: &MessageRequest,
     ) -> Result<MessageStream, ApiError> {
-        let (response, wire) = self
-            .send_with_retry(&request.clone().with_streaming())
-            .await?;
+        let request = request.for_stream_mode(true);
+        let (response, wire) = self.send_with_retry(&request).await?;
         Ok(MessageStream {
             request_id: request_id_from_headers(response.headers()),
             response,
@@ -796,7 +792,7 @@ impl OpenAiCompatClient {
             failure: None,
             done: false,
             client: self.clone(),
-            request: request.clone().with_streaming(),
+            request: request.into_owned(),
             committed: false,
             restart_attempts: 0,
             restart_window_start: None,
