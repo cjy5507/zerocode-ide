@@ -2017,6 +2017,13 @@ fn a_rooms_discussion_widens_the_one_relay_guard_and_starts_nothing_on_its_own()
             && drain.contains("run.members.first() == Some(&bot.id)"),
         "a queued message uses triage only when queued for the chair"
     );
+    let enqueue = block_after(&code, "pub(crate) async fn bots_queue_enqueue(");
+    assert!(
+        send.contains("resolve_human_turn_bot(")
+            && enqueue.contains("resolve_queued_human_bot_id(")
+            && drain.contains("resolve_human_turn_bot("),
+        "immediate and queued human turns must resolve their target bot through one helper"
+    );
     let round = block_after(&code, "pub(crate) async fn bots_discussion_round(");
     assert!(
         round.contains(".continue_discussion(")

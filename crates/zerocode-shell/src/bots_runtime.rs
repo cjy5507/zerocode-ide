@@ -2237,16 +2237,49 @@ impl BotsRuntime {
             .collect()
     }
 
-    pub(crate) fn take_next_pending_human_message(
+    pub(crate) fn peek_ready_queued_human_message(
         &self,
-        bot: &BotSpec,
+        bot_id: &str,
+    ) -> Option<QueuedHumanMessage> {
+        let state = self.lock_state();
+        let index = state.queued_human_message_index_if_ready(bot_id)?;
+        state
+            .human_queue
+            .as_ref()
+            .and_then(|queue| queue.entries.get(index))
+            .cloned()
+    }
+
+    pub(crate) fn take_next_pending_human_message_for(
+        &self,
+        queue_bot_id: &str,
+        expected_item_id: &str,
+        target_bot: &BotSpec,
         now_ms: i64,
     ) -> Result<Option<QueuedHumanTurn>, HumanQueueError> {
         let mut state = self.lock_state();
-        let Some(index) = state.queued_human_message_index_if_ready(&bot.id) else {
+        let Some(index) = state.queued_human_message_index_if_ready(queue_bot_id) else {
             return Ok(None);
         };
-        let Ok(mux_key) = acquire_turn_slot_locked(&mut state, bot, now_ms) else {
+        let matches_head = state
+            .human_queue
+            .as_ref()
+            .and_then(|queue| queue.entries.get(index))
+            .is_some_and(|item| item.id == expected_item_id);
+        if !matches_head {
+            return Ok(None);
+        }
+        if target_bot.id != queue_bot_id
+            && (state.active_turns.contains_key(&target_bot.id)
+                || state.queue_takeovers.contains(&target_bot.id)
+                || state
+                    .approvals
+                    .iter()
+                    .any(|card| card.bot_id == target_bot.id && card.status == "pending"))
+        {
+            return Ok(None);
+        }
+        let Ok(mux_key) = acquire_turn_slot_locked(&mut state, target_bot, now_ms) else {
             return Ok(None);
         };
         let item = state
@@ -2257,13 +2290,13 @@ impl BotsRuntime {
         let item = match item {
             Ok(item) => item,
             Err(err) => {
-                state.locks.release_all_for_bot(&bot.id);
+                state.locks.release_all_for_bot(&target_bot.id);
                 return Err(err);
             }
         };
         // Save the removal before starting the CLI. A restart cannot repeat this message.
-        record_active_turn_locked(&mut state, &item.channel_id, bot, mux_key, now_ms);
-        let relay = reserve_human_relay(&mut state, &item.channel_id, &bot.id);
+        record_active_turn_locked(&mut state, &item.channel_id, target_bot, mux_key, now_ms);
+        let relay = reserve_human_relay(&mut state, &item.channel_id, &target_bot.id);
         Ok(Some(QueuedHumanTurn { item, relay }))
     }
 
@@ -3204,6 +3237,19 @@ pub(crate) async fn pick_context_file_paths(
 mod tests {
     use super::*;
     use zerocode_core::bots::{BotAppearance, DelegationPlan, RoutineSpec};
+
+    impl BotsRuntime {
+        pub(crate) fn take_next_pending_human_message(
+            &self,
+            bot: &BotSpec,
+            now_ms: i64,
+        ) -> Result<Option<QueuedHumanTurn>, HumanQueueError> {
+            let Some(head) = self.peek_ready_queued_human_message(&bot.id) else {
+                return Ok(None);
+            };
+            self.take_next_pending_human_message_for(&bot.id, &head.id, bot, now_ms)
+        }
+    }
 
     fn make_bot(id: &str, provider: BotProvider, account: &str) -> BotSpec {
         BotSpec {

@@ -5351,19 +5351,15 @@ fn send_message_turn(
         .ok_or_else(|| format!("bot `{bot_id}` not found"))?;
     // Untagged messages in a >=2 member room route through single-turn chair triage
     // unless `discuss = Some(true)` forces direct 2-wave parallel discussion.
-    let RoomTurn { discussion, person } = room_discussion_for(
+    let room_turn = room_discussion_for(
         state.config_root(),
         &registry,
         &channel_id,
         trimmed,
         discuss,
     );
-    let bot = person
-        .mentions
-        .first()
-        .or_else(|| discussion.as_ref().and_then(|run| run.members.first()))
-        .and_then(|id| registry.get(id))
-        .unwrap_or(bot);
+    let bot = resolve_human_turn_bot(&registry, bot, &room_turn);
+    let RoomTurn { discussion, person } = room_turn;
     let workspace_root = bot_workspace_root(bot, &state);
     let mut guard = RetryAttachmentGuard::default();
     let (attachments_block, attachment_metas, image_paths) = resolve_send_attachments(
@@ -5408,6 +5404,43 @@ pub(crate) struct DiscussionRun {
 pub(crate) struct RoomTurn<'a> {
     pub(crate) discussion: Option<DiscussionRun>,
     pub(crate) person: PersonMessage<'a>,
+}
+
+/// Resolves which registered bot receives a human turn: the first `@mention`
+/// wins, then the discussion room's chair, then the caller's fallback bot.
+pub(crate) fn resolve_human_turn_bot<'a>(
+    registry: &'a BotRegistry,
+    fallback: &'a BotSpec,
+    room_turn: &RoomTurn<'_>,
+) -> &'a BotSpec {
+    room_turn
+        .person
+        .mentions
+        .first()
+        .or_else(|| {
+            room_turn
+                .discussion
+                .as_ref()
+                .and_then(|run| run.members.first())
+        })
+        .and_then(|id| registry.get(id))
+        .unwrap_or(fallback)
+}
+
+pub(crate) fn resolve_queued_human_bot_id(
+    config_root: &Path,
+    registry: &BotRegistry,
+    channel_id: &str,
+    fallback_bot_id: &str,
+    text: &str,
+) -> Result<String, HumanQueueError> {
+    let fallback = registry
+        .get(fallback_bot_id)
+        .ok_or(HumanQueueError::BotNotFound)?;
+    let room_turn = room_discussion_for(config_root, registry, channel_id, text.trim(), None);
+    Ok(resolve_human_turn_bot(registry, fallback, &room_turn)
+        .id
+        .clone())
 }
 
 /// Only an untagged message can open a discussion. A direct message may name
@@ -7360,30 +7393,32 @@ fn schedule_human_queue_drain(app: &AppHandle, state: &AppState, bot_id: &str) {
 
 fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
     // Successful turns schedule the next entry after they record their reply.
-    if !state.bots().queued_human_message_is_ready(bot_id) {
+    let Some(head) = state.bots().peek_ready_queued_human_message(bot_id) else {
         return;
-    }
+    };
     let Ok(registry) = load_registry(state.config_root()) else {
         return;
     };
-    let Some(bot) = registry.get(bot_id) else {
+    let Some(fallback_bot) = registry.get(bot_id) else {
         return;
     };
+    // Queued messages for the chair triage normally unless explicitly sent as direct.
+    let room_turn = room_discussion_for(
+        state.config_root(),
+        &registry,
+        &head.channel_id,
+        &head.text,
+        None,
+    );
+    let bot = resolve_human_turn_bot(&registry, fallback_bot, &room_turn);
     let Ok(Some(QueuedHumanTurn { item, relay })) = state
         .bots()
-        .take_next_pending_human_message(bot, epoch_ms_now())
+        .take_next_pending_human_message_for(bot_id, &head.id, bot, epoch_ms_now())
     else {
         return;
     };
-    emit_queue_updated(app, state, Some(bot_id));
-    // Queued messages for the chair triage normally unless explicitly sent as direct.
-    let RoomTurn { discussion, person } = room_discussion_for(
-        state.config_root(),
-        &registry,
-        &item.channel_id,
-        &item.text,
-        None,
-    );
+    emit_queue_updated(app, state, (bot.id == bot_id).then_some(bot_id));
+    let RoomTurn { discussion, person } = room_turn;
     let discussion = discussion.filter(|run| run.members.first() == Some(&bot.id));
     let mut saved_human_seq = None;
     let turn = run_human_message_turn(
@@ -7408,12 +7443,12 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
         if error.is_cancelled() {
             return;
         }
-        let (kind, text) = failed_turn_line(state.local_data_root(), bot_id, error);
+        let (kind, text) = failed_turn_line(state.local_data_root(), &bot.id, error);
         let now_ms = epoch_ms_now();
         let message = ChannelMessage {
             seq: next_message_seq(now_ms),
             channel_id: item.channel_id,
-            sender_id: bot_id.to_string(),
+            sender_id: bot.id.clone(),
             kind,
             text,
             reply_to_seq: saved_human_seq,
@@ -7426,7 +7461,7 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
             app,
             state,
             BotDeltaEvent {
-                bot_id: Some(bot_id.to_string()),
+                bot_id: Some(bot.id.clone()),
                 channel_id: Some(message.channel_id.clone()),
                 mood: Some(BotMood::Failed),
                 message: Some(message),
@@ -7453,9 +7488,14 @@ pub(crate) async fn bots_queue_enqueue(
         let state = app.state::<AppState>();
         let registry =
             load_registry(state.config_root()).map_err(|_| HumanQueueError::QueueUnavailable)?;
-        if registry.get(&bot_id).is_none() {
-            return Err(HumanQueueError::BotNotFound);
-        }
+        let trimmed = text.trim().to_string();
+        let target_bot_id = resolve_queued_human_bot_id(
+            state.config_root(),
+            &registry,
+            &channel_id,
+            &bot_id,
+            &trimmed,
+        )?;
         state
             .bots()
             .hydrate_human_queue(state.config_root())
@@ -7465,15 +7505,15 @@ pub(crate) async fn bots_queue_enqueue(
             QueuedHumanMessage {
                 id: uuid::Uuid::new_v4().to_string(),
                 channel_id,
-                bot_id: bot_id.clone(),
-                text: text.trim().to_string(),
+                bot_id: target_bot_id.clone(),
+                text: trimmed,
                 force_reanchor,
                 created_ms: epoch_ms_now(),
                 status: QueuedMessageStatus::Pending,
             },
         )?;
-        emit_queue_updated(&app, &state, Some(&bot_id));
-        schedule_human_queue_drain(&app, &state, &bot_id);
+        emit_queue_updated(&app, &state, Some(&target_bot_id));
+        schedule_human_queue_drain(&app, &state, &target_bot_id);
         Ok(item)
     })
     .await

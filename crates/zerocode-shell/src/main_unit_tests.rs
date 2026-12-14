@@ -39252,6 +39252,95 @@ mod bot_turns {
     }
 
     #[test]
+    fn queued_and_direct_human_turns_select_the_same_target_bot() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::create_room;
+        use crate::cmd::bots::{
+            resolve_human_turn_bot, resolve_queued_human_bot_id, room_discussion_for,
+        };
+        use zerocode_core::bots::{QueuedHumanMessage, QueuedMessageStatus, TurnHand};
+
+        let config = tempfile::tempdir().expect("temp config");
+        let root = config.path();
+        let mut registry = BotRegistry::default();
+        let chair = bot("bot-chair", BotProvider::Codex, None, None);
+        let reviewer = bot("bot-reviewer", BotProvider::Codex, None, None);
+        registry.add_bot(chair.clone()).unwrap();
+        registry.add_bot(reviewer.clone()).unwrap();
+        let room = create_room(
+            root,
+            TurnHand::Person,
+            "Review Room",
+            "",
+            &["bot-chair".into(), "bot-reviewer".into()],
+            &["bot-chair".into(), "bot-reviewer".into()],
+            1_700_000_000_000,
+        )
+        .unwrap();
+
+        // 1) Explicit @mention overrides fallback bot identically for direct and queued turns.
+        let direct_mention =
+            room_discussion_for(root, &registry, &room.id, "@bot-reviewer check", None);
+        let direct_bot = resolve_human_turn_bot(&registry, &chair, &direct_mention);
+        let queued_bot = resolve_queued_human_bot_id(
+            root,
+            &registry,
+            &room.id,
+            &chair.id,
+            "@bot-reviewer check",
+        )
+        .unwrap();
+        assert_eq!(direct_bot.id, "bot-reviewer");
+        assert_eq!(queued_bot, direct_bot.id);
+
+        // 2) Untagged message in a 2-bot room resolves to the room chair identically.
+        let direct_chair = room_discussion_for(root, &registry, &room.id, "plan the release", None);
+        let direct_chair_bot = resolve_human_turn_bot(&registry, &reviewer, &direct_chair);
+        let queued_chair_bot = resolve_queued_human_bot_id(
+            root,
+            &registry,
+            &room.id,
+            &reviewer.id,
+            "plan the release",
+        )
+        .unwrap();
+        assert_eq!(direct_chair_bot.id, "bot-chair");
+        assert_eq!(queued_chair_bot, direct_chair_bot.id);
+
+        // 3) If a new bot matching an @mention joins before drain, take_next_pending_human_message_for
+        // hands the queued turn to the resolved bot.
+        let rt = BotsRuntime::default();
+        rt.hydrate_human_queue(root).unwrap();
+        let item = rt
+            .enqueue_human_message(
+                TurnHand::Person,
+                QueuedHumanMessage {
+                    id: "q-reroute".into(),
+                    channel_id: room.id.clone(),
+                    bot_id: chair.id.clone(),
+                    text: "@bot-new inspect".into(),
+                    force_reanchor: false,
+                    created_ms: 1_700_000_000_100,
+                    status: QueuedMessageStatus::Pending,
+                },
+            )
+            .unwrap();
+        let newcomer = bot("bot-new", BotProvider::Codex, None, None);
+        registry.add_bot(newcomer.clone()).unwrap();
+        let head = rt.peek_ready_queued_human_message(&chair.id).unwrap();
+        assert_eq!(head.id, item.id);
+        let room_turn = room_discussion_for(root, &registry, &head.channel_id, &head.text, None);
+        let target = resolve_human_turn_bot(&registry, &chair, &room_turn);
+        assert_eq!(target.id, "bot-new");
+        let taken = rt
+            .take_next_pending_human_message_for(&chair.id, &head.id, target, 1_700_000_000_200)
+            .unwrap()
+            .expect("queued turn taken for newly joined mentioned bot");
+        assert_eq!(taken.item.id, item.id);
+        assert!(rt.peek_ready_queued_human_message(&chair.id).is_none());
+    }
+
+    #[test]
     fn deleted_room_never_reappears_in_list_channels_or_after_reload() {
         use crate::bots_runtime::BotsRuntime;
         use crate::bots_store::{
