@@ -624,6 +624,11 @@ impl<W: Write> Painter<W> {
         self.size(height.min(self.max_height()).max(1), None);
     }
 
+    /// Space from the last committed row to the floor, including the head.
+    pub(super) const fn room_below_history(&self) -> u16 {
+        self.rows - (self.top - self.gap)
+    }
+
     /// Size the head for `height` rows of which the first `upper` are said
     /// right under the transcript — a running step, the working row — while
     /// the rest stands on the floor: the composer and what is under it.
@@ -658,8 +663,7 @@ impl<W: Write> Painter<W> {
         let height = height.min(self.max_height()).max(1);
         // Everything under the transcript: the band, the head, and the rows
         // a shrink or a popup left under its footer.
-        let room = self.rows - (self.top - self.gap);
-        let apart = room.saturating_sub(height);
+        let apart = self.room_below_history().saturating_sub(height);
         self.size(height + apart, Some(Lift { upper: upper.min(height), apart }));
         // It stands on the floor now, whatever was under it before.
         self.slack = 0;
@@ -1232,6 +1236,10 @@ impl<W: Write> Painter<W> {
             if newest_first.len() >= rows {
                 break;
             }
+            if let Some(end) = &line.turn_end {
+                newest_first.push(self.render_row(&end.render(usize::from(self.cols))));
+                continue;
+            }
             for row in self.wrap_for_screen(std::slice::from_ref(line)).iter().rev() {
                 newest_first.push(self.render_row(row));
             }
@@ -1356,8 +1364,8 @@ impl<W: Write> Painter<W> {
         let old = rendered
             .get(row)
             .and_then(|slot| slot.cells.as_ref())
-            .filter(|old| modeled && old.width() == cols);
-        if let Some(old) = old {
+            .filter(|old| modeled && old.can_diff(&cells));
+        let partial = old.is_some_and(|old| {
             trial.clear();
             let mut pen = sgr.clone();
             let mut place = *at;
@@ -1366,30 +1374,29 @@ impl<W: Write> Painter<W> {
                 pen.reset();
             }
             let moves = rowdiff::write_diff(trial, &mut pen, &mut place, screen_row, old, &cells, runs_scratch);
-            if trial.len() < payload.len() + cup_len(0, screen_row) {
+            if trial.len() >= payload.len() + cup_len(0, screen_row) {
+                return false;
+            }
+            // Different SGR bytes can describe identical visible cells.
+            // In that case update the cache without sending even a reset.
+            if !runs_scratch.is_empty() {
                 frame.push_str(trial);
                 *moved |= moves;
                 *sgr = pen;
                 *at = place;
                 *reset_sent = true;
-                if let Some(slot) = rendered.get_mut(row) {
-                    slot.payload.clear();
-                    slot.payload.push_str(payload);
-                    if let Some(existing) = slot.cells.as_mut() {
-                        std::mem::swap(existing, &mut cells);
-                    }
-                }
-                *cells_scratch = cells;
-                return;
             }
+            true
+        });
+        if !partial {
+            *moved = true;
+            cup(frame, 0, screen_row);
+            frame.push_str(payload);
+            // 페이로드는 리셋으로 시작해 리셋으로 끝난다.
+            sgr.reset();
+            *at = None;
+            *reset_sent = true;
         }
-        *moved = true;
-        cup(frame, 0, screen_row);
-        frame.push_str(payload);
-        // 페이로드는 리셋으로 시작해 리셋으로 끝난다.
-        sgr.reset();
-        *at = None;
-        *reset_sent = true;
         if let Some(slot) = rendered.get_mut(row) {
             slot.payload.clear();
             slot.payload.push_str(payload);
@@ -1818,7 +1825,7 @@ mod tests {
         let step = |kind, verb: &str, target: &str, change| Step {
             kind,
             verb: verb.to_string(),
-            target: target.to_string(),
+            target: crate::tui::ansi::Span::raw(target),
             change,
             exit_code: None,
             ok: true,

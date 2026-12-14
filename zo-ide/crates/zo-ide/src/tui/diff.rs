@@ -139,29 +139,58 @@ pub fn hunk_lines(view: &DiffView, width: usize) -> Vec<Line> {
     hunk_lines_for_palette(view, width, palette::terminal_palette())
 }
 
-/// Up to eight terminal rows under a completed edit. Bound the input before
-/// syntax highlighting: a one-line generated file can be larger than the rest
-/// of a turn. The full hunks stay available to the expanded view.
+/// Location of the first change, not the start of the surrounding context.
+pub(super) fn first_change(view: &DiffView) -> Option<usize> {
+    view.hunks.iter().flat_map(numbered_lines)
+        .find(|(_, _, kind, _)| *kind != DiffLineKind::Context)
+        .and_then(|(old, new, _, _)| new.or(old))
+}
+
+/// Keep each run separate: a removal and an addition across an omitted
+/// context line are not a replacement. Bound the input before highlighting.
 pub(super) fn compact_preview(view: &DiffView, width: usize) -> Vec<Line> {
     const ROWS: usize = 8;
-    let mut prefix = DiffView { old_path: None, new_path: None, language: view.language.clone(), hunks: Vec::new() };
-    let mut available = ROWS + 1;
+    let limit = width.max(1).saturating_mul(ROWS);
+    let mut changes = Vec::new();
+    let mut available = ROWS;
     let mut clipped = false;
-    for hunk in view.hunks.iter().filter(|hunk| !hunk.lines.is_empty()) {
-        if available == 0 { break; }
-        let lines = hunk.lines.iter().take(available).map(|line| {
-            let limit = width.max(1).saturating_mul(ROWS + 1);
-            let end = line.text.char_indices().nth(limit).map_or(line.text.len(), |(end, _)| end);
-            clipped |= end < line.text.len();
-            runtime::message_stream::DiffLine { kind: line.kind, text: line.text[..end].to_owned() }
-        }).collect::<Vec<_>>();
-        available -= lines.len();
-        prefix.hunks.push(DiffHunk {
-            old_start: hunk.old_start, old_lines: hunk.old_lines,
-            new_start: hunk.new_start, new_lines: hunk.new_lines, lines,
-        });
+    'hunks: for hunk in &view.hunks {
+        let (mut old_start, mut new_start) = (hunk.old_start, hunk.new_start);
+        let context = |line: &runtime::message_stream::DiffLine| line.kind == DiffLineKind::Context;
+        for run in hunk.lines.chunk_by(|a, b| context(a) == context(b)) {
+            if context(&run[0]) {
+                let skipped = u32::try_from(run.len()).unwrap_or(u32::MAX);
+                old_start = old_start.saturating_add(skipped);
+                new_start = new_start.saturating_add(skipped);
+                continue;
+            }
+            if available == 0 {
+                clipped = true;
+                break 'hunks;
+            }
+            let visible = &run[..run.len().min(available)];
+            let indent = visible.iter().map(|line| {
+                line.text.bytes().take(limit).take_while(|b| *b == b' ').count()
+            }).min().unwrap_or(0);
+            let mut part = DiffHunk { old_start, new_start, old_lines: 0, new_lines: 0, lines: Vec::with_capacity(visible.len()) };
+            for line in visible {
+                let text = &line.text[indent..];
+                let end = text.char_indices().nth(limit).map_or(text.len(), |(end, _)| end);
+                clipped |= end < text.len();
+                part.lines.push(runtime::message_stream::DiffLine { kind: line.kind, text: text[..end].to_owned() });
+                if line.kind == DiffLineKind::Removed { part.old_lines += 1; } else { part.new_lines += 1; }
+            }
+            old_start = old_start.saturating_add(part.old_lines);
+            new_start = new_start.saturating_add(part.new_lines);
+            changes.push(part);
+            available -= visible.len();
+            if visible.len() < run.len() {
+                clipped = true;
+                break 'hunks;
+            }
+        }
     }
-    let mut rows = hunk_lines(&prefix, width);
+    let mut rows = render_hunks(&changes, view.language.as_deref(), width, palette::terminal_palette(), false);
     if clipped || rows.len() > ROWS {
         rows.truncate(ROWS - 1);
         rows.push(Line::new(vec![Span::dim("… "), Span::bold(super::keymap::KEY_VIEW), Span::dim(super::strings::TO_EXPAND)]).truncated(width));
@@ -179,17 +208,27 @@ pub fn hunk_lines_for_palette(
     width: usize,
     terminal_palette: Option<TerminalPalette>,
 ) -> Vec<Line> {
-    let gutter = gutter_width(&view.hunks);
-    let total_bytes = view.hunks.iter().flat_map(|hunk| &hunk.lines).map(|line| line.text.len()).sum();
-    let total_lines = view.hunks.iter().map(|hunk| hunk.lines.len()).sum();
+    render_hunks(&view.hunks, view.language.as_deref(), width, terminal_palette, true)
+}
+
+fn render_hunks(
+    hunks: &[DiffHunk],
+    language: Option<&str>,
+    width: usize,
+    terminal_palette: Option<TerminalPalette>,
+    show_gaps: bool,
+) -> Vec<Line> {
+    let gutter = gutter_width(hunks);
+    let total_bytes = hunks.iter().flat_map(|hunk| &hunk.lines).map(|line| line.text.len()).sum();
+    let total_lines = hunks.iter().map(|hunk| hunk.lines.len()).sum();
     let language = (!exceeds_highlight_limits(total_bytes, total_lines))
-        .then_some(view.language.as_deref())
+        .then_some(language)
         .flatten();
     let styles = diff_styles(terminal_palette);
     let mut out = Vec::new();
     let mut folded = 0usize;
     let mut previous_end: Option<(usize, usize)> = None;
-    for hunk in &view.hunks {
+    for hunk in hunks {
         if let Some((old_end, new_end)) = previous_end {
             let skipped = (hunk.old_start as usize).saturating_sub(old_end)
                 .min((hunk.new_start as usize).saturating_sub(new_end));
@@ -202,10 +241,10 @@ pub fn hunk_lines_for_palette(
                 ))]));
             }
         }
-        previous_end = Some(hunk_end(hunk));
+        previous_end = show_gaps.then(|| hunk_end(hunk));
         let highlighted = language.and_then(|language| hunk_highlights(hunk, language));
         let emphasis = changed_words(hunk);
-        for (index, (old, new, kind, text)) in numbered_lines(hunk).into_iter().enumerate() {
+        for (index, (old, new, kind, text)) in numbered_lines(hunk).enumerate() {
             if out.len() >= MAX_RENDERED_LINES {
                 folded += 1;
                 continue;
@@ -352,7 +391,8 @@ fn emphasize(spans: Vec<Span>, range: (usize, usize), background: Color) -> Vec<
 fn gutter_width(hunks: &[DiffHunk]) -> usize {
     let widest = hunks
         .iter()
-        .flat_map(|hunk| numbered_lines(hunk).into_iter().flat_map(|(old, new, _, _)| old.into_iter().chain(new)))
+        .flat_map(numbered_lines)
+        .flat_map(|(old, new, _, _)| old.into_iter().chain(new))
         .max()
         .unwrap_or(0);
     if widest == 0 {
@@ -437,11 +477,10 @@ fn hunk_highlights(hunk: &DiffHunk, language: &str) -> Option<Vec<Line>> {
 
 /// 한 hunk 의 줄에 양쪽 번호를 매긴다: 삭제는 옛 번호만, 추가는 새 번호만,
 /// 문맥 줄은 둘 다 달고 양쪽 커서를 함께 민다.
-fn numbered_lines(hunk: &DiffHunk) -> Vec<(Option<usize>, Option<usize>, DiffLineKind, &str)> {
+fn numbered_lines(hunk: &DiffHunk) -> impl Iterator<Item = (Option<usize>, Option<usize>, DiffLineKind, &str)> {
     let mut old_line = hunk.old_start as usize;
     let mut new_line = hunk.new_start as usize;
-    let mut out = Vec::with_capacity(hunk.lines.len());
-    for line in &hunk.lines {
+    hunk.lines.iter().map(move |line| {
         let (old, new) = match line.kind {
             DiffLineKind::Added => (None, Some(new_line)),
             DiffLineKind::Removed => (Some(old_line), None),
@@ -449,9 +488,8 @@ fn numbered_lines(hunk: &DiffHunk) -> Vec<(Option<usize>, Option<usize>, DiffLin
         };
         if old.is_some() { old_line += 1; }
         if new.is_some() { new_line += 1; }
-        out.push((old, new, line.kind, line.text.as_str()));
-    }
-    out
+        (old, new, line.kind, line.text.as_str())
+    })
 }
 
 /// 한 줄 — 넘치면 이어지는 줄로 접힌다.
@@ -572,6 +610,24 @@ mod tests {
             new_lines: 0,
             lines,
         }
+    }
+
+    #[test]
+    fn compact_preview_spends_its_rows_on_changes_and_keeps_both_line_numbers() {
+        use DiffLineKind::{Added, Context, Removed};
+        let mut lines = vec![line(Context, "unchanged"); 12];
+        lines.extend([
+            line(Removed, "        return old"),
+            line(Added, "          return new"),
+            line(Context, "unchanged"),
+            line(Added, "        another()"),
+        ]);
+        let diff = view(vec![hunk(3, 5, lines), hunk(91, 94, vec![line(Removed, "        last()")])]);
+        let rows: Vec<_> = super::compact_preview(&diff, 19).iter().map(super::Line::plain).collect();
+        assert_eq!(rows, ["15 - return old", "17 +   return new", "19 + another()", "91 - last()"]);
+        let full = hunk_lines(&diff, 80);
+        assert!(full.iter().any(|row| row.plain().contains("unchanged")));
+        assert!(full.iter().any(|row| row.plain().ends_with("+           return new")));
     }
 
     /// The marks look: one number column — a row's new number, the old one of

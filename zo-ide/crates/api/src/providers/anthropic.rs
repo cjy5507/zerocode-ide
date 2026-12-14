@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,6 +13,7 @@ use crate::oauth_store::{load_oauth_credentials, save_zo_minted_oauth_credential
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use telemetry::{AnalyticsEvent, AnthropicRequestProfile, ClientIdentity, SessionTracer};
+use tokio::sync::oneshot;
 
 use super::{read_env_non_empty, refresh_gate};
 use crate::credential::CredentialMiss;
@@ -561,10 +562,9 @@ pub struct AnthropicClient {
 /// the conversation still cached instead of paying for it to be written again.
 #[derive(Debug)]
 struct IdleRefresh {
-    /// Requests sent so far. A refresh compares the count it was scheduled
-    /// at before it goes: once a newer request is out, that request owns the
-    /// entry and schedules its own.
-    sent: AtomicU64,
+    /// Replacing the sender wakes the old timer immediately. Checking a
+    /// generation only at expiry kept a full history per turn until then.
+    latest: Mutex<Option<oneshot::Sender<()>>>,
     schedule: RefreshSchedule,
 }
 
@@ -1090,7 +1090,7 @@ impl AnthropicClient {
 
     fn with_refresh_schedule(mut self, schedule: RefreshSchedule) -> Self {
         self.idle_refresh = Some(Arc::new(IdleRefresh {
-            sent: AtomicU64::new(0),
+            latest: Mutex::new(None),
             schedule,
         }));
         self
@@ -1165,10 +1165,7 @@ impl AnthropicClient {
         request: &MessageRequest,
     ) -> Result<MessageResponse, ApiError> {
         self.ensure_authenticated_for_request()?;
-        let request = MessageRequest {
-            stream: false,
-            ..request.clone()
-        };
+        let request = request.for_stream_mode(false);
 
         if let Some(prompt_cache) = &self.prompt_cache {
             if let Some(response) = prompt_cache.lookup_completion(&request) {
@@ -1218,10 +1215,13 @@ impl AnthropicClient {
         self.ensure_authenticated_for_request()?;
         let sent_at = tokio::time::Instant::now();
         let sent_wall = SystemTime::now();
-        let response = self
-            .send_with_retry(&request.clone().with_streaming())
-            .await?;
-        self.schedule_idle_refresh(request, sent_at, sent_wall);
+        let sent = request.for_stream_mode(true);
+        let response = self.send_with_retry(&sent).await?;
+        // The ledger fingerprints the caller's request, including its stream flag.
+        let mut recorded = sent.into_owned();
+        recorded.stream = request.stream;
+        let request = Arc::new(recorded);
+        self.schedule_idle_refresh(&request, sent_at, sent_wall);
         let rate_limit = ratelimit_from_headers(response.headers());
         // OAuth-first: publish the unified-window reading process-wide so the
         // sub-agent headroom gate / starvation labels see live quota.
@@ -1236,7 +1236,7 @@ impl AnthropicClient {
             pending: VecDeque::new(),
             scratch: Vec::new(),
             done: false,
-            request: request.clone(),
+            request,
             prompt_cache: self.prompt_cache.clone(),
             latest_usage: None,
             start_usage: None,
@@ -1256,19 +1256,21 @@ impl AnthropicClient {
     /// errs early.
     fn schedule_idle_refresh(
         &self,
-        request: &MessageRequest,
+        request: &Arc<MessageRequest>,
         sent_at: tokio::time::Instant,
         sent_wall: SystemTime,
     ) {
-        let Some(idle) = self.idle_refresh.clone() else {
+        let Some(idle) = &self.idle_refresh else {
             return;
         };
-        let scheduled_at = idle.sent.fetch_add(1, Ordering::SeqCst) + 1;
         // Only the conversation markers' entries are worth keeping: without
         // them nothing past the system prompt was cached.
         let Some(ttl) = crate::prompt_cache::conversation_marker_lifetime(&request.messages) else {
+            idle.latest.lock().unwrap_or_else(PoisonError::into_inner).take();
             return;
         };
+        let (latest, mut superseded) = oneshot::channel();
+        *idle.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(latest);
         // When the entry was last touched, for a trim that asks whether
         // rewriting the cache costs anything now
         // (`cache_policy::conversation_cache_expired`).
@@ -1282,14 +1284,11 @@ impl AnthropicClient {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let refresh = MessageRequest {
-            max_tokens: 0,
-            stream: false,
-            ..request.clone()
-        };
+        let mut refresh = Arc::clone(request);
+        let schedule = idle.schedule;
         let client = self.for_refresh();
         handle.spawn(async move {
-            let (every, refreshes, retry_after) = match idle.schedule {
+            let (every, refreshes, retry_after) = match schedule {
                 // A harness's short pause scales its retries down with it.
                 RefreshSchedule::Fixed { every, refreshes } => (every, Some(refreshes), every / 5),
                 RefreshSchedule::Planned => (
@@ -1298,17 +1297,20 @@ impl AnthropicClient {
                     crate::cache_policy::REFRESH_RETRY_AFTER,
                 ),
             };
-            let owns_the_entry = || idle.sent.load(Ordering::SeqCst) == scheduled_at;
             let mut touched = sent_at;
             let mut touched_wall = sent_wall;
             let mut done = 0_u32;
             loop {
-                tokio::time::sleep_until(touched + every).await;
+                tokio::select! {
+                    biased;
+                    _ = &mut superseded => return,
+                    () = tokio::time::sleep_until(touched + every) => {}
+                }
                 // Asked at each wake, not once: the record of pauses may
                 // still have been loading when the request went out.
                 let allowed = refreshes
                     .unwrap_or_else(|| crate::cache_policy::conversation_refreshes(&refresh.model, ttl));
-                if done >= allowed || !owns_the_entry() {
+                if done >= allowed {
                     return;
                 }
                 // The wait above runs on the monotonic clock, which stops
@@ -1317,8 +1319,13 @@ impl AnthropicClient {
                 if crate::cache_policy::outlived_on_the_wall_clock(touched_wall, SystemTime::now(), ttl) {
                     return;
                 }
+                // By the first real pause the stream has usually been dropped,
+                // so setting the refresh flags needs no history copy.
+                let request = Arc::make_mut(&mut refresh);
+                request.max_tokens = 0;
+                request.stream = false;
                 let Some((sent, sent_wall)) =
-                    client.refresh_cache_while(&refresh, retry_after, &owns_the_entry).await
+                    client.refresh_cache_while(request, retry_after, &mut superseded).await
                 else {
                     return;
                 };
@@ -1326,6 +1333,9 @@ impl AnthropicClient {
                 touched_wall = sent_wall;
                 note_touch(touched, touched_wall);
                 done += 1;
+                if done >= allowed {
+                    return;
+                }
             }
         });
     }
@@ -1339,13 +1349,15 @@ impl AnthropicClient {
         &self,
         refresh: &MessageRequest,
         retry_after: Duration,
-        owns_the_entry: &impl Fn() -> bool,
+        superseded: &mut oneshot::Receiver<()>,
     ) -> Option<(tokio::time::Instant, SystemTime)> {
         for attempt in 0..=crate::cache_policy::REFRESH_RETRIES {
             if attempt > 0 {
-                tokio::time::sleep(retry_after).await;
-                if !owns_the_entry() {
-                    return None;
+                // Retire a pending retry, not a billed request in flight.
+                tokio::select! {
+                    biased;
+                    _ = &mut *superseded => return None,
+                    () = tokio::time::sleep(retry_after) => {}
                 }
             }
             let sent = (tokio::time::Instant::now(), SystemTime::now());
@@ -1375,6 +1387,9 @@ impl AnthropicClient {
     /// ended — the next prompt queued behind a turn that had already settled.
     fn for_refresh(&self) -> Self {
         let mut client = self.clone();
+        // Only foreground clients own the sender. Retiring the last one
+        // (e.g. on a model switch) must also wake this timer.
+        client.idle_refresh = None;
         client.retry_notice = None;
         client.session_tracer = None;
         client
@@ -2652,7 +2667,7 @@ pub struct MessageStream {
     /// (and across a restart).
     scratch: Vec<StreamEvent>,
     done: bool,
-    request: MessageRequest,
+    request: Arc<MessageRequest>,
     prompt_cache: Option<PromptCache>,
     latest_usage: Option<Usage>,
     /// The usage `message_start` reported. The closing `message_delta` may
@@ -2830,10 +2845,8 @@ impl MessageStream {
         // partial progress is exactly the case the ceiling exists for).
         self.restart_started_at.get_or_insert_with(Instant::now);
         tokio::time::sleep(delay).await;
-        let response = self
-            .client
-            .send_with_retry(&self.request.clone().with_streaming())
-            .await?;
+        let request = self.request.for_stream_mode(true);
+        let response = self.client.send_with_retry(&request).await?;
         self.rate_limit = ratelimit_from_headers(response.headers());
         if let Some(snapshot) = self.rate_limit {
             crate::quota::record_rate_limit_snapshot(snapshot);

@@ -224,6 +224,13 @@ fn golden_path(name: &str) -> PathBuf {
 /// 나온다)와 임시 디렉터리 경로. 색·간격·순서·문안은 가리지 않는다.
 fn mask_volatile(bytes: &[u8], layout: &Layout) -> Vec<u8> {
     let mut masked = mask_session_ids(bytes);
+    // OSC 8 uses the resolved, URL-encoded working directory, which can
+    // differ from the temporary path passed to the process.
+    if find_bytes(&masked, b"file://").is_some() {
+        let cwd = layout.cwd.canonicalize().expect("resolve the fixture directory");
+        let base = url::Url::from_directory_path(cwd).expect("fixture directory URL");
+        masked = replace_bytes(&masked, base.as_str().as_bytes(), b"file://<path>/");
+    }
     for path in [&layout.cwd, &layout.home, &layout.sessions, &layout.state] {
         masked = replace_bytes(&masked, path.to_string_lossy().as_bytes(), b"<path>");
     }
@@ -276,7 +283,13 @@ fn mask_run_elapsed(text: &str, mode: Seconds) -> Option<Vec<u8>> {
     }
     let glyphs = style::glyphs();
     let first = &body[sgr_prefix_len(body)..];
-    let call = first.strip_prefix(glyphs.result_first).or_else(|| first.strip_prefix(glyphs.result_rest))?;
+    let call = first.strip_prefix(glyphs.result_first).or_else(|| first.strip_prefix(glyphs.result_rest)).or_else(|| {
+        // A confirmed exit puts the coloured check in the spinner's column.
+        let indent = &glyphs.result_first[..glyphs.result_first.len() - glyphs.result_first.trim_start().len()];
+        let mark = first.strip_prefix(indent)?;
+        let after = mark[sgr_prefix_len(mark)..].strip_prefix(strings::TOOL_DONE)?;
+        after[sgr_prefix_len(after)..].strip_prefix(' ')
+    })?;
     let rest = call[sgr_prefix_len(call)..].strip_prefix(strings::TOOL_RUN)?;
     if !rest[sgr_prefix_len(rest)..].starts_with('(') {
         return None;
@@ -464,6 +477,9 @@ fn only_the_measured_seconds_on_a_command_row_are_masked() {
     let named = row(&format!("{lead}  3.1s"), Seconds::Named);
     assert_eq!(named, format!("{lead}  {ELAPSED_TOKEN}").as_bytes());
     assert_eq!(row(&format!("{lead}  12.0s"), Seconds::Named), named);
+    let checked = format!("  \x1b[32m{}\x1b[39m \x1b[1mRun\x1b[22m(sleep 3)  1 line", strings::TOOL_DONE);
+    assert_eq!(row(&format!("{checked}  3.1s"), Seconds::Named), format!("{checked}  {ELAPSED_TOKEN}").as_bytes());
+    assert_eq!(row(&format!("{checked}  12.0s"), Seconds::Dropped), checked.as_bytes());
     // A row that lost its time reads differently from one that kept it.
     assert_ne!(row(&lead, Seconds::Named), named);
     assert_eq!(mask_run_elapsed(&format!("{lead}  3.11s"), Seconds::Named), None);
@@ -10380,11 +10396,11 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
     run.send(b"Run the held command and tell me when it lands\r")
         .expect("send the tool prompt");
     wait_for_path(&hold.join("started"), TEST_TIMEOUT);
-    // The command is held, so the screen rests on a turn at work: the words
-    // said, the working row, and an empty composer.
+    // The child can touch "started" before the PTY receives its first Run
+    // row. The preceding frame already has the prompt and working indicator.
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         let visible = screen_of(bytes);
-        ["Run the held command", "esc to interrupt", COMPOSER]
+        ["Run the held command", "Run(", "esc to interrupt", COMPOSER]
             .iter()
             .all(|words| row_of(&visible, words).is_some())
     });
@@ -10397,10 +10413,7 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
         "the working row stands {} rows under the words it answers: {visible:#?}",
         working.saturating_sub(words)
     );
-    assert!(
-        !visible[words + 2].trim().is_empty(),
-        "the running step stands right under the words, after one row at most: {visible:#?}"
-    );
+    assert_eq!(row_of(&visible, "Run("), Some(words + 1), "the command follows the prompt: {visible:#?}");
     assert!(
         composer >= ROWS - 4,
         "the composer left the floor for row {composer} of {ROWS}: {visible:#?}"
@@ -10422,10 +10435,7 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
     let worked = row_of(&visible, "Run(").expect("the completed command");
     let answer = row_of(&visible, "the held command landed").expect("the answer");
     let composer = row_of(&visible, COMPOSER).expect("the composer");
-    assert!(
-        worked > words && worked - words <= 3,
-        "the work stayed where it ran, right under the words: {visible:#?}"
-    );
+    assert_eq!(worked, words + 1, "the command stayed directly under the prompt: {visible:#?}");
     assert!(answer > worked, "the answer stands under the work: {visible:#?}");
     assert!(
         composer >= ROWS - 4,
@@ -14785,15 +14795,9 @@ async fn e2e_plain_pty_keeps_reading_after_exit_answers_question() {
         3,
         "expected question request, question-answer continuation, and follow-up turn: {bodies:?}"
     );
-    let answer_request = parse_body(&bodies[1]);
-    assert!(
-        e2e::scripted::body_text_contains(
-            &answer_request,
-            "\"Which command should be logged?\": \"/exit\"",
-        ),
-        "question answer must carry literal /exit: {}",
-        bodies[1]
-    );
+    let result = questions_e2e::sent_answers(&bodies, 1);
+    assert_eq!(result["answer"], "/exit");
+    assert_eq!(result["answers"]["Which command should be logged?"], "/exit");
     let followup_request = parse_body(&bodies[2]);
     assert!(
         user_text_contains(&followup_request, "Follow up after question"),

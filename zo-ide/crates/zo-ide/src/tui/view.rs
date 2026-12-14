@@ -2369,7 +2369,7 @@ pub struct Built {
 /// ([`super::painter::Painter::set_lifted_height`]).
 #[must_use]
 pub fn build_parts(frame: &Frame<'_>) -> Built {
-    build_with_model_band(frame, None)
+    build_with_model_band(frame, None, 0, None)
 }
 
 fn build_question(
@@ -2416,7 +2416,9 @@ fn build_question(
     (rows, Some((col, composer_row + row)))
 }
 
-pub(super) fn build_with_model_band(frame: &Frame<'_>, model_band: Option<Style>) -> Built {
+pub(super) fn build_with_model_band(
+    frame: &Frame<'_>, model_band: Option<Style>, skipped: usize, command_room: Option<usize>,
+) -> Built {
     let focus = palette::COMMAND_TOKEN;
     // A surface that takes the viewport is one block: none of its rows is
     // the work in progress.
@@ -2442,7 +2444,7 @@ pub(super) fn build_with_model_band(frame: &Frame<'_>, model_band: Option<Style>
     if let Some(built) = frame.start.and_then(|page| build_start_page(frame, page, focus)) {
         return whole(keep_caret_in_view(built, frame.max_height));
     }
-    let (rows, cursor, work_rows) = build_bottom_pane(frame, focus);
+    let (rows, cursor, work_rows) = build_bottom_pane(frame, focus, skipped, command_room);
     let built = rows.len();
     let (rows, cursor) = keep_caret_in_view((rows, cursor), frame.max_height);
     // Rows cut to keep the caret in view come off the top, so the work loses
@@ -2532,7 +2534,9 @@ fn keep_caret_in_view(
 /// the two footer rows — with the active cell above it. The count is the
 /// rows, from the first, that are the work in progress: the active cell and
 /// the status rows ([`Built::work_rows`]).
-fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16, u16)>, usize) {
+fn build_bottom_pane(
+    frame: &Frame<'_>, focus: Color, skipped: usize, command_room: Option<usize>,
+) -> (Vec<Line>, Option<(u16, u16)>, usize) {
     // The bottom pane first — its height decides how many rows the active
     // cell above it may take (`clip_active`).
     let mut rows: Vec<Line> = Vec::new();
@@ -2603,9 +2607,17 @@ fn build_bottom_pane(frame: &Frame<'_>, focus: Color) -> (Vec<Line>, Option<(u16
         return (rows, Some((col, composer_row + row)), status_rows);
     }
     let budget = frame.max_rows.saturating_sub(rows.len() + 1);
-    let mut head: Vec<Line> = Vec::with_capacity(budget + 1);
+    let mut head: Vec<Line> = Vec::with_capacity(active.len().min(budget) + 1);
     head.push(Line::empty());
-    let clipped = if frame.active_keeps_newest { clip_newest(active, budget) } else { clip_active(active, budget) };
+    let clipped = if let Some(room) = command_room {
+        // Always keep the command. Only its live tail borrows spare rows.
+        let visible = room.saturating_sub(rows.len() + 1).max(1).min(budget);
+        active.iter().take(visible).cloned().collect()
+    } else if frame.active_keeps_newest {
+        clip_newest(active, budget, skipped)
+    } else {
+        clip_active(active, budget)
+    };
     head.extend(clipped.into_iter().map(|line| line.truncated(frame.width)));
     let composer_row = composer_row + u16::try_from(head.len()).unwrap_or(u16::MAX);
     let work_rows = head.len() + status_rows;
@@ -2885,14 +2897,14 @@ fn clip_active(active: &[Line], budget: usize) -> Vec<Line> {
 
 /// [`clip_active`] for a cell whose newest rows matter most — an answer being
 /// written: the count of the rows not shown stands first, then the last rows.
-fn clip_newest(active: &[Line], budget: usize) -> Vec<Line> {
-    if active.len() <= budget {
+fn clip_newest(active: &[Line], budget: usize, skipped: usize) -> Vec<Line> {
+    if skipped == 0 && active.len() <= budget {
         return active.to_vec();
     }
-    let shown = budget.saturating_sub(1);
-    let mut lines: Vec<Line> = Vec::with_capacity(budget);
+    let shown = budget.saturating_sub(1).min(active.len());
+    let mut lines: Vec<Line> = Vec::with_capacity(shown + 1);
     if budget > 0 {
-        lines.push(Line::new(vec![Span::dim(strings::more_lines(active.len() - shown))]));
+        lines.push(Line::new(vec![Span::dim(strings::more_lines(skipped + active.len() - shown))]));
     }
     lines.extend(active[active.len() - shown..].iter().cloned());
     lines
@@ -5014,8 +5026,9 @@ mod clip_tests {
 
         let rows: Vec<Line> = (0..10).map(|n| Line::from_text(format!("row {n}"))).collect();
         let plain = |lines: Vec<Line>| lines.iter().map(Line::plain).collect::<Vec<_>>();
-        assert_eq!(plain(super::clip_newest(&rows, 10)).len(), 10, "a cell that fits is whole");
-        assert_eq!(plain(super::clip_newest(&rows, 4)), [more_lines(7).as_str(), "row 7", "row 8", "row 9"]);
+        assert_eq!(plain(super::clip_newest(&rows, 10, 0)).len(), 10, "a cell that fits is whole");
+        assert_eq!(plain(super::clip_newest(&rows, 4, 0)), [more_lines(7).as_str(), "row 7", "row 8", "row 9"]);
+        assert_eq!(super::clip_newest(&rows[5..], 4, 5), super::clip_newest(&rows, 4, 0));
         assert_eq!(plain(super::clip_active(&rows, 4)), ["row 0", "row 1", "row 2", more_lines(7).as_str()]);
     }
 }

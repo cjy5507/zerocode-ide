@@ -2,6 +2,9 @@
 # 부모 Zo 프로세스의 실제 TeamInbox store를 어떤 레시피에도 물려주지 않는다.
 # `unexport`와 recipe `env`는 shell이 아니라 just가 처리하므로 Windows/Unix에서 같다.
 unexport ZO_TEAM_INBOX_STORE
+# Match pre-handin: the colour captures are for a standalone terminal, not
+# the host window that adjusts its own palette.
+unexport TERM_PROGRAM
 
 default: check
 
@@ -45,6 +48,18 @@ e2e:
 # 있고, 두 번 연속 초록이 아니면 env 경주가 남아 있다는 뜻이다(r45).
 test-twice:
     cargo test -p runtime --lib && cargo test -p runtime --lib
+
+# Offline harness loop: check the wire, timers, rendered rows, model profiles
+# and recovery across real CLI restarts. Session replay stays opt-in; compare
+# release timings separately with `just tui-bench --clis zo --zo-extra <binary>:before`.
+[env("ZO_DISABLE_KEYCHAIN", "1")]
+harness-check:
+    cargo test --locked -q -p api -p runtime -p zo-ide --lib --no-fail-fast -- \
+        prompt_cache cache_policy:: idle_refresh restart context_compression:: convert_messages:: tui::
+    cargo test --locked -q -p api -p runtime -p zo-ide --no-fail-fast \
+        --test client_integration --test openai_compat_integration --test wire_prefix_stability_measure \
+        --test harness_budget --test harness_profile_sets --test harness_provenance \
+        --test portable_workflow_acceptance -- --nocapture
 
 # 판 벤치 — 같은 대화를 zo 와 설치된 다른 에이전트 CLI(claude·codex·gemini)에
 # 흘려 상태마다 CPU 시간·깨움·pty 바이트·키 입력 에코·메모리를 잰다

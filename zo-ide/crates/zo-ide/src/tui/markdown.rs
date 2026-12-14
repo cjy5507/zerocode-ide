@@ -357,7 +357,7 @@ fn has_possible_closing_line(source: &str, marker: u8, marker_len: usize) -> boo
     })
 }
 
-fn write_lines(source: &str, width: Option<usize>, prose: Option<usize>, trim_tail: bool) -> Vec<Line> {
+fn parser(source: &str) -> Parser<'_> {
     #[cfg(test)]
     probe::parsed(source.len());
     // codex `markdown_render.rs` 가 켜는 것 그대로다(`ENABLE_STRIKETHROUGH` +
@@ -366,6 +366,10 @@ fn write_lines(source: &str, width: Option<usize>, prose: Option<usize>, trim_ta
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
+    Parser::new_ext(source, options)
+}
+
+fn write_lines(source: &str, width: Option<usize>, prose: Option<usize>, trim_tail: bool) -> Vec<Line> {
     // Emphasis set against Korean, Japanese or Chinese text opens and closes
     // as it was meant to; every offset below is into this text.
     let flanked = flanked_for_cjk(source);
@@ -378,10 +382,56 @@ fn write_lines(source: &str, width: Option<usize>, prose: Option<usize>, trim_ta
     };
     // 표 본문 행이 파이프 문법으로 왔는지는 **원문 범위**로만 알 수 있다
     // (codex `has_table_row_boundary_pipe`) — 그래서 오프셋 이터레이터다.
-    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+    for (event, range) in parser(source).into_offset_iter() {
         writer.event(&event, range);
     }
     writer.finish(trim_tail)
+}
+
+/// Find the source of a wrapped row that isn't a literal suffix. Only text
+/// events consume displayed characters: a link title, for instance, can
+/// contain spaces that never wrapped. Reopen any style crossing the cut.
+pub(super) fn prose_restart(source: &str, mut row: &str) -> Option<(usize, String)> {
+    let flanked = flanked_for_cjk(source);
+    let events: Vec<_> = parser(&flanked).into_offset_iter().collect();
+    let mut cut = flanked.len();
+    let mut reopen = String::new();
+    for (event, range) in events.into_iter().rev() {
+        let raw = &flanked[range.clone()];
+        if row.is_empty() {
+            if range.start < cut && range.contains(&cut) {
+                match event {
+                    Event::Start(Tag::Heading { level, .. }) => {
+                        reopen.insert_str(0, &format!("{} ", "#".repeat(level as usize)));
+                    }
+                    Event::Start(Tag::Emphasis | Tag::Link { .. }) => reopen.insert_str(0, raw.get(..1)?),
+                    Event::Start(Tag::Strong | Tag::Image { .. }) => reopen.insert_str(0, raw.get(..2)?),
+                    Event::Start(Tag::Strikethrough) => reopen.insert_str(0, if raw.starts_with("~~") { "~~" } else { "~" }),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let code = matches!(event, Event::Code(_));
+        let (Event::Text(text) | Event::Code(text) | Event::Html(text) | Event::InlineHtml(text)) = event else {
+            continue;
+        };
+        let text = without_flank_marks(&text);
+        if let Some(before) = row.strip_suffix(text.as_ref()) {
+            cut = range.start;
+            row = before;
+        } else if text.ends_with(row) {
+            cut = range.start + raw.rfind(row)?;
+            if code {
+                reopen.push_str(&raw[..raw.len() - raw.trim_start_matches('`').len()]);
+            }
+            row = "";
+        } else {
+            return None;
+        }
+    }
+    let offset = without_flank_marks(&flanked[..cut]).len();
+    (row.is_empty() && source.is_char_boundary(offset)).then_some((offset, reopen))
 }
 
 /// A whitespace character set beside an emphasis run so that the run opens

@@ -116,6 +116,7 @@ pub const TURN_DONE_AT: &str = "done";
 /// After what a turn leaves running, on the row it ends on.
 pub const STILL_RUNNING: &str = "still running";
 pub const TURN_ENDED_IN: &str = "Ended in";
+pub const TURN_STOPPED: &str = "Stopped";
 pub const TURN_STOPPED_IN: &str = "Stopped in";
 pub const TURN_ERROR_IN: &str = "Ended with error in";
 

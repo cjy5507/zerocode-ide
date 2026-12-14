@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 use crate::hooks::HookRunResult;
+use crate::message_stream::questions::{parse_questions, QuestionRound, DISMISSED_WITHOUT_ANSWER};
 use crate::message_stream::types::{BlockIdGen, RenderBlock, UserQuestionPrompt};
 use crate::session::{ContentBlock, ConversationMessage};
 use crate::usage::TokenUsage;
@@ -273,8 +274,6 @@ pub(super) async fn ask_user_question_async(
     render_tx: &mpsc::Sender<RenderBlock>,
     id_gen: &BlockIdGen,
 ) -> Result<String, String> {
-    use crate::message_stream::questions::{parse_questions, QuestionRound};
-
     let input: serde_json::Value = serde_json::from_str(input_json)
         .map_err(|e| format!("Failed to parse AskUserQuestion input: {e}"))?;
     let questions =
@@ -311,7 +310,7 @@ pub(super) async fn ask_user_question_async(
             // the move is in by the time the answer is gone.
             Err(_) => match move_back.try_recv() {
                 Ok(step) => round.moved(step),
-                Err(_) => return Err("User question dismissed without answer".to_string()),
+                Err(_) => return Err(DISMISSED_WITHOUT_ANSWER.to_string()),
             },
         };
         if done {

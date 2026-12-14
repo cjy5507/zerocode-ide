@@ -42,6 +42,7 @@ use std::cell::{OnceCell, RefCell};
 use std::time::{Duration, Instant};
 
 use core_types::helper_run::FACT_SEPARATOR;
+use runtime::message_stream::questions::DISMISSED_WITHOUT_ANSWER;
 use runtime::message_stream::{
     AgentResultStatus, BashResult, DiffLineKind, DiffView, TodoResultItem, ToolPreview,
     ToolResultBody,
@@ -54,6 +55,7 @@ use super::wrap::wrap_line;
 
 /// 한 셀에 묶는 도구 호출 수 상한 — codex `exec_cell/model.rs::MAX_GROUPED_COMMANDS`.
 pub(super) const MAX_GROUPED_CALLS: usize = 32;
+pub(super) const ASK_USER_QUESTION_TOOL: &str = "AskUserQuestion";
 /// 도구 출력 미리보기가 차지할 수 있는 화면 행 수.
 ///
 /// codex 는 두 단으로 자른다: `output_lines` 가 논리 줄을
@@ -377,16 +379,16 @@ impl Change {
     /// `Added`, `Delete` → `Deleted`, 그 외 → `Edited` 로 가른다.
     #[must_use]
     pub fn from_diff(diff: &DiffView, fallback_path: &str) -> Self {
+        Self::from_view(diff.clone(), fallback_path)
+    }
+
+    fn from_view(diff: DiffView, fallback_path: &str) -> Self {
         let verb = match (diff.old_path.as_ref(), diff.new_path.as_ref()) {
             (None, Some(_)) => "Added",
             (Some(_), None) => "Deleted",
             _ => "Edited",
         };
-        let path = diff
-            .new_path
-            .clone()
-            .or_else(|| diff.old_path.clone())
-            .unwrap_or_else(|| fallback_path.to_string());
+        let path = diff.new_path.as_deref().or(diff.old_path.as_deref()).unwrap_or(fallback_path);
         let mut added = 0;
         let mut removed = 0;
         for hunk in &diff.hunks {
@@ -400,10 +402,10 @@ impl Change {
         }
         Self {
             verb,
-            path: crate::util::ansi::sanitize_inline(&path),
+            path: crate::util::ansi::sanitize_inline(path),
             added,
             removed,
-            view: diff.clone(),
+            view: diff,
         }
     }
 
@@ -456,7 +458,8 @@ fn pick_error_line(text: &str) -> Option<&str> {
 }
 
 fn first_failure_reason(done: &Outcome, kind: &ToolKind) -> Option<String> {
-    if done.ok || done.declined {
+    // An interrupted call has a status but no error output of its own.
+    if done.ok || done.declined || done.kind() == ToolOutcomeKind::Interrupted {
         return None;
     }
     let line = pick_error_line(&done.stderr).or_else(|| pick_error_line(&done.output))?;
@@ -1009,14 +1012,16 @@ pub struct Outcome {
 }
 
 impl ToolOutcomeKind {
-    /// Read the runtime's own marks — a call it refused before running
-    /// (`not_run`: a policy verdict or a refusal), an exit code — never the
-    /// words a result holds, which a command can print too.
+    /// A refusal or an actual process exit takes precedence over the exact
+    /// interruption receipts: a process can print those words too.
     pub(crate) fn from_evidence(is_error: bool, not_run: bool, output: &str, exit: Option<i32>) -> Self {
         if not_run { return Self::NotRun; }
         if !is_error && exit.unwrap_or(0) == 0 { return Self::Succeeded; }
         if exit.is_some() { return Self::Failed; }
-        if output == super::strings::TOOL_CALL_INTERRUPTED { Self::Interrupted } else { Self::Failed }
+        match output {
+            super::strings::TOOL_CALL_INTERRUPTED | runtime::CANCELLED_TOOL_RESULT => Self::Interrupted,
+            _ => Self::Failed,
+        }
     }
 
     pub(crate) fn from_body(is_error: bool, body: &ToolResultBody, output: &str) -> Self {
@@ -1028,6 +1033,9 @@ impl ToolOutcomeKind {
     /// A saved result's class. `not_run` is the record's own mark
     /// ([`core_types::session::DeclineKind::is_tool_verdict`]).
     pub(crate) fn from_stored(name: &str, raw: &str, is_error: bool, not_run: bool) -> Self {
+        if !not_run && is_error && name == ASK_USER_QUESTION_TOOL && raw == DISMISSED_WITHOUT_ANSWER {
+            return Self::Interrupted;
+        }
         if !not_run && name.eq_ignore_ascii_case("bash") && raw.trim_start().starts_with('{') {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
                 if let Some(code) = runtime::message_stream::anthropic::tools::stored_bash_exit_code(&value) {
@@ -1107,6 +1115,24 @@ pub(super) fn shell_found_nothing(command: &str, body: &ToolResultBody) -> bool 
 }
 
 impl Outcome {
+    fn interrupted() -> Self {
+        Self {
+            ok: false, declined: false, not_run: false,
+            output: super::strings::TOOL_CALL_INTERRUPTED.to_string(),
+            stderr: String::new(), change: None, exit_code: None,
+        }
+    }
+
+    /// The transcript already owns the plain patch. The successful edit
+    /// cell only needs the structured one, including its unabridged context.
+    pub(super) fn edited(view: DiffView, path: &str) -> Self {
+        Self {
+            ok: true, declined: false, not_run: false,
+            output: String::new(), stderr: String::new(), exit_code: None,
+            change: Some(Change::from_view(view, path)),
+        }
+    }
+
     /// Factual outcome class shared by the live cell, pager and turn tally.
     /// A step that is not a failure though its code is not 0 — a search that
     /// found nothing — keeps the code for its row only (t-169195).
@@ -1162,7 +1188,7 @@ pub struct ToolCall {
     /// cell's entries are made again every frame, and a call's rows change
     /// only when it ends, or — while it runs — only in their spinner.
     kept: RefCell<KeptCall>,
-    /// The preview the person actually saw, retained through completion.
+    /// Keep the preview until a clean exit, or alongside a diagnostic.
     preview: RefCell<Option<Box<CommandPreview>>>,
 }
 
@@ -1234,7 +1260,7 @@ impl ToolCall {
     }
 
     /// Earlier lines keep their places. At the cap only the last preview
-    /// line follows output; a result snapshot cannot take any rows back.
+    /// line follows output.
     fn update_preview(&self) {
         let Some(tail) = runtime::live_output::snapshot(&self.id, LIVE_TAIL_BYTES + 1) else { return };
         if !tail.stdout_tail.contains('\n') && !tail.stderr_tail.contains('\n') { return; }
@@ -1247,6 +1273,11 @@ impl ToolCall {
     pub(super) fn complete(&mut self, outcome: Outcome, kind: Option<ToolKind>, retried: bool) {
         self.retried = retried;
         if let Some(kind) = kind { self.kind = kind; }
+        // The transcript owns the result. An absent exit code (including a
+        // background launch) is not evidence that a command succeeded.
+        if outcome.ok && outcome.exit_code == Some(0) {
+            *self.preview.get_mut() = None;
+        }
         // Who advised and who implemented, as the result names them: the
         // advisor `auto` became, a helper done before its first live row
         // (review t-147804, 11).
@@ -1377,6 +1408,10 @@ impl ToolGroup {
             ToolKind::Spawn { .. } | ToolKind::Plan(_) | ToolKind::AgentResult { .. }))
     }
 
+    pub(super) fn running_command(&self) -> bool {
+        matches!(self.calls.as_slice(), [ToolCall { kind: ToolKind::Command { .. }, done: None, .. }])
+    }
+
     /// Join adjacent reads or searches at announcement. Once a failure is
     /// visible, the next call gets a new row, including a retry of that call.
     pub(super) fn accepts_turn_call(&self, kind: &ToolKind) -> bool {
@@ -1462,22 +1497,22 @@ impl ToolGroup {
                 let (verb, target, kind, note) = match &call.kind {
                     ToolKind::Command { command, .. } => {
                         let (target, note) = turns_command_target(command);
-                        (super::strings::TOOL_RUN, target, StepKind::Run, note)
+                        (super::strings::TOOL_RUN, Span::raw(target), StepKind::Run, note)
                     }
                     ToolKind::Explore(items) => {
-                        let (verb, target) = explored_target(&items[at]);
-                        (verb, plain_text(&target), explored_kind(&items[at]), None)
+                        let (verb, target) = compact_target(&items[at]);
+                        (verb, target, explored_kind(&items[at]), None)
                     }
-                    ToolKind::Edit { path, .. } => (super::strings::TOOL_EDIT, shown_path(path), StepKind::Edit, None),
-                    ToolKind::WebSearch { detail } => (super::strings::TOOL_SEARCH, plain_text(&web_search_target(detail)), StepKind::Search, None),
-                    ToolKind::WebFetch { url } => (super::strings::TOOL_FETCH, super::strings::address_shown(url).to_string(), StepKind::Fetch, None),
-                    ToolKind::Call { name, detail } => return running_step_row(spinner.clone(), &super::strings::mcp_name_shown(name), detail, StepKind::Other, None, width),
+                    ToolKind::Edit { path, .. } => (super::strings::TOOL_EDIT, path_span(shown_path(path), path), StepKind::Edit, None),
+                    ToolKind::WebSearch { detail } => (super::strings::TOOL_SEARCH, Span::raw(plain_text(&web_search_target(detail))), StepKind::Search, None),
+                    ToolKind::WebFetch { url } => (super::strings::TOOL_FETCH, Span::raw(super::strings::address_shown(url)), StepKind::Fetch, None),
+                    ToolKind::Call { name, detail } => return running_step_row(spinner.clone(), &super::strings::mcp_name_shown(name), &Span::raw(detail), StepKind::Other, None, width),
                     ToolKind::Advisor { model } => {
                         let verb = core_types::tool_names::ADVISOR;
                         let model = model.as_deref().unwrap_or_default();
                         let room = super::turns::running_step_note_room(&spinner, verb, model, width);
                         let note = (room > 0).then(|| Line::from_text(super::strings::ADVISOR_READING).truncated(room).plain());
-                        return running_step_row(spinner.clone(), verb, model, StepKind::Advisor, note.as_deref(), width);
+                        return running_step_row(spinner.clone(), verb, &Span::raw(model), StepKind::Advisor, note.as_deref(), width);
                     }
                     ToolKind::Spawn { .. } | ToolKind::Plan(_) | ToolKind::AgentResult { .. } => unreachable!("specialized cell"),
                 };
@@ -1518,28 +1553,32 @@ impl ToolGroup {
                 _ => (super::strings::TOOL_SEARCH, super::strings::COUNTED_PATTERNS),
             };
             let mut spans = match spinner.as_ref() {
-                Some(spinner) => vec![Span::raw(" ".repeat(glyphs.result_first.len() - glyphs.result_first.trim_start().len())),
-                                     spinner.clone(), Span::raw(" ")],
-                None => vec![Span::dim(lead)],
+                Some(spinner) => super::turns::marked_lead(spinner.clone()),
+                None => super::turns::completed_lead(lead, count.first_failure.is_none()),
             };
-            spans.push(Span::bold(verb));
+            spans.push(if spinner.is_some() { super::turns::live_verb(verb) } else { Span::bold(verb) });
             if let Some(failed) = count.first_failure.map(|at| &self.calls[at]) {
-                spans.push(Span::dim(format!(" {} of {} · ", count.succeeded, count.total)));
                 if let Some(step) = Self::call_steps(failed).first() {
                     let outcome = step.failure.as_deref().unwrap_or(super::strings::TOOL_FAILED_RESULT);
-                    let mut detail = outcome.to_owned();
-                    if let Some(why) = step.error.as_deref().filter(|why| *why != outcome) {
-                        detail.push_str("  ");
-                        detail.push_str(why);
+                    let progress = Span::dim(format!(" {} of {} · ", count.succeeded, count.total));
+                    let mut room = width.saturating_sub(spans.iter().map(Span::width).sum());
+                    let status = super::ansi::str_width(outcome);
+                    let progress = if room >= progress.width() + status { progress } else { Span::raw(" ") };
+                    room = room.saturating_sub(progress.width());
+                    spans.push(progress);
+                    // Never spend part of the verdict on a filename or an ellipsis.
+                    let available = room.saturating_sub(CAUSE_SEPARATOR.len());
+                    let target_room = step.target.width().min(available / 2).min(available.saturating_sub(status));
+                    if target_room > 0 {
+                        let target = Line::new(vec![file_name(step.target.clone())]).truncated(target_room);
+                        room -= target.width() + CAUSE_SEPARATOR.len();
+                        spans.extend(target.spans);
+                        spans.push(Span::dim(CAUSE_SEPARATOR));
                     }
-                    let remaining = width.saturating_sub(spans.iter().map(Span::width).sum::<usize>() + CAUSE_SEPARATOR.len());
-                    let target_width = super::ansi::str_width(&step.target).min(remaining / 2);
-                    let detail = Line::new(vec![Span::new(detail, step.failure_style())]).truncated(remaining - target_width);
-                    let target_room = remaining.saturating_sub(detail.width()).max(1);
-                    let target = Line::new(vec![Span::new(step.target.clone(), Style::new().fg(super::palette::FILE_NAME))]);
-                    spans.extend(target.truncated(target_room).spans);
-                    spans.push(Span::dim(CAUSE_SEPARATOR));
-                    spans.extend(detail.spans);
+                    spans.push(Span::new(outcome, step.failure_style()));
+                    if let Some(why) = step.error.as_deref().filter(|why| *why != outcome && room > status + super::turns::RESULT_GAP.len()) {
+                        spans.push(Span::new(format!("{}{why}", super::turns::RESULT_GAP), step.failure_style()));
+                    }
                 }
             } else {
                 spans.push(Span::dim(format!(" {} {unit}", count.total)));
@@ -1547,7 +1586,27 @@ impl ToolGroup {
             if count.retried > 0 {
                 spans.push(Span::dim(format!(" · {} {}", count.retried, super::strings::TOOL_RETRIED_RESULT)));
             }
-            Line::new(spans).truncated(width)
+            if count.kind == super::turns::StepKind::Read && count.first_failure.is_none() {
+                let mut room = width.saturating_sub(spans.iter().map(Span::width).sum());
+                let mut gap = super::turns::RESULT_GAP;
+                'files: for call in &self.calls {
+                    let ToolKind::Explore(items) = &call.kind else { break };
+                    for item in items {
+                        let Explored::Read { name } = item else { break 'files };
+                        let shown = shown_path(name);
+                        let needed = super::ansi::str_width(gap) + super::ansi::str_width(&shown);
+                        if needed > room { break 'files; }
+                        spans.push(Span::dim(gap));
+                        spans.push(file_name(path_span(shown, name)));
+                        room -= needed;
+                        gap = " · ";
+                    }
+                }
+            }
+            let mut row = Line::new(spans).truncated(width);
+            row.fill = true;
+            row.keeps_lead = true;
+            row
         }))
     }
 
@@ -1561,7 +1620,7 @@ impl ToolGroup {
         let failure = (!done.ok)
             .then(|| failure_result(done).iter().map(|span| span.text.as_str()).collect::<String>());
         let error = first_failure_reason(done, &call.kind);
-        let step = |kind: StepKind, verb: &str, target: String| Step {
+        let step = |kind: StepKind, verb: &str, target: Span| Step {
             kind,
             verb: verb.to_string(),
             target,
@@ -1583,13 +1642,13 @@ impl ToolGroup {
         match &call.kind {
             ToolKind::Command { command, .. } => {
                 let (target, _) = turns_command_target(command);
-                vec![with_result(step(StepKind::Run, TOOL_RUN, target), command_result(done))]
+                vec![with_result(step(StepKind::Run, TOOL_RUN, Span::raw(target)), command_result(done))]
             }
             ToolKind::Explore(items) => items
                 .iter()
                 .map(|item| {
-                    let (verb, target) = explored_target(item);
-                    let row = step(explored_kind(item), verb, plain_text(&target));
+                    let (verb, target) = compact_target(item);
+                    let row = step(explored_kind(item), verb, target);
                     with_result(row, explored_result(item, done))
                 })
                 .collect(),
@@ -1600,18 +1659,23 @@ impl ToolGroup {
                     "Deleted" => TOOL_DELETE,
                     _ => TOOL_EDIT,
                 });
-                let target = change.map_or_else(|| shown_path(path), Change::display_path);
-                let mut edit = step(StepKind::Edit, verb, target);
+                let mut target = change.map_or_else(|| shown_path(path), Change::display_path);
+                if let Some(line) = change.and_then(|change| super::diff::first_change(&change.view)) {
+                    target.push(':');
+                    target.push_str(&line.to_string());
+                }
+                let file = change.map_or(path.as_str(), |change| change.path.as_str());
+                let mut edit = step(StepKind::Edit, verb, path_span(target, file));
                 edit.change = change.map(|c| (c.added, c.removed));
                 vec![edit]
             }
-            ToolKind::Plan(_) => vec![step(StepKind::Other, super::strings::STEP_PLAN, String::new())],
+            ToolKind::Plan(_) => vec![step(StepKind::Other, super::strings::STEP_PLAN, Span::raw(""))],
             ToolKind::WebSearch { detail } => {
                 let target = plain_text(&web_search_target(detail));
-                vec![with_result(step(StepKind::Search, TOOL_SEARCH, target), web_result(done))]
+                vec![with_result(step(StepKind::Search, TOOL_SEARCH, Span::raw(target)), web_result(done))]
             }
             ToolKind::WebFetch { url } => {
-                let target = super::strings::address_shown(url).to_string();
+                let target = Span::raw(super::strings::address_shown(url));
                 vec![with_result(step(StepKind::Fetch, TOOL_FETCH, target), web_result(done))]
             }
             ToolKind::Spawn { label, sidekick, .. } => {
@@ -1623,19 +1687,19 @@ impl ToolGroup {
                     ),
                     None => label.clone(),
                 };
-                vec![step(StepKind::Other, TOOL_SPAWN, target)]
+                vec![step(StepKind::Other, TOOL_SPAWN, Span::raw(target))]
             }
             ToolKind::AgentResult { label, .. } => {
-                vec![step(StepKind::Other, super::strings::STEP_AGENT, label.clone())]
+                vec![step(StepKind::Other, super::strings::STEP_AGENT, Span::raw(label))]
             }
             ToolKind::Call { name, detail } => {
-                vec![step(StepKind::Other, &super::strings::mcp_name_shown(name), detail.clone())]
+                vec![step(StepKind::Other, &super::strings::mcp_name_shown(name), Span::raw(detail))]
             }
             ToolKind::Advisor { model } => {
                 let mut advisor = step(
                     StepKind::Advisor,
                     core_types::tool_names::ADVISOR,
-                    model.clone().unwrap_or_default(),
+                    Span::raw(model.as_deref().unwrap_or_default()),
                 );
                 if done.ok {
                     advisor.result = Self::advisor_step_summary(done);
@@ -1849,15 +1913,7 @@ impl ToolGroup {
         for call in &mut self.calls {
             if call.done.is_none() {
                 interrupted.push((call.id.clone(), call.kind.clone()));
-                call.done = Some(Outcome {
-                    declined: false,
-                    not_run: false,
-                    ok: false,
-                    output: super::strings::TOOL_CALL_INTERRUPTED.to_string(),
-                    stderr: String::new(),
-                    change: None,
-                    exit_code: None,
-                });
+                call.done = Some(Outcome::interrupted());
             }
         }
         if !interrupted.is_empty() {
@@ -2676,6 +2732,14 @@ fn explored_kind(item: &Explored) -> super::turns::StepKind {
     }
 }
 
+fn compact_target(item: &Explored) -> (&'static str, Span) {
+    let (verb, mut target) = explored_target(item);
+    if target.len() == 1 {
+        return (verb, target.swap_remove(0));
+    }
+    (verb, Span::raw(plain_text(&target)))
+}
+
 fn explored_target(item: &Explored) -> (&'static str, Vec<Span>) {
     match item {
         Explored::Read { name } => (super::strings::TOOL_READ, vec![file_name(path_span(shown_path(name), name))]),
@@ -2824,6 +2888,7 @@ fn live_tail_with_prefix(id: &str, prefix: &str, width: usize) -> Vec<Line> {
 
 /// A path under the working directory, shown from there.
 fn shown_path(path: &str) -> String {
+    if !std::path::Path::new(path).is_absolute() { return path.to_string(); }
     std::env::current_dir()
         .ok()
         .and_then(|cwd| {
@@ -3939,7 +4004,7 @@ mod tests {
         assert_eq!(plain(&group.lines(100, Duration::ZERO))[0], done("Spawn(robie [worker]) · sidekick sample/helper low"));
         assert_eq!(group.spawn_sidekick("a").map(|sidekick| sidekick.model.as_str()), Some("sample/helper"));
         let step = group.steps().into_iter().next().expect("one step");
-        assert_eq!(step.target, "robie · sidekick sample/helper low");
+        assert_eq!(step.target.text, "robie · sidekick sample/helper low");
     }
 
     /// A detached spawn on the sidekick names it on its receipt's last line,
@@ -4008,7 +4073,7 @@ mod tests {
         assert!(!after.iter().any(|line| line.contains("advisor sample/top high")), "{after:?}");
         assert!(!after.iter().any(|line| line.contains("inputTokens")), "{after:?}");
         let step = group.steps().into_iter().next().expect("one step");
-        assert_eq!(step.target, "sample/top high");
+        assert_eq!(step.target.text, "sample/top high");
 
         group.calls[0].took = Some(Duration::from_millis(7_600));
         *group.calls[0].kept.get_mut() = super::KeptCall::default();
@@ -4601,7 +4666,7 @@ mod tests {
         let mut group = ToolGroup::new(ToolCall::new("a".to_string(), kind));
         assert_eq!(plain(&group.lines(200, Duration::ZERO)), vec!["⠋ Run(python3 - <<'EOF')".to_string()]);
         assert!(group.complete("a", ok("3.12.1")));
-        assert_eq!(group.steps()[0].target, "python3 - <<'EOF'");
+        assert_eq!(group.steps()[0].target.text, "python3 - <<'EOF'");
         let finished = plain(&group.lines(200, Duration::ZERO));
         assert!(
             finished[0].starts_with(&done("Run(python3 - <<'EOF')")) && !finished[0].contains("import sys"),

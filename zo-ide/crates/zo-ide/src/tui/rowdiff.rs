@@ -16,7 +16,7 @@
 //! 이 거절하고, painter 는 그 행을 예전처럼 통째로 쓴다. 넓은 글자의 반쪽만 바뀐 구간은
 //! 글자 전체로 넓혀 쓴다.
 
-use super::ansi::{char_width, Line, Style, StyleWriter};
+use super::ansi::{char_width, Hyperlink, Line, Style, StyleWriter};
 use super::painter::cup;
 
 /// 한 글자가 차지한 자리.
@@ -65,6 +65,7 @@ const fn stable_width(ch: char) -> bool {
             | 0x2030..=0x205e
             | 0x2190..=0x21ff
             | 0x2500..=0x25ff
+            | 0x2800..=0x28ff // Braille patterns: single-cell tool spinner frames.
             | 0x3000..=0x30ff
             | 0x4e00..=0x9fff
             | 0xac00..=0xd7a3
@@ -88,17 +89,24 @@ fn seen(ch: char, style: Style) -> Style {
 #[derive(Debug, Clone, Default)]
 pub(super) struct RowCells {
     cells: Vec<Cell>,
+    // One shared address per linked span, not per cell.
+    links: Vec<(Run, Hyperlink)>,
 }
 
 impl RowCells {
     /// `cols` 칸 전부 빈칸인 행 — 스크롤이 새로 드러낸 행이 이렇다.
     pub(super) fn blank(cols: usize) -> Self {
-        Self { cells: vec![BLANK; cols] }
+        Self { cells: vec![BLANK; cols], links: Vec::new() }
     }
 
-    /// 칸의 수 — 화면 폭이 바뀌었는데 옛 행이 남았다면 견주지 않는다.
-    pub(super) fn width(&self) -> usize {
-        self.cells.len()
+    /// A spinner may change before a linked suffix. Never paint through
+    /// that suffix without OSC 8, even by joining runs or erasing to EOL.
+    pub(super) fn can_diff(&self, next: &Self) -> bool {
+        self.cells.len() == next.cells.len() && self.links == next.links
+            && self.links.first().is_none_or(|(first, _)| {
+                let suffix = &self.cells[first.start..];
+                suffix == &next.cells[first.start..] && suffix.iter().any(|cell| *cell != BLANK)
+            })
     }
 
     /// `line` 이 `cols` 폭 화면에서 만드는 칸들로 채운다(`color` 가 꺼져 있으면 스타일
@@ -106,11 +114,9 @@ impl RowCells {
     /// ([`stable_width`]), 화면보다 넓은 행 — 거짓이고 내용은 쓸 수 없다. 그 행은 통째로 쓴다.
     pub(super) fn fill(&mut self, line: &Line, cols: usize, color: bool) -> bool {
         self.cells.clear();
+        self.links.clear();
         for span in &line.spans {
-            // 링크는 칸에 담기지 않는다 — 링크가 든 행은 통째로 써야 주소가 함께 간다.
-            if color && span.link.is_some() {
-                return false;
-            }
+            let start = self.cells.len();
             let style = if color { span.style.on_line(line.style) } else { Style::new() };
             for ch in span.text.chars() {
                 if !stable_width(ch) {
@@ -126,6 +132,9 @@ impl RowCells {
                     }
                     _ => return false,
                 }
+            }
+            if let Some(link) = span.link.as_ref().filter(|_| color) {
+                self.links.push((Run { start, end: self.cells.len() }, link.clone()));
             }
         }
         self.cells.resize(cols, BLANK);
@@ -364,6 +373,14 @@ mod tests {
     #[test]
     fn one_changed_glyph_is_one_column() {
         assert_eq!(runs_of(&text("abcdef"), &text("abXdef")), vec![(2, 3)]);
+    }
+
+    #[test]
+    fn a_tool_spinner_rewrites_its_cell_not_the_command() {
+        let before = text("  ⠋ Run(cargo test)");
+        let after = text("  ⠙ Run(cargo test)");
+        assert_eq!(runs_of(&before, &after), vec![(2, 3)]);
+        assert_same_look(&before, &after);
     }
 
     #[test]

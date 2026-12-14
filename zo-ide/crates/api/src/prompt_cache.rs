@@ -348,7 +348,7 @@ impl<'de> Deserialize<'de> for WireMessageShape {
 
 impl WireMessageShape {
     /// Build a shape from one already-`cache_control`-stripped message value.
-    fn from_stripped(value: &serde_json::Value) -> Self {
+    fn from_stripped(value: &serde_json::Value, bytes: usize) -> Self {
         let role = value
             .get("role")
             .and_then(serde_json::Value::as_str)
@@ -369,10 +369,7 @@ impl WireMessageShape {
         Self {
             role,
             kinds,
-            bytes: u32::try_from(
-                serde_json::to_string(value).map_or(0, |serialized| serialized.len()),
-            )
-            .unwrap_or(u32::MAX),
+            bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
         }
     }
 
@@ -949,10 +946,9 @@ impl PromptCache {
         let mut inner = self.lock();
         adopt_peer_stats(&mut inner);
         let (trimmed_tokens, trim_quote) = withdraw_trim_credit(&mut inner);
-        let previous = inner.previous.clone();
-        let fingerprints = RequestFingerprints::from_request(request);
-        let mut current = TrackedPromptState::from_fingerprints(&fingerprints, usage);
-        current.carry_warm_prefixes(previous.as_ref(), request, usage);
+        let mut previous = inner.previous.take();
+        let mut current = TrackedPromptState::from_usage(request, usage);
+        current.carry_warm_prefixes(previous.as_mut(), request, usage);
 
         // `previous.message_hashes` — NOT a separate in-memory field — is the
         // basis for divergence comparison. This matters: `record_usage_internal`
@@ -969,9 +965,9 @@ impl PromptCache {
         // instance lifetime, is what makes this work identically on both paths.
         let previous_message_hashes = previous.as_ref().map(|state| state.message_hashes.as_slice());
         let (first_divergence_index, prefix_stable_count) =
-            first_divergence(previous_message_hashes, &fingerprints.message_hashes);
+            first_divergence(previous_message_hashes, &current.message_hashes);
         let prev_message_count = previous.as_ref().map_or(0, |state| state.message_hashes.len());
-        let current_message_count = fingerprints.message_hashes.len();
+        let current_message_count = current.message_hashes.len();
 
         // What the client sent is weighed in too ([`judge_cache_break`]).
         let (cache_break, sent) = judge_cache_break(
@@ -1052,6 +1048,7 @@ impl PromptCache {
             current_message_count,
         );
 
+        let markers = MarkerColumns::new(request, &current, previous.as_ref()).with_sent(sent);
         inner.previous = Some(current);
         if let Some(response) = response {
             write_completion_entry(&inner.paths, &request_hash, response);
@@ -1068,9 +1065,7 @@ impl PromptCache {
             usage,
             current_message_count,
             cache_break.is_some(),
-            // The same predecessor `detect_cache_break` compared against, so
-            // `moved` and `read_drop` describe the transition `broke` does.
-            MarkerColumns::new(&fingerprints, previous.as_ref(), usage).with_sent(sent),
+            markers,
         );
         append_request_row(&inner.paths, &row);
 
@@ -1167,16 +1162,14 @@ struct TrackedPromptState {
     /// "some hash moved" into a name-level diff.
     #[serde(default)]
     tool_names: Vec<String>,
-    /// Breakpoint indices this request carried
-    /// ([`RequestFingerprints::cache_breakpoints`]). Persisted so the NEXT
+    /// Breakpoint indices this request carried. Persisted so the NEXT
     /// request's break row can say whether its anchor landed on a position the
     /// previous request actually wrote. `#[serde(default)]` so a state file
     /// from before this field loads and simply reports no anchor for one
     /// request.
     #[serde(default)]
     cache_breakpoints: Vec<usize>,
-    /// Wire role at each of those positions, same order — see
-    /// [`RequestFingerprints::marker_roles`]. `#[serde(default)]` for the same
+    /// Wire role at each of those positions, same order. `#[serde(default)]` for the same
     /// reason as the field above: this state is persisted, and a file written
     /// by a build without it must still load.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1240,28 +1233,47 @@ fn warm_ttl_secs(marker_ttl_label: &str) -> u64 {
 
 impl TrackedPromptState {
     fn from_usage(request: &MessageRequest, usage: &Usage) -> Self {
-        let hashes = RequestFingerprints::from_request(request);
-        Self::from_fingerprints(&hashes, usage)
-    }
+        let mut message_hashes = Vec::with_capacity(request.messages.len());
+        let mut message_shapes = Vec::with_capacity(request.messages.len());
+        let mut encoded = Vec::new();
+        // Reproduce the v1 JSON array, including its punctuation, without
+        // keeping the whole history as JSON or serializing any message twice.
+        let mut messages_hash = hash_byte(FNV_OFFSET_BASIS, b'[');
+        for (index, message) in request.messages.iter().enumerate() {
+            if index != 0 {
+                messages_hash = hash_byte(messages_hash, b',');
+            }
+            let value = stripped_message(message);
+            encoded.clear();
+            let _ = serde_json::to_writer(&mut encoded, &value);
+            let mut hash = FNV_OFFSET_BASIS;
+            for &byte in &encoded {
+                hash = hash_byte(hash, byte);
+                messages_hash = hash_byte(messages_hash, byte);
+            }
+            message_hashes.push(hash);
+            message_shapes.push(WireMessageShape::from_stripped(&value, encoded.len()));
+        }
 
-    fn from_fingerprints(hashes: &RequestFingerprints, usage: &Usage) -> Self {
+        let cache_breakpoints = cache_breakpoint_indices(&request.messages);
+        let marker_roles = cache_breakpoints.iter().map(|&i| request.messages[i].role.clone()).collect();
         Self {
             observed_at_unix_secs: now_unix_secs(),
             fingerprint_version: current_fingerprint_version(),
-            model_hash: hashes.model,
-            system_hash: hashes.system,
-            tools_hash: hashes.tools,
-            messages_hash: hashes.messages,
+            model_hash: hash_serializable(&request.model),
+            system_hash: hash_serializable(&request.system),
+            tools_hash: hash_serializable(&request.tools),
+            messages_hash: hash_byte(messages_hash, b']'),
             cache_read_input_tokens: usage.cache_read_input_tokens,
-            message_hashes: hashes.message_hashes.clone(),
-            message_shapes: hashes.message_shapes.clone(),
-            tool_names: hashes.tool_names.clone(),
-            cache_breakpoints: hashes.cache_breakpoints.clone(),
-            marker_roles: hashes.marker_roles.clone(),
+            message_hashes,
+            message_shapes,
+            tool_names: request.tools.iter().flatten().map(|tool| tool.name.clone()).collect(),
+            cache_breakpoints,
+            marker_roles,
             // Filled by the recorder from the previous state; a bare
             // fingerprint knows no other model's prefix.
             warm_prefixes: BTreeMap::new(),
-            conversation_ttl: hashes.conversation_ttl.clone(),
+            conversation_ttl: conversation_marker_ttl(&request.messages),
             // Filled by the recorder from what the client sent, when it said.
             sent_prefixes: Vec::new(),
         }
@@ -1273,13 +1285,13 @@ impl TrackedPromptState {
     /// model still finds that model's row.
     fn carry_warm_prefixes(
         &mut self,
-        previous: Option<&TrackedPromptState>,
+        previous: Option<&mut TrackedPromptState>,
         request: &MessageRequest,
         usage: &Usage,
     ) {
-        self.warm_prefixes = previous
-            .map(|state| state.warm_prefixes.clone())
-            .unwrap_or_default();
+        if let Some(state) = previous {
+            self.warm_prefixes = std::mem::take(&mut state.warm_prefixes);
+        }
         self.warm_prefixes.insert(
             request.model.clone(),
             WarmPrefix {
@@ -1287,97 +1299,9 @@ impl TrackedPromptState {
                     .cache_read_input_tokens
                     .saturating_add(usage.cache_creation_input_tokens),
                 observed_at_unix_secs: self.observed_at_unix_secs,
-                ttl_secs: warm_ttl_secs(&conversation_marker_ttl(&request.messages)),
+                ttl_secs: warm_ttl_secs(&self.conversation_ttl),
             },
         );
-    }
-}
-
-#[derive(Debug, Clone)]
-struct RequestFingerprints {
-    model: u64,
-    system: u64,
-    tools: u64,
-    /// Aggregate hash of the whole `messages` array (single hash over the
-    /// serialized Vec, `cache_control` markers stripped — see
-    /// [`strip_message_cache_markers`]) — what [`detect_cache_break`]'s
-    /// "message payload changed" check keys off of. Kept alongside
-    /// `message_hashes` (below) rather than derived from it so the
-    /// break-detection comparison stays a single-hash equality.
-    messages: u64,
-    /// Per-message hash, one entry per `messages[i]`, in order. Powers
-    /// [`first_divergence`] — this is the piece the aggregate `messages` hash
-    /// cannot answer ("which message changed", not just "something changed").
-    message_hashes: Vec<u64>,
-    /// Per-message shape, parallel to `message_hashes` — answers "what changed
-    /// there", the piece a hash cannot.
-    message_shapes: Vec<WireMessageShape>,
-    /// Advertised tool names in wire order.
-    tool_names: Vec<String>,
-    /// Message indices carrying a `cache_control` marker, ascending — the
-    /// breakpoints `mark_breakpoints_with_ttl` chose for THIS request.
-    ///
-    /// Everything else in this struct is deliberately marker-blind
-    /// ([`strip_message_cache_markers`]); this field is the one place the
-    /// markers are the subject. Without it the ledger could say a read was
-    /// lost but never whether the anchor sat where the previous request wrote
-    /// one — which is exactly the question the anchor+rolling fix
-    /// (`runtime::convert_messages::previous_request_tail`) exists to answer,
-    /// and answering it by re-deriving positions from a stored history is not
-    /// possible after the fact.
-    cache_breakpoints: Vec<usize>,
-    /// The wire role at each [`Self::cache_breakpoints`] index, in the same
-    /// order.
-    ///
-    /// The indices alone cannot tell an anchor that worked from one that
-    /// overshot. The policy anchors on the newest *user-role* message behind
-    /// the tail, so a marker pair reads as intended when it is
-    /// `["user", …]` two apart, and as a shape the policy was not written for
-    /// when the two sit adjacent — which is what the first rows carrying these
-    /// fields showed, and what no clean agentic sequence reproduces. Recording
-    /// the roles is the difference between seeing that and guessing at it.
-    marker_roles: Vec<String>,
-    /// Every marker on the request — system blocks included — with its slot,
-    /// role and TTL, for [`RequestLedgerRow::markers`].
-    ///
-    /// Not persisted onto [`TrackedPromptState`] the way the two fields above
-    /// are: the only thing the NEXT request needs from this one is the set of
-    /// positions, which `cache_breakpoints` already carries, and
-    /// `session-state.json` is rewritten whole on every request.
-    markers: Vec<MarkerRecord>,
-    /// [`conversation_marker_ttl`] of this request, persisted as
-    /// [`TrackedPromptState::conversation_ttl`].
-    conversation_ttl: String,
-}
-
-impl RequestFingerprints {
-    fn from_request(request: &MessageRequest) -> Self {
-        // Strip ONCE and derive all three message-side fingerprints from the
-        // same values: the aggregate hash, the per-message hashes, and the
-        // shapes. Serializing a 1,000-message history is not free, and the
-        // three must agree about what they describe.
-        let stripped = strip_message_cache_markers(&request.messages);
-        Self {
-            model: hash_serializable(&request.model),
-            system: hash_serializable(&request.system),
-            tools: hash_serializable(&request.tools),
-            messages: hash_serializable(&stripped),
-            message_hashes: stripped.iter().map(hash_serializable).collect(),
-            message_shapes: stripped
-                .iter()
-                .map(WireMessageShape::from_stripped)
-                .collect(),
-            tool_names: request
-                .tools
-                .iter()
-                .flatten()
-                .map(|tool| tool.name.clone())
-                .collect(),
-            cache_breakpoints: cache_breakpoint_indices(&request.messages),
-            marker_roles: marker_roles(&request.messages),
-            markers: request_markers(request),
-            conversation_ttl: conversation_marker_ttl(&request.messages),
-        }
     }
 }
 
@@ -1512,7 +1436,7 @@ fn message_marker(message: &InputMessage) -> Option<&CacheControl> {
 
 /// Indices of the messages carrying a `cache_control` marker, ascending.
 ///
-/// Read off the RAW messages, before [`strip_message_cache_markers`] removes
+/// Read off the RAW messages, before [`stripped_message`] removes
 /// them: the markers are what this one field is about.
 fn cache_breakpoint_indices(messages: &[InputMessage]) -> Vec<usize> {
     messages
@@ -1520,16 +1444,6 @@ fn cache_breakpoint_indices(messages: &[InputMessage]) -> Vec<usize> {
         .enumerate()
         .filter(|(_, message)| message_marker(message).is_some())
         .map(|(index, _)| index)
-        .collect()
-}
-
-/// The role of every message carrying a marker, ascending by index — the
-/// companion to [`cache_breakpoint_indices`], read off the same RAW messages.
-fn marker_roles(messages: &[InputMessage]) -> Vec<String> {
-    messages
-        .iter()
-        .filter(|message| message_marker(message).is_some())
-        .map(|message| message.role.clone())
         .collect()
 }
 
@@ -1671,7 +1585,7 @@ pub fn conversation_marker_ttl(messages: &[InputMessage]) -> String {
     ttls.join("+")
 }
 
-/// Lower `messages` to JSON with every `cache_control` key removed, for
+/// Lower a message to JSON with every `cache_control` key removed, for
 /// fingerprinting only.
 ///
 /// The conversation breakpoint markers (`mark_conversation_cache_breakpoints`)
@@ -1684,15 +1598,10 @@ pub fn conversation_marker_ttl(messages: &[InputMessage]) -> String {
 /// [`detect_cache_break`] misfiled genuinely *unexpected* token drops under
 /// the expected "message payload changed" reason. Stripping the markers makes
 /// the fingerprint track what the provider cache actually keys on.
-fn strip_message_cache_markers(messages: &[InputMessage]) -> Vec<serde_json::Value> {
-    messages
-        .iter()
-        .map(|message| {
-            let mut value = serde_json::to_value(message).unwrap_or_default();
-            strip_cache_control(&mut value);
-            value
-        })
-        .collect()
+fn stripped_message(message: &InputMessage) -> serde_json::Value {
+    let mut value = serde_json::to_value(message).unwrap_or_default();
+    strip_cache_control(&mut value);
+    value
 }
 
 fn strip_cache_control(value: &mut serde_json::Value) {
@@ -2433,7 +2342,7 @@ fn maybe_spawn_stale_session_sweep(paths: &PromptCachePaths) {
     }
     let root = paths.root.clone();
     let current_session_dir = paths.session_dir.clone();
-    std::thread::spawn(move || {
+    let sweep = std::thread::spawn(move || {
         let outcome = sweep_stale_session_dirs(
             &root,
             &current_session_dir,
@@ -2460,6 +2369,11 @@ fn maybe_spawn_stale_session_sweep(paths: &PromptCachePaths) {
             }
         }
     });
+    // A unit test can remove its temporary cache root as soon as this returns.
+    // Only the shipped client should leave the marker write in the background.
+    if cfg!(test) {
+        sweep.join().expect("prompt cache sweep panicked");
+    }
 }
 
 /// Outcome of [`arm_sweep_marker`]: whether this process won the right to run
@@ -3272,15 +3186,15 @@ struct MarkerColumns {
 impl MarkerColumns {
     /// Read this request's markers against the previous request's state.
     fn new(
-        fingerprints: &RequestFingerprints,
+        request: &MessageRequest,
+        current: &TrackedPromptState,
         previous: Option<&TrackedPromptState>,
-        usage: &Usage,
     ) -> Self {
         Self {
-            markers: fingerprints.markers.clone(),
+            markers: request_markers(request),
             moved: marker_movement(
                 previous.map(|state| state.cache_breakpoints.as_slice()),
-                &fingerprints.cache_breakpoints,
+                &current.cache_breakpoints,
             ),
             // The same subtraction `detect_cache_break` makes, deliberately
             // repeated rather than lifted off the event: the event exists only
@@ -3289,7 +3203,7 @@ impl MarkerColumns {
             read_drop: previous.map_or(0, |state| {
                 state
                     .cache_read_input_tokens
-                    .saturating_sub(usage.cache_read_input_tokens)
+                    .saturating_sub(current.cache_read_input_tokens)
             }),
             sent: SentColumns::default(),
         }
@@ -3386,6 +3300,9 @@ impl SentPrefix {
 const SENT_DEPOSITS: usize = 4;
 
 fn withdraw_sent_request(inner: &mut PromptCacheInner, request: &MessageRequest) -> Option<SentRequest> {
+    if inner.sent.is_empty() {
+        return None;
+    }
     let key = sent_request_key(request)?;
     let at = inner.sent.iter().position(|sent| sent.key == key)?;
     Some(inner.sent.remove(at))
@@ -3514,7 +3431,7 @@ impl SentColumns {
 /// `cache_control` spans inside them ([`BodyLayout`]); a second hashes the
 /// bytes word at a time ([`PrefixHasher`]). The marker spans are left out of
 /// the hash: markers move every request by design and the prefix the provider
-/// keys on is the content, the reason `strip_message_cache_markers` exists. A
+/// keys on is the content, the reason `stripped_message` exists. A
 /// marked message's prefix runs to the end of that message rather than of
 /// its marked block; only blocks that never take a marker (thinking, an empty
 /// text) can follow one.
@@ -4172,12 +4089,11 @@ const fn current_fingerprint_version() -> u32 {
 }
 
 fn stable_hash_bytes(bytes: &[u8]) -> u64 {
-    let mut hash = FNV_OFFSET_BASIS;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
+    bytes.iter().copied().fold(FNV_OFFSET_BASIS, hash_byte)
+}
+
+fn hash_byte(hash: u64, byte: u8) -> u64 {
+    (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
 }
 
 /// Counts one hash of a whole request (`request_hash_hex`) in a test build,
@@ -4221,6 +4137,35 @@ mod tests {
         assert!(paths.completion_dir.ends_with("completions"));
         assert!(paths.stats_path.ends_with("stats.json"));
         assert!(paths.session_state_path.ends_with("session-state.json"));
+    }
+
+    #[test]
+    fn message_fingerprints_match_the_v1_array_and_individual_json_values() {
+        let mut request = sample_request_with_messages(&["quotes: \"\\\n", "한글"]);
+        request.messages.push(serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": [{
+                "type": "tool_use", "name": "Read", "id": "t",
+                "input": {"path": "src/lib.rs", "options": [{"cache_control": "ignored"}]},
+                "cache_control": {"type": "ephemeral"}
+            }]
+        })).expect("tool call"));
+        let expected = [
+            serde_json::json!({"role":"user","content":[{"type":"text","text":"quotes: \"\\\n"}]}),
+            serde_json::json!({"role":"user","content":[{"type":"text","text":"한글"}]}),
+            serde_json::json!({"role":"assistant","content":[{
+                "type":"tool_use","id":"t","name":"Read","input":{"path":"src/lib.rs","options":[{}]}
+            }]}),
+        ];
+        for n in (0..=expected.len()).rev() {
+            request.messages.truncate(n);
+            let state = TrackedPromptState::from_usage(&request, &Usage::default());
+            assert_eq!(state.messages_hash, super::hash_serializable(&&expected[..n]));
+            assert_eq!(state.message_hashes, expected[..n].iter().map(super::hash_serializable).collect::<Vec<_>>());
+            for (shape, json) in state.message_shapes.iter().zip(&expected) {
+                assert_eq!(shape.bytes as usize, serde_json::to_vec(json).expect("json").len());
+            }
+        }
     }
 
     #[test]
@@ -6314,25 +6259,14 @@ mod tests {
         assert!(!marker.exists());
         super::maybe_spawn_stale_session_sweep(&paths);
         assert!(marker.exists(), "an armed sweep must leave the daily marker");
-        // Wait for the detached sweep thread to write its attestation.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let attested = loop {
-            if let Some(outcome) = super::read_sweep_marker(&root) {
-                break outcome;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "sweep thread must attest its outcome in the marker"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
+        let attested = super::read_sweep_marker(&root)
+            .expect("the sweep must finish before a test can remove its cache root");
         assert_eq!(attested.removed, 0, "an empty store sweeps nothing");
         let first_bytes = std::fs::read(&marker).expect("marker bytes");
 
         // Fresh marker → the gate short-circuits: neither a new touch nor a
         // new attestation may change the marker bytes.
         super::maybe_spawn_stale_session_sweep(&paths);
-        std::thread::sleep(std::time::Duration::from_millis(50));
         let second_bytes = std::fs::read(&marker).expect("marker bytes");
         assert_eq!(
             first_bytes, second_bytes,
@@ -6431,7 +6365,7 @@ mod tests {
             effort_band_ceiling: None,
         };
         assert_eq!(super::cache_breakpoint_indices(&request.messages), vec![1]);
-        let fingerprints = super::RequestFingerprints::from_request(&request);
+        let fingerprints = TrackedPromptState::from_usage(&request, &Usage::default());
         assert_eq!(fingerprints.cache_breakpoints, vec![1]);
         // The roles ride alongside, one per index and in the same order: the
         // indices say WHERE the markers landed, the roles say whether that
@@ -6461,9 +6395,12 @@ mod tests {
             InputMessage::user_text("between"),
             marked("assistant"),
         ];
-        assert_eq!(super::cache_breakpoint_indices(&messages), vec![1, 3]);
+        let mut request = sample_request("test");
+        request.messages = messages;
+        let state = TrackedPromptState::from_usage(&request, &Usage::default());
+        assert_eq!(state.cache_breakpoints, vec![1, 3]);
         assert_eq!(
-            super::marker_roles(&messages),
+            state.marker_roles,
             vec!["user".to_string(), "assistant".to_string()]
         );
     }

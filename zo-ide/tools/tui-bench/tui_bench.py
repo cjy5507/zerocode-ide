@@ -1560,7 +1560,7 @@ def codex_cli(binary: str) -> Cli:
             'hide_full_access_warning = true\n'
         )
 
-    return Cli("codex", binary, argv, env, prepare, re.compile(r"model:\s+bench-model"),
+    return Cli("codex", binary, argv, env, prepare, re.compile(r"(?:model:|›.*\n)\s*bench-model\b"),
                quit_keys=[b"\x03", b"\x03", b"\x04"])
 
 
@@ -1800,6 +1800,7 @@ class Busy:
 
 
 DURATION = re.compile(r"\b\d+(?:\.\d+)?(?:ms|s|m|h)\b(?: \d+(?:\.\d+)?(?:ms|s|m))*")
+DONE_CLOCK = re.compile(r"^((?:✓ Worked for|⏺ Ended in) <t> · done )\d{2}:\d{2}\b", re.MULTILINE)
 # A run's temporary folder shows on the screen (the boot card's directory, the footer's path), and its name
 # carries the run's random suffix and the label of the binary that ran there.
 RUN_DIR = re.compile(r"/(?:private/)?var/folders/\S*")
@@ -1807,9 +1808,10 @@ RUN_DIR = re.compile(r"/(?:private/)?var/folders/\S*")
 
 def normalize_screen(lines: list[str]) -> str:
     """A screen without what differs between two runs of the same script: line ends,
-    trailing blank rows, the run's temporary folder and every elapsed time."""
+    trailing blank rows, the run's temporary folder, elapsed times and zo's finish clock."""
     text = "\n".join(line.rstrip() for line in lines).rstrip("\n")
-    return DURATION.sub("<t>", RUN_DIR.sub("<run-dir>", text))
+    text = DURATION.sub("<t>", RUN_DIR.sub("<run-dir>", text))
+    return DONE_CLOCK.sub(r"\1<clock>", text)
 
 
 def run_once(cli: Cli, run: int, args: argparse.Namespace, url: str, log: ServiceLog,

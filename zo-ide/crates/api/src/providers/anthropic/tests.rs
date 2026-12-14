@@ -788,6 +788,37 @@ fn streaming_request() -> MessageRequest {
     }
 }
 
+/// A refresh that will never send must not keep its request alive for the
+/// rest of the TTL. This runtime runs only this test and its refresh timers.
+#[tokio::test]
+async fn only_the_latest_prefix_waits_for_idle_refresh() {
+    let client = AnthropicClient::from_auth(AuthSource::None)
+        .with_idle_refresh_every(Duration::from_secs(270), 1);
+    let mut request = streaming_request();
+    request.messages[0].content = vec![InputContentBlock::Text {
+        text: "cached".to_string(),
+        cache_control: Some(crate::CacheControl::ephemeral()),
+    }];
+    let marked = std::sync::Arc::new(request);
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let before = metrics.num_alive_tasks();
+    for _ in 0..32 {
+        client.clone().schedule_idle_refresh(&marked, tokio::time::Instant::now(), SystemTime::now());
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(metrics.num_alive_tasks(), before + 1, "superseded timers still own old requests");
+
+    let unmarked = std::sync::Arc::new(streaming_request());
+    client.schedule_idle_refresh(&unmarked, tokio::time::Instant::now(), SystemTime::now());
+    tokio::task::yield_now().await;
+    assert_eq!(metrics.num_alive_tasks(), before, "a request with no marker retires the last timer too");
+
+    client.schedule_idle_refresh(&marked, tokio::time::Instant::now(), SystemTime::now());
+    drop(client);
+    tokio::task::yield_now().await;
+    assert_eq!(metrics.num_alive_tasks(), before, "a retired client must not keep refreshing itself");
+}
+
 #[tokio::test]
 async fn unauthenticated_client_warmup_does_not_touch_network() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

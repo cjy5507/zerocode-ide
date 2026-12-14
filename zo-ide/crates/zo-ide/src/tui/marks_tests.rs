@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use super::ansi::Line;
+use super::ansi::{Line, Span};
 use super::cells::{boot_card, prefixed, Prefix};
 use super::style;
 use super::tools::{Explored, Outcome, ToolCall, ToolGroup, ToolKind};
@@ -103,6 +103,12 @@ fn the_file_a_tool_row_names_opens_from_the_row() {
     let rows = read_row("notes/a b#1%.md").lines(WIDTH, Duration::ZERO);
     let link = rows[0].spans.iter().find_map(|span| span.link.as_ref()).expect("the row links its file");
     assert!(link.as_str().ends_with("/notes/a%20b%231%25.md"), "{}", link.as_str());
+    let read = read_row("notes/a b#1%?.md:4-9");
+    for width in [30, WIDTH] {
+        let rows = read.turns_live_rows(width, Duration::ZERO, false);
+        let link = rows[0].spans.iter().find_map(|span| span.link.as_ref()).expect("compact file link");
+        assert!(link.as_str().ends_with("/notes/a%20b%231%25%3F.md"), "{}", link.as_str());
+    }
 }
 
 #[test]
@@ -334,7 +340,8 @@ fn ended_words(kind: ToolKind) -> String {
     let mut group = ToolGroup::new(ToolCall::new("a".to_string(), kind));
     assert!(group.complete("a", finished("")));
     let row = group.turns_live_rows(100, Duration::ZERO, false)[0].plain();
-    let words = row.strip_prefix("  ⎿ ").unwrap_or_else(|| panic!("a step opens hung under the mark: {row:?}"));
+    let words = row.strip_prefix("  ⎿ ").or_else(|| row.strip_prefix("  ✓ "))
+        .unwrap_or_else(|| panic!("a step opens hung under the mark: {row:?}"));
     // What the call brought back follows its words after two spaces.
     words.split("  ").next().unwrap_or_default().trim_end().to_string()
 }
@@ -390,7 +397,7 @@ fn the_screens_two_turns_are_drawn_again_in_one_vocabulary() {
         group.push(call);
     }
     assert_eq!(group.turns_live_rows(80, Duration::ZERO, false).len(), 1);
-    assert!(group.turns_live_rows(80, Duration::ZERO, false)[0].plain().ends_with("Read 3 files"));
+    assert!(group.turns_live_rows(80, Duration::ZERO, false)[0].plain().ends_with("Read 3 files  a.md · b.md · c.md"));
     let search = ToolKind::Explore(vec![Explored::Search { query: "끝났다고 하기 전에 확인했는가".into(), path: Some(".zo".into()) }]);
     assert!(!group.accepts_turn_call(&search));
     let mut search = ToolGroup::new(ToolCall::new("s".into(), search));
@@ -557,7 +564,7 @@ fn calls_made_together_stand_in_the_order_they_were_made() {
     for id in ["c", "a", "b"] {
         assert!(group.complete(id, finished("l\n")));
     }
-    let targets: Vec<String> = group.steps().into_iter().map(|step| step.target).collect();
+    let targets: Vec<String> = group.steps().into_iter().map(|step| step.target.text).collect();
     assert_eq!(targets, ["a.rs", "b.rs", "c.rs"]);
 }
 
@@ -589,13 +596,13 @@ fn turns_live_rows_aligns_finished_and_running_calls_and_marks_multiline_command
     assert_eq!(
         rows,
         [
-            "  ⎿ Read(controlled/types.go:420-579)  12 lines",
-            "    Read(server/controlled.go:550-699)  12 lines",
+            "  ✓ Read(controlled/types.go:420-579)  12 lines",
+            "  ✓ Read(server/controlled.go:550-699)  12 lines",
             "  ⠋ Run(docker compose exec -T exploit-runner sh -c 'python3 -c \" …)  +3 lines",
         ]
     );
     let continued = plain(&group.turns_live_rows(98, Duration::ZERO, true));
-    assert!(continued[0].starts_with("    Read("), "{continued:?}");
+    assert_eq!(continued[0], rows[0]);
 }
 
 #[test]
@@ -2473,7 +2480,7 @@ fn colour_step(kind: super::turns::StepKind, verb: &str, target: &str) -> super:
     super::turns::Step {
         kind,
         verb: verb.to_string(),
-        target: target.to_string(),
+        target: Span::raw(target),
         change: None,
         exit_code: None,
         ok: true,
@@ -2557,16 +2564,17 @@ fn the_work_wears_the_colour_of_what_it_names() {
 
     // The viewport while the turn runs.
     let live = read_then_running("src/app.py", "sleep 3; python3 test_dates.py", 98);
-    assert_eq!(no_color(&live), ["  ⎿ Read(src/app.py)  12 lines", "  ⠋ Run(sleep 3; python3 test_dates.py)"]);
+    assert_eq!(no_color(&live), ["  ✓ Read(src/app.py)  12 lines", "  ⠋ Run(sleep 3; python3 test_dates.py)"]);
     bold(&sgr_before(&live[0], "Read"));
     slot(&sgr_before(&live[0], "src/app.py"), "34");
     bold(&sgr_before(&live[1], "Run"));
+    assert!(live[1].spans.iter().any(|span| span.text == "Run" && span.style.fg == Some(super::palette::TOOL_LABEL)));
     slot(&sgr_before(&live[1], "sleep"), "36");
     slot(&sgr_before(&live[1], "python3"), "36");
 
     // Names with spaces and Hangul, quotes and a pipe: the same words, coloured.
     let live = read_then_running("내 문서/보고 서.md", "echo \"a b\" 'c' | wc -l", 98);
-    assert_eq!(no_color(&live), ["  ⎿ Read(내 문서/보고 서.md)  12 lines", "  ⠋ Run(echo \"a b\" 'c' | wc -l)"]);
+    assert_eq!(no_color(&live), ["  ✓ Read(내 문서/보고 서.md)  12 lines", "  ⠋ Run(echo \"a b\" 'c' | wc -l)"]);
     slot(&sgr_before(&live[0], "내 문서/보고 서.md"), "34");
     slot(&sgr_before(&live[1], "wc"), "36");
 
@@ -2592,7 +2600,7 @@ fn the_work_wears_the_colour_of_what_it_names() {
 
     let done = coloured_work_rows();
     assert_eq!(no_color(&done), [
-        "  ⎿ Read(a.rs)", "    Search(\"fn main\" in src)", "    Edit(dates.py)  +3 -2",
+        "  ✓ Read(a.rs)", "    Search(\"fn main\" in src)", "  ✓ Edit(dates.py)  +3 -2",
         "    Run(cargo test)  3.0s", "    Run(cat a.txt)  exit 1",
     ]);
     for (row, verb) in done.iter().zip(["Read", "Search", "Edit", "Run", "Run"]) {
@@ -2658,7 +2666,7 @@ fn no_color_parses_no_command_and_keeps_the_words() {
     let fold = coloured_work_rows();
     let check = super::tools::check_row("cargo test parser", WIDTH);
     assert_eq!(super::highlight::probe::read().0, 0, "no line was parsed");
-    assert_eq!(no_color(&live), ["  ⎿ Read(src/app.py)  12 lines", "  ⠋ Run(sleep 3; python3 test_dates.py)"]);
+    assert_eq!(no_color(&live), ["  ✓ Read(src/app.py)  12 lines", "  ⠋ Run(sleep 3; python3 test_dates.py)"]);
     assert_eq!(no_color(&fold[3..]), ["    Run(cargo test)  3.0s", "    Run(cat a.txt)  exit 1"]);
     assert!(check.plain().starts_with("✓ Check(cargo test parser)"), "{:?}", check.plain());
 }
