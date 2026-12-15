@@ -404,6 +404,7 @@ void main() {
       final page = find.byKey(const Key('fake-page'));
       final whole = tester.getRect(page);
       bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+      expect(rig.links.single.calls.map((call) => call.path), ['/api/panes'], reason: language);
       rig.links.single.calls.single.answer.completeError(StateError('down'));
       await tester.pump();
       await tester.pump();
@@ -414,6 +415,9 @@ void main() {
       expect(shown.top, moreOrLessEquals(forget.bottom), reason: language);
       expect(shown.bottom, moreOrLessEquals(whole.bottom), reason: language);
       expectSameBridge(tester, bridge, language);
+      // The next language's app is at session 1 too, and would keep this page and its bridge.
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(bridge.isClosed, isTrue, reason: language);
     }
   });
 

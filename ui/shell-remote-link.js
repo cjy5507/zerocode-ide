@@ -478,7 +478,7 @@ function paintRemoteLink() {
 
 /* `hand` is the press's own (shell-boot.js `handNow`), taken where the press
  * is answered: these five commands are the person's alone. */
-async function remoteLinkPress(command, args, hand) {
+async function remoteLinkPress(command, args, hand, turningOff = false) {
   if (remoteLinkBusy) return;
   remoteLinkBusy = true;
   remoteLinkError = null;
@@ -490,7 +490,7 @@ async function remoteLinkPress(command, args, hand) {
   } catch (error) {
     const code = typeof error === "string" ? error : error?.message;
     const words = args?.mode === "app" ? remoteLinkAppProblemWords : remoteLinkProblemWords;
-    if (command === "phone_link_disable" && typeof code === "string" && code.startsWith("phone_link_book_unsaved:")) {
+    if (turningOff && typeof code === "string" && code.startsWith("phone_link_book_unsaved:")) {
       // The off went through and only its record did not (app.rs `UNSAVED`):
       // the pane reads the link as it stands now, never turns it off twice,
       // and says what to check. A status it cannot read says neither on nor off.
@@ -558,7 +558,8 @@ new ResizeObserver(fitRemoteLinkQr).observe(el("remote-link-qr"));
 el("remote-link-toggle").addEventListener("click", () => {
   const mode = remoteLinkModeOf(remoteLinkStatus);
   if (remoteLinkStatus?.enabled || mode === "tailscale") {
-    void remoteLinkPress(remoteLinkStatus?.enabled ? "phone_link_disable" : "phone_link_enable", {}, handNow());
+    const turningOff = Boolean(remoteLinkStatus?.enabled);
+    void remoteLinkPress(turningOff ? "phone_link_disable" : "phone_link_enable", {}, handNow(), turningOff);
     return;
   }
   if (mode === "unknown") return;
