@@ -55,6 +55,11 @@ The app reads two fields from an authorized `GET /api/status`:
   certificate and uses them for the next requests. The page gets the status
   without this field.
 
+The page asks for the status once, when it opens. If that request gets no
+answer, the app asks for the status itself after the next list read that the
+PC answers. It asks one at a time, and the page never gets that answer. A
+write refused before then is not sent later: the person presses again.
+
 ## Requirements
 
 - Flutter 3.41.7 with Dart 3.11.5 (`flutter --version`).
