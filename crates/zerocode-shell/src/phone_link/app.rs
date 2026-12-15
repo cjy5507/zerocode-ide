@@ -150,7 +150,7 @@ pub(super) fn boot(local_data_root: &Path) -> bool {
 }
 
 /// The person's off, written down: the book stops asking for the road and
-/// forgets its phones. Nothing to do when no book asks for anything.
+/// forgets its phones, and its seal ends whatever the book says now.
 pub(super) fn disarm() -> Result<(), String> {
     home().map_or(Ok(()), Home::disarm)
 }
@@ -223,22 +223,23 @@ impl Home {
     /// Under the book's write lock, so no write of the closed core lands
     /// after it: the book stops asking for the road and forgets every phone
     /// and grant. The port is kept for the next start. The seal goes first,
-    /// so no copy of the book from before the off matches it; when the seal
-    /// cannot go, the leaf does.
+    /// whatever the book reads as now — one blank, damaged or gone at the
+    /// off may be put back after it — so no copy of the book from before the
+    /// off matches it; when the seal cannot go, the leaf does. A book that
+    /// asks for nothing is left as it is, so a second off changes nothing.
     fn disarm(&self) -> Result<(), String> {
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut book = book::load(&self.path);
-        if !book.enabled && book.devices.is_empty() {
-            return Ok(());
-        }
         let secrets = (self.secrets)();
         let unsealed =
             secrets.delete(SEAL_ACCOUNT).is_ok() || secrets.delete(IDENTITY_ACCOUNT).is_ok();
-        book.enabled = false;
-        book.devices.clear();
-        if book::save(&self.path, &book).is_err() {
-            self.end_trust();
-            return Err(UNSAVED.to_string());
+        let mut book = book::load(&self.path);
+        if book.enabled || !book.devices.is_empty() {
+            book.enabled = false;
+            book.devices.clear();
+            if book::save(&self.path, &book).is_err() {
+                self.end_trust();
+                return Err(UNSAVED.to_string());
+            }
         }
         if unsealed {
             Ok(())
@@ -247,17 +248,20 @@ impl Home {
         }
     }
 
-    /// The book could not be written: it is removed, so the next start finds
-    /// nothing to resume and no phone to trust. When even that fails the
-    /// leaf leaves the credential store, and no later start serves the road
-    /// until the person turns it on again.
+    /// The book could not be written: it is removed and its seal with it, so
+    /// the next start finds nothing to resume and no copy of the book put
+    /// back trusts a phone. When either stays, the leaf leaves the
+    /// credential store, and no later start serves the road until the
+    /// person turns it on again.
     fn end_trust(&self) {
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {
-                let _ = (self.secrets)().delete(IDENTITY_ACCOUNT);
-            }
+        let secrets = (self.secrets)();
+        let unsealed = secrets.delete(SEAL_ACCOUNT).is_ok();
+        let removed = match std::fs::remove_file(&self.path) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !(unsealed && removed) {
+            let _ = secrets.delete(IDENTITY_ACCOUNT);
         }
     }
 }
@@ -884,7 +888,8 @@ mod tests {
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use zerocode_shell_state::credential_store::{
-        MemorySecretStore, SecretOperation, SecretStore, SecretStoreErrorKind,
+        MemorySecretStore, SecretOperation, SecretProtection, SecretResult, SecretStanding,
+        SecretStore, SecretStoreError, SecretStoreErrorKind,
     };
 
     use super::super::server::{PaneView, Request, StatusView, UNCONFIRMED_MS};
@@ -1894,6 +1899,181 @@ mod tests {
             status_of(&opened.serving.core, &pc, KEPT).0,
             401,
             "a phone from before the off was trusted again"
+        );
+    }
+
+    /// The person's off ends the seal whatever the book reads as at that
+    /// moment — blank, empty, damaged or gone — so a copy of the book put
+    /// back after it brings no road back and no phone. A second off finds
+    /// no seal and changes nothing more, and the leaf outlives both.
+    #[tokio::test]
+    async fn an_off_while_the_book_reads_blank_or_missing_still_ends_every_copy() {
+        let blanks: [(&str, Option<&[u8]>); 4] = [
+            ("blank", Some(b"{}".as_slice())),
+            ("empty", Some(b"".as_slice())),
+            ("damaged", Some(br#"{"enabled":tr"#.as_slice())),
+            ("missing", None),
+        ];
+        for (what, blank) in blanks {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Arc::new(MemorySecretStore::default());
+            let pc = Arc::new(Pc::default());
+            start_with_phone(&home_in(dir.path(), &store, true, None), &pc);
+            let home = home_in(dir.path(), &store, false, None);
+            let copy = std::fs::read(&home.path).expect("the sealed book");
+            let leaf = store.secret(IDENTITY_ACCOUNT).expect("the leaf");
+            match blank {
+                Some(bytes) => std::fs::write(&home.path, bytes).expect("a blanked book"),
+                None => std::fs::remove_file(&home.path).expect("a removed book"),
+            }
+
+            assert_eq!(home.disarm(), Ok(()), "an off on a {what} book");
+            assert!(
+                store.secret(SEAL_ACCOUNT).is_none(),
+                "an off on a {what} book left the seal"
+            );
+            assert_eq!(home.disarm(), Ok(()), "a second off on a {what} book");
+            assert_eq!(
+                store.secret(IDENTITY_ACCOUNT),
+                Some(leaf),
+                "an off on a {what} book cost the leaf"
+            );
+
+            std::fs::write(&home.path, &copy).expect("the copy put back");
+            assert_eq!(
+                restart(dir.path(), &store, None).err(),
+                Some(road::CANCELLED),
+                "a copy put back after an off on a {what} book brought the road back"
+            );
+            let window: Arc<dyn Window> = Arc::clone(&pc) as Arc<dyn Window>;
+            let opened = open(&home_in(dir.path(), &store, true, None), window, true)
+                .expect("the person's next start");
+            assert_eq!(
+                status_of(&opened.serving.core, &pc, PHONE_TOKEN).0,
+                401,
+                "a phone from before an off on a {what} book was trusted again"
+            );
+        }
+    }
+
+    /// A credential store that keeps what `0` keeps but cannot delete the
+    /// book's seal.
+    #[derive(Debug)]
+    struct SealStuck(Arc<MemorySecretStore>);
+
+    impl SecretStore for SealStuck {
+        fn protection(&self) -> SecretProtection {
+            self.0.protection()
+        }
+        fn standing(&self, account: &str) -> SecretStanding {
+            self.0.standing(account)
+        }
+        fn read(&self, account: &str) -> SecretResult<Vec<u8>> {
+            self.0.read(account)
+        }
+        fn write(&self, account: &str, secret: &[u8]) -> SecretResult<()> {
+            self.0.write(account, secret)
+        }
+        fn delete(&self, account: &str) -> SecretResult<()> {
+            if account == SEAL_ACCOUNT {
+                return Err(SecretStoreError::new(SecretStoreErrorKind::Unavailable));
+            }
+            self.0.delete(account)
+        }
+    }
+
+    /// An off on a blank book whose seal cannot leave the store takes the
+    /// leaf instead, so a copy put back still trusts nobody; an off that can
+    /// take neither says so rather than answer as if the pairings ended.
+    #[tokio::test]
+    async fn an_off_on_a_blank_book_that_cannot_take_the_seal_takes_the_leaf_or_says_so() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_phone(&home_in(dir.path(), &store, true, None), &pc);
+        let path = dir.path().join(BOOK_FILE);
+        let copy = std::fs::read(&path).expect("the sealed book");
+        std::fs::write(&path, b"{}").expect("a blanked book");
+
+        store.fail(SecretOperation::Delete, SecretStoreErrorKind::Unavailable);
+        assert_eq!(
+            home_in(dir.path(), &store, false, None).disarm(),
+            Err(UNSAVED.to_string()),
+            "an off that took neither the seal nor the leaf answered as if it had"
+        );
+        store.allow(SecretOperation::Delete);
+
+        let stuck: Arc<dyn SecretStore> = Arc::new(SealStuck(Arc::clone(&store)));
+        let home = Home {
+            secrets: Arc::new(move || VerifiedSecretStore::with_store(Arc::clone(&stuck))),
+            ..home_in(dir.path(), &store, false, None)
+        };
+        assert_eq!(home.disarm(), Ok(()));
+        assert!(
+            store.secret(IDENTITY_ACCOUNT).is_none(),
+            "an off whose seal stayed kept the leaf"
+        );
+        std::fs::write(&path, &copy).expect("the copy put back");
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CERTIFICATE),
+            "a copy put back served without its leaf"
+        );
+        let window: Arc<dyn Window> = Arc::clone(&pc) as Arc<dyn Window>;
+        let opened = open(&home_in(dir.path(), &store, true, None), window, true)
+            .expect("the person's next start");
+        assert_eq!(
+            status_of(&opened.serving.core, &pc, PHONE_TOKEN).0,
+            401,
+            "a phone of the old leaf was trusted again"
+        );
+    }
+
+    /// A change in trust whose write fails ends the trust with the book's
+    /// seal, even when the change left the seal as it was: a copy of the
+    /// book put back afterwards brings no road back and no phone, and the
+    /// leaf stays.
+    #[tokio::test]
+    async fn a_change_that_cannot_be_written_leaves_no_seal_for_a_copy_of_the_book() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_phone(&home_in(dir.path(), &store, true, None), &pc);
+        let path = dir.path().join(BOOK_FILE);
+        let copy = std::fs::read(&path).expect("the sealed book");
+        let core = restart(dir.path(), &store, None).expect("an ordinary restart");
+        let staging = path.with_extension("json.tmp");
+        std::fs::create_dir(&staging).expect("a blocking dir");
+        // A grant to send work lives in memory alone: its change seals
+        // nothing new.
+        assert!(core.book.lock().unwrap().set_can_instruct(PHONE, true));
+        let home = home_in(dir.path(), &store, false, None);
+        assert_eq!(home.persist(&core), Err(UNSAVED.to_string()));
+        assert!(!path.exists(), "a book that could not be written stayed");
+        assert!(
+            store.secret(SEAL_ACCOUNT).is_none(),
+            "a change that could not be written left the seal"
+        );
+        assert!(
+            store.secret(IDENTITY_ACCOUNT).is_some(),
+            "a book that was removed took the leaf with it"
+        );
+        drop(core);
+
+        std::fs::remove_dir(&staging).expect("the blocking dir goes");
+        std::fs::write(&path, &copy).expect("the copy put back");
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED),
+            "a copy put back after a failed write brought the road back"
+        );
+        let window: Arc<dyn Window> = Arc::clone(&pc) as Arc<dyn Window>;
+        let opened = open(&home_in(dir.path(), &store, true, None), window, true)
+            .expect("the person's next start");
+        assert_eq!(
+            status_of(&opened.serving.core, &pc, PHONE_TOKEN).0,
+            401,
+            "a phone from before the failed write was trusted again"
         );
     }
 
