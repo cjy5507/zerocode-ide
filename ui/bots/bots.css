@@ -1155,7 +1155,29 @@ body {
 }
 
 .bots-reply-ref {
-  color: var(--ink-label);
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  background: transparent;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.bots-reply-ref:hover {
+  color: var(--signal-you-ink);
+  text-decoration: underline;
+}
+
+.bots-reply-ref:focus-visible,
+.bots-msg[tabindex="-1"]:focus {
+  outline: var(--rule-width) solid var(--signal-you);
+  outline-offset: var(--rule-width);
+}
+
+.bots-reaction {
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--bot-wash);
   font: var(--type-label-12);
 }
 
@@ -2690,7 +2712,8 @@ h3.bots-md-h {
   cursor: default;
 }
 
-.bots-room-members .bot-avatar {
+.bots-room-members .bot-avatar,
+.bots-room-comparison .bot-avatar {
   width: var(--space-5);
   height: var(--space-5);
 }
@@ -2717,6 +2740,106 @@ h3.bots-md-h {
 
 .bots-room-share-note[hidden] {
   display: none;
+}
+
+#room-mode-field[hidden],
+#room-notes[hidden] {
+  display: none;
+}
+
+#room-notes,
+#room-mode-field {
+  flex: none;
+}
+
+#room-notes > summary {
+  color: var(--ink-chalk);
+  font: var(--type-heading-14);
+}
+
+#room-memory[aria-invalid="true"] + #room-memory-size {
+  color: var(--signal-halt-ink);
+}
+
+#saved-room-notes {
+  border-inline-start: var(--rule-width) solid var(--signal-you);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-well);
+}
+
+.bots-room-result details {
+  margin-block: var(--space-2);
+  border-block: var(--rule-width) solid var(--edge-rule);
+}
+
+.bots-room-result summary {
+  width: fit-content;
+  max-inline-size: 100%;
+  padding-block: var(--space-2);
+  cursor: pointer;
+  font: var(--type-label-13);
+  color: var(--ink-figure);
+  overflow-wrap: anywhere;
+}
+
+.bots-room-result summary:focus-visible {
+  outline: var(--rule-width) solid var(--signal-you);
+}
+
+.bots-room-comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--agent-relations-card-width)), 1fr));
+  gap: var(--space-2);
+  padding-block-end: var(--space-3);
+}
+
+.bots-room-comparison section {
+  min-inline-size: 0;
+  padding: var(--space-3);
+  background: var(--surface-deck);
+  border: var(--rule-width) solid var(--edge-rule);
+  border-block-start-color: var(--bot-rule);
+  border-radius: var(--radius-md);
+  overflow-wrap: anywhere;
+}
+
+.bots-room-comparison header,
+.bots-room-comparison strong {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--bot-ink);
+  min-inline-size: 0;
+}
+
+.bots-room-comparison header {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.bots-room-comparison .bots-msg-text,
+.bots-room-comparison .bots-reply-ref {
+  margin-block-start: var(--space-2);
+}
+
+.bots-ide-work {
+  margin: 0;
+  padding: var(--space-3);
+  border-inline-start: var(--radius-xs) solid var(--signal-you);
+  background: var(--surface-deck);
+  overflow-wrap: anywhere;
+}
+
+.bots-ide-work > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.bots-ide-work .bots-field-hint {
+  margin: var(--space-1) 0 0;
 }
 
 /* The recipient stays by the draft; the full cost breakdown lives in room details. */
@@ -3015,6 +3138,12 @@ h3.bots-md-h {
   display: none;
 }
 
+.bots-elapsed {
+  color: var(--ink-mist);
+  font: var(--type-label-12-mono);
+  font-variant-numeric: tabular-nums;
+}
+
 .bots-room-progress {
   display: inline-flex;
   align-items: center;
@@ -3151,6 +3280,23 @@ h3.bots-md-h {
   overflow-wrap: break-word;
   color: var(--ink-mist);
   font: var(--type-label-12);
+}
+
+/* On a wide transcript the name, time and actions can share a row. Keep the
+ * narrow layout in reading order, with diagnostics after the reply. */
+@container (width > 40rem) {
+  .bots-msg-bot.is-first .bots-msg-col:has(> .bots-msg-meta) {
+    flex-flow: row wrap;
+    align-items: center;
+    column-gap: var(--space-2);
+  }
+  .bots-msg-bot.is-first .bots-msg-col:has(> .bots-msg-meta) > .bots-msg-row {
+    order: 1;
+    flex-basis: 100%;
+  }
+  .bots-msg-bot.is-first :is(.bots-msg-meta, .bots-msg-actions) {
+    margin-top: 0;
+  }
 }
 
 .bots-msg-metrics {

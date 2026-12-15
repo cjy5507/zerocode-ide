@@ -310,7 +310,7 @@ fn team_request(
     )
 }
 
-fn test_git(repo: &Path, args: &[&str]) -> String {
+pub(crate) fn test_git(repo: &Path, args: &[&str]) -> String {
     Host::for_workspace(repo)
         .vcs()
         .text(repo, args)
@@ -319,7 +319,7 @@ fn test_git(repo: &Path, args: &[&str]) -> String {
         .to_string()
 }
 
-fn base_refresh_fixture() -> (tempfile::TempDir, String, String) {
+pub(crate) fn base_refresh_fixture() -> (tempfile::TempDir, String, String) {
     let temp = tempfile::tempdir().expect("a base-refresh repository");
     let repo = temp.path();
     test_git(repo, &["init", "-b", "main"]);
@@ -38568,12 +38568,15 @@ mod bot_turns {
         crate::cmd::bots::compile_prompt_for_turn(
             config_root,
             channel_id,
-            bots,
             bot_id,
-            input_text,
-            force_reanchor,
-            exclude_seq,
-            false,
+            &crate::cmd::bots::TurnPromptSpec {
+                bots,
+                input_text,
+                force_reanchor,
+                exclude_seq,
+                is_discussion: false,
+                sources: Default::default(),
+            },
         )
     }
 
@@ -39657,19 +39660,18 @@ mod bot_turns {
     }
 
     #[test]
-    fn room_replies_keep_each_answer_even_when_the_words_would_pass_in_a_debate() {
+    fn room_replies_survive_a_failed_chair_and_preserve_common_input_and_literal_answers() {
         use crate::bots_runtime::BotsRuntime;
         use crate::bots_store::create_room;
         use crate::cmd::bots::{
-            ConcurrencyGate, MemberSlotWaitError, ParallelWaveContext, ParallelWaveHost,
-            TurnResult, room_discussion_for, run_parallel_discussion_wave_turn_with,
+            ExpectedRoom, ParallelWaveContext, ParallelWaveHost, TurnError, TurnResult,
+            TurnSources, acquire_discussion_slot_with_wait, room_discussion_for,
+            run_parallel_discussion_wave_turn_with, run_room_members,
         };
-        use std::sync::{
-            Mutex,
-            atomic::{AtomicBool, AtomicUsize},
-        };
+        use std::sync::Mutex;
         use zerocode_core::bots::{
-            DiscussionPhase, MAX_ROOM_MEMBERS, TurnHand, relay::room_reply_input,
+            DiscussionPhase, MAX_ROOM_MEMBERS, MemberState, RoomMode, RoomResult, TurnHand,
+            relay::room_reply_input,
         };
 
         let root = tempfile::tempdir().unwrap();
@@ -39679,19 +39681,40 @@ mod bot_turns {
             .collect();
         for id in &ids {
             registry
-                .add_bot(bot(id, BotProvider::Codex, None, None))
+                .add_bot(bot(id, BotProvider::Codex, Some(id), None))
                 .unwrap();
         }
         let room = create_room(root.path(), TurnHand::Person, "Review", "", &ids, &ids, 0).unwrap();
         let mut turn = room_discussion_for(root.path(), &registry, &room.id, "Any blockers?", None);
+        let mut expected = ExpectedRoom {
+            mode: Some(RoomMode::Review),
+            members: ids.clone(),
+        };
+        assert_eq!(
+            turn.check_audience(&expected).unwrap_err(),
+            "room_recipients_changed"
+        );
+        expected.mode = Some(RoomMode::Auto);
+        turn.check_audience(&expected).unwrap();
+        expected.members.reverse();
+        assert!(turn.check_audience(&expected).is_err());
+        assert!(turn.request_replies(&expected.members).is_err());
+        let direct = ExpectedRoom {
+            mode: None,
+            members: vec![ids[0].clone()],
+        };
+        assert!(turn.check_audience(&direct).is_err());
+        let tagged = format!("@{} review", ids[0]);
+        let single = room_discussion_for(root.path(), &registry, &room.id, &tagged, None);
+        single.check_audience(&direct).unwrap();
+        assert!(single.check_audience(&expected).is_err());
         turn.request_replies(&ids).unwrap();
         let run = turn.discussion.unwrap();
-        let (chair, peers) = run.members.split_first().unwrap();
+        let chair = &run.members[0];
         let runtime = BotsRuntime::default();
         let admission = runtime
-            .begin_human_turn(TurnHand::Person, &room.id, registry.get(chair).unwrap(), 0)
+            .begin_group_turn(TurnHand::Person, &room.id, chair)
             .unwrap();
-        runtime.finish_turn(chair, BotMood::Responded);
         let cancel = runtime
             .begin_discussion_if_generation(&room.id, admission.generation)
             .unwrap();
@@ -39699,7 +39722,9 @@ mod bot_turns {
             &room.id,
             admission.generation,
             0,
-            run.members.len()
+            run.members.len(),
+            run.mode,
+            false,
         ));
         let host = ParallelWaveHost {
             config_root: root.path(),
@@ -39710,56 +39735,111 @@ mod bot_turns {
                 runtime.finish_turn(id, mood);
             },
         };
+        let shared = TurnSources {
+            attachments: Some("shared attachment"),
+            room_note: Some("shared decision"),
+            history: Some(&[]),
+            ..Default::default()
+        };
+        let outcomes = Mutex::new(RoomResult::new(run.mode, &run.members));
         let ctx = ParallelWaveContext {
             registry: &registry,
             channel_id: &room.id,
             relay_generation: admission.generation,
             trigger_seq: 1,
             phase: DiscussionPhase::Replies,
-            total: run.members.len(),
-            persist_pass_skip: true,
-            gate: &ConcurrencyGate::new(crate::bots_runtime::worker_process_budget()),
-            active: &Mutex::new(peers.to_vec()),
-            completed: &AtomicUsize::new(1),
+            sources: shared,
+            outcomes: &outcomes,
+            reply_targets: &[],
             last_msg: &Mutex::new(None),
-            any_cancelled: &AtomicBool::new(false),
             disc_cancel: &cancel,
             spoken_sink: None,
         };
-        for id in peers {
+        run_room_members(&run.members, &cancel, |id| {
             run_parallel_discussion_wave_turn_with(
                 &host,
                 &ctx,
                 id,
-                |_, prompt, _| {
+                |bot, prompt, _| {
                     assert_eq!(prompt.exclude_seq, Some(ctx.trigger_seq));
+                    assert_eq!(prompt.sources.attachments, shared.attachments);
+                    assert_eq!(prompt.sources.room_note, shared.room_note);
+                    assert_eq!(
+                        prompt.history(root.path(), &room.id, None).unwrap(),
+                        (String::new(), ctx.trigger_seq)
+                    );
                     assert!(prompt.input_text.ends_with(turn.person.text));
+                    if &bot.id == chair {
+                        return Err(TurnError::account("private diagnostic".into()));
+                    }
                     Ok(TurnResult {
                         text: "없음".into(),
-                        metrics: Default::default(),
+                        ..Default::default()
                     })
                 },
                 |_| room_reply_input(turn.person.text),
-                |rt, channel, bot, _| {
-                    rt.begin_discussion_member_turn(channel, bot, 0)
-                        .map_err(|err| MemberSlotWaitError::Busy(err.into_message()))
-                },
+                acquire_discussion_slot_with_wait,
             );
-        }
-        let page = read_channel_page(root.path(), &room.id, None, ctx.total).unwrap();
-        let authors: Vec<_> = page
-            .messages
-            .iter()
-            .map(|msg| msg.sender_id.clone())
-            .collect();
-        assert_eq!(authors, peers);
-        assert!(
-            page.messages
+        });
+        assert!(!cancel.is_cancelled());
+        let result = outcomes.into_inner().unwrap();
+        assert!(result.active().is_empty());
+        assert_eq!(result.answered(), run.members.len() - 1);
+        let page = read_channel_page(root.path(), &room.id, None, run.members.len() + 1).unwrap();
+        assert_eq!(page.messages.len(), run.members.len());
+        for (member, id) in result.members.iter().zip(ids) {
+            assert_eq!(member.bot_id, id);
+            let msg = page
+                .messages
                 .iter()
-                .all(|msg| msg.kind == ChannelMessageKind::Bot
-                    && msg.text == "없음"
-                    && msg.reply_to_seq == Some(ctx.trigger_seq))
-        );
+                .find(|m| Some(m.seq) == member.seq)
+                .unwrap();
+            assert_eq!(msg.sender_id, id);
+            assert_eq!(msg.reply_to_seq, Some(1));
+            if &id == chair {
+                assert_eq!(member.state, MemberState::Failed);
+                assert_eq!(msg.kind, ChannelMessageKind::TurnFailed);
+                assert!(!msg.text.contains("private diagnostic"));
+            } else {
+                assert_eq!(member.state, MemberState::Answered);
+                assert_eq!(msg.kind, ChannelMessageKind::Bot);
+                assert_eq!(msg.text, "없음");
+            }
+        }
+    }
+
+    #[test]
+    fn room_files_only_cross_workspaces_when_picked_by_the_person() {
+        use crate::cmd::bots::{TurnSources, resolve_composer_attachments_inner};
+        use zerocode_core::bots::ComposerAttachmentInput;
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("scope.txt"), "material").unwrap();
+        let file = ComposerAttachmentInput {
+            path: "scope.txt".into(),
+            line_start: None,
+            line_end: None,
+        };
+        for picked in [false, true] {
+            let mut scoped = Vec::new();
+            let (text, _, _) = resolve_composer_attachments_inner(
+                root.path(),
+                "ch-main",
+                std::slice::from_ref(&file),
+                Some(root.path()),
+                |_, _| picked,
+                &mut scoped,
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+            let sources = TurnSources {
+                attachments: Some(&text),
+                workspace_only: &scoped,
+                ..Default::default()
+            };
+            assert!(sources.allowed_in(root.path()));
+            assert_eq!(sources.allowed_in(other.path()), picked);
+        }
     }
 
     #[test]
@@ -39768,7 +39848,8 @@ mod bot_turns {
         use crate::bots_store::{
             append_channel_message, create_room, ensure_bot_docs, save_registry,
         };
-        use crate::cmd::bots::{RoomMode, compile_prompt_for_turn, room_discussion_for};
+        use crate::cmd::bots::{compile_prompt_for_turn, room_discussion_for};
+        use zerocode_core::bots::RoomMode;
         use zerocode_core::bots::{
             BotRegistry, ChannelMessage, DiscussionRole, TurnHand, discussion_input,
         };
@@ -39834,14 +39915,13 @@ mod bot_turns {
         assert_eq!(all.discussion.unwrap().mode, RoomMode::Everyone);
 
         // An explicit discussion retains its own protocol, even for a casual greeting.
-        let mut discussed = room_discussion_for(
+        let discussed = room_discussion_for(
             root,
             &registry,
             &room.id,
             "Should we split the crate?",
             Some(true),
         );
-        assert!(discussed.request_replies(&triage_run.members).is_err());
         let run = discussed.discussion.expect("discussion opens");
         assert_eq!(run.mode, RoomMode::Discuss);
         assert_eq!(run.members, ["bot-1", "bot-2"]);
@@ -39906,12 +39986,15 @@ mod bot_turns {
         let (prompt, _, _) = compile_prompt_for_turn(
             root,
             &room.id,
-            &registry.bots,
             "bot-2",
-            &hop_user,
-            false,
-            Some(hops[0].reply_to_seq),
-            true,
+            &crate::cmd::bots::TurnPromptSpec {
+                bots: &registry.bots,
+                input_text: &hop_user,
+                force_reanchor: false,
+                exclude_seq: Some(hops[0].reply_to_seq),
+                is_discussion: true,
+                sources: Default::default(),
+            },
         )
         .expect("compile discussion hop prompt");
 
@@ -39949,6 +40032,7 @@ mod bot_turns {
             msg(2, ChannelMessageKind::DiscussionConclusion),
             msg(3, ChannelMessageKind::DiscussionSkip),
             msg(4, ChannelMessageKind::DiscussionSkip),
+            msg(5, ChannelMessageKind::IdeWork),
         ];
         assert_eq!(
             last_discussion_conclusion(&trailing_skips).map(|m| m.seq),
@@ -43787,7 +43871,7 @@ mod bots_providers {
 
     #[test]
     fn composer_attachments_reject_secrets_and_unpicked_outside_paths_and_mask_tokens() {
-        use crate::cmd::bots::resolve_composer_attachments_with_images;
+        use crate::tests::resolve_composer_attachments_with_images;
         use zerocode_core::bots::ComposerAttachmentInput;
 
         let cfg = tempfile::tempdir().expect("cfg");
@@ -44037,7 +44121,7 @@ mod bots_providers {
             &MemberSlotWaitError::SlotTimedOut
         ));
         assert!(!discussion_slot_wait_aborts_round(
-            &MemberSlotWaitError::Busy("resource lock table full".to_string())
+            &MemberSlotWaitError::Busy
         ));
         assert!(discussion_slot_wait_aborts_round(
             &MemberSlotWaitError::Cancelled
@@ -44157,13 +44241,13 @@ mod bots_providers {
     fn parallel_discussion_wave_turn_handles_slot_timeout_runs_conclusion_and_stays_within_max_turns()
      {
         use std::sync::Mutex;
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::atomic::AtomicUsize;
 
         use crate::bots_runtime::BotsRuntime;
         use crate::bots_store::{append_channel_message, create_room, read_channel_page};
         use crate::cmd::bots::{
-            BotDeltaEvent, ConcurrencyGate, MemberSlotWaitError, ParallelWaveContext,
-            ParallelWaveHost, TurnResult, run_parallel_discussion_wave_turn_with,
+            BotDeltaEvent, MemberSlotWaitError, ParallelWaveContext, ParallelWaveHost, TurnResult,
+            run_parallel_discussion_wave_turn_with,
         };
         use zerocode_core::bots::{
             BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec,
@@ -44261,9 +44345,10 @@ mod bots_providers {
             admission.generation,
             1_100,
             members.len(),
+            zerocode_core::bots::RoomMode::Discuss,
+            true,
         ));
 
-        let gate = ConcurrencyGate::new(2);
         let events: Mutex<Vec<BotDeltaEvent>> = Mutex::new(Vec::new());
         let emit_delta = |delta: BotDeltaEvent, _force: bool| {
             events
@@ -44283,11 +44368,8 @@ mod bots_providers {
         };
 
         let executed_turns = AtomicUsize::new(1); // Chair opening turn already executed.
-        let active_w1 = Mutex::new(vec!["bot-b".to_string(), "bot-c".to_string()]);
-        let completed_w1 = AtomicUsize::new(1);
         let wave1_spoken = Mutex::new(vec![(chair.id.clone(), chair_msg.text.clone())]);
         let last_msg = Mutex::new(Some(chair_msg));
-        let any_cancelled = AtomicBool::new(false);
 
         let wave1_ctx = ParallelWaveContext {
             registry: &registry,
@@ -44295,13 +44377,13 @@ mod bots_providers {
             relay_generation: admission.generation,
             trigger_seq: human_msg.seq,
             phase: DiscussionPhase::Opening,
-            total: members.len(),
-            persist_pass_skip: true,
-            gate: &gate,
-            active: &active_w1,
-            completed: &completed_w1,
+            sources: Default::default(),
+            outcomes: &Mutex::new(zerocode_core::bots::RoomResult::new(
+                zerocode_core::bots::RoomMode::Discuss,
+                &members,
+            )),
+            reply_targets: &[],
             last_msg: &last_msg,
-            any_cancelled: &any_cancelled,
             disc_cancel: &disc_cancel,
             spoken_sink: Some(&wave1_spoken),
         };
@@ -44325,14 +44407,14 @@ mod bots_providers {
                     } else {
                         runtime
                             .begin_discussion_member_turn(ch, bot, 1_200)
-                            .map_err(|err| MemberSlotWaitError::Busy(err.into_message()))
+                            .map_err(|_| MemberSlotWaitError::Busy)
                     }
                 },
             );
         }
 
         assert!(
-            !any_cancelled.load(std::sync::atomic::Ordering::Acquire),
+            !disc_cancel.is_cancelled(),
             "SlotTimedOut must not mark the discussion cancelled after Wave 1"
         );
         let w1_ordered = wave1_spoken
@@ -44342,21 +44424,19 @@ mod bots_providers {
             select_rebuttal_speakers(&members, &registry.bots, &w1_ordered, MAX_REBUTTAL_SPEAKERS);
         assert_eq!(selected, vec!["bot-c".to_string()]);
 
-        let active_w2 = Mutex::new(selected.clone());
-        let completed_w2 = AtomicUsize::new(0);
         let wave2_ctx = ParallelWaveContext {
             registry: &registry,
             channel_id: &info.id,
             relay_generation: admission.generation,
             trigger_seq: human_msg.seq,
             phase: DiscussionPhase::Rebuttal,
-            total: selected.len(),
-            persist_pass_skip: false,
-            gate: &gate,
-            active: &active_w2,
-            completed: &completed_w2,
+            sources: Default::default(),
+            outcomes: &Mutex::new(zerocode_core::bots::RoomResult::new(
+                zerocode_core::bots::RoomMode::Discuss,
+                &selected,
+            )),
+            reply_targets: &[],
             last_msg: &last_msg,
-            any_cancelled: &any_cancelled,
             disc_cancel: &disc_cancel,
             spoken_sink: None,
         };
@@ -44368,48 +44448,68 @@ mod bots_providers {
                 |_bot, _spec, _deadline_ms| {
                     executed_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     Ok(TurnResult {
-                        text: "Wave 2 rebuttal from Reviewer".to_string(),
-                        metrics: BotTurnMetrics::default(),
+                        text: "PASS".into(),
+                        metrics: BotTurnMetrics {
+                            output_tokens: Some(1),
+                            ..BotTurnMetrics::default()
+                        },
                     })
                 },
-                |_| rebuttal_input(Some("Design"), &human_msg.text, &w1_ordered),
+                |_| {
+                    rebuttal_input(
+                        Some("Design"),
+                        &human_msg.text,
+                        [(101, chair.name.as_str(), "Initial chair framing")],
+                    )
+                    .0
+                },
                 |runtime, ch, bot, _cancel| {
                     runtime
                         .begin_discussion_member_turn(ch, bot, 1_300)
-                        .map_err(|err| MemberSlotWaitError::Busy(err.into_message()))
+                        .map_err(|_| MemberSlotWaitError::Busy)
                 },
             );
         }
 
         assert!(
-            !any_cancelled.load(std::sync::atomic::Ordering::Acquire),
-            "SlotTimedOut must not mark the discussion cancelled after Wave 2"
-        );
-        assert!(
             !disc_cancel.is_cancelled(),
             "SlotTimedOut must not cancel the room discussion token"
         );
 
-        // Wave 3: Chair Conclusion still reserves and persists after bot-b's SlotTimedOut.
-        assert!(
-            rt.reserve_parallel_discussion_turn(&info.id, admission.generation, &chair.id, 1_400)
-                .is_some(),
-            "Chair Conclusion must still run after 1 member SlotTimedOut"
-        );
-        executed_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        rt.finish_reserved_peer_reply(&info.id, &chair.id);
-        let conclusion_msg = ChannelMessage {
-            seq: 200,
-            channel_id: info.id.clone(),
-            sender_id: chair.id.clone(),
-            kind: ChannelMessageKind::DiscussionConclusion,
-            text: "CONCLUSION: Ship the unified discussion path.".to_string(),
-            reply_to_seq: Some(human_msg.seq),
-            created_at_ms: 1_450,
-            metrics: None,
-            attachments: None,
+        // A timed-out slot does not prevent the real conclusion path from saving its reply.
+        let conclusion = ParallelWaveContext {
+            phase: DiscussionPhase::Synthesizing,
+            outcomes: &Mutex::new(zerocode_core::bots::RoomResult::new(
+                zerocode_core::bots::RoomMode::Discuss,
+                std::slice::from_ref(&chair.id),
+            )),
+            ..wave2_ctx
         };
-        append_channel_message(config_dir.path(), &conclusion_msg).expect("conclusion saved");
+        run_parallel_discussion_wave_turn_with(
+            &host,
+            &conclusion,
+            &chair.id,
+            |_, _, _| {
+                executed_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(TurnResult {
+                    text: "CONCLUSION: Ship the unified discussion path.".into(),
+                    ..Default::default()
+                })
+            },
+            |_| human_msg.text.clone(),
+            crate::cmd::bots::acquire_discussion_slot_with_wait,
+        );
+        assert_eq!(conclusion.outcomes.lock().unwrap().answered(), 1);
+        let result = wave2_ctx.outcomes.lock().unwrap();
+        assert_eq!(result.answered(), 0);
+        assert_eq!(
+            result.members[0].state,
+            zerocode_core::bots::MemberState::Passed
+        );
+        let usage =
+            crate::bots_usage::compute_channel_usage_rollup(config_dir.path(), &rt, &info.id)
+                .unwrap();
+        assert_eq!(usage.total_output_tokens, 1, "a pass still incurred usage");
 
         let total_executed = executed_turns.load(std::sync::atomic::Ordering::Acquire);
         assert_eq!(total_executed, 4);
@@ -44424,7 +44524,7 @@ mod bots_providers {
             page.messages.iter().any(|m| {
                 m.sender_id == "bot-b"
                     && m.kind == ChannelMessageKind::TurnFailed
-                    && m.text.contains("busy on another turn")
+                    && m.text == zerocode_core::bots::TurnFailure::MemberBusy.word()
             }),
             "bot-b SlotTimedOut must emit a skip TurnFailed row"
         );
@@ -45752,8 +45852,8 @@ mod scm_git_blame_tests {
     #[test]
     fn resolve_composer_attachments_with_images_recognizes_staged_channel_images() {
         use crate::bots_attachments::stage_image_bytes;
-        use crate::cmd::bots::resolve_composer_attachments_with_images;
         use crate::computer_use::screenshot_png::RgbaImage;
+        use crate::tests::resolve_composer_attachments_with_images;
         use zerocode_core::bots::ComposerAttachmentInput;
 
         let cfg = tempfile::tempdir().expect("config");
@@ -45791,11 +45891,9 @@ mod scm_git_blame_tests {
     fn retry_rehydrates_attachments_from_human_ancestor_masks_secrets_and_allows_edits_outside_range()
      {
         use crate::bots_attachments::{channel_attachments_dir, stage_image_bytes};
-        use crate::cmd::bots::{
-            rehydrate_retry_attachments, resolve_composer_attachments_with_images,
-            resolve_retry_prompt,
-        };
+        use crate::cmd::bots::{rehydrate_retry_attachments, resolve_retry_prompt};
         use crate::computer_use::screenshot_png::RgbaImage;
+        use crate::tests::resolve_composer_attachments_with_images;
         use zerocode_core::bots::{ChannelMessage, ChannelMessageKind, ComposerAttachmentInput};
 
         let cfg = tempfile::tempdir().expect("cfg");
@@ -45995,9 +46093,9 @@ mod scm_git_blame_tests {
     #[test]
     fn edited_question_checks_the_original_range_even_beside_a_new_selection() {
         use crate::cmd::bots::{
-            ATTACHMENT_RETRY_RESELECT_ERROR, RetryAttachmentGuard,
-            resolve_composer_attachments_with_images, resolve_send_attachments,
+            ATTACHMENT_RETRY_RESELECT_ERROR, RetryAttachmentGuard, resolve_send_attachments,
         };
+        use crate::tests::resolve_composer_attachments_with_images;
         use zerocode_core::bots::ComposerAttachmentInput;
 
         let cfg = tempfile::tempdir().unwrap();
@@ -46042,11 +46140,9 @@ mod scm_git_blame_tests {
         use crate::bots_attachments::{
             MAX_COMPOSER_ATTACHMENTS, channel_attachments_dir, stage_image_bytes,
         };
-        use crate::cmd::bots::{
-            ATTACHMENT_RETRY_RESELECT_ERROR, rehydrate_retry_attachments,
-            resolve_composer_attachments_with_images,
-        };
+        use crate::cmd::bots::{ATTACHMENT_RETRY_RESELECT_ERROR, rehydrate_retry_attachments};
         use crate::computer_use::screenshot_png::RgbaImage;
+        use crate::tests::resolve_composer_attachments_with_images;
         use zerocode_core::bots::{
             BotMessageAttachmentMeta, ChannelMessage, ChannelMessageKind, ComposerAttachmentInput,
         };
@@ -46274,11 +46370,9 @@ mod scm_git_blame_tests {
         use std::collections::HashSet;
 
         use crate::bots_attachments::{channel_attachments_dir, stage_image_bytes};
-        use crate::cmd::bots::{
-            ATTACHMENT_RETRY_RESELECT_ERROR, rehydrate_retry_attachments,
-            resolve_composer_attachments_with_images,
-        };
+        use crate::cmd::bots::{ATTACHMENT_RETRY_RESELECT_ERROR, rehydrate_retry_attachments};
         use crate::computer_use::screenshot_png::RgbaImage;
+        use crate::tests::resolve_composer_attachments_with_images;
         use zerocode_core::bots::{ChannelMessage, ChannelMessageKind, ComposerAttachmentInput};
 
         let solid_png = |width: u32, height: u32, fill: u8| -> Vec<u8> {
@@ -46704,4 +46798,29 @@ mod multi_repo_tests {
         assert_eq!(report.visited_dirs, 0);
         assert_eq!(report.dirty_repos, 0);
     }
+}
+
+fn resolve_composer_attachments_with_images(
+    config_root: &Path,
+    channel_id: &str,
+    inputs: &[zerocode_core::bots::ComposerAttachmentInput],
+    workspace_root: Option<&Path>,
+    is_picked: impl Fn(&Path) -> bool,
+) -> Result<
+    (
+        String,
+        Vec<zerocode_core::bots::BotMessageAttachmentMeta>,
+        Vec<PathBuf>,
+    ),
+    String,
+> {
+    crate::cmd::bots::resolve_composer_attachments_inner(
+        config_root,
+        channel_id,
+        inputs,
+        workspace_root,
+        |_, path| is_picked(path),
+        &mut Vec::new(),
+        |canonical, _raw_bytes| Ok(canonical.to_path_buf()),
+    )
 }

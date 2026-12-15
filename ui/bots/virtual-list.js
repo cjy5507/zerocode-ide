@@ -6,6 +6,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
   spacer,
   itemsHost,
   renderRow,
+  releaseRow,
   getRowKey = (msg) => String(msg.seq),
   onReachTop,
   onFollowChange,
@@ -26,6 +27,12 @@ window.createBotsVirtualList = function createBotsVirtualList({
   let topLoading = false;
   let renderedNodes = new Map();
   let lastVisibleKey = "";
+
+  function release(node) {
+    ro?.unobserve(node);
+    releaseRow?.(node);
+    node.remove();
+  }
 
   const ro =
     typeof ResizeObserver === "function"
@@ -109,10 +116,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
     if (items.length === 0) {
       lastVisibleKey = "";
       itemsHost.style.transform = "translateY(0px)";
-      for (const node of renderedNodes.values()) {
-        if (ro) ro.unobserve(node);
-        node.remove();
-      }
+      for (const node of renderedNodes.values()) release(node);
       renderedNodes.clear();
       return;
     }
@@ -156,8 +160,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
       lastVisibleKey = visibleKey;
       for (const [seq, node] of renderedNodes.entries()) {
         if (!activeSeqs.has(seq)) {
-          if (ro) ro.unobserve(node);
-          node.remove();
+          release(node);
           renderedNodes.delete(seq);
         }
       }
@@ -224,10 +227,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
   function clearCache() {
     heights.clear();
     lastVisibleKey = "";
-    for (const node of renderedNodes.values()) {
-      if (ro) ro.unobserve(node);
-      node.remove();
-    }
+    for (const node of renderedNodes.values()) release(node);
     renderedNodes.clear();
   }
 
@@ -259,6 +259,18 @@ window.createBotsVirtualList = function createBotsVirtualList({
       setFollowing(true);
       scrollToEnd();
       renderNow();
+    },
+    focusItem(index) {
+      const item = items[index];
+      if (!item) return;
+      scrollTo(offsets[index]);
+      setFollowing(viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= endSlack);
+      renderNow();
+      const row = renderedNodes.get(item.seq);
+      if (row) {
+        row.tabIndex = -1;
+        row.focus({ preventScroll: true });
+      }
     },
     /* Follows the end while the reader is at it; a reader who scrolled up is left where they are. */
     followEnd() {

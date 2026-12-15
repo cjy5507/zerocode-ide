@@ -311,6 +311,7 @@ pub(crate) async fn create_worktree(
     // commit yet. Absent or false, such a repository is refused with one
     // sentence instead of git's `invalid reference: HEAD`.
     first_commit: Option<bool>,
+    bot_draft_id: Option<String>,
 ) -> Result<WorktreeEntry, String> {
     let orchestrator = match &project {
         Some(path) => known_project_orchestrator(state.config_root(), path)?,
@@ -477,12 +478,31 @@ pub(crate) async fn create_worktree(
                 run_setup,
             )?;
             let worktree_path = worktree.path.clone();
+            // The room can ask for evidence as soon as the card arrives, before
+            // the editor's next catalog refresh. Use only the checkout Git created.
+            if bot_draft_id.is_some() {
+                app.state::<AppState>().catalog_owners().insert(
+                    worktree_path.to_string_lossy().into_owned(),
+                    (orchestrator.clone(), worktree.clone()),
+                );
+            }
             let mut entry = WorktreeEntry::new(worktree, &active_root);
             entry.local_base_ref_refresh = local_base_ref_refresh;
             // The row the dialog gets back says what it was cut from at once,
             // rather than after the next catalogue walk reads it back.
             if !reuse {
                 entry.base = recorded.map(str::to_string);
+            }
+            if let Some(token) = bot_draft_id
+                && crate::bots_bridge::link_created_worktree(
+                    &app,
+                    &app.state::<AppState>(),
+                    &token,
+                    &worktree_path,
+                )
+                .is_err()
+            {
+                let _ = app.emit_to(MAIN_WINDOW_LABEL, "bots:link-failed", ());
             }
             Ok::<_, String>((entry, setup, repo_root, worktree_path))
         })

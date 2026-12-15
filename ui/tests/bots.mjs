@@ -3300,6 +3300,201 @@ async function checkDiscussion(page, baseUrl) {
     await frames();
   };
 
+  await stageB2Case(page, baseUrl, "room defaults are per room, human-edited and overridden by mentions", async () => {
+    const editor = page.locator("#room-modal");
+    const choices = page.locator("#room-mode");
+    const memory = page.locator("#room-memory");
+    const open = async () => {
+      await page.click("#btn-room-settings");
+      await editor.waitFor();
+    };
+    await open();
+    const modes = await page.evaluate(() => window.__TEST_STATE__.bootstrap.room_modes.map(({ id }) => id));
+    expect(await choices.inputValue() === "auto" && await choices.locator("option").count() === modes.length,
+      "an existing room defaults to auto and offers the server's mode catalog");
+    for (const mode of modes) {
+      await choices.selectOption(mode);
+      expect(Boolean((await page.innerText("#room-mode-help")).trim()), `the room explains ${mode}`);
+    }
+    await choices.selectOption("review");
+    await page.click("#room-notes summary");
+    await memory.fill("출시 순서와 아직 합의하지 못한 조건을 구분해서 기록한다.");
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "room-settings.png"), animations: "disabled" });
+    await page.click("#btn-room-modal-save");
+    await editor.waitFor({ state: "hidden" });
+    const sent = await page.evaluate(() => window.__TEST_STATE__.metaCalls.at(-1));
+    expect(sent.hand === "person" && sent.preferences?.value.mode === "review"
+      && sent.preferences.expected.mode === "auto" && sent.member_bot_ids === null,
+      "saving the mode must not turn inherited membership into an explicit list");
+    expect((await cost.innerText()).includes("독립 평가"), "the composer shows the selected mode");
+    expect(!await page.locator("#room-members .is-chair").count(), "independent reviews have no moderator");
+    await page.locator("#room-members .bots-room-chip").last().click();
+    expect((await composer.inputValue()).includes("@문서봇"), "a member in an independent room inserts a direct mention");
+    await enter(composer, "@문서봇 확인해줘");
+    expect((await cost.innerText()).includes("1턴"), "a direct tag overrides even independent review");
+    await composer.press("Escape");
+    await open();
+    expect(await choices.inputValue() === "review" && await memory.inputValue() === sent.preferences.value.memory,
+      "the selected mode and edited note come back together");
+    await page.click("#btn-room-modal-cancel");
+    await page.locator(".bots-room-memory-draft").first().click();
+    expect((await memory.inputValue()).includes("2주") && (await memory.inputValue()).startsWith(sent.preferences.value.memory),
+      "reviewing a conclusion includes its dissent and keeps the existing room notes");
+    expect(await page.evaluate(() => window.__TEST_STATE__.metaCalls.length) === 1,
+      "a proposed note is never saved without a second person action");
+    const current = { mode: "everyone", memory: "다른 창에서 정한 조건" };
+    await page.evaluate((saved) => { window.__TEST_STATE__.staleRoom = saved; }, current);
+    await page.click("#btn-room-modal-save");
+    await page.locator("#room-modal-hint").waitFor();
+    expect((await memory.inputValue()).includes("2주") && (await page.innerText("#room-modal-hint")).includes("다른 곳"),
+      "conflict leaves the new draft in the editor");
+    expect((await editor.locator("#saved-room-notes").innerText()).includes(current.memory)
+      && await choices.inputValue() === current.mode, "compare the saved note and retain changes to fields the person left alone");
+    await page.evaluate(() => { window.__TEST_STATE__.staleRoom = null; });
+    await memory.fill([current.memory, await memory.inputValue()].join("\n"));
+    await page.click("#btn-room-modal-save");
+    await editor.waitFor({ state: "hidden" });
+    const resolved = await page.evaluate(() => window.__TEST_STATE__.metaCalls.at(-1).preferences);
+    expect(resolved.expected.memory === current.memory && resolved.value.memory.includes("2주")
+      && resolved.value.memory.includes(current.memory), "the second save checks the reviewed version");
+    await enter(composer, "차례대로 한 가지씩 알려 주세요.");
+    await composer.press("Enter");
+    await page.waitForFunction(() => window.__TEST_STATE__.lastSendArgs);
+    const audience = await page.evaluate(() => window.__TEST_STATE__.lastSendArgs.expected_room);
+    const displayed = await chips.evaluateAll((items) => items.map((item) => item.dataset.botId));
+    expect(audience.mode === current.mode && JSON.stringify(audience.members) === JSON.stringify(displayed),
+      "pressing Enter binds both mode and roster to what the person saw");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "independent review keeps answers, failures and passes distinct", async () => {
+    const roster = await chips.evaluateAll((nodes) => nodes.map((node) => node.dataset.botId));
+    await page.evaluate((ids) => {
+      const channel_id = "ch-main";
+      const msg = (seq, kind, sender_id, text, fields = {}) => ({
+        seq, channel_id, sender_id, text, kind, created_at_ms: Date.now(), reply_to_seq: 10, ...fields,
+      });
+      const members = ids.map((bot_id, index) => ({
+        bot_id, state: ["failed", "answered", "passed"][index], seq: index + 11,
+      }));
+      window.__BOTS_DEBUG__.setBulkMessages([
+        msg(10, "human", "person", "각자 독립적으로 검토해 주세요.", {reply_to_seq:null}),
+        msg(11, "turn_failed", ids[0], "image_unsupported"),
+        msg(12, "bot", ids[1], "작은 화면에서는 주요 버튼을 고정하는 편이 좋습니다."),
+        msg(13, "discussion_skip", ids[2], ""),
+        msg(14, "room_result", ids[0], "hidden internal payload", {room_result:{ mode:"review", members }}),
+      ]);
+    }, roster);
+    const result = page.locator(".bots-room-result");
+    const header = await result.locator("summary").innerText();
+    expect(header.includes("1/3") && header.includes("실패 1") && header.includes("발언 넘김 1"),
+      `the denominator is the original roster and only actual answers count: ${header}`);
+    expect(await result.locator("section").count() === roster.length && (await result.innerText()).includes("작은 화면")
+      && !(await result.innerText()).includes("internal payload"), "compare only saved answers under their own names");
+    expect((await page.locator('[data-seq="11"]').innerText()).includes("이미지"), "image support is reported independently of account failures");
+    expect((await result.locator("section").first().innerText()).includes("이미지"), "the comparison includes the safe retry reason");
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "room-report.png"), animations: "disabled" });
+    await result.locator("section").nth(1).getByRole("button").press("Enter");
+    expect(await page.evaluate(() => document.activeElement?.dataset.seq === "12"),
+      "a comparison links back to the original saved answer");
+    await page.setViewportSize({ width: 360, height: 640 });
+    try {
+      expect(await result.evaluate((node) => node.scrollWidth <= node.clientWidth), "the comparison fits a narrow room");
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "a reaction focuses a specific view without sending anything", async () => {
+    await page.evaluate(() => {
+      const message = (seq, kind, sender_id, text, reply_to_seq) => ({
+        seq, kind, sender_id, text, reply_to_seq, channel_id: "ch-main", created_at_ms: Date.now(),
+      });
+      window.__BOTS_DEBUG__.setBulkMessages([
+        message(1, "human", "person", "어떤 순서로 출시하면 좋을까?", null),
+        message(2, "bot", "bot-research", "새 기능은 모든 계정에 동시에 공개하자.", 1),
+        message(3, "objection", "bot-reviewer", "먼저 작은 그룹에 공개하고 오류율을 확인하자.", 2),
+      ]);
+    });
+    const reaction = page.locator('[data-seq="3"]');
+    expect(await reaction.locator(".bots-reaction").innerText() === "반론", "the response states the relation");
+    await reaction.locator(".bots-reply-ref").click();
+    expect(await page.evaluate(() => document.activeElement?.dataset.seq === "2" && !window.__TEST_STATE__.lastSendArgs),
+      "a reply to the preceding view stays actionable and local");
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "compare independent views by member, regardless of arrival order", async () => {
+    await page.click("#btn-room-settings");
+    await page.selectOption("#room-mode", "review");
+    await page.click("#btn-room-modal-save");
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+    const roster = await chips.evaluateAll((items) => items.map((item) => item.dataset.botId));
+    const answers = [
+      "기존 사용자부터 시작해요. 첫 주 재방문율을 보고 공개 범위를 넓히면 이탈 원인을 찾기 쉬워요.",
+      "모바일에서는 주요 기능을 찾기 어려워요. 작은 화면에서 첫 작업을 마칠 수 있는지 먼저 확인하고 싶어요.",
+      "첫 사용 안내는 준비됐어요. 다만 이전 버전으로 돌아가는 방법을 문서에 추가한 뒤 공개하는 편이 안전해요.",
+    ];
+    await page.evaluate(({ roster, answers }) => {
+      const channel_id = "ch-main";
+      const question = { channel_id, seq: 101, sender_id: "person", kind: "human", created_at_ms: Date.now(),
+        text: "신제품을 다음 주에 바로 공개할까? 각자 검토해 줘." };
+      window.__BOTS_DEBUG__.setBulkMessages([question]);
+      const members = roster.map((bot_id, position) => ({
+        bot_id, seq: question.seq + roster.length - position, state: "answered",
+      }));
+      const emit = (kind, message) => window.__TEST_STATE__.deltaListener({
+        kind, channel_id, message: { ...message, channel_id, reply_to_seq: question.seq, created_at_ms: Date.now() },
+      });
+      for (const {bot_id, seq} of [...members].reverse()) {
+        emit("turn_completed", { seq, sender_id: bot_id, kind: "bot", text: answers[roster.indexOf(bot_id)] });
+      }
+      emit("room_result", { seq: question.seq + members.length + 1, sender_id: roster[0],
+        kind: "room_result", room_result: { mode: "review", members } });
+    }, { roster, answers });
+    const comparison = page.locator(".bots-room-comparison");
+    await comparison.waitFor();
+    const actual = await comparison.locator(".bots-msg-text").allTextContents();
+    expect(JSON.stringify(actual) === JSON.stringify(answers), "parallel replies are compared in the room's order");
+    await frames();
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "room-review.png"), animations: "disabled" });
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await frames();
+      expect(await comparison.evaluate((element) => element.scrollWidth <= element.clientWidth), "review remains readable on mobile");
+      await page.screenshot({ path: join(SCREENSHOT_DIR, "room-review-small.png"), animations: "disabled" });
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
+  }, scene);
+
+  await stageB2Case(page, baseUrl, "the original room reads IDE evidence and never mistakes a missing check for a pass", async () => {
+    await page.evaluate(() => {
+      const state = window.__TEST_STATE__;
+      state.ideEvidence = { branch: "review", changed: 3, active: 1, checked: null, passed: null };
+      state.deltaListener({
+        kind: "ide_work", channel_id: "ch-main", message: {
+          seq: 9, sender_id: "bot-research", kind: "ide_work", channel_id: "ch-main",
+          created_at_ms: Date.now(), reply_to_seq: 5, text: "private reference",
+        },
+      });
+    });
+    const card = page.locator(".bots-ide-work");
+    await card.getByText(/현재 버전 검사 결과 미확인/).waitFor();
+    expect(!(await card.innerText()).includes("private reference"), "opaque link data is never displayed");
+    const request = await page.evaluate(() => window.__TEST_STATE__.ideReads[0]);
+    expect(request.channel_id === "ch-main" && request.seq === 9 && !("path" in request), "evidence reads use the room receipt, never a client path");
+    await page.evaluate(() => {
+      window.__TEST_STATE__.ideEvidence = { branch: "review", changed: 1, reports: 1, checked: 3, passed: 2, partial: true };
+    });
+    await card.getByRole("button").click();
+    await card.getByText(/2\/3개 통과/).waitFor();
+    expect((await card.innerText()).includes("일부 기록"), "a partial ledger cannot be mistaken for complete evidence");
+    await page.screenshot({ path: join(SCREENSHOT_DIR, "ide-return.png"), animations: "disabled" });
+    await page.evaluate(() => { window.__TEST_STATE__.ideEvidence = null; });
+    await card.getByRole("button").click();
+    await card.getByText(/현재 상태를 확인할 수 없습니다/).waitFor();
+    expect(!(await card.innerText()).includes("2/3"), "an unavailable workspace clears the old result");
+  }, scene);
+
   await stageB2Case(page, baseUrl, "room: the whole roster answers once, distinct from tagging or debate", async () => {
     const all = page.locator("#btn-reply-all");
     const roster = await chips.evaluateAll((nodes) => nodes.map((node) => node.dataset.botId));
@@ -3307,6 +3502,12 @@ async function checkDiscussion(page, baseUrl) {
       "the selected room shows each of its own members");
     expect(await page.locator('[data-channel-id="ch-main"] .bots-room-faces .bot-avatar').count() === roster.length,
       "the sidebar shows the same room, including only its members");
+    const quick = await page.locator("#mention-chips button").evaluateAll((items) => items.map((item) => item.dataset.botId));
+    expect(JSON.stringify(quick) === JSON.stringify(roster), "the quick mention row follows the visible room in order");
+    await enter(composer, "@Studio");
+    await page.locator('#mention-popup [data-bot-id="studio"]').click();
+    expect(await composer.inputValue() === "@Studio Bot ", "the full mention search still reaches bots outside this room");
+    await enter(composer, "");
     for (const code of ["en", "es", "ja", "zh", "ko"]) {
       await setLocale(code);
       expect((await all.innerText()).includes(String(roster.length)) && (await all.getAttribute("title")).includes(String(roster.length)),
@@ -5780,6 +5981,7 @@ async function checkBotsV2Slice3(page, baseUrl) {
         bot_id: "bot-research",
         mood: "working",
         live_text: "첫 번째 봇 응답",
+        started_at_ms: Date.now() - 7000,
         activity: "reading_file",
         activity_target: "bots_runtime.rs",
       });
@@ -5794,6 +5996,9 @@ async function checkBotsV2Slice3(page, baseUrl) {
     });
 
     await page.waitForFunction(() => document.querySelectorAll("#live-stream-banner .bots-live-slot").length === 2);
+    const clocks = page.locator("#live-stream-banner .bots-elapsed");
+    expect(await clocks.count() === 1 && parseInt(await clocks.first().innerText(), 10) >= 7,
+      "only a stream with an actual starting time gets a clock");
     const multiSnap = await page.evaluate(() => {
       const slots = [...document.querySelectorAll("#live-stream-banner .bots-live-slot")];
       window.__SLICE3_REVIEWER_SLOT__ = slots.find((el) => el.dataset.streamBotId === "bot-reviewer") ?? null;
@@ -8822,6 +9027,10 @@ async function main() {
           },
         ],
         max_room_members: query.has("small-roster") ? 2 : 6,
+        room_modes: ["auto", "free", "everyone", "discuss", "delegate", "review"].map((id) => ({
+          id, starts_together: !["auto", "delegate"].includes(id),
+          uses_chair: ["auto", "discuss", "delegate"].includes(id),
+        })),
         min_routine_interval_ms: 900000,
         max_active_routines: 20,
         routines_revision: 0,
@@ -9722,7 +9931,7 @@ async function main() {
               : `ch-${(names.size + retired.size + 1).toString(16).padStart(8, "0")}`;
             names.set(id, name);
             if (!channels.includes(id)) channels.push(id);
-            const info = makeChannelInfo({ id, display_name: name, topic, member_bot_ids: members });
+            const info = makeChannelInfo({ id, display_name: name, topic, member_bot_ids: members, preferences: args.preferences?.value });
             infos.push(info);
             return structuredClone(info);
           }
@@ -9797,6 +10006,7 @@ async function main() {
           case "bots_update_channel_meta": {
             (state.metaCalls ??= []).push({ ...args, hand });
             if (state.roomGate) await state.roomGate;
+            if (state.staleRoom) throw { code: "room_preferences_changed", current: state.staleRoom };
             if (/[\u0000-\u001f\u007f]/.test(args.topic) || args.topic.length > 120) throw "invalid room topic: it must be one line of at most 120 characters";
             // A member that was deleted drops out of the room; the rest is kept in its order.
             const rooms = (state.bootstrap.channel_infos ??= []);
@@ -9806,6 +10016,7 @@ async function main() {
             if (args.display_name) room.display_name = args.display_name.trim().replace(/\s+/g, " ");
             room.topic = args.topic.trim().replace(/\s+/g, " ") || null;
             room.member_bot_ids = ids;
+            if (args.preferences) room.preferences = structuredClone(args.preferences.value);
             Object.assign(room, channelTurnCaps(ids));
             return structuredClone(room);
           }
@@ -10163,6 +10374,11 @@ async function main() {
           case "bots_read_attachment_preview": {
             (state.previewReads ??= []).push(args);
             return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+          }
+          case "bots_ide_result": {
+            (state.ideReads ??= []).push(args);
+            if (!state.ideEvidence) throw "worktree_unavailable";
+            return structuredClone(state.ideEvidence);
           }
           case "bots_handoff_to_ide": {
             if (hand !== "person") throw "human_hand_required";
@@ -11155,11 +11371,12 @@ async function main() {
     for (const listener of window.__LISTENERS__["bots:handoff-task"] ?? []) {
       listener({
         event: "bots:handoff-task",
-        payload: { channel_id: "ch-main", source_seq: 5, title: "첫 번째 안건", spec: "## Goal\n첫 번째 명세" },
+        payload: { channel_id: "ch-main", source_seq: 5, draft_id: "draft-a", title: "첫 번째 안건", spec: "## Goal\n첫 번째 명세" },
       });
     }
   });
   await idePage.locator("#wt-new-scrim").waitFor({ state: "visible" });
+  expect(await idePage.isChecked("#wt-bot-return") && !await idePage.isChecked("#wt-bot-start"), "a draft offers results without starting work");
   const firstHandoff = await idePage.evaluate(() => {
     const spec = document.getElementById("wt-spec");
     return {
@@ -11374,17 +11591,31 @@ async function main() {
       window.__ANSWER__.jira_issue_options = () => ({ transitions: [] });
       window.__CREATED_JOBS__ = [];
       window.__LINK_JIRA_CALLS__ = [];
+      // The window refreshes its active checkout from the catalog after switching.
+      // Keep the fake catalog consistent with the path the fake Git command accepted.
+      const projects = await invoke("project_catalog");
+      const trees = projects[0].worktrees;
+      window.__ANSWER__.project_catalog = () => structuredClone(projects);
+      window.__ANSWER__.set_active_worktree = ({ path }) => {
+        const chosen = trees.find((tree) => tree.path === path);
+        if (!chosen) throw "worktree_unavailable";
+        for (const tree of trees) tree.active = tree === chosen;
+        return chosen.branch;
+      };
       window.__ANSWER__.create_worktree = (args) => {
         window.__CREATED_JOBS__.push(args);
-        return Promise.resolve({
-          path: "/tmp/zerocode-window-test/.worktrees/handoff-clean",
-          branch: "handoff-clean",
+        const branch = `handoff-${window.__CREATED_JOBS__.length}`;
+        const tree = {
+          path: `${projects[0].path}/.worktrees/${branch}`,
+          branch,
           is_main: false,
           is_folder: false,
           prunable: false,
           active: false,
           setup: { kind: "nothing" },
-        });
+        };
+        trees.push(tree);
+        return Promise.resolve(structuredClone(tree));
       };
       window.__ANSWER__.link_jira_worktree = (args) => {
         window.__LINK_JIRA_CALLS__.push(args);
@@ -11442,7 +11673,7 @@ async function main() {
       for (const listener of window.__LISTENERS__["bots:handoff-task"] ?? []) {
         listener({
           event: "bots:handoff-task",
-          payload: { channel_id: "ch-main", source_seq: 11, title: "두 번째 안건", spec: "## Goal\n새 명세" },
+          payload: { channel_id: "ch-main", source_seq: 11, draft_id: "draft-b", title: "두 번째 안건", spec: "## Goal\n새 명세" },
         });
       }
     });
@@ -11466,6 +11697,7 @@ async function main() {
     );
 
     const launchesBefore1 = await idePage.evaluate(() => window.__LAUNCHES__ ?? 0);
+    await idePage.locator("#wt-bot-origin").screenshot({ path: join(SCREENSHOT_DIR, "ide-choices.png"), animations: "disabled" });
     await idePage.click("#wt-create");
     await idePage.locator("#wt-new-scrim").waitFor({ state: "hidden", timeout: slow(2000) });
     await idePage.waitForFunction((n) => (window.__LAUNCHES__ ?? 0) === n + 1, launchesBefore1);
@@ -11476,6 +11708,7 @@ async function main() {
     }));
     expect(
       submit1.created?.spec === "두 번째 안건\n## Goal\n새 명세"
+        && submit1.created.botDraftId === "draft-b"
         && submit1.linkCalls === 0
         && submit1.launched?.agent === "codex"
         && submit1.launched?.prompt === "",
@@ -11497,7 +11730,7 @@ async function main() {
       for (const listener of window.__LISTENERS__["bots:handoff-task"] ?? []) {
         listener({
           event: "bots:handoff-task",
-          payload: { channel_id: "ch-main", source_seq: 12, title: "지연 차단 안건", spec: "## Goal\n늦은 응답 무시" },
+          payload: { channel_id: "ch-main", source_seq: 12, draft_id: "draft-c", title: "지연 차단 안건", spec: "## Goal\n늦은 응답 무시" },
         });
       }
     });
@@ -11524,6 +11757,15 @@ async function main() {
       `delayed work_item_seed after approved handoff must be dropped: ${JSON.stringify(afterDelayedSeed)}`,
     );
     const launchesBefore2 = await idePage.evaluate(() => window.__LAUNCHES__ ?? 0);
+    const draftSpec = idePage.locator("#wt-spec");
+    await draftSpec.fill(afterDelayedSeed.spec + " 수정");
+    expect(!await idePage.isChecked("#wt-bot-return"), "editing a bot draft always resets room sharing");
+    await idePage.check("#wt-bot-return");
+    await idePage.check("#wt-bot-start");
+    await draftSpec.fill(afterDelayedSeed.spec);
+    expect(!await idePage.isChecked("#wt-bot-return") && !await idePage.isChecked("#wt-bot-start"),
+      "restoring the original words cannot inherit choices made for a different draft");
+    await idePage.check("#wt-bot-start");
     await idePage.click("#wt-create");
     await idePage.locator("#wt-new-scrim").waitFor({ state: "hidden", timeout: slow(2000) });
     await idePage.waitForFunction((n) => (window.__LAUNCHES__ ?? 0) === n + 1, launchesBefore2);
@@ -11534,11 +11776,36 @@ async function main() {
     }));
     expect(
       submit2.created?.spec === "지연 차단 안건\n## Goal\n늦은 응답 무시"
+        && !("botDraftId" in submit2.created)
         && submit2.linkCalls === 0
         && submit2.launched?.agent === "codex"
-        && submit2.launched?.prompt === "",
+        && submit2.launched?.prompt === submit2.created.spec,
       `submission after delayed work_item_seed must carry no stale seed/Jira link/context: ${JSON.stringify(submit2)}`,
     );
+
+    // A creation may succeed while navigation fails. The current terminal must
+    // receive no prompt for a different checkout, and creation must not repeat.
+    const beforeBlocked = await idePage.evaluate(() => {
+      window.__ANSWER__.set_active_worktree = () => { throw "worktree_unavailable"; };
+      for (const listener of window.__LISTENERS__["bots:handoff-task"] ?? []) {
+        listener({ event: "bots:handoff-task", payload: {
+          channel_id: "ch-main", source_seq: 13, draft_id: "draft-d", title: "새 폴더에서만 실행", spec: "새 폴더 확인",
+        } });
+      }
+      return { launches: window.__LAUNCHES__, creates: window.__CREATED_JOBS__.length };
+    });
+    await idePage.locator("#wt-new-scrim").waitFor({ state: "visible" });
+    await idePage.evaluate(() => {
+      const picker = document.getElementById("wt-agent");
+      picker.value = "codex";
+      picker.dispatchEvent(new Event("change"));
+    });
+    await idePage.check("#wt-bot-start");
+    await idePage.click("#wt-create");
+    await idePage.waitForFunction(() => document.body.innerText.includes("작업 트리를 열지 못해 명세를 보내지 않았습니다"));
+    expect(await idePage.evaluate(({ launches, creates }) =>
+      window.__LAUNCHES__ === launches && window.__CREATED_JOBS__.length === creates + 1, beforeBlocked),
+      "a successful create with failed navigation cannot prompt the previous terminal or retry creation");
 
     await idePage.evaluate(async () => {
       delete window.__ANSWER__.work_item_seed;

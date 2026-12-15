@@ -414,6 +414,7 @@
               </div>
             </div>
             <div class="bots-composer-attachments" id="composer-attachments" hidden role="list" aria-label="첨부된 파일" data-i18n-aria="bots.attachmentsListLabel"></div>
+            <p class="bots-cost-line" id="attachment-audience" hidden></p>
             <div
               class="bots-composer-field"
               role="combobox"
@@ -428,6 +429,7 @@
                 rows="2"
                 placeholder="메시지 입력 또는 @봇 선택"
                 data-i18n-placeholder="bots.composerPlaceholder"
+                aria-describedby="discussion-cost attachment-audience"
                 aria-autocomplete="list"
                 aria-controls="mention-popup"
               ></textarea>
@@ -626,9 +628,26 @@
             <div class="bots-room-picks" id="room-modal-picks"></div>
           </div>
 
+          <div id="room-mode-field" class="bots-field" hidden>
+            <label class="bots-label" for="room-mode" data-i18n="bots.defaultMode">기본 대화 방식</label>
+            <select id="room-mode" class="bots-select" aria-describedby="room-mode-help"></select>
+            <p class="bots-field-hint" id="room-mode-help"></p>
+          </div>
           <p class="bots-room-share-note" id="room-modal-share-note" data-i18n="bots.roomShareNote" hidden>
-            참여 봇이 2개 이상인 방에서는 태그 없는 협업 메시지마다 진행자가 역할을 판단·분담하려고 각 봇의 역할(ROLE.md)과 기억(MEMORY.md) 요약(바이트 상한 적용)이 진행자의 모델에 전달됩니다.
+            참여 봇이 2개 이상이면 자동·업무 분담에서 진행자의 모델에 각 봇의 역할(ROLE.md)과 기억(MEMORY.md) 요약을 보냅니다(바이트 상한 적용).
           </p>
+          <details class="bots-disclosure" id="room-notes">
+            <summary data-i18n="bots.roomMemory">공동 기억</summary>
+            <div class="bots-field">
+              <label for="room-memory" class="bots-field-hint" data-i18n="bots.roomMemoryHelp">이 방의 참여 봇이 다음 답변부터 참고할 결정과 열린 질문입니다. 대화를 비워도 남습니다.</label>
+              <div id="saved-room-notes" hidden>
+                <strong data-i18n="bots.currentRoomNotes">최근 저장된 설정</strong>
+                <p class="bots-field-hint bots-msg-text"></p>
+              </div>
+              <textarea class="bots-textarea" id="room-memory" rows="5" aria-describedby="room-memory-size"></textarea>
+              <span class="bots-field-hint" id="room-memory-size"></span>
+            </div>
+          </details>
 
           <div class="bots-modal-confirm" id="room-delete-panel" data-tone="danger" hidden>
             <strong id="room-delete-title"></strong>
