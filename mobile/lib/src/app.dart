@@ -398,6 +398,32 @@ class _PairedScreenState extends State<PairedScreen> {
   @override
   Widget build(BuildContext context) {
     final words = Words.of(context);
+    final warnings = <Widget>[
+      if (widget.incompatible)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          child: Note(text: words('paired.incompatible'), problem: true),
+        ),
+      if (widget.route == PcRoute.offline || widget.route == PcRoute.untrusted)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Note(
+                text: widget.route == PcRoute.untrusted
+                    ? words('untrusted.help')
+                    : unreachableWords(context, 'offline.help'),
+                problem: true,
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(onPressed: _confirmForget, child: Text(words('forget.action'))),
+              ),
+            ],
+          ),
+        ),
+    ];
     return Scaffold(
       appBar: AppBar(
         title: Text(words('app.title')),
@@ -408,37 +434,24 @@ class _PairedScreenState extends State<PairedScreen> {
       ),
       body: SafeArea(
         top: false,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (widget.incompatible)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-                child: Note(text: words('paired.incompatible'), problem: true),
-              ),
-            if (widget.route == PcRoute.offline || widget.route == PcRoute.untrusted)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Note(
-                      text: widget.route == PcRoute.untrusted
-                          ? words('untrusted.help')
-                          : unreachableWords(context, 'offline.help'),
-                      problem: true,
-                    ),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: TextButton(onPressed: _confirmForget, child: Text(words('forget.action'))),
-                    ),
-                  ],
+        child: LayoutBuilder(
+          builder: (context, constraints) => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // A long warning scrolls within half of the height the app bar
+              // and the keyboard leave, and the page under it keeps the rest.
+              if (warnings.isNotEmpty)
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: constraints.maxHeight / 2),
+                  child: SingleChildScrollView(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: warnings),
+                  ),
                 ),
+              Expanded(
+                child: KeyedSubtree(key: ValueKey(_page), child: widget.page(context, () => setState(() => _page++))),
               ),
-            Expanded(
-              child: KeyedSubtree(key: ValueKey(_page), child: widget.page(context, () => setState(() => _page++))),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
