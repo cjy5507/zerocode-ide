@@ -161,6 +161,10 @@ struct Admitted {
     /// The app in use a free look reads, by the app's own key: each step of
     /// the look is a use of it ([`in_use_as`]).
     looks_in: Option<String>,
+    /// A desktop hand's act that names no app, let in while iPhone Mirroring
+    /// runs: each of its steps may land on the mirrored phone
+    /// ([`may_reach_a_mirrored_phone`]).
+    mirrored: bool,
 }
 
 thread_local! {
@@ -334,11 +338,40 @@ fn mirrors_a_phone(key: &str) -> bool {
     key == app_key(IPHONE_MIRRORING_APP)
 }
 
+/// Whether a desktop hand's act that names no app may land on a mirrored
+/// phone: its points and keys go wherever the screen and the focus put them,
+/// which while iPhone Mirroring runs may be the phone. Whether it runs is the
+/// helper's row for the app, read as an act's app is read ([`listed_app`],
+/// [`mirrors_a_phone`]); a list the helper could not give does not prove it
+/// closed. An act that names its app is judged by that app.
+fn may_reach_a_mirrored_phone(method: ComputerMethod, named: Option<&Named>) -> bool {
+    if named.is_some() || !method.is_desktop_hand() {
+        return false;
+    }
+    #[cfg(test)]
+    if !super::test_helper::standing() {
+        return false;
+    }
+    let Ok(listed) = super::call("listApps", json!({ "named": IPHONE_MIRRORING_APP })) else {
+        return true;
+    };
+    listed_app(&listed, IPHONE_MIRRORING_APP).is_some_and(|app| {
+        app.get("isRunning").and_then(Value::as_bool) == Some(true)
+            && app.get("name").and_then(Value::as_str).is_some_and(|name| {
+                mirrors_a_phone(&named_app_key(
+                    app.get("bundleId").and_then(Value::as_str),
+                    name,
+                ))
+            })
+    })
+}
+
 /// An act let into iPhone Mirroring is input on a real phone, which may be one
 /// paired with the window: the phones answer, approve and send work for nobody
-/// until it has been quiet a while (`phone_link`).
-fn mark_mirrored_phone(acts: bool, app: Option<&str>) {
-    if !acts || !app.is_some_and(mirrors_a_phone) {
+/// until it has been quiet a while (`phone_link`). So is an act that names no
+/// app and may land there (`mirrored`).
+fn mark_mirrored_phone(acts: bool, app: Option<&str>, mirrored: bool) {
+    if !acts || !(mirrored || app.is_some_and(mirrors_a_phone)) {
         return;
     }
     #[cfg(not(test))]
@@ -452,13 +485,19 @@ pub(crate) fn admit(method: ComputerMethod, params: &Value) -> Result<Scope, Com
                         tell();
                     }
                 }
-                mark_mirrored_phone(acts, named.as_ref().map(|named| named.key.as_str()));
+                let mirrored = may_reach_a_mirrored_phone(method, named.as_ref());
+                mark_mirrored_phone(
+                    acts,
+                    named.as_ref().map(|named| named.key.as_str()),
+                    mirrored,
+                );
                 return Ok(scope(Some(Admitted {
                     generation,
                     app: named.as_ref().map(|named| named.key.clone()),
                     acts,
                     whole_screen: screen,
                     looks_in,
+                    mirrored,
                 })));
             }
             Gate::Refuse(refused) => return Err(refused),
@@ -528,7 +567,7 @@ pub(crate) fn ensure_current() -> Result<(), ComputerUseError> {
         holds
     });
     if current.is_ok() {
-        mark_mirrored_phone(admitted.acts, admitted.app.as_deref());
+        mark_mirrored_phone(admitted.acts, admitted.app.as_deref(), admitted.mirrored);
     }
     current
 }
