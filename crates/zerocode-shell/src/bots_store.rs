@@ -19,9 +19,9 @@ use zerocode_core::atomic_file::{write_atomically, write_atomically_sealed};
 use zerocode_core::bots::model::validate_bot_id;
 use zerocode_core::bots::{
     BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MAX_ROOM_MEMBERS, MAX_ROOM_TOPIC_CHARS,
-    MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoutineScheduler,
-    SECTION_DECISIONS, SECTION_FACTS, SECTION_OPEN_THREADS, TurnContextCursor, TurnHand,
-    delegation_turns, extra_round_max_turns, parallel_discussion_max_turns,
+    MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoomPreferences,
+    RoutineScheduler, SECTION_DECISIONS, SECTION_FACTS, SECTION_OPEN_THREADS, TurnContextCursor,
+    TurnHand, delegation_turns, extra_round_max_turns, parallel_discussion_max_turns,
 };
 #[cfg(test)]
 use zerocode_core::bots::{RosterMember, build_member_roster};
@@ -417,6 +417,8 @@ pub(crate) fn save_bot_docs(
 /// was made (the order the window lists new rooms in).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChannelMeta {
+    #[serde(default, skip_serializing_if = "RoomPreferences::is_default")]
+    pub(crate) preferences: RoomPreferences,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -485,6 +487,7 @@ struct ChannelsMetaFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct BotChannelInfo {
     pub(crate) id: String,
+    pub(crate) preferences: RoomPreferences,
     pub(crate) display_name: Option<String>,
     pub(crate) topic: Option<String>,
     pub(crate) member_bot_ids: Vec<String>,
@@ -502,6 +505,7 @@ impl BotChannelInfo {
         let member_count = meta.member_bot_ids.len();
         Self {
             id,
+            preferences: meta.preferences,
             display_name: meta.display_name,
             topic: meta.topic,
             member_bot_ids: meta.member_bot_ids,
@@ -590,6 +594,7 @@ fn sanitize_channels_meta_file(file: ChannelsMetaFile) -> ChannelsMetaFile {
             (
                 id,
                 ChannelMeta {
+                    preferences: meta.preferences,
                     display_name,
                     created_ms: meta.created_ms,
                     registry_members,
@@ -785,7 +790,7 @@ pub(crate) fn create_room(
     config_root: &Path,
     hand: TurnHand,
     raw_name: &str,
-    topic: &str,
+    edit: impl Into<RoomEdit>,
     member_bot_ids: &[String],
     known_bot_ids: &[String],
     now_ms: i64,
@@ -794,7 +799,9 @@ pub(crate) fn create_room(
         return Err(zerocode_core::bots::BotsError::HumanHandRequired.to_string());
     }
     let name = clean_channel_name(raw_name)?;
-    let topic = clean_topic(topic)?;
+    let edit = edit.into();
+    let topic = clean_topic(&edit.topic)?;
+    let preferences = edit.apply_to(RoomPreferences::default())?;
     let members = selected_members(member_bot_ids, known_bot_ids)?;
 
     let _writer = CHANNELS_META_LOCK
@@ -824,6 +831,7 @@ pub(crate) fn create_room(
         new_channel_id(&name, now_ms, &taken)
     };
     let made = ChannelMeta {
+        preferences,
         display_name: Some(name),
         created_ms: Some(now_ms),
         registry_members: false,
@@ -835,6 +843,43 @@ pub(crate) fn create_room(
     file.channels.insert(id.clone(), made.clone());
     save_channels_meta(config_root, &file.channels, &file.retired_ids)?;
     Ok(BotChannelInfo::of(id, made))
+}
+
+/// A topic-only change (including promoting a chair) does not rewrite shared
+/// memory. Check the version the editor opened under the same lock as the write.
+#[derive(Debug, Deserialize)]
+pub(crate) struct RoomPreferenceEdit {
+    pub(crate) expected: RoomPreferences,
+    pub(crate) value: RoomPreferences,
+}
+
+pub(crate) struct RoomEdit {
+    pub(crate) topic: String,
+    pub(crate) preferences: Option<RoomPreferenceEdit>,
+}
+
+impl<T: AsRef<str>> From<T> for RoomEdit {
+    fn from(topic: T) -> Self {
+        Self {
+            topic: topic.as_ref().to_owned(),
+            preferences: None,
+        }
+    }
+}
+
+pub(crate) const ROOM_PREFERENCES_CHANGED: &str = "room_preferences_changed";
+
+impl RoomEdit {
+    fn apply_to(self, current: RoomPreferences) -> Result<RoomPreferences, String> {
+        let Some(change) = self.preferences else {
+            return Ok(current);
+        };
+        if change.expected != current {
+            return Err(ROOM_PREFERENCES_CHANGED.into());
+        }
+        change.value.validate()?;
+        Ok(change.value)
+    }
 }
 
 /// The person changes what a room carries: its name when they give one, its
@@ -853,7 +898,7 @@ pub(crate) fn update_channel_meta(
     hand: TurnHand,
     channel_id: &str,
     display_name: Option<&str>,
-    topic: &str,
+    edit: impl Into<RoomEdit>,
     member_bot_ids: Option<&[String]>,
     known_bot_ids: &[String],
 ) -> Result<BotChannelInfo, String> {
@@ -862,7 +907,8 @@ pub(crate) fn update_channel_meta(
     }
     validate_bot_id(channel_id).map_err(|err| err.to_string())?;
     let name = display_name.map(clean_channel_name).transpose()?;
-    let topic = clean_topic(topic)?;
+    let edit = edit.into();
+    let topic = clean_topic(&edit.topic)?;
     let members = member_bot_ids
         .map(|ids| selected_members(ids, known_bot_ids))
         .transpose()?;
@@ -880,6 +926,7 @@ pub(crate) fn update_channel_meta(
         .channels
         .entry(channel_id.to_string())
         .or_insert_with(|| ChannelMeta::initial(channel_id));
+    kept.preferences = edit.apply_to(std::mem::take(&mut kept.preferences))?;
     if name.is_some() {
         kept.display_name = name;
     }
@@ -1155,6 +1202,11 @@ pub(crate) fn fork_channel(
 
     source.saved_memory_seqs.retain(|seq| *seq <= up_to_seq);
     let made = ChannelMeta {
+        // A fork may predate a decision. Copy its mode, never later shared notes.
+        preferences: RoomPreferences {
+            mode: source.preferences.mode,
+            ..RoomPreferences::default()
+        },
         display_name: clean_name,
         created_ms: Some(now_ms),
         registry_members: false,
@@ -1416,7 +1468,11 @@ pub(crate) fn clear_channel(
     Ok(())
 }
 
-fn effective_meta(config_root: &Path, channel_id: &str, registry: &BotRegistry) -> ChannelMeta {
+pub(crate) fn effective_meta(
+    config_root: &Path,
+    channel_id: &str,
+    registry: &BotRegistry,
+) -> ChannelMeta {
     let Ok(mut channels) = load_channels_meta_strict(config_root) else {
         return ChannelMeta::default();
     };
@@ -1424,6 +1480,34 @@ fn effective_meta(config_root: &Path, channel_id: &str, registry: &BotRegistry) 
         .remove(channel_id)
         .unwrap_or_else(|| ChannelMeta::initial(channel_id))
         .resolved(&registry_bot_ids(registry))
+}
+
+/// An out-of-room mention can receive the person's message, but not the room's notes.
+pub(crate) fn room_memory_for(
+    config_root: &Path,
+    channel_id: &str,
+    bot_id: &str,
+    registered: &[BotSpec],
+) -> String {
+    let Ok(mut rooms) = load_channels_meta_strict(config_root) else {
+        return String::new();
+    };
+    let Some(room) = rooms.remove(channel_id) else {
+        return String::new();
+    };
+    if room.preferences.validate().is_err() || room.preferences.memory.is_empty() {
+        return String::new();
+    }
+    let ids = registered
+        .iter()
+        .map(|bot| bot.id.clone())
+        .collect::<Vec<_>>();
+    let room = room.resolved(&ids);
+    if room.member_bot_ids.iter().any(|id| id == bot_id) {
+        room.preferences.for_member()
+    } else {
+        String::new()
+    }
 }
 
 pub(crate) fn main_channel_info(config_root: &Path, registry: &BotRegistry) -> BotChannelInfo {
@@ -1496,6 +1580,22 @@ pub(crate) fn append_channel_message(
     let _writer = CHANNELS_META_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A worktree can finish being created after the person has cleared or rewound the room.
+    // Only the original, still present decision can receive the result, under the writer lock.
+    if msg.kind == zerocode_core::bots::ChannelMessageKind::IdeWork {
+        let seq = msg.reply_to_seq.ok_or("handoff_source_missing")?;
+        let source = find_channel_message_by_seq(config_root, &msg.channel_id, seq)?
+            .ok_or("handoff_source_missing")?;
+        if !matches!(
+            source.kind,
+            zerocode_core::bots::ChannelMessageKind::DiscussionConclusion
+                | zerocode_core::bots::ChannelMessageKind::DelegationResult
+        ) || source.sender_id != msg.sender_id
+            || source.channel_id != msg.channel_id
+        {
+            return Err("handoff_source_missing".into());
+        }
+    }
     if msg.channel_id != MAIN_CHANNEL {
         let file = load_channels_meta_file_strict(config_root)?;
         if file.retired_ids.contains(&msg.channel_id)
@@ -2301,6 +2401,104 @@ mod tests {
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    #[test]
+    fn room_memory_has_its_own_scope_and_stale_saves_are_atomic() {
+        use zerocode_core::bots::RoomMode;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let roster = ["a", "b", "other"].map(sample_spec);
+        let known = ids(&["a", "b", "other"]);
+        let initial = RoomPreferences {
+            mode: RoomMode::Review,
+            memory: "Review before release".into(),
+        };
+        let submit = |expected, value| RoomEdit {
+            topic: "Release".into(),
+            preferences: Some(RoomPreferenceEdit { expected, value }),
+        };
+        let room = create_room(
+            dir,
+            TurnHand::Person,
+            "release",
+            submit(RoomPreferences::default(), initial.clone()),
+            &known[..2],
+            &known,
+            1,
+        )
+        .unwrap();
+        assert_eq!(room_memory_for(dir, &room.id, "a", &roster), initial.memory);
+        assert!(room_memory_for(dir, &room.id, "other", &roster).is_empty());
+        assert!(room_memory_for(dir, MAIN_CHANNEL, "a", &roster).is_empty());
+        let bytes = fs::read(channels_meta_path(dir)).unwrap();
+        let update = |edit| {
+            update_channel_meta(
+                dir,
+                TurnHand::Person,
+                &room.id,
+                Some("changed"),
+                edit,
+                None,
+                &known,
+            )
+        };
+        assert_eq!(
+            update(submit(
+                RoomPreferences::default(),
+                RoomPreferences::default()
+            ))
+            .unwrap_err(),
+            "room_preferences_changed"
+        );
+        let oversized = RoomPreferences {
+            memory: "x".repeat(MAX_MEMORY_BYTES + 1),
+            ..RoomPreferences::default()
+        };
+        assert_eq!(
+            update(submit(initial.clone(), oversized)).unwrap_err(),
+            "room_memory_full"
+        );
+        assert_eq!(fs::read(channels_meta_path(dir)).unwrap(), bytes);
+        assert_eq!(
+            update(submit(initial, RoomPreferences::default()))
+                .unwrap()
+                .preferences,
+            RoomPreferences::default()
+        );
+    }
+
+    #[test]
+    fn a_late_worktree_result_cannot_revive_a_cleared_room() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let mut msg = ChannelMessage {
+            seq: 1,
+            channel_id: MAIN_CHANNEL.into(),
+            sender_id: "chair".into(),
+            kind: ChannelMessageKind::DiscussionConclusion,
+            text: "Decision".into(),
+            reply_to_seq: None,
+            created_at_ms: 1,
+            metrics: None,
+            attachments: None,
+        };
+        append_channel_message(dir, &msg).unwrap();
+        msg.kind = ChannelMessageKind::IdeWork;
+        msg.seq = 2;
+        msg.reply_to_seq = Some(1);
+        append_channel_message(dir, &msg).unwrap();
+        clear_channel(dir, TurnHand::Person, MAIN_CHANNEL, || Ok(())).unwrap();
+        assert_eq!(
+            append_channel_message(dir, &msg).unwrap_err(),
+            "handoff_source_missing"
+        );
+        assert!(
+            read_channel_page(dir, MAIN_CHANNEL, None, 1)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
     }
 
     #[test]

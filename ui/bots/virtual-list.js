@@ -6,23 +6,33 @@ window.createBotsVirtualList = function createBotsVirtualList({
   spacer,
   itemsHost,
   renderRow,
+  releaseRow,
   getRowKey = (msg) => String(msg.seq),
   onReachTop,
+  onFollowChange,
   estimatedHeight = 84,
   overscan = 6,
 }) {
   let items = [];
   let heights = new Map();
   let offsets = [0];
-  let indexOfSeq = new Map();
+  const rowIndex = new WeakMap();
   let totalHeight = 0;
   let stickBottom = true;
-  /* Where the list last scrolled itself to: the scroll event that follows says nothing of what the reader wants. */
-  let echoTop = -1;
+  // A scroll event can arrive after the next reply has already grown. Compare
+  // with the last position we wrote, not just the new distance to the bottom.
+  let lastTop = viewport.scrollTop;
+  let endSlack = 0;
   let rafPending = false;
   let topLoading = false;
   let renderedNodes = new Map();
   let lastVisibleKey = "";
+
+  function release(node) {
+    ro?.unobserve(node);
+    releaseRow?.(node);
+    node.remove();
+  }
 
   const ro =
     typeof ResizeObserver === "function"
@@ -30,14 +40,17 @@ window.createBotsVirtualList = function createBotsVirtualList({
           let changed = false;
           let aboveReader = 0;
           for (const entry of entries) {
-            const seq = Number(entry.target.dataset.seq);
-            if (!Number.isFinite(seq)) continue;
+            // Pending sends use string keys. A late measurement of a replaced
+            // row must never resize the new occupant of its position.
+            const at = rowIndex.get(entry.target);
+            if (at === undefined || !items[at]) continue;
+            const seq = items[at].seq;
+            if (renderedNodes.get(seq) !== entry.target) continue;
             // The row's own height, its spacing included: a row carries no margin outside itself.
-            const h = Math.ceil(entry.borderBoxSize?.[0]?.blockSize ?? entry.target.offsetHeight);
+            const h = entry.borderBoxSize?.[0]?.blockSize ?? entry.target.offsetHeight;
             const known = heights.get(seq);
-            if (h > 16 && known !== h) {
-              const at = indexOfSeq.get(seq);
-              if (at !== undefined && offsets[at + 1] <= viewport.scrollTop) aboveReader += h - (known ?? estimatedHeight);
+            if (h > 0 && known !== h) {
+              if (offsets[at + 1] <= viewport.scrollTop) aboveReader += h - (known ?? estimatedHeight);
               heights.set(seq, h);
               changed = true;
             }
@@ -58,11 +71,9 @@ window.createBotsVirtualList = function createBotsVirtualList({
 
   function recomputeOffsets() {
     offsets = new Array(items.length + 1);
-    indexOfSeq = new Map();
     let acc = 0;
     offsets[0] = 0;
     for (let i = 0; i < items.length; i += 1) {
-      indexOfSeq.set(items[i].seq, i);
       acc += itemHeight(items[i]);
       offsets[i + 1] = acc;
     }
@@ -70,10 +81,15 @@ window.createBotsVirtualList = function createBotsVirtualList({
     spacer.style.height = `${totalHeight}px`;
   }
 
+  function setFollowing(follow) {
+    if (follow === stickBottom) return;
+    stickBottom = follow;
+    onFollowChange?.(follow);
+  }
+
   function scrollTo(top) {
-    const before = viewport.scrollTop;
     viewport.scrollTop = top;
-    echoTop = Math.abs(viewport.scrollTop - before) >= 1 ? viewport.scrollTop : -1;
+    lastTop = viewport.scrollTop;
   }
 
   /* The end of everything the viewport holds: the rows and, after them, the bubble of a turn still being written. */
@@ -100,10 +116,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
     if (items.length === 0) {
       lastVisibleKey = "";
       itemsHost.style.transform = "translateY(0px)";
-      for (const node of renderedNodes.values()) {
-        if (ro) ro.unobserve(node);
-        node.remove();
-      }
+      for (const node of renderedNodes.values()) release(node);
       renderedNodes.clear();
       return;
     }
@@ -139,6 +152,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
         node.dataset.renderKey = rowKey;
         renderRow(node, msg);
       }
+      rowIndex.set(node, i);
       if (frag) frag.appendChild(node);
     }
 
@@ -146,8 +160,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
       lastVisibleKey = visibleKey;
       for (const [seq, node] of renderedNodes.entries()) {
         if (!activeSeqs.has(seq)) {
-          if (ro) ro.unobserve(node);
-          node.remove();
+          release(node);
           renderedNodes.delete(seq);
         }
       }
@@ -161,13 +174,12 @@ window.createBotsVirtualList = function createBotsVirtualList({
     requestAnimationFrame(renderNow);
   }
 
-  viewport.addEventListener("scroll", () => {
-    if (Math.abs(viewport.scrollTop - echoTop) < 1) {
-      echoTop = -1;
-    } else {
-      const gap = viewport.scrollHeight - (viewport.scrollTop + viewport.clientHeight);
-      stickBottom = gap <= 32;
-    }
+  function onScroll() {
+    const top = viewport.scrollTop;
+    const gap = viewport.scrollHeight - (top + viewport.clientHeight);
+    if (gap <= endSlack) setFollowing(true);
+    else if (top < lastTop) setFollowing(false);
+    lastTop = top;
     scheduleRender();
     if (viewport.scrollTop < 120 && !topLoading && typeof onReachTop === "function") {
       topLoading = true;
@@ -175,7 +187,8 @@ window.createBotsVirtualList = function createBotsVirtualList({
         topLoading = false;
       });
     }
-  });
+  }
+  viewport.addEventListener("scroll", onScroll);
 
   function setItems(nextItems, { scrollToBottom = false } = {}) {
     items = Array.isArray(nextItems) ? nextItems.slice() : [];
@@ -189,7 +202,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
       heights = retained;
     }
     recomputeOffsets();
-    if (scrollToBottom) stickBottom = true;
+    if (scrollToBottom) setFollowing(true);
     if (stickBottom) scrollToEnd();
     renderNow();
   }
@@ -214,22 +227,24 @@ window.createBotsVirtualList = function createBotsVirtualList({
   function clearCache() {
     heights.clear();
     lastVisibleKey = "";
-    for (const node of renderedNodes.values()) {
-      if (ro) ro.unobserve(node);
-      node.remove();
-    }
+    for (const node of renderedNodes.values()) release(node);
     renderedNodes.clear();
   }
 
   const viewportRo =
     typeof ResizeObserver === "function"
       ? new ResizeObserver(() => {
+          // Within a line of the end the reader is still following the conversation.
+          endSlack = parseFloat(getComputedStyle(viewport).lineHeight) || 0;
+          if (viewport.scrollHeight <= viewport.clientHeight) setFollowing(true);
           if (stickBottom) scrollToEnd();
+          scheduleRender();
         })
       : null;
   if (viewportRo) viewportRo.observe(viewport);
 
   function destroy() {
+    viewport.removeEventListener("scroll", onScroll);
     if (ro) ro.disconnect();
     if (viewportRo) viewportRo.disconnect();
     clearCache();
@@ -240,6 +255,23 @@ window.createBotsVirtualList = function createBotsVirtualList({
     appendItem,
     prependItems,
     refreshNow: renderNow,
+    jumpToEnd() {
+      setFollowing(true);
+      scrollToEnd();
+      renderNow();
+    },
+    focusItem(index) {
+      const item = items[index];
+      if (!item) return;
+      scrollTo(offsets[index]);
+      setFollowing(viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= endSlack);
+      renderNow();
+      const row = renderedNodes.get(item.seq);
+      if (row) {
+        row.tabIndex = -1;
+        row.focus({ preventScroll: true });
+      }
+    },
     /* Follows the end while the reader is at it; a reader who scrolled up is left where they are. */
     followEnd() {
       if (stickBottom) scrollToEnd();

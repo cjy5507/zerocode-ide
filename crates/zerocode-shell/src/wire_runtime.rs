@@ -2446,6 +2446,15 @@ impl WireSession {
         Ok(())
     }
 
+    /// An attachment name alone is not an image. Group requests must distinguish the two.
+    pub(crate) fn accepts_image_content(&self) -> bool {
+        match self.protocol {
+            Protocol::AppServer | Protocol::ClaudeStream => true,
+            Protocol::Acp => self.state.lock().is_ok_and(|s| s.acp_supports_images),
+            Protocol::AgyStream => false,
+        }
+    }
+
     pub(crate) fn send_with_images(
         &self,
         text: &str,

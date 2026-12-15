@@ -2019,10 +2019,17 @@ fn a_rooms_discussion_widens_the_one_relay_guard_and_starts_nothing_on_its_own()
         "the chair's first turn opens the discussion's window, or the relay's when a bot was tagged"
     );
     let parallel = block_after(&code, "fn run_parallel_discussion_after_chair(");
+    let member = block_after(&code, "fn run_parallel_discussion_wave_turn_with(");
     assert!(
         parallel.contains("start_parallel_discussion_guard(")
-            && parallel.contains("reserve_parallel_discussion_turn("),
-        "parallel discussion must arm and reserve turns through the one relay guard"
+            && parallel
+                .matches("run_parallel_discussion_wave_turn(")
+                .count()
+                == 3
+            && member.contains("reserve_parallel_discussion_turn(")
+            && member.contains("finish_reserved_peer_reply(")
+            && member.contains("ChannelMessageKind::DiscussionConclusion"),
+        "opening, rebuttal and conclusion must all reserve and release through the one relay guard"
     );
     assert!(
         human.contains("person.peer_hops_after_reply(&bot.id, bot_msg.seq)")

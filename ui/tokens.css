@@ -3936,6 +3936,15 @@
   --workbench-ambient-crown: radial-gradient(ellipse 130% 38% at 50% 0%, color-mix(in srgb, var(--workbench-accent) var(--workbench-ambient-weight), transparent), transparent 70%);
 }
 
+/* Identity follows the character gradient across the rail, roster and conversation. */
+:root,
+.bots-identity {
+  --bot-accent: var(--ink-mist);
+  --bot-ink: color-mix(in srgb, var(--bot-accent), var(--ink-chalk));
+  --bot-wash: color-mix(in srgb, var(--bot-accent) var(--workbench-tint-weight), var(--surface-raised));
+  --bot-rule: color-mix(in srgb, var(--bot-accent), var(--edge-rule));
+}
+
 /* A window or split this low spends its height on content: the mastheads
  * drop to a control row between two 8px gutters (t-3818). */
 @media (max-height: 480px) {

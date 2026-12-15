@@ -3438,6 +3438,7 @@ fn main() -> ExitCode {
             bots_attachments::bots_stage_dropped_files,
             bots_attachments::bots_read_attachment_preview,
             bots_bridge::bots_handoff_to_ide,
+            bots_bridge::bots_ide_result,
             bots_bridge::bots_search_vault,
             ack_board_agent,
             reveal_board_agent,

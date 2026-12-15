@@ -53,10 +53,22 @@ window.BOT_CHARACTERS = (function () {
   }
 
   const svgCache = new Map();
+  // Use the character's own gradient for names, mentions and room membership.
+  const accents = new Map(PALETTES.map(({ id }) => [
+    id, document.getElementById(`bot-grad-${id}`)?.lastElementChild?.getAttribute("stop-color"),
+  ]));
+  const paletteOf = (appearance) => accents.has(appearance?.palette) ? appearance.palette : PALETTES[0].id;
+
+  function tintByAvatar(el, appearance) {
+    const accent = accents.get(paletteOf(appearance));
+    el.classList.add("bots-identity");
+    if (accent) el.style.setProperty("--bot-accent", accent);
+    else el.style.removeProperty("--bot-accent");
+  }
 
   function renderAvatar(el, appearance, large = false) {
     const shape = appearance?.shape || "bloub";
-    const palette = PALETTES.some((p) => p.id === appearance?.palette) ? appearance.palette : "emerald";
+    const palette = paletteOf(appearance);
     const mood = appearance?.mood || "idle";
     const cls = large ? "bot-avatar is-lg" : "bot-avatar";
     const cacheKey = `${shape}:${palette}:${mood}`;
@@ -80,5 +92,5 @@ window.BOT_CHARACTERS = (function () {
     el.innerHTML = markup;
   }
 
-  return { SHAPES, PALETTES, renderAvatar };
+  return { SHAPES, PALETTES, renderAvatar, tintByAvatar };
 })();

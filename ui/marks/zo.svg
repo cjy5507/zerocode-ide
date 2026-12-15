@@ -1,1 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><title>ZO</title><defs><linearGradient id="zo-bg" gradientUnits="userSpaceOnUse" x1="1" y1="1" x2="23" y2="23"><stop offset="0%" stop-color="#22242a"/><stop offset="100%" stop-color="#0d0e12"/></linearGradient><linearGradient id="zo-bar" gradientUnits="userSpaceOnUse" x1="12.2" y1="15.8" x2="17.8" y2="15.8"><stop offset="0%" stop-color="#50e3c2"/><stop offset="100%" stop-color="#52a8ff"/></linearGradient></defs><rect x="1" y="1" width="22" height="22" rx="5.5" fill="url(#zo-bg)" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1"/><path fill="none" stroke="#ededed" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M6.6 8.2L11 12L6.6 15.8"/><rect x="12.2" y="14.7" width="5.6" height="2.2" rx="1.1" fill="url(#zo-bar)"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <title>ZO</title>
+  <defs>
+    <linearGradient id="zo-bg" gradientUnits="userSpaceOnUse" x1="1" y1="1" x2="23" y2="23">
+      <stop offset="0%" stop-color="#22242a"/>
+      <stop offset="100%" stop-color="#0d0e12"/>
+    </linearGradient>
+    <linearGradient id="zo-bar">
+      <stop offset="0%" stop-color="#50e3c2"/>
+      <stop offset="100%" stop-color="#52a8ff"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="23" height="23" rx="5.5" fill="url(#zo-bg)" stroke="#ffffff" stroke-opacity=".28"/>
+  <path fill="none" stroke="#ededed" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M4 5.5 11 12 4 18.5"/>
+  <rect x="12" y="17" width="9.5" height="3" rx="1.5" fill="url(#zo-bar)"/>
+</svg>
